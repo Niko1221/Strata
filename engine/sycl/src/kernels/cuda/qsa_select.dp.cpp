@@ -2470,8 +2470,84 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-// Qwen4 on Xe2: one thread per radix bin. The workgroup scans all 256
-// bin counts together; the final two scans emit ties in original cell order.
+// Qwen4 on Xe2. Each lane owns one radix bin. The last scan emits
+// the selected blocks and the ties in their original cell order.
+template<int Keys>
+__dpct_inline__ void qwen4_radix(sycl::nd_item<1> it, int* bins, const float* scores,
+                                 int cells, int full, int width, int32_t* out) {
+    constexpr int threads = 256, subgroups = 8;
+    const int t = it.get_local_linear_id();
+    const auto group = it.get_group();
+    const int per = (full + 1 + threads - 1) / threads, begin = t * per;
+    auto weight = [&](int b) { return b < full ? R : b == full ? cells - full * R : 0; };
+    uint32_t key[Keys];
+#pragma unroll
+    for (int j = 0; j < Keys; ++j)
+        key[j] = j < per && begin + j <= full ? order_key(scores[begin + j]) : 0;
+    uint32_t prefix = 0, mask = 0;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int w = 0; w < subgroups; ++w) bins[w * 256 + t] = 0;
+        it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll
+        for (int j = 0; j < Keys; ++j) {
+            if (j < per && (key[j] & mask) == prefix) {
+                const int count = weight(begin + j);
+                if (count) {
+                    const unsigned digit = (key[j] >> shift) & 255u;
+                    sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(bins[(t / 32) * 256 + digit]).fetch_add(count);
+                }
+            }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        const int digit = 255 - t;
+        int count = 0;
+#pragma unroll
+        for (int w = 0; w < subgroups; ++w) count += bins[w * 256 + digit];
+        const int before = above + sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
+        if (before < width && before + count >= width) {
+            bins[subgroups * 256] = digit;
+            // A bin with at most R cells contains one block:
+            // only the last block can be partial. Stop here if
+            // it is unique, or the whole bin fits exactly.
+            bins[subgroups * 256 + 1] = count <= R || before + count == width ? ~before : before;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        prefix |= uint32_t(bins[subgroups * 256]) << shift;
+        mask |= 255u << shift;
+        above = bins[subgroups * 256 + 1];
+        if (above < 0) {
+            above = ~above;
+            break;
+        }
+    }
+    int greater = 0, equal = 0;
+#pragma unroll
+    for (int j = 0; j < Keys; ++j) {
+        const int count = j < per ? weight(begin + j) : 0;
+        if ((key[j] & mask) > prefix) greater += count;
+        if ((key[j] & mask) == prefix) equal += count;
+    }
+    // Neither counter can carry out of its half of the word.
+    static_assert(Keys * threads * R < 65536);
+    const unsigned both = (unsigned(equal) << 16) | unsigned(greater);
+    const unsigned scan = sycl::exclusive_scan_over_group(group, both, sycl::plus<unsigned>());
+    const int earlier = int(scan >> 16);
+    int ties = sycl::clamp(width - above - earlier, 0, equal);
+    int pos = int(scan & 65535) + sycl::min(earlier, width - above);
+#pragma unroll
+    for (int j = 0; j < Keys; ++j) {
+        if (j >= per) break;
+        const int b = begin + j, count = weight(b);
+        int emit = 0;
+        if ((key[j] & mask) > prefix) emit = count;
+        else if ((key[j] & mask) == prefix) { emit = sycl::min(ties, count); ties -= emit; }
+        for (int c = 0; c < emit; ++c) out[pos++] = b * R + c;
+    }
+}
+
 template<int Keys>
 void qwen4_topk(strata::kprof::QP q, const float* scores, const int32_t* steps, int queries,
                 int64_t stride, int64_t cap, int32_t* ids) {
@@ -2481,7 +2557,6 @@ void qwen4_topk(strata::kprof::QP q, const float* scores, const int32_t* steps, 
         h.parallel_for(sycl::nd_range<1>(size_t(queries) * threads, threads),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int query = it.get_group_linear_id(), t = it.get_local_linear_id();
-            const auto group = it.get_group();
             const auto* st = steps + query * kStepCount;
             const int cells = st[kStepNKv], full = st[kStepNBid], width = st[kStepWidth];
             auto* out = ids + int64_t(query) * cap;
@@ -2489,64 +2564,18 @@ void qwen4_topk(strata::kprof::QP q, const float* scores, const int32_t* steps, 
                 for (int i = t; i < cells; i += threads) out[i] = i;
                 return;
             }
-            const int per = (full + 1 + threads - 1) / threads, begin = t * per;
-            auto weight = [&](int b) { return b < full ? R : b == full ? cells - full * R : 0; };
-            uint32_t key[Keys];
-#pragma unroll
-            for (int j = 0; j < Keys; ++j)
-                key[j] = j < per && begin + j <= full ? order_key(scores[int64_t(query) * stride + begin + j]) : 0;
-            uint32_t prefix = 0, mask = 0;
-            int above = 0;
-            for (int shift = 24; shift >= 0; shift -= 8) {
-#pragma unroll
-                for (int w = 0; w < subgroups; ++w) bins[w * 256 + t] = 0;
-                it.barrier(sycl::access::fence_space::local_space);
-#pragma unroll
-                for (int j = 0; j < Keys; ++j) {
-                    if (j < per && (key[j] & mask) == prefix) {
-                        const int count = weight(begin + j);
-                        if (count) {
-                            const unsigned digit = (key[j] >> shift) & 255u;
-                            sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                                             sycl::access::address_space::local_space>(bins[(t / 32) * 256 + digit]).fetch_add(count);
-                        }
-                    }
+            const auto* row = scores + int64_t(query) * stride;
+            auto* scratch = bins.template get_multi_ptr<sycl::access::decorated::no>().get();
+            // A captured decode graph has capacity-sized strides even
+            // when only the first few pages are live. Branch uniformly
+            // by the number of blocks in the current query.
+            if constexpr (Keys == 34) {
+                if (full < 5 * threads) {
+                    qwen4_radix<5>(it, scratch, row, cells, full, width, out);
+                    return;
                 }
-                it.barrier(sycl::access::fence_space::local_space);
-                const int digit = 255 - t;
-                int count = 0;
-#pragma unroll
-                for (int w = 0; w < subgroups; ++w) count += bins[w * 256 + digit];
-                const int before = above + sycl::exclusive_scan_over_group(group, count, sycl::plus<int>());
-                if (before < width && before + count >= width) {
-                    bins[subgroups * 256] = digit;
-                    bins[subgroups * 256 + 1] = before;
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-                prefix |= uint32_t(bins[subgroups * 256]) << shift;
-                mask |= 255u << shift;
-                above = bins[subgroups * 256 + 1];
-                it.barrier(sycl::access::fence_space::local_space);
             }
-            int greater = 0, equal = 0;
-#pragma unroll
-            for (int j = 0; j < Keys; ++j) {
-                const int count = j < per ? weight(begin + j) : 0;
-                if (key[j] > prefix) greater += count;
-                if (key[j] == prefix) equal += count;
-            }
-            const int earlier = sycl::exclusive_scan_over_group(group, equal, sycl::plus<int>());
-            int ties = sycl::clamp(width - above - earlier, 0, equal);
-            int pos = sycl::exclusive_scan_over_group(group, greater + ties, sycl::plus<int>());
-#pragma unroll
-            for (int j = 0; j < Keys; ++j) {
-                if (j >= per) break;
-                const int b = begin + j, count = weight(b);
-                int emit = 0;
-                if (key[j] > prefix) emit = count;
-                else if (key[j] == prefix) { emit = sycl::min(ties, count); ties -= emit; }
-                for (int c = 0; c < emit; ++c) out[pos++] = b * R + c;
-            }
+            qwen4_radix<Keys>(it, scratch, row, cells, full, width, out);
         });
     });
 }

@@ -1,11 +1,12 @@
 // sycl/src/core/conversation_state.cpp - SYCL port of src/core/conversation_state.cpp (two CUDA calls, by hand).
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
-#include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/shared_kv_park.hpp"
 #include "conversation_checked.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 
 namespace strata::core {
@@ -108,7 +109,7 @@ bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
     size_t ids = 0, images = 0;
     if (!product(ids, {c.ids.size(), sizeof(int32_t)}) ||
         !product(images, {c.imgs.size(), sizeof(ConversationImageKey)})) return false;
-    for (size_t n : {ids, images, c.gdn.size(), c.ple.size(), c.tails.size(), c.dead.size(), c.block_pos.size()})
+    for (size_t n : {ids, images, c.gdn_bytes().size(), c.ple.size(), c.tails.size(), c.dead.size(), c.block_pos.size()})
         if (!add(total, n)) return false;
     return true;
 }
@@ -155,7 +156,7 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
-    if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
+    if (c.gdn_bytes().size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
         c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
         c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
         return fail(error, "invalid checkpoint running-state payload");
@@ -167,6 +168,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
+    c.shared_gdn.reset();
     c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
     c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
     if (!copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error) ||
@@ -177,6 +179,8 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
             !copy(c.dead.data() + j * z.dead, st.idx_dead, z.dead, error) ||
             !copy(c.block_pos.data() + j * z.block_pos, st.idx_block_pos, z.block_pos, error)) return false;
     }
+    if (ss.shared_kv && ss.shared_kv->arena->share_checkpoint_state && !c.gdn.empty())
+        c.shared_gdn = std::make_shared<const std::vector<uint8_t>>(std::move(c.gdn));
     return true;
 }
 
@@ -185,7 +189,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
-    if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error) ||
+    if (!copy(ss.gdn_state, c.gdn_bytes().data(), c.gdn_bytes().size(), error) ||
         !copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
@@ -242,7 +246,8 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
     for (size_t i = 0; i < layers; ++i) {
         const bool index = i < owned_qsa(ss);
         const auto& st = index ? owned(ss, i) : *draft;
-        if (!conversation_kv_validate(reuse.kv[i], st, g, reuse.captured_tokens, index, error)) return false;
+        if (!reuse.borrowed_prefix &&
+            !conversation_kv_validate(reuse.kv[i], st, g, reuse.captured_tokens, index, error)) return false;
         const size_t fresh = conversation_kv_bytes(st, g, int64_t(view.ids.size()), index);
         size_t retained = 0;
         if (!conversation_kv_capture_bytes(reuse.kv[i], st, g, int64_t(view.ids.size()), index, retained, error)) return false;
@@ -276,13 +281,105 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     const int64_t upto = (int64_t) view.ids.size();
     for (size_t j = 0; j < layers; ++j)
-        if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
-                                  unchanged, reused_bytes)) return false;
+        if (!shared_kv_save_layer(captured.kv[j], owned(ss, j), g, upto, unchanged,
+                                   reuse.borrowed_prefix, reused_bytes, error)) return false;
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
                                        std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
+    captured.shared_kv_versions = shared_kv_park_versions(ss, upto);
     image = std::move(captured);
+    return true;
+}
+
+std::vector<uint64_t> shared_kv_park_versions(const SessionState& ss, int64_t tokens) {
+    if (!ss.shared_kv || !ss.shared_kv->arena->pages.track_versions) return {};
+    const auto& slot = *ss.shared_kv;
+    const auto& pages = slot.arena->pages;
+    const int64_t complete = std::min(slot.active, tokens / pages.page_size);
+    std::vector<uint64_t> versions;
+    versions.reserve(complete);
+    for (int64_t p = 0; p < complete; ++p) {
+        const int32_t phys = slot.table[(size_t) p];
+        versions.push_back(phys >= 0 ? pages.version[(size_t) phys] : 0);
+    }
+    return versions;
+}
+
+ConversationKvReuse shared_kv_park_prefix(const std::vector<ConversationKv>& donor, int64_t tokens) {
+    ConversationKvReuse reuse;
+    reuse.captured_tokens = reuse.unchanged_tokens = tokens;
+    reuse.borrowed_prefix = true;
+    reuse.kv.resize(donor.size());
+    for (size_t j = 0; j < donor.size(); ++j) {
+        const auto& src = donor[j];
+        auto& dst = reuse.kv[j];
+        dst.cells = tokens;
+        const auto prefix = [&](ConversationBuffer& out, const ConversationBuffer& in) {
+            out.borrow_prefix(in, (in.size() / size_t(src.cells)) * size_t(tokens));
+        };
+        prefix(dst.k, src.k);
+        prefix(dst.v, src.v);
+        prefix(dst.k_scale, src.k_scale);
+        prefix(dst.v_scale, src.v_scale);
+    }
+    return reuse;
+}
+
+bool shared_kv_park_submit(SharedKvPark& park, const ConversationView& view, const SessionState& ss,
+                            const ModelGeometry& g, ConversationKvReuse reuse, std::string& error) {
+    if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    auto ms_since = [](Clock::time_point time) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - time).count();
+    };
+    auto& image = park.image;
+    image.geometry = geometry_key(g);
+    image.layer_lo = ss.layer_lo;
+    image.layer_hi = ss.layer_hi;
+    image.live.ids = view.ids;
+    image.live.imgs = view.images;
+    image.cvec = view.cvec;
+    image.checkpoints = view.checkpoints;
+    park.metadata_ms = ms_since(started);
+    const auto checkpoint_started = Clock::now();
+    if (!conversation_checkpoint_save(image.live, ss, g, error)) return false;
+    park.checkpoint_ms = ms_since(checkpoint_started);
+    const auto pooled_started = Clock::now();
+    const int64_t tokens = int64_t(view.ids.size());
+    image.shared_kv_versions = shared_kv_park_versions(ss, tokens);
+    const int64_t keep = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
+    image.kv = std::move(reuse.kv);
+    image.kv.resize(owned_qsa(ss));
+    std::vector<QsaState> frozen;
+    frozen.reserve(image.kv.size());
+    for (size_t j = 0; j < image.kv.size(); ++j) {
+        const QsaState& source = owned(ss, j);
+        // The indexer scratch, GDN and PLE belong to this slot and may be
+        // overwritten immediately. Capture them before the service proceeds.
+        if (!shared_kv_save_layer(image.kv[j], source, g, tokens, keep, reuse.borrowed_prefix,
+                                   &park.reused_bytes, error, nullptr, true)) return false;
+        frozen.push_back(source);
+        frozen.back().shared_kv = &park.lease;
+    }
+    park.pooled_ms = ms_since(pooled_started);
+    park.work = std::async(std::launch::async, [&park, frozen = std::move(frozen), g,
+                                               tokens, keep, borrowed = reuse.borrowed_prefix] {
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        bool ok = true;
+        try {
+            for (size_t j = 0; ok && j < frozen.size(); ++j)
+                ok = shared_kv_save_layer(park.image.kv[j], frozen[j], g, tokens, keep, borrowed,
+                                          &park.reused_bytes, park.error, &park);
+        } catch (const std::exception& e) {
+            park.error = e.what();
+            ok = false;
+        }
+        park.copy_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        return ok;
+    });
     return true;
 }
 
@@ -369,6 +466,14 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
             return ConversationRestore::transfer_failed;
     if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+    if (ss.shared_kv) {
+        auto& pages = ss.shared_kv->arena->pages;
+        if (pages.track_versions) {
+            const size_t n = std::min(image.shared_kv_versions.size(), size_t(ss.shared_kv->active));
+            for (size_t p = 0; p < n; ++p)
+                pages.version[(size_t) ss.shared_kv->table[p]] = image.shared_kv_versions[p];
+        }
+    }
     return ConversationRestore::restored;
 }
 

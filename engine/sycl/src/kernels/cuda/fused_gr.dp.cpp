@@ -525,20 +525,21 @@ __dpct_inline__ void gr_norm_bounds_port_kernel(GrMulti m) {
         *reinterpret_cast<sycl::float4*>(xn + i) = sycl::float4(x.x() * rs, x.y() * rs, x.z() * rs, x.w() * rs);
     }
 }
-void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
+template<class Rows>
+void qwen4_normalize(sycl::queue* queue, float* xn, int tokens, Rows rows) {
     constexpr int Width = 32;
-    const size_t groups = size_t(m.T) * HC;
+    const size_t groups = size_t(tokens) * HC;
     strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sums(WARPS, h);
         h.parallel_for(sycl::nd_range<1>{groups * THREADS, THREADS},
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(Width)]] {
                 const int group = item.get_group_linear_id();
                 const int tok = group / HC, stream = group % HC;
-                const auto& a = m.a[tok];
+                const auto& a = rows(tok);
                 const int thread = item.get_local_linear_id();
                 const int lane = thread % Width, warp = thread / Width;
                 const float gate = a.apply ? 2.f * sigmoidf_(a.inj_prev[stream] / float(HC)) : 0.f;
-                auto* output = reinterpret_cast<sycl::float4*>(m.xn + size_t(tok) * D + stream * N);
+                auto* output = reinterpret_cast<sycl::float4*>(xn + size_t(tok) * D + stream * N);
                 const auto* norm = reinterpret_cast<const sycl::float4*>(a.w_norm + stream * N);
                 const auto* in = reinterpret_cast<const sycl::float4*>(a.R + stream * N);
                 sycl::float4 weighted[N / (THREADS * 4)];
@@ -558,7 +559,7 @@ void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
                 const auto sg = item.get_sub_group();
 #pragma unroll
                 for (int offset = Width / 2; offset; offset /= 2)
-                    sum += sycl::permute_group_by_xor(sg, sum, offset);
+                    sum += sycl::shift_group_left(sg, sum, offset);
                 if (lane == 0) sums[warp] = sum;
                 item.barrier(sycl::access::fence_space::local_space);
 
@@ -574,6 +575,41 @@ void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
                     output[thread + chunk * THREADS] = weighted[chunk] * rs;
             });
     });
+}
+
+// The verifier supplies consecutive residual, update and output planes.
+// Avoid dynamically indexing an array of full argument records on device.
+static bool qwen4_norm_strided(const GrMulti& m) {
+    const auto& a = m.a[0];
+    if (!a.apply || !a.R || !a.R_out || !a.bo_prev || !a.inj_prev || !a.rs) return false;
+    for (int t = 1; t < m.T; ++t) {
+        const auto& b = m.a[t];
+        if (!b.apply || b.R != a.R + t * D || b.R_out != a.R_out + t * D || b.bo_prev != a.bo_prev + t * N ||
+            b.inj_prev != a.inj_prev + t * HC || b.rs != a.rs + t * HC || b.w_norm != a.w_norm || b.eps != a.eps)
+            return false;
+    }
+    return true;
+}
+
+void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
+    if (!qwen4_norm_strided(m)) {
+        qwen4_normalize(queue, m.xn, m.T, [m](int t) -> const FusedGrArgs& { return m.a[t]; });
+        return;
+    }
+    const auto& a = m.a[0];
+    qwen4_normalize(queue, m.xn, m.T,
+        [R = a.R, out = a.R_out, bo = a.bo_prev, inj = a.inj_prev, norm = a.w_norm, rs = a.rs, eps = a.eps](int t) {
+            FusedGrArgs row;
+            row.apply = true;
+            row.R = R + t * D;
+            row.R_out = out + t * D;
+            row.bo_prev = bo + t * N;
+            row.inj_prev = inj + t * HC;
+            row.w_norm = norm;
+            row.rs = rs + t * HC;
+            row.eps = eps;
+            return row;
+        });
 }
 // Cached normalized product with the original optional pending write.
 __dpct_inline__ void gr_norm_cached_write_kernel(GrMulti m) {
@@ -831,18 +867,12 @@ __dpct_inline__ void gr_down_sliced_kernel(GrMulti m, float* tile) {
     }
 }
 static_assert(GRS_SLICES % 8 == 0, "the 8-at-a-time reduce reads whole groups of 8 slices");
-template <bool MORE = false, bool REUSE_LO = false>
-__dpct_inline__ void gr_down_reduce_kernel(GrMulti m) {
-    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int i = (int) item.get_global_id(2);
-    if (i >= m.T * GRS_ROWS) return;
-    const int k = i / GRS_ROWS, r = i - k * GRS_ROWS;
-    if (r >= LR && m.a[0].w_inject == nullptr) return;
+template <bool MORE>
+__dpct_inline__ float gr_down_reduce_slices(const float* src) {
     float x = 0.0f;
     if constexpr (MORE) {
         // 8 loads in flight per step (the one-at-a-time loop was load-latency bound on the A770), then added one by
         // one: x += slice 0, 1, 2, ... 79, the same sequence of float adds as the loop below (-fp-model=precise)
-        const float* src = m.part2 + (size_t) k * GRS_ROWS + r;
         constexpr size_t SL_STRIDE = (size_t) kFusedGrMaxT * GRS_ROWS;
         for (int sl = 0; sl < GRS_SLICES; sl += 8) {
             float pv[8];
@@ -852,16 +882,27 @@ __dpct_inline__ void gr_down_reduce_kernel(GrMulti m) {
             for (int j = 0; j < 8; ++j) x += pv[j];
         }
     } else {
-        for (int sl = 0; sl < GRS_SLICES; ++sl) x += m.part2[((size_t) sl * kFusedGrMaxT + k) * GRS_ROWS + r];
+        for (int sl = 0; sl < GRS_SLICES; ++sl) x += src[size_t(sl) * kFusedGrMaxT * GRS_ROWS];
     }
+    return x;
+}
+
+__dpct_inline__ float gr_low_rank_silu(float x) {
+    const float v = (0.f + x) / float(HC);
+    return v / (1.f + sycl::native::exp(-v));
+}
+
+template <bool MORE = false, bool REUSE_LO = false>
+__dpct_inline__ void gr_down_reduce_kernel(GrMulti m) {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int i = (int) item.get_global_id(2);
+    if (i >= m.T * GRS_ROWS) return;
+    const int k = i / GRS_ROWS, r = i - k * GRS_ROWS;
+    if (r >= LR && m.a[0].w_inject == nullptr) return;
+    const float x = gr_down_reduce_slices<MORE>(m.part2 + i);
     if (r < LR) {
         m.part[(size_t) k * LR + r] = x;   // split 0
-        if constexpr (REUSE_LO) {
-            float v = 0.0f;
-            v += x;
-            v /= (float) HC;
-            GR_PICK(m, k, lo)[r] = v / (1.0f + sycl::native::exp(-v));
-        }
+        if constexpr (REUSE_LO) GR_PICK(m, k, lo)[r] = gr_low_rank_silu(x);
     } else GR_PICK(m, k, inject_out)[r - LR] = x;
 }
 // Large-GRF mode (256 registers per thread instead of 128) for the sliced down kernel and the multi-token up kernel.
@@ -1760,6 +1801,195 @@ void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
             });
     });
 }
+
+#ifdef STRATA_HAS_QWEN4_HC_NATIVE_BF16
+// A group covers sixteen output channels and the same four 8-element
+// accumulators as qwen4_down_stream. One work-item reads all token rows
+// for its lane. The last tile contains only the four injection outputs.
+namespace qwen4_hc_tile {
+using namespace sycl::ext::intel::esimd;
+using F = simd<float, 16>;
+using BF = sycl::ext::oneapi::bfloat16;
+template <int Rows> class Down;
+
+static bool strided(const GrMulti& m) {
+    if (!qwen4_up_strided(m)) return false;
+    if (!m.a[0].w_inject) return true;
+    if (!m.a[0].inject_out) return false;
+    for (int t = 1; t < m.T; ++t)
+        if (m.a[t].inject_out != m.a[0].inject_out + t * HC) return false;
+    return true;
+}
+
+template <int Rows>
+void down(sycl::queue* q, const GrMulti& m, const uint8_t* packed) {
+    const float* xn = m.xn;
+    float* partial = m.part2;
+    const bool inject = m.a[0].w_inject != nullptr;
+    constexpr int banks = LR / 16;
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->template parallel_for<Down<Rows>>(
+        sycl::nd_range<1>(GRS_SLICES * (banks + 1) * 4, 4), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            slm_init<4 * Rows * 16 * sizeof(float)>();
+            const int id = it.get_group(0), tile = id / GRS_SLICES, slice = id % GRS_SLICES;
+            const int part = it.get_local_id(0);
+            const bool tail = tile == banks;
+            if (tail && !inject) return;
+            const uint8_t* data = tail ? packed + strata::qwen4_bmg::hc_q8_bytes(size_t(D) * LR) : packed;
+            const auto* scales = reinterpret_cast<const uint16_t*>(data + (tail ? D * HC : D * LR));
+            const auto* codes = reinterpret_cast<const uint32_t*>(data);
+            const int block = (tail ? 0 : tile) * (D / 32) + slice * 4;
+            F sums[Rows];
+#pragma unroll
+            for (int t = 0; t < Rows; ++t) sums[t] = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int kb = block + i, key = slice * 128 + part * 8 + i * 32;
+                simd<uint16_t, 16> dh;
+                simd<uint32_t, 32> bytes;
+                if (!tail) {
+                    dh = block_load<uint16_t, 16>(scales + kb * 16);
+                    bytes = block_load<uint32_t, 32>(codes + kb * 128 + part * 32);
+                } else {
+                    const auto a = block_load<uint16_t, 4>(scales + kb * 4);
+                    auto b = block_load<uint32_t, 8>(codes + kb * 32 + part * 8);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        dh.select<4, 1>(j * 4) = a;
+                        bytes.select<4, 1>(j * 4) = b.select<4, 1>(0);
+                        bytes.select<4, 1>(16 + j * 4) = b.select<4, 1>(4);
+                    }
+                }
+                F d = dh.bit_cast_view<sycl::half>().read();
+                auto raw = load_2d<float, 8, Rows>(xn, D * 4 - 1, Rows - 1, D * 4 - 1, key, 0);
+                F z[Rows];
+#pragma unroll
+                for (int t = 0; t < Rows; ++t) z[t] = 0.f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    simd<int8_t, 16> quants = bytes.bit_cast_view<int8_t>().select<16, 4>((j / 4) * 64 + (j % 4));
+                    F w = convert<float>(convert<BF>(convert<float>(quants) * d));
+#pragma unroll
+                    for (int t = 0; t < Rows; ++t)
+                        z[t] = sycl::ext::intel::experimental::esimd::fma(w, F(float(raw[t * 8 + j])), z[t]);
+                }
+#pragma unroll
+                for (int t = 0; t < Rows; ++t) sums[t] += z[t];
+            }
+#pragma unroll
+            for (int t = 0; t < Rows; ++t) slm_block_store<float, 16>((part * Rows + t) * 64, sums[t]);
+            barrier();
+#pragma unroll
+            for (int t = part; t < Rows; t += 4) {
+                F a = slm_block_load<float, 16>(t * 64);
+                F b = slm_block_load<float, 16>((Rows + t) * 64);
+                F c = slm_block_load<float, 16>((2 * Rows + t) * 64);
+                F d = slm_block_load<float, 16>((3 * Rows + t) * 64);
+                F y = (a + b) + (c + d);
+                float* dst = partial + (slice * kFusedGrMaxT + t) * GRS_ROWS + tile * 16;
+                if (!tail) block_store<float, 16>(dst, y);
+                else block_store<float, 4>(dst, simd<float, 4>(y.select<4, 1>(0)));
+            }
+        });
+    // The tiled up projection consumes only the SiLU result. Keep
+    // the FP32 slice order and write directly to the two output planes.
+    auto* lo = m.a[0].lo;
+    auto* inj = m.a[0].inject_out;
+    constexpr int groups = (Rows * GRS_ROWS + 127) / 128;
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<1>{groups * 128, 128}, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int i = it.get_global_linear_id();
+            if (i >= Rows * GRS_ROWS) return;
+            const int k = i / GRS_ROWS, r = i % GRS_ROWS;
+            if (r >= LR && !inject) return;
+            const float x = gr_down_reduce_slices<true>(partial + i);
+            if (r < LR) lo[k * LR + r] = gr_low_rank_silu(x);
+            else inj[k * HC + r - LR] = x;
+        });
+}
+} // namespace qwen4_hc_tile
+#endif
+
+#ifdef STRATA_HAS_QWEN4_HC_NATIVE_BF16
+namespace qwen4_hc_tile {
+// One SIMD16 subgroup owns a column across all streams. Share its two
+// activation vectors between the projections and preserve the butterfly,
+// sigmoid rounding and stream order of qwen4_gr_up.
+template <int Rows>
+void up(sycl::queue* q, const GrMulti& m, const uint8_t* weights) {
+    constexpr int Width = 16, Columns = 32, Threads = Width * Columns;
+    const float* lo = m.a[0].lo;
+    const float* xn = m.xn;
+    auto* output = m.a[0].mixed;
+    auto* blocks = reinterpret_cast<Q81Block*>(m.a[0].q8_mixed);
+    constexpr int Group = Rows <= 4 ? 1 : 4;
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> mixed(Rows * Columns, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(N / Columns) * Threads, Threads},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(Width)]] {
+                const auto sg = it.get_sub_group();
+                const int d = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
+                const int column = it.get_group_linear_id() * Columns;
+                float value = 0.f;
+#pragma unroll
+                for (int start = 0; start < HC; start += Group) {
+                    sycl::uint4 wa[Group], wb[Group];
+                    float mine[Group]{};
+#pragma unroll
+                    for (int u = 0; u < Group; ++u) {
+                        const int i = (start + u) * N + column + d;
+                        const size_t base = size_t(i) * (LR / 8);
+                        wa[u] = qwen4_hc_up_q6_words<true>(weights, base + lane);
+                        wb[u] = qwen4_hc_up_q6_words<true>(weights, base + lane + Width);
+                    }
+#pragma unroll
+                    for (int k = 0; k < Rows; ++k) {
+                        const float* x = lo + k * LR;
+                        const auto a = *reinterpret_cast<const sycl::float8*>(x + lane * 8);
+                        const auto b = *reinterpret_cast<const sycl::float8*>(x + (lane + Width) * 8);
+                        const float xa[8]{a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7]};
+                        const float xb[8]{b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]};
+#pragma unroll
+                        for (int u = 0; u < Group; ++u) {
+                            float sum = dot8(wa[u], xa);
+                            sum += dot8(wb[u], xb);
+#pragma unroll
+                            for (int off = Width / 2; off; off /= 2) sum += sycl::permute_group_by_xor(sg, sum, off);
+                            if (lane == k) mine[u] = sum;
+                        }
+                    }
+                    if (lane < Rows) {
+#pragma unroll
+                        for (int u = 0; u < Group; ++u) {
+                            const float norm = xn[size_t(lane) * D + (start + u) * N + column + d];
+                            const float contribution = norm * sigmoidf_(mine[u]);
+                            value += contribution;
+                        }
+                    }
+                }
+                if (lane < Rows) mixed[lane * Columns + d] = value / float(HC);
+                it.barrier(sycl::access::fence_space::local_space);
+                if (d < Rows) {
+                    const float low = mixed[d * Columns + lane], high = mixed[d * Columns + lane + Width];
+                    output[d * N + column + lane] = low;
+                    output[d * N + column + lane + Width] = high;
+                    float sum = low + high;
+                    float maximum = sycl::fmax(sycl::fabs(low), sycl::fabs(high));
+#pragma unroll
+                    for (int offset = Width / 2; offset; offset /= 2) {
+                        sum += sycl::permute_group_by_xor(sg, sum, offset);
+                        maximum = sycl::fmax(maximum, sycl::permute_group_by_xor(sg, maximum, offset));
+                    }
+                    const float scale = q8_1_finite(maximum / 127.f);
+                    auto& block = blocks[(d * N + column) / Columns];
+                    block.qs[lane] = q8_1_quant(low, scale, maximum);
+                    block.qs[lane + Width] = q8_1_quant(high, scale, maximum);
+                    if (lane == 0) block.ds = q8_1_ds(scale, sum);
+                }
+            });
+    });
+}
+} // namespace qwen4_hc_tile
+#endif
 
 bool launch_qwen4_gr_up(sycl::queue* queue, const GrMulti& m, const uint8_t* packed_up, bool q6) {
     bool quant = true;
@@ -4746,6 +4976,32 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
     if (gr_down_sliced() && gr_more_groups(st) && !lo_once) {
         m.part2 = slice_partials(st);
         m.nsplit = 1;
+#ifdef STRATA_HAS_QWEN4_HC_NATIVE_BF16
+        // Restrict the tiled read to the resident Qwen4 verifier with both
+        // validated weight packs and contiguous normalized and SiLU rows.
+        if constexpr (N == 2048 && HC == 4 && LR == 256) {
+            if (qwen4_read && !cached_norm && !m.a[0].apply && !gf_enabled(st, m) &&
+                packed_up && q6_up && packed_down && q8_down && m.T >= 2 && m.T <= 8 &&
+                reinterpret_cast<uintptr_t>(m.xn) % 64 == 0 && reinterpret_cast<uintptr_t>(m.a[0].lo) % 32 == 0 &&
+                reinterpret_cast<uintptr_t>(packed_down) % 16 == 0 && qwen4_hc_tile::strided(m)) {
+                auto run = [&]<int Rows>() {
+                    qwen4_hc_tile::down<Rows>(st, m, packed_down);
+                    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+                    qwen4_hc_tile::up<Rows>(st, m, packed_up);
+                };
+                switch (m.T) {
+                    case 2: run.template operator()<2>(); break;
+                    case 3: run.template operator()<3>(); break;
+                    case 4: run.template operator()<4>(); break;
+                    case 5: run.template operator()<5>(); break;
+                    case 6: run.template operator()<6>(); break;
+                    case 7: run.template operator()<7>(); break;
+                    case 8: run.template operator()<8>(); break;
+                }
+                return true;
+            }
+        }
+#endif
         launch_gr_more<true>(st, m, packed_down, q8_down);
     } else if (gr_down_sliced()) {
         m.part2 = slice_partials(st);

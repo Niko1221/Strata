@@ -2732,7 +2732,8 @@ namespace {
 // one thread per window entry: up to kVerifyMaxT tokens x 10 routed experts (80), so 128 (#646 had 64: a window of
 // 7+ tokens lost its last entries)
 constexpr int kResidentPlanMax = 128;
-static_assert(kVerifyMaxT * 10 <= kResidentPlanMax, "resident_plan: one thread per entry");
+static_assert(kVerifyMaxT * strata::core::kCompiledGeometry.n_expert_used <= kResidentPlanMax,
+              "resident_plan: one thread per entry");
 // the parallel scan keeps one partial sum per warp in s_wsum[4] and packs (entries << 16 | groups) in an int
 static_assert(kResidentPlanMax <= 128 && kResidentPlanMax % 32 == 0, "resident_plan: at most 4 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");

@@ -43,6 +43,11 @@ bool native_mmvq_multi_exact();
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+// Project 8192 query/gate rows and 512 rows each of keys and values from
+// the same 2048-wide image. False leaves all outputs and the queue untouched.
+bool native_qwen4_qsa_qkv(const void* query, const void* key, const void* value, const void* xq,
+                          float* q, float* k, float* v, int tokens, void* stream);
+
 // The second half of each QSA query head gates its attention output before Q8_1 packing.
 void native_qsa_gate_quantize_q8_1(const float* attn, const float* query_gate, void* image,
                                    int heads, int head_dim, int tokens, void* stream);
@@ -55,8 +60,19 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 bool native_qwen4_prepare_gdn_q5(const void* x_q8_1, void* scratch, std::size_t scratch_bytes,
                                  int n_in, int qkv_rows, int gate_rows, int ncols, void* stream);
 void native_qwen4_gdn_q5_mmvq(const void* weights, const void* prepared, float* y, int n_out, int ncols, void* stream);
+// The paired projection can also compute the 32 decay gates and beta
+// values per token from the original (unquantized) 2048-wide input.
+struct Qwen4GdnAB {
+    const float* input;
+    const uint16_t* alpha;
+    const uint16_t* beta;
+    const float* dt;
+    const float* a;
+    float* decay;
+    float* update;
+};
 void native_qwen4_gdn_q5_pair(const void* qkv_weights, const void* gate_weights, const void* prepared,
-                             float* qkv, float* gate, int ncols, void* stream);
+                             float* qkv, float* gate, int ncols, void* stream, const Qwen4GdnAB& ab = {});
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 

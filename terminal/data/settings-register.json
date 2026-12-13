@@ -9805,6 +9805,12 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/prefill/qwen4_qsa_prompt.dp.cpp",
+     "line": 361,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp",
      "line": 425,
      "backend": "sycl",
@@ -9843,6 +9849,12 @@
     "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/sycl/src/prefill/qwen4_qsa_prompt.dp.cpp",
+     "line": 359,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp",
      "line": 420,
@@ -37490,7 +37502,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4426,
+     "line": 4493,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -37503,7 +37515,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:444"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -60275,6 +60289,12 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/prefill/qwen4_qsa_prompt.dp.cpp",
+     "line": 357,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp",
      "line": 408,
      "backend": "sycl",
@@ -60289,7 +60309,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:435"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -60297,7 +60319,7 @@
    "last_date": "2026-11-17",
    "status": "rollback",
    "owner": "sycl/kernels",
-   "note": "[reviewed] \"on by default for Battlemage ... Set =0 to turn it off\" (0.2.9). [rel029/BODY-FINAL.md:28]",
+   "note": "[reviewed] \"on by default for Battlemage ... Set =0 to turn it off\" (0.2.9). [rel029/BODY-FINAL.md:28] On Qwen4 Battlemage AOT builds, mode 2 uses packed INT8 attention up to 4,096 context tokens and gathers selected cells directly for longer prompts up to 262,144.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -60469,6 +60491,12 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/prefill/qwen4_qsa_prompt.dp.cpp",
+     "line": 360,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp",
      "line": 436,
      "backend": "sycl",
@@ -60484,7 +60512,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:622"
+    "docs/INTEL.md:653"
    ],
    "first_commit": "71e109b844",
    "first_date": "2026-12-08",
@@ -70947,7 +70975,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3974,
+     "line": 4177,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70960,7 +70988,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:437"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -70968,7 +70998,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "sycl/prefill",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "note": "Prompt indexer block scores. Mode 0 skips oneMKL, 1 requests oneMKL and 2 first tries the packed Qwen4 scorer with streaming Top-K above 8192 cells on Battlemage AOT builds. Leave unset for automatic selection.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70980,7 +71010,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3975,
+     "line": 4211,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71106,7 +71136,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3964,
+     "line": 4176,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76214,6 +76244,416 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_BATCH_DF2_BLOCK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4727,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:492"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Group draft blocks when the draft heads run together.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_DF2_HEAD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4725,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:491"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Group the draft heads of two or more eligible slots with dynamic drafting.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_DYNAMIC_DRAFT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4723,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:490"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Adjust draft lengths to the active slots in a resident DFlash 2 batch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_GRAPH_CACHE_FULL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 10444,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:493"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Allow all verification layouts for two slots with dynamic drafting and at least 1 GiB free.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_KV_LEASE_TOKENS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 10807,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:497"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Allow partial reply reservations in the shared pool when a full reply would exceed capacity. Set a positive token budget.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_LOOKUP_ROWS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4426,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:495"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Allow 12 or 16 rows for long suffix matches that skip drafting. Choose a supported width above the regular budget. Zero disables the extra rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_MOE_MERGE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1352,
+     "backend": "sycl",
+     "fn": "env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:498"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Combine eligible expert down projections with shared expert work during resident batch verification with shared KV.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_PARK_ASYNC",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 9172,
+     "backend": "sycl",
+     "fn": "park_flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Set to 1 to copy a resident shared KV snapshot to the host asynchronously when the copy queue is available. Unset or 0 keeps synchronous copies.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_PARK_REUSE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 9170,
+     "backend": "sycl",
+     "fn": "park_flag"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Set to 1 to reuse the unchanged prefix of a resident shared KV snapshot when saving a batch slot. Unset or 0 copies the full snapshot.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_PREFILL_CHUNK",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4438,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:496"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Cap prompt chunks at 1,024 or 2,048 tokens while other slots are active. Zero keeps the regular chunk size.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_PROFILE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 10791,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 2553,
+     "backend": "sycl",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4572,
+     "backend": "sycl",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4642,
+     "backend": "sycl",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 1291,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:499"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Print batch timing and graph diagnostics. Leave this unset for throughput measurements.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_SUFFIX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4736,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:494"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Use suffix matches with dynamic drafting when --suffix-draft is positive.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_BATCH_VERIFY_ROWS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4416,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:489"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Set the regular verification budget to 8, 12 or 16 rows, up to the compiled window limit.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_BF16_DET",
    "backends": [
     "sycl"
@@ -76484,6 +76924,37 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default: static type dispatch in the tiled IQ gate/up dequantization; only read when STRATA_SYCL_DEQUANT_GU_SG is not 1 (sycl/src/kernels/cuda/iq_kernels.dp.cpp:6646). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_EXPERT_L2_BATCH",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 6078,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:475",
+    "docs/benchmarks/2026-12-13-qwen4-gguf-b70.md:133"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/prefill",
+   "note": "Set to 1 to expand two resident K-quant experts into FP16 scratch together on eligible Qwen4 Battlemage prompts.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -77514,12 +77985,12 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3013,
+     "line": 3081,
      "backend": "sycl",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -77528,7 +77999,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:436"
+    "docs/INTEL.md:439",
+    "docs/INTEL.md:440",
+    "docs/INTEL.md:441",
+    "docs/INTEL.md:442"
    ],
    "first_commit": null,
    "first_date": null,
@@ -77537,7 +78011,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "sycl",
-   "note": "Enable resident FP16 prompt projections and 512-row numerical panels on BMG.",
+   "note": "Cache FP16 prompt projections on Battlemage. Mode 1 uses 512-row numerical panels and mode 2 submits full chunks. Mode 3 also pairs GDN alpha and beta and HC down and injection. Mode 4 also reuses the normalized BF16 input in the HC upmix and reads HC weights directly on selected tiles. All modes can change the output.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -77549,12 +78023,12 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 133,
+     "line": 134,
      "backend": "sycl",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -77563,7 +78037,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:444"
+    "docs/INTEL.md:443",
+    "docs/INTEL.md:444",
+    "docs/INTEL.md:445"
    ],
    "first_commit": null,
    "first_date": null,
@@ -77572,7 +78048,93 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "sycl/prefill",
-   "note": "Group resident Qwen4 experts on the device and submit one indexed gate/up and one down projection per layer. Supports IQ4_XS with Q4_K down and mixed Q4_K or Q5_K gate/up with Q5_K or Q6_K down.",
+   "note": "Group resident Qwen4 GGUF experts on the GPU. Use 1 for sycl-tla or 2 for Battlemage AOT ESIMD projections. Mode 3 stores FP16 down results before the FP32 combine and can change the output.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QWEN4_DF2_PROMPT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 252,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:455"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/draft",
+   "note": "On Qwen4 Battlemage, set to 1 to project DFlash 2 prompt context in tiles of up to 128 rows. Decode uses the original draft graph.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QWEN4_DF2_TREE_CUT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 642,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "sycl/draft",
+   "note": "On resident Qwen4 Battlemage serving, use a DFlash 2 proposal tree for greedy decoding. Set the minimum joint path probability from 0 to 1. Unset keeps linear verification.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QWEN4_DF2_WINDOW",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/dflash2.cpp",
+     "line": 636,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "sycl/draft",
+   "note": "Limit the DFlash 2 drafter history on resident single-request Qwen4 Battlemage serving. Accepts 64 through the pack window. The target model reads its full context.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -77616,6 +78178,41 @@
    "note": "Qwen4 Battlemage packed IQ4_XS/Q4_K prompt experts and specialized fallback dequant; 0 uses the per-expert reference path.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QWEN4_GDN_C16",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/qwen4_gdn_mixer.dp.cpp",
+     "line": 329,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:438"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/prefill",
+   "note": "Enable the 16-token GDN prompt mixer on Battlemage Qwen4 AOT builds.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null
   },
   {
    "name": "STRATA_SYCL_QWEN4_HC",
@@ -77857,6 +78454,96 @@
    "status": "research",
    "owner": "sycl",
    "note": "Path of a routing audit file; read only in builds with STRATA_SYCL_WORKLOAD_TRACE and needs device planning (sycl/src/core/verify.cpp:908). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_SHARED_KV_CELLS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4395,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:486"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Set the shared pool size in tokens for multiple Qwen4 GGUF slots with DFlash 2 and INT8 KV. For context limit C and batch size B, use C through C × (1 + min(B, 8)) cells. Disable KV growth and streaming first.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_SHARED_KV_PARK_OVERWRITE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/conversation_snapshot.cpp",
+     "line": 261,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:488"
+   ],
+   "status": "opt-in",
+   "owner": "sycl/batch",
+   "note": "Skip clearing snapshot buffers that the shared KV copy will overwrite.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_SHARED_KV_RESIDENT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 4413,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:487"
+   ],
+   "status": "rollback",
+   "owner": "sycl/batch",
+   "note": "Turn off resident shared KV mode within the shared pool. Wider verification windows and dynamic drafting require resident mode.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -79196,8 +79883,14 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/qwen4_qsa_scores.dp.cpp",
+     "line": 317,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2345,
+     "line": 2558,
      "backend": "sycl",
      "fn": "getenv"
     }

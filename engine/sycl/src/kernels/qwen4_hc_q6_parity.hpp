@@ -22,6 +22,7 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
     using namespace strata::qwen4_bmg;
     auto& q = dpct::get_in_order_queue();
     if (!verify(q.get_device())) return 77;
+    resident_serving.store(true, std::memory_order_relaxed);
     constexpr int M = 8, N = 2048, HC = 4, LR = 256, D = N * HC, qbytes = N / 32 * 36;
     auto gguf = q8_gguf ? std::make_unique<strata::GgufFile>(q8_gguf) : nullptr;
     const char* name = gguf ? "HC Q8 down/inject" : "HC Q6";
@@ -61,6 +62,8 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
     std::vector<uint16_t> host_down(LR * D), host_up(D * LR), host_inject(HC * D);
     std::vector<float> host_norm(D);
     auto* packed = allocate.template operator()<uint8_t>(host_packed.size());
+    std::vector<uint8_t> host_q6(gguf ? hc_up_elements : 0);
+    auto* q6 = gguf ? allocate.template operator()<uint8_t>(host_q6.size()) : nullptr;
     auto *wd = u16(LR * D), *wu = u16(D * LR), *wi = u16(HC * D);
     auto *wn = f32(D), *R = f32(M * D), *bo = f32(M * N), *inj = f32(M * HC), *xn = f32(M * D);
     std::mt19937 random(20261207);
@@ -115,11 +118,14 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
         q.memcpy(wd, host_down.data(), host_down.size() * sizeof(uint16_t));
         q.memcpy(wi, host_inject.data(), host_inject.size() * sizeof(uint16_t));
         q.memcpy(wn, host_norm.data(), host_norm.size() * sizeof(float));
+        // A Q8 down-only pack may lack a lossless Q6 up representation.
+        const bool paired = gguf && pack_hc_up_q6(host_up.data(), hc_up_elements, host_q6.data());
+        if (paired) q.memcpy(q6, host_q6.data(), host_q6.size());
         q.memcpy(packed, host_packed.data(), host_packed.size());
         q.wait_and_throw();
         if (bank == 0) std::fprintf(stderr, "%s: first weight bank uploaded to device\n", name);
         for (int n = 1; n <= M; ++n) for (bool apply : {false, true}) for (bool quant : {false, true}) {
-            for (int mode = 0; mode < 3; ++mode) {
+            for (int mode = 0; mode < (paired ? 4 : 3); ++mode) {
                 float* output = mode ? got : ref;
                 auto* q8 = mode ? got_q8 : ref_q8;
                 q.memset(output, mode ? 0x3c : 0x38, n * row_words * sizeof(float));
@@ -129,7 +135,7 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
                     auto& a = args[t];
                     a.R = R + t * D; a.apply = apply; a.bo_prev = bo + t * N; a.inj_prev = inj + t * HC;
                     a.w_norm = wn; a.w_down = wd; a.w_up = wu; a.w_inject = wi; a.eps = 1.e-6f;
-                    if (mode == 2) {
+                    if (mode >= 2) {
                         // Verification uses consecutive tokens in each output plane.
                         a.lo = output + t * LR;
                         a.rs = output + n * LR + t * HC;
@@ -143,9 +149,13 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
                     a.q8_mixed = quant ? q8 + t * qbytes : nullptr;
                 }
                 const bool produced = fused_gr_read_multi_packed(args, n, xn, &q, nullptr, 0,
-                    mode && !gguf ? packed : nullptr, mode && gguf ? packed : nullptr, mode && !gguf, mode && gguf);
-                if (produced != quant) throw std::runtime_error("unexpected HC output format");
-                if (mode == 2) {
+                    mode == 3 ? q6 : (mode && !gguf ? packed : nullptr), mode && gguf ? packed : nullptr,
+                    mode == 3 || (mode && !gguf), mode && gguf);
+                if (produced != quant) {
+                    std::fprintf(stderr, "%s format mismatch %s rows=%d apply=%d quant=%d layout=%d\n", name, p.c_str(), n, apply, quant, mode);
+                    return 1;
+                }
+                if (mode >= 2) {
                     for (int t = 0; t < n; ++t) {
                         float* dst = host_got.data() + t * row_words;
                         const auto& a = args[t];

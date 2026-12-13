@@ -10,6 +10,7 @@
 #include "strata/kernels/dflash2.hpp"
 
 #include <algorithm>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,17 +31,39 @@ int main(int argc, char** argv) {
     Dflash2Drafter d;
     std::string err;
     if (!d.load(argv[1], 0, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    const int HR = 4096, RB = 2560 / 32 * 34;
+    const int width = d.n_embd(), HR = 4096, RB = width / 32 * 34;
     std::vector<uint8_t> hw((size_t) HR * RB);
     for (auto& b : hw) b = (uint8_t) (rs = rs * 1664525u + 1013904223u, rs >> 12);
-    for (size_t r = 0; r < (size_t) HR * (2560 / 32); ++r) { hw[r * 34] = 0x00; hw[r * 34 + 1] = 0x1c; }   // finite scales
+    for (size_t r = 0; r < (size_t) HR * (width / 32); ++r) { hw[r * 34] = 0x00; hw[r * 34 + 1] = 0x1c; }   // finite scales
     uint8_t* head = sycl::malloc_device<uint8_t>(hw.size(), *q);
     q->memcpy(head, hw.data(), hw.size()).wait();
-    auto embed = [](const int32_t*, int n, float* out, sycl::queue* s) { s->memset(out, 0, (size_t) n * 2560 * 4); };
+    auto embed = [width](const int32_t*, int n, float* out, sycl::queue* s) { s->memset(out, 0, (size_t) n * width * 4); };
     if (!d.bind_raw(embed, head, 8, HR, {}, err)) { std::fprintf(stderr, "bind: %s\n", err.c_str()); return 1; }
-    const int TAPN = 5 * 2560, CH = 64;
+    const int TAPN = int(d.tap_layers().size()) * width, CH = 271;
     float* taps = sycl::malloc_device<float>((size_t) CH * TAPN, *q);
     std::vector<float> ht((size_t) CH * TAPN);
+    // Cross a ring wrap with two 128-row tiles and a short final tile.
+    // Independent eight-row updates use the decode graph's original arithmetic.
+    if (width == 2048) {
+        constexpr int64_t start = Dflash2Drafter::kRing - 89;
+        for (auto& v : ht) v = frand() * 2.f;
+        q->memcpy(taps, ht.data(), ht.size() * sizeof(float)).wait();
+        std::vector<float> expected, actual;
+        std::vector<int64_t> tags, tiled_tags;
+        for (int i = 0; i < CH; i += 8) {
+            if (!d.context(taps + size_t(i) * TAPN, std::min(8, CH - i), start + i, err)) return 1;
+        }
+        // Capture the single-slot projection path after the reference
+        // updates. The prompt and subsequent log rebuilds must still agree.
+        d.configure_qwen4(true, false);
+        if (!d.prepare(taps, err)) { std::fprintf(stderr, "prepare: %s\n", err.c_str()); return 1; }
+        if (!d.debug_ring(expected, tags, err) || !d.context(taps, CH, start, err) ||
+            !d.debug_ring(actual, tiled_tags, err)) return 1;
+        check(tags == tiled_tags, "prompt tile tags match eight-row updates across ring wrap");
+        check(actual.size() == expected.size() &&
+              std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)) == 0,
+              "prompt tile K/V match eight-row updates bitwise");
+    }
     auto feed = [&](const std::vector<int32_t>& ids, int64_t p0, int64_t p1) {
         for (int64_t p = p0; p < p1; p += CH) {
             const int m = (int) std::min<int64_t>(CH, p1 - p);
@@ -63,16 +86,16 @@ int main(int argc, char** argv) {
     std::vector<int64_t> tgA, tgB, tgC;
     if (!d.debug_ring(kvA, tgA, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     feed(big, 3000, 3200);   // a longer turn: positions 3000..3199 take the slots of 936..1135
-    const size_t per = (size_t) Dflash2Drafter::kRing * 8 * 128;
+    const size_t per = (size_t) Dflash2Drafter::kRing * d.kv_heads() * 128;
     auto compare = [&](const std::vector<float>& kv, const std::vector<int64_t>& tg, int64_t lo, int64_t hi, const char* what) {
         int64_t bad_tag = 0, bad_kv = 0;
         for (int64_t p = lo; p < hi; ++p) {
             const int s = (int) (p % Dflash2Drafter::kRing);
             if ((tg[(size_t) s] & 0xffffffffll) != p) { ++bad_tag; continue; }
             bool differs = false;
-            for (int l = 0; l < 5 && !differs; ++l)
+            for (int l = 0; l < d.layers() && !differs; ++l)
                 for (int kvsel = 0; kvsel < 2 && !differs; ++kvsel)
-                    for (int h = 0; h < 8 && !differs; ++h) {
+                    for (int h = 0; h < d.kv_heads() && !differs; ++h) {
                         const size_t off = ((size_t) l * 2 + kvsel) * per + ((size_t) h * Dflash2Drafter::kRing + s) * 128;
                         if (std::memcmp(&kv[off], &kvA[off], 128 * 4) != 0) differs = true;
                     }
@@ -111,5 +134,7 @@ int main(int argc, char** argv) {
     d.begin_request(edit.data(), 2830, 2800, &cold);
     check(cold || d.last_missing > 0, "an edited conversation: the drafter reports it has no log of the window (cold)");
     std::printf("%s\n", g_fail ? "SOME CHECKS FAILED" : "ALL RING CHECKS PASSED");
+    sycl::free(taps, *q);
+    sycl::free(head, *q);
     return g_fail ? 1 : 0;
 }

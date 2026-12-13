@@ -1781,7 +1781,7 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
     auto &sq =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[G][HD]>(
             sycl::ext::oneapi::this_work_item::get_work_group<
-                3>()); // 12 KB: this KV head's query heads
+                3>()); // this KV head's query heads
     auto &sp =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[G][CHUNK]>(
             sycl::ext::oneapi::this_work_item::get_work_group<
@@ -1805,9 +1805,19 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
+    if constexpr (G == WARPS) {
+        // Each subgroup loads one query head. Transpose its 32 vectors
+        // in local memory so adjacent lanes read adjacent banks in QK.
+        static_assert(HD == 32 * 8);
+        sycl::float8 query;
+        __builtin_memcpy(&query, q + (kvh * G) * HD + t * 8, sizeof(query));
 #pragma unroll
-    for (int i = t; i < G * HD; i += THREADS)
-        sq[i / HD][i % HD] = q[(size_t)(kvh * G) * HD + i];
+        for (int j = 0; j < 8; ++j) sq[warp][j * 32 + lane] = query[j];
+    } else {
+#pragma unroll
+        for (int i = t; i < G * HD; i += THREADS)
+            sq[i / HD][i % HD] = q[(size_t)(kvh * G) * HD + i];
+    }
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -1819,12 +1829,7 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
         }
         srow[t] = r;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
+    item_ct1.barrier(sycl::access::fence_space::local_space);
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
     for (int c = warp; c < CHUNK; c += WARPS) {
         if (c >= n_here || srow[c] < 0) {
@@ -1835,10 +1840,15 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
         private_load8_vector_codes(p, false, srow[c], lane * 8, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
-            const sycl::float4 qa =
-                *reinterpret_cast<const sycl::float4 *>(&sq[h][lane * 8]);
-            const sycl::float4 qb =
-                *reinterpret_cast<const sycl::float4 *>(&sq[h][lane * 8 + 4]);
+            sycl::float4 qa, qb;
+            if constexpr (G == WARPS) {
+                const auto* src = &sq[h][lane];
+                qa = sycl::float4{src[0], src[32], src[64], src[96]};
+                qb = sycl::float4{src[128], src[160], src[192], src[224]};
+            } else {
+                qa = *reinterpret_cast<const sycl::float4*>(&sq[h][lane * 8]);
+                qb = *reinterpret_cast<const sycl::float4*>(&sq[h][lane * 8 + 4]);
+            }
             float s = k8[0] * qa.x() + k8[1] * qa.y() + k8[2] * qa.z() +
                       k8[3] * qa.w() + k8[4] * qb.x() + k8[5] * qb.y() +
                       k8[6] * qb.z() + k8[7] * qb.w();
@@ -1846,12 +1856,7 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
             if (lane == 0) sp[h][c] = s * scale;
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
+    item_ct1.barrier(sycl::access::fence_space::local_space);
     // per-head chunk max and exp-sum: warp w handles heads w and w+8.
     for (int h = warp; h < G; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
@@ -1867,24 +1872,22 @@ chunk_vector_codes_kernel(const float *__restrict__ q, QsaAttnPools p,
         const float l = lane0_sum(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
-    item_ct1.barrier();
-    // values: thread t owns dimension t for all 12 heads.
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    // Thread t owns dimension t for all query heads.
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     for (int c0 = 0; c0 < n_here; c0 += 8) {
-        long long rows[8]; bool full = c0 + 8 <= n_here;
+        // The entire chunk is initialized. Missing pages and the tail
+        // both have row -1, so a single sign test covers all eight rows.
+        static_assert(CHUNK % 8 == 0);
+        long long rows[8], combined = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            rows[j] = c0 + j < n_here ? srow[c0 + j] : -1;
-            full = full && rows[j] >= 0;
+            rows[j] = srow[c0 + j];
+            combined |= rows[j];
         }
-        if (full) {
+        if (combined >= 0) {
             float values[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {

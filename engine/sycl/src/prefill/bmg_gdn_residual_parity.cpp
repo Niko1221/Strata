@@ -74,7 +74,7 @@ bool compare(sycl::queue& q, int rows, bool with_low, bool timing) {
             sycl::free(ptr, q);
     return ok;
 }
-bool routed(sycl::queue& q, int rows, bool low) {
+bool routed(sycl::queue& q, int rows, bool low, bool compact) {
     constexpr int N = 2048, K = 8, HC = 4;
     const int stride = HC * N + 16;
     const size_t images = size_t(rows) * stride, elements = size_t(rows) * N;
@@ -89,6 +89,15 @@ bool routed(sycl::queue& q, int rows, bool low) {
     fill(q,dm,elements*K,19); fill(q,w,rows*K,7); fill(q,sh,elements,5);
     fill(q,g,rows,2); fill(q,norm,N*HC,3); fill(q,inj,rows*HC,11);
     q.parallel_for(sycl::range<1>(rows*K),[=](sycl::id<1> i){slots[i]=int(rows*K-1-i[0]);});
+    sycl::half* packed = nullptr;
+    if (compact) {
+        packed = sycl::malloc_device<sycl::half>(elements*K, q);
+        // Compare both mix kernels with FP32 on identical rounded inputs.
+        q.parallel_for(sycl::range<1>(elements*K), [=](sycl::id<1> i) {
+            packed[i] = sycl::half(dm[i]);
+            dm[i] = float(packed[i]);
+        });
+    }
     strata::prefill::moe_combine(dm,slots,w,sh,g,bo,rows,&q);
     using namespace strata::prefill::bmg_gdn_residual;
     WriteNorm dst[2]{};
@@ -100,7 +109,18 @@ bool routed(sycl::queue& q, int rows, bool low) {
         if (low) q.fill(d.lo,uint16_t{0xbaba},images);
     }
     write_norm<N>(q,dst[0].residual,bo,inj,HC,norm,1e-6f,dst[0].scale,dst[0].hi,dst[0].lo,rows,stride);
-    bool ok = combine_write_norm(q,dm,slots,w,sh,g,rows,dst[1]);
+    bool ok = true;
+    if (compact) {
+        auto* plain = sycl::malloc_device<float>(elements, q);
+        combine_half(q, packed, slots, w, sh, g, plain, rows);
+        ok = identical(q, plain, bo, elements);
+        ok &= combine_write_norm(q, packed, slots, w, sh, g, rows, dst[1]);
+        q.wait_and_throw();
+        sycl::free(plain, q);
+        sycl::free(packed, q);
+    } else {
+        ok = combine_write_norm(q, dm, slots, w, sh, g, rows, dst[1]);
+    }
     ok &= identical(q,dst[0].residual,dst[1].residual,elements*HC) &&
           identical(q,dst[0].scale,dst[1].scale,rows*HC) &&
           identical(q,dst[0].hi,dst[1].hi,images) &&
@@ -119,7 +139,8 @@ int main(int argc, char** argv) {
     if (!strata::prefill::use_bmg_gdn_tiles(q, 8192))
         return 77;
     if constexpr (strata::core::kCompiledGeometry.n_embd == 2048 && strata::core::kCompiledGeometry.hc == 4)
-        if (!routed(q,31,false) || !routed(q,129,true)) return 1;
+        for (bool compact : {false, true})
+            if (!routed(q, 31, false, compact) || !routed(q, 129, true, compact)) return 1;
     const bool timing = argc == 2 && std::string_view(argv[1]) == "--timing";
     for (int rows : {511, 512, 1024, 1025, 8192}) {
         if (!compare(q, rows, false, timing))

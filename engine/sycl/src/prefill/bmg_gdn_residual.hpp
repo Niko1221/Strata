@@ -98,23 +98,38 @@ inline void write_norm(sycl::queue& q, float* r, const float* bo, const float* i
     });
 }
 
-inline sycl::float4 routed_mix4(const float* dm, const int32_t* slots, const float* weights,
+template <class Row>
+inline sycl::float4 routed_mix4(const Row* dm, const int32_t* slots, const float* weights,
                                 const float* shared, const float* gate, size_t token, int column) {
     constexpr int Width = 2048, TopK = 8;
     sycl::float4 mix(0.f);
 #pragma unroll
     for (int rank = 0; rank < TopK; ++rank) {
         const size_t r = slots[token * TopK + rank];
-        const auto x = *reinterpret_cast<const sycl::float4*>(dm + r * Width + column);
+        const auto values = *reinterpret_cast<const sycl::vec<Row, 4>*>(dm + r * Width + column);
+        const sycl::float4 x = values.template convert<float>();
         mix = sycl::fma(sycl::float4(weights[token * TopK + rank]), x, mix);
     }
     const auto sh = *reinterpret_cast<const sycl::float4*>(shared + token * Width + column);
     return sycl::fma(sh, sycl::float4(1.f / (1.f + sycl::native::exp(-gate[token]))), mix);
 }
 
+// At a PLE or final-layer boundary there may be no following normalization.
+// Widen compact results before weighting, with the same route order as the fused path.
+inline void combine_half(sycl::queue& q, const sycl::half* dm, const int32_t* slot, const float* routing_weight,
+                         const float* shared, const float* gate, float* out, int64_t rows) {
+    constexpr int columns = 2048 / 4;
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::range<1>(size_t(rows) * columns), [=](sycl::id<1> id) {
+            const auto mix = routed_mix4(dm, slot, routing_weight, shared, gate, id[0] / columns, int(id[0] % columns) * 4);
+            reinterpret_cast<sycl::float4*>(out)[id[0]] = mix;
+        });
+}
+
 // One work-group combines the eight routed rows for a token. Keep the
 // combined row in local memory for the four residual streams.
-inline bool combine_write_norm(sycl::queue& q, const float* dm, const int32_t* slot,
+template <class Row>
+inline bool combine_write_norm(sycl::queue& q, const Row* dm, const int32_t* slot,
                                const float* routing_weight, const float* shared, const float* gate,
                                int64_t rows, const WriteNorm& out) {
     constexpr int N = 2048, Threads = HC * NormThreads;

@@ -1162,9 +1162,8 @@ namespace {
 // hit kernel's.
 constexpr int GU_CHUNKS = (H / 32 + 31) / 32;   // 3: chunks of a gate/up row per lane (80 chunks / 32 lanes)
 constexpr int GMAX = 8;                          // entries per group (tokens routed to one expert in a window)
-// a group holds one entry per token of the window routed to its expert, and the kernels below keep at
-// most GMAX of them (`min(..., GMAX)`): a longer window would drop entries without a word.
-static_assert(GMAX >= kVerifyMaxT, "a verify window's group can exceed GMAX entries");
+// Like the CUDA wide path, split a longer group into independent passes
+// over at most eight entries. Each pass keeps the existing SLM footprint.
 constexpr int GU_ROWS = 32;                      // gate/up rows per block: 4 per warp
 constexpr int D_ROWS = 64;                       // down rows per block: 8 per warp
 
@@ -1211,7 +1210,9 @@ auto &xs_q =
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int g = item_ct1.get_group(1);
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g], ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+    const int e0 = grp_start[g] + item_ct1.get_group(0) * GMAX;
+    const int ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+    if (ne <= 0) return;
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * (H / 32); i += item_ct1.get_local_range(2)) {
         const int k = i / (H / 32), c = i - k * (H / 32);
@@ -1276,7 +1277,9 @@ auto &hs_q =
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int g = item_ct1.get_group(1);
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g], ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+    const int e0 = grp_start[g] + item_ct1.get_group(0) * GMAX;
+    const int ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+    if (ne <= 0) return;
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * (FF / 32); i += item_ct1.get_local_range(2)) {
         const int k = i / (FF / 32), c = i - k * (FF / 32);
@@ -1364,7 +1367,9 @@ __dpct_inline__ void gu_grouped_t_kernel(
                                                                  // bits, hx)
     const int g = item_ct1.get_group(1);
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g], ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+    const int e0 = grp_start[g] + item_ct1.get_group(0) * GMAX;
+    const int ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+    if (ne <= 0) return;
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * NC; i += item_ct1.get_local_range(2)) {
         const int k = i / NC, c = i - k * NC;
@@ -1444,7 +1449,9 @@ __dpct_inline__ void down_grouped_t_kernel(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int g = item_ct1.get_group(1);
     if (g >= *n_groups) return;
-    const int e0 = grp_start[g], ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+    const int e0 = grp_start[g] + item_ct1.get_group(0) * GMAX;
+    const int ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+    if (ne <= 0) return;
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     for (int i = t; i < ne * NC; i += item_ct1.get_local_range(2)) {
         const int k = i / NC, c = i - k * NC;
@@ -1579,9 +1586,11 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
     check("moe_group_resident", stream);
 }
 
-void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
-                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
-                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream) {
+static void moe_grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                                int64_t cap_groups, int64_t cap_entries, const uint8_t* x_q8_0,
+                                const float* x_scales, void* scratch, float* out, void* stream, int max_group) {
+    const unsigned passes = (max_group + GMAX - 1) / GMAX;
     if (cap_groups <= 0 || cap_entries <= 0) return;
     dpct::queue_ptr cs = strata::q_of(stream);
     const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
@@ -1592,7 +1601,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
     const bool fast = new_grouped(x_q8_0, scratch);
     {
         const dpct::dim3 grid((unsigned)(2 * FF / GU_ROWS),
-                              (unsigned)cap_groups);
+                              (unsigned)cap_groups, passes);
         if (fast)
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -1677,7 +1686,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
         else quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FF, stream);
     }
     {
-        const dpct::dim3 grid((unsigned)(H / D_ROWS), (unsigned)cap_groups);
+        const dpct::dim3 grid((unsigned)(H / D_ROWS), (unsigned)cap_groups, passes);
         const float* hs = x_scales != nullptr ? h_scales : nullptr;
         if (fast)
         {
@@ -1712,6 +1721,23 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
         check("moe_grouped_s2/down", stream);
     }
 }
+
+void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream) {
+    moe_grouped_s2_impl(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                        x_q8_0, x_scales, scratch, out, stream, GMAX);
+}
+
+#if STRATA_VERIFY_MAX_T > 8
+void moe_grouped_s2_wide(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                         const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                         const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                         int max_group) {
+    moe_grouped_s2_impl(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                        x_q8_0, x_scales, scratch, out, stream, max_group);
+}
+#endif
 
 void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,
                  int64_t n_embd, void* stream) {

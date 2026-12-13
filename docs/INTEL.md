@@ -421,7 +421,7 @@ on the SYCL port they are ([Pictures](#pictures-on-an-arc)).
 
 ## Qwen4-35B-A3B GGUF on Battlemage
 
-The engine can keep the entire expert cache resident and use owned prompt buffers when both fit on a single Battlemage GPU. Explicit `--prefill-borrow` and `--no-prefill-borrow` remain available. The resident kernel groups require separate prompt buffers and a single request slot.
+The [B70 benchmark](benchmarks/2026-12-13-qwen4-gguf-b70.md) covers Control Auto and named DFlash 2 on UD-Q4_K_XL and UD-IQ4_XS, plus a direct UD-IQ4_XS engine run. The engine can keep the entire expert cache resident and use owned prompt buffers when both fit on a single Battlemage GPU. Explicit `--prefill-borrow` and `--no-prefill-borrow` remain available. The resident kernel groups require separate prompt buffers and a single request slot.
 
 | Setting | Effect |
 |---|---|
@@ -432,15 +432,71 @@ The engine can keep the entire expert cache resident and use owned prompt buffer
 | `STRATA_SYCL_QWEN4_HC=0` | Disable the resident HC kernels. |
 | `STRATA_SYCL_QWEN4_HC_PACK=0` | Skip resident HC weight packing. |
 | `STRATA_SYCL_QWEN4_QSA=0` | Disable resident QSA indexer, selection and attention variants. |
+| `STRATA_PROMPT_ATTN_ESIMD=2` | Opt in to INT8 QSA with fused query preparation and gating on Battlemage Qwen4 AOT builds. For chunks of at least 128 rows, pack the KV pages through 4,096 context tokens when scratch is available, then gather the selected cells directly for longer contexts up to 262,144. Rotated, mixed and unsupported KV layouts keep their existing paths. The accumulation order can change the output. Use `1` for the original ESIMD kernel. |
 | `STRATA_SYCL_QWEN4_DENSE_GDN=0` | Disable the resident Dense/GDN kernels. |
+| `STRATA_SELECT_GEMM=2` | Use the Battlemage AOT block scorer on resident Qwen4 prompts. Reuse packed FP16 high and residual components across batches, accumulate three products per tile in FP32 and reduce the four heads before Top-K. Beyond 8,192 cells, radix selection refines the cutoff bin in registers when it fits. It preserves the full score ordering, the original tie rule and ascending cell order. Ineligible inputs use the existing GEMM or fallback scorer. This can change selected cells. Mode `1` requests oneMKL without the packed path. |
+| `STRATA_SYCL_QWEN4_GDN_C16=1` | Opt in to the 16-token GDN prompt mixer on Battlemage Qwen4 AOT builds. It overlaps convolution with recurrent state updates. The state stays in FP32 and the matrix products use split BF16 operands. |
 | `STRATA_SYCL_QWEN4_DENSE_PROMPT=1` | Opt in to resident FP16 prompt projections and 512-row numerical panels. This can change the output. For UD-Q4_K_XL, the first prompt adds a 2,680 MiB projection cache when enough VRAM is available. |
+| `STRATA_SYCL_QWEN4_DENSE_PROMPT=2` | Use the same FP16 cache when it fits (2,680 MiB on UD-Q4_K_M) and submit a full prefill chunk to oneMKL. This can change the output. |
+| `STRATA_SYCL_QWEN4_DENSE_PROMPT=3` | Extend mode 2 with paired BF16 projections on eligible chunks of at least 512 rows. GDN computes alpha and beta together on Battlemage AOT builds. The HC down and injection projections share a oneMKL product when the dequantization buffer can hold both matrices. The new reductions can change the output. |
+| `STRATA_SYCL_QWEN4_DENSE_PROMPT=4` | Extend mode 3 by reusing the normalized BF16 HC input for the upmix on eligible sycl-tla builds. This adds BF16 rounding to the residual mix. FP32 consumers and upmix checks retain the original mix. The HC down and injection projections read aligned weights directly for 2,048–2,688 rows or up to four 4,096-row panels with at most 31 unused rows in the last panel. The smaller reduction uses two FP32 partial sums and reuses the GEMM scratch buffer. Other sizes keep the mode 3 projection. |
 | `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=1` | Opt in to grouped expert prefill on eligible Battlemage source builds with sycl-tla. This can change the output. |
+| `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=2` | Opt in to ESIMD grouped GGUF prefill on single-device Battlemage Qwen4 AOT builds. Requires all experts resident. With `--kv-grow`, later growth can evict experts and disable grouping. If the full KV fits, set `STRATA_KV_GROW_INIT` to the desired context capacity, including generation, and verify expert residency. Supports IQ4_XS gate/up with Q4_K or Q5_K down, and Q4_K or Q5_K gate/up with Q5_K or Q6_K down. It reads the original expert cache, unpacks weights to FP16 in registers and accumulates in FP32. This can change the output relative to automatic INT8/FP16 selection. |
+| `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=3` | Use the same resident ESIMD products as mode 2 and store the down projection in FP16 before combining the selected experts. Accumulation and routing weights stay in FP32. Values outside the finite FP16 range are clipped. This reduces intermediate traffic and can change the output. |
+
+On a fully resident single-device Qwen4 GGUF pack, `STRATA_PREFILL_RING=8` requests routed-only staging. With ESIMD device experts (mode 2 or 3) and owned prefill buffers, the embedding uses the later output buffer and the HC gates reuse the attention and expert scratch region. Pair this with `STRATA_PREFILL_MMQ=0` to avoid extra INT8 staging slots. Check expert residency and the FP16 prompt projection cache after changing chunk or KV capacity. Reducing the ring can slow a workload that streams non-resident experts.
 
 The Qwen4 resident HC upmix uses the existing `STRATA_HC_UPMIX` setting and requires a source build with sycl-tla. It uses the same Battlemage eligibility on G21 and G31. `STRATA_GDN_XE` retains its upstream default. Batch commit is automatic on qualifying Qwen4 SYCL sessions. `STRATA_COMMIT_BATCH=0` selects per-layer commit.
 
 Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
 
 On qualifying Battlemage GGUF builds, Control's named DFlash 2 launch uses linear verification with a six-row window. Explicit draft models and window sizes are preserved. Auto retains its plain plus lookup policy for Unsloth builds.
+
+Set `STRATA_SYCL_QWEN4_DF2_PROMPT=1` on Battlemage to fill the Qwen4 DFlash 2 context ring in tiles of up to 128 rows. It applies to in-order prompt updates of at least 16 rows with five taps, two KV heads and the 2,048-wide pack. It reuses the ring rebuild scratch and keeps the eight-row decode graph. Leaving it unset keeps the original prompt path.
+
+Two more controls apply to the causal Qwen4 DFlash 2 pack on a single
+Battlemage device with resident experts and one request at a time.
+
+- `STRATA_SYCL_QWEN4_DF2_WINDOW` limits the history read by the **drafter**.
+  Values from 64 to the pack window are valid. A smaller window reduces prompt
+  work and can lower acceptance. The target keeps its full attention history.
+- `STRATA_SYCL_QWEN4_DF2_TREE_CUT` sets the minimum joint path probability
+  for including an alternative token in a proposal tree. The range is 0 to 1.
+  Unset keeps linear verification. The tree requires a BF16 selector, INT8
+  device KV, a six- or eight-row verifier, greedy sampling with no penalties,
+  and no split, suffix, or lookup-chain drafting. The target verifies the tree
+  in one pass and commits only the matching path. The tree threshold replaces
+  the linear draft confidence threshold on eligible windows.
+
+For example, set the window to 256 and the threshold to 0.225 with
+`--spec 8 --mtp-max-t 8 --suffix-draft 0`. Compare both draft counts and
+generated tokens on representative prompts when choosing these values.
+
+For a prompt with resident K-quant experts, `STRATA_SYCL_EXPERT_L2_BATCH=1` lets the FP16 expansion
+path prepare two experts at a time when both scratch buffers are available. The IQ4_XS ESIMD path
+uses its own grouped projections.
+
+### Qwen4 GGUF batch settings
+
+The following controls apply to [batch serving](BATCHING.md) on one Battlemage GPU. A single request
+with `--kv-grow` uses a different allocation path. Start with the regular eight-row batch window.
+
+| Setting | Effect |
+| --- | --- |
+| `STRATA_SYCL_SHARED_KV_CELLS` | Set the shared pool size in tokens for multiple Qwen4 GGUF slots with DFlash 2 and INT8 KV. For context limit `C` and batch size `B`, use `C` through `C × (1 + min(B, 8))` cells. Disable KV growth and streaming first. |
+| `STRATA_SYCL_SHARED_KV_RESIDENT=0` | Turn off resident shared KV mode within the shared pool. Wider verification windows and dynamic drafting require resident mode. |
+| `STRATA_SYCL_SHARED_KV_PARK_OVERWRITE=1` | Skip clearing snapshot buffers that the shared KV copy will overwrite. |
+| `STRATA_SYCL_BATCH_VERIFY_ROWS` | Set the regular verification budget to 8, 12 or 16 rows, up to the compiled window limit. |
+| `STRATA_SYCL_BATCH_DYNAMIC_DRAFT=1` | Adjust draft lengths to the active slots in a resident DFlash 2 batch. |
+| `STRATA_SYCL_BATCH_DF2_HEAD=1` | Group the draft heads of two or more eligible slots with dynamic drafting. |
+| `STRATA_SYCL_BATCH_DF2_BLOCK=1` | Group draft blocks when the draft heads run together. |
+| `STRATA_SYCL_BATCH_GRAPH_CACHE_FULL=1` | Allow all verification layouts for two slots with dynamic drafting and at least 1 GiB free. |
+| `STRATA_SYCL_BATCH_SUFFIX=1` | Use suffix matches with dynamic drafting when `--suffix-draft` is positive. |
+| `STRATA_SYCL_BATCH_LOOKUP_ROWS` | Allow 12 or 16 rows for long suffix matches that skip drafting. Choose a supported width above the regular budget. Zero disables the extra rows. |
+| `STRATA_SYCL_BATCH_PREFILL_CHUNK` | Cap prompt chunks at 1,024 or 2,048 tokens while other slots are active. Zero keeps the regular chunk size. |
+| `STRATA_SYCL_BATCH_KV_LEASE_TOKENS` | Allow partial reply reservations in the shared pool when a full reply would exceed capacity. Set a positive token budget. |
+| `STRATA_SYCL_BATCH_MOE_MERGE=1` | Combine eligible expert down projections with shared expert work during resident batch verification with shared KV. |
+| `STRATA_SYCL_BATCH_PROFILE=1` | Print batch timing and graph diagnostics. Leave this unset for throughput measurements. |
 
 ## Routed expert prefill on Battlemage
 

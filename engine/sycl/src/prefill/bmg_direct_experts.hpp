@@ -33,13 +33,19 @@ struct DeviceBatch {
     ExpertTile* tiles;
     int* tile_count;
     int capacity, tile_rows;
+    bool half_down;   // the ESIMD down product packs FP16 rows into the output buffer
 };
 DeviceBatch group_qwen4(sycl::queue&, const Qwen4Blobs&, size_t up_offset, size_t down_offset,
                    const int32_t* ids, const uint16_t* input, uint16_t* sorted_input,
-                   uint16_t* hidden, float* output, int32_t* slots, int tokens, void* workspace, size_t workspace_bytes, int64_t* resident_groups);
+                   uint16_t* hidden, float* output, int32_t* slots, int tokens, void* workspace, size_t workspace_bytes,
+                   int64_t* resident_groups, bool half_down = false);
 // Requested post-DPAS scale modes on supported builds (1 gate/up, 2 down, 3 both).
 void gate_qwen4_k(sycl::queue&, const DeviceBatch&, int type);
 void down_qwen4_k(sycl::queue&, const DeviceBatch&, int type);
 void gate_qwen4(sycl::queue&, const DeviceBatch&);
 void down_qwen4(sycl::queue&, const DeviceBatch&);
+
+// Native Battlemage DPAS path. The same DeviceBatch is used for both projections.
+void gate_qwen4_esimd(sycl::queue&, const DeviceBatch&, int type);
+void down_qwen4_esimd(sycl::queue&, const DeviceBatch&, int type);
 } // namespace strata::prefill::bmg_direct

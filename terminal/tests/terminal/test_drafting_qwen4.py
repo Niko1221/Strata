@@ -100,6 +100,36 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 self.assertEqual(cfg["args"].count("--spec"), 1)
                 self.assertEqual(drafting._flag_value(cfg["args"], "--spec"), expected)
 
+    def test_sycl_qwen4_dflash2_slots_require_engine_support(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current = _write_fake_gguf_exe(root / "current")
+            with current.open("ab") as out:
+                out.write(b"SYCL DFlash2 slot batching:")
+            two_slots = _write_fake_gguf_exe(root / "two-slots")
+            with two_slots.open("ab") as out:
+                out.write(b"SYCL DFlash2 two-slot batching:")
+            legacy = _write_fake_gguf_exe(root / "legacy")
+            for exe, slots, arch, stages, expected in (
+                (current, 2, "arc_b", 1, True),
+                (current, 3, "arc_b", 1, True),
+                (current, 4, "arc_b", 1, True),
+                (current, 8, "arc_b", 1, True),
+                (current, 9, "arc_b", 1, False),
+                (current, 2, "arc_a", 1, False),
+                (current, 2, "arc_b", 2, False),
+                (two_slots, 2, "arc_b", 1, True),
+                (two_slots, 3, "arc_b", 1, False),
+                (legacy, 2, "arc_b", 1, False),
+                (legacy, 1, "arc_b", 1, True),
+            ):
+                with self.subTest(exe=exe, slots=slots, arch=arch, stages=stages):
+                    cfg = {"arch": qwen4_family.ARCH, "drafting": "dflash2",
+                           "args": ["--native", "qwen4.gguf", "--draft-model", "qwen4.pack", "--mtp-draft-vocab", "vocab.bin"]}
+                    decision = drafting.apply(cfg, backend="sycl", archs=[arch], slots=slots, engine=exe, stages=stages)
+                    self.assertEqual(decision.drafter == "dflash2", expected)
+                    self.assertEqual("--draft" in cfg["args"], expected)
+
     def test_offered_only_on_nvidia_sm75_plus_with_capable_engine(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

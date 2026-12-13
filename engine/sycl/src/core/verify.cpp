@@ -1,4 +1,6 @@
 #define DPCT_PROFILING_ENABLED
+#include "strata/core/qwen4_tree_context.hpp"
+#include "qwen4_tree_gdn.hpp"
 #include <initializer_list>
 #include "b60_layout_state.hpp"
 #include "b60_mtp_q8_cache.hpp"
@@ -59,6 +61,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/qsa_decode_attn_multi.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "../kernels/qwen4_tree.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -90,6 +93,13 @@
 
 namespace strata::core {
 namespace {
+inline int qsa_tree_kind(const strata::kernels::QsaShapes& s, int64_t root, int max_depth) {
+    const int64_t cells = root + max_depth + 1;
+    if (cells <= s.idx_top_k + s.idx_block - 1) return 0;  // identity, no scores needed
+    return cells / s.idx_block == root / s.idx_block ? 1 : 2;
+}
+
+
 bool sycl_mirror_adapt() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_SYCL_MIRROR_ADAPT");
@@ -624,6 +634,10 @@ Verifier::~Verifier() try {
         if (e) delete (e);
     for (auto& e : exec_nr_)
         if (e) delete (e);
+    for (auto& banks : tree_graphs_)
+        for (auto& sizes : banks)
+            for (auto graph : sizes) delete graph;
+    if (cs_) tree_.release(*cs_);
     for (auto& v : seg_)
         for (auto* e : v)
             if (e) delete e;
@@ -889,7 +903,8 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     max_t_ = max_t;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
-    if (max_t < 2 || max_t > strata::kernels::kVerifyMaxT || max_t > strata::kernels::cpu::MAXT) {
+    if (max_t < 2 || max_t > strata::kernels::kVerifyMaxT ||
+        (max_t > strata::kernels::cpu::MAXT && (!ss.shared_kv || !qwen4_bmg::resident()))) {
         err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyMaxT) + " tokens";
         return false;
     }
@@ -1334,6 +1349,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                shared_expert_native_bf16_enabled();
     };
     const bool merge_down_env = qwen4_shared_packed_;
+    static const bool batch_moe_merge = env_on("STRATA_SYCL_BATCH_MOE_MERGE");
+    const bool merge_batch_down = batch_rec_ && batch_moe_merge && ss.shared_kv && qwen4_bmg::resident();
+    int merged_batch_layers = 0;
     Qwen4SharedDown merged_down[2]{};
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
@@ -1351,6 +1369,21 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
+    // The resident K/V pool gives every proposed row a unique speculative cell.
+    // Logical RoPE/selection positions in step_ can repeat for siblings.
+    if (tree_.active()) {
+        const int64_t blocks = (T + s.idx_block - 1) / s.idx_block + 1;
+        const int64_t required = T * ID + TS + 1 + T + blocks * ID;
+        if (T > 8 || cap_ < required || attn_scratch_floats_ < kStepCount + blocks || batch_rec_ || G != 1) {
+            err = "QSA tree: unsupported window or indexer scratch geometry";
+            return false;
+        }
+        const int32_t* const logical = step_;
+        int32_t* const physical = commit_;  // unused until the subsequent commit graph
+        cs->parallel_for(sycl::range<1>(T), [=](sycl::id<1> at) {
+            physical[at[0]] = logical[kStepPos] + int32_t(at[0]);
+        });
+    }
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
@@ -1468,7 +1501,18 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 PleOut po;
                 po.normalized = normalized;
                 po.result = Rt(t);
-                float* hist = batch_rec_ ? slot_ss(t).ple_hist : ss.ple.hist;   // the row's own history
+                float* hist = batch_rec_ ? slot_ss(t).ple_hist : ss.ple.hist;
+                const bool tree_row = !batch_rec_ && tree_.active();
+                if (tree_row) {
+                    hist = hist_snap_ + (size_t)t * HS;
+                    const float* live=ss.ple.hist;
+                    const float* snap=hist_snap_;
+                    const auto parents=tree_.parents_dev();
+                    cs->parallel_for(sycl::range<1>(HS),[=](sycl::id<1> id){
+                        const int parent=parents[t];
+                        hist[id[0]]=parent<0 ? live[id[0]] : snap[size_t(parent)*HS+id[0]];
+                    });
+                }
                 try {
                     if (ple_batch_kv) {
                         ple_block_projected(xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, Rt(t), hist,
@@ -1481,17 +1525,17 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
                 }
-                copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
+                if (!tree_row) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
             }
             pending = false;
         }
         const bool qwen4_hc_quantize = qwen4_bmg::hc();
         const bool fused_hc_quantize = qwen4_hc_quantize && strata::qwen4_bmg::verify(cs->get_device());
-        auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
-            strata::workload_trace::Scope gr_trace("decode.gr_read", cs, n, HC * N, g.hc_lr, HC, N, half);
+        auto gr_read_rows = [&](int half, bool apply, float* inj_prev, float* inj_out, int begin, int end) {
+            strata::workload_trace::Scope gr_trace("decode.gr_read", cs, end - begin, HC * N, g.hc_lr, HC, N, half);
             FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = tb; t < te; ++t) {
-                FusedGrArgs& a = fa[t - tb];
+            for (int t = begin; t < end; ++t) {
+                FusedGrArgs& a = fa[t - begin];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
                 a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
                 a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
@@ -1512,12 +1556,18 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const uint8_t* packed_down = qwen4_hc_down_ ?
                 qwen4_hc_down_ + (2 * l + half) * (qwen4_hc_down_q8_ ? strata::qwen4_bmg::hc_down_inject_q8_bytes
                                                                      : strata::qwen4_bmg::hc_down_inject_packed_bytes) : nullptr;
-            return fused_gr_read_multi_packed(fa, n, xn_ + (size_t) tb * HC * N, cs,
+            return fused_gr_read_multi_packed(fa, end - begin, xn_ + (size_t) begin * HC * N, cs,
                 (prof_on_ && grp == 0) ? prof_ : nullptr, (int) (l * kProfPer + (half == 0 ? 27 : 30)),
                 packed_up, packed_down, qwen4_hc_up_q6_, qwen4_hc_down_q8_);
         };
+        auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+            bool quantized = true;
+            for (int begin = tb; begin < te; begin += kFusedGrMaxT)
+                quantized &= gr_read_rows(half, apply, inj_prev, inj_out, begin, std::min(te, begin + kFusedGrMaxT));
+            return quantized;
+        };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
-        if (tap_on_ && tap_block_ && !batch_rec_ && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
@@ -1553,15 +1603,29 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 const bool paired_q8 = !prof_on_ && wqkv->native_type == 8 && wg->native_type == 8 &&
                     native_qwen4_gdn_q8_pair(wqkv->native_data, wg->native_data, xq_,
                                             qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, n, cs);
-                if (paired_q5)
+                Qwen4GdnAB ab{};
+                if (paired_q5) {
+                    if (n >= 2 && n <= 8 && HV == 32 && reinterpret_cast<uintptr_t>(xm) % 32 == 0) {
+                        ab = {xm, static_cast<const uint16_t*>(wa->data), static_cast<const uint16_t*>(wb->data),
+                              static_cast<const float*>(wdt->data), static_cast<const float*>(wsa->data),
+                              gate + size_t(tb) * HV, beta + size_t(tb) * HV};
+                    }
                     native_qwen4_gdn_q5_pair(wqkv->native_data, wg->native_data, gdn_scratch,
-                                            qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, n, cs);
-                else if (prepared_q5)
+                                            qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, n, cs, ab);
+                } else if (prepared_q5)
                     native_qwen4_gdn_q5_mmvq(wqkv->native_data, gdn_scratch, qkv + size_t(tb) * C, C, n, cs);
                 else if (!paired_q8)
                     native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
-                if (batch_rec_) {   // contiguous rows may be proposals for the same slot
+                if (tree_.active()) {
+                    if (G != 1 || tb != 0 || n > 8 || n != T || batch_rec_ || self_commit ||
+                        g.ssm_state_size != 128 || C != 8192 || HK != 16 || HV != 32 || g.ssm_d_conv != 4) {
+                        err = "tree verifier: unsupported GDN shape or recording mode";
+                        return false;
+                    }
+                    qwen_tree_gdn::conv(cs, conv, qkv, static_cast<const float*>(wc->data), hb,
+                                        tree_.parents_dev(), n, EPS);
+                } else if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -1577,9 +1641,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                       self_commit);
                 }
                 stamp(l, 3, grp);
-                gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                             (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
-                             (int) HV, n, cs);
+                if (!ab.input)
+                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                 (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+                                 (int) HV, n, cs);
                 stamp(l, 4, grp);
                 if (!paired_q5 && !paired_q8) {
                     if (prepared_q5)
@@ -1594,7 +1659,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     const char* e = std::getenv("STRATA_BATCH_GDN_GROUPS");
                     return e != nullptr && std::atoi(e) != 0;
                 }();
-                if (batch_rec_ && gdn_groups_on && te - tb <= 8) {
+                if (tree_.active()) {
+                    qwen_tree_gdn::step_shared(cs, state, hb, gate, beta, z_, static_cast<const float*>(wnm->data),
+                                                EPS, y_, xq_, tree_.parents_dev(), n);
+                    quantized_gdn_output = true;
+                } else if (batch_rec_ && gdn_groups_on && te - tb <= 8) {
                     GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -1666,13 +1735,26 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 // window's rows each - row-wise identical arithmetic (STRATA_DEC_BATCH=0: token by token)
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && !st.kv_q4;
                 if (!q8_attn) native_quantize_q8_1(xm, xq_, (int) N, n, cs);
-                if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, cs);
-                else for (int t = tb; t < te; ++t)
+                // K and Q of the indexer use the same HC row. Their destinations
+                // are separate from the K/V staging and all append scratch.
+                const bool together = qb && !prof_on_ && N == 2048 && n <= 8 && qwen4_bmg::qsa();
+                const bool paired_index = together && ID == 128 && IQ == 4 &&
+                    qwen4_indexer_pair(xm, static_cast<const uint16_t*>(wik->data), static_cast<const uint16_t*>(wiq->data),
+                                        idx_raw + tb * ID, qidx_ + tb * IQ * ID, n, cs);
+                if (qb) {
+                    if (!paired_index)
+                        bf16_gemv_fp32_mmvf_multi(xm, N, static_cast<const uint16_t*>(wik->data),
+                                                  idx_raw + tb * ID, ID, N, ID, n, cs);
+                } else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
                 auto* k_rows = kcur_ + tb * NKV * HD;
                 auto* v_rows = vcur_ + tb * NKV * HD;
-                if (!(qwen4_bmg::qsa() && wk->native_type == 8 && wv->native_type == 8 &&
+                const bool combined_qkv = together && NH == 16 && NKV == 2 && HD == 256 &&
+                    wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
+                    native_qwen4_qsa_qkv(wq->native_data, wk->native_data, wv->native_data, xq_,
+                                         qfull_ + tb * NH * 2 * HD, k_rows, v_rows, n, cs);
+                if (!combined_qkv && !(qwen4_bmg::qsa() && wk->native_type == 8 && wv->native_type == 8 &&
                       native_q8_0_packed_pair(wk->native_data, wv->native_data, xq_, k_rows, v_rows,
                                               (int)N, (int)(NKV * HD), n, cs))) {
                     native_mmvq(wk->native_type, wk->native_data, xq_, k_rows, (int)N, (int)(NKV * HD), n, cs);
@@ -1696,7 +1778,16 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
-                if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                if (tree_.active()) {
+                    if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.kv_mode != 0 || st.host.present() ||
+                        !st.k_q || !st.v_q || !st.k_scale || !st.v_scale || !st.page_table) {
+                        err = "QSA tree: requires resident page-mapped INT8 K/V";
+                        return false;
+                    }
+                    static_assert(kStepPos == 0);
+                    kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, commit_ + tb, 1,
+                                       kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, int(NKV * HD), n, s, cs, nullptr);
+                } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
@@ -1736,23 +1827,27 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kcur_ + t * NKV * HD,
                                        vcur_ + t * NKV * HD, s, cs, &st.host);
                 }
-                if (dec_batch && !g_no_batch_kv && !batch_rec_) {
-                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                    native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
-                                                    n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                    rope_scaling(), cs);
-                } else {
-                    for (int t = tb; t < te; ++t) {
-                        const QsaState& sx = slot_ss(t).qsa_states[qi];
-                        const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
-                        native_qsa_indexer_append(idx_raw + t * ID, step_ + t * kStepCount + kStepPos, 0,
-                                                  (const float*) wikn->data, EPS, ib, s, sx.max_cells,
-                                                  rope_scaling(), cs);
+                // Tree rows rebuild only their ancestral tail immediately before block scoring.
+                if (!tree_.active()) {
+                    if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
+                                                        n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                        rope_scaling(), cs);
+                    } else {
+                        for (int t = tb; t < te; ++t) {
+                            const QsaState& sx = slot_ss(t).qsa_states[qi];
+                            const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                            native_qsa_indexer_append(idx_raw + t * ID, step_ + t * kStepCount + kStepPos, 0,
+                                                      (const float*) wikn->data, EPS, ib, s, sx.max_cells,
+                                                      rope_scaling(), cs);
+                        }
                     }
                 }
                 stamp(l, 9, grp);
-                native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
-                            n, cs);
+                if (!combined_qkv)
+                    native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD,
+                                (int) N, (int) (NH * 2 * HD), n, cs);
                 if (qb) {
                     if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                         native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -1777,8 +1872,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     norm_rope(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH);
                     }
                     if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
-                                              N, IQ * ID, n, cs);
+                    if (!paired_index)
+                        bf16_gemv_fp32_mmvf_multi(xm, N, static_cast<const uint16_t*>(wiq->data),
+                                                  qidx_ + tb * IQ * ID, IQ * ID, N, IQ * ID, n, cs);
                     norm_rope(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ);
                 } else {
                 for (int t = tb; t < te; ++t) {
@@ -1821,7 +1917,92 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }();
                 bool rows_ok = batch_rec_ && attn_rows && te - tb <= kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
-                if (rows_ok) {
+                if (tree_.active()) {
+                    // Reuse each selection row until its scores are ready. Each row gets its own raw
+                    // indexer keys in logical order, its own tail and its own last-block-position word.
+                    // Compute provisional pooled blocks for each ancestry without writing the live prefix.
+                    auto* const scratch = sel_;
+                    const int cap = int(cap_), dim = int(ID), tail_words = int(TS);
+                    const int32_t* const logical = step_;
+                    const int32_t* const parents = tree_.parents_dev();
+                    const float* const initial_tail = tail_snap_ + size_t(qi) * TS;
+                    const int kind = qsa_tree_kind(s, tree_.position(), tree_.max_depth(T));
+                    if (kind == 2) {
+                        const int row_words = T * dim + tail_words + 1 + T;
+                        const int block = int(s.idx_block);
+                        const int local_blocks = (T + block - 1) / block + 1;
+                        auto* const local_steps = reinterpret_cast<int32_t*>(attn_scratch_);
+                        auto* const local_scores = attn_scratch_ + n * kStepCount;
+                        cs->parallel_for(sycl::range<2>(n, row_words), [=](sycl::id<2> at) {
+                            const int flat = tb + int(at[0]), j = int(at[1]);
+                            auto* const storage = reinterpret_cast<float*>(scratch + size_t(flat) * cap);
+                            if (j < kStepCount) {
+                                const int base_block = logical[kStepPos] / block;
+                                int v = logical[flat * kStepCount + j];
+                                if (j == kStepNBid) v -= base_block;
+                                if (j == kStepNKv || j == kStepPos) v -= base_block * block;
+                                local_steps[(flat - tb) * kStepCount + j] = v;
+                            }
+                            if (j < T * dim) {
+                                const int depth = j / dim;
+                                const int wanted = logical[kStepPos] + depth;
+                                if (wanted > logical[flat * kStepCount + kStepPos]) return;
+                                int ancestor = flat;
+                                while (logical[ancestor * kStepCount + kStepPos] > wanted)
+                                    ancestor = parents[ancestor];
+                                storage[j] = idx_raw[size_t(ancestor) * dim + j % dim];
+                            } else if (j < T * dim + tail_words) {
+                                storage[j] = initial_tail[j - T * dim];
+                            } else if (j > T * dim + tail_words) {
+                                const int depth = j - (T * dim + tail_words + 1);
+                                reinterpret_cast<int32_t*>(storage)[j] =
+                                    depth <= logical[flat * kStepCount + kStepPos] - logical[kStepPos] ? logical[kStepPos] + depth : -1;
+                            }
+                        });
+                        qwen4_tree_pools(reinterpret_cast<float*>(sel_ + size_t(tb) * cap), cap, T, n, tail_words, row_words, step_, st.idx_dead,
+                                         (const float*)wikn->data, EPS, st.max_cells, rope_scaling(), cs);
+                        qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + size_t(tb) * IQ * ID, step_ + tb * kStepCount, n, max_blocks_, s,
+                                         scores_ + size_t(tb) * max_blocks_, cs);
+                        QsaScoreRows overlay{};
+                        overlay.n = n;
+                        for (int t = 0; t < n; ++t) {
+                            overlay.pooled[t] = reinterpret_cast<float*>(sel_ + size_t(tb + t) * cap) + row_words;
+                            overlay.dead[t] = st.idx_dead;
+                        }
+                        qsa_block_scores_rows(overlay, qidx_ + size_t(tb) * IQ * ID, local_steps, n, local_blocks, s, local_scores, cs);
+                        float* const all_scores = scores_ + size_t(tb) * max_blocks_;
+                        const int score_stride = int(max_blocks_);
+                        cs->parallel_for(sycl::range<2>(n, local_blocks), [=](sycl::id<2> at) {
+                            int t = int(at[0]), b = int(at[1]);
+                            if (b <= local_steps[t * kStepCount + kStepNBid]) {
+                                int global_b = logical[kStepPos] / block + b;
+                                all_scores[size_t(t) * score_stride + global_b] = local_scores[t * local_blocks + b];
+                            }
+                        });
+                    } else if (kind == 1) {
+                        // All rows see the identical complete-block prefix and the same dead key.
+                        qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + size_t(tb) * IQ * ID, step_ + tb * kStepCount, n, max_blocks_, s,
+                                         scores_ + size_t(tb) * max_blocks_, cs);
+                    }
+                    if (kind != 0)
+                        qsa_block_topk(scores_ + size_t(tb) * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s, sel_ + size_t(tb) * cap,
+                                       cs);
+                    cs->parallel_for(sycl::range<2>(n, cap), [=](sycl::id<2> at) {
+                        const int flat = tb + int(at[0]), at_id = int(at[1]);
+                        if (at_id >= logical[flat * kStepCount + kStepWidth]) return;
+                        auto& cell = scratch[size_t(flat) * cap + at_id];
+                        const int root = logical[kStepPos];
+                        if (kind == 0) cell = at_id;
+                        if (cell < root) return;
+                        int ancestor = flat;
+                        while (logical[ancestor * kStepCount + kStepPos] > cell)
+                            ancestor = parents[ancestor];
+                        cell = root + ancestor;
+                    });
+                    const QsaAttnPools pools = qsa_attn_pools(st);
+                    qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + size_t(tb) * cap, step_ + tb * kStepCount, cap, s,
+                                          attn_scratch_ + size_t(tb) * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                } else if (rows_ok) {
                     const int n_rows = te - tb;
                     QsaScoreRows sr;
                     QsaAttnPoolsRows pr;
@@ -1954,6 +2135,40 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             return {hits_.d_res + l * NE, hits_.cache_base, slot_off_d_, (long long)hits_.blob,
                     plan_ + size_t(grp) * (plan_i32_ + 16), (long long)max_t_ * K, m_plan_err_};
         };
+        bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
+        const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+                        *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
+        if (!wgi || !wsg || !wsu || !wsd) return false;
+        if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
+            !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
+            return false;
+        NativeSharedWeights nsw;
+        nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
+        nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
+        nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+        nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
+        // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
+        // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
+        // native_quantize_q8_1 write the same bytes)
+#if defined(STRATA_HAVE_Q4S)
+        const bool is_q4s = strata::kernels::cpu::expert_layout().native &&
+                            (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                            strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
+        qdedup = g_qdedup(cs) && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
+#else
+        qdedup = g_qdedup(cs) && !sh_fork && strata::kernels::cpu::expert_layout().native;
+#endif
+        merged_down[grp] = {};
+        const auto& shared_layout = strata::kernels::cpu::expert_layout();
+        const bool merge_shared = merge_down_env && ar_on() && !ep_on() && G == 1 && (!batch_rec_ || merge_batch_down) && !remote_opt_ && !sh_fork &&
+                    !b60_layout_requested() && !env_on("STRATA_SYCL_EXPERT_STAGE") && qdedup && shared_layout.native &&
+                    N == 2048 && K == 8 && g.n_ff == 512 && dec_batch && native_moe_combine_enabled() &&
+                    shared_expert_native_bf16_enabled() && nsw.gate_type == 8 && nsw.up_type == 8 && nsw.down_type == 8;
+        const bool merge_available = merge_shared && [&] {
+            const auto& f = shared_layout.fmt[size_t(l)];
+            return !f.had_gu && !f.had_d && qwen4_merge_down_supported(
+                native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff), cs, merge_batch_down);
+        }();
         if (route_planned && n == 1) {
             project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
                                   logits_ + tb * NE, N, NE, cs);
@@ -1961,16 +2176,30 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
             native_router_topk_supported((int) NE, (int) K)) {
             try {   // SYCL port: the fused multi-token router for 256 experts (top-10 / top-8) as well
-                if (w_sgi != nullptr)
-                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                             logits_ + tb * NE, NE, N, NE, n,
-                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                if (!sg_ready)
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
-                if (route_planned) {
-                    native_router_plan_many(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, resident_route_plan(), cs);
-                } else native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                // For a single resident window the HC read can supply both inputs.
+                // Keep the separate dispatch for an auxiliary gate override.
+                if (route_planned && merge_available && q8_ffn && !w_sgi && !batch_rec_ &&
+                    qwen4_bmg::iq4() && shared_layout.fmt[size_t(l)].gu_type == 23 &&
+                    shared_layout.fmt[size_t(l)].d_type == 12) {
+                    const Qwen4SharedRoute route{static_cast<const uint16_t*>(w_router->data), logits_ + tb * NE,
+                                                 ids_ + tb * K, w_ + tb * K};
+                    qwen4_route_shared_prepare(route, resident_route_plan(), xm,
+                        nat_xq_ + size_t(tb) * (N / 32) * 36, static_cast<const uint16_t*>(wgi->data),
+                        nsw.gate_data, nsw.up_data, nsw.down_data, sh_gate_ + size_t(tb) * g.n_ff,
+                        sh_up_ + size_t(tb) * g.n_ff, nsw.q8_1, sh_g_ + tb, n, merged_down[grp], cs);
+                }
+                if (!merged_down[grp].codes) {
+                    if (w_sgi != nullptr)
+                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                 logits_ + tb * NE, NE, N, NE, n,
+                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (!sg_ready)
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                              NE, n, cs);
+                    if (route_planned) {
+                        native_router_plan_many(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, resident_route_plan(), cs);
+                    } else native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (fuse_route && dec_batch && n > 1 && NE == 256 && K == 8 && qwen4_bmg::verify(cs->get_device())) {
             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
@@ -2032,55 +2261,29 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             if (step_hook_ && !step_hook_(l, grp)) { if (err.empty()) err = "verify: stepped serve failed"; return false; }
         }
         stamp(l, 17, grp);
-        bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         {
-            const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
-                            *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
-            if (!wgi || !wsg || !wsu || !wsd) return false;
-            if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
-                !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
-                return false;
-            NativeSharedWeights nsw;
-            nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
-            nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
-            nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-            nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
-            // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
-            // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
-            // native_quantize_q8_1 write the same bytes)
-#if defined(STRATA_HAVE_Q4S)
-            const bool is_q4s = strata::kernels::cpu::expert_layout().native &&
-                                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
-                                strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
-            qdedup = g_qdedup(cs) && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
-#else
-            qdedup = g_qdedup(cs) && !sh_fork && strata::kernels::cpu::expert_layout().native;
-#endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
-                merged_down[grp] = {};
-                const auto& layout = strata::kernels::cpu::expert_layout();
-                if (merge_down_env && ar_on() && !ep_on() && G == 1 && !batch_rec_ && !remote_opt_ && !sh_fork && !sg_ready &&
-                    !b60_layout_requested() && !env_on("STRATA_SYCL_EXPERT_STAGE") && qdedup && layout.native &&
-                    N == 2048 && K == 8 && g.n_ff == 512 && dec_batch && native_moe_combine_enabled() &&
-                    shared_expert_native_bf16_enabled() && nsw.gate_type == 8 && nsw.up_type == 8 && nsw.down_type == 8) {
-                    const auto& f = layout.fmt[size_t(l)];
-                    if (!f.had_gu && !f.had_d && qwen4_merge_down_supported(
-                            native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff), cs)) {
-                        qwen4_shared_prepare(xm, nat_xq_ + size_t(tb) * (N / 32) * 36, static_cast<const uint16_t*>(wgi->data),
-                            nsw.gate_data, nsw.up_data, nsw.down_data, sh_gate_ + size_t(tb) * g.n_ff,
-                            sh_up_ + size_t(tb) * g.n_ff, nsw.q8_1, sh_g_ + tb, n, merged_down[grp], cs);
+                if (!merged_down[grp].codes && !sg_ready && merge_available) {
+                    qwen4_shared_prepare(xm, nat_xq_ + size_t(tb) * (N / 32) * 36, static_cast<const uint16_t*>(wgi->data),
+                        nsw.gate_data, nsw.up_data, nsw.down_data, sh_gate_ + size_t(tb) * g.n_ff,
+                        sh_up_ + size_t(tb) * g.n_ff, nsw.q8_1, sh_g_ + tb, n, merged_down[grp], cs);
+                    if (merge_batch_down && merged_down[grp].codes) ++merged_batch_layers;
+                }
+                if (!merged_down[grp].codes) {
+                    for (int begin = tb; begin < te; begin += kVerifyNarrowT) {
+                        const int count = std::min(te - begin, kVerifyNarrowT);
+                        shared_expert_multi(count, mixed_ + begin * N, sh_bf16_ + begin * N, nsw,
+                            (const uint16_t*) wgi->data, sh_gate_ + (size_t) begin * g.n_ff,
+                            sh_up_ + (size_t) begin * g.n_ff, sh_g_ + begin, shared_ + begin * N, N, g.n_ff, sh_stream,
+                            qdedup ? nat_xq_ + (size_t) begin * (N / 32) * 36 : nullptr,
+                            (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
                     }
                 }
-                if (!merged_down[grp].codes)
-                    shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                        sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                        qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                        (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -2210,8 +2413,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                           nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
                 }
             } else {
-                moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
-                               hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs);
+                moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
+                                      hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);
             }
         };
         if (ar_on()) {
@@ -2221,13 +2424,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 const auto shape = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                 const bool scatter = qwen4_bmg::iq4();
                 const bool iq4 = f.gu_type == 23 && f.d_type == 12;
-                if (scatter && n >= 4 && n <= 8 && iq4 && !f.had_gu && !f.had_d &&
+                const bool have_partials = !ep_on() && !batch_rec_;
+                if (scatter && n >= (have_partials ? 2 : 4) && n <= 8 && iq4 && !f.had_gu && !f.had_d &&
                     !env_on("STRATA_GROUPED_V1") && hits_.d_res) {
                   merged_down[grp].expert_ids = ids_ + tb * K;
                   merged_down[grp].resident_slots = hits_.d_res + l * NE;
                   merged_down[grp].direct_cache = hits_.cache_base;
                   merged_down[grp].slot_offsets = slot_off_d_;
                   merged_down[grp].blob_stride = hits_.blob;
+                  if (have_partials) merged_down[grp].partials = parts_out;
                 }
                 qwen4_grouped_merge_down(shape, p_ptr, p_start, p_counts, p_dst, p_tok, n,
                     nat_xq_ + size_t(tb) * (N / 32) * 36, hit_scratch_, merged_down[grp], w_ + tb * K, bo_ + tb * N, cs);
@@ -2311,7 +2516,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         stamp(l, 24, grp);
-        if (tap_on_ && !tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        if (tap_on_ && !tap_block_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of the hc streams,
             // all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();
@@ -2345,6 +2550,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             }
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
         }
+    if (merged_batch_layers && env_on("STRATA_SYCL_BATCH_PROFILE"))
+        std::fprintf(stderr, "strata verify: shared-KV batch uses fused shared and routed expert down in %d/%lld layers\n",
+                     merged_batch_layers, (long long) (le_ - lb_));
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
@@ -2361,53 +2569,37 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
-        bool b60_head_q8=false;
-        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
-        if (mix_q8) {
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = 0; t < T; ++t) {
-                FusedGrArgs& a = fa[t];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
-                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
-                a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
-                a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
-                a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
-                a.mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)a.q8_mixed=xq_+size_t(t)*(N/32)*36;
-            }
-            b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
-        }
-        else if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = 0; t < T; ++t) {
-                FusedGrArgs& a = fa[t];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
-                a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC;
-                a.w_norm = (const float*) hn->data;
-                a.w_down = (const uint16_t*) hd->data;
-                a.w_up = (const uint16_t*) hu->data;
-                a.w_inject = nullptr;
-                a.eps = EPS;
-                a.lo = lo_ + t * g.hc_lr;
-                a.rs = rs_ + t * HC;
-                a.inject_out = head_inj_;
-                a.mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)a.q8_mixed=xq_+size_t(t)*(N/32)*36;
-            }
-            b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
-        } else if (head_mix_multi_enabled() && head_ != nullptr && head_->loaded()) {
-            // the final mixer, the window's tokens in one read (fused_gr_read_multi without the pending write: the
-            // last layer's write was done above; its sums are gr_read's)
-            if (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 || hu->kind != WeightKind::Bf16InF32) {
+        bool b60_head_q8 = false;
+        const bool native_head = head_ != nullptr && head_->loaded();
+        const bool mix_q8 = native_head && hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
+        const bool apply = !mix_q8 && fuse_head_gr;
+        if (mix_q8 || apply || (head_mix_multi_enabled() && native_head)) {
+            if (!mix_q8 && !apply && (hn->kind != WeightKind::F32 || hd->kind != WeightKind::Bf16InF32 ||
+                                     hu->kind != WeightKind::Bf16InF32)) {
                 err = "verify: the output_hc_* weights have the wrong engine forms";
                 return false;
             }
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = 0; t < T; ++t) {
-                fa[t].R = Rt(t); fa[t].R_out = Rt(t); fa[t].apply = false;
-                fa[t].w_norm = (const float*) hn->data; fa[t].w_down = (const uint16_t*) hd->data;
-                fa[t].w_up = (const uint16_t*) hu->data; fa[t].eps = EPS;
-                fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = head_mixed_ + t * N; if(b60_gr_q8_requested() && T==1)fa[t].q8_mixed=xq_+size_t(t)*(N/32)*36;
+            for (int begin = 0; begin < T; begin += kFusedGrMaxT) {
+                const int end = std::min(T, begin + kFusedGrMaxT);
+                FusedGrArgs fa[kFusedGrMaxT];
+                for (int t = begin; t < end; ++t) {
+                    FusedGrArgs& a = fa[t - begin];
+                    a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
+                    if (apply) {
+                        a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC;
+                        a.inject_out = head_inj_;
+                    }
+                    a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                    a.w_up = (const uint16_t*) hu->data;
+                    if (mix_q8) {
+                        a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
+                    }
+                    a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
+                    a.mixed = head_mixed_ + t * N;
+                    if (b60_gr_q8_requested() && T == 1) a.q8_mixed = xq_;
+                }
+                b60_head_q8 |= fused_gr_read_multi(fa, end - begin, xn_ + (size_t) begin * HC * N, cs);
             }
-            b60_head_q8=fused_gr_read_multi(fa, T, xn_, cs);
         } else {
             for (int t = 0; t < T; ++t) {
                 BlockBuffers bb = ss.block;
@@ -2691,12 +2883,17 @@ bool Verifier::ep_check(std::string& err) {
     return false;
 }
 
+dpct::experimental::command_graph_exec_ptr& Verifier::window_graph(int rows) {
+    if (!tree_.active()) return ar_off_ ? exec_nr_[rows] : exec_[rows];
+    const int mode = qsa_tree_kind(shapes_of(*g_), tree_.position(), tree_.max_depth(rows));
+    return tree_graphs_[int(ar_off_)][mode][rows];
+}
+
 bool Verifier::capture(int T, std::string &err) try {
     // stepped mode: the doorbell window as segments; the all-resident (zero-doorbell) graph has no serves and is
     // captured whole below, its one host flag raised before launch (run)
     if (g_stepped && !ar_on() && !verify_eager_on()) return capture_segments(T, err);
-    dpct::experimental::command_graph_exec_ptr &exec_t =
-        ar_off_ ? exec_nr_[T] : exec_[T];
+    auto& exec_t = window_graph(T);
     if (exec_t != nullptr) return true;
     if (verify_eager_on()) return true;   // SYCL port: no graph, run() replays the body
     if (ep_on() && ar_off_) {
@@ -2983,8 +3180,8 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
-        qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
-        const int32_t pos_t = (int32_t) (pos0 + t);
+        const int32_t pos_t = int32_t(pos0 + (tree_.active() ? tree_.depth(t) : t));
+        qsa_step_fill(h_step_ + t * kStepCount, pos_t, s);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
@@ -3072,17 +3269,28 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     SessionState& ss = *ss_;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (ss.shared_kv && !ss.shared_kv->prepare(pos0, T, *cs_, err)) return false;
     refresh_ar();
+    if (tree_.active()) {
+        tree_.upload_parents(*cs_);
+    }
     if (!capture(T, err) || !capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
-    if (!staged_) stage_inputs(T, tokens, pos0);
+    if (!staged_ || tree_.active()) stage_inputs(T, tokens, pos0);
     staged_ = false;
     const bool do_ple = ss.ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
+            if (tree_.active()) {
+                const int parent = tree_.parent(t);
+                const int grandparent = parent < 0 ? -1 : tree_.parent(parent);
+                // PLE hashes the current token and the two ancestors, oldest first.
+                prev[0] = parent < 0 ? ss.ple_prev[0] : grandparent < 0 ? ss.ple_prev[1] : tokens[grandparent];
+                prev[1] = parent < 0 ? ss.ple_prev[1] : tokens[parent];
+            }
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
@@ -3268,7 +3476,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         if (ep_on() && !verify_eager_on()) ep_q_->ext_oneapi_graph(*ep_exec_[T]);
         le = verify_eager_on()
                  ? (record_window(T, cs_, err) ? 0 : 1)   // SYCL port: eager replay of the window body
-                 : DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*(ar_off_ ? exec_nr_[T] : exec_[T])));
+                 : DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*window_graph(T)));
     }
     /*
     DPCT1009: SYCL reports errors using exceptions and does not use error
@@ -3843,12 +4051,114 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
+// Rows are parent-first, so every gather can move its elements in ascending
+// order in place. The ordinary commit then sees a contiguous accepted window.
+bool Verifier::commit_tree(int n_keep, std::string& err) {
+    std::array<int32_t, 8> path{};
+    bool nonprefix = false;
+    for (int i = 0; i < n_keep; ++i) {
+        const int row = tree_.winner(i);
+        if (row < 0 || row >= last_t_ || (i == 0 && row != 0) || (i && row <= path[i - 1]) || tree_.parent(row) != (i ? path[i - 1] : -1)) {
+            err = "verify: invalid selected path in tree commit";
+            return false;
+        }
+        path[i] = row;
+        nonprefix |= i != row;
+    }
+    if (nonprefix && tap_on_) {
+        const size_t stride = tap_layers_.size() * size_t(g_->n_embd);
+        float* taps = tap_dev_;
+        // Increasing parent-first row numbers permit an in-place gather.
+        // Each work-item owns one component and copies towards lower rows.
+        auto ready = cs_->parallel_for(sycl::range<1>(stride), [=](sycl::id<1> id) {
+            const size_t col = id[0];
+            for (int i = 0; i < n_keep; ++i)
+                if (path[i] != i) taps[size_t(i) * stride + col] = taps[size_t(path[i]) * stride + col];
+        });
+        // The DFlash context graph reads this storage from a different queue.
+        ready.wait_and_throw();
+    }
+    if (nonprefix) {
+        const int ordinal = int(ss_->gdn_ord0);
+        const int MT = max_t_, C = int(g_->ssm_conv_channels), HV = int(g_->ssm_v_heads);
+        strata::kernels::qwen_tree_gdn::compact(cs_, qkv_L_ + size_t(ordinal) * MT * C, h_L_ + size_t(ordinal) * MT * C,
+                                                gate_L_ + size_t(ordinal) * MT * HV, beta_L_ + size_t(ordinal) * MT * HV, int(ss_->gdn_alloc), MT,
+                                                path, n_keep);
+    }
+    const ModelGeometry& geom = *g_;
+    const auto sh = shapes_of(geom);
+    const int dim = int(geom.idx_key_dim), hd = int(sh.head_dim), heads = int(sh.n_head_kv);
+    const int cells_per_page = int(sh.page_size), block = int(sh.idx_block), root = int(last_pos0_);
+    const int width = max_t_, scale_width = hd / 64;
+    const auto winner = path;
+    struct Layer {
+        float *raw, *spare;
+        const float* dead;
+        const int32_t* table;
+        int8_t *keys, *values;
+        uint16_t *ks, *vs;
+    };
+    std::array<Layer, 16> all{};
+    int qi = 0, layers = 0;
+    for (int64_t layer = 0; layer < le_; ++layer) {
+        if (!is_qsa_layer(geom, layer)) continue;
+        const int qlayer = qi++;
+        if (layer < lb_) continue;
+        if (layers == int(all.size())) {
+            err = "QSA tree: too many resident layers";
+            return false;
+        }
+        const auto& st = ss_->qsa_states[qlayer];
+        all[layers++] = {idx_raw_L_ + size_t(qlayer) * width * dim,
+                         st.idx_pooled + size_t(root / block) * dim,
+                         st.idx_dead,
+                         st.page_table,
+                         st.k_q,
+                         st.v_q,
+                         st.k_scale,
+                         st.v_scale};
+    }
+    if (layers)
+        cs_->parallel_for(sycl::range<2>(layers, std::max(heads * hd, dim)), [=](sycl::id<2> at) {
+            const Layer& layer = all[at[0]];
+            float* raw = layer.raw;
+            float* spare = layer.spare;
+            const float* dead = layer.dead;
+            const int32_t* table = layer.table;
+            int8_t* keys = layer.keys;
+            int8_t* values = layer.values;
+            uint16_t* ks = layer.ks;
+            uint16_t* vs = layer.vs;
+            const int lane = int(at[1]), h = lane / hd, d = lane % hd;
+            if (lane < dim) spare[lane] = dead[lane];
+            // A path's flat row indices increase and never precede its destination. Each lane
+            // owns its one head/channel for every row, so ascending compaction is overlap-safe.
+            for (int j = 0; j < n_keep; ++j) {
+                const int node = winner[j];
+                if (j == node) continue;
+                if (lane < dim) raw[size_t(j) * dim + lane] = raw[size_t(node) * dim + lane];
+                if (h >= heads) continue;
+                const int from = root + node, to = root + j;
+                const size_t src = (size_t(table[from / cells_per_page]) * heads + h) * cells_per_page + from % cells_per_page;
+                const size_t dst = (size_t(table[to / cells_per_page]) * heads + h) * cells_per_page + to % cells_per_page;
+                keys[dst * hd + d] = keys[src * hd + d];
+                values[dst * hd + d] = values[src * hd + d];
+                if (d < scale_width) {
+                    ks[dst * scale_width + d] = ks[src * scale_width + d];
+                    vs[dst * scale_width + d] = vs[src * scale_width + d];
+                }
+            }
+        });
+    return true;
+}
+
 bool Verifier::commit(int n_keep, std::string &err) try {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
+    if (tree_.active() && !commit_tree(n_keep, err)) return false;
     h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep - 1;
+    h_commit_[1] = tree_.active() ? tree_.winner(n_keep - 1) : n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     if (last_t_ == 1 && one_token_self_commit() && !self_commit_off_) {
         // a one-token window has advanced the state itself (record_window): no commit graph
@@ -3929,7 +4239,7 @@ bool Verifier::commit(int n_keep, std::string &err) try {
     if (ple_stage())   // stages that share one session must advance it once
         for (int t = 0; t < n_keep; ++t) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
-            ss_->ple_prev[1] = last_tokens_[t];
+            ss_->ple_prev[1] = last_tokens_[tree_.active() ? tree_.winner(t) : t];
         }
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
@@ -4246,11 +4556,26 @@ bool Verifier::stage_batch(const int *rows, int S, int hbase,
             return false;
         }
     refresh_ar();
-    // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
-    // pairs, evicting the least recently used layout.
+    if (S > strata::kernels::cpu::MAXT && !ar_on()) {
+        err = "verify: wide SYCL batch needs every expert resident";
+        return false;
+    }
+    for (int begin = 0; begin < S;) {
+        int end = begin + 1;
+        while (end < S && rows[end] == rows[begin] && pos[end] == pos[begin] + end - begin)
+            ++end;
+        const auto& shared = slots_[static_cast<size_t>(rows[begin])]->shared_kv;
+        if (shared && !shared->prepare(pos[begin], end - begin, *cs_, err)) return false;
+        begin = end;
+    }
+    // Bound the captured graph pairs, evicting the least recently used layout.
+    static const bool graph_profile = env_on("STRATA_SYCL_BATCH_PROFILE");
+    const auto key = (batch_graph_limit_ > 0 || graph_profile) ? bkey(rows, S, hbase) : std::vector<int>{};
+    const bool miss = (batch_graph_limit_ > 0 || graph_profile) && exec_bm_.find(key) == exec_bm_.end();
+    double evict_ms = 0;
     if (batch_graph_limit_ > 0) {
-        const auto key = bkey(rows, S, hbase);
-        if (exec_bm_.find(key) == exec_bm_.end() && exec_bm_.size() >= batch_graph_limit_) {
+        if (miss && exec_bm_.size() >= batch_graph_limit_) {
+            const auto evict_started = graph_profile ? Clock::now() : Clock::time_point{};
             if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
                 err = "verify: synchronizing before batch graph eviction failed";
                 return false;
@@ -4277,10 +4602,21 @@ bool Verifier::stage_batch(const int *rows, int S, int hbase,
                 if (commit_old->second) delete (commit_old->second);
                 commit_bm_.erase(commit_old);
             }
+            if (graph_profile) evict_ms = ms_since(evict_started);
         }
         bm_used_[key] = ++bm_tick_;
     }
-    if (!capture_batch(rows, S, hbase, err) || !capture_commit_batch(rows, S, hbase, err)) return false;
+    const bool profile_capture = graph_profile && miss;
+    const auto capture_started = profile_capture ? Clock::now() : Clock::time_point{};
+    if (!capture_batch(rows, S, hbase, err)) return false;
+    const auto commit_capture_started = profile_capture ? Clock::now() : Clock::time_point{};
+    if (!capture_commit_batch(rows, S, hbase, err)) return false;
+    if (profile_capture) {
+        const double target_ms =
+            std::chrono::duration<double, std::milli>(commit_capture_started - capture_started).count();
+        std::fprintf(stderr, "strata batch graph profile: rows=%d target_ms=%.3f commit_ms=%.3f evict_ms=%.3f cached=%zu\n",
+                     S, target_ms, ms_since(commit_capture_started), evict_ms, exec_bm_.size());
+    }
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
@@ -4303,7 +4639,10 @@ bool Verifier::stage_batch(const int *rows, int S, int hbase,
             }
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
         }
+        static const bool batch_profile = env_on("STRATA_SYCL_BATCH_PROFILE");
+        const auto gather_start = batch_profile ? Clock::now() : t0;
         if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+        if (batch_profile) ms_batch_ple += ms_since(gather_start);
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
     // decoding may change the prefix length after comparing the draft with these picks.
@@ -4341,8 +4680,8 @@ catch (sycl::exception const &exc) {
 
 bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
                          std::string& err) {
-    int rows[8] = {};
-    for (int t = 0; t < S && t < 8; ++t) rows[t] = t;
+    int rows[strata::kernels::kVerifyMaxT] = {};
+    for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = t;
     return run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
 }
 
@@ -4382,7 +4721,9 @@ bool Verifier::run_slot_rows(const int *rows, int S, const int32_t *tokens,
     // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
     // sits on the PLE wait until the 20 s timeout.  As run() does: raise the PLE flag the graph's first wait reads,
     // let the graph run to the end, and skip the host's per-layer service (there is nothing to serve).
-    if (all_resident_) {
+    // A prompt loan can change the graph selected by stage_batch. Serve the host
+    // doorbells whenever that graph uses them, even if all experts fit at startup.
+    if (ar_on()) {
         if (ss_->ple.ready() && ple_stage()) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             _mm_sfence();
@@ -4643,8 +4984,8 @@ bool Verifier::batch_launch(int base, int S, const int32_t *tokens,
                             const int64_t *pos, std::string &err) try {
     const OnDevice on_device(device_);
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
-    int rows[8] = {};
-    for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
+    int rows[strata::kernels::kVerifyMaxT] = {};
+    for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
     if (ep_on()) ep_q_->ext_oneapi_graph(*ep_exec_bm_[bkey(rows, S, base)]);   // the peer's half first, as run()
     dpct::err0 le = DPCT_CHECK_ERROR(
@@ -4694,12 +5035,12 @@ int Verifier::batch_poll(PoolMultiFn pool, void *user, std::string &err) try {
     // #646: an all-resident stage's graph raises no host doorbells (see run_slot_rows): nothing to serve per layer,
     // so the poll is just "has the graph finished" - except the PLE flag, which the graph's first wait reads and
     // only the host can raise (the same raise run_slot_rows makes).
-    if (all_resident_ && ss_->ple.ready() && ple_stage()) {
+    if (ar_on() && ss_->ple.ready() && ple_stage()) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         *h_flag_ = 1;
     }
-    while (!all_resident_ && b_k_ < b_steps_) {
+    while (!ar_on() && b_k_ < b_steps_) {
         const uint32_t want = (uint32_t) (b_k_ + 1);
         if (*seq < want) {
             const auto now = Clock::now();
@@ -5008,7 +5349,7 @@ int Verifier::service(PoolMultiFn pool, void *user, std::string &err) try {
         ms_host += ms_since(tp);
         return true;
     };
-    if (all_resident_) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows)
+    if (ar_on()) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows)
         if (!gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = 1;
         fl_k_ = fl_total_;

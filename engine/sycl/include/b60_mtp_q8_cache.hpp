@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include "strata/core/geometry.hpp"
@@ -11,8 +12,11 @@ inline bool b60_mtp_q8_cache_requested(){
  return a&&a[0]=='1'&&b&&b[0]=='1';
 }
 void b60_make_mtp_q8_cache(const void*,int rows,int cols,unsigned token_mask,int device,void* stream);
-const void* b60_cached_mtp_q8_weight(const void*,int rows,int cols,int tokens,int device);
-bool b60_has_mtp_q8_cache(const void*);
+// A nonzero offset locates the scale plane following the matrix codes.
+// A zero offset keeps the 32-byte scale header of every 16-row tile.
+const void* b60_cached_mtp_q8_weight(const void*, int rows, int cols, int tokens, int device,
+                                     std::size_t* scale_offset = nullptr);
+bool b60_has_mtp_q8_cache(const void*, std::size_t* scale_offset = nullptr);
 void b60_release_mtp_q8_cache(const void*,int device,void* stream);
 void b60_register_dense_q8_candidate(const void* raw,int rows,int cols,int device);
 void b60_build_dense_q8_caches();

@@ -232,8 +232,11 @@ def _inputs(a) -> dict:
     if is_q4:
         tier = drafting.is_qwen4_strata_tier(model_name, args=args, cfg=cfg, backend=backend)
         mtp_here = True if cfg.get("qwen4_mtp") else (False if cfg else None)
-        blocked = (drafting.request_count(args, parallel) > 1) if tier else drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend)
         eng = drafting.installed_qwen4_engine_exe(model_name, backend)
+        blocked = (drafting.request_count(args, parallel) > 1) if tier else drafting.blocked_by(
+            args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend,
+            sycl_batch_df2_slots=drafting.qwen4_sycl_batch_df2_slots(eng, args, backend, archs),
+        )
     else:
         mtp_here = drafting.mtp_ready(args) if cfg else None
         blocked = drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts)

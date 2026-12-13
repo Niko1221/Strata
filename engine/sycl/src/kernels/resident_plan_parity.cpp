@@ -28,6 +28,23 @@ namespace k = strata::kernels;
 namespace {
 void ck(dpct::err0 e, const char *w) {
 }
+float route_score(int scenario, int token, int expert) {
+    switch (scenario) {
+        case 0: return 0.f;
+        case 1: return float(((expert + token) * 23) % 61);
+        case 2: return float(expert % 32 == token);
+        case 3: return float((expert + 256 - 8 * token) % 256);
+        case 4: return float((expert * (token + 1) + 17 * token) % 11) * 1.e-5f;
+        case 5: return expert < 8 ? float((expert + token) % 8) : -100.f;
+        // All eight winners come from the same softmax column.
+        case 6: return expert % 32 == token + 5 ? float(expert / 32) : -40.f;
+        // Seven slots tie after probability underflow.
+        case 7: return expert == 255 - token ? 100.f : -100.f;
+        // Near ties can become exact ties after FP32 normalization.
+        default: return float((expert * 47 + token * 83) % 257 - 128) * 0x1p-29f;
+    }
+}
+
 // The fused launch must leave every word exactly as the existing two launches do,
 // including the unused tail of larger verification windows and the missing-slot error.
 bool qwen4_route_plan(sycl::queue& q) {
@@ -50,22 +67,27 @@ bool qwen4_route_plan(sycl::queue& q) {
     if (!f) return false;
     bool ok = true;
     for (int rows = 1; rows <= 8; ++rows) {
-        const int capacity = rows % 2 ? rows * 8 : 64;
-        for (int distribution = 0; distribution < 3; ++distribution) {
+        for (int distribution = 0; distribution < 9; ++distribution) {
+            // Exercise odd and padded capacities in addition to the tight plan.
+            const int capacity = distribution == 6 ? rows * 8 + 1 : (rows % 2 ? rows * 8 : 64);
             for (bool missing : {false, true}) {
                 std::memset(&f->separate, 0xab, sizeof(Result));
                 f->separate.error = 0;
                 f->fused = f->separate;
                 for (int i = 0; i < 256; ++i) {
                     for (int row = 0; row < rows; ++row)
-                        f->logits[256 * row + i] = distribution == 0 ? 0.f : distribution == 1 ?
-                            float(((i + row) * 23) % 61) : float(i % 32 == row);
-                    f->residency[i] = missing ? -1 : (i * 37 + 11) % 256;
+                        f->logits[256 * row + i] = route_score(distribution, row, i);
+                    const bool absent = distribution < 5 || (distribution == 5 && i == 7);
+                    f->residency[i] = missing && absent ? -1 : (i * 37 + 11) % 256;
                     f->offsets[i] = (255 - i) * 64;
                 }
                 const auto* offsets = distribution == 1 ? nullptr : f->offsets;
                 auto& a = f->separate;
                 k::native_router_topk(f->logits, a.ids, a.weights, 256, 8, rows, &q);
+                if (missing && distribution >= 6) {
+                    q.wait_and_throw();
+                    f->residency[a.ids[rows * 8 - 1]] = -1;
+                }
                 k::resident_plan(a.ids, rows * 8, 8, f->residency, 256, f->cache, offsets, 64,
                                  a.plan, capacity, nullptr, 0, &q, &a.error);
                 auto& b = f->fused;

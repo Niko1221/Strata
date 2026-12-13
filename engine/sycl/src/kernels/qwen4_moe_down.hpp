@@ -13,8 +13,21 @@ struct Qwen4SharedDown {
     const int32_t *resident_slots = nullptr;
     const unsigned long long *slot_offsets = nullptr;
     int64_t blob_stride = 0;
+    float* partials = nullptr; // Existing [token][rank][column] workspace, if available.
 };
-bool qwen4_merge_down_supported(const NativeExpertLayout&, void* stream);
+bool qwen4_merge_down_supported(const NativeExpertLayout&, void* stream, bool batch = false);
+struct Qwen4RoutePlan;
+struct Qwen4SharedRoute {
+    const uint16_t* matrix;
+    float* logits;
+    int32_t* ids;
+    float* weights;
+};
+bool qwen4_route_shared_prepare(const Qwen4SharedRoute& route, const Qwen4RoutePlan& plan,
+                               const float* x, const void* xq, const uint16_t* scalar_weight,
+                               const void* gate_weight, const void* up_weight, const void* down_weight,
+                               float* gate, float* up, void* hidden, float* scalar, int tokens,
+                               Qwen4SharedDown& result, void* stream);
 bool qwen4_shared_prepare(const float* x, const void* xq, const uint16_t* scalar_weight,
                          const void* gate_weight, const void* up_weight, const void* down_weight,
                          float* gate, float* up, void* hidden, float* scalar, int tokens,

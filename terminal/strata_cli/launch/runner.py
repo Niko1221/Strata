@@ -2560,6 +2560,12 @@ class Runner:
                 name = None
         split = bool(self.s.gpus and len(self.s.gpus) > 1)
         slot_drafts = False
+        named = drafting.normalize(mode) == "dflash2"
+        sycl_slots = 0
+        if named and backend == "sycl" and not split and drafting.is_qwen4_model(name, self.s.family, args=args, cfg=cfg):
+            from serve import server
+            engine = server.engine_binary(cfg.get("exe"), cfg) if cfg.get("exe") else drafting.installed_qwen4_engine_exe(name, backend)
+            sycl_slots = drafting.qwen4_sycl_batch_df2_slots(engine, args, backend, archs)
         if str(backend or "").lower() == "cuda" and drafting.request_count(args, int(self.s.parallel or 0)) in drafting.SLOT_DRAFT_REQUESTS:     # (the card is only read for a start that could be in the class)
             sig = self.drafting_signals(cfg, {"backend": backend, "archs": archs})
             slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig["vram_mib"], args=sig["args"], slots=int(self.s.parallel or 0), split=split)   # the drafter is fetched before the start (ensure_drafter)
@@ -2567,7 +2573,8 @@ class Runner:
                 "data_dir": drafting.data_dir_of(args) or (Path(self.s.data_dir) if self.s.data_dir else None),
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
                 "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
-                "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
+                "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=named, backend=backend,
+                                               slot_drafts=slot_drafts, sycl_batch_df2_slots=sycl_slots),
                 "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
                 "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
 

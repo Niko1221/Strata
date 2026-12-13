@@ -1,12 +1,13 @@
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
-#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 #include "strata/kprof.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "s26_tsum.dp.hpp"
+#include "qwen4_bf16_project.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "../../qwen4_bmg.hpp"
 
 #include <cstdlib>
@@ -537,72 +538,45 @@ template <int NT, bool Pair = false>
 void launch_qwen4_mmvf(const float* x, int64_t ldx, const uint16_t* w, float* y,
                        int64_t ldy, int64_t n_out, dpct::queue_ptr queue,
                        const uint16_t* other_w = nullptr, float* other_y = nullptr, int64_t other_out = 0) {
-    namespace exp = sycl::ext::oneapi::experimental;
-    constexpr int input_width = 2048, original_threads = 256;
-    constexpr int subgroup_width = 16, warps = 8, threads = subgroup_width * warps;
+    constexpr int input_width = 2048, subgroup_width = 16, warps = 8, threads = subgroup_width * warps;
     strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> partials(NT * warps, cgh);
         cgh.parallel_for(sycl::nd_range<1>{size_t(n_out + (Pair ? other_out : 0)) * threads, threads},
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(subgroup_width)]] {
-                auto sg = item.get_sub_group();
-                const int lane = sg.get_local_linear_id();
-                const int warp = sg.get_group_linear_id();
                 const size_t group = item.get_group_linear_id();
                 const bool second = Pair && group >= size_t(n_out);
                 const size_t row = second ? group - n_out : group;
                 const auto* matrix = second ? other_w : w;
-                const auto* weights = reinterpret_cast<const uint32_t*>(matrix + row * input_width);
-                float* output = second ? other_y : y;
-                const int64_t stride = second ? other_out : ldy;
-                // Two independent chains retain the original SIMD32 lane mapping and FMA order.
-                float acc[2][NT]{};
-#pragma unroll
-                for (int i = 0; i < input_width / (2 * original_threads); ++i) {
-                    const int start = warp * 32 + i * original_threads;
-                    sycl::uint2 words;
-                    constexpr auto props = exp::properties{
-                        exp::data_placement_striped, exp::contiguous_memory, exp::full_group};
-                    exp::group_load(sg, sycl::address_space_cast<sycl::access::address_space::global_space,
-                                    sycl::access::decorated::yes>(weights + start), words, props);
-#pragma unroll
-                    for (int half = 0; half < 2; ++half) {
-                        const uint32_t word = words[half];
-                        const float w0 = f32_from_bf16(uint16_t(word));
-                        const float w1 = f32_from_bf16(uint16_t(word >> 16));
-                        const int pair = start + lane + half * subgroup_width;
-#pragma unroll
-                        for (int t = 0; t < NT; ++t) {
-                            const sycl::float2 input = reinterpret_cast<const sycl::float2*>(x + t * ldx)[pair];
-                            acc[half][t] = sycl::fma(w0, input.x(), acc[half][t]);
-                            acc[half][t] = sycl::fma(w1, input.y(), acc[half][t]);
-                        }
-                    }
-                }
-#pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    float value = acc[0][t] + acc[1][t]; // The original XOR-16 step.
-#pragma unroll
-                    for (int offset = 8; offset > 0; offset /= 2)
-                        value += sycl::permute_group_by_xor(sg, value, offset);
-                    if (lane == 0) partials[t * warps + warp] = value;
-                }
-                sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
-                if (warp == 0) {
-#pragma unroll
-                    for (int t = 0; t < NT; ++t) {
-                        // The old reduction first added a zero-padded half warp.
-                        float value = (lane < warps ? partials[t * warps + lane] : 0.0f) + 0.0f;
-#pragma unroll
-                        for (int offset = 8; offset > 0; offset /= 2)
-                            value += sycl::permute_group_by_xor(sg, value, offset);
-                        if (lane == 0) output[t * stride + row] = value;
-                    }
-                }
+                qwen4_bf16_project<NT>(item, x, ldx, matrix + row * input_width,
+                                       (second ? other_y : y) + row, second ? other_out : ldy, partials);
             });
     });
 }
 
 }  // namespace
+
+bool qwen4_indexer_pair(const float* x, const uint16_t* key, const uint16_t* query,
+                        float* k, float* q, int tokens, void* stream) {
+    if (tokens < 2 || tokens > 8 || !x || !key || !query || !k || !q ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) ||
+        ((reinterpret_cast<uintptr_t>(key) | reinterpret_cast<uintptr_t>(query)) & 3u) ||
+        std::getenv("STRATA_MMVF_ROWS") || !strata::qwen4_bmg::qsa()) return false;
+    auto* st = strata::q_of(stream);
+    if (!qwen4_mmvf_shape(2048, 128, st)) return false;
+    auto launch = [&]<int T>() {
+        launch_qwen4_mmvf<T, true>(x, 2048, key, k, 128, 128, st, query, q, 512);
+    };
+    switch (tokens) {
+        case 2: launch.template operator()<2>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 5: launch.template operator()<5>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 7: launch.template operator()<7>(); break;
+        case 8: launch.template operator()<8>(); break;
+    }
+    return true;
+}
 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
@@ -651,6 +625,13 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    if (n_tok > kVerifyNarrowT && n_tok <= kWindowMaxT) {
+        for (int token = 0; token < n_tok; token += kVerifyNarrowT) {
+            bf16_gemv_fp32_mmvf_multi(x + token * ldx, ldx, w, y + token * ldy, ldy, n_in, n_out,
+                                     std::min(kVerifyNarrowT, n_tok - token), stream);
+        }
+        return;
+    }
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)

@@ -1640,7 +1640,8 @@ def slot_drafts_by_default(mode: Any, *, backend: str | None, archs: Any = None,
     return big_blackwell(backend, archs, vram_mib, slots_of(strip_mtp_flags(strip_draft_flags(items)), vram_mib))
 
 
-def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: bool = False, backend: str | None = None, slot_drafts: bool = False) -> bool:
+def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: bool = False, backend: str | None = None, slot_drafts: bool = False,
+               sycl_batch_df2_slots: int = 0) -> bool:
     """Does this start have something DFlash2 does not run beside: several requests at once (``--batch``, ``--slots``, ``--parallel``; per-slot DFlash2 drafts are on by
     default only for a layer split whose slots run as one group and are opt-in on one card, so the MTP's ``--batch-mtp`` is the measured choice there) or
     ``--pipeline-windows``. A layer split over several cards is NOT in the list any more (owner, 2026-11-02: the 0.1.56 engine runs ``--draft dflash2
@@ -1656,14 +1657,28 @@ def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: b
     ``slot_drafts``: Auto on the class whose slot drafts are the default (slot_drafts_by_default says so; the caller asks it): the same as ``named`` for the request slots."""
     items = [str(a) for a in args or []]
     if str(backend or "").lower().split(":")[0] == "sycl":
-        # #5747: the Intel engine runs DFlash2 for one card and one request at a time only (sycl/src/program/generate.cpp refuses a
-        # layer split, --batch slots and --pipeline-windows at start, "--draft dflash2 is for one card and one request at a time"), so
-        # nothing it refuses is planned there, also not by name: a planned start the engine refuses cost a failed boot per restart
-        return bool(split or slots > 1 or any(a in items for a in ("--batch", "--slots", "--parallel", "--pipeline-windows",
-                                                                     "--layer-split", "--split-device")))
+        if split or any(a in items for a in ("--pipeline-windows", "--layer-split", "--split-device")):
+            return True
+        if named and 2 <= request_count(items, slots) <= sycl_batch_df2_slots:
+            groups = _flag_value(items, "--batch-groups")
+            return bool(groups and groups not in ("1", "auto")) or any(
+                a in items for a in ("--expert-parallel-device", "--peer-device")
+            )
+        return slots > 1 or any(a in items for a in ("--batch", "--slots", "--parallel"))
     if (named or slot_drafts) and str(backend or "").lower() != "metal":
         return "--pipeline-windows" in items
     return bool(slots > 1 or any(a in items for a in ("--batch", "--slots", "--pipeline-windows", "--parallel")))
+
+
+def qwen4_sycl_batch_df2_slots(engine: str | os.PathLike[str] | None, args: list[Any], backend: str | None,
+                              archs: Any, stages: int = 1) -> int:
+    if (backend != "sycl" or stages != 1 or first_arch(archs) != "arc_b" or not engine or
+            not str(_flag_value(args, "--native") or "").lower().endswith(".gguf")):
+        return 0
+    from serve.server_parts.engines import engine_has_text
+    if engine_has_text(str(engine), b"SYCL DFlash2 slot batching:") is True:
+        return 8
+    return 2 if engine_has_text(str(engine), b"SYCL DFlash2 two-slot batching:") is True else 0
 
 
 def _sycl_host_path(value: str) -> Path:
@@ -2405,7 +2420,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         q4_bmg_gguf = (backend == "sycl" and {str(card).strip().lower() for card in cards} == {"arc_b"}
                        and str(_flag_value(args, "--native") or "").lower().endswith(".gguf"))
         if q4_bmg_gguf and form not in (FORM_NONE, FORM_DIR) and not blocked_by(
-                args, split=split, slots=slots, named=True, backend=backend):
+                args, split=split, slots=slots, named=True, backend=backend,
+                sycl_batch_df2_slots=qwen4_sycl_batch_df2_slots(engine, args, backend, archs, stages)):
             pack = _flag_value(args, "--draft-model")
             vocab = _flag_value(args, "--mtp-draft-vocab") or vocab_path(args, data_dir)
             if pack and vocab:
@@ -2464,7 +2480,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 vocab = None
             clean_args = strip_draft_flags(args)
             blocked_q4 = (request_count(clean_args, slots) > 1) if tier else (
-                blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend) or form == FORM_NONE
+                blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend,
+                           sycl_batch_df2_slots=qwen4_sycl_batch_df2_slots(engine, clean_args, backend, archs, stages)) or form == FORM_NONE
             )
             q4_mtp_here = True if cfg.get("qwen4_mtp") else mtp_ready(args)
             tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP

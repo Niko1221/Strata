@@ -193,10 +193,11 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
         // {context, capacity}: both sides of the register kernel's reach (33,792 blocks = 135,168 cells), short
         // contexts under a long capacity (fewer blocks than the kernel's threads; a prompt batch below the dispatch's
-        // 4,608 blocks), and the long contexts themselves
+        // 4,608 blocks), and the long contexts themselves. With a 33,792-cell
+        // arena, cross the five-key radix boundary at a fixed score stride.
         const int64_t cases[][2] = {{9000, 9000},    {135160, 135160}, {135176, 135176}, {2100, 262144},
                                     {9000, 262144},  {32768, 262144},  {262144, 262144}, {300001, 524288},
-                                    {524288, 524288}};
+                                    {524288, 524288}, {5119, 33792},  {5120, 33792},   {32768, 33792}};
         bool ok = true;
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call

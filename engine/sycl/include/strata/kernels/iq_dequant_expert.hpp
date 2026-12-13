@@ -9,4 +9,15 @@ namespace strata::kernels {
 /// `tail` (device, NVFP4 only): {s_gate, s_up, s_down, 0}; gate rows scaled by tail[0], up by tail[1], down by tail[2].
 void iq_dequant_expert_f16(int gu_type, int d_type, const void* gate, const void* up, const void* down, int64_t n_ff,
                            int64_t n_embd, uint16_t* dst_gu, uint16_t* dst_d, void* stream, const float* tail = nullptr);
+struct Qwen4ExpertExpansion {
+    const void* gate;
+    const void* up;
+    const void* down;
+    uint16_t* out_gu;
+    uint16_t* out_down;
+};
+
+/// Two Qwen4 K-quant experts, expanding to 12 MiB in the existing FP16 scratch slots.
+void iq_dequant_qwen4_pair(int gu_type, int d_type, Qwen4ExpertExpansion first,
+                          Qwen4ExpertExpansion second, void* stream);
 }  // namespace strata::kernels

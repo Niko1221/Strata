@@ -1,9 +1,15 @@
 #include "../qwen4_bmg.hpp"
+#include "b60_mtp_q8_cache.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
+#include "qwen4_moe_down.hpp"
+#include "strata/kernels/native_router.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -11,6 +17,25 @@
 #include <vector>
 
 namespace k = strata::kernels;
+
+// Independent scalar check for a 2048-element projection. Accumulate adjacent
+// pairs in channel order, then reduce each group of 32 and the eight results.
+static float projection_reference(const float* input, const uint16_t* weights) {
+    float partial[256]{};
+    for (int i = 0; i < 2048; ++i) {
+        const float weight = std::bit_cast<float>(uint32_t(weights[i]) << 16);
+        const int position = (i / 2) % 256;
+        partial[position] = std::fma(weight, input[i], partial[position]);
+    }
+    auto sum = [](float* values, int count) {
+        for (int half = count / 2; half; half /= 2)
+            for (int i = 0; i < half; ++i) values[i] += values[i + half];
+        return values[0];
+    };
+    float stripes[8];
+    for (int i = 0; i < 8; ++i) stripes[i] = sum(partial + 32 * i, 32);
+    return sum(stripes, 8);
+}
 
 // Exercise a partial workgroup and more than one head/token. Check the FP16
 // scale and input sum as well as all 32 signed codes against the two launches.
@@ -41,10 +66,250 @@ static bool check_gated_q8(sycl::queue& q, int heads, int dim, int tokens) {
     return same;
 }
 
+namespace strata::kernels {
+void b60_mtp_q8_multi_soa_probe(const void*, const void*, float*, int, int, int, void*);
+}
+
+// Compare the resident multi-token tile against the scalar row loads in
+// the same kernel, including a deliberately misaligned fallback.
+static bool check_q8_soa(sycl::queue& q, int inner, int rows) {
+    constexpr int columns = 8;
+    const size_t bytes = k::native_q8_1_bytes(inner, columns);
+    std::vector<uint8_t> image(k::native_mmvq_weight_bytes(8, inner, rows));
+    std::mt19937 rng(631);
+    for (auto& b : image) b = uint8_t(rng());
+    for (size_t i = 0; i < image.size(); i += 544) {
+        for (int j = 0; j < 16; ++j) {
+            const uint16_t scale = uint16_t(0x2000u + rng() % 0x1400u) | (rng() & 0x8000u);
+            std::memcpy(image.data() + i + 2 * j, &scale, 2);
+        }
+    }
+    auto* w = sycl::malloc_device<uint8_t>(image.size(), q);
+    auto* x = sycl::malloc_shared<float>(inner * columns, q);
+    auto* aligned = sycl::aligned_alloc_device<uint8_t>(64, bytes, q);
+    auto* other = sycl::aligned_alloc_device<uint8_t>(64, bytes + 4, q);
+    auto* out = sycl::malloc_device<float>(rows * columns + 16, q);
+    for (int i = 0; i < columns * inner; ++i) x[i] = i < 32 ? 0.f : float(int(rng() % 4096) - 2048) / 128;
+    q.memcpy(w, image.data(), image.size());
+    k::native_quantize_q8_1(x, aligned, inner, columns, &q);
+    q.memcpy(other + 4, aligned, bytes);
+    bool same = true;
+    std::vector<float> ref(rows * columns + 16), got(ref.size());
+    for (int n = 2; n <= columns; ++n) {
+        for (int check = 0; check < 3; ++check) {
+            strata::qwen4_bmg::resident_serving.store(check != 0, std::memory_order_relaxed);
+            q.fill(out, 17.f, ref.size());
+            k::b60_mtp_q8_multi_soa_probe(w, check == 2 ? other + 4 : aligned, out, inner, rows, n, &q);
+            q.memcpy(got.data(), out, got.size() * sizeof(float)).wait_and_throw();
+            if (!check) ref = got;
+            const auto end = got.begin() + n * rows;
+            if (std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) ||
+                !std::all_of(got.begin(), end, [](float y) { return std::isfinite(y); }) ||
+                !std::all_of(end, got.end(), [](float y) { return y == 17.f; })) {
+                std::fprintf(stderr, "Q8 SoA mismatch %d x %d, tokens %d, case %d\n", inner, rows, n, check);
+                same = false;
+            }
+        }
+    }
+    // Reconstruct an ordinary GGUF input for the in-place dense cache.
+    std::vector<uint8_t> raw(image.size());
+    for (size_t i = 0; i < raw.size() / 34; ++i) {
+        const size_t blocks = inner / 32, row = i / blocks;
+        const size_t tile = (row / 16 * blocks + i % blocks) * 544;
+        std::memcpy(raw.data() + i * 34, image.data() + tile + row % 16 * 2, 2);
+        for (size_t j = 0; j < 8; ++j)
+            std::memcpy(raw.data() + i * 34 + 2 + j * 4, image.data() + tile + 32 + j * 64 + row % 16 * 4, 4);
+    }
+    auto* dense = sycl::malloc_device<uint8_t>(raw.size(), q);
+    q.memcpy(dense, raw.data(), raw.size()).wait_and_throw();
+    // The prompt path may start inside a tile and may use a padded stride.
+    constexpr int count = 19;
+    const int ld = inner + 8;
+    const size_t plane = size_t(count) * ld;
+    auto* decoded = sycl::malloc_device<uint16_t>(5 * plane, q);
+    auto decode = [&](std::vector<uint16_t>& dest) {
+        q.memset(decoded, 0xa5, 5 * plane * sizeof(uint16_t));
+        k::dequant_bf16(8, dense, 13, count, inner, decoded, &q);
+        k::dequant_f16(8, dense, 13, count, inner, decoded + plane, &q);
+        if (!k::dequant_f16_ld(8, dense, 13, count, inner, ld, decoded + 2 * plane, &q)) same = false;
+        k::dequant_f32(8, dense, 13, count, inner, reinterpret_cast<float*>(decoded + 3 * plane), &q);
+        q.memcpy(dest.data(), decoded, dest.size() * sizeof(uint16_t)).wait_and_throw();
+    };
+    std::vector<uint16_t> raw_output(5 * plane), plane_output(5 * plane);
+    decode(raw_output);
+    k::b60_register_dense_q8_candidate(dense, rows, inner, int(dpct::get_device_id(q.get_device())));
+    k::b60_build_dense_q8_caches();
+    size_t offset = 0;
+    if (!k::b60_has_mtp_q8_cache(dense, &offset) || offset != size_t(inner) * rows) same = false;
+    decode(plane_output);
+    if (raw_output != plane_output) {
+        std::fprintf(stderr, "Q8 planar prompt unpack mismatch %d x %d\n", inner, rows);
+        same = false;
+    }
+    for (int n = 1; n <= columns; ++n) {
+        q.fill(out, 17.f, ref.size());
+        k::b60_mtp_q8_multi_soa_probe(w, aligned, out, inner, rows, n, &q);
+        q.memcpy(ref.data(), out, ref.size() * sizeof(float));
+        for (const void* input : {aligned, other + 4}) {
+            q.fill(out, 17.f, got.size());
+            k::native_q8_0_mmvq(dense, input, out, inner, rows, n, &q);
+            q.memcpy(got.data(), out, got.size() * sizeof(float)).wait_and_throw();
+            if (std::memcmp(ref.data(), got.data(), got.size() * sizeof(float))) {
+                std::fprintf(stderr, "Q8 planar decode mismatch %d x %d, tokens %d\n", inner, rows, n);
+                same = false;
+            }
+        }
+    }
+    k::b60_release_dense_q8_caches();
+    sycl::free(decoded, q);
+    sycl::free(dense, q);
+    sycl::free(w, q);
+    sycl::free(x, q);
+    sycl::free(aligned, q);
+    sycl::free(other, q);
+    sycl::free(out, q);
+    return same;
+}
+
+// Compare both projections, the route plan (including untouched words),
+// the shared gate and the input of the deferred down projection.
+static bool check_shared_route(sycl::queue& q, float* x, uint8_t* xq, const uint8_t* raw, uint8_t* packed,
+                               uint8_t* weights, uint8_t* reordered) {
+    constexpr int width = 2048, hidden = 512, experts = 256;
+    struct Result {
+        float logits[8 * experts], gate[8 * hidden], up[8 * hidden], scalar[8];
+        alignas(8) int32_t plan[640];
+        int32_t ids[64];
+        float weights[64];
+        uint32_t error;
+        alignas(8) uint8_t image[8 * (hidden / 32) * 36];
+    };
+    auto* results = sycl::malloc_shared<Result>(2, q);
+    auto* matrix = sycl::malloc_shared<uint16_t>((experts + 1) * width, q);
+    auto* scalar = matrix + experts * width;
+    auto* slots = sycl::malloc_shared<int32_t>(experts, q);
+    auto* cache = sycl::malloc_device<uint8_t>(64 * experts, q);
+    std::mt19937 rng(1927);
+    for (int i = 0; i < (experts + 1) * width; ++i)
+        matrix[i] = uint16_t((rng() & 0x8000u) | (0x3980u + rng() % 0x400u));
+    for (int i = 0; i < experts; ++i) slots[i] = (i * 91 + 17) % experts;
+    const size_t bytes = k::native_mmvq_weight_bytes(8, width, hidden);
+    for (int i = 0; i < 3; ++i) {
+        const int in = i == 2 ? hidden : width, out = i == 2 ? width : hidden;
+        k::native_q8_0_pack_host(raw + i * bytes, packed + i * bytes, in, out);
+        k::native_q8_0_packed_register(weights + i * bytes, reordered + i * bytes, in, out);
+    }
+    q.memcpy(reordered, packed, 3 * bytes).wait_and_throw();
+    bool equal = true;
+    for (int n = 2; n <= 8; ++n) {
+        std::memset(results, 0xa5, 2 * sizeof(Result));
+        auto& a = results[0];
+        auto& b = results[1];
+        a.error = b.error = 0;
+        k::Qwen4SharedDown old_down{}, down{};
+        k::Qwen4RoutePlan ref{slots, cache, nullptr, 64, a.plan, 64, &a.error};
+        k::Qwen4RoutePlan plan{slots, cache, nullptr, 64, b.plan, 64, &b.error};
+        k::Qwen4SharedRoute route{matrix, b.logits, b.ids, b.weights};
+        k::bf16_gemv_fp32_mmvf_multi(x, width, matrix, a.logits, experts, width, experts, n, &q);
+        k::native_router_plan_many(a.logits, a.ids, a.weights, n, ref, &q);
+        const bool old_ok = k::qwen4_shared_prepare(x, xq, scalar, weights, weights + bytes, weights + 2 * bytes,
+                                                    a.gate, a.up, a.image, a.scalar, n, old_down, &q);
+        const bool ok = k::qwen4_route_shared_prepare(route, plan, x, xq, scalar, weights, weights + bytes, weights + 2 * bytes,
+                                                      b.gate, b.up, b.image, b.scalar, n, down, &q);
+        q.wait_and_throw();
+        if (!old_ok || !ok || a.error || std::memcmp(&a, &b, sizeof(Result)) ||
+            down.codes != old_down.codes || down.scales != old_down.scales ||
+            down.activation != b.image || down.scalar != b.scalar) {
+            std::fprintf(stderr, "Router and shared expert mismatch at width %d\n", n);
+            equal = false;
+        }
+    }
+    for (int i = 0; i < 3; ++i) k::native_q8_0_packed_unregister(weights + i * bytes);
+    sycl::free(results, q);
+    sycl::free(matrix, q);
+    sycl::free(slots, q);
+    sycl::free(cache, q);
+    return equal;
+}
+
+// All five projections have independent, padded output planes. Compare
+// the combined calls with the same resident weights read separately.
+static bool check_qsa_projections(sycl::queue& q) {
+    constexpr int width = 2048, pitch = 8, qrows = 8192, kvrows = 512;
+    constexpr int total = qrows + kvrows * 2;
+    constexpr int dims[] = {qrows, kvrows, kvrows};
+    constexpr size_t outputs = (total + 128 + 512) * pitch + 32;
+    const int device = int(dpct::get_device_id(q.get_device()));
+    const size_t bytes = k::native_mmvq_weight_bytes(8, width, total);
+    std::vector<uint8_t> raw(bytes);
+    std::mt19937 rng(939);
+    for (auto& v : raw) v = uint8_t(rng());
+    for (size_t i = 0; i < bytes; i += 34) {
+        const uint16_t bits = uint16_t(0x2400u + rng() % 0x1000u);
+        std::memcpy(raw.data() + i, &bits, 2);
+    }
+    auto* packed = sycl::malloc_device<uint8_t>(bytes, q);
+    auto* x = sycl::malloc_shared<float>(width * pitch, q);
+    auto* xq = sycl::aligned_alloc_device<uint8_t>(64, k::native_q8_1_bytes(width, pitch) + 4, q);
+    auto* index = sycl::malloc_shared<uint16_t>(640 * width, q);
+    auto* a = sycl::malloc_shared<float>(outputs, q);
+    auto* b = sycl::malloc_shared<float>(outputs, q);
+    for (int i = 0; i < width * pitch; ++i) x[i] = float(int(rng() % 2049) - 1024) / 256.f;
+    for (int i = 0; i < 640 * width; ++i)
+        index[i] = uint16_t((rng() & 0x8000u) | (0x3980u + rng() % 0x400u));
+    const size_t block = k::native_mmvq_weight_bytes(8, width, kvrows);
+    const uint8_t* w[] = {packed, packed + bytes - 2 * block, packed + bytes - block};
+    q.memcpy(packed, raw.data(), bytes);
+    k::native_quantize_q8_1(x, xq, width, pitch, &q);
+    q.wait_and_throw();
+    const int koff = qrows * pitch, voff = koff + kvrows * pitch;
+    const int ik = total * pitch, iq = ik + 128 * pitch;
+    auto combined = [&](int n, const void* image) {
+        return k::native_qwen4_qsa_qkv(w[0], w[1], w[2], image, b, b + koff, b + voff, n, &q);
+    };
+    bool same = !combined(4, xq);
+    for (int i = 0; i < 3; ++i) k::b60_make_mtp_q8_cache(w[i], dims[i], width, 0x1fe, device, &q);
+    if (combined(1, xq) || combined(2, xq + 4)) same = false;
+    auto check = [&] {
+        for (int n = 2; n <= pitch; ++n) {
+            std::memset(a, 0xa5, outputs * sizeof(float));
+            std::memset(b, 0xa5, outputs * sizeof(float));
+            k::native_q8_0_mmvq(w[0], xq, a, width, qrows, n, &q);
+            k::native_q8_0_mmvq(w[1], xq, a + koff, width, kvrows, n, &q);
+            k::native_q8_0_mmvq(w[2], xq, a + voff, width, kvrows, n, &q);
+            k::bf16_gemv_fp32_mmvf_multi(x, width, index, a + ik, 128, width, 128, n, &q);
+            k::bf16_gemv_fp32_mmvf_multi(x, width, index + width * 128, a + iq, 512, width, 512, n, &q);
+            const bool ok = combined(n, xq) &&
+                k::qwen4_indexer_pair(x, index, index + width * 128, b + ik, b + iq, n, &q);
+            q.wait_and_throw();
+            if (!ok || std::memcmp(a, b, outputs * sizeof(float))) {
+                std::fprintf(stderr, "QSA projection mismatch at %d columns\n", n);
+                same = false;
+            }
+        }
+    };
+    check();
+    for (auto* weight : w) k::b60_release_mtp_q8_cache(weight, device, &q);
+    for (int i = 0; i < 3; ++i) k::b60_register_dense_q8_candidate(w[i], dims[i], width, device);
+    k::b60_build_dense_q8_caches();
+    check();
+    k::b60_release_dense_q8_caches();
+    sycl::free(packed, q);
+    sycl::free(x, q);
+    sycl::free(xq, q);
+    sycl::free(index, q);
+    sycl::free(a, q);
+    sycl::free(b, q);
+    return same;
+}
+
 int main() {
     auto& q = dpct::get_in_order_queue();
     if (!strata::qwen4_bmg::verify(q.get_device())) return 77;
     strata::qwen4_bmg::resident_serving.store(true, std::memory_order_relaxed);
+
+    if (!check_qsa_projections(q)) return 1;
+    if (!check_q8_soa(q, 4096, 2048) || !check_q8_soa(q, 2048, 8192) || !check_q8_soa(q, 2048, 512)) return 1;
 
     // An odd output width also exercises the last partially occupied workgroup.
     constexpr int width = 2048, rows = 2049, columns = 8;
@@ -94,6 +359,7 @@ int main() {
             }
         }
     }
+    same = check_shared_route(q, x, quantized, gguf.data(), packed.data(), weights, reordered) && same;
     // Two independent matrices use different codes/scales and output buffers.
     // Check K/V (also shared gate/up) and the transposed shared-down shape.
     for (const auto [inner, outer] : {std::pair{2048, 512}, std::pair{512, 2048}}) {
@@ -190,7 +456,12 @@ int main() {
     for (auto& bits : bf16_weights)
         bits = uint16_t((random() & 0x8000u) | (0x3800u + random() % 0x800u));
     std::vector<float> bf16_input(bf16_ldx * columns);
-    for (float& value : bf16_input) value = float(int(random() % 2049) - 1024) / 512.f;
+    for (float& value : bf16_input) value = float(int(random() % 16777215) - 8388607) * 0x1p-23f;
+    std::vector<float> host_ref(columns * bf16_ldy);
+    for (int t = 0; t < columns; ++t)
+        for (int row = 0; row < 512; ++row)
+            host_ref[t * bf16_ldy + row] =
+                projection_reference(bf16_input.data() + t * bf16_ldx, bf16_weights.data() + row * width);
     auto* bf16_w = sycl::malloc_device<uint16_t>(bf16_weights.size(), q);
     auto* bf16_x = sycl::malloc_device<float>(bf16_input.size(), q);
     q.memcpy(bf16_w, bf16_weights.data(), bf16_weights.size() * sizeof(uint16_t));
@@ -204,7 +475,8 @@ int main() {
             q.memcpy(actual.data(), out, bytes).wait_and_throw();
             for (int token = 0; token < n; ++token) {
                 const size_t at = size_t(token) * bf16_ldy;
-                if (std::memcmp(expected.data() + at, actual.data() + at, height * sizeof(float))) {
+                if (std::memcmp(expected.data() + at, actual.data() + at, height * sizeof(float)) ||
+                    std::memcmp(host_ref.data() + at, actual.data() + at, height * sizeof(float))) {
                     std::fprintf(stderr, "BF16 projection mismatch at %d outputs and %d tokens\n", height, n);
                     same = false;
                     break;
@@ -213,7 +485,6 @@ int main() {
         }
     }
     sycl::free(bf16_x, q);
-    sycl::free(bf16_w, q);
     // The Q5_K verifier reuses integer input sums across rows. Compare against
     // the original single-column kernel with exactly the same quantized inputs.
     constexpr int q5_rows = 8192;
@@ -277,6 +548,39 @@ int main() {
             same = false;
         }
     }
+    // Include both sides of the softplus cutoff and sentinel rows.
+    constexpr int heads = 32, plane = heads * columns;
+    auto* params = sycl::malloc_shared<float>(2 * heads, q);
+    auto* ref_ab = sycl::malloc_shared<float>(2 * plane, q);
+    auto* got_ab = sycl::malloc_shared<float>(2 * plane, q);
+    for (int i = 0; i < heads; ++i) {
+        params[i] = (i % 3 == 0 ? 24.f : (i - 16) * .25f);
+        params[i + heads] = -(i + 1) * .0625f;
+    }
+    k::Qwen4GdnAB ab{x, bf16_w, bf16_w + width * heads, params, params + heads, got_ab, got_ab + plane};
+    for (int n = 2; n <= columns; ++n) {
+        std::memset(ref_ab, 0xa5, 2 * plane * sizeof(float));
+        std::memset(got_ab, 0xa5, 2 * plane * sizeof(float));
+        k::gdn_ab_multi(x, ab.alpha, ab.beta, ab.dt, ab.a, ref_ab, ref_ab + plane, width, heads, n, &q);
+        if (!k::native_qwen4_prepare_gdn_q5(quantized, scratch, scratch_bytes, width, q5_rows, gate_rows, n, &q)) return 1;
+        const size_t qkv_bytes = size_t(n) * q5_rows * sizeof(float);
+        const size_t gate_bytes = size_t(n) * gate_rows * sizeof(float);
+        q.memset(q5_out, 0xff, qkv_bytes);
+        q.memset(gate_out, 0xff, gate_bytes);
+        k::native_qwen4_gdn_q5_pair(q5_weights, q5_gate_weights, scratch, q5_out, gate_out, n, &q, ab);
+        q.memcpy(actual.data(), q5_out, qkv_bytes);
+        q.memcpy(actual_gate.data(), gate_out, gate_bytes).wait_and_throw();
+        if (std::memcmp(ref_ab, got_ab, 2 * plane * sizeof(float)) ||
+            std::memcmp(expected.data(), actual.data(), qkv_bytes) ||
+            std::memcmp(expected_gate.data(), actual_gate.data(), gate_bytes)) {
+            std::fprintf(stderr, "GDN Q5_K with decay and update projections differs at %d columns\n", n);
+            same = false;
+        }
+    }
+    sycl::free(bf16_w, q);
+    sycl::free(params, q);
+    sycl::free(ref_ab, q);
+    sycl::free(got_ab, q);
     sycl::free(gate_out, q);
     sycl::free(scratch, q);
     sycl::free(q5_weights, q);

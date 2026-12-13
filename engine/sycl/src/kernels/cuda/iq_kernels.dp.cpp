@@ -1823,12 +1823,18 @@ template<> struct Split<20> {   // IQ4_NL
 template<> inline constexpr bool kSplit<23> = true;
 template<> struct Split<23> {   // IQ4_XS
     struct W { sycl::int2 v[4]; int ls; float dw; };
-    template<bool STAGE_GRID = false>
+    template<bool STAGE_GRID = false, bool BothNibbles = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = iq4nl_pair(get_int_b4(bq4->qs, iqs + j));   // SYCL port: = get_int_from_table_16(q)
+        for (int j = 0; j < 4; ++j) {
+            const int word = get_int_b4(bq4->qs, iqs + j);
+            if constexpr (BothNibbles && STRATA_IQ4XS_LUT_SWAR)
+                r.v[j] = iq4_decode::unpack_pair(uint32_t(word));
+            else
+                r.v[j] = iq4nl_pair(word);
+        }
         r.ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = sycl::vec<sycl::half, 1>(bq4->d)
                    .convert<float, sycl::rounding_mode::automatic>()[0];
@@ -6660,8 +6666,8 @@ __dpct_inline__ void qwen4_paired_gu_rows(const uint8_t* gate_row, const uint8_t
     // The reference's lane-strided loop visits precisely these eight blocks
     // in increasing order within the lane.
     for (int k = 0; k < 8; ++k) {
-        const auto g = Split<23>::load(gate_row, k, lane * 4);
-        const auto u = Split<23>::load(up_row, k, lane * 4);
+        const auto g = Split<23>::load<false, true>(gate_row, k, lane * 4);
+        const auto u = Split<23>::load<false, true>(up_row, k, lane * 4);
 #pragma unroll
         for (int e = 0; e < Entries; ++e) {
             const auto& a = activation[e][k * 8 + lane];
@@ -6715,7 +6721,12 @@ inline void launch_qwen4_paired_gu(unsigned groups, sycl::queue* q, const unsign
                         + feature * layout.gu_row + (upper ? layout.up_off : 0);
                     const int entry = starts[g];
                     const auto* input = x + size_t(tokens[entry]) * 64;
-                    const float result = row_dot_lanes<23, 8>(gw, input, 8, lane);
+                    float sum = 0.f;
+                    for (int k = 0; k < 8; ++k) {
+                        const auto block = Split<23>::load<false, true>(gw, k, lane * 4);
+                        sum += Split<23>::apply(block, input + 8 * k, lane * 4);
+                    }
+                    const float result = lanes_sum<8>(sum);
                     if (!lane) (upper ? up : gate)[size_t(entry) * 512 + feature] = result;
                     continue;
                 }
@@ -7974,6 +7985,31 @@ void iq_dequant_expert_f16(int gt, int dt, const void* gate, const void* up, con
     check("iq_dequant_expert_f16");
 }
 
+void iq_dequant_qwen4_pair(int gu_type, int d_type, Qwen4ExpertExpansion first,
+                          Qwen4ExpertExpansion second, void* stream) {
+    constexpr unsigned per_row = 2048 / QK_K, blocks = 512 * per_row;
+    constexpr unsigned lanes = 32, subgroups = 4;
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<1>{2 * 3 * blocks * lanes, subgroups * lanes},
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(lanes)]] {
+            const auto sg = item.get_sub_group();
+            const unsigned linear = item.get_group(0) * subgroups + sg.get_group_linear_id();
+            const auto expert = linear < 3 * blocks ? first : second;
+            const unsigned local = linear % (3 * blocks);
+            const unsigned lane = sg.get_local_linear_id();
+            if (local >= 2 * blocks) {
+                const unsigned b = local - 2 * blocks;
+                dq_dispatch<sycl::half>(d_type, expert.down, b,
+                    reinterpret_cast<sycl::half*>(expert.out_down) + b * QK_K, lane);
+            } else {
+                const unsigned b = local / 2, up = local % 2;
+                const unsigned dest = (2 * (b / per_row) + up) * per_row + b % per_row;
+                dq_dispatch<sycl::half>(gu_type, up ? expert.up : expert.gate, b,
+                    reinterpret_cast<sycl::half*>(expert.out_gu) + dest * QK_K, lane);
+            }
+        });
+}
+
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
 #if defined(STRATA_HAVE_Q4S)
     if (gu_type == strata::core::kNativeTypeQ4s && d_type == strata::core::kNativeTypeQ4s) {
@@ -8715,10 +8751,13 @@ bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 
-bool qwen4_merge_down_supported(const NativeExpertLayout& l, void* stream) {
+bool qwen4_merge_down_supported(const NativeExpertLayout& l, void* stream, bool batch) {
     const char* swiglu = std::getenv("STRATA_FUSED_SWIGLU_Q81");
     auto* queue = strata::q_of(stream);
-    bool mixed = (l.gu_type == 12 || l.gu_type == 13) && (l.d_type == 13 || l.d_type == 14) &&
+    // Mixed down uses the down offset carried by the slot. The grouped gate/up
+    // produces the same Q8_1 activation for these three input formats.
+    const bool mixed_gate = l.gu_type == 12 || l.gu_type == 13 || (batch && l.gu_type == 23);
+    const bool mixed = mixed_gate && (l.d_type == 13 || l.d_type == 14) &&
         l.n_embd == 2048 && l.n_ff == 512 && !l.gu_nib && !l.tail_off &&
         strata::qwen4_bmg::verify(queue->get_device());
     return (qwen4_expert_match(l, queue) || mixed) && !g_grouped_v1 && !g_old_kernels && !g_split_multi &&
@@ -8828,12 +8867,139 @@ static void launch_qwen4_moe_down(const Qwen4SharedDown &shared,
             });
       });
 }
+
+// For the resident IQ4_XS/Q4_K cache, gate/up has already grouped
+// identical experts. Keep that order through down and restore top-eight
+// rank only for the final weighted sum. All partials stay in FP32.
+namespace qwen4_grouped_down {
+constexpr int out_width = 2048, n_exp = 8;
+constexpr int Cols = 8, Batch = 4, Local = 64;
+template <int Rows>
+inline void group_down_block(int first, const int* dst, const block_q8_1* hq, const uint8_t* blob, int col, int lane, float* partial) {
+    const block_q8_1* inputs[Rows];
+    int slots[Rows];
+#pragma unroll
+    for (int t = 0; t < Rows; t++) {
+        slots[t] = dst[first + t];
+        inputs[t] = hq + 16 * slots[t];
+    }
+    float acc[Cols][Rows]{};
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+#pragma unroll
+        for (int j = 0; j < Cols; j++) {
+            auto w = Split<12>::load(blob + qwen4_expert_layout().down_off + (col + j) * qwen4_expert_layout().d_row, k, 2 * lane);
+#pragma unroll
+            for (int t = 0; t < Rows; t++)
+                acc[j][t] += Split<12>::apply(w, inputs[t] + 8 * k, 2 * lane);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Rows; t++) {
+        sycl::vec<float, Cols> values;
+#pragma unroll
+        for (int j = 0; j < Cols; j++) values[j] = lanes_sum<16>(acc[j][t]);
+        if (!lane) __builtin_memcpy(partial + slots[t] * out_width + col, &values, sizeof(values));
+    }
+}
+inline void stage(sycl::queue& q, const unsigned long long* ptr, const int* starts, const int* counts, const int* dst,
+                  const block_q8_1* hq, int rows, float* partial) {
+    // Repeated experts are common. Stride over all groups when the plan
+    // contains more distinct experts than the initial wave of work.
+    const int physical = rows * 5;
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)
+        ->parallel_for(sycl::nd_range<1>{size_t(physical) * (out_width / Cols) * 16, Local},
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                           if (counts[1] != rows * n_exp) return;
+                           const int gi = it.get_global_linear_id() / 16;
+                           const int col = gi % (out_width / Cols) * Cols;
+                           const int lane = it.get_local_linear_id() % 16;
+                           for (int g = gi / (out_width / Cols); g < counts[0]; g += physical) {
+                               auto blob = reinterpret_cast<const uint8_t*>(ptr[g]);
+                               int first = starts[g], end = starts[g + 1];
+                               for (; first + Batch <= end; first += Batch)
+                                   group_down_block<Batch>(first, dst, hq, blob, col, lane, partial);
+                               switch (end - first) {
+                               case 3:
+                                   group_down_block<3>(first, dst, hq, blob, col, lane, partial);
+                                   break;
+                               case 2:
+                                   group_down_block<2>(first, dst, hq, blob, col, lane, partial);
+                                   break;
+                               case 1:
+                                   group_down_block<1>(first, dst, hq, blob, col, lane, partial);
+                                   break;
+                               }
+                           }
+                       });
+}
+template <int Tile>
+inline void combine(sycl::queue& q, const Qwen4SharedDown& shared, const int* counts, const float* partial, const float* weights,
+                    int rows, float* out) {
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)
+        ->parallel_for(sycl::nd_range<1>{size_t(rows) * (out_width / Tile) * 16, 128},
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                           if (counts[1] != rows * n_exp) return;
+                           const auto sg = it.get_sub_group();
+                           const int k = it.get_global_linear_id() / 16, token = k / (out_width / Tile);
+                           const int col = (k % (out_width / Tile)) * Tile;
+                           const int lane = sg.get_local_linear_id(), half = lane % 2;
+                           const float scale = 1.f / (1.f + sycl::native::exp(-shared.scalar[token]));
+                           float answer = 0.f;
+#pragma unroll
+                           for (int j = 0; j < Tile; j++) {
+                               // Do the first butterfly of the 32-lane shared projection in registers.
+                               float sum = 0.f;
+#pragma unroll
+                               for (int pair = 0; pair < 2; pair++) {
+                                   const int kb = lane / 2 + 8 * pair;
+                                   const auto& x = static_cast<const block_q8_1*>(shared.activation)[token * 16 + kb];
+                                   sycl::int4 input;
+                                   __builtin_memcpy(&input, x.qs + 16 * half, sizeof(input));
+                                   const int block = (col + j) * 16 + kb;
+                                   const auto codes = reinterpret_cast<const sycl::int4*>(shared.codes)[2 * block + half];
+                                   int dot = 0;
+#pragma unroll
+                                   for (int i = 0; i < 4; i++)
+                                       dot = strata::dp4a(codes[i], input[i], dot);
+                                   float term = 0.f;
+                                   term += float(static_cast<const sycl::half*>(shared.scales)[block]) * float(x.ds[0]) * float(dot);
+                                   sum += term;
+                               }
+#pragma unroll
+                               for (int off = 8; off; off >>= 1)
+                                   sum += sycl::permute_group_by_xor(sg, sum, off);
+                               if (lane == j) answer = sum;
+                           }
+                           // Every active lane combines a different contiguous column in rank order.
+                           if (lane < Tile) {
+                               const float* route = weights + token * n_exp;
+                               const float* values = partial + token * n_exp * out_width + col + lane;
+                               float tot = values[0] * route[0];
+#pragma unroll
+                               for (int r = 1; r < n_exp; r++)
+                                   tot += values[r * out_width] * route[r];
+                               const float sh = answer * scale;
+                               out[token * out_width + col + lane] = tot + sh;
+                           }
+                       });
+}
+} // namespace qwen4_grouped_down
+
 static void qwen4_dispatch_down(const Qwen4SharedDown &shared,
                                 const unsigned long long *ptr,
                                 const int32_t *starts, const int32_t *counts,
                                 const int32_t *dst, const block_q8_1 *hq,
                                 const float *weights, int rows, float *out,
                                 sycl::queue &q) {
+  if (shared.direct_cache && shared.partials && rows >= 2 && rows <= 8) {
+    qwen4_grouped_down::stage(q, ptr, starts, counts, dst, hq, rows, shared.partials);
+    if (rows <= 4)
+      qwen4_grouped_down::combine<4>(q, shared, counts, shared.partials, weights, rows, out);
+    else
+      qwen4_grouped_down::combine<8>(q, shared, counts, shared.partials, weights, rows, out);
+    return;
+  }
   if (shared.direct_cache && rows >= 4 && rows <= 8)
     launch_qwen4_moe_down<true>(shared, ptr, starts, counts, dst, hq, weights, rows, out, q);
   else
@@ -8875,7 +9041,7 @@ static void native_expert_grouped_impl(const NativeExpertLayout& L, const unsign
                                g_exp_phase != 2 && g_exp_phase != 3 && gu_fused_sycl_type_ok(L.gu_type);
     Qwen4SharedDown fallback;
     if (shared && shared->direct_cache &&
-        (fused_gu_sycl || v1 || L.had_block || cap_entries < 32 ||
+        (fused_gu_sycl || v1 || L.had_block || cap_entries < (shared->partials ? 16 : 32) ||
          cap_entries > 64)) {
       fallback = *shared;
       fallback.direct_cache = nullptr;

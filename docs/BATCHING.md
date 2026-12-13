@@ -45,6 +45,16 @@ asked, with a note when it is more than setup would recommend.
 "parallel": 2
 ```
 
+On the SYCL Qwen4 GGUF engine for Battlemage, `"drafting": "dflash2"` works with
+`"parallel"` from 2 to 8 when the engine supports it and the slots fit in VRAM.
+The slots share the draft weights and keep independent draft histories. Each active
+slot gets one row in the eight-row verification window. The remaining rows are split
+among requests that can use drafts, with any uneven shares rotating across windows.
+With eight active slots the window has room only for ordinary batch verification.
+The drafter buffers context updates while the window is full and applies them
+together before drafting resumes.
+Sampled requests and requests with penalties use their ordinary rows.
+
 With MTP (`--mtp` and `--spec`), `--batch-mtp` (in the config's `args`, or `STRATA_BATCH_MTP=1` in the server's
 environment) lets each batch slot verify one MTP proposal per window. It is opt-in; without it the batch behaviour
 described below is exactly the one without MTP. It needs VRAM per slot for the draft state and buffers, so check the
