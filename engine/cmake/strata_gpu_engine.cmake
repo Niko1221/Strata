@@ -1173,6 +1173,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(native_moe_gated_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_moe_gated_test COMMAND native_moe_gated_test)
   set_tests_properties(native_moe_gated_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # PR #9539: diagnostics must remain inert when disabled and count only explicit note calls when enabled.
+  add_executable(pr9539_diagnostics_test tests/core/pr9539_diagnostics_test.cpp)
+  target_include_directories(pr9539_diagnostics_test PRIVATE include)
+  add_test(NAME pr9539_diagnostics_off COMMAND pr9539_diagnostics_test off)
+  set_tests_properties(pr9539_diagnostics_off PROPERTIES ENVIRONMENT "STRATA_PR9539_DIAG=0")
+  add_test(NAME pr9539_diagnostics_on COMMAND pr9539_diagnostics_test on)
+  set_tests_properties(pr9539_diagnostics_on PROPERTIES ENVIRONMENT "STRATA_PR9539_DIAG=1")
+
   # PR #9539: native MoE combine must read pinned/mapped host CPU-miss rows bitwise
   # identically to the conventional device-resident parts buffer (CUDA only).
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
