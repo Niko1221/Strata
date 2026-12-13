@@ -6,7 +6,7 @@ The checkpoint still declares eight selected experts out of 256.
 The trial selects sixteen at inference time.
 
 **Evidence is limited to static checks and the isolated router.**
-All three router variants passed on one RTX 5060 Ti.
+All three router variants passed on an RTX 3080 and an RTX 5060 Ti.
 The complete engine, combined expert output, model quality and speed remain unverified.
 
 ## Static checks
@@ -44,6 +44,11 @@ tree. The patch paths start at its repository root.
 Use separate build directories for the three [variants](../design-device/README.md).
 The intended target uses `STRATA_GEOMETRY=q4_lite`, `STRATA_ENABLE_CUDA=ON`,
 `STRATA_WINDOW_MAX_T=8` and `STRATA_BW_Q4_BUILD=OFF`.
+For a two-target build on this machine pass
+`"-DCMAKE_CUDA_ARCHITECTURES=86-real;120a-real"` to CMake, including
+the quotes around the semicolon-separated option. Use the same target list
+for each arm. Blackwell-only sources retain their own target properties.
+Test each card separately with a single visible device.
 The experimental switches default to off. Keep the unmodified upstream
 source as the full-engine baseline.
 

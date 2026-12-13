@@ -21,12 +21,17 @@ Both K16 modes use the same selector. Stock can use a different kernel.
 Use a Windows x64 developer command prompt with MSVC and CUDA 13.5 on PATH.
 Start at the Strata repository root. The [static check](../design-host/README.md)
 needs the pinned commit in the local Git repository. The output directory
-must be new. Stop if any command fails.
+must be new. Stop if any command fails. Pick the matching GPU UUID from
+`nvidia-smi -L` and set `CUDA_VISIBLE_DEVICES` to that UUID for the test
+process. Use a separate directory per target.
 
 ```bat
 python -I -B research/moe-routing/design-host/validate.py . --prepare ../q4-router
 cd ../q4-router
-set "OPTS=-Iinclude -Isrc/engine/include -DSTRATA_Q4_OPT=1 -DSTRATA_VERIFY_MAX_T=8 -std=c++20 -DNDEBUG -O2 -Xcompiler=/EHsc,/utf-8,/MT,/O2 -gencode=arch=compute_120a,code=sm_120a --threads 1 --cudart=static"
+set "TARGET=-gencode=arch=compute_86,code=sm_86 --threads 5"
+rem For the RTX 5060 Ti use the following line instead of the one above.
+rem set "TARGET=-gencode=arch=compute_120a,code=sm_120a --threads 1"
+set "OPTS=-Iinclude -Isrc/engine/include -DSTRATA_Q4_OPT=1 -DSTRATA_VERIFY_MAX_T=8 -std=c++20 -DNDEBUG -O2 -Xcompiler=/EHsc,/utf-8,/MT,/O2 %TARGET% --cudart=static"
 nvcc %OPTS% -o stock.exe route_unit.cu
 nvcc %OPTS% -DSTRATA_Q4_K16=1 -o plain.exe route_unit.cu
 nvcc %OPTS% -DSTRATA_Q4_K16=1 -DSTRATA_Q4_TOKEN_ALPHA=1 -o alpha.exe route_unit.cu
@@ -45,8 +50,20 @@ alpha.exe alpha
 
 ## Result and limits
 
-All three modes printed `prefill, window and decode passed` on GPU 0,
-an RTX 5060 Ti, with CUDA 13.5.37 binaries targeting SM 120a.
+All three modes printed `prefill, window and decode passed` on both cards.
+CUDA 13.5.37 built each probe. The first SM 86 build could not find
+`cl.exe`. Starting the MSVC developer environment with a short process
+PATH resolved this. The table records separate single-card runs.
+
+| Device | Native target | Stock | Plain | Alpha |
+| --- | --- | --- | --- | --- |
+| GeForce RTX 3080 10 GB | sm_86 | pass | pass | pass |
+| GeForce RTX 5060 Ti 16 GB | sm_120a | pass | pass | pass |
+
+`cuobjdump --list-elf` identified two device images of the requested
+target in each of the six executables. [The run record](router-results.json)
+includes their local SHA-256 values. Rebuilds can have different digests.
+
 Five synthetic rows exercise ties, unequal scores, underflow and rank
 changes across lanes. Each call checks ordered IDs, finite weights
 against a CPU reference with absolute tolerance `2e-6`, and output

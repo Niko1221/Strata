@@ -13,8 +13,9 @@ The plain variant takes sixteen and divides by their sum. The corrected
 variant takes sixteen and divides by the sum of the first eight. The
 shared expert stays unchanged. See the [host patch](design-host/README.md)
 and [CUDA checks](design-device/README.md) for the pinned source and flags.
-The isolated router passed on an RTX 5060 Ti. This checks selection and
-weights only. The [analysis of the public totals](public-audit/REPORT-ja.md)
+The isolated router passed on an RTX 3080 (SM 86) and an RTX 5060 Ti
+(SM 120a). This checks selection and weights only.
+The [analysis of the public totals](public-audit/REPORT-ja.md)
 explains why paired answers, token counts and times are needed.
 
 ## Reproduce the checks

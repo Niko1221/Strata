@@ -1,0 +1,55 @@
+{
+  "commit": "68d642db54d4e41054f74ff09d9d173dbcaa446d",
+  "cuda": "13.5.37",
+  "scope": "isolated router",
+  "devices": [
+    {
+      "name": "RTX 3080",
+      "target": "sm_86",
+      "checks": [
+        {
+          "mode": "alpha",
+          "elf_images": 2,
+          "sha256": "a04239d7fddff6020f8ed027785c32155b9ac9c6e2ac7f4c4f48c2967cb32a39",
+          "result": "prefill, window and decode passed"
+        },
+        {
+          "mode": "plain",
+          "elf_images": 2,
+          "sha256": "c1c0760ed0f18ed300bc13619b5551795bc551f659c26f03f0abae613d8d57be",
+          "result": "prefill, window and decode passed"
+        },
+        {
+          "mode": "stock",
+          "elf_images": 2,
+          "sha256": "c16793019122c4d95facbcb3cfb1c9e103dbfb0af62eb0f3d59fb394ab745c39",
+          "result": "prefill, window and decode passed"
+        }
+      ]
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "target": "sm_120a",
+      "checks": [
+        {
+          "mode": "alpha",
+          "elf_images": 2,
+          "sha256": "6ebf95dcfac59330454eb13683b8b94499d6fe8ef0a2a94b71908241ed3fd337",
+          "result": "prefill, window and decode passed"
+        },
+        {
+          "mode": "plain",
+          "elf_images": 2,
+          "sha256": "603a257fe5d52971844f2933b666869be1744ab41f90867996e18cd12d20a3de",
+          "result": "prefill, window and decode passed"
+        },
+        {
+          "mode": "stock",
+          "elf_images": 2,
+          "sha256": "d00351214ea7f22d55c35a652ff52087c6af35722426d8ac9680896aae252806",
+          "result": "prefill, window and decode passed"
+        }
+      ]
+    }
+  ]
+}
