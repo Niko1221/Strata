@@ -24066,9 +24066,9 @@ int main(int argc, char** argv) {
             // the older checkpoint against 4 of 16 without it, #4677; it changes no emitted token, only which accepted rows the
             // session keeps); STRATA_SERVE_STOP_BOUND=0 turns it off
             static const bool stop_bound = strata::core::serve_stop_bound_on(std::getenv("STRATA_SERVE_STOP_BOUND"));
-            // a window that finishes after the server's STOP is dropped whole (no commit, no tokens): the session ends at the rows the
-            // client was sent.  Research switch, on by default; STRATA_SERVE_STOP_SKIP=0 turns it off (serve_stop_bound.hpp)
+            // STOP can drop an entire window. It emits no tokens and leaves the tentative indexer tail uncommitted.
             static const bool stop_skip = strata::core::serve_stop_skip_on(std::getenv("STRATA_SERVE_STOP_SKIP"));
+            bool dropped_window = false;
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
             int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
             int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
@@ -24716,6 +24716,7 @@ int main(int argc, char** argv) {
                         bool deferred = V1(A).commit_deferred();
                         for (int st = 0; deferred && st < pl_nf; ++st) deferred = VF(st, A).commit_deferred();
                         if (strata::core::serve_skip_stopped_window(true, true, false, false, deferred)) {
+                            dropped_window = true;
                             finish = "cancel";
                             if (B.launched) {
                                 doomed = true;
@@ -25410,11 +25411,15 @@ int main(int argc, char** argv) {
                         if (f) std::fclose(f);
                     }
                 }
-                // STOP arrived while this window ran: drop it whole (serve_skip_stopped_window).  Not committed, not printed - the server throws
-                // away every token after its STOP - so the session ends at the rows the client was sent and the next request continues
-                // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
+                // A skipped window can leave tentative indexer keys. Resume from a checkpoint on the next request.
+                // A request that ends by its cap or EOS never sets the stop flag.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
+                    dropped_window = true;
+                    const char* trace = std::getenv("STRATA_STOP_TRACE");
+                    if (trace && std::strcmp(trace, "1") == 0)
+                        std::fprintf(stderr, "strata serve: deferred STOP dropped p=%lld T=%d emitted=%lld\n",
+                                     (long long) p, T, (long long) produced_n);
                     finish = "cancel";
                     break;
                 }
@@ -25811,8 +25816,7 @@ int main(int argc, char** argv) {
                 // (the checkpoints taken while reading it are still good)
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
-                live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
-                if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
+                live_ok = strata::core::serve_decode_live_ok(o.prompt_cache > 0, req_ckpt, nf_hit, dropped_window);
             } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at

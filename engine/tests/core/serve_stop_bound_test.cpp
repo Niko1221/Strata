@@ -160,6 +160,59 @@ int main() {
     assert(strata::core::serve_stop_skip_on("1"));
     assert(strata::core::serve_stop_skip_on(""));
     assert(!strata::core::serve_stop_skip_on("0"));
+    // Scalar model of the QSA four-key sum before normalization. Verification overwrites the rolling
+    // tail in place. STOP in between verify and commit skips the normal snapshot restore.
+    struct Tail {
+        int slot[3] = {};
+        int append(int pos, int key) {
+            if (pos % 4 == 3) return slot[0] + slot[1] + slot[2] + key;
+            slot[pos % 4] = key;
+            return 0;
+        }
+    };
+    int replay_cases = 0;
+    for (int prefix = 2048; prefix <= 2052; ++prefix)   // 2051 immediately before and 2052 after the boundary
+        for (int width : {2, 3, 4, 8})
+            for (int checkpoint : {0, 2048, prefix - 1})
+                for (bool same_next : {false, true}) {
+                    auto prompt_key = [](int pos) { return pos - 2048 + 1; };
+                    Tail saved;
+                    for (int pos = 0; pos < checkpoint; ++pos) saved.append(pos, prompt_key(pos));
+                    Tail resident = saved;
+                    for (int pos = checkpoint; pos < prefix; ++pos) resident.append(pos, prompt_key(pos));
+                    const Tail clean = resident;
+                    // Cancel, resume at the same prefix, cancel again. The second proposal has different keys.
+                    for (int attempt : {1, 2}) {
+                        for (int j = 0; j < width; ++j) resident.append(prefix + j, 40 * attempt + 10 * j);
+                        const bool dropped = strata::core::serve_skip_stopped_window(true, true, false, false, true);
+                        assert(dropped);
+                        if (prefix == 2051 && width == 2 && attempt == 1) {
+                            Tail unsafe = resident;
+                            assert(unsafe.append(2051, 4) == 59);   // stale key from position 2052 instead of 2048
+                        }
+                        if (!strata::core::serve_decode_live_ok(true, true, false, dropped)) {
+                            resident = saved;
+                            for (int pos = checkpoint; pos < prefix; ++pos) resident.append(pos, prompt_key(pos));
+                        }
+                        // An identical continuation can hide the error. Compare against a fresh prefix for both.
+                        Tail resumed = resident, reference = clean;
+                        for (int j = 0; j < 8; ++j) {
+                            const int key = same_next ? 40 * attempt + 10 * j : prompt_key(prefix + j);
+                            const int got = resumed.append(prefix + j, key);
+                            const int want = reference.append(prefix + j, key);
+                            if (got != want) {
+                                std::cerr << "STOP tail mismatch at prefix " << prefix << " attempt " << attempt << '\n';
+                                return 1;
+                            }
+                        }
+                        ++replay_cases;
+                    }
+                }
+    for (int mask = 0; mask < 16; ++mask) {
+        const bool live = strata::core::serve_decode_live_ok(mask & 1, mask & 2, mask & 4, mask & 8);
+        assert(live == (mask == 3));   // cache enabled, request permits reuse, finite and no dropped window
+    }
+    std::cout << "SUMMARY stop_skip tail replay cases=" << replay_cases << " live cache cases=16 passed\n";
     // A ledger of the serial loop: windows of 1..6 rows; each window commits and prints its rows (bounded by the cap, as above) unless it is dropped;
     // STOP is seen from the end of window `stop_at` on (-1: never) and the loop breaks after the first window that saw it.
     // Properties: (1) no STOP, or the switch off: the ledger is the plain loop's; (2) the switch on and the stopped window eligible (not the
