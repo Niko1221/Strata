@@ -444,7 +444,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(128 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+    if (!mapped(256 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
@@ -822,14 +822,25 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 df2_logits_tail_sink(logits_, (int) n_dvocab_, topval_, ndraft_, d_lzt, tcs,
                                      tree_fork ? fn_ : reinterpret_cast<float*>(topscratch_));
             }
-            df2_select_tree(hsel_, topval_, toptok_,
-                            reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                            reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                            rank_, ndraft_, d_meta_ + 16,
-                            out_tok_ + 32, out_tok_ + 40, out_tok_ + 48,
-                            reinterpret_cast<uint32_t*>(out_tok_ + 56),
-                            reinterpret_cast<float*>(out_tok_ + 64),
-                            nullptr, nullptr, tcs, cb_q4, d_lzt);
+            if (tree16_mode_) {
+                df2_select_tree16(hsel_, topval_, toptok_,
+                                  reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                                  reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                                  rank_, ndraft_, strata::spec::TreePlan16::kMaxT, d_meta_ + 16,
+                                  out_tok_ + 128, out_tok_ + 144, out_tok_ + 160,
+                                  reinterpret_cast<uint32_t*>(out_tok_ + 176),
+                                  reinterpret_cast<float*>(out_tok_ + 192),
+                                  tcs, cb_q4, d_lzt);
+            } else {
+                df2_select_tree(hsel_, topval_, toptok_,
+                                reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                                reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                                rank_, ndraft_, d_meta_ + 16,
+                                out_tok_ + 32, out_tok_ + 40, out_tok_ + 48,
+                                reinterpret_cast<uint32_t*>(out_tok_ + 56),
+                                reinterpret_cast<float*>(out_tok_ + 64),
+                                nullptr, nullptr, tcs, cb_q4, d_lzt);
+            }
             if (tree_fork) {
                 cudaEventRecord(ev_hs_[1], cs2_);
                 cudaStreamWaitEvent(cs, ev_hs_[1], 0);
@@ -1004,6 +1015,19 @@ void Dflash2Drafter::set_tree_mode(bool on, bool tail_sink) {
     tree_sink_ = tail_sink;
 }
 
+void Dflash2Drafter::set_tree16_mode(bool on, bool tail_sink) {
+    if (on == tree16_mode_ && on == tree_mode_ && tail_sink == tree_sink_) return;
+    if (device_ >= 0) {
+        const OnDevice on_device(device_);
+        cudaDeviceSynchronize();
+        for (auto& e : exec_tree_)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    }
+    tree16_mode_ = on;
+    tree_mode_ = on;
+    tree_sink_ = tail_sink;
+}
+
 void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
     plan = {};
     if (!tree_mode_ || h_out_ == nullptr) return;
@@ -1012,12 +1036,39 @@ void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
     const volatile int32_t* pi = h_out_;
     const volatile uint32_t* pu = reinterpret_cast<const volatile uint32_t*>(h_out_);
     const volatile float* pf = reinterpret_cast<const volatile float*>(h_out_);
+    if (tree16_mode_) {
+        for (int u = 0; u < n_nodes; ++u) {
+            plan.tok[u] = pi[128 + u];
+            plan.parent[u] = pi[144 + u];
+            plan.depth[u] = pi[160 + u];
+            plan.anc_mask[u] = pu[176 + u];
+            plan.reach[u] = pf[192 + u];
+        }
+        return;
+    }
     for (int u = 0; u < n_nodes; ++u) {
         plan.tok[u] = pi[32 + u];
         plan.parent[u] = pi[40 + u];
         plan.depth[u] = pi[48 + u];
         plan.anc_mask[u] = pu[56 + u];
         plan.reach[u] = pf[64 + u];
+    }
+}
+
+void Dflash2Drafter::last_tree16(strata::spec::TreePlan16& plan) const {
+    plan = {};
+    if (!tree16_mode_ || h_out_ == nullptr) return;
+    constexpr int kN = strata::spec::TreePlan16::kMaxT;
+    plan.T = kN;
+    const volatile int32_t* pi = h_out_;
+    const volatile uint32_t* pu = reinterpret_cast<const volatile uint32_t*>(h_out_);
+    const volatile float* pf = reinterpret_cast<const volatile float*>(h_out_);
+    for (int u = 0; u < kN; ++u) {
+        plan.tok[u] = pi[128 + u];
+        plan.parent[u] = pi[144 + u];
+        plan.depth[u] = pi[160 + u];
+        plan.anc_mask[u] = pu[176 + u];
+        plan.reach[u] = pf[192 + u];
     }
 }
 
@@ -1482,7 +1533,7 @@ bool Dflash2Drafter::draft_block_only(int64_t s, int32_t anchor, int32_t* drafts
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
     const OnDevice on_device(device_);
-    cudaGraphExec_t& ex = exec_[0];
+    cudaGraphExec_t& ex = tree_mode_ ? exec_tree_[0] : exec_[0];
     if (!prof_ && !ex) {
         for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s + i); }
         if (!capture(0, nullptr, err)) return false;
