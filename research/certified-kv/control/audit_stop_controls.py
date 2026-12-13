@@ -24,6 +24,12 @@ PHASE = {
 }
 FIELDS = ("gdn", "kv", "ple", "pooled")
 WIDTH = 248320
+# The original capture predates STATE_REUSE. Accept its two exact script
+# digests together, never a mixture of old and current capture scripts.
+LEGACY = (
+    "c4e7cac34e8c4632ddbec759d3fd6c199a7faa779de1332eb121b2d5a72ac81a",
+    "eab771791cd481b06dd114788584e65297418137cebe59984f9decddcf82a6af",
+)
 
 
 def require(value):
@@ -178,10 +184,21 @@ def audit(root):
     require(len(plan["prompt"]) == 2051 and len(plan["tail"]) == len(plan["fork"]) == 2)
     for key, value in {"STRATA_DETERMINISTIC": "1", "STRATA_PREFILL_CPU_SHARE": "0", "STRATA_SPEC_FIXED": "1", "STRATA_HP_RESIDUAL": "1"}.items():
         require(plan["env"][key] == value)
-    for file in ("stop_controls.py", "stop_probe.py"):
-        require(sha256((HERE / file).read_bytes()).hexdigest() == plan["sha256"][file])
+    scripts = ("stop_probe.py", "stop_controls.py")
+    captured = tuple(plan["sha256"][name] for name in scripts)
+    require(captured in (LEGACY, tuple(sha256((HERE / name).read_bytes()).hexdigest() for name in scripts)))
     data = {a: load(root / a, plan) for a in ARMS}
     saved = read(root / "report.json")
+    reuse = {a: {k: r.get("reuse") for k, r in rows.items()} for a, rows in data.items()}
+    if all(info is None for rows in reuse.values() for info in rows.values()):
+        require(saved.get("reuse", "unknown") == "unknown")
+    else:
+        require(captured != LEGACY and saved["reuse"] == reuse)
+        for a, rows in data.items():
+            for k, row in rows.items():
+                source = "fresh" if not row["resume"] else "live" if k == "live" else "checkpoint"
+                once = k.startswith("reset") or (a == "matched" and PHASE[k] == "boundary")
+                require(row["reuse"] == dict(source=source, live_ok=not (row["dropped"] or once), dropped_window=bool(row["dropped"])))
     reference = data["fresh"]["long"]
     witness = (
         reference["windows"] == [[2050, 1], [2051, 2]]

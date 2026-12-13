@@ -25956,6 +25956,12 @@ int main(int argc, char** argv) {
                              (unsigned long long) h_pool, (unsigned long long) h_kv, (unsigned long long) h_mtp,
                              (unsigned long long) h_stale, (unsigned long long) h_dead,
                              (unsigned long long) h_pool_full, ss.ple_prev[0], ss.ple_prev[1]);
+                // The hash describes physical buffers, even when a drop invalidates them.
+                // Report this request's actual restore path and the resulting live eligibility separately.
+                const char* reuse_source = resume == 0 ? "fresh" : reread_to > 0 ? "reread" :
+                                           from_live ? "live" : "checkpoint";
+                std::fprintf(stderr, "strata serve: STATE_REUSE resume=%lld source=%s live_ok=%d dropped_window=%d\n",
+                             (long long) resume, reuse_source, (int) live_ok, (int) dropped_window);
             }
             const int64_t req_hits = drive.d.cache_hits - decode_hits0;
             const int64_t req_look = (drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused) - decode_look0;

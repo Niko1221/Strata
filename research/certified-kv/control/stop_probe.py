@@ -68,6 +68,7 @@ WINDOW = re.compile(r"strata trace: window (\d+) (\d+) [0-9.]+ ms")
 DROP = re.compile(r"strata serve: deferred STOP dropped p=(\d+) T=(\d+) emitted=(\d+)")
 SUMMARY = re.compile(r"strata serve: prompt (\d+) tokens = (\d+) reused .*?, (\d+) checkpoints$")
 STATE = ("gdn", "ple", "tail", "pooled", "kv", "mtp", "stale", "dead", "pooled_full")
+REUSE = re.compile(r"strata serve: STATE_REUSE resume=(\d+) source=(fresh|live|checkpoint|reread) live_ok=([01]) dropped_window=([01])")
 
 
 class Incomplete(ValueError):
@@ -151,10 +152,36 @@ def first_logits(blob, first):
     return hashlib.sha256(blob).hexdigest()
 
 
-def consume_response(next_line, send, ids, cap, resume, stop):
+def check_reuse(info, resume, dropped, once):
+    """Check a reported source against the fixed probe plan, never infer a missing one."""
+    if info is None:
+        return
+    source = {0: "fresh", PIN: "checkpoint", PIN + 3: "live"}.get(resume)
+    require(source is not None and info["source"] == source, "unexpected restore source")
+    require(info["dropped_window"] is dropped, "drop diagnostic mismatch")
+    require(info["live_ok"] is (not dropped and not once), "live eligibility mismatch")
+
+
+def reuse_report(groups):
+    """Old executables provided fingerprints and lengths only."""
+    result = {arm: {name: r.get("reuse") for name, r in rows.items()} for arm, rows in groups.items()}
+    present = {info is not None for rows in result.values() for info in rows.values()}
+    require(len(present) == 1, "partial reuse diagnostics")
+    if False in present:
+        return "unknown"
+    for arm, rows in groups.items():
+        for name, row in rows.items():
+            once = name.startswith("reset") or (arm == "matched" and name in ("at2051", "at2052"))
+            check_reuse(row["reuse"], row["resume"], bool(row["dropped"]), once)
+            if row["reuse"]["source"] == "live":
+                require(name == "live" and rows["cap"]["reuse"]["live_ok"], "ineligible live source")
+    return result
+
+
+def consume_response(next_line, send, ids, cap, resume, stop, once=False):
     """React to stderr's flushed pre-verification marker, never to a timer."""
     tokens, windows, drops, checkpoints, states = [], [], [], [], []
-    done = summary = sent = None
+    done = summary = sent = diagnostic = None
     reuse = []
     while done is None or summary is None:
         channel, line = next_line()
@@ -172,6 +199,11 @@ def consume_response(next_line, send, ids, cap, resume, stop):
                 checkpoints.append(int(m[1]))
             elif line.startswith("strata serve: STATE_HASH "):
                 states.append(line)
+            elif line.startswith("strata serve: STATE_REUSE"):
+                m = REUSE.fullmatch(line)
+                require(not diagnostic and m and int(m[1]) == resume, "invalid reuse diagnostic")
+                diagnostic = dict(source=m[2], live_ok=m[3] == "1", dropped_window=m[4] == "1")
+                check_reuse(diagnostic, resume, stop, once or len(ids) < 2051)
             elif m := SUMMARY.fullmatch(line):
                 require(summary is None, "duplicate request summary")
                 summary = list(map(int, m.groups()))
@@ -230,6 +262,7 @@ def consume_response(next_line, send, ids, cap, resume, stop):
         checkpoint_at=checkpoints,
         retained=summary[2],
         state=receipt,
+        reuse=diagnostic,
     )
 
 
@@ -348,6 +381,7 @@ def compare(rows, refs):
     return dict(
         passed=passed,
         comparisons=result,
+        reuse=reuse_report({"stopped": rows, "fresh": refs}),
         scope="First full vocabulary logit row per GEN and emitted IDs. State fingerprints are diagnostics, not proofs of cache equality. Synthetic single-GPU suffix windows only.",
     )
 

@@ -76,6 +76,42 @@ def complete():
 
 
 class TestProbe(unittest.TestCase):
+    def test_observed_reuse_not_inferred_from_resume_length(self):
+        for ids, cap, resume, stop, source, eligible in (
+            (probe.PROMPT, 32, 0, True, "fresh", False),
+            (probe.PROMPT, 32, probe.PIN, True, "checkpoint", False),
+            (probe.PROMPT, 2, probe.PIN, False, "checkpoint", True),
+            (probe.PROMPT + [5, 7], 1, 2052, False, "live", True),
+            (probe.RESET, 1, 0, False, "fresh", False),
+        ):
+            lines = list(events(ids, cap, resume, stop))
+            old = replay(lines, ids, cap, resume, stop)
+            self.assertIsNone(old["reuse"])
+            marker = f"strata serve: STATE_REUSE resume={resume} source={source} live_ok={int(eligible)} dropped_window={int(stop)}"
+            lines.insert(-2, ("err", marker))
+            current = replay(lines, ids, cap, resume, stop)
+            self.assertEqual(current["state"], old["state"])
+            self.assertEqual(current["reuse"], dict(source=source, live_ok=eligible, dropped_window=stop))
+            for bad in (
+                marker.replace(f"resume={resume}", "resume=37"),
+                marker.replace(f"source={source}", "source=reread"),
+                marker.replace(f"source={source}", "source=live" if source != "live" else "source=checkpoint"),
+                marker.replace(f"live_ok={int(eligible)}", f"live_ok={int(not eligible)}"),
+                marker.replace(f"dropped_window={int(stop)}", f"dropped_window={int(not stop)}"),
+                marker + " live_ok=1",
+            ):
+                with self.subTest(marker=bad), self.assertRaises(probe.Incomplete):
+                    replay([*lines[:-3], ("err", bad), *lines[-2:]], ids, cap, resume, stop)
+            with self.assertRaises(probe.Incomplete):
+                replay([*lines[:-2], ("err", marker), *lines[-2:]], ids, cap, resume, stop)
+
+    def test_legacy_receipt_cannot_be_upgraded_by_guessing(self):
+        rows, refs = complete()
+        self.assertEqual(probe.compare(rows, refs)["reuse"], "unknown")
+        rows["stop2051"]["reuse"] = dict(source="fresh", live_ok=False, dropped_window=True)
+        with self.assertRaises(probe.Incomplete):
+            probe.compare(rows, refs)
+
     def test_native_wire_order_and_first_logit_index(self):
         ids = probe.PROMPT
         engine = Mock()

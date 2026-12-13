@@ -55,6 +55,41 @@ def fixture(arm):
 
 
 class Controls(unittest.TestCase):
+    @patch.object(c.probe, "VOCAB", 5000)
+    def test_reuse_is_separate_from_parity(self):
+        data = {arm: fixture(arm) for arm in c.ARMS}
+        old = c.compare(data)
+        self.assertEqual(old["reuse"], "unknown")
+        legacy = {k: v for k, v in old.items() if k != "reuse"}
+        c.check_report(legacy, old)
+        for arm in c.ARMS:
+            for name, ids, cap, resume, stop, once in c.protocol(arm):
+                row = data[arm][name]
+                source = "fresh" if not resume else "checkpoint" if resume == c.PIN else "live"
+                row["reuse"] = dict(source=source, live_ok=not (stop or once), dropped_window=stop)
+        current = c.compare(data)
+        self.assertTrue(current["passed"])
+        with self.assertRaises(c.probe.Incomplete):
+            c.check_report(legacy, current)
+        info = current["reuse"]["stopped"]
+        self.assertFalse(info["at2051"]["live_ok"])
+        self.assertEqual(info["at2052"]["source"], "checkpoint")
+        self.assertEqual(info["branch"]["source"], "checkpoint")
+        self.assertTrue(info["cap"]["live_ok"])
+        self.assertEqual(info["live"]["source"], "live")
+        self.assertFalse(current["reuse"]["matched"]["at2051"]["live_ok"])
+        data["stopped"]["at2051"]["state"]["ple"] = "f" * 16
+        self.assertFalse(c.compare(data)["passed"])
+        for arm, case, key, value in (
+            ("stopped", "at2051", "live_ok", True),
+            ("stopped", "branch", "source", "live"),
+            ("matched", "at2052", "live_ok", True),
+            ("fresh", "live", "source", "checkpoint"),
+            ("matched", "live", "source", "checkpoint"),
+        ):
+            with patch.dict(data[arm][case]["reuse"], {key: value}), self.assertRaises(c.probe.Incomplete):
+                c.compare(data)
+
     def test_matched_and_fresh_protocol(self):
         requests = {a: {k: tuple(v) for k, *v in c.protocol(a)} for a in c.ARMS}
         for arm in c.ARMS:

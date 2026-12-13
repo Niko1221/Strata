@@ -20,7 +20,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "stop_probe.py"
-if hashlib.sha256(SOURCE.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != ("c4e7cac34e8c4632ddbec759d3fd6c199a7faa779de1332eb121b2d5a72ac81a"):
+if hashlib.sha256(SOURCE.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != ("ba4b5f05ebe523b4af231840e774f58e61249379e052c4602095bd6ad6554073"):
     raise RuntimeError("expected the frozen STOP probe")
 SPEC = importlib.util.spec_from_file_location("stop_probe", SOURCE)
 probe = importlib.util.module_from_spec(SPEC)
@@ -96,7 +96,7 @@ class Capture(probe.Session):
         payload = command(ids, cap, once)
         with driver._deadline(self.child, "GEN", pair.GEN_NS / 1e9):
             driver._send(self.child, payload)
-            row = probe.consume_response(self.read, lambda data: driver._send(self.child, data), ids, cap, resume, stop)
+            row = probe.consume_response(self.read, lambda data: driver._send(self.child, data), ids, cap, resume, stop, once)
         blob = (self.directory / f"first.{self.index}").read_bytes()
         self.index += 1
         folder = self.directory.parent
@@ -220,6 +220,7 @@ def load_arm(folder):
             and len(row["ids"]) == (1 if stop else cap),
             "wrong control request",
         )
+        probe.check_reuse(row.get("reuse"), resume, stop, once)
         if ids != probe.RESET:
             require(
                 row["retained"] == 1 and row["checkpoint_at"] == ([PIN] if resume == 0 else []),
@@ -274,10 +275,17 @@ def compare(data):
         continuation=continuation,
         failures=failures,
         comparisons=comparisons,
+        reuse=probe.reuse_report(data),
         scope="First full target row of each paired synthetic GEN. Exact binary32 gap > 2*observed max error "
         "is retrospective only. It cannot override a parity failure. State hashes omit inactive tails. "
         "Deterministic suffix-only settings differ from the original pilot.",
     )
+
+
+def check_report(saved, current):
+    if "reuse" not in saved:
+        saved = dict(saved, reuse="unknown")
+    require(saved == current, "changed comparison report")
 
 
 def main():
@@ -343,7 +351,7 @@ def main():
     if args.mode == "run":
         fixed.save(root / "report.json", report)
     elif (root / "report.json").exists():
-        require(json.loads((root / "report.json").read_bytes()) == report, "changed comparison report")
+        check_report(json.loads((root / "report.json").read_bytes()), report)
     print(json.dumps({k: v for k, v in report.items() if k != "comparisons"}))
     require(report["passed"], "strict parity or coverage failed. See report and private rows")
 
