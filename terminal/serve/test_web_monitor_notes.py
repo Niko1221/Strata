@@ -33,7 +33,7 @@ def gpu_cards_block(text: str) -> str:
 
 STUBS = """
 const els = {};
-const $ = (id) => (els[id] ||= {id, textContent: "", innerHTML: "", title: ""});
+const $ = (id) => (els[id] ||= {id, textContent: "", innerHTML: "", title: "", style: {}});
 const esc = (s) => String(s);
 const fmt = (n, d = 0) => (n == null ? "–" : Number(n).toFixed(d));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));
@@ -83,6 +83,31 @@ class GpuNote(unittest.TestCase):
                   f"renderAbout({{}}, {json.dumps(self.MAC_HW)}, {json.dumps(self.MAC_ST)});\n"
                   "console.log(JSON.stringify(rows['facts-hw'].find(r => r[0] === 'GPU')[1]));")
         self.assertEqual(run_node(script), f"Apple M5 Max, 122 GB · {MAC_NOTE}")
+
+
+@unittest.skipUnless(NODE, "node is needed to run the page's own code")
+class ConversationCacheNote(unittest.TestCase):
+    def test_parking_hint_agrees_with_the_engine(self):
+        app = (WEB / "app.js").read_text(encoding="utf-8")
+        script = (STUBS + function_source(app, "render") + function_source(app, "renderConvCache") + """
+const tab = "monitor", modelOp = null, busy = null, imageBusy = false;
+const setPill = () => {}, imageLive = () => false, modelButton = () => {};
+const renderMonitor = () => {}, facts = () => {}, tr = (key, fallback) => fallback;
+function note(engine, enabled) {
+    render({engine, live: {state: "idle"}, conversation_cache: {enabled}});
+    return {text: $("cc-note").textContent, bars: !$("cc-bars").hidden};
+}
+const lite = {arch: "qwen4exp_q4_lite"};
+console.log(JSON.stringify({lite: note(lite, false), main: note({arch: "qwen3_8"}, false),
+    unknown: note({}, false), enabled: note(lite, true)}));
+""")
+        notes = run_node(script)
+        self.assertNotIn("--conversation-cache-mib", notes["lite"]["text"])
+        self.assertFalse(notes["lite"]["bars"])
+        self.assertIn("--conversation-cache-mib", notes["main"]["text"])
+        self.assertIn("--conversation-cache-mib", notes["unknown"]["text"])
+        self.assertIn("continues a parked conversation", notes["enabled"]["text"])
+        self.assertTrue(notes["enabled"]["bars"])
 
 
 if __name__ == "__main__":
