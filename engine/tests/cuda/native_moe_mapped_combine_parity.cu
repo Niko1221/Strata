@@ -1,6 +1,7 @@
 // Verify native MoE combine can consume pinned, mapped host rows directly.
 // The reference copies the same rows to device memory before invoking the same kernel.
 #include "strata/kernels/native_moe.hpp"
+#include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,7 @@ int main() {
     CK(cudaGetDeviceCount(&count_devices));
     if(count_devices==0) return 77;
     CK(cudaSetDevice(0));
-    constexpr int K=10, N=256;
+    constexpr int K=int(strata::core::kCompiledGeometry.n_expert_used), N=256;
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop,0));
     if(!prop.canMapHostMemory) {
@@ -61,11 +62,15 @@ int main() {
     CK(cudaMemcpyAsync(dst,h_dst.data(),h_dst.size()*sizeof(int),cudaMemcpyHostToDevice,stream));
     const int nd=int(h_dst.size());
     CK(cudaMemcpyAsync(n_dst,&nd,sizeof(nd),cudaMemcpyHostToDevice,stream));
-    std::printf("alignment mapped=%zu parts=%zu hits=%zu shared=%zu out_mapped=%zu out_device=%zu N_mod4=%d max_tokens=%d\\n",
+    std::printf("alignment mapped=%zu parts=%zu hits=%zu shared=%zu out_mapped=%zu out_device=%zu N_mod4=%d max_tokens=%d\n",
         reinterpret_cast<uintptr_t>(mapped)&15u, reinterpret_cast<uintptr_t>(parts)&15u,
         reinterpret_cast<uintptr_t>(hits)&15u, reinterpret_cast<uintptr_t>(shared)&15u,
         reinterpret_cast<uintptr_t>(out_mapped)&15u, reinterpret_cast<uintptr_t>(out_device)&15u,
         N&3, strata::kernels::native_moe_combine_hits_supported(mapped,shared,out_mapped,N,K,8));
+    if (!strata::kernels::native_moe_combine_hits_supported(mapped,shared,out_mapped,N,K,8)) {
+        std::fprintf(stderr,"compiled geometry does not admit mapped combine: K=%d N=%d\\n",K,N);
+        return 3;
+    }
     int cases=0;
     for(int tokens : {1,2,4,8}) {
         const size_t part_bytes=size_t(tokens)*K*N*sizeof(float);
