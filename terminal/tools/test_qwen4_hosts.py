@@ -136,7 +136,7 @@ class Order(Fake):
         sites, _urls, _m, switch = self.plan()
         self.assertEqual(sites, ["modelscope.cn", "modelscope.ai", "huggingface"])
         self.assertEqual([self.port_site[port_of(u)] for u in self.measured], ["modelscope.ai", "modelscope.cn"])      # Hugging Face is not measured: the person chose
-        self.assertEqual(switch, 2.5 * MB)                           # half the next measured host's pace (Hugging Face was not measured: nothing to leave for)
+        self.assertEqual(switch, 1.5 * MB)                           # 0.3 of the next measured host's pace (Hugging Face was not measured: nothing to leave for)
 
     def test_modelscope_nothing_answers_the_listed_order(self):
         self.setting("modelscope")
@@ -149,7 +149,7 @@ class Order(Fake):
         sites, _u, _m, switch = self.plan()
         self.assertEqual(sites, ["modelscope.ai", "huggingface", "modelscope.cn"])
         self.assertEqual([self.port_site[port_of(u)] for u in self.measured], list(SITES))        # all three, one after the other
-        self.assertEqual(switch, 5 * MB)                             # leave the first host when it falls under half of Hugging Face's measured pace
+        self.assertEqual(switch, 3 * MB)                             # leave the first host when it falls under 0.3 of Hugging Face's measured pace
         self.assertIn("ModelScope (modelscope.ai) first", self.out.getvalue())
         self.assertIn("Hugging Face 10.0 MB/s", self.out.getvalue())
 
@@ -158,7 +158,7 @@ class Order(Fake):
         self.pace(huggingface=46 * MB, ai=14.5 * MB, cn=3.2 * MB)     # the owner PC's numbers
         sites, _u, _m, switch = self.plan()
         self.assertEqual(sites, list(SITES))
-        self.assertAlmostEqual(switch, 7.25 * MB)
+        self.assertAlmostEqual(switch, 4.35 * MB)
 
     def test_auto_hugging_face_keeps_first_place_inside_the_margin(self):
         self.setting("auto")
@@ -450,10 +450,11 @@ class Rules(unittest.TestCase):
         self.assertEqual(DS.rank({}, ["a", "b"], home="a"), ["a", "b"])
 
     def test_switch_below_is_half_the_next_pace_and_only_toward_a_host_worth_it(self):
-        self.assertEqual(DS.switch_below({"a": 40 * MB, "b": 30 * MB, "c": 1 * MB}, ["a", "b", "c"]), 15 * MB)
+        self.assertEqual(DS.switch_below({"a": 40 * MB, "b": 30 * MB, "c": 1 * MB}, ["a", "b", "c"]), 9 * MB)
         self.assertIsNone(DS.switch_below({"a": 40 * MB, "b": 0.5 * MB}, ["a", "b"]))                  # a host that gives 0.5 MB/s is not worth leaving for
-        self.assertEqual(DS.switch_below({"a": 40 * MB, "b": 2.2 * MB}, ["a", "b"]), 1.1 * MB)
+        self.assertEqual(DS.switch_below({"a": 40 * MB, "b": 2.2 * MB}, ["a", "b"]), 1 << 20)
         self.assertIsNone(DS.switch_below({"a": 40 * MB}, ["a"]))
+        self.assertEqual(DS.switch_below({"a": 40 * MB, "b": 300 * MB}, ["a", "b"]), 10 << 20)          # a warm CDN measured at 300 MB/s does not make 40 MB/s a collapse
 
     def test_arrange_by_setting(self):
         names = lambda sources: [s.get("site", "mine") for s in sources]        # noqa: E731

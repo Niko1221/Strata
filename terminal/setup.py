@@ -11843,7 +11843,7 @@ def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None) -> tup
         names = {s: download_source.SITE_NAMES.get(s, s) for s in sites}
         if rates:
             ok(f"download source: {names[sites[0]]} first ({download_source.describe(rates, sites, names)}); "
-               f"Automatic measured it just now. Change it with --source huggingface|modelscope or the Download source setting.")
+               f"measured just now. Change it with --source auto|huggingface|modelscope or the Download source setting.")
         elif choice != "auto":
             say(f"  Download source: {names[sites[0]]} first (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}); the other hosts are the fallback.")
     return urls, tuple(hosted), switch

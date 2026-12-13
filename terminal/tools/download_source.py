@@ -8,6 +8,13 @@ Setting (owner 2026-12-04: only files pinned identical by SHA-256 may come from 
   fallback, and a download that crawls or breaks switches to it.  Never silent: the choice and its reason are said.
 * ``huggingface`` / ``modelscope``: that source (ModelScope keeps Hugging Face as its fallback after an error; Hugging Face has none).
 
+Strata's own Qwen4-35B-A3B repo (the ``.strata`` tiers, PLE tables, draft layer, Vision, Loop, tokenizer files; W1-12, 0.2.31) is held by THREE hosts: Hugging Face and ModelScope's two
+sites (www.modelscope.ai, www.modelscope.cn).  data/qwen4-sources.json tags each with its ``site``; ``arrange`` / ``rank`` / ``switch_below`` below order them by the setting:
+huggingface = Hugging Face, then ModelScope; modelscope = the faster ModelScope site (measured), then Hugging Face; auto = all three measured at download time (16 ranged reads each, 1 MiB
+warm-up, 4 s cap, once per run), the fastest first, Hugging Face keeps first place unless another host is 1.25 times faster.  A host whose first byte takes longer than the cap counts as
+"did not answer" (ModelScope's .ai answers a cold range after 12-18 s from most places): it stays in the list as a fallback, last.  Measured 2026-12-13 from five places (the owner PC and four rented
+boxes, see phaseA-tests/notes-ms0231.md): Hugging Face is the fastest almost everywhere; on a box in mainland China www.modelscope.cn gave 110 MB/s against Hugging Face's 18.
+
 Where it is kept: ``download-source.json`` beside the user's settings.json (setup.source_home(): the app's data folder, or %APPDATA%/Strata, ~/.config/strata; never the Control folder, which an update replaces) (``{"download_source": "auto"}``); the app's settings screen and
 ``setup.py --set-source`` write it.  Order of precedence: ``--source`` / ``STRATA_SOURCE`` of this run, then the saved setting, then ``auto``.
 
@@ -34,9 +41,10 @@ MS_WINS_BY = 1.5                # ModelScope is chosen when it is this many time
 MIN_RATE = 256 << 10            # bytes/s: a source below this has not answered usefully
 WARM_BYTES = 1 << 20            # bytes each connection reads before its pace is timed: TCP slow start and a cold range's first seconds are not the host's speed
 AUTO_WINS_BY = 1.25             # three hosts (Qwen4 .strata): the first host (Hugging Face) keeps first place unless another is this many times faster
-SWITCH_FRACTION = 0.5           # the first host is left mid-download when its pace falls under this fraction of the next host's measured pace ...
+SWITCH_FRACTION = 0.3           # the first host is left mid-download when its pace falls under this fraction of the next host's measured pace (the 16-connection measurement reads about twice what a download gets, so 0.3 of it is about 0.7 of what the other host would give) ...
 SWITCH_FLOOR = 1 << 20          # ... but never under 1 MiB/s, and only toward a host that was measured at least ...
 SWITCH_WORTH = 2 << 20          # ... this fast
+SWITCH_CAP = 10 << 20           # a download that keeps 10 MB/s is not leaving, whatever the other host measured
 
 
 def settings_path(home: "str | os.PathLike[str]") -> Path:
@@ -229,11 +237,12 @@ def arrange(sources: list, setting: str, rates: dict | None = None) -> list:
 
 
 def switch_below(rates: dict, ordered: list) -> float | None:
-    """The pace (bytes/s) under which a download from `ordered[0]` goes on from the next host: SWITCH_FRACTION of the best pace measured for another host
-    (at least SWITCH_FLOOR), and only when another host was measured at SWITCH_WORTH or more.  None: no host worth leaving for, so a slow pace is waited out."""
+    """The pace (bytes/s) under which a download from `ordered[0]` goes on from the next host: SWITCH_FRACTION of the best pace measured for another host (at least SWITCH_FLOOR, at most
+    SWITCH_CAP: a measurement of a warm CDN reads 300 MB/s where the download gets 40, so a fraction of it alone would leave a healthy host), and only when another host was measured at
+    SWITCH_WORTH or more.  None: no host worth leaving for, so a slow pace is waited out."""
     others = [rates.get(s) or 0 for s in ordered[1:]]
     alt = max(others, default=0)
-    return max(SWITCH_FLOOR, SWITCH_FRACTION * alt) if alt >= SWITCH_WORTH else None
+    return min(SWITCH_CAP, max(SWITCH_FLOOR, SWITCH_FRACTION * alt)) if alt >= SWITCH_WORTH else None
 
 
 def describe(rates: dict, ordered: list, names: dict) -> str:
