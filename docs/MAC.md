@@ -297,7 +297,7 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_PROMPT=window` | Read the prompt through decode windows (slow, exact fallback; about 190 tok/s in an earlier measurement, 58 to 61 on an M5 Max shared with another user in the macOS 15 check). Set by Strata on macOS below 26 |
 | `STRATA_METAL_PROMPT_GEMM=0` | A streaming Mac: no prompt GEMM kernels (they need macOS 26). Set by Strata on macOS below 26 |
 | `COOP_K4=0` | Skip the matrix-layout probe (it compiles a macOS 26 kernel); the M4 tile choice is used. Set by Strata on macOS below 26 |
-| `STRATA_METAL_PROMPT_CHUNK=N` | Prompt rows per chunk. The resident server’s `--prefill auto` fallback uses 1024 rows and up to four chunks per call. Other resident reads default to 2048; see streaming above. |
+| `STRATA_METAL_PROMPT_CHUNK=N` | Prompt rows per chunk. Resident default 2048; the resident server’s `--prefill auto` fallback hands each call up to four chunks; see streaming above. |
 | `STRATA_METAL_MTP_Q8=0` | The draft layer's matrices in BF16 instead of Q8_0 |
 | `STRATA_METAL_MTP_CHAIN=0` | One GPU submission per draft step instead of one per round |
 | `STRATA_METAL_FUSE=0`, `STRATA_METAL_LAZY_FOLD=0` | Turn off two decode fusions (same tokens, slower) |
