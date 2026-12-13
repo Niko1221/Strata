@@ -18,6 +18,12 @@
    "retrieval": "4/4",
    "tool_call": "4/4"
   },
+  "iq3s-think-xhigh": {
+   "total": "11/12",
+   "instruction": "3/4",
+   "retrieval": "4/4",
+   "tool_call": "4/4"
+  },
   "iq3s-think": {
    "total": "11/12",
    "instruction": "3/4",
@@ -38,7 +44,7 @@
   }
  },
  "ladder_temp0_single_shot": {
-  "iq3s/xhigh (default effort)": {
+  "iq3s/high (default effort)": {
    "per_tier": {
     "aime": "3/3",
     "gpqa": "10/12",
@@ -46,6 +52,16 @@
    },
    "total": "18/23",
    "wall_s": 1617.5,
+   "truncated": 0
+  },
+  "iq3s/xhigh (genuine, temp 0)": {
+   "per_tier": {
+    "aime": "3/3",
+    "gpqa": "9/12",
+    "mmlu": "5/8"
+   },
+   "total": "17/23",
+   "wall_s": 1664.4,
    "truncated": 0
   },
   "iq3s/off": {
@@ -68,7 +84,7 @@
    "wall_s": 996.7,
    "truncated": 0
   },
-  "iq3s/medium": {
+  "iq3s/high (sent as medium)": {
    "per_tier": {
     "aime": "3/3",
     "gpqa": "10/12",
@@ -78,7 +94,7 @@
    "wall_s": 1380.6,
    "truncated": 0
   },
-  "iq3xxs/xhigh (default effort)": {
+  "iq3xxs/high (default effort)": {
    "per_tier": {
     "aime": "2/3",
     "gpqa": "10/12",
@@ -100,7 +116,7 @@
    "wall_s": 1155.3,
    "truncated": 0
   },
-  "iq3s/t1-medium (temp 1.0)": {
+  "iq3s/t1-high (sent as medium, temp 1.0)": {
    "per_tier": {
     "aime": "3/3",
     "gpqa": "10/12",
@@ -142,234 +158,257 @@
  },
  "ladder_case_matrix": {
   "aime-7-0": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "F"
+   "iq3xxs/high (default effort)": "F"
   },
   "aime-16-1": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "aime-19-2": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-7-9": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-8-8": {
-   "iq3s/xhigh (default effort)": "F",
+   "iq3s/high (default effort)": "F",
+   "iq3s/xhigh (genuine, temp 0)": "F",
    "iq3s/off": "F",
    "iq3s/low": "P",
-   "iq3s/medium": "F",
+   "iq3s/high (sent as medium)": "F",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "F",
    "iq3s/t1-xhigh (temp 1.0)": "F",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-22-5": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-23-10": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "F",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-26-1": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-55-11": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-108-7": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-139-4": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "F",
    "iq3s/off": "F",
    "iq3s/low": "F",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "F"
+   "iq3xxs/high (default effort)": "F"
   },
   "gpqa-151-6": {
-   "iq3s/xhigh (default effort)": "F",
+   "iq3s/high (default effort)": "F",
+   "iq3s/xhigh (genuine, temp 0)": "F",
    "iq3s/off": "F",
    "iq3s/low": "F",
-   "iq3s/medium": "F",
+   "iq3s/high (sent as medium)": "F",
    "iq3s/t1-low (temp 1.0)": "F",
-   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "F",
    "iq3s/t1-xhigh (temp 1.0)": "F",
-   "iq3xxs/xhigh (default effort)": "F"
+   "iq3xxs/high (default effort)": "F"
   },
   "gpqa-173-2": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-188-0": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "F",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "gpqa-189-3": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "mmlu-164-2": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "F",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "mmlu-1229-1": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "mmlu-1890-7": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "F",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "F",
-   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "F",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "F"
+   "iq3xxs/high (default effort)": "F"
   },
   "mmlu-2978-6": {
-   "iq3s/xhigh (default effort)": "F",
+   "iq3s/high (default effort)": "F",
+   "iq3s/xhigh (genuine, temp 0)": "F",
    "iq3s/off": "F",
    "iq3s/low": "F",
-   "iq3s/medium": "F",
+   "iq3s/high (sent as medium)": "F",
    "iq3s/t1-low (temp 1.0)": "F",
-   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "F",
    "iq3s/t1-xhigh (temp 1.0)": "F",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "mmlu-3532-5": {
-   "iq3s/xhigh (default effort)": "F",
+   "iq3s/high (default effort)": "F",
+   "iq3s/xhigh (genuine, temp 0)": "F",
    "iq3s/off": "F",
    "iq3s/low": "F",
-   "iq3s/medium": "F",
+   "iq3s/high (sent as medium)": "F",
    "iq3s/t1-low (temp 1.0)": "F",
-   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "F",
    "iq3s/t1-xhigh (temp 1.0)": "F",
-   "iq3xxs/xhigh (default effort)": "F"
+   "iq3xxs/high (default effort)": "F"
   },
   "mmlu-4084-4": {
-   "iq3s/xhigh (default effort)": "F",
+   "iq3s/high (default effort)": "F",
+   "iq3s/xhigh (genuine, temp 0)": "F",
    "iq3s/off": "F",
    "iq3s/low": "F",
-   "iq3s/medium": "F",
+   "iq3s/high (sent as medium)": "F",
    "iq3s/t1-low (temp 1.0)": "F",
-   "iq3s/t1-medium (temp 1.0)": "F",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "F",
    "iq3s/t1-xhigh (temp 1.0)": "F",
-   "iq3xxs/xhigh (default effort)": "F"
+   "iq3xxs/high (default effort)": "F"
   },
   "mmlu-9208-0": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   },
   "mmlu-10366-3": {
-   "iq3s/xhigh (default effort)": "P",
+   "iq3s/high (default effort)": "P",
+   "iq3s/xhigh (genuine, temp 0)": "P",
    "iq3s/off": "P",
    "iq3s/low": "P",
-   "iq3s/medium": "P",
+   "iq3s/high (sent as medium)": "P",
    "iq3s/t1-low (temp 1.0)": "P",
-   "iq3s/t1-medium (temp 1.0)": "P",
+   "iq3s/t1-high (sent as medium, temp 1.0)": "P",
    "iq3s/t1-xhigh (temp 1.0)": "P",
-   "iq3xxs/xhigh (default effort)": "P"
+   "iq3xxs/high (default effort)": "P"
   }
  }
 }

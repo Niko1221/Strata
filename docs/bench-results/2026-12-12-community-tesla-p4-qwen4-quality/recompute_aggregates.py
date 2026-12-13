@@ -19,14 +19,16 @@ for f in sorted(glob.glob(os.path.join(BASE, 'official_sanity', 'official-q4-tan
 agg['official_sanity'] = san
 
 # --- ladder + effort: per-run totals and per-tier, and per-case matrix
-runs = {'iq3s/xhigh (default effort)': 'reasoning-q4-tango-iq3s-16384.jsonl',
+# labels name the template level SERVED (client words in parentheses where they differ)
+runs = {'iq3s/high (default effort)': 'reasoning-q4-tango-iq3s-16384.jsonl',
+        'iq3s/xhigh (genuine, temp 0)': 'reasoning-q4-tango-iq3s-xhigh0.jsonl',
         'iq3s/off': 'reasoning-q4-tango-iq3s-off16k.jsonl',
         'iq3s/low': 'reasoning-q4-tango-iq3s-low.jsonl',
-        'iq3s/medium': 'reasoning-q4-tango-iq3s-medium.jsonl',
+        'iq3s/high (sent as medium)': 'reasoning-q4-tango-iq3s-medium.jsonl',
         'iq3s/t1-low (temp 1.0)': 'reasoning-q4-tango-iq3s-t1-low.jsonl',
-        'iq3s/t1-medium (temp 1.0)': 'reasoning-q4-tango-iq3s-t1-medium.jsonl',
+        'iq3s/t1-high (sent as medium, temp 1.0)': 'reasoning-q4-tango-iq3s-t1-medium.jsonl',
         'iq3s/t1-xhigh (temp 1.0)': 'reasoning-q4-tango-iq3s-t1-xhigh.jsonl',
-        'iq3xxs/xhigh (default effort)': 'reasoning-q4-tango-iq3xxs-16384.jsonl'}
+        'iq3xxs/high (default effort)': 'reasoning-q4-tango-iq3xxs-16384.jsonl'}
 lad = {}
 matrix = {}
 for label, f in runs.items():

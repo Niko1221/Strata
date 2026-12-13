@@ -1,0 +1,25 @@
+{
+  "tag": "q4-tango-iq3s-xhigh0",
+  "budget": 16384,
+  "mode": "think",
+  "stats": {
+    "aime": {
+      "passed": 3,
+      "total": 3,
+      "truncated": 0,
+      "wall_s": 129.6
+    },
+    "gpqa": {
+      "passed": 9,
+      "total": 12,
+      "truncated": 0,
+      "wall_s": 1478.1
+    },
+    "mmlu": {
+      "passed": 5,
+      "total": 8,
+      "truncated": 0,
+      "wall_s": 56.7
+    }
+  }
+}
