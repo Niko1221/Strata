@@ -10,9 +10,15 @@ from reportlab.pdfgen.canvas import Canvas
 
 def export(source: Path, destination: Path):
     manifest = json.loads((source / "render.json").read_bytes())
+    slugs = ["refresh", "pareto", "paired"]
+    extension = source / "paths_render.json"
+    if extension.exists():
+        extra = json.loads(extension.read_bytes())
+        manifest["figures"].update(extra["figures"])
+        slugs.extend(["cone", "mhc", "architecture"])
     inputs = [source / f"recgen_{i}_{slug}_{lang}.png"
               for lang in ("ja", "en")
-              for i, slug in enumerate(("refresh", "pareto", "paired"), 1)]
+              for i, slug in enumerate(slugs, 1)]
     for path in inputs:
         if sha256(path.read_bytes()).hexdigest() != manifest["figures"][path.name]:
             raise ValueError(f"Unexpected figure bytes for {path.name}")

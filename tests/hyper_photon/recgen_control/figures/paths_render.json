@@ -1,0 +1,11 @@
+{
+  "manim": "0.19.0",
+  "figures": {
+    "recgen_4_cone_ja.png": "d9e2038dba686759ca02fb6f3b25ef68f0aab997ef5426b350d5b2485f457a91",
+    "recgen_5_mhc_ja.png": "cdc706cb6daa2fcffde1db0742842d84286b644fac9c858f6c35fb88e212e961",
+    "recgen_6_architecture_ja.png": "14312fd63811f0d3196e262446702a4eb21e6a7fb2d05c711c994636ee9883c9",
+    "recgen_4_cone_en.png": "b6dd4522120749ca17bb41c389845f97cc0eda9a20a808d434fa364dfcd8fb70",
+    "recgen_5_mhc_en.png": "c9c0447950122b8f89f9bca54d6596e33afd87f38cd67f01f82fc25e85da39fd",
+    "recgen_6_architecture_en.png": "ce22a7597f60e35e0f116deba3fe491d329618a539d63ba01d1741efc0f6a167"
+  }
+}

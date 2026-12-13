@@ -1,0 +1,32 @@
+{"id":"ja01","stratum":"plain","verbatim":[],"prompt":"朝露が草の葉につく仕組みを、小学生にも分かる日本語で二文で説明してください。"}
+{"id":"ja02","stratum":"plain","verbatim":[],"prompt":"雨の日に玄関をすっきり保つ工夫を、日本語で二つ提案してください。"}
+{"id":"ja03","stratum":"plain","verbatim":[],"prompt":"図書館で借りた本を返す日を忘れないための短いメモを、日本語で書いてください。"}
+{"id":"ja04","stratum":"plain","verbatim":[],"prompt":"三角形と四角形の違いを、辺の数に触れて日本語で説明してください。"}
+{"id":"ja05","stratum":"plain","verbatim":[],"prompt":"夕暮れの港を舞台に、波の音が聞こえてくるような短い物語を日本語で三文で書いてください。"}
+{"id":"ja06","stratum":"plain","verbatim":[],"prompt":"かばんの中で鍵をすぐ見つけるにはどうしたらよいですか。日本語で一つの方法とその理由を教えてください。"}
+{"id":"ja07","stratum":"plain","verbatim":[],"prompt":"初めて将棋を見る人に、歩の駒がどう進むかを日本語で簡単に説明してください。"}
+{"id":"ja08","stratum":"plain","verbatim":[],"prompt":"友人に手編みの帽子をもらいました。親しみのある短いお礼を日本語で書いてください。"}
+{"id":"ja09","stratum":"plain","verbatim":[],"prompt":"木の年輪からどんなことが分かりますか。日本語で二つの例を挙げてください。"}
+{"id":"ja10","stratum":"plain","verbatim":[],"prompt":"駅の待合室で静かに過ごしてもらうための、やわらかい言い方の掲示文を日本語で作ってください。"}
+{"id":"ja11","stratum":"plain","verbatim":[],"prompt":"影の長さが一日のうちに変わるのはなぜですか。日本語で短く説明してください。"}
+{"id":"ja12","stratum":"plain","verbatim":[],"prompt":"紙を半分に折って左右対称の模様を作る手順を、日本語で三段階に分けてください。"}
+{"id":"ja13","stratum":"plain","verbatim":[],"prompt":"和太鼓の低い響きを、擬音を一つ使って日本語で表現してください。"}
+{"id":"ja14","stratum":"plain","verbatim":[],"prompt":"十二個のみかんを三人で同じ数ずつ分けます。一人分の個数と考え方を日本語で教えてください。"}
+{"id":"ja15","stratum":"plain","verbatim":[],"prompt":"町内の花壇の世話を募るため、初心者も参加しやすい案内を日本語で二文で書いてください。"}
+{"id":"ja16","stratum":"plain","verbatim":[],"prompt":"同じ場所を朝と夜に撮影すると、写真の雰囲気はどう変わりますか。日本語で比べてください。"}
+{"id":"ja17","stratum":"plain","verbatim":[],"prompt":"「急がば回れ」の意味を、日常の具体例を一つ添えて日本語で説明してください。"}
+{"id":"ja18","stratum":"plain","verbatim":[],"prompt":"青と黄色の絵の具を混ぜると何色に近づきますか。混ぜる量による違いも日本語で教えてください。"}
+{"id":"ja19","stratum":"plain","verbatim":[],"prompt":"子猫が空の箱を見つけたときの気持ちを、子猫の視点から日本語で二文で書いてください。"}
+{"id":"ja20","stratum":"plain","verbatim":[],"prompt":"古い切手を集める楽しみを、これから趣味を探す人に向けて日本語で紹介してください。"}
+{"id":"ja21","stratum":"plain","verbatim":[],"prompt":"川の上流と下流で石の形が違う理由を、日本語で簡潔に説明してください。"}
+{"id":"ja22","stratum":"plain","verbatim":[],"prompt":"演劇の開演時刻が午後二時から午後三時に変わりました。観客向けのお知らせを日本語で作ってください。"}
+{"id":"ja23","stratum":"plain","verbatim":[],"prompt":"朝ごはんの献立を決めるとき、旬の野菜を取り入れる良さを日本語で二つ挙げてください。"}
+{"id":"ja24","stratum":"plain","verbatim":[],"prompt":"真っ白な雪原に残った足跡を題材に、答えが「うさぎ」になるなぞなぞを日本語で一つ作ってください。"}
+{"id":"ja25","stratum":"name","verbatim":["Python"],"prompt":"Python という表記をそのまま使い、プログラミングで繰り返しが便利な理由を日本語で説明してください。コードは不要です。"}
+{"id":"ja26","stratum":"name","verbatim":["New York"],"prompt":"New York という地名をそのまま使い、街を歩いてみたい気持ちを日本語で一文で書いてください。"}
+{"id":"ja27","stratum":"name","verbatim":["NASA"],"prompt":"NASA という名称をそのまま使い、宇宙探査の魅力を子ども向けに日本語で二文で伝えてください。"}
+{"id":"ja28","stratum":"name","verbatim":["The Beatles"],"prompt":"The Beatles というバンド名をそのまま使い、友人を音楽鑑賞会に誘う短い文を日本語で作ってください。歌詞は不要です。"}
+{"id":"ja29","stratum":"quote","verbatim":["Please close the door."],"prompt":"「Please close the door.」を原文のまま一度引用し、その意味を丁寧な日本語で説明してください。"}
+{"id":"ja30","stratum":"quote","verbatim":["A small boat crossed the lake."],"prompt":"「A small boat crossed the lake.」をそのまま一度引用し、情景を日本語で二文で描写してください。"}
+{"id":"ja31","stratum":"quote","verbatim":["欢迎光临"],"prompt":"店先の「欢迎光临」を原文のまま一度引用し、日本語の接客では何と言うかを日本語で説明してください。"}
+{"id":"ja32","stratum":"quote","verbatim":["明天见"],"prompt":"「明天见」を原文のまま一度引用し、どんな場面で使う挨拶かを日本語で説明してください。"}

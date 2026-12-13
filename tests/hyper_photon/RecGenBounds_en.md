@@ -2,6 +2,8 @@
 
 [日本語版](RecGenBounds_ja.md)
 
+[Causal paths, stream mixing and architecture figures](recgen_control/FIGURES.md#kv-paths-mhc-and-model-architecture)
+
 **The state error stays within $K\delta$ for up to $K$ approximate updates** if
 each refresh restores both the KV cache and the hidden state exactly, the
 exact update does not amplify errors, and each local residual is at most
