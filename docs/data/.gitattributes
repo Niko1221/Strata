@@ -1,0 +1,2 @@
+# The release verifier compares the pinned receipt to the published bytes.
+hakua-v0.11.16.SHA256SUMS text eol=lf
