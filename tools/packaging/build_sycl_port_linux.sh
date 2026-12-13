@@ -3,7 +3,7 @@
 #
 #   tools/packaging/build_sycl_port_linux.sh                              # portable SPIR-V JIT build (runs on Arc A-series Alchemist AND B-series Battlemage)
 #   AOT=bmg-g31,spir64 tools/packaging/build_sycl_port_linux.sh           # Battlemage AOT + SPIR-V fallback
-#   AOT=bmg-g21,bmg-g31 tools/packaging/build_sycl_port_linux.sh          # Battlemage-only AOT (needs MIN_RUNTIME, below)
+#   AOT=bmg-g21,bmg-g31 MIN_RUNTIME=0.1.78 tools/packaging/build_sycl_port_linux.sh  # Battlemage-only AOT
 #   AOT=bmg-g31 MIN_RUNTIME=0.1.78 tools/packaging/build_sycl_port_linux.sh   # pure AOT for the Arc Pro B70 / B65: no SPIR-V fallback, so only a Control that knows the card rule (0.1.78) may install it
 #   (a build with no spir64 in AOT refuses to run without MIN_RUNTIME; the value lands in the signed manifest `min_runtime` and in the feed row)
 #
@@ -12,6 +12,14 @@
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 aot=${AOT:-}
+# A package built ahead of time with NO SPIR-V fallback (AOT=bmg-g31) runs on those cards only, and Control 0.1.77 knows no card rule: the package must say which Control may install it
+# (MIN_RUNTIME=0.1.78 goes into the signed manifest and from there into the feed row; the updater refuses a row and a manifest that disagree).  With a fallback (spir64 in AOT) it is optional.
+case ",$aot," in *,spir64,*) pure_aot=0 ;; *) pure_aot=$([ -n "$aot" ] && echo 1 || echo 0) ;; esac
+if [ "$pure_aot" = 1 ] && [ -z "${MIN_RUNTIME:-}" ]; then
+  echo "build_sycl_port_linux.sh: AOT=$aot has no SPIR-V fallback: set MIN_RUNTIME (the Control version that knows the card rule, 0.1.78) so Control 0.1.77 never installs it" >&2
+  exit 2
+fi
+
 variant=${VARIANT:-port}
 serves=${SERVES:-1}
 oneapi=${ONEAPI:-/opt/intel/oneapi}
@@ -117,13 +125,6 @@ else
 fi
 variant_args=""
 [ -n "$variant" ] && variant_args="--variant $variant"
-# A package built ahead of time with NO SPIR-V fallback (AOT=bmg-g31) runs on those cards only, and Control 0.1.77 knows no card rule: the package must say which Control may install it
-# (MIN_RUNTIME=0.1.78 goes into the signed manifest and from there into the feed row; the updater refuses a row and a manifest that disagree).  With a fallback (spir64 in AOT) it is optional.
-case ",$aot," in *,spir64,*) pure_aot=0 ;; *) pure_aot=$([ -n "$aot" ] && echo 1 || echo 0) ;; esac
-if [ "$pure_aot" = 1 ] && [ -z "${MIN_RUNTIME:-}" ]; then
-  echo "build_sycl_port_linux.sh: AOT=$aot has no SPIR-V fallback: set MIN_RUNTIME (the Control version that knows the card rule, 0.1.78) so Control 0.1.77 never installs it" >&2
-  exit 2
-fi
 min_runtime_args=""
 [ -n "${MIN_RUNTIME:-}" ] && min_runtime_args="--min-runtime $MIN_RUNTIME"
 mkdir -p "$out"
