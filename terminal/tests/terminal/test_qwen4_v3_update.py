@@ -544,6 +544,88 @@ class SetupUpdate(unittest.TestCase):
         self.assertEqual((res["needed"], res["updated"], res["failed"]), (False, False, False))
 
 
+class UpdateOfARealControl0178Install(unittest.TestCase):
+    """W1-1 (issue #9572): the v3 Update of an install made by Control 0.1.78 (the 0.2.29 app and Terminal) on an NVIDIA PC that moves to the main route failed with "could not be prepared for the new file".
+    The layout below is what setup.py of v0.2.29 writes (qwen4_tokenizer_dir, setup.py:11634 of that tag): `<data>/models/qwen4-35b-a3b/` with the v2 files, `<data>/packs/<tag>/tokenizer/` the CONVERTED
+    runtime copy (vocab.json, merges.txt, its own tokenizer.json and chat_template.jinja: other bytes than the published ones) and `<data>/packs/<tag>/tokenizer-hf/` the four files as published; the
+    run config's `tokenizer` names the runtime folder; there is NO main-route conversion folder yet.  Only the pins are small; the files and the folders are the real shape."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.data = Path(self.td.name) / "Strata-data"
+        self.folder = self.data / "models" / "qwen4-35b-a3b"
+        self.folder.mkdir(parents=True)
+        self.patches = small_pins()
+        for p in self.patches:
+            p.start()
+        self.path = self.folder / COMPACT
+        self.path.write_bytes(V2_BYTES)
+        self.path.with_name(COMPACT + ".done").write_text(f"sha256 {V2_SHA}", encoding="utf-8")
+        (self.folder / F.PLE_FILES["Q4"]).write_bytes(b"ple")
+        packs = self.data / "packs" / F.model_key("Compact")
+        self.runtime, self.raw = packs / "tokenizer", packs / "tokenizer-hf"
+        self.runtime.mkdir(parents=True)
+        self.raw.mkdir()
+        for name, data in (("vocab.json", b"{}"), ("merges.txt", b"a b"), ("tokenizer.json", b"converted tokenizer.json"), (F.CHAT_TEMPLATE_FILE, b"converted template")):
+            (self.runtime / name).write_bytes(data)
+        self.pins, self.published = {}, {}
+        for name in F.TOKENIZER_FILES:
+            data = ("published " + name).encode("ascii")
+            self.pins[name] = (len(data), hashlib.sha256(data).hexdigest())
+            self.published[name] = data
+            (self.raw / name).write_bytes(data)
+        self.cfg = {**_config(self.folder), "tokenizer": str(self.runtime), "arch": "qwen4exp_q4_lite", "backend": "cuda"}
+        self.cfg_path = Path(self.td.name) / "strata-qwen4-35b-a3b-compact.json"
+        self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        self.assertFalse(F.main_paths(self.folder, "Compact")["dir"].exists(), "no main-route conversion in a 0.2.29 install")
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.td.cleanup()
+
+    def fetch_ok(self, new: Path):
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_bytes(V3_BYTES)
+
+    def update(self):
+        outcome = {"ok": True, "mtp_ok": False, "vision_ok": False}
+        with mock.patch.dict(F.TOKENIZER_FILES, self.pins), mock.patch.object(F, "uses_main_converter", return_value=True), \
+                mock.patch.object(setup, "qwen4_main_prepare", return_value=outcome) as prepare:
+            res = setup.qwen4_update_tier(self.cfg_path, fetch=self.fetch_ok, free_bytes=10 ** 12, running=lambda p: False)
+        return res, prepare
+
+    def test_the_rebuild_finds_the_published_tokenizer_files_in_tokenizer_hf(self):
+        res, prepare = self.update()
+        self.assertEqual((res["updated"], res["rebuilt"], res["route_changed"], res["failed"]), (True, True, True, False), res)
+        self.assertEqual(self.path.read_bytes(), V3_BYTES)
+        prepare.assert_called_once()
+        self.assertEqual(prepare.call_args.args[3], {name: self.raw / name for name in F.TOKENIZER_FILES})        # the four published files, not the converted copy
+        self.assertTrue(F.is_main_converted_config(json.loads(self.cfg_path.read_text(encoding="utf-8"))))
+
+    def test_a_missing_tokenizer_file_is_named_and_v2_keeps_running(self):
+        (self.raw / "chat_template.jinja").unlink()
+        (self.raw / "tokenizer.json").write_bytes(b"not the published bytes")              # a mismatched one counts as missing
+        res, prepare = self.update()
+        self.assertEqual((res["updated"], res["failed"]), (False, True), res)
+        self.assertIn("chat_template.jinja", res["note"])
+        self.assertIn("tokenizer.json", res["note"])
+        self.assertNotIn("tokenizer_config.json", res["note"])
+        prepare.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), V2_BYTES)                                  # v2 untouched
+        self.assertEqual(self.path.with_name(COMPACT + ".done").read_text(encoding="utf-8"), f"sha256 {V2_SHA}")
+        self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8")), self.cfg)    # the q4-lite config is as it was
+
+    def test_no_tokenizer_hf_folder_at_all_names_every_file(self):
+        import shutil
+        shutil.rmtree(self.raw)
+        res, _prepare = self.update()
+        self.assertTrue(res["failed"], res)
+        for name in F.TOKENIZER_FILES:
+            self.assertIn(name, res["note"])
+        self.assertEqual(self.path.read_bytes(), V2_BYTES)
+
+
 class MainConversionIsNeverUsedWithAnotherStrata(unittest.TestCase):
     def test_the_conversion_is_current_only_for_the_file_it_was_made_from(self):
         with tempfile.TemporaryDirectory() as td:
