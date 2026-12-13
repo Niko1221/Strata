@@ -55,7 +55,7 @@ bool check_topk(sycl::queue& q, int cells, bool radix = false) {
         step[kStepNBid] = count / 4;
         step[kStepWidth] = cap;
         auto* row = scores.data() + size_t(t) * pitch;
-        const int kind = t % 11;
+        const int kind = t % 14;
         for (int b = 0; b < pitch; ++b) {
             const float x = float(int(rng() % 4096) - 2048);
             // Constant values, long ties and a mixture of signs. Include
@@ -95,6 +95,9 @@ bool check_topk(sycl::queue& q, int cells, bool radix = false) {
                 case 9:
                     row[b] = b % 17 == 0 ? INFINITY : b % 7 == 0 ? NAN : float(int(x) % 59);
                     break;
+                case 10: row[b] = -INFINITY; break;
+                case 11: row[b] = NAN; break;
+                case 12: row[b] = b % 3 ? -INFINITY : float(b % 8); break;
                 default:
                     // All four output alignments occur across odd-stride rows.
                     row[b] = float(int(rng() % 2048)) / 32.f;
@@ -124,10 +127,10 @@ bool check_topk(sycl::queue& q, int cells, bool radix = false) {
 
 // Compare the exact native scorer with the existing subgroup reduction.
 // The final block is the dead key, with 0 to 3 cells in the active tail.
-bool check_native_selection(sycl::queue& q, int cells, int rows) {
+bool check_native_selection(sycl::queue& q, int cells, int rows, bool rollback = false) {
     using namespace strata::kernels;
     const auto s = qsa_real_shapes();
-    const int pitch = 33792 / 4 + 2;
+    const int pitch = std::max(33792 / 4 + 2, cells / 4 + 1);
     const int active = rows <= 8 ? 0 : cells / 4 + 1;
     Buffers buf{q, {}};
     std::vector<int32_t> steps(rows * kStepCount);
@@ -148,6 +151,12 @@ bool check_native_selection(sycl::queue& q, int cells, int rows) {
     auto* ids = buf.make<int32_t>(size_t(rows) * cap);
     std::vector<float> ref(size_t(rows) * pitch), got(ref.size());
     std::vector<int32_t> sel(size_t(rows) * cap), trial(sel.size());
+    if (rollback) {
+        const bool score = q4s_block_scores(pooled, dead, query, st, rows, pitch, s, scores, &q, active);
+        const bool select = q4s_block_topk(scores, st, rows, pitch, cap, s, ids, &q, active);
+        std::printf("Q4S rollback rows=%d scorer=%d selector=%d\n", rows, int(score), int(select));
+        return !score && !select;
+    }
     if (q4s_block_scores(pooled, dead, query, st, rows, pitch, s, scores, &q, pitch + 1)) return false;
     if (q4s_block_topk(scores, st, rows, pitch, cap - 1, s, ids, &q, active)) return false;
     qsa_block_scores(pooled, dead, query, st, rows, pitch, s, scores, &q, active);
@@ -423,11 +432,14 @@ bool check(sycl::queue& q, int first, int rows, int zero_group = -1) {
     return pass;
 }
 } // namespace
-int main() {
+int main(int argc, char** argv) {
     sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
     if (strata::intel_gpu_gen(q.get_device()) != strata::IntelGpuGen::Battlemage || strata::intel_gpu_xe3(q.get_device()))
         return 77;
-    for (int cells : {1024, 2051, 2052, 4095, 4096, 8191, 8192, 16383, 16384, 32768}) {
+    if (argc == 2 && std::strcmp(argv[1], "--rollback") == 0)
+        return check_native_selection(q, 4096, 128, true) && check_native_selection(q, 34815, 8, true) ? 0 : 1;
+    // Include the last (possibly partial) dead-key block in the 8,704-block limit.
+    for (int cells : {1024, 2051, 2052, 4095, 4096, 8191, 8192, 16383, 16384, 32768, 34812, 34815}) {
         if (!check_topk(q, cells, true)) return 1;
         for (int n : {1, 3, 6, 8})
             if (!check_native_selection(q, cells, n)) return 1;

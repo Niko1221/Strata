@@ -2564,7 +2564,9 @@ bool native_shape(const QsaShapes& shape) {
 
 bool q4s_block_scores(const float* pooled, const float* dead, const float* query, const int32_t* steps,
                       int64_t nq, int64_t stride, const QsaShapes& shape, float* out, void* stream, int64_t active_blocks) {
-    if (!native_shape(shape) || !pooled || !dead || !query || !steps || !out || nq <= 0 ||
+    // One rollback restores both the original scoring and selection dispatch.
+    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+    if (old || !native_shape(shape) || !pooled || !dead || !query || !steps || !out || nq <= 0 ||
         active_blocks < 0 || active_blocks > stride ||
         ((reinterpret_cast<uintptr_t>(pooled) | reinterpret_cast<uintptr_t>(dead) |
           reinterpret_cast<uintptr_t>(query)) & 15u)) return false;

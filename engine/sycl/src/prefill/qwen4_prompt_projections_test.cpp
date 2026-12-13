@@ -102,8 +102,9 @@ bool gates(Buffers& b) {
 }
 
 #ifndef STRATA_SYCL_NO_ONEMKL
-bool upmix(Buffers& b) {
-    constexpr int n = 2048, k = 256, d = 4 * n, count = rows * n;
+bool upmix(Buffers& b, int rows) {
+    constexpr int n = 2048, k = 256, d = 4 * n;
+    const int count = rows * n;
     Gemm gm;
     std::string error;
     if (!gm.init(&b.q, 0, error)) return false;
@@ -134,7 +135,7 @@ bool upmix(Buffers& b) {
         hc_read_panels::upmix(b.q, low + 1, up, r, rs, norm, y, bf, h, rows) ||
         !hc_read_panels::upmix(b.q, low, up, r, rs, norm, y, bf, h, rows)) return false;
     b.q.wait_and_throw();
-    bool ok = std::equal(ref, ref + count, y) && std::equal(ref_bf, ref_bf + count, bf) &&
+    bool ok = !std::memcmp(ref, y, count * sizeof(float)) && std::equal(ref_bf, ref_bf + count, bf) &&
               std::equal(ref_h, ref_h + count, h);
     for (int i = count; i < count + n; ++i)
         ok &= y[i] == 55.f && bf[i] == 0xbeef && h[i] == 0xbeef;
@@ -198,7 +199,10 @@ int main() {
     Buffers b{q, {}};
     if (!gates(b) || !routed_write(b, false) || !routed_write(b, true)) return 1;
 #ifndef STRATA_SYCL_NO_ONEMKL
-    if (!upmix(b)) return 1;
+    for (int n : {256, 257, 527, 1024, 2048, 4096}) {
+        Buffers test{q, {}};
+        if (!upmix(test, n)) return 1;
+    }
     for (int n : {527, 2048, 2688, 4095, 4096}) {
         Buffers test{q, {}};
         if (!hc(test, n)) return 1;

@@ -748,6 +748,30 @@ int main() {
         all_ok &= check_close(wide ? "q4s_prefill_panels_auto" : "q4s_prefill_grouped_auto",
                               h_got, h_ref, 5e-3, 1e-5, 1e-3);
 
+#ifdef STRATA_Q4S_BMG_AOT
+        if (wide && strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Battlemage) {
+            // Append empty groups. The original XMX path handles an average
+            // of six entries per group, without changing any nonempty group,
+            // arithmetic inputs, or destinations. No test dispatch flag.
+            const int padded = E / 6;
+            if (padded <= G || E / padded != 6) return 1;
+            h_ptrs.resize(padded, nullptr);
+            grp_start.resize(padded + 1, E);
+            auto** ptrs = sycl::malloc_device<const uint8_t*>(padded, *q);
+            auto* starts = sycl::malloc_device<int32_t>(padded + 1, *q);
+            q->memcpy(ptrs, h_ptrs.data(), h_ptrs.size() * sizeof(*ptrs));
+            q->memcpy(starts, grp_start.data(), grp_start.size() * sizeof(*starts));
+            q->memset(d_out, 0xa5, h_ref.size() * sizeof(float));
+            strata::kernels::q4s_prefill_grouped(ptrs, starts, d_tok, d_dst, padded, E, max_rows,
+                                                  d_xr, d_gu, d_act, d_out, kD, kI, q, false);
+            std::vector<float> old(h_ref.size());
+            q->memcpy(old.data(), d_out, old.size() * sizeof(float)).wait_and_throw();
+            sycl::free(starts, *q);
+            sycl::free(ptrs, *q);
+            all_ok &= check_exact("q4s_panels_vs_original_xmx", h_got, old);
+            all_ok &= std::memcmp(h_got.data(), old.data(), old.size() * sizeof(float)) == 0;
+        }
+#endif
         for (uint8_t* p : d_blobs) sycl::free(p, *q);
         sycl::free(d_ptr, *q);
         sycl::free(d_start, *q);

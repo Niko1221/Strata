@@ -155,7 +155,12 @@ inline bool default_gr() {
     static const bool enabled = !std::getenv("STRATA_GR_MORE_GROUPS") && !std::getenv("STRATA_GR_V3") &&
         !std::getenv("STRATA_GR_NORM_SPLIT") && !std::getenv("STRATA_GR_DOWN_SLICED") &&
         !std::getenv("STRATA_GR_CACHED_NORM") && !std::getenv("STRATA_GR_LO_REUSE") &&
-        !std::getenv("STRATA_GR_FUSED") && !std::getenv("STRATA_GR_LARGE_GRF");
+        !std::getenv("STRATA_GR_FUSED") && !std::getenv("STRATA_GR_LARGE_GRF") &&
+        !std::getenv("STRATA_NO_MULTI_GR") && !std::getenv("STRATA_GR_DOWN_DIRECT") &&
+        !std::getenv("STRATA_GR_DOWN_MAX4") && !std::getenv("STRATA_GR_REDUCE_ILP") &&
+        !std::getenv("STRATA_GR_UP_COLS") && !std::getenv("STRATA_GR_UP_ILP") &&
+        !std::getenv("STRATA_SYCL_GR_CACHED_NORM") && !std::getenv("STRATA_SYCL_GR_LO_ONCE") &&
+        !std::getenv("STRATA_SYCL_GR_NORM_BOUNDS");
     return enabled;
 }
 #endif

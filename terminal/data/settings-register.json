@@ -14341,7 +14341,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:645"
+    "docs/INTEL.md:46",
+    "docs/INTEL.md:657"
    ],
    "status": "rollback",
    "owner": "sycl",
@@ -14357,13 +14358,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 851,
+     "line": 855,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 851,
+     "line": 855,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 159,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14376,7 +14383,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:48"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -14403,7 +14412,13 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 1957,
+     "line": 1961,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 160,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14419,7 +14434,8 @@
    "doc_mentions": [
     "docs/bench-results/2026-10-04-community-rtx-5070ti-windows/README.md:58",
     "docs/bench-results/2026-10-04-community-rtx-5070ti-windows/README.md:104",
-    "docs/bench-results/2026-10-06-community-rtx5070ti-5900x/README.md:63"
+    "docs/bench-results/2026-10-06-community-rtx5070ti-5900x/README.md:63",
+    "docs/INTEL.md:49"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -14473,13 +14489,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 837,
+     "line": 841,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 837,
+     "line": 841,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 156,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14492,7 +14514,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:48"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -14602,7 +14626,13 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 3526,
+     "line": 3530,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 158,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14616,8 +14646,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:630",
-    "docs/bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md:82"
+    "docs/bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md:82",
+    "docs/INTEL.md:45",
+    "docs/INTEL.md:681"
    ],
    "first_commit": "d31256b79d",
    "first_date": "2026-11-21",
@@ -14638,7 +14669,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 816,
+     "line": 820,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 158,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14651,7 +14688,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:46"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -14685,7 +14724,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:639"
+    "docs/INTEL.md:49",
+    "docs/INTEL.md:651"
    ],
    "status": "rollback",
    "owner": "sycl",
@@ -14701,7 +14741,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 830,
+     "line": 834,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 155,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14714,7 +14760,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:46"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -14787,13 +14835,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 577,
+     "line": 581,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 577,
+     "line": 581,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 156,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14806,7 +14860,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:46"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -15154,6 +15210,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GR_REDUCE_ILP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 160,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:49",
+    "docs/INTEL.md:658"
+   ],
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Select the existing low-rank reduction with instruction-level parallelism on supported shapes. An explicit value selects the original verifier HC read on native Q4S.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GR_SPLIT",
    "backends": [
     "hip"
@@ -15309,7 +15396,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 1207,
+     "line": 1211,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 161,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -15322,7 +15415,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:50"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -15342,7 +15437,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 1215,
+     "line": 1219,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 161,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -15355,7 +15456,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:50"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -15453,7 +15556,13 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 3873,
+     "line": 4163,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 155,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -15492,7 +15601,8 @@
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
     "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:39",
-    "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:137"
+    "docs/bench-results/2026-10-12-hc-persist-gfx1030/README.md:137",
+    "docs/INTEL.md:45"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -48547,20 +48657,26 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/core/mtp.cpp",
-     "line": 1491,
+     "file": "engine/sycl/src/kernels/cuda/gr.dp.cpp",
+     "line": 691,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 270,
+     "line": 159,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 286,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
-     "file": "engine/sycl/src/kernels/cuda/gr.dp.cpp",
-     "line": 691,
+     "file": "engine/sycl/src/core/mtp.cpp",
+     "line": 1491,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48573,7 +48689,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:45"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -76905,7 +77023,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 79,
+     "line": 83,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 162,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76918,7 +77042,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:47"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -76938,7 +77064,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 1152,
+     "line": 1156,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 162,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76951,7 +77083,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:49"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -76971,7 +77105,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
-     "line": 572,
+     "line": 576,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 163,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76984,7 +77124,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:47"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -78928,8 +79070,26 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/qwen4_qsa_scores.dp.cpp",
+     "line": 412,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2345,
+     "line": 2568,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
+     "line": 2589,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
+     "line": 2614,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -78943,7 +79103,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:332"
+    "docs/AMD_HIP.md:332",
+    "docs/INTEL.md:36"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -78952,7 +79113,7 @@
    "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "[auto] documented for users (docs/AMD_HIP.md:313)",
+   "note": "Use the original Top-K selector. On native SYCL Q4S this also restores the default block scorer.",
    "retire_after": "",
    "retired_in": ""
   },
