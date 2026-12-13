@@ -4972,14 +4972,14 @@ public:
         const char* path = std::getenv("STRATA_QWEN4_ORACLE_TRACE");
         if (path == nullptr || path[0] == '\0') return;
         file_ = std::fopen(path, "wb");
-        if (file_ == nullptr) { std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE: cannot write %s\\n", path); stopped_ = true; return; }
-        std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE enabled path=%s max_bytes=%llu decode_only=1\\n", path,
+        if (file_ == nullptr) { std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE: cannot write %s\n", path); stopped_ = true; return; }
+        std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE enabled path=%s max_bytes=%llu decode_only=1\n", path,
                      (unsigned long long) max_bytes_);
     }
     ~Qwen4OracleTraceWriter() {
         if (file_ != nullptr) {
             std::fflush(file_); std::fclose(file_);
-            std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE records=%llu bytes=%llu stopped=%d\\n",
+            std::fprintf(stderr, "STRATA_QWEN4_ORACLE_TRACE records=%llu bytes=%llu stopped=%d\n",
                          (unsigned long long) records_, (unsigned long long) bytes_, stopped_ ? 1 : 0);
         }
     }
@@ -5008,7 +5008,7 @@ public:
         bytes_+=record_bytes; ++records_;
     }
 private:
-    void stop(const char* reason) { stopped_=true; std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE stopped: %s\\n",reason); }
+    void stop(const char* reason) { stopped_=true; std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE stopped: %s\n",reason); }
     std::FILE* file_=nullptr;
     bool header_=false,stopped_=false;
     uint64_t bytes_=0,records_=0;
@@ -5032,7 +5032,7 @@ void Verifier::oracle_trace_reset(int T, int64_t pos0) {
         oracle_trace_valid_.assign(layer_rows,0);
     } catch (...) {
         oracle_trace_x_.clear(); oracle_trace_ids_.clear(); oracle_trace_positions_.clear(); oracle_trace_valid_.clear();
-        std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE: verify staging allocation failed; window skipped\\n"); return;
+        std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE: verify staging allocation failed; window skipped\n"); return;
     }
     for(int row=0;row<T;++row) {
         const int depth=active_tree_!=nullptr ? active_tree_->depth[row] : row;
@@ -5061,7 +5061,7 @@ void Verifier::oracle_trace_publish(const int32_t* rows,int n_keep) {
         const int row=rows!=nullptr ? rows[t] : t;
         if(row<0 || row>=oracle_trace_t_ ||
            oracle_trace_valid_[(size_t)layer*(size_t)oracle_trace_t_+(size_t)row]==0) {
-            std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE: incomplete verify window; accepted rows skipped\\n");
+            std::fprintf(stderr,"STRATA_QWEN4_ORACLE_TRACE: incomplete verify window; accepted rows skipped\n");
             oracle_trace_window_=false; return;
         }
     }
