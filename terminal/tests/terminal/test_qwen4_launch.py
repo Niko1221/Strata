@@ -108,6 +108,27 @@ class Which(unittest.TestCase):
         self.assertIsNone(value(args_for(drafting="auto"), "--mtp"))            # Auto stays setup's own rule
         self.assertEqual(value(args_for(drafting="mtp", mtp="off"), "--mtp"), "off")      # an explicit --mtp wins
 
+    def test_the_safety_net_fetch_of_a_missing_draft_layer_asks_setup_for_mtp_on_for_an_installed_qwen4(self):
+        """W1-8, the `layer_fetch` clause of #9407: the start's safety net (Runner.fetch_missing_drafter sets `_layer_fetch`) runs setup to fetch a draft layer that is gone from an INSTALLED Qwen4 model;
+        setup must hear --mtp on, or it reads auto and defers the very layer the net is there to fetch.  Without the net a start of an installed model sends no --mtp (every start would run setup again)."""
+        def args_for(layer_fetch, **kw):
+            r = runner_for(FAM, model="UD-Q4_K_XL", context=32768, vision="off", **kw)
+            r._catalog = mock.Mock()
+            r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+            r._catalog.installed_config.return_value = Path("strata-qwen4-35b-a3b-ud-q4_k_xl.json")          # installed: not a first install
+            r.feed = None
+            r.move_data = False
+            r.existing_data_dir = lambda: None
+            r.installed_card_args = lambda: []
+            r._layer_fetch = layer_fetch
+            with mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
+                return r.setup_args()
+        self.assertEqual(value(args_for(True), "--mtp"), "on")                      # the net: fetch the layer
+        self.assertEqual(value(args_for(True, drafting="off"), "--mtp"), "on")      # (the net runs only when the layer is wanted: it names it)
+        self.assertIsNone(value(args_for(False), "--mtp"))                          # no net, installed, nothing said: no word
+        self.assertIsNone(value(args_for(False, drafting="mtp"), "--mtp"))          # an installed model is left alone by the drafting word
+        self.assertEqual(value(args_for(True, mtp="off"), "--mtp"), "off")          # an explicit --mtp wins over the net
+
 
 class InstalledGguf(unittest.TestCase):
     def setUp(self):
