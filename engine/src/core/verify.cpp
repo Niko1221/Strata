@@ -23,6 +23,7 @@
 #endif
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/dma_batch.hpp"
+#include "strata/core/pr9539_diagnostics.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
 #if defined(_WIN32)
@@ -3956,6 +3957,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 native_moe_combine_multi_hits_added(parts_out, hit_out, p_dst, p_counts + 1, w_ + tb * K,
                                                     shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+                if (zc_here) strata::core::pr9539_diag::note_zero_copy_combine((uint64_t)n);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
         } else
         if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
@@ -5735,6 +5737,10 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         v->release_gpu_waits(5000);
         std::abort();
     }
+    uint64_t dst2_submitted = 0;
+    if (v->sink_.dst2 != nullptr)
+        for (int q = 0; q < n; ++q) dst2_submitted += v->sink_.dst2[q] != 0;
+    strata::core::pr9539_diag::note_dma_submission((uint64_t)n, dst2_submitted);
     v->raise_flag_b_ordered(want);   // copy_used_ is set: the host function runs after this group's uploads
 }
 
