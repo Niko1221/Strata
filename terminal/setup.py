@@ -13113,7 +13113,10 @@ def qwen4_main_prepare_if_needed(
 
     mtp_raw = cfg.get(qwen4_family.MTP_CONFIG_KEY)
     explicit = cfg.get(qwen4_family.MTP_SIDECAR_CONFIG_KEY)
-    if cfg.get("mtp") is False:
+    # Only a tier rebuild reaches here with an already converted config. The
+    # app's Off switch pauses an installed draft, it does not uninstall it.
+    preserve_draft = bool(mtp_raw) and qwen4_family.is_main_converted_config(cfg)
+    if cfg.get("mtp") is False and not preserve_draft:
         mtp_strata = None
     elif explicit:
         mtp_strata = Path(explicit)
@@ -13133,8 +13136,8 @@ def qwen4_main_prepare_if_needed(
         warn(f"could not prepare {build} for the main strata engine ({e}); staying on {qwen4_family.STRATA_PROGRAM}")
         return cfg
     qwen4_require_sidecar(requested, res["ok"] and res["mtp_ok"], res.get("message"))
-    if not res["ok"]:
-        return cfg
+    if not res["ok"] or (preserve_draft and not res["mtp_ok"]):
+        return cfg  # let the tier update restore the old conversion
 
     ctx = None
     for flag in ("--max-ctx", "--max-context"):
