@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft proposal. The implementation has been validated in a downstream Strata fork, but the upstream port has not yet been applied or built.
+Draft implementation on a branch based on upstream main. The capture path and writer have been ported into the fork branch, but this upstream-based port has not yet been compiled or tested.
 
 ## Goal
 
@@ -39,4 +39,4 @@ This validates the downstream native-verifier capture path. It does not claim th
 3. Review linear and tree commit publication, including retry/stall behavior and grouped verifier rows.
 4. Run a compatible native Qwen4Exp smoke test when upstream integration is ready.
 
-The upstream port and its build/test results will be added to this draft PR as follow-up commits.
+The implementation is now present in this branch. Build/test results and any fixes will be added after validation.
