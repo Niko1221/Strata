@@ -609,7 +609,7 @@ def inventory(out):
     return rows
 
 
-def fetch(out, only):
+def fetch(out, only, table=None):
     inv_path = os.path.join(out, "mtp-inventory.json")
     tdir = os.path.join(out, "tensors")
     inv = None
@@ -639,7 +639,8 @@ def fetch(out, only):
     print("  The draft layer's tensors: %d (%.2f GB), read from %s" % (len(todo), sum(r["bytes"] for r in todo) / 1e9, source),
           file=sys.stderr, flush=True)
     Watchdog(progress, source).start()
-    table = pins()
+    if table is None:
+        table = pins()
     if not table:
         print("  [!]  %s: this revision has no pinned SHA-256 for its tensors, so they are used as downloaded and not checked" % source,
               file=sys.stderr, flush=True)
@@ -746,8 +747,10 @@ def main():
     exit_with_parent()
     lock = lock_folder(a.out) if a.cmd == "fetch" else None
     try:
+        # Falling back to main changes the download URL, not the expected tensor hashes.
+        table = pins()
         resolve_repo()
-        inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only)
+        inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only, table)
     except netpolicy.NetFailure as e:                # the server did not answer, or no connection: one plain sentence, not a traceback
         print("  [X]  " + e.headline("the draft layer"), file=sys.stderr)
         print("       " + e.next_step(), file=sys.stderr)

@@ -109,6 +109,34 @@ class FetchCase(unittest.TestCase):
         return (self.out / "tensors" / (name + ".bin")).read_bytes()
 
 
+class FallbackFetch(FetchCase):
+    def run_fetch(self, *args):
+        mirror = Mirror(wrong={"mtp.a"})
+
+        def serve(req, timeout=None):
+            if req.full_url == M.PINNED + "model.safetensors.index.json":
+                raise M.urllib.error.HTTPError(req.full_url, 404, "missing", {}, None)
+            self.assertIn("/resolve/main/", req.full_url)
+            return mirror(req, timeout)
+
+        argv = ["mtp_fetch.py", "fetch", "--out", str(self.out), *args]
+        with mock.patch.dict(os.environ, {"STRATA_ALLOW_UNPINNED": "1"}), mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(M, "exit_with_parent"), mock.patch.object(M, "lock_folder", return_value=None), \
+                mock.patch.object(M, "Watchdog"), mock.patch.object(M.netpolicy, "urlopen", serve), \
+                mock.patch.object(M, "_PROGRESS", [None]), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            M.main()
+
+    def test_default_fallback_rejects_wrong_bytes_from_main(self):
+        with self.assertRaisesRegex(SystemExit, "wrong data"):
+            self.run_fetch()
+        self.assertFalse((self.out / "tensors" / "mtp.a.bin").exists())
+
+    def test_custom_repo_accepts_different_bytes(self):
+        self.run_fetch("--repo", "https://mirror.invalid/user/finetune/resolve/main/")
+        self.assertNotEqual(self.tensor("mtp.a"), A)
+
+
 class Ranges(FetchCase):
     def test_check_range(self):
         M.check_range(206, "bytes 10-19/100", 10, 19)
