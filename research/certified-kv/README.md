@@ -7,6 +7,15 @@ with integer scores. The [native logit audit](AUDIT.md) can read scores
 from Strata. The production Qwen4 engine still fetches all selected pages
 in its normal way.
 
+![First-token margins in two Qwen4 examples and requested bytes on 120 synthetic instances](comparison-ja.png)
+
+See the [paired Qwen4 capture](QWEN4.md) for the exact settings and
+input IDs. To regenerate the Japanese figure use Manim Community 0.19.0,
+Python 3.12 and Noto Sans JP. Run `python -B -X utf8 figure.py fresh.png`
+from this directory. It checks the integer summaries and replays the
+synthetic experiment before drawing. The Cairo render shown here is
+2240 × 1260 pixels. Font versions can affect the rendered bytes.
+
 ## The decision rule
 
 Consider a fixed prefix and one greedy selection. Each page has an error
