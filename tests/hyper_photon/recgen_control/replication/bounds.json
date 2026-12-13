@@ -1,0 +1,25 @@
+{
+  "status": "pass",
+  "ticks_per_unit": 256,
+  "updates_per_trajectory": 3,
+  "trajectories_by_period": {
+    "1": 19683,
+    "2": 6561,
+    "3": 2187
+  },
+  "trajectories": 28431,
+  "updates": 85293,
+  "counterexamples": 0,
+  "out_of_scope_controls_detected": [
+    {
+      "violated_assumption": "L=2 exceeds 1",
+      "left": "7/256",
+      "right": "3/256"
+    },
+    {
+      "violated_assumption": "Last-only refresh leaves nonzero eta",
+      "left": "3/256",
+      "right": "1/128"
+    }
+  ]
+}

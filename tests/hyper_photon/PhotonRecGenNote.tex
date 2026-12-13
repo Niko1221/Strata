@@ -1,0 +1,19 @@
+% Include after the conditional stability bound. Use PhotonRecGenSources.bib.
+\paragraph{Scope of the bound and cost of a refresh.}
+The exact bottleneck condition in PHOTON~\cite{ichikawa2026photon}
+motivates our comparison at the same approximate state. A fixed sampling seed
+couples the two trajectories, but the exact update $F$ still includes a
+discrete decision. An argmax change can make $F$ discontinuous. A local
+Lipschitz estimate must cover the state pairs actually compared, for example
+within a common token branch on which the continuous update has bounded
+derivative along each connecting segment.
+A distributional result in total variation or Wasserstein distance would need
+its own stability argument. For $L\leq 1$, the bound $\eta+K\delta$ charges
+the remaining error $\eta$ in both the KV cache and the hidden state. At a
+boundary $r=jK$, replay from the beginning processes $r$ chunks. A limited
+replay needs a separate bound on $\eta$. Varying $K$ lets us compare the
+error bound with the amortized time per chunk including refreshes.
+The micro-block selection
+in Qwen Sparse Attention (QSA)~\cite{qiu2026qsa,qwen2026qwen4} is a separate
+discrete operation. A bound on state distance alone does not imply identical
+selected blocks or output tokens.
