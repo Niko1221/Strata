@@ -34,6 +34,12 @@ bool dense_i8_tc_prefill_enabled();
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);
 
+/// R9700 (gfx1201) 0-ULP exact-tree INT8 WMMA GEMV (IQ4_XS, Q8_0): bit-identical IEEE-754 output to T=1 native_mmvq!
+bool dense_i8_tc_mmvq_exact_r97(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                                int n_in, int n_out, int T, void* stream);
+bool dense_i8_tc_mmvq_pair_exact_r97(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
+                                     float* y1, float* y2, int n_in, int n_out, int T, void* stream);
+
 /// Required scratch bytes for `dense_i8_tc_prefill` (holds quantized `block_q8_1` rows for `T` tokens of width `K`).
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 

@@ -319,21 +319,28 @@ __global__ void __launch_bounds__(128) vhead_stage1_r97_kernel(
                 d = vhr_wmma_s8(a0, vhr_i8x8_t{b0v.x, b0v.y}, d);
                 d = vhr_wmma_s8(a1, vhr_i8x8_t{b1v.x, b1v.y}, d);
 
-                const uint16_t* db = dt_base + (size_t) (k_blk0 + b) * 16u + 8 * hi;
-                const uint16_t* mb = HAS_OFF ? (mt_base + (size_t) (k_blk0 + b) * 16u + 8 * hi) : nullptr;
+                const uint4 db4 = __ldg(reinterpret_cast<const uint4*>(dt_base + (size_t) (k_blk0 + b) * 16u + 8 * hi));
+                const __half2* dbh = reinterpret_cast<const __half2*>(&db4);
+                const uint4 mb4 = HAS_OFF ? __ldg(reinterpret_cast<const uint4*>(mt_base + (size_t) (k_blk0 + b) * 16u + 8 * hi))
+                                          : make_uint4(0u, 0u, 0u, 0u);
+                const __half2* mbh = reinterpret_cast<const __half2*>(&mb4);
                 const float dx = s_dx[l16][b];
                 const float xs = IS_Q6K ? 0.0f : s_xsum[l16][b];
 #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const float dw = __half2float(__ushort_as_half(db[k]));
-                    const float fv = static_cast<float>(d[k]);
+                for (int k2 = 0; k2 < 4; ++k2) {
+                    const float2 dw2 = __half22float2(dbh[k2]);
+                    const float fv0 = static_cast<float>(d[2 * k2 + 0]);
+                    const float fv1 = static_cast<float>(d[2 * k2 + 1]);
                     if constexpr (IS_Q6K) {
-                        acc[k] = fmaf(dw * dx, fv, acc[k]);
+                        acc[2 * k2 + 0] = fmaf(dw2.x * dx, fv0, acc[2 * k2 + 0]);
+                        acc[2 * k2 + 1] = fmaf(dw2.y * dx, fv1, acc[2 * k2 + 1]);
                     } else if constexpr (HAS_OFF) {
-                        const float ov = __half2float(__ushort_as_half(mb[k]));
-                        acc[k] = fmaf(dw * dx, fv, fmaf(ov, xs, acc[k]));
+                        const float2 ov2 = __half22float2(mbh[k2]);
+                        acc[2 * k2 + 0] = fmaf(dw2.x * dx, fv0, fmaf(ov2.x, xs, acc[2 * k2 + 0]));
+                        acc[2 * k2 + 1] = fmaf(dw2.y * dx, fv1, fmaf(ov2.y, xs, acc[2 * k2 + 1]));
                     } else {
-                        acc[k] = fmaf(dw, fmaf(dx, fv, xs), acc[k]);
+                        acc[2 * k2 + 0] = fmaf(dw2.x, fmaf(dx, fv0, xs), acc[2 * k2 + 0]);
+                        acc[2 * k2 + 1] = fmaf(dw2.y, fmaf(dx, fv1, xs), acc[2 * k2 + 1]);
                     }
                 }
             }

@@ -738,12 +738,10 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
                                                      const Q81Block* __restrict__ xt, int n_in, int lane) {
     const int nsb = n_in >> 8;
     const uint8_t* rsrc = raw_w + (size_t) row * (size_t) nsb * 210u;
-    float sum = 0.0f;
-    // QI6_K = 32, VDR_Q6_K = 1 -> 32 iqs items per 256-elem superblock, 1 item per lane per superblock
-    const int total_items = nsb * 32;
-    for (int item = lane; item < total_items; item += 32) {
-        const int sb = item >> 5;
-        const int iqs = item & 31;
+    // Match native_mmvq's 4-warp (WARPS=4) K-partitioning & cross-warp add order bit-for-bit (0-ULP)!
+    float ps[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int iqs = lane;
+    for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* blk = rsrc + (size_t) sb * 210u;
         const int half32 = iqs >> 4;
         const int rem16 = iqs & 15;
@@ -773,8 +771,9 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
             const float d8 = __low2float(xb[bq8_offset + 2 * i].ds);
             sumf += d8 * (float) (STRATA_DP4A((int) vi, u, 0) * sc);
         }
-        sum += d_all * sumf;
+        ps[sb & 3] += d_all * sumf;
     }
+    float sum = ((ps[0] + ps[1]) + ps[2]) + ps[3];
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     return sum;
@@ -944,7 +943,7 @@ bool vhead_bitplane_enabled() {
     if (env == 0) return false;
     if (env == 1) return vhead_bitplane_supported();
     // Auto-enable under STRATA_R9700_Q4=1 on Radeon AI PRO R9700 (gfx1201, >=30 GiB).
-    if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_VHEAD", false) &&
+    if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_VHEAD", true) &&
         vhead_bitplane_supported()) {
         return true;
     }
@@ -1064,8 +1063,21 @@ size_t vhead_bitplane_bytes(const BitplaneHeadHandle* h) {
 
 bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int32_t* out_tokens, void* stream,
                            uint32_t* out_nonfinite, int nonfinite_stride) {
-    if (h == nullptr || x_q8_1 == nullptr || out_tokens == nullptr || T < 1 || T > BitplaneHeadHandle::kMaxT)
+    if (h == nullptr || x_q8_1 == nullptr || out_tokens == nullptr || T < 1)
         return false;
+    if (T > BitplaneHeadHandle::kMaxT) {
+        const size_t row_bytes = (size_t) (h->n_in >> 5) * sizeof(Q81Block);
+        const auto* xb = reinterpret_cast<const uint8_t*>(x_q8_1);
+        for (int t0 = 0; t0 < T; t0 += BitplaneHeadHandle::kMaxT) {
+            const int nt = (T - t0 > BitplaneHeadHandle::kMaxT) ? BitplaneHeadHandle::kMaxT : (T - t0);
+            uint32_t* nf_p = (out_nonfinite != nullptr && nonfinite_stride > 0)
+                                 ? (out_nonfinite + (size_t) t0 * (size_t) nonfinite_stride)
+                                 : nullptr;
+            if (!vhead_bitplane_argmax(h, xb + (size_t) t0 * row_bytes, nt, out_tokens + t0, stream, nf_p, nonfinite_stride))
+                return false;
+        }
+        return true;
+    }
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
     const bool is_q6k = (h->type == kTypeQ6_K);

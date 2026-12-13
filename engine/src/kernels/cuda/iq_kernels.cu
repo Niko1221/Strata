@@ -7077,7 +7077,7 @@ __global__ void __launch_bounds__(256, 2) native_gu_iq3_r97_kernel(
     NativeExpertLayout L,
     block_q8_1* __restrict__ hq) {
     constexpr int XB = 64;   // n_embd = 2048 -> 64 Q8_1 blocks
-    constexpr int SGRID_N = (TG == 21) ? 1024 : 512;
+    constexpr int SGRID_N = (TG == 21 || TG == 17) ? 1024 : 512;
     __shared__ uint32_t sgrid[SGRID_N];
     __shared__ float res[LNT][64];
     __shared__ int sx_raw[LNT * XB * 9];
@@ -7091,6 +7091,10 @@ __global__ void __launch_bounds__(256, 2) native_gu_iq3_r97_kernel(
         for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
         sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
         sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+    } else if constexpr (TG == 16) {
+        stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, 256);
+    } else if constexpr (TG == 17) {
+        stage_iq2_split<512>(sgrid, iq2xs_grid, tid, 256);
     } else {
         sgrid[tid] = iq3xxs_grid[tid];
         stage_iq3xxs_masks(sgrid, tid, 256);
@@ -8406,8 +8410,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                    (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22)) {
         const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         switch (L.gu_type) {
-            case 16: native_gu_fused_kernel<16, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 17: native_gu_fused_kernel<17, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 16:
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+                if (strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_GU_R97", true) && L.n_embd == 2048 && L.tail_off == 0) {
+                    native_gu_iq3_r97_kernel<16, 1, 99999, 8><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                } else
+#endif
+                native_gu_fused_kernel<16, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 17:
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+                if (strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_GU_R97", true) && L.n_embd == 2048 && L.tail_off == 0) {
+                    native_gu_iq3_r97_kernel<17, 1, 99999, 8><<<gl, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                } else
+#endif
+                native_gu_fused_kernel<17, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 18:
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
                 if (strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_GU_R97", true) && L.n_embd == 2048 && L.tail_off == 0) {
