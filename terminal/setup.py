@@ -3624,11 +3624,34 @@ def _probe_ranges(src: "_Source", waits=DL_PROBE_WAITS, sleep=time.sleep) -> boo
     return False
 
 
-def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None) -> bool:
+class DownloadCancelled(Exception):
+    """parallel_download(cancel=...) was told to stop: the finished pieces are kept (the piece list is saved), the next call continues."""
+
+
+class DownloadFailed(Exception):
+    """parallel_download(quiet=True): what `fail` would have said, raised instead of printed and exited (a caller that is not setup's console: the Control's updater, strata_control/transfer.py)."""
+
+
+def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None,
+                      progress=None, cancel=None, quiet: bool = False) -> bool:
     """Fill `part` (total bytes) over `conns` ranged connections.  True when every byte is there; False when the server
     does not do ranges (the caller reads the file in one stream).  `mirrors`: see _claim_part.  `switch_below` (bytes/s): when the pace over the
     last SWITCH_WINDOW_S seconds stays under it (after SWITCH_AFTER_S, with SWITCH_MIN_LEFT still to come), SourceTooSlow is raised at a piece edge:
-    the caller knows another source that is faster than this."""
+    the caller knows another source that is faster than this.
+    For a caller that is not setup's console (W1-16, strata_control/transfer.py: the engine and Control packages of the updater): `progress(have, total)` is called every quarter second, `cancel` (an Event) stops
+    it with DownloadCancelled (the finished pieces are kept), and `quiet` prints nothing and raises DownloadFailed where `fail` would have stopped setup."""
+    def echo(*args, **kwargs):
+        if not quiet:
+            print(*args, **kwargs)
+
+    def note_warn(message):
+        if not quiet:
+            warn(message)
+
+    def stop(message, hint=None):
+        if quiet:
+            raise DownloadFailed(message + (f" {hint}" if hint else ""))
+        fail(message, hint)
     src = _Source(url, total)
     if not _probe_ranges(src):
         return False                                    # the one-stream path has its own retries and messages
@@ -3646,15 +3669,18 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
     def report(force=False):
         nonlocal last_print, last_save
         now = time.time()
+        if progress is not None:
+            progress(st.have(), total)
         if now - last_print > 2 or force:
             last_print = now
             have = st.have()
-            print(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
-            progress_event(label, have, total)
+            echo(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
+            if not quiet:
+                progress_event(label, have, total)
             note = stall.check(have, total, now)
             if note:
-                print()
-                warn(note)
+                echo()
+                note_warn(note)
         if now - last_save > DL_SAVE_EVERY:
             last_save = now
             _save_pieces(part, total, st.snapshot())
@@ -3685,6 +3711,8 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 for t in threads:
                     t.join(0.25)
                 report()
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelled()                # (the except below stops the connections and saves the finished pieces)
                 if len(st.snapshot()) >= st.n:          # every piece is down: a connection still waiting on a slow read (its piece was finished by a raced
                     st.stop.set()                       # one) is not waited for: it stops at its next byte and writes nothing, and holds no file (_PartFile)
                     break
@@ -3705,14 +3733,14 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 for t in threads:
                     t.join(max(0.0, end_wait - time.monotonic()))
                 report(force=True)
-                print()
+                echo()
                 _save_pieces(part, total, st.snapshot())
                 raise SourceTooSlow(slow_pace)
             if st.fatal is not None:
                 break
             if st.errors:
-                print()
-                warn(f"download interrupted ({st.errors[0]}); retrying in 10 s ...")
+                echo()
+                note_warn(f"download interrupted ({st.errors[0]}); retrying in 10 s ...")
                 _save_pieces(part, total, st.snapshot())
                 time.sleep(10)
     except BaseException:
@@ -3720,16 +3748,16 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
         _save_pieces(part, total, st.snapshot())
         raise
     report(force=True)
-    print()
+    echo()
     if isinstance(st.fatal, _Changed):
         part.unlink(missing_ok=True)
         part.with_name(part.name + ".chunks").unlink(missing_ok=True)
         part.with_name(part.name + ".src").unlink(missing_ok=True)
-        fail(f"{name} changed on the server while it was downloading: the part that was there was deleted",
+        stop(f"{name} changed on the server while it was downloading: the part that was there was deleted",
              "run it again (the download starts over with the file that is there now)")
     if isinstance(st.fatal, _DiskError):
         _save_pieces(part, total, st.snapshot())
-        fail(f"cannot write {part.name}: {st.fatal}", "free some disk space (or pick another --models-dir) and run it again")
+        stop(f"cannot write {part.name}: {st.fatal}", "free some disk space (or pick another --models-dir) and run it again")
     if isinstance(st.fatal, _NoRange):
         _save_pieces(part, total, st.snapshot())
         return False                                    # the server stopped doing ranges: one stream from the unbroken start
@@ -3737,8 +3765,8 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
         _save_pieces(part, total, st.snapshot())
         have = st.have()
         if clock.expired():                             # no new byte for 5 minutes (W6)
-            fail(*clock.words(netpolicy.what_words(label), have, total))
-        fail(f"could not finish downloading {name}: {have:,} of {total:,} bytes",
+            stop(*clock.words(netpolicy.what_words(label), have, total))
+        stop(f"could not finish downloading {name}: {have:,} of {total:,} bytes",
              "check your internet connection and run it again (the download resumes where it stopped)")
     try:
         with open(part, "r+b") as g:
