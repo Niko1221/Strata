@@ -98,4 +98,10 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
                                   float* query_norm, float* gated, float* gate,
                                   int T, const int32_t* d_parent, float* snap, void* stream);
 
+
+/// Fast 1-CTA 2-pass exact top-4 token + softmax probability extractor for R9700 Hybrid MTP+DFlash2 Tree32.
+static constexpr size_t kMtpTop4ScratchBytes = 64 * 48;
+void mtp_top4_prob(const float* logits, int n_vocab, const int32_t* dvocab,
+                   int32_t* out_tok4, float* out_prob4, void* stream, void* scratch = nullptr);
+
 }  // namespace strata::kernels

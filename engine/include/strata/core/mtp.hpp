@@ -87,6 +87,17 @@ public:
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
+    static constexpr int kTop4MaxSteps = 8;
+    void last_top4(int step, int32_t tok4[4], float prob4[4]) const {
+        if (h_top4_tok_ == nullptr || h_top4_prob_ == nullptr || step < 0 || step >= kTop4MaxSteps) {
+            for (int k = 0; k < 4; ++k) { tok4[k] = 0; prob4[k] = 0.0f; }
+            return;
+        }
+        for (int k = 0; k < 4; ++k) {
+            tok4[k] = ((const volatile int32_t*) h_top4_tok_)[step * 4 + k];
+            prob4[k] = ((const volatile float*) h_top4_prob_)[step * 4 + k];
+        }
+    }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
 
@@ -384,6 +395,9 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+    int32_t *h_top4_tok_ = nullptr, *m_top4_tok_ = nullptr;
+    float *h_top4_prob_ = nullptr, *m_top4_prob_ = nullptr;
+    void* top4_scratch_ = nullptr;
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;

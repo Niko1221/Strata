@@ -6019,6 +6019,9 @@ bool Verifier::capture_commit_tree(std::string& err) {
         if (ok && tap_dev_ != nullptr && !tap_layers_.empty()) {
             tap_tree_compact(tap_dev_, (int64_t) tap_layers_.size() * N, d_tree_commit_, cs_);
         }
+        if (ok && R_ != nullptr && strata::core::r9700_q4_active()) {
+            tap_tree_compact(R_, (int64_t) g.hc * N, d_tree_commit_, cs_);
+        }
     } catch (const std::exception& e) {
         err = std::string("verify tree commit: ") + e.what();
         ok = false;

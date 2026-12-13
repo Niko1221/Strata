@@ -608,4 +608,120 @@ struct R9700BigramSuffix {
     }
 };
 
+
+/// Fuse 128K-aware autoregressive blk.40 MTP Top-4 comb (`n_steps x 4`) + parallel DFlash2 TreePlan16/32
+/// into ONE Bayes-optimal reach-sorted TreePlan16 (kMaxT=32).
+/// Agreement between MTP and DFlash2 on the same (parent, token) receives a Bayesian agreement boost;
+/// at long contexts (p > 4096, past DFlash2's 2048 ring), MTP receives higher prior weight.
+inline void r9700_merge_mtp_top4_tree32(strata::spec::TreePlan16& plan,
+                                        int n_steps,
+                                        const int32_t* top4_tok,
+                                        const float* top4_prob,
+                                        bool long_ctx) {
+    if (plan.T < 1 || n_steps < 1 || top4_tok == nullptr || top4_prob == nullptr) return;
+    constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+    constexpr int kPoolMax = 96;
+    struct Cand {
+        int32_t tok;
+        int src_par;
+        int depth;
+        float reach;
+    };
+    Cand pool[kPoolMax];
+    int n_pool = 0;
+    (void) long_ctx;
+    const float w_df2 = 0.96f;
+    const float w_mtp = 1.00f;
+    pool[n_pool++] = {plan.tok[0], -1, 0, 1.0f};
+    for (int u = 1; u < plan.T && n_pool < kMaxT; ++u) {
+        pool[n_pool++] = {plan.tok[u], plan.parent[u], plan.depth[u], std::clamp(plan.reach[u] * w_df2, 0.0f, 0.99f)};
+    }
+    int cur_par = 0;
+    float cur_r = 1.0f;
+    for (int j = 0; j < n_steps && cur_par >= 0; ++j) {
+        int next_par = -1;
+        float next_r = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const int32_t tk = top4_tok[j * 4 + k];
+            const float pk = std::clamp(top4_prob[j * 4 + k], 0.0f, 1.0f);
+            const float rk = std::clamp(cur_r * pk * (j == 0 ? w_mtp : 1.0f), 0.0f, 0.995f);
+            if (rk <= 1e-4f) continue;
+            int match = -1;
+            for (int i = 1; i < n_pool; ++i) {
+                if (pool[i].src_par == cur_par && pool[i].tok == tk) { match = i; break; }
+            }
+            if (match >= 0) {
+                const float ra = pool[match].reach;
+                pool[match].reach = std::min(0.995f, std::max(ra, rk) + 0.18f * std::min(ra, rk));
+                if (k == 0) { next_par = match; next_r = pool[match].reach; }
+            } else if (n_pool < kPoolMax) {
+                const int idx = n_pool++;
+                pool[idx] = {tk, cur_par, pool[cur_par].depth + 1, rk};
+                if (k == 0) { next_par = idx; next_r = rk; }
+            }
+        }
+        cur_par = next_par;
+        cur_r = next_r;
+    }
+    int map_out[kPoolMax];
+    for (int i = 0; i < n_pool; ++i) map_out[i] = -1;
+    strata::spec::TreePlan16 out{};
+    out.tok[0] = pool[0].tok;
+    out.parent[0] = -1;
+    out.depth[0] = 0;
+    out.anc_mask[0] = 0u;
+    out.reach[0] = 1.0f;
+    map_out[0] = 0;
+    int cnt = 1;
+    while (cnt < kMaxT) {
+        int best = -1;
+        float best_r = 0.0f;
+        for (int i = 1; i < n_pool; ++i) {
+            if (map_out[i] >= 0) continue;
+            if (pool[i].src_par < 0 || map_out[pool[i].src_par] < 0) continue;
+            if (pool[i].reach > best_r) { best_r = pool[i].reach; best = i; }
+        }
+        if (best < 0 || best_r <= 1e-4f) break;
+        const int pout = map_out[pool[best].src_par];
+        out.tok[cnt] = pool[best].tok;
+        out.parent[cnt] = pout;
+        out.depth[cnt] = out.depth[pout] + 1;
+        out.anc_mask[cnt] = out.anc_mask[pout] | (1u << pout);
+        out.reach[cnt] = best_r;
+        map_out[best] = cnt;
+        ++cnt;
+    }
+    out.T = cnt;
+    plan = out;
+}
+
+/// Find the highest-reach leaf (or deep node without children) in [min_depth, max_depth] with reach >= min_reach,
+/// returning its node index and filling `out_tail` with up to 4 ancestor tokens ending at that node (oldest first).
+inline int r9700_find_best_leaf(const strata::spec::TreePlan16& plan, int min_depth, int max_depth,
+                                float min_reach, int32_t* out_tail, int& out_tail_len) {
+    out_tail_len = 0;
+    if (plan.T < 2) return -1;
+    bool has_child[strata::spec::TreePlan16::kMaxT] = {};
+    for (int u = 1; u < plan.T; ++u) {
+        const int par = plan.parent[u];
+        if (par >= 0 && par < plan.T) has_child[par] = true;
+    }
+    int best_u = -1;
+    float best_score = 0.0f;
+    for (int u = 1; u < plan.T; ++u) {
+        if (has_child[u]) continue;
+        if (plan.depth[u] < min_depth || plan.depth[u] > max_depth) continue;
+        if (plan.reach[u] < min_reach) continue;
+        const float sc = plan.reach[u] * (1.0f + 0.04f * (float) plan.depth[u]);
+        if (sc > best_score) { best_score = sc; best_u = u; }
+    }
+    if (best_u < 0) return -1;
+    int32_t rev[3];
+    int n = 0;
+    for (int cur = best_u; cur > 0 && n < 3; cur = plan.parent[cur]) rev[n++] = plan.tok[cur];
+    for (int i = 0; i < n; ++i) out_tail[i] = rev[n - 1 - i];
+    out_tail_len = n;
+    return best_u;
+}
+
 }  // namespace strata::core

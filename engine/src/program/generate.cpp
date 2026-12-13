@@ -1069,6 +1069,7 @@ struct Options {
     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
     std::string mtp;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+    bool mtp_window_given = false;
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
@@ -4273,7 +4274,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
-        else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
+        else if (a == "--mtp-window") { o.mtp_window = std::atoll(next("--mtp-window")); o.mtp_window_given = true; }
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--deterministic") { /* read in main(): g_deterministic */ }
         else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
@@ -8961,6 +8962,12 @@ int main(int argc, char** argv) {
         // longer window up in parts)
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
+        if (!o.mtp.empty() && !o.mtp_window_given && strata::core::r9700_q4_draft_active()) {
+            const char* ew = std::getenv("STRATA_R9700_Q4_MTP_WINDOW");
+            if (ew && ew[0]) o.mtp_window = std::atoll(ew);
+            else if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_FULL_KV", false)) o.mtp_window = 0;
+            else o.mtp_window = 16384;
+        }
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -14774,6 +14781,13 @@ int main(int argc, char** argv) {
         };
 #endif
         bool serve_ubtree_ready = false;
+        if (!use_df2 && use_mtp && !multi_gpu && n_stages == 1 &&
+            (!ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr)) &&
+            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true)) {
+            serve_ubtree_ready = true;
+            std::fprintf(stderr, "strata serve: R9700 MTP-Only Top-4 Comb Tree%d + multi-node suffix active (0-ULP QSA/GDN)\n",
+                         std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
+        }
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
             std::string why_not;
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
@@ -24807,7 +24821,7 @@ int main(int argc, char** argv) {
             int32_t dfr_anchor = 0;
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min): the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
-                if (o.suffix_draft <= 0 || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2) return false;
+                if (o.suffix_draft <= 0 || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2 || (use_mtp && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", true))) return false;
                 const int ks = sfx.propose(S_look - 1, sbuf.data());
                 if (!strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
@@ -24832,12 +24846,17 @@ int main(int argc, char** argv) {
             };
             strata::spec::TreePlan16 srv_tree16{};
             bool srv_have_tree = false;
-            const bool srv_ubtree_req = serve_ubtree_ready && req_df2 && req_sp.greedy && req_sp.temperature <= 0.0f &&
+            const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
+                                      hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
+                                      strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true);
+            const bool srv_ubtree_req = serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                         hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
+            const bool srv_hybrid_mtp = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
+                                        strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false);
             double srv_ub_ema_rate = 0.0;
             static thread_local strata::core::R9700LinearDinkelbach srv_dink;
             static thread_local strata::core::R9700BigramSuffix srv_bigram;
-            const bool srv_dink_on = req_df2 && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
+            const bool srv_dink_on = (req_df2 || srv_mtp_tree) && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
             static const bool r97_trace = [] { const char* e = std::getenv("STRATA_R9700_Q4_DRAFT_TRACE"); return e && e[0] == '1'; }();
             int64_t tr_chain1 = 0, tr_chain2 = 0, tr_b1_d7_hit = 0, tr_b2_tok_acc = 0, tr_sfx_root = 0, tr_sfx_spine = 0;
             int64_t tr_hist[33] = {};
@@ -24949,7 +24968,36 @@ int main(int argc, char** argv) {
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
                 const Clock::time_point tb1_0 = Clock::now();
-                if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                int mtp_got = 0;
+                int32_t mtp_t4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
+                float   mtp_p4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
+                if (srv_hybrid_mtp) {
+                    static const int hm_steps = [] {
+                        const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_MTP_STEPS");
+                        return (e && e[0]) ? std::clamp(std::atoi(e), 1, 7) : 6;
+                    }();
+                    static const float hm_min_p = [] {
+                        const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_MTP_MIN_P");
+                        return (e && e[0]) ? std::clamp((float) std::atof(e), 0.0f, 0.95f) : 0.22f;
+                    }();
+                    static const bool hm_conc = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_CONCURRENT", false);
+                    int32_t mdd[16] = {};
+                    float   mpp[16] = {};
+                    mtp.set_max_drafts(hm_steps);
+                    if (hm_conc) {
+                        if (tp == nullptr || !df2.draft_launch(tp, a_ + 1, p, outv[(size_t) a_], err)) return false;
+                        if (!mtp.draft_long(a_ + 1, outv.data(), p, a_, mdd, err, mpp, hm_min_p, &mtp_got)) return false;
+                        if (!df2.draft_finish(dd, pp, err)) return false;
+                    } else {
+                        // Sequential keeps each 55 MiB Q4_0 draft head hot in R9700's 64 MiB L3 Infinity Cache
+                        if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                        if (!mtp.draft_long(a_ + 1, outv.data(), p, a_, mdd, err, mpp, hm_min_p, &mtp_got)) return false;
+                    }
+                    mtp_got = std::min(mtp_got, strata::core::MtpDrafter::kTop4MaxSteps);
+                    for (int j = 0; j < mtp_got; ++j) mtp.last_top4(j, mtp_t4 + j * 4, mtp_p4 + j * 4);
+                } else {
+                    if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                }
                 tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
                 srv_have_tree = false;
                 if (srv_ubtree_req && df2.tree16_mode()) {
@@ -24959,7 +25007,133 @@ int main(int argc, char** argv) {
                     strata::spec::TreePlan t8{}; df2.last_tree(t8); copy_tree8_to_16(t8, srv_tree16);
                     srv_have_tree = (srv_tree16.T >= 2);
                 }
-                run_df2_chain(p + (a_ + 1), dd, pp);
+                if (srv_hybrid_mtp && srv_have_tree && mtp_got > 0) {
+                    strata::core::r9700_merge_mtp_top4_tree32(srv_tree16, mtp_got, mtp_t4, mtp_p4, p > 4096);
+                    if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP_DF2_EXT", true)) {
+                        static const float ext_min_r = [] {
+                            const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_EXT_MIN_R");
+                            return (e && e[0]) ? std::clamp((float) std::atof(e), 0.05f, 0.90f) : 0.22f;
+                        }();
+                        static const int ext_max_hops = [] {
+                            const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_EXT_HOPS");
+                            return (e && e[0]) ? std::clamp(std::atoi(e), 0, 2) : 1;
+                        }();
+                        int32_t tail_toks[4] = {};
+                        int tail_len = 0;
+                        int leaf_u = strata::core::r9700_find_best_leaf(srv_tree16, 4, 10, ext_min_r, tail_toks, tail_len);
+                        if (leaf_u > 0 && tail_len >= 2 && ext_max_hops >= 1) {
+                            const int64_t leaf_pos = p + (a_ + 1) + srv_tree16.depth[leaf_u] - (tail_len - 1);
+                            const Clock::time_point tb2_m0 = Clock::now();
+                            int32_t ext_dd[strata::core::Dflash2Drafter::kDrafts];
+                            float ext_pp[strata::core::Dflash2Drafter::kDrafts];
+                            int ext_nout = 0;
+                            if (df2.draft_block_overlap(leaf_pos, tail_toks, tail_len, ext_dd, ext_pp, ext_nout, err) && ext_nout > 0) {
+                                ++tr_chain1;
+                                strata::core::r9700_graft_chain_at_node(srv_tree16, leaf_u, ext_dd, ext_pp, ext_nout, 0.78f);
+                                if (ext_max_hops >= 2 && srv_tree16.T < strata::spec::TreePlan16::kMaxT - 4) {
+                                    int32_t tail2[4] = {};
+                                    int tlen2 = 0;
+                                    int leaf2 = strata::core::r9700_find_best_leaf(srv_tree16, srv_tree16.depth[leaf_u] + 3, 20, 0.28f, tail2, tlen2);
+                                    if (leaf2 > 0 && tlen2 >= 2) {
+                                        const int64_t lp2 = p + (a_ + 1) + srv_tree16.depth[leaf2] - (tlen2 - 1);
+                                        int ext2_nout = 0;
+                                        if (df2.draft_block_overlap(lp2, tail2, tlen2, ext_dd, ext_pp, ext2_nout, err) && ext2_nout > 0) {
+                                            ++tr_chain2;
+                                            strata::core::r9700_graft_chain_at_node(srv_tree16, leaf2, ext_dd, ext_pp, ext2_nout, 0.74f);
+                                        }
+                                    }
+                                }
+                            }
+                            tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb2_m0).count();
+                        }
+                    }
+                    for (int j = 0; j < mtp_got && j < (int) drafts.size(); ++j) {
+                        drafts[(size_t) j] = mtp_t4[j * 4];
+                        dprob[(size_t) j] = mtp_p4[j * 4];
+                    }
+                }
+                if (!srv_hybrid_mtp) {
+                    if (srv_have_tree && df2.tree16_mode()) {
+                        static const bool df2_refine = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_REFINE", false);
+                        static const bool df2_alt_exp = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_ALT_EXPAND", false);
+                        static const float df2_alt_min_r = [] {
+                            const char* e = std::getenv("STRATA_R9700_Q4_DF2_ALT_MIN_R");
+                            return (e && e[0]) ? std::clamp((float) std::atof(e), 0.05f, 0.80f) : 0.15f;
+                        }();
+                        const int64_t root_pos = p + (a_ + 1);
+                        // Pass 2a: Primary-spine prefix-conditioned refinement (fixes Block-1 [MASK] blindness on d2..d7)
+                        if (df2_refine) {
+                            int u1 = -1; float r1 = 0.0f;
+                            for (int u = 1; u < srv_tree16.T; ++u) {
+                                if (srv_tree16.parent[u] == 0 && srv_tree16.reach[u] > r1) { r1 = srv_tree16.reach[u]; u1 = u; }
+                            }
+                            int u2 = -1; float r2 = 0.0f;
+                            if (u1 > 0) {
+                                for (int u = 1; u < srv_tree16.T; ++u) {
+                                    if (srv_tree16.parent[u] == u1 && srv_tree16.reach[u] > r2) { r2 = srv_tree16.reach[u]; u2 = u; }
+                                }
+                            }
+                            int u3 = -1; float r3 = 0.0f;
+                            if (u2 > 0) {
+                                for (int u = 1; u < srv_tree16.T; ++u) {
+                                    if (srv_tree16.parent[u] == u2 && srv_tree16.reach[u] > r3) { r3 = srv_tree16.reach[u]; u3 = u; }
+                                }
+                            }
+                            if (u1 > 0 && r1 >= 0.35f && r3 < 0.72f) {
+                                int32_t pfx[4];
+                                int np = 0;
+                                int attach_u = u1;
+                                pfx[np++] = srv_tree16.tok[0];
+                                pfx[np++] = srv_tree16.tok[u1];
+                                if (u2 > 0 && r2 >= 0.55f) {
+                                    pfx[np++] = srv_tree16.tok[u2];
+                                    attach_u = u2;
+                                }
+                                const Clock::time_point tb_r0 = Clock::now();
+                                int32_t rdd[strata::core::Dflash2Drafter::kDrafts];
+                                float   rpp[strata::core::Dflash2Drafter::kDrafts];
+                                int rnout = 0;
+                                if (df2.draft_block_overlap(root_pos, pfx, np, rdd, rpp, rnout, err) && rnout > 0) {
+                                    ++tr_chain2;
+                                    strata::core::r9700_graft_chain_at_node(srv_tree16, attach_u, rdd, rpp, rnout, 0.80f);
+                                }
+                                tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb_r0).count();
+                            }
+                        }
+                        // Pass 2b: Expand highest-reach dead-end alternative branch at depth 1..3 with conditioned 4..6-tok chain
+                        if (df2_alt_exp) {
+                            bool has_ch[strata::spec::TreePlan16::kMaxT] = {};
+                            for (int u = 1; u < srv_tree16.T; ++u) {
+                                const int par = srv_tree16.parent[u];
+                                if (par >= 0 && par < srv_tree16.T) has_ch[par] = true;
+                            }
+                            int best_alt = -1;
+                            float best_r = df2_alt_min_r;
+                            for (int u = 1; u < srv_tree16.T; ++u) {
+                                if (has_ch[u]) continue;
+                                if (srv_tree16.depth[u] < 1 || srv_tree16.depth[u] > 3) continue;
+                                if (srv_tree16.reach[u] >= best_r) { best_r = srv_tree16.reach[u]; best_alt = u; }
+                            }
+                            if (best_alt > 0) {
+                                int32_t rev[4];
+                                int rn = 0;
+                                for (int cur = best_alt; cur >= 0 && rn < 4; cur = srv_tree16.parent[cur]) rev[rn++] = srv_tree16.tok[cur];
+                                int32_t pfx[4];
+                                for (int i = 0; i < rn; ++i) pfx[i] = rev[rn - 1 - i];
+                                const Clock::time_point tb_a0 = Clock::now();
+                                int32_t add[strata::core::Dflash2Drafter::kDrafts];
+                                float   app[strata::core::Dflash2Drafter::kDrafts];
+                                int anout = 0;
+                                if (df2.draft_block_overlap(root_pos, pfx, rn, add, app, anout, err) && anout > 0) {
+                                    ++tr_chain2;
+                                    strata::core::r9700_graft_chain_at_node(srv_tree16, best_alt, add, app, anout, 0.80f);
+                                }
+                                tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb_a0).count();
+                            }
+                        }
+                    }
+                    run_df2_chain(p + (a_ + 1), dd, pp);
+                }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
@@ -25149,7 +25323,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
                 if (srv_ubtree_req && srv_have_tree && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
                     chain_n == 0 && !win_forced && srv_tree16.tok[0] == x) {
-                    const int max_t_tree = df2.tree16_mode() ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
+                    const bool tree16_on = srv_mtp_tree || df2.tree16_mode();
+                    const int max_t_tree = tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
                     const int room_t = (int) std::min<int64_t>(std::min<int>(max_t_tree, S_mtp), o.max_context - p);
                     // Intra-window QSA block scoring in verify.cpp is now 0-ULP exact up to 128K under STRATA_R9700_Q4!
                     const bool ub_all_ctx = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_UB_ALL_CTX", true);
@@ -25157,7 +25332,7 @@ int main(int argc, char** argv) {
                     const int tree_cap = strata::spec::ubtree_exact_qsa_cap(p, qsa_cap_srv, room_t);
                     if (tree_cap >= 2) {
                         // Graft v2 SuffixDrafter matches (root + multi-node spine + 2-gram secondary branch) onto TreePlan16/32 at zero GPU cost
-                        if (o.suffix_draft > 0 && df2.tree16_mode() && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true)) {
+                        if (o.suffix_draft > 0 && tree16_on && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true)) {
                             const int sfx_cap = std::min(strata::spec::TreePlan16::kMaxT - 1, S_look - 1);
                             const int ks_g = from_sfx ? std::min(sfx_cap, std::max(0, T - 1)) : sfx.propose(sfx_cap, sbuf.data());
                             const int ml_g = from_sfx ? sfx_match : sfx.last_match();
@@ -25182,9 +25357,9 @@ int main(int argc, char** argv) {
                             // Multi-node spine SuffixDrafter::propose_after() across up to 8 high-reach tree nodes (depth 1..8, < 0.008 ms CPU!)
                             if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true)) {
                                 struct SpineProbe { int u; int32_t toks[16]; int len; };
-                                SpineProbe probes[8];
+                                SpineProbe probes[12];
                                 int n_probes = 0;
-                                for (int u = 1; u < srv_tree16.T && n_probes < 8; ++u) {
+                                for (int u = 1; u < srv_tree16.T && n_probes < 12; ++u) {
                                     if (srv_tree16.depth[u] < 1 || srv_tree16.depth[u] > 8) continue;
                                     if (srv_tree16.reach[u] < 0.06f) break;
                                     SpineProbe& pr = probes[n_probes];
@@ -25224,11 +25399,15 @@ int main(int argc, char** argv) {
                         int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
                             ? std::min(tree_cap, srv_tree16.T)
                             : srv_dink.choose_tree16_T(srv_tree16, tree_cap);
-                        if (T_tree >= 2 && !srv_tree16.is_linear_prefix(T_tree)) {
+                        if (T_tree >= 2 && (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size())) {
                             T = T_tree;
                             srv_round_tree = true;
                         } else if (T_tree >= 2) {
                             T = T_tree;
+                            for (int i = 1; i < T_tree; ++i) {
+                                drafts[(size_t) (i - 1)] = srv_tree16.tok[i];
+                                dprob[(size_t) (i - 1)] = srv_tree16.reach[i];
+                            }
                         }
                     }
                 }
@@ -25575,7 +25754,7 @@ int main(int argc, char** argv) {
                     if (!req_df2) {
                         if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
-                    } else if (use_mtp) {
+                    } else if (use_mtp && !srv_hybrid_mtp) {
                         if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
@@ -25623,9 +25802,47 @@ int main(int argc, char** argv) {
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+                auto draft_mtp_only = [&]() -> bool {
+                    if (!srv_mtp_tree) {
+                        return mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                              nullptr, gated_proposal ? &generation : nullptr);
+                    }
+                    static const float mt_min_p = [] {
+                        const char* e = std::getenv("STRATA_R9700_Q4_MTP_TREE_MIN_P");
+                        return (e && e[0]) ? std::clamp((float) std::atof(e), 0.0f, 0.95f) : 0.15f;
+                    }();
+                    static const int mt_steps = [] {
+                        const char* e = std::getenv("STRATA_R9700_Q4_MTP_TREE_STEPS");
+                        return (e && e[0]) ? std::clamp(std::atoi(e), 1, 7) : 7;
+                    }();
+                    const float eff_min_p = (req_spec_min_p > 0.0) ? (float) req_spec_min_p : mt_min_p;
+                    const Clock::time_point tb1_m = Clock::now();
+                    mtp.set_max_drafts(mt_steps);
+                    int mtp_got = 0;
+                    const int mtp_T_in = srv_round_tree ? (a + 1) : T;
+                    const bool ok = mtp.draft_long(mtp_T_in, outv.data(), p, a, drafts.data(), err, dprob.data(), eff_min_p,
+                                                   &mtp_got, gated_proposal ? &generation : nullptr);
+                    tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_m).count();
+                    srv_have_tree = false;
+                    if (ok && mtp_got > 0) {
+                        mtp_got = std::min(mtp_got, strata::core::MtpDrafter::kTop4MaxSteps);
+                        int32_t mtp_t4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
+                        float   mtp_p4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
+                        for (int j = 0; j < mtp_got; ++j) mtp.last_top4(j, mtp_t4 + j * 4, mtp_p4 + j * 4);
+                        srv_tree16 = {};
+                        srv_tree16.T = 1;
+                        srv_tree16.tok[0] = outv[(size_t) a];
+                        srv_tree16.parent[0] = -1;
+                        srv_tree16.depth[0] = 0;
+                        srv_tree16.anc_mask[0] = 0u;
+                        srv_tree16.reach[0] = 1.0f;
+                        strata::core::r9700_merge_mtp_top4_tree32(srv_tree16, mtp_got, mtp_t4, mtp_p4, false);
+                        srv_have_tree = (srv_tree16.T >= 2);
+                    }
+                    return ok;
+                };
                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };

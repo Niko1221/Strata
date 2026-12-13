@@ -293,7 +293,7 @@ k_bw_gdn_out_norm(const float* __restrict__ z, const float* __restrict__ gamma,
     const float ss = ((wsum[0] + wsum[1]) + wsum[2]) + wsum[3];
     const float scale = rsqrtf(ss / (float)S + eps);
     const float zz = z[(size_t)t * value_dim + head * S + col];
-    y[(size_t)t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + expf(-zz)));
+    y[(size_t)t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
 }
 
 inline bool bw_gdn_split_active() {
@@ -327,7 +327,7 @@ __global__ void __launch_bounds__(S) k_bw_gdn_conv_l2_tree(
     x[0] = (a0 >= 0) ? qkv[static_cast<size_t>(a0) * C + c] : hist[static_cast<size_t>(c) * 3 + (a0 == -1 ? 2 : (a0 == -2 ? 1 : 0))];
     const float sum = x[0] * w[static_cast<size_t>(c) * 4] + x[1] * w[static_cast<size_t>(c) * 4 + 1] +
                       x[2] * w[static_cast<size_t>(c) * 4 + 2] + x[3] * w[static_cast<size_t>(c) * 4 + 3];
-    float y = sum / (1.0f + expf(-sum));
+    float y = sum / (1.0f + __expf(-sum));
     if (static_cast<int>(blockIdx.y) < qk_heads) {
         float sq = bw_gdn_sq_warp_sum(y);
         if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;

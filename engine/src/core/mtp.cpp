@@ -35,6 +35,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
+#include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -302,7 +303,8 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_,
+    if (top4_scratch_) cudaFree(top4_scratch_);
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_top4_tok_, h_top4_prob_, h_force_, h_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -771,7 +773,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
-              (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
+              mapped(kTop4MaxSteps * 4 * 4 + 64, (void**) &h_top4_tok_, (void**) &m_top4_tok_) &&
+              mapped(kTop4MaxSteps * 4 * 4 + 64, (void**) &h_top4_prob_, (void**) &m_top4_prob_) &&
+              (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_)) &&
+              (cudaMalloc(&top4_scratch_, strata::kernels::kMtpTop4ScratchBytes) == cudaSuccess);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b) {
@@ -1222,6 +1227,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
         }
         if (have_vocab) {
+            // R9700 L3-resident draft vocab cap (49152 Q4_0 = 54.0 MiB, fits in 64 MiB Infinity Cache!)
+            if (strata::core::r9700_q4_draft_active()) {
+                const char* ve = std::getenv("STRATA_R9700_Q4_MTP_VOCAB");
+                const int64_t vcap = (ve && ve[0]) ? std::atoll(ve) : 49152LL;
+                if (vcap > 0 && (int64_t) (raw.size() / 4) > vcap) {
+                    raw.resize((size_t) (vcap * 4));
+                }
+            }
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
@@ -1649,7 +1662,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
         else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
-        static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool split_attn = [] {
+            const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN");
+            if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+            return strata::core::r9700_q4_draft_active();
+        }();
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
@@ -1962,6 +1979,11 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
         coupled_rec_ = false;
         select_j_ = -1;
     }
+    if (ok && m_top4_tok_ != nullptr && !coupled && strata::core::r9700_q4_draft_active()) {
+        const bool sub_t4 = dhead_ != nullptr;
+        mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
+                      m_top4_tok_, m_top4_prob_, cs_, top4_scratch_);
+    }
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     fused_select_done_ = false;
     if (ok) g_mp.stamp(16, cs_);
@@ -1991,6 +2013,11 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     bool ok = record_forward(1, row, cs_, err);
     coupled_rec_ = false;
     select_j_ = -1;
+    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps && strata::core::r9700_q4_draft_active()) {
+        const bool sub_t4 = dhead_ != nullptr;
+        mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
+                      m_top4_tok_ + j * 4, m_top4_prob_ + j * 4, cs_, top4_scratch_);
+    }
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     fused_select_done_ = false;
     if (ok) g_mp.stamp(16, cs_);
@@ -2282,7 +2309,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
-    const bool halo_pipe_minp = (strata::core::halo_q4_active() || strata::core::r9700_q4_draft_active()) && min_p > 0.0f && !cp && !chain_rule_ &&
+    const bool r97_true_early = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_EARLY_STOP", true);
+    const bool halo_pipe_minp = (strata::core::halo_q4_active() || (strata::core::r9700_q4_draft_active() && !r97_true_early)) && min_p > 0.0f && !cp && !chain_rule_ &&
                                 max_steps > 0 && !g_dt.on && !g_mp.on;
     if ((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
