@@ -889,18 +889,121 @@ __global__ void __launch_bounds__(128) shared_down_wmma_r97_kernel(
 #endif
 }
 
+__global__ void __launch_bounds__(128, 4) shared_down_swiglu_wmma_r97_kernel(
+    const uint8_t* __restrict__ w_down, const float* __restrict__ gate, const float* __restrict__ up,
+    float* __restrict__ out, int n_tok) {
+#if R97_SH_HAS_WMMA
+    constexpr int kPad = 264;
+    __shared__ union {
+        struct {
+            __align__(8) int8_t s_xq[16][kPad];        // 4,224 B
+            float s_xd[16][8];                         //   512 B
+        } x;
+        float s_red[4][16][16];                        // 4,096 B -> 4.7 KB total LDS!
+    } u_dn;
+
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int row0 = (int) blockIdx.x * 16;
+    const uint8_t* w_my = w_down + (size_t) (row0 + l16) * 16u * 34u;
+
+    {
+        const int tk0 = tid >> 3;
+        const int b0  = tid & 7;
+        if (tk0 >= n_tok) {
+            u_dn.x.s_xd[tk0][b0] = 0.0f;
+            uint2* d2 = reinterpret_cast<uint2*>(&u_dn.x.s_xq[tk0][b0 * 32]);
+            d2[0] = make_uint2(0u, 0u); d2[1] = make_uint2(0u, 0u);
+            d2[2] = make_uint2(0u, 0u); d2[3] = make_uint2(0u, 0u);
+        }
+    }
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int ch = 0; ch < 2; ++ch) {
+        const int kb0 = ch * 8;
+        const int total_blks = n_tok * 8;
+        for (int idx = wave; idx < total_blks; idx += 4) {
+            const int tk = idx >> 3;
+            const int b  = idx & 7;
+            const size_t off = (size_t) tk * 512u + (size_t) (kb0 + b) * 32u + (size_t) lane;
+            const float gi = gate[off];
+            const float ui = up[off];
+            const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), ui);
+            float amax = fabsf(xi);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t q = q8_1_quant(xi, d, amax);
+            u_dn.x.s_xq[tk][b * 32 + lane] = q;
+            if (lane == 0) u_dn.x.s_xd[tk][b] = __half2float(__float2half(d));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int bi = 0; bi < 2; ++bi) {
+            const int b = wave * 2 + bi;
+            const uint8_t* blk = w_my + (size_t) (kb0 + b) * 34u;
+            const float dw_my = ld_fp16_b2(blk);
+            const uint2 a0 = sh_ld64_u(blk + 2 + hi * 8);
+            const uint2 a1 = sh_ld64_u(blk + 18 + hi * 8);
+            const int2 bv0 = *reinterpret_cast<const int2*>(&u_dn.x.s_xq[l16][b * 32 + hi * 8]);
+            const int2 bv1 = *reinterpret_cast<const int2*>(&u_dn.x.s_xq[l16][b * 32 + 16 + hi * 8]);
+            i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+            dot = wmma_s8(i8x8_t{(int) a0.x, (int) a0.y}, i8x8_t{bv0.x, bv0.y}, dot);
+            dot = wmma_s8(i8x8_t{(int) a1.x, (int) a1.y}, i8x8_t{bv1.x, bv1.y}, dot);
+            const float dx = u_dn.x.s_xd[l16][b];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float dw = __shfl_sync(0xFFFFFFFFu, dw_my, hi * 8 + k);
+                acc[k] = fmaf(dw * dx, (float) dot[k], acc[k]);
+            }
+        }
+        __syncthreads();
+    }
+    if (l16 < n_tok) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) u_dn.s_red[wave][l16][hi * 8 + k] = acc[k];
+    }
+    __syncthreads();
+    for (int idx = tid; idx < n_tok * 16; idx += 128) {
+        const int tk_o = idx >> 4;
+        const int rr = idx & 15;
+        out[(size_t) tk_o * 2048u + row0 + rr] =
+            (u_dn.s_red[0][tk_o][rr] + u_dn.s_red[1][tk_o][rr]) +
+            (u_dn.s_red[2][tk_o][rr] + u_dn.s_red[3][tk_o][rr]);
+    }
+#else
+    (void) w_down; (void) gate; (void) up; (void) out; (void) n_tok;
+#endif
+}
+
 static bool launch(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1,
                    float* gate, float* up, float* out, int64_t n_embd, int64_t n_ff, cudaStream_t cs) {
-    if (!strata::core::r9700_q4_active() || strata::core::r9700_q4_exact()) return false;
-    if (!strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_SH_WMMA", true)) return false;
-    if (n_tok < strata::core::r9700_q4_dense_wmma_min_t() || n_tok > 16 || n_embd != 2048 || n_ff != 512) return false;
+    if (!strata::core::r9700_q4_sh_wmma()) return false;
+    if (n_tok < strata::core::r9700_q4_dense_wmma_min_t() || n_tok > 64 || n_embd != 2048 || n_ff != 512) return false;
     if (nw.gate_type != 8 || nw.up_type != 8 || nw.down_type != 8) return false;
-    shared_gu_wmma_r97_kernel<<<dim3(32u, 2u), 256u, 0, cs>>>(
-        static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
-        static_cast<const ShQ81Block*>(x_q8_1), gate, up, n_tok);
-    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, 512, n_tok, cs);
-    shared_down_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
-        static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), out, n_tok);
+    const auto* xq_all = static_cast<const ShQ81Block*>(x_q8_1);
+    for (int t0 = 0; t0 < n_tok; t0 += 16) {
+        const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
+        const ShQ81Block* xq_sub = xq_all + (size_t) t0 * (2048u / 32u);
+        float* g_sub = gate + (size_t) t0 * 512u;
+        float* u_sub = up + (size_t) t0 * 512u;
+        float* o_sub = out + (size_t) t0 * 2048u;
+        shared_gu_wmma_r97_kernel<<<dim3(32u, 2u), 256u, 0, cs>>>(
+            static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
+            xq_sub, g_sub, u_sub, nt);
+        if (strata::core::r9700_q4_sh_fuse_swiglu()) {
+            shared_down_swiglu_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
+                static_cast<const uint8_t*>(nw.down_data), g_sub, u_sub, o_sub, nt);
+        } else {
+            native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512, nt, cs);
+            shared_down_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
+                static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), o_sub, nt);
+        }
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
