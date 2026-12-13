@@ -1,15 +1,109 @@
-"""Tests for the two-architecture Windows PrismML release checks."""
+"""Tests for the Hakua release inventory, current Dense ZIP, and historical pins."""
+import contextlib
 import hashlib
+import io
 import json
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
-from zipfile import ZipFile
+from unittest.mock import patch
+from zipfile import ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "packaging"))
 import package_prism_cuda as prism  # noqa: E402
+import package_safe_constellations as sc  # noqa: E402
+import package_strata_dense as dense  # noqa: E402
 import verify_hakua_assets as assets  # noqa: E402
+
+
+class IndependentRelease(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.release = self.root / "release"
+        self.library = self.root / assets.DENSE_DLL
+        # No installed DLL or CUDA dependency is needed to test the packaging path.
+        fixture = b"synthetic-library"
+        self.library.write_bytes(fixture)
+        self.assertEqual(assets.DENSE_DLL_SHA256, "9cad987f8d18738518bd50246acc757dc9b967b40370879cc9deefa920f02ab1")
+        for module in (assets, dense):
+            override = patch.multiple(module, DENSE_DLL_SIZE=len(fixture), DENSE_DLL_SHA256=hashlib.sha256(fixture).hexdigest())
+            override.start()
+            self.addCleanup(override.stop)
+        self.archive = dense.package(self.release, self.library)
+
+    def test_exact_dense_inventory_and_reproducibility(self):
+        again = dense.package(self.root / "second", self.library)
+        self.assertEqual(again.read_bytes(), self.archive.read_bytes())
+        with ZipFile(self.archive) as zf:
+            names = {"LICENSE", "NVIDIA-LICENSE.txt", "strata_dense.dll",
+                     "tools/gguf_reader.py", "tools/strata_tokenizer.py"}
+            names.update("tools/strata_dense/" + f for f in (
+                "__init__.py", "__main__.py", "model.py", "runtime.py", "tokenizer.py", "test_dense.py", "README.md"))
+            self.assertCountEqual(zf.namelist(), names)
+            self.assertEqual(zf.read(assets.DENSE_DLL), self.library.read_bytes())
+            for name in names - {assets.DENSE_DLL}:
+                self.assertNotIn(b"\r\n", zf.read(name))
+        with self.assertRaises(FileExistsError):
+            dense.package(self.release, self.library)
+        self.library.write_bytes(b"X" * self.library.stat().st_size)
+        with self.assertRaisesRegex(ValueError, "Unapproved"):
+            dense.package(self.root / "bad", self.library)
+
+    def test_reject_extra_duplicate_missing_symlink_and_substitutions(self):
+        with ZipFile(self.archive) as original:
+            members = [(name, original.read(name)) for name in original.namelist()]
+        for altered in ("extra", "duplicate", "missing", "link", "LICENSE", "NVIDIA-LICENSE.txt",
+                        "tools/strata_dense/model.py", assets.DENSE_DLL):
+            with self.subTest(altered=altered):
+                rows = list(members)
+                if altered == "extra":
+                    rows.append(("extra.dll", b""))
+                elif altered == "duplicate":
+                    rows.append(rows[0])
+                elif altered == "missing":
+                    rows.pop()
+                with ZipFile(self.archive, "w") as zf, warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Duplicate name")
+                    for name, data in rows:
+                        entry = ZipInfo(name)
+                        mode = 0o120777 if altered == "link" and name == "LICENSE" else 0o100644
+                        entry.external_attr = mode << 16
+                        zf.writestr(entry, b"X" + data[1:] if name == altered else data)
+                with self.assertRaises(ValueError):
+                    assets.verify_strata_dense(self.archive)
+
+    def test_four_file_freeze_and_independent_readback(self):
+        setup = self.release / assets.SETUP_NAME
+        installer = self.root / "original.exe"
+        installer.write_bytes(b"test-setup")
+        setup.write_bytes(installer.read_bytes())
+        addon = sc.package(self.release)
+        sums = self.release / "SHA256SUMS"
+        receipt = self.root / "frozen.txt"
+        with self.assertRaisesRegex(ValueError, "separately"):
+            assets.verify(self.release, setup, None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assets.verify(self.release, installer, None)
+            receipt.write_bytes(sums.read_bytes())
+            assets.verify(self.release, None, receipt)
+        self.assertEqual(sums.read_bytes(), "".join(
+            f"{assets.sha(f)}  {f.name}\n" for f in (setup, self.archive, addon)).encode("ascii"))
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            assets.verify(self.release, None, sums)
+        setup.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            assets.verify(self.release, None, receipt)
+        setup.write_bytes(installer.read_bytes())
+        for name in (assets.PRISM_NAME, "Strata-Q38-Dense-v0.11.15a-windows-x64-cuda13.zip", "extra.txt"):
+            extra = self.release / name
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, "Unexpected"):
+                assets.verify(self.release, None, receipt)
+            extra.unlink()
 
 
 class PrismRelease(unittest.TestCase):

@@ -7,8 +7,9 @@ Check the file with PowerShell `Get-FileHash .\Strata-v0.11.16-windows-x64-setup
 Finish active requests and quit Strata from the tray. Close any servers using
 the bundled Python, then run the installer with the same Windows account.
 
-Keep the Q4 Lite engine for Qwen4. The optional Q38 Dense and PrismML archives
-are the same files as in 0.11.15a. For local speech, supply your own TTS model
+Keep the Q4 Lite engine for Qwen4. The separate Strata Dense ZIP runs Qwen3
+dense text models from Python. Follow the [Strata Dense guide](../tools/strata_dense/README.md).
+For local speech, supply your own TTS model
 and reference voice. See [the setup example and test limits](../_docs/2026-12-13_v01116-release.md).
 
 ## Hakua 0.11.2-v5.4-v10.1 on Windows x64 (Local Build)

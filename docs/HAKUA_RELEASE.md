@@ -1,8 +1,10 @@
 ## 0.11.16 Windows
 
 The [0.11.16 release](https://github.com/zapabob/Strata/releases/tag/v0.11.16)
-updates the Windows app and Terminal. Control remains at 0.8.0. The Q38 Dense
-and PrismML archives are unchanged from the 0.11.15a preview. Keep an existing
+updates the Windows app and Terminal. Control remains at 0.8.0. The new
+[Strata Dense library](../engine/dense/README.md) has its own CPU and CUDA
+implementations and a Python command for Qwen3 dense text models. The release
+omits the older Q38 and PrismML archives. Keep an existing
 Q4 Lite engine installed when using Qwen4. The installer carries no model weights
 or reference recordings. See the [setup example and limits](../_docs/2026-12-13_v01116-release.md).
 

@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import re
+import stat
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,6 +16,21 @@ from strata_control import engine_component, q38_release, signing  # noqa: E402
 
 PRISM_NAME = "Strata-PrismML-0.4.1-v0.11.15a-windows-x64-cuda13-sm86-sm120.zip"
 PRISM_ROOT = "local-backends/prism-sm86-sm120/"
+SETUP_NAME = "Strata-v0.11.16-windows-x64-setup.exe"
+DENSE_NAME = "Strata-Dense-v0.11.16-windows-x64-cuda13.zip"
+DENSE_DLL = "strata_dense.dll"
+DENSE_DLL_SIZE = 686080
+DENSE_DLL_SHA256 = "9cad987f8d18738518bd50246acc757dc9b967b40370879cc9deefa920f02ab1"
+ROOT = Path(__file__).resolve().parents[2]
+DENSE_SOURCES = {
+    "LICENSE": ROOT / "LICENSE",
+    "NVIDIA-LICENSE.txt": ROOT / "app/desktop/src-tauri/resources/notices/NVIDIA-LICENSE.txt",
+    "tools/gguf_reader.py": ROOT / "tools/gguf_reader.py",
+    "tools/strata_tokenizer.py": ROOT / "tools/strata_tokenizer.py",
+    **{f"tools/strata_dense/{name}": ROOT / "tools/strata_dense" / name for name in (
+        "__init__.py", "__main__.py", "model.py", "runtime.py", "tokenizer.py", "test_dense.py", "README.md",
+    )},
+}
 SC_NAME = "Strata-SafeConstellations-v0.11.16.zip"
 SC_FILES = ("strata_sc.py", "README.md", "safe_constellations/__init__.py", "safe_constellations/LICENSE",
             "safe_constellations/memory_bank.py", "safe_constellations/steering.py")
@@ -35,6 +51,31 @@ def verify_constellations(path: Path) -> None:
 def sha(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def dense_source(name: str) -> bytes:
+    path = DENSE_SOURCES[name]
+    if path.is_symlink() or not path.resolve(strict=True).is_relative_to(ROOT):
+        raise ValueError(f"Invalid Strata Dense source path: {name}")
+    return path.read_bytes().replace(b"\r\n", b"\n")
+
+
+def verify_strata_dense(path: Path) -> None:
+    """Match the original engine binary and the exact source inventory without extracting anything."""
+    with ZipFile(path) as archive:
+        if sorted(archive.namelist()) != sorted([DENSE_DLL, *DENSE_SOURCES]):
+            raise ValueError("Unexpected, missing or duplicate Strata Dense file")
+        for entry in archive.infolist():
+            name = entry.filename
+            if entry.orig_filename != name or not stat.S_ISREG(entry.external_attr >> 16) or entry.flag_bits & 1:
+                raise ValueError(f"Invalid Strata Dense ZIP entry: {name}")
+            if name == DENSE_DLL:
+                if entry.file_size != DENSE_DLL_SIZE or hashlib.sha256(archive.read(entry)).hexdigest() != DENSE_DLL_SHA256:
+                    raise ValueError("Unapproved Strata Dense DLL")
+            else:
+                expected = dense_source(name)
+                if entry.file_size != len(expected) or archive.read(entry) != expected:
+                    raise ValueError(f"Strata Dense source mismatch: {name}")
 
 
 def verify_dense(path: Path) -> None:
@@ -132,22 +173,25 @@ def verify_desktop_binary(original: bytes, packaged: bytes, nsis_input: str | No
         raise ValueError("Unexpected desktop binary or NSIS marker")
 
 
-def verify(directory: Path, installer: Path | None, receipt: Path | None, prism_file: Path | None = None) -> None:
-    tag = "v0.11.16"
-    setup = directory / f"Strata-{tag}-windows-x64-setup.exe"
-    dense = directory / "Strata-Q38-Dense-v0.11.15a-windows-x64-cuda13.zip"
-    prism = prism_file or directory / PRISM_NAME
-    if prism.name != PRISM_NAME or (prism_file and (directory / PRISM_NAME).exists()
-                                    and not prism.samefile(directory / PRISM_NAME)):
-        raise ValueError("Unexpected or ambiguous PrismML archive")
+def verify(directory: Path, installer: Path | None, receipt: Path | None) -> None:
+    if (installer is None) == (receipt is None):
+        raise ValueError("Supply either a verified installer or a separate frozen receipt")
+    setup = directory / SETUP_NAME
+    dense = directory / DENSE_NAME
+    constellation = directory / SC_NAME
     sums = directory / "SHA256SUMS"
+    files = (setup, dense, constellation)
+    allowed = {p.name for p in files}
+    if receipt is not None:
+        allowed.add(sums.name)
+    entries = list(directory.iterdir())
+    if {p.name for p in entries} != allowed or any(p.is_symlink() or not p.is_file() for p in entries):
+        raise ValueError("Unexpected or missing Hakua release file")
     if installer is not None and (installer.samefile(setup) or sha(installer) != sha(setup)):
         raise ValueError("Supply the original, separately verified NSIS build output")
-    verify_dense(dense)
-    verify_prism(prism)
-    constellation = directory / SC_NAME
+    verify_strata_dense(dense)
     verify_constellations(constellation)
-    expected = "".join(f"{sha(p)}  {p.name}\n" for p in (setup, dense, prism, constellation)).encode("ascii")
+    expected = "".join(f"{sha(p)}  {p.name}\n" for p in files).encode("ascii")
     if installer is not None:
         with sums.open("xb") as stream:
             stream.write(expected)
@@ -165,14 +209,11 @@ if __name__ == "__main__":
     parser.add_argument("--extracted", type=Path, help="Fresh 7-Zip extraction of the setup file")
     parser.add_argument("--public-dist", type=Path, help="Frozen public host/dist used for this build")
     parser.add_argument("--nsis-input-sha256", help="SHA-256 recorded before retrying Tauri's generated NSIS script")
-    parser.add_argument("--prism-file", type=Path, help="Exact separate PrismML archive when freezing on two volumes")
     args = parser.parse_args()
-    if args.prism_file and not args.freeze_from:
-        parser.error("--prism-file requires --freeze-from")
     if args.nsis_input_sha256 and not args.freeze_from:
         parser.error("--nsis-input-sha256 requires --freeze-from")
     if args.freeze_from is not None:
         if args.extracted is None:
             parser.error("--freeze-from requires --extracted")
         verify_desktop(args.freeze_from.resolve(), args.extracted, args.public_dist, args.nsis_input_sha256)
-    verify(args.directory, args.freeze_from, args.against, args.prism_file)
+    verify(args.directory, args.freeze_from, args.against)

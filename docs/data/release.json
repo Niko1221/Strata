@@ -10,8 +10,7 @@
  ],
  "assets": [
   "Strata-v0.11.16-windows-x64-setup.exe",
-  "Strata-Q38-Dense-v0.11.15a-windows-x64-cuda13.zip",
-  "Strata-PrismML-0.4.1-v0.11.15a-windows-x64-cuda13-sm86-sm120.zip",
+  "Strata-Dense-v0.11.16-windows-x64-cuda13.zip",
   "Strata-SafeConstellations-v0.11.16.zip",
   "SHA256SUMS"
  ],
