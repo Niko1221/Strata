@@ -19662,7 +19662,8 @@ int main(int argc, char** argv) {
         auto evict_idle_shared_kv = [&](int64_t need_pages, int skip_slot, int prefer_slot,
                                         bool ignore_in_main, bool allow_evict_main,
                                         bool allow_sync = true,
-                                        const std::function<bool(int)>& extra_protect = nullptr) -> bool {
+                                        const std::function<bool(int)>& extra_protect = nullptr,
+                                        uint64_t reclaim_co_after = UINT64_MAX) -> bool {
             if (!ss.shared_kv || !ss.shared_kv->arena || need_pages <= 0) return true;
             if (shared_kv_min_free_pages() >= need_pages) return true;
             const bool do_sync = allow_sync && !in_conc_prompt_read;
@@ -19672,7 +19673,9 @@ int main(int argc, char** argv) {
                 const BSlot& sl = bs[b];
                 const int64_t hp = (!bslot_ss.empty() && bslot_ss[0][b] && bslot_ss[0][b]->shared_kv)
                                        ? bslot_ss[0][b]->shared_kv->active_pages : 0;
-                const bool prot = ((int) b == skip_slot) || co_held((int) b) || sl.partial ||
+                const bool prot = ((int) b == skip_slot) ||
+                                  (co_held((int) b) && strata::core::SharedKvAdmission::protect_follower(
+                                      sl.cached_tick, reclaim_co_after, do_sync)) || sl.partial ||
                                   (!do_sync && (sl.commit_pending || sl.shared_kv_release_pending)) ||
                                   (extra_protect && extra_protect((int) b));
                 cands.push_back({(int) b, sl.active, sl.cached, prot, sl.cached_tick, hp, 0, 0});
@@ -19697,6 +19700,7 @@ int main(int argc, char** argv) {
                     err = std::move(saved_err);
                 }
                 sl.cached = false;
+                sl.co_pending = false;
                 sl.partial = false;
                 sl.commit_pending = false;
                 sl.shared_kv_release_pending = false;
@@ -23108,6 +23112,9 @@ int main(int argc, char** argv) {
             const strata::core::SharedKvAdmission admission(shared_admit ? admit_max_new : 0,
                                                             shared_admit && strata::core::prefix_cow_enabled());
             const bool clone_admission = admission.clone;
+            // Active slots can grow between pieces after a successful co-read. Only this
+            // lead may reclaim its own new followers under chunk or handoff pressure.
+            const uint64_t reclaim_co_after = clone_admission ? slot_cache_clock : UINT64_MAX;
             if (clone_admission) {
                 bool fits = true;
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -24773,6 +24780,21 @@ int main(int argc, char** argv) {
                         return false;
                     };
                     if (segs.size() < 2) return run_lead();
+                    // A successful run_multi pins followers against eviction. Budget through the
+                    // full prompt and handoff, not just [q,r), before disturbing any idle slot.
+                    if (clone_admission) {
+                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                            const auto& main = k == 0 ? ss : stages[k - 1]->ss;
+                            if (!main.shared_kv || !main.shared_kv->arena) continue;
+                            auto& arena = *main.shared_kv->arena;
+                            int64_t available = arena.free_pages();
+                            // session_zero below releases the old follower prefixes.
+                            for (const CoReq* c : used)
+                                available += strata::core::shared_kv_exclusive_pages(*bslot_ss[k][(size_t) c->slot]);
+                            const int64_t need = strata::core::shared_kv_estimate_write_pages(main, q, n - q);
+                            if (!admission.co_read_fits(n, arena.page_size, available, need, segs)) return run_lead();
+                        }
+                    }
                     // session_zero itself releases the old shared prefix on the host.
                     if (ss.shared_kv && !fence()) return false;
                     for (const CoReq* c : used) {
@@ -25451,7 +25473,8 @@ int main(int argc, char** argv) {
                         const int64_t chunk_need = (r - q + ps - 1) / ps + 1;
                         if (shared_kv_min_free_pages() < chunk_need) {
                             const int pref_evict = (admit_slot >= 0 && admit_slot != lent_slot) ? admit_slot : -1;
-                            (void) evict_idle_shared_kv(chunk_need, lent_slot, pref_evict, /*ignore_in_main=*/true, /*allow_evict_main=*/false);
+                            (void) evict_idle_shared_kv(chunk_need, lent_slot, pref_evict, /*ignore_in_main=*/true,
+                                                        /*allow_evict_main=*/false, true, nullptr, reclaim_co_after);
                         }
                     }
                     const auto tq = Clock::now();
@@ -27907,7 +27930,8 @@ int main(int argc, char** argv) {
                 if (cont && clone_admission) {
                     const int64_t ps = ss.shared_kv->arena->page_size;
                     (void) evict_idle_shared_kv(((int64_t) live.size() + ps - 1) / ps, admit_slot, -1,
-                                                /*ignore_in_main=*/false, /*allow_evict_main=*/false);
+                                                /*ignore_in_main=*/false, /*allow_evict_main=*/false,
+                                                true, nullptr, reclaim_co_after);
                 }
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());

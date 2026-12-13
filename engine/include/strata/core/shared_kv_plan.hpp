@@ -281,9 +281,30 @@ inline void shared_kv_coalesce_copy_runs(const std::vector<int32_t>& src, const 
 struct SharedKvAdmission {
     SharedKvAdmission(int64_t max_new, bool cow) : clone(max_new > 1 && !cow) {}
     const bool clone;
+    static int64_t prefix_pages(int64_t tokens, int64_t page_size) {
+        return tokens > 0 ? 1 + (tokens - 1) / page_size : 0;
+    }
     int64_t pages(int64_t tokens, int64_t page_size) const {
-        const int64_t n = tokens > 0 ? 1 + (tokens - 1) / page_size : 0;
+        const int64_t n = prefix_pages(tokens, page_size);
         return clone ? 2 * n : n;
+    }
+
+    // Older BCOK holds belong to other requests. Never reclaim in an unfenced pass.
+    static bool protect_follower(uint64_t tick, uint64_t reclaim_after, bool can_sync) {
+        return !can_sync || tick <= reclaim_after;
+    }
+
+    // Stage-local budget. Segment zero may be only one piece of the lead.
+    // Its resident prefix already counts against free pages, but the clone is disjoint.
+    template<class Segment>
+    bool co_read_fits(int64_t tokens, int64_t page_size, int64_t available, int64_t main_need,
+                      const std::vector<Segment>& segments) const {
+        if (!clone) return true;
+        if (main_need < 0) return false;
+        available -= main_need + prefix_pages(tokens, page_size);
+        for (size_t i = 1; i < segments.size(); ++i)
+            available -= prefix_pages(segments[i].n, page_size);
+        return available >= 0;
     }
 };
 

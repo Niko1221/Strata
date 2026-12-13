@@ -28,12 +28,12 @@ int main() {
             events.push_back((int) stage);
             if (fault == 2 && stage == 2) pending = true;
             return !(fault == 1 && stage == 0);
-        }, [&] { return !pending; }, reason);
+        }, [&] { events.push_back(-1); return !pending; }, reason);
         if (safe && shared_kv_is_pool_oom_error(reason)) events.push_back(3);  // release, retry lead
         if (fault == -1) {
-            check(events == std::vector<int>({0, 1, 2, 3}), "fence every upload before release or fallback");
+            check(events == std::vector<int>({-1, 0, 1, 2, -1, 3}), "fence every upload before release or fallback");
         } else {
-            check(!safe && !shared_kv_is_pool_oom_error(reason) && events == std::vector<int>({0, 1, 2}),
+            check(!safe && !shared_kv_is_pool_oom_error(reason) && events == std::vector<int>({-1, 0, 1, 2, -1}),
                   "pending, sync or late GPU error overrides OOM without skipping any stage or retrying");
         }
     }
@@ -86,6 +86,65 @@ int main() {
         arena.release_from(active.data(), a, 2);
         check(arena.clone_prefix(main.data(), 64, slot.data(), 64, s, 124, src, dst, why) &&
               arena.used_pages == 64, "retry reuses intact main cache and slot after pressure falls");
+    }
+
+    // A successful joint first read must leave room for the rest of the lead and its clone.
+    struct Segment { int64_t n; };
+    for (int first : {120, 32}) {
+        for (int follower : {40, 16}) {
+            SharedKvPageCore arena;
+            arena.init(64, 4);
+            std::vector<int32_t> main(64, -1), held(64, -1), slot(64, -1), src, dst;
+            int64_t m = 0, h = 0, s = 0;
+            std::string why;
+            const std::vector<Segment> segs{{first}, {follower}};
+            const SharedKvAdmission admission(8, false);
+            const auto need = arena.estimate_write_pages(main.data(), 64, 0, 120);
+            const bool joint = admission.co_read_fits(120, arena.page_size, arena.free_pages(), need, segs);
+            check(arena.prepare_write(main.data(), 64, m, 0, first, why).ok &&
+                  (!joint || arena.prepare_write(held.data(), 64, h, 0, follower, why).ok),
+                  "selected first read fits");
+            check(first == 120 || arena.prepare_write(main.data(), 64, m, first, 120 - first, why).ok,
+                  "split prompt finishes with follower still held");
+            check(arena.clone_prefix(main.data(), 64, slot.data(), 64, s, 120, src, dst, why) &&
+                  m == 30 && s == 30 && h == (follower == 16 ? 4 : 0),
+                  "64 pages: preserve both 30-page copies, keep only the fitting 4-page follower");
+        }
+    }
+
+    {
+        // A resumed lead has 8 pages resident. Each follower needs its own partial page.
+        const std::vector<Segment> segs{{12}, {5}, {7}};
+        const SharedKvAdmission admission(8, false);
+        check(admission.co_read_fits(120, 4, 56, 22, segs) &&
+              !admission.co_read_fits(120, 4, 55, 22, segs),
+              "two followers fit stage zero but not a stage with one fewer free page");
+        check(SharedKvAdmission(8, true).co_read_fits(120, 4, 55, 22, segs) &&
+              SharedKvAdmission(1, false).co_read_fits(120, 4, 55, 22, segs),
+              "CoW and one-token admissions keep the usual joint read");
+    }
+
+    {
+        SharedKvPageCore arena;
+        arena.init(64, 4);
+        std::vector<int32_t> main(64, -1), held(64, -1), active(64, -1), slot(64, -1), src, dst;
+        int64_t m = 0, h = 0, a = 0, s = 0;
+        std::string why;
+        check(arena.prepare_write(main.data(), 64, m, 0, 120, why).ok &&
+              arena.prepare_write(held.data(), 64, h, 0, 16, why).ok &&
+              arena.prepare_write(active.data(), 64, a, 0, 1, why).ok && arena.free_pages() == 29,
+              "active growth consumes one reserved clone page after a fitting read");
+        const auto protect = SharedKvAdmission::protect_follower;
+        const auto order = shared_kv_pick_evict_order({
+            {0, true, false, false, 9, a},
+            {1, false, true, protect(10, 10, true), 10, 1},
+            {2, false, true, protect(11, 10, true), 11, h},
+        });
+        check(order == std::vector<int>{2} && protect(11, 10, false) && protect(11, UINT64_MAX, true),
+              "only this lead's new follower can be reclaimed, only with synchronization");
+        if (order == std::vector<int>{2}) arena.release_from(held.data(), h, 0);
+        check(arena.clone_prefix(main.data(), 64, slot.data(), 64, s, 120, src, dst, why) &&
+              arena.used_pages == 61 && a == 1, "late clone succeeds without releasing the active slot");
     }
 
     // 1. Write 25 tokens into slot A (25 % 4 == 1 -> 7 pages: 0..6)
