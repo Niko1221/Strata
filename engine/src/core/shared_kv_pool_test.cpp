@@ -1,5 +1,6 @@
 // src/core/shared_kv_pool_test.cpp - SharedKvPageCore refcounting, CoW boundary split & atomic OOM rollback (CPU).
 #include "strata/core/shared_kv_plan.hpp"
+#include "strata/core/batch_rows.hpp"
 
 #include <cstdio>
 #include <string>
@@ -98,6 +99,278 @@ int main() {
     pool.release_from(ptB.data(), actB, 0);
     check(pool.used_pages == 0 && pool.free_list.size() == 32 && actA == 0 && actB == 0,
           "releasing all slots returns 100% of physical pages (0 leaks)");
+
+    // 10. PR #9141 regression: two sequential >50%-pool distinct prompts with 0 active slots
+    //     Reproduces RTX 4090 48 GB Run 3 (STRATA_SHARED_KV_CELLS=1048576 -> 262144 pages,
+    //     req0 = 548329 prompt + 13 decode -> 137086 pages pinned by idle cached slot 0).
+    {
+        constexpr int64_t kPoolPages = 262144;
+        SharedKvPageCore big;
+        big.init(kPoolPages, 4);
+        std::vector<int32_t> main_pt((size_t) kPoolPages, -1), s0_pt((size_t) kPoolPages, -1);
+        int64_t main_act = 0, s0_act = 0;
+        std::string berr;
+
+        // Req 0 prefills 548329 tokens into main, shares to slot 0, slot 0 decodes 12 more tokens and finishes cached.
+        bool ok0 = true;
+        for (int64_t pos = 0; pos < 548329 && ok0; pos += 4096) {
+            const int64_t chunk = (pos + 4096 <= 548329) ? 4096 : (548329 - pos);
+            ok0 = big.prepare_write(main_pt.data(), kPoolPages, main_act, pos, chunk, berr).ok;
+        }
+        int64_t sh = 0;
+        ok0 = ok0 && big.share_prefix(main_pt.data(), kPoolPages, s0_pt.data(), kPoolPages, s0_act, 548330, sh, berr);
+        for (int i = 0; i < 12 && ok0; ++i)
+            ok0 = big.prepare_write(s0_pt.data(), kPoolPages, s0_act, 548330 + i, 1, berr).ok;
+        check(ok0 && big.used_pages == 137087, "req0 (548329+13 tok) fills 137087 pages across main+slot0");
+
+        // Req 1 (resume==0) zeros main -> refcount drops 2->1, idle cached slot 0 still pins 137086 pages.
+        big.release_from(main_pt.data(), main_act, 0);
+        check(big.used_pages == 137086 && big.free_pages() == 125058,
+              "session_zero(main) leaves idle cached slot0 pinning 137086/262144 pages");
+
+        const int64_t need_req1 = big.estimate_write_pages(main_pt.data(), kPoolPages, 0, 548329);
+        check(need_req1 == 137083 && big.free_pages() < need_req1,
+              "pre-flight estimate_write_pages detects shortfall (137083 > 125058) upfront");
+
+        // Planner picks idle cached slot 0 -> evict -> full 262144 pages free -> req1 succeeds cleanly.
+        const std::vector<SharedKvSlotEvictCandidate> cands = {
+            {0, false, true, false, 1, s0_act},
+            {1, false, false, false, 0, 0},
+        };
+        const auto order = shared_kv_pick_evict_order(cands, /*prefer_slot=*/0);
+        check(order.size() == 1 && order[0] == 0, "evict planner selects idle cached slot 0");
+        big.release_from(s0_pt.data(), s0_act, 0);
+        check(big.free_pages() == kPoolPages && big.used_pages == 0,
+              "evicting idle cached slot 0 restores 100% of pool pages (262144 free)");
+
+        bool ok1 = true;
+        for (int64_t pos = 0; pos < 548329 && ok1; pos += 4096) {
+            const int64_t chunk = (pos + 4096 <= 548329) ? 4096 : (548329 - pos);
+            ok1 = big.prepare_write(main_pt.data(), kPoolPages, main_act, pos, chunk, berr).ok;
+        }
+        check(ok1 && big.used_pages == 137083, "req1 (548329 tok) completes cleanly after idle slot eviction");
+        big.release_from(main_pt.data(), main_act, 0);
+        check(big.used_pages == 0 && big.free_pages() == kPoolPages, "sequential 2x548K releases cleanly with 0 leaks");
+    }
+
+    // 11. Eviction priority: uncached held -> prefer_slot (admit_slot) -> LRU cached; never active/protected
+    {
+        const std::vector<SharedKvSlotEvictCandidate> cands = {
+            {0, true,  false, false, 10, 100},  // active: never evicted as idle
+            {1, false, true,  true,  1,  500},  // protected (slot_source/co_pending/partial): never evicted
+            {2, false, true,  false, 5,  200},  // cached, newer
+            {3, false, true,  false, 2,  150},  // cached, oldest (LRU)
+            {4, false, true,  false, 8,  300},  // cached, prefer_slot (admit_slot)
+            {5, false, false, false, 9,  40},   // uncached holding leaked pages: evicted first
+        };
+        const auto order = shared_kv_pick_evict_order(cands, /*prefer_slot=*/4);
+        check(order.size() == 4 && order[0] == 5 && order[1] == 4 && order[2] == 3 && order[3] == 2,
+              "evict order: uncached(5) -> prefer_slot(4) -> LRU(3) -> newer(2); skips active(0)/protected(1)");
+
+        // Active victim selection under active-only pool exhaustion: backward-compat tie-break when need=0.
+        const std::vector<SharedKvSlotEvictCandidate> active_only = {
+            {0, true, false, false, 10, 400, 0, 0},
+            {1, true, false, false, 20, 200, 0, 0},
+            {2, true, false, false, 20, 350, 0, 0},
+        };
+        check(shared_kv_pick_active_victim(active_only) == 2,
+              "active victim picks newest admitted (tick 20) with largest held pages (slot 2)");
+        check(shared_kv_is_pool_oom_error("shared_kv_pool: out of physical pages (10/10 used, need 1; increase STRATA_SHARED_KV_CELLS)") &&
+              shared_kv_is_pool_oom_error("shared_kv_pool: clone_prefix out of physical pages (10/10, need 5)") &&
+              !shared_kv_is_pool_oom_error("shared_kv_pool: page_table H2D failed: illegal memory access"),
+              "shared_kv_is_pool_oom_error classifies atomic OOM cleanly and excludes CUDA faults");
+    }
+
+    // 12. Post-eviction CoW re-estimation (2 pages estimated pre-eviction, 1 actually needed, 1 available):
+    // Evicting an idle co-owner drops refcount 2 -> 1 without increasing free_pages(), eliminating CoW demand.
+    {
+        SharedKvPageCore c;
+        c.init(2, 4);
+        std::vector<int32_t> main_pt(8, -1), idle_pt(8, -1);
+        int64_t main_act = 0, idle_act = 0, shared_n = 0;
+        std::string err;
+        check(c.prepare_write(main_pt.data(), 8, main_act, 0, 4, err).ok, "CoW replay: main maps page 0");
+        check(c.share_prefix(main_pt.data(), 8, idle_pt.data(), 8, idle_act, 4, shared_n, err),
+              "CoW replay: idle slot shares page 0 (refcount=2)");
+        check(c.free_pages() == 1 && c.refcount[(size_t) main_pt[0]] == 2u,
+              "CoW replay: 1 free page available, page 0 shared");
+        const int64_t need_before = c.estimate_write_pages(main_pt.data(), 8, 2, 4);
+        check(need_before == 2 && c.free_pages() < need_before,
+              "CoW replay: pre-eviction estimate is 2 (CoW page 0 + new page 1) > 1 free");
+        // Evict idle slot 0: free_pages stays 1, but page 0 becomes exclusively owned by main!
+        c.release_from(idle_pt.data(), idle_act, 0);
+        const int64_t need_after = c.estimate_write_pages(main_pt.data(), 8, 2, 4);
+        check(c.free_pages() == 1 && need_after == 1 && c.free_pages() >= need_after,
+              "CoW replay: post-eviction estimate drops to 1 <= 1 free even though free_pages stayed 1");
+        const auto res = c.prepare_write(main_pt.data(), 8, main_act, 2, 4, err);
+        check(res.ok && res.cow_copies.empty() && c.free_pages() == 0,
+              "CoW replay: prefill write [2, 6) succeeds with 0 CoW copies after recalculation");
+        c.release_from(main_pt.data(), main_act, 0);
+        check(c.used_pages == 0 && c.free_pages() == 2, "CoW replay: clean release");
+    }
+
+    // 13. Unpadded fallback & demand-aware active victim selection:
+    //   (a) Dummy fixed_graph pad rows needing pages must not kill healthy 0-demand active slots.
+    //   (b) A demanding slot (need > 0) is victimized before a healthy 0-demand slot regardless of age.
+    //   (c) Among demanding slots, one whose single kill resolves deficit beats a 0-exclusive shared slot.
+    //   (d) Ties on demand & deficit relief still pick newest admitted slot (least decode work lost).
+    {
+        SharedKvPageCore c;
+        c.init(2, 4);
+        std::vector<int32_t> s0(8, -1), s1(8, -1), pad2(8, -1), pad3(8, -1);
+        int64_t a0 = 0, a1 = 0;
+        std::string err;
+        check(c.prepare_write(s0.data(), 8, a0, 0, 1, err).ok && c.prepare_write(s1.data(), 8, a1, 0, 1, err).ok,
+              "pad replay: 2 active slots consume both physical pages (free=0)");
+        const int64_t active_need = c.estimate_write_pages(s0.data(), 8, 1, 1) +
+                                    c.estimate_write_pages(s1.data(), 8, 1, 1);
+        const int64_t pad_need = c.estimate_write_pages(pad2.data(), 8, 0, 1) +
+                                 c.estimate_write_pages(pad3.data(), 8, 0, 1);
+        check(c.free_pages() == 0 && active_need == 0 && pad_need == 2,
+              "pad replay: active slots need 0 pages while dummy fixed_graph pad rows need 2");
+        check(c.prepare_write(s0.data(), 8, a0, 1, 1, err).ok && c.prepare_write(s1.data(), 8, a1, 1, 1, err).ok,
+              "pad replay: unpadded execution succeeds for both active slots with 0 victims");
+        c.release_from(s0.data(), a0, 0);
+        c.release_from(s1.data(), a1, 0);
+
+        // Demand beats admission age: older slot 0 needs 1 page; newer slot 1 needs 0 pages.
+        const std::vector<SharedKvSlotEvictCandidate> demand_vs_age = {
+            {0, true, false, false, 10, 5, /*need=*/1, /*excl=*/5},
+            {1, true, false, false, 99, 5, /*need=*/0, /*excl=*/5},
+        };
+        check(shared_kv_pick_active_victim(demand_vs_age, /*deficit=*/1) == 0,
+              "active victim prefers demanding slot 0 (need=1) over newer healthy slot 1 (need=0)");
+
+        // Single-kill deficit relief: both need 1, deficit=2; slot 0 (excl=5, relief=6>=2) saves slot 1.
+        const std::vector<SharedKvSlotEvictCandidate> relief_vs_shared = {
+            {0, true, false, false, 10, 5, /*need=*/1, /*excl=*/5},
+            {1, true, false, false, 99, 5, /*need=*/1, /*excl=*/0},
+        };
+        check(shared_kv_pick_active_victim(relief_vs_shared, /*deficit=*/2) == 0,
+              "active victim prefers slot 0 whose single termination resolves deficit=2 over 0-exclusive slot 1");
+
+        // Equal demand & deficit relief: still picks newest admitted slot (least decode work lost).
+        const std::vector<SharedKvSlotEvictCandidate> equal_demand = {
+            {0, true, false, false, 10, 5, /*need=*/1, /*excl=*/5},
+            {1, true, false, false, 99, 5, /*need=*/1, /*excl=*/5},
+        };
+        check(shared_kv_pick_active_victim(equal_demand, /*deficit=*/2) == 1,
+              "active victim breaks equal demand/relief ties by newest admitted slot 1");
+
+        // All active slots need 0 (e.g., unavoidable interior pad deficit): prefer slot owning exclusive pages.
+        const std::vector<SharedKvSlotEvictCandidate> zero_demand_excl = {
+            {0, true, false, false, 99, 5, /*need=*/0, /*excl=*/0},
+            {1, true, false, false, 10, 5, /*need=*/0, /*excl=*/3},
+        };
+        check(shared_kv_pick_active_victim(zero_demand_excl, /*deficit=*/1) == 1,
+              "zero-demand fallback picks slot 1 with exclusive pages over shared-only slot 0");
+    }
+
+    // The reader has joined, but the active request still needs its prefix through the drain.
+    {
+        SharedKvPageCore c;
+        c.init(1, 4);
+        int32_t table[] = {-1};
+        int64_t pages = 0;
+        bool main_ss_in_use = false;
+        auto reclaim_idle_main = [&] {
+            if (!main_ss_in_use) c.release_from(table, pages, 0);
+        };
+        {
+            SharedKvMainUse request(main_ss_in_use);
+            check(c.prepare_write(table, 1, pages, 0, 3, err).ok, "concurrent read fills the main arena");
+            reclaim_idle_main();
+            check(pages == 1 && table[0] >= 0 && c.prepare_write(table, 1, pages, 3, 1, err).ok,
+                  "post-join drain keeps the request's prefix mapped");
+        }
+        reclaim_idle_main();
+        check(!main_ss_in_use && pages == 0 && c.free_pages() == 1, "request exit makes idle main reclaimable");
+    }
+
+    // Two committed tokens fit; only the first slot's proposal crosses a page boundary.
+    {
+        SharedKvPageCore c;
+        c.init(2, 4);
+        int32_t a[] = {-1, -1}, b[] = {-1, -1};
+        int64_t na = 0, nb = 0;
+        check(c.prepare_write(a, 2, na, 0, 3, err).ok && c.prepare_write(b, 2, nb, 0, 1, err).ok,
+              "ordinary MTP replay: both slots have an open page");
+        const int64_t deficit = c.estimate_write_pages(a, 2, 3, 2) + c.estimate_write_pages(b, 2, 1, 2) - c.free_pages();
+        check(deficit == 1 && shared_kv_retry_without_drafts(4, 2, deficit, false),
+              "ordinary MTP replay: retry without proposals before selecting a victim");
+        check(c.prepare_write(a, 2, na, 3, 1, err).ok && c.prepare_write(b, 2, nb, 1, 1, err).ok,
+              "ordinary MTP replay: one-row retry advances both slots");
+        check(!shared_kv_retry_without_drafts(4, 2, 0, false) && shared_kv_retry_without_drafts(4, 2, 0, true)
+              && !shared_kv_retry_without_drafts(2, 2, 1, true),
+              "MTP: keep fitting drafts, retry a raced OOM, never retry an already bare window");
+    }
+
+    // A stage may prepare the proposal before the next slot runs out of pages.
+    {
+        SharedKvPageCore c;
+        c.init(3, 4);
+        int32_t table[2][2] = {{-1, -1}, {-1, -1}};
+        int64_t pages[2] = {};
+        check(c.prepare_write(table[0], 2, pages[0], 0, 5, err).ok &&
+              c.prepare_write(table[1], 2, pages[1], 0, 4, err).ok &&
+              !c.prepare_write(table[1], 2, pages[1], 4, 1, err).ok,
+              "partial preparation: a draft took the page needed by the next real row");
+        const int rows[] = {0, 0, 1};
+        const int64_t pos[] = {3, 4, 4};
+        shared_kv_trim_proposals(rows, pos, 3, [&](int b, int64_t keep) {
+            c.release_from(table[b], pages[b], (keep + 3) / 4);
+        });
+        check(pages[0] == 1 && table[0][0] >= 0 && c.prepare_write(table[1], 2, pages[1], 4, 1, err).ok,
+              "partial preparation: removing the proposal frees its page, keeping both requests");
+    }
+
+    // The newer slot in the next group fits independently and must never be considered.
+    {
+        const std::vector<SharedKvSlotEvictCandidate> cands = {
+            {0, true, false, false, 1, 2, 1, 2}, {1, true, false, false, 2, 2, 1, 2},
+            {2, true, false, false, 3, 2, 1, 2},
+        };
+        auto snapshot = [&](int slot, int, int) { return cands[(size_t) slot]; };
+        int rows[] = {0, 1};
+        check(shared_kv_pick_window_victim(rows, 2, 1, snapshot) == 1,
+              "stage 0: two pages needed, one free: never end slot 2 in the other group");
+        int forced[] = {2, 2};
+        check(shared_kv_pick_window_victim(forced, 2, 1, snapshot) == 2,
+              "read-ahead: use actual owners, not the borrowed group's slot range");
+    }
+    {
+        int rows[] = {4, 5, 6, 7}, src[4] = {};
+        int32_t tok[] = {40, 0, 60, 0};
+        int64_t pos[] = {3, 0, 2, 0};
+        const int n = batch_select_rows(rows, tok, pos, 4, src, [](int b, int) { return b == 4 || b == 6; });
+        check(n == 2 && rows[0] == 4 && rows[1] == 6 && tok[1] == 60 && pos[1] == 2 &&
+              src[0] == 0 && src[1] == 2 && !batch_rows_error(rows, n, pos, 8, 4, 4, true, 8),
+              "compact interior and tail holes, preserving slot IDs, handoff base and positions");
+
+        // With [R][bo][inj] planar storage, even trimming the tail changes two base offsets.
+        auto replay = [&](const std::vector<int>& kept) {
+            constexpr int S = 4, N = 3, HC = 2;
+            std::vector<int> hand(S * (HC * N + N + HC));
+            for (int i = 0; i < (int) hand.size(); ++i) hand[i] = i;
+            batch_repack_handoff(S, (int) kept.size(), kept.data(), N, HC,
+                [&](int64_t dst, int64_t from, int64_t width) {
+                    for (int64_t j = 0; j < width; ++j) hand[dst + j] = hand[from + j];
+                });
+            int p = 0, off = 0;
+            for (int width : {HC * N, N, HC}) {
+                for (int r : kept) for (int j = 0; j < width; ++j)
+                    if (hand[p++] != off + r * width + j) return false;
+                off += S * width;
+            }
+            return true;
+        };
+        check(replay({0, 1, 2}) && replay({0, 2}) && replay({1, 3}) && replay({3}),
+              "later stage: all three handoff planes survive tail, interior and leading removals");
+        int draft_rows[] = {4, 4, 6, 6};
+        const int bare = batch_select_rows(draft_rows, tok, pos, 4, src, [](int, int j) { return j == 0; });
+        check(bare == 2 && draft_rows[0] == 4 && draft_rows[1] == 6 && src[0] == 0 && src[1] == 2,
+              "deferred MTP: remove speculative rows while retaining each first saved commit row");
+    }
 
     std::printf(g_fail == 0 ? "shared_kv_pool_test: all passed\n" : "shared_kv_pool_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
