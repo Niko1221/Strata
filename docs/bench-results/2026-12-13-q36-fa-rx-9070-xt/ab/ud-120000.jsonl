@@ -1,0 +1,40 @@
+{"round": 0, "arm": "GEMM", "req": "chat0", "decode": 64.0, "prompt": 202.0, "prompt_n": 34, "n": 284, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 0, "arm": "GEMM", "req": "chat1", "decode": 60.0, "prompt": 167.6, "prompt_n": 27, "n": 237, "text": "A refrigerator operates on the principles of thermodynamics by using a refrigera"}
+{"round": 0, "arm": "GEMM", "req": "chat2", "decode": 59.6, "prompt": 171.3, "prompt_n": 29, "n": 186, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 0, "arm": "GEMM", "req": "long", "decode": 24.4, "prompt": 1000.2, "prompt_n": 126182, "n": 132, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 0, "arm": "FA", "req": "chat0", "decode": 64.4, "prompt": 196.8, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 0, "arm": "FA", "req": "chat1", "decode": 57.2, "prompt": 161.1, "prompt_n": 27, "n": 246, "text": "A refrigerator operates on the principles of thermodynamics, specifically utiliz"}
+{"round": 0, "arm": "FA", "req": "chat2", "decode": 57.9, "prompt": 165.5, "prompt_n": 29, "n": 183, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 0, "arm": "FA", "req": "long", "decode": 27.2, "prompt": 3077.5, "prompt_n": 126182, "n": 124, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 1, "arm": "FA", "req": "chat0", "decode": 64.9, "prompt": 200.7, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 1, "arm": "FA", "req": "chat1", "decode": 57.3, "prompt": 163.7, "prompt_n": 27, "n": 246, "text": "A refrigerator operates on the principles of thermodynamics, specifically utiliz"}
+{"round": 1, "arm": "FA", "req": "chat2", "decode": 57.7, "prompt": 168.1, "prompt_n": 29, "n": 183, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 1, "arm": "FA", "req": "long", "decode": 26.9, "prompt": 3092.3, "prompt_n": 126182, "n": 124, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 1, "arm": "GEMM", "req": "chat0", "decode": 63.7, "prompt": 193.8, "prompt_n": 34, "n": 284, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 1, "arm": "GEMM", "req": "chat1", "decode": 58.8, "prompt": 167.6, "prompt_n": 27, "n": 237, "text": "A refrigerator operates on the principles of thermodynamics by using a refrigera"}
+{"round": 1, "arm": "GEMM", "req": "chat2", "decode": 59.3, "prompt": 164.9, "prompt_n": 29, "n": 186, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 1, "arm": "GEMM", "req": "long", "decode": 25.1, "prompt": 992.6, "prompt_n": 126182, "n": 132, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 2, "arm": "GEMM", "req": "chat0", "decode": 65.2, "prompt": 203.8, "prompt_n": 34, "n": 284, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 2, "arm": "GEMM", "req": "chat1", "decode": 61.3, "prompt": 169.0, "prompt_n": 27, "n": 237, "text": "A refrigerator operates on the principles of thermodynamics by using a refrigera"}
+{"round": 2, "arm": "GEMM", "req": "chat2", "decode": 61.0, "prompt": 170.9, "prompt_n": 29, "n": 186, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 2, "arm": "GEMM", "req": "long", "decode": 25.5, "prompt": 991.2, "prompt_n": 126182, "n": 132, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 2, "arm": "FA", "req": "chat0", "decode": 65.1, "prompt": 202.7, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 2, "arm": "FA", "req": "chat1", "decode": 57.5, "prompt": 167.0, "prompt_n": 27, "n": 246, "text": "A refrigerator operates on the principles of thermodynamics, specifically utiliz"}
+{"round": 2, "arm": "FA", "req": "chat2", "decode": 58.5, "prompt": 168.5, "prompt_n": 29, "n": 183, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 2, "arm": "FA", "req": "long", "decode": 27.3, "prompt": 3086.5, "prompt_n": 126182, "n": 124, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 3, "arm": "FA", "req": "chat0", "decode": 64.9, "prompt": 198.0, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 3, "arm": "FA", "req": "chat1", "decode": 59.0, "prompt": 168.0, "prompt_n": 27, "n": 246, "text": "A refrigerator operates on the principles of thermodynamics, specifically utiliz"}
+{"round": 3, "arm": "FA", "req": "chat2", "decode": 58.2, "prompt": 164.5, "prompt_n": 29, "n": 183, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 3, "arm": "FA", "req": "long", "decode": 27.3, "prompt": 3087.6, "prompt_n": 126182, "n": 124, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 3, "arm": "GEMM", "req": "chat0", "decode": 64.0, "prompt": 198.5, "prompt_n": 34, "n": 284, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 3, "arm": "GEMM", "req": "chat1", "decode": 60.6, "prompt": 169.4, "prompt_n": 27, "n": 237, "text": "A refrigerator operates on the principles of thermodynamics by using a refrigera"}
+{"round": 3, "arm": "GEMM", "req": "chat2", "decode": 60.4, "prompt": 160.2, "prompt_n": 29, "n": 186, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 3, "arm": "GEMM", "req": "long", "decode": 25.1, "prompt": 995.4, "prompt_n": 126182, "n": 132, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 4, "arm": "GEMM", "req": "chat0", "decode": 63.6, "prompt": 203.2, "prompt_n": 34, "n": 284, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 4, "arm": "GEMM", "req": "chat1", "decode": 60.0, "prompt": 166.6, "prompt_n": 27, "n": 237, "text": "A refrigerator operates on the principles of thermodynamics by using a refrigera"}
+{"round": 4, "arm": "GEMM", "req": "chat2", "decode": 60.5, "prompt": 169.5, "prompt_n": 29, "n": 186, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 4, "arm": "GEMM", "req": "long", "decode": 25.0, "prompt": 995.1, "prompt_n": 126182, "n": 132, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}
+{"round": 4, "arm": "FA", "req": "chat0", "decode": 64.6, "prompt": 200.6, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1: list, list2: list) -> list:\n    \"\"\"\n    "}
+{"round": 4, "arm": "FA", "req": "chat1", "decode": 58.7, "prompt": 170.2, "prompt_n": 27, "n": 246, "text": "A refrigerator operates on the principles of thermodynamics, specifically utiliz"}
+{"round": 4, "arm": "FA", "req": "chat2", "decode": 58.9, "prompt": 170.4, "prompt_n": 29, "n": 183, "text": "1. Set specific, achievable goals to maintain motivation and track your progress"}
+{"round": 4, "arm": "FA", "req": "long", "decode": 27.1, "prompt": 3078.2, "prompt_n": 126182, "n": 124, "text": "The list is composed entirely of nouns, predominantly featuring elements of natu"}

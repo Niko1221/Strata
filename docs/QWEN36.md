@@ -128,6 +128,59 @@ the new kernels off. Gate/up for Q4_K experts uses the V2K kernels (`STRATA_EXPE
 
 More numbers are in [History](#history--older-measurements).
 
+### Long prompts on RDNA4: flash attention (opt-in)
+
+A prompt chunk's attention normally runs as two hipBLAS / cuBLAS GEMMs with the softmax between them, over a score
+buffer that holds every row's scores. At long context that is most of the prompt time: on an RX 9070 XT it was 77% of
+reading a 100K-token prompt. `STRATA_Q36_FA=1` runs it instead as one flash-attention kernel on the RDNA4 matrix cores
+(online softmax, no score buffer; `engine/src/qwen35/q36_fa_hip.cuh`). It is built for HIP on gfx1200 / gfx1201 (RX 9060
+XT, RX 9070 / 9070 XT, Radeon AI PRO R9700) and this family's geometry (head dim 256, 8 query heads per KV head); it
+was measured on an RX 9070 XT only. On any other card or build the engine keeps the GEMMs and says so once on stderr.
+Unset, nothing changes: the parity gate's 10 prompts and the full logits of two 8K-token prompts were identical to the
+build without it.
+
+> **Measured on:** RX 9070 XT 16 GB (gfx1201), Ryzen 9 9950X3D, 92 GB RAM, Linux, ROCm 7.2.4 (source build). Hybrid
+> experts, `--kv fp8`, chunk 2048 (auto). `terminal/tools/ab_engine.py`: one binary, the switch the only difference, the
+> server restarted per arm and the arms' order alternating; the long prompt's own read speed, median (min-max) of 5
+> rounds for UD-Q4_K_XL (`--expert-vram 1.6`, 196K context) and 3 for Ornith-1.5-35B Q5_K_M (`--expert-vram 2.6`, 262K).
+
+| Prompt | UD-Q4_K_XL, GEMMs | UD-Q4_K_XL, `STRATA_Q36_FA=1` | | Ornith, GEMMs | Ornith, `=1` | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 14,794 tokens | 4,362 (4,225-4,408) | 4,914 (4,736-4,922) | x1.13 | 3,923 | 4,150 | x1.06 |
+| 44,268 tokens | 3,022 (2,998-3,029) | 4,539 (4,450-4,594) | x1.50 | 2,914 | 4,226 | x1.45 |
+| 88,402 tokens | 1,622 (1,617-1,626) | 3,603 (3,601-3,616) | x2.22 | 1,599 | 3,448 | x2.16 |
+| 126,182 tokens | 995 (991-1,000) | 3,086 (3,078-3,092) | x3.10 | 986 | 2,980 | x3.02 |
+
+Prompt tokens per second. At 126K tokens the prompt reads in 41 s instead of 127 s. The kernel allocates nothing (it
+needs no score buffer). Decode medians were within a few percent either way (the decode path does not change); short
+prompts (under a few thousand tokens) read at the same speed.
+
+The output is not bitwise: the kernel adds the scores in a different order, so greedy text can change early in an
+answer (7 of the parity gate's 10 prompts differed, from token 7 to 27). Its distance from the GEMMs is the size of the
+[chunk-size](#prompt-chunk) difference. Teacher-forced on real text (Strata's docs and engine source, cut at 8K, 32K, 98K
+and 140K tokens, scored on the 48 tokens that really follow), Ornith-1.5-35B Q5_K_M (a Qwen3.6-35B-A3B fine-tune):
+
+| Prompt | KL vs GEMMs, kernel | KL vs GEMMs, `--prefill 1024` | NLL GEMMs / kernel / `--prefill 1024` |
+| --- | ---: | ---: | --- |
+| docs, 8K | 1.5e-2 | 2.3e-2 | 3.182 / 3.197 / 3.172 |
+| source, 8K | 2.2e-4 | 2.6e-4 | 0.005 / 0.006 / 0.005 |
+| docs, 32K | 1.0e-2 | 1.2e-2 | 2.074 / 2.064 / 2.084 |
+| source, 32K | 2.6e-3 | 1.6e-3 | 0.054 / 0.052 / 0.043 |
+| docs, 98K | 1.2e-2 | 9.0e-3 | 3.324 / 3.364 / 3.374 |
+| source, 98K | 9.9e-3 | 9.5e-3 | 0.944 / 0.960 / 0.941 |
+| docs, 140K | 3.7e-3 | 6.2e-3 | 0.512 / 0.535 / 0.510 |
+| source, 140K | 1.4e-3 | 8.6e-4 | 0.314 / 0.322 / 0.315 |
+
+(mean KL over the 49 forced steps; 48 tokens per item is a small sample, so the NLL columns move by a few hundredths
+either way.) Every `--kv` type takes the same FP16 operands: `STRATA_Q36_FA_HIP_CHECK` on UD-Q4_K_XL gave a worst
+difference of 3.8e-4 to 5.6e-4 of the largest value and a worst per-head cosine of 1.0000000 with `fp8` (to 121K
+cells), `fp16`, `fp32` and `fp4`.
+
+`STRATA_Q36_FA_HIP_CHECK=N` (with `STRATA_Q36_FA=1`) is for checking a new card or driver: the kernel and the GEMMs
+both run on every chunk (the GEMMs' output is used) and every N-th layer chunk prints the largest difference and the
+worst cosine per head on stderr, 40 lines per process at most.
+`tests/cuda/q36_fa_hip_test.cu` (ctest `hip_q36_fa`) checks the kernel alone against an FP64 reference.
+
 ## Limits
 
 - Eight slots at most (the window holds 8 rows). `--batch-mtp` shares those rows between slots and proposals.

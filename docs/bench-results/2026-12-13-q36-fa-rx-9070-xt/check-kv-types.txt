@@ -1,0 +1,19 @@
+# --kv fp8
+prompt 142551: read 705 tok/s (202204 ms), write 22.3 tok/s, 300 tok, text dcfffaa532, code ok=True
+fa-check: 40 lines, worst max_abs/max|ref| 5.64e-04, worst cos 1.0000000, largest P 120832
+non-finite lines: 0
+# --kv fp16
+prompt  16676: read 3375 tok/s (4941 ms), write 48.6 tok/s, 300 tok, text 6e2d48eff3, code ok=True
+prompt  49926: read 2075 tok/s (20110 ms), write 35.5 tok/s, 300 tok, text 52e52d4723, code ok=True
+fa-check: 40 lines, worst max_abs/max|ref| 3.92e-04, worst cos 1.0000000, largest P 16676
+non-finite lines: 0
+# --kv fp32
+prompt  16676: read 3369 tok/s (4950 ms), write 41.4 tok/s, 300 tok, text 59835218c4, code ok=True
+prompt  49926: read 2068 tok/s (20179 ms), write 20.7 tok/s, 300 tok, text 7e67e60952, code ok=True
+fa-check: 40 lines, worst max_abs/max|ref| 3.92e-04, worst cos 1.0000000, largest P 16676
+non-finite lines: 0
+# --kv fp4
+prompt  16676: read 3351 tok/s (4977 ms), write 48.7 tok/s, 300 tok, text 4e88f4552c, code ok=True
+prompt  49926: read 2067 tok/s (20186 ms), write 36.0 tok/s, 300 tok, text 2d9f90f30d, code ok=True
+fa-check: 40 lines, worst max_abs/max|ref| 3.77e-04, worst cos 1.0000000, largest P 16676
+non-finite lines: 0

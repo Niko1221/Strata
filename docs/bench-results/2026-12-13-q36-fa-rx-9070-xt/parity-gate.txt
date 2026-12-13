@@ -1,0 +1,25 @@
+# q36_cmp_gate.py: untouched main vs this branch, switch unset
+p00 identical (128 tokens)
+p01 identical (128 tokens)
+p02 identical (128 tokens)
+p03 identical (128 tokens)
+p04 identical (16 tokens)
+p05 identical (128 tokens)
+p06 identical (97 tokens)
+p07 identical (70 tokens)
+p08 identical (128 tokens)
+p09 identical (23 tokens)
+identical: 10 of 10
+
+# untouched main vs this branch, STRATA_Q36_FA=1
+p00 DIFFERENT at 10 (len 128 vs 128)
+p01 DIFFERENT at 25 (len 128 vs 128)
+p02 identical (128 tokens)
+p03 DIFFERENT at 15 (len 128 vs 128)
+p04 identical (16 tokens)
+p05 DIFFERENT at 27 (len 128 vs 128)
+p06 DIFFERENT at 7 (len 97 vs 86)
+p07 identical (70 tokens)
+p08 DIFFERENT at 17 (len 128 vs 128)
+p09 DIFFERENT at 20 (len 23 vs 23)
+identical: 3 of 10

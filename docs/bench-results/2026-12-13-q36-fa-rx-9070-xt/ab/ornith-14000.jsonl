@@ -1,0 +1,24 @@
+{"round": 0, "arm": "GEMM", "req": "chat0", "decode": 61.4, "prompt": 183.6, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1, list2):\n    \"\"\"Merge two sorted lists in"}
+{"round": 0, "arm": "GEMM", "req": "chat1", "decode": 55.7, "prompt": 148.7, "prompt_n": 27, "n": 287, "text": "A refrigerator moves heat from its cold interior to the warmer surrounding room "}
+{"round": 0, "arm": "GEMM", "req": "chat2", "decode": 58.5, "prompt": 143.1, "prompt_n": 29, "n": 206, "text": "Here are ten practical tips for learning a new language as an adult:\n\n1. Set spe"}
+{"round": 0, "arm": "GEMM", "req": "long", "decode": 46.2, "prompt": 3886.3, "prompt_n": 14794, "n": 142, "text": "The list consists entirely of single, ordinary English words with no obvious the"}
+{"round": 0, "arm": "FA", "req": "chat0", "decode": 61.9, "prompt": 183.8, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1, list2):\n    \"\"\"Merge two sorted lists in"}
+{"round": 0, "arm": "FA", "req": "chat1", "decode": 56.3, "prompt": 147.8, "prompt_n": 27, "n": 260, "text": "# How a Refrigerator Moves Heat Outside\n\nA refrigerator works by using a circula"}
+{"round": 0, "arm": "FA", "req": "chat2", "decode": 55.9, "prompt": 138.0, "prompt_n": 29, "n": 237, "text": "Here are ten practical tips for learning a new language as an adult:\n\n1. Set spe"}
+{"round": 0, "arm": "FA", "req": "long", "decode": 46.0, "prompt": 4138.6, "prompt_n": 14794, "n": 135, "text": "The list consists entirely of single, ordinary English words with no obvious the"}
+{"round": 1, "arm": "FA", "req": "chat0", "decode": 60.9, "prompt": 181.9, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1, list2):\n    \"\"\"Merge two sorted lists in"}
+{"round": 1, "arm": "FA", "req": "chat1", "decode": 55.4, "prompt": 148.5, "prompt_n": 27, "n": 260, "text": "# How a Refrigerator Moves Heat Outside\n\nA refrigerator works by using a circula"}
+{"round": 1, "arm": "FA", "req": "chat2", "decode": 54.9, "prompt": 137.4, "prompt_n": 29, "n": 237, "text": "Here are ten practical tips for learning a new language as an adult:\n\n1. Set spe"}
+{"round": 1, "arm": "FA", "req": "long", "decode": 45.6, "prompt": 4149.9, "prompt_n": 14794, "n": 135, "text": "The list consists entirely of single, ordinary English words with no obvious the"}
+{"round": 1, "arm": "GEMM", "req": "chat0", "decode": 59.9, "prompt": 181.9, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1, list2):\n    \"\"\"Merge two sorted lists in"}
+{"round": 1, "arm": "GEMM", "req": "chat1", "decode": 55.4, "prompt": 148.5, "prompt_n": 27, "n": 287, "text": "A refrigerator moves heat from its cold interior to the warmer surrounding room "}
+{"round": 1, "arm": "GEMM", "req": "chat2", "decode": 57.3, "prompt": 141.7, "prompt_n": 29, "n": 206, "text": "Here are ten practical tips for learning a new language as an adult:\n\n1. Set spe"}
+{"round": 1, "arm": "GEMM", "req": "long", "decode": 45.9, "prompt": 3924.2, "prompt_n": 14794, "n": 142, "text": "The list consists entirely of single, ordinary English words with no obvious the"}
+{"round": 2, "arm": "GEMM", "req": "chat0", "decode": 58.8, "prompt": 182.8, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1, list2):\n    \"\"\"Merge two sorted lists in"}
+{"round": 2, "arm": "GEMM", "req": "chat1", "decode": 53.3, "prompt": 139.2, "prompt_n": 27, "n": 287, "text": "A refrigerator moves heat from its cold interior to the warmer surrounding room "}
+{"round": 2, "arm": "GEMM", "req": "chat2", "decode": 55.7, "prompt": 137.9, "prompt_n": 29, "n": 206, "text": "Here are ten practical tips for learning a new language as an adult:\n\n1. Set spe"}
+{"round": 2, "arm": "GEMM", "req": "long", "decode": 45.7, "prompt": 3923.0, "prompt_n": 14794, "n": 142, "text": "The list consists entirely of single, ordinary English words with no obvious the"}
+{"round": 2, "arm": "FA", "req": "chat0", "decode": 61.5, "prompt": 185.1, "prompt_n": 34, "n": 300, "text": "```python\ndef merge_sorted_lists(list1, list2):\n    \"\"\"Merge two sorted lists in"}
+{"round": 2, "arm": "FA", "req": "chat1", "decode": 55.2, "prompt": 146.5, "prompt_n": 27, "n": 260, "text": "# How a Refrigerator Moves Heat Outside\n\nA refrigerator works by using a circula"}
+{"round": 2, "arm": "FA", "req": "chat2", "decode": 55.0, "prompt": 140.7, "prompt_n": 29, "n": 237, "text": "Here are ten practical tips for learning a new language as an adult:\n\n1. Set spe"}
+{"round": 2, "arm": "FA", "req": "long", "decode": 46.4, "prompt": 4153.5, "prompt_n": 14794, "n": 135, "text": "The list consists entirely of single, ordinary English words with no obvious the"}
