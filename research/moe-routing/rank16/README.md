@@ -18,6 +18,10 @@ those coefficients. In particular, changing the input of a later layer may
 also change its ranking. A whole-model comparison between k8 and k16 cannot
 isolate this term.
 
+The [independent audit and local replay](AUDIT.md) give the equality
+conditions for each intervention and separate the two denominator labels,
+the distinct sign cases and the repeated measurements of a physical device.
+
 Ordering gives `16 p16 ≤ S16` and `8 p16 ≤ S8`. Both limits are attained by
 equal positive masses. They bound coefficients. Without a norm bound on
 v16 they place no finite bound on the change in activation.

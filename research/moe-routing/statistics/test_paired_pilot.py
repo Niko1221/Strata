@@ -1,5 +1,6 @@
 """CPU-only regression tests for the fixed pilot and synthetic checks."""
 from fractions import Fraction as F
+from itertools import permutations
 from pathlib import Path
 import sys
 import unittest
@@ -42,7 +43,7 @@ class Limits(unittest.TestCase):
         adjusted = a.adjust(p)
         self.assertEqual(list(adjusted.values()), [F(9, 1000)] * 5 + [F(4, 5)] * 4)
 
-    def test_pair_by_task_reject_partial_or_failed_results(self):
+    def test_pair_by_task_reject_missing_duplicate_or_unknown_status(self):
         tasks = {str(i): {"expected": "ok"} for i in range(18)}
         # Pure fixtures. Reverse task order in one arm and make only six
         # answers discordant. Identical step times are all ties.
@@ -54,17 +55,64 @@ class Limits(unittest.TestCase):
         self.assertEqual(report["k16_vs_k8.success"]["p_exact"], "1/32")
         self.assertEqual(report["k16_vs_k8.step_ns"]["ties"], 18)
         self.assertEqual(report["k16_alpha_vs_k8.wall_ns"]["median_delta_ns"], "-2")
-        for malformed in (rows[:-1], rows[:-1] + [rows[0]], [dict(rows[0], status="timeout"), *rows[1:]]):
+        for malformed in (rows[:-1], rows[:-1] + [rows[0]], [dict(rows[0], status="skipped"), *rows[1:]]):
             with self.assertRaises(ValueError):
                 a.compare(tasks, malformed)
 
-    def test_ok_without_visible_output_is_not_a_timing_observation(self):
+    def test_failure_scores_incorrect_without_timing_or_reducing_holm_family(self):
         tasks = {str(i): {"expected": "ok"} for i in range(18)}
-        rows = [dict(task=i, arm=arm, status="ok", wall_ns=60, decode_ns=20, decode_steps=2, output="ok")
+        rows = [dict(task=i, arm=arm, status="ok", wall_ns=60, decode_ns=20, decode_steps=2,
+                     output="bad" if arm == "k8" and 1 <= int(i) <= 8 else "ok")
                 for arm in a.ARMS for i in tasks]
-        for empty in ("", " ", "\t\r\n", "\u3000"):
-            with self.subTest(output=repr(empty)), self.assertRaises(ValueError):
-                a.compare(tasks, [dict(rows[0], output=empty), *rows[1:]])
+        failures = [dict(task="0", arm="k8", status=s) for s in ("error", "timeout", "truncated")]
+        failures += [dict(rows[0], status="truncated")]  # even a matching prefix is a failure
+        failures += [dict(rows[0], output=s) for s in ("", " ", "\t\r\n", "\u3000")]
+        for failed in failures:
+            with self.subTest(failed=failed):
+                trials = [failed, *rows[1:]]
+                report = a.compare(tasks, trials)
+                self.assertEqual(len(report), 9)
+                self.assertEqual(report["k16_vs_k8.success"]["wins"], 9)
+                self.assertEqual(report["k16_vs_k8.success"]["p_holm"], "9/256")
+                for key, data in report.items():
+                    if not key.endswith(".success"):
+                        self.assertEqual(data, {"tested": False, "p_for_holm": "1", "p_holm": "1"})
+                plan = {"spec": {"repeats": 1, "synthetic": False}, "plan_sha256": "fixture"}
+                original = a.moe_eval.score(plan, tasks, trials, [])
+                self.assertEqual(original["failed_attempts"], 1)
+                a.cross_check(report, original)
+                report["k16_vs_k8.success"]["wins"] = 10
+                with self.assertRaises(ValueError):
+                    a.cross_check(report, original)
+
+    def test_signs_and_median_can_disagree(self):
+        tasks = {str(i): {"expected": "ok"} for i in range(18)}
+        rows = [dict(task=i, arm=arm, status="ok", output="ok", decode_ns=10, decode_steps=1,
+                     wall_ns=200 if arm == "k8" else (100 if int(i) < 9 else 201))
+                for arm in a.ARMS for i in tasks]
+        result = a.compare(tasks, rows)["k16_vs_k8.wall_ns"]
+        self.assertEqual((result["median_delta_ns"], result["p_exact"]), ("-99/2", "1"))
+
+    def test_conditional_assignments_preserve_all_six_orders(self):
+        # With a pure period effect a faster second slot is equally often an
+        # advantage for each arm in every position of the third treatment.
+        tasks, rows = {}, []
+        for i, order in enumerate(list(permutations(a.ARMS)) * 3):
+            tasks[i] = {"expected": "ok"}
+            for j, arm in enumerate(order):
+                rows.append(dict(task=i, arm=arm, status="ok", wall_ns=100 - j, decode_ns=10,
+                                 decode_steps=1, output="bad" if arm == "k8" else "ok"))
+        report = a.conditional_tests(tasks, rows, a.compare(tasks, rows))
+        self.assertEqual(report["k16_vs_k8.wall_ns"]["p_conditional"], "1")
+        self.assertEqual(report["k16_vs_k8.success"]["assignments"], 8000)
+        self.assertEqual(report["k16_vs_k8.success"]["p_conditional"], "1/4000")
+        self.assertEqual(report["k16_vs_k8.success"]["p_holm"], "9/4000")
+        rows[0]["status"] = "truncated"
+        report = a.conditional_tests(tasks, rows, a.compare(tasks, rows))
+        self.assertFalse(report["k16_vs_k8.wall_ns"]["tested"])
+        rows[0], rows[1] = rows[1], rows[0]
+        with self.assertRaises(ValueError):
+            a.conditional_tests(tasks, rows, a.compare(tasks, rows))
 
 
 if __name__ == "__main__":

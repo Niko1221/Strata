@@ -1,4 +1,5 @@
 from fractions import Fraction
+from itertools import product
 from math import comb
 from pathlib import Path
 import json
@@ -29,6 +30,29 @@ class InterventionTests(unittest.TestCase):
             with self.subTest(weights=w), self.assertRaises(ValueError):
                 audit.gap(w, (1,) * 16, 0, 8, 16)
 
+    def test_distinct_cases_and_multiplicities(self):
+        # A positive denominator cannot change a sign. Do not count its
+        # two labels or the first fifteen masses as new perturbations.
+        counts = [0] * 5
+        weighted = [0] * 5
+        for q, g, x, y in product(range(1, 5), range(1, 18), range(-2, 3), range(-2, 3)):
+            full = g + q * (x - y)
+            safe = g > 4 * q
+            self.assertFalse(safe and full <= 0)
+            for i, hit in enumerate((True, safe, full == 0, full < 0, not safe and full > 0)):
+                counts[i] += hit
+                weighted[i] += hit * comb(19 - q, 15)
+        self.assertEqual(counts, [1700, 700, 40, 160, 800])
+        self.assertEqual(weighted, [411825, 297825, 9690, 13110, 91200])
+
+    def test_normalizing_after_muting_changes_the_intervention(self):
+        same = (1,) * 16
+        self.assertEqual(audit.gap(same, same, 0, 16, 16), audit.gap(same, same, 0, 15, 15))
+        self.assertEqual(audit.gap(same, same, 0, 16, 15), Fraction(15, 16))
+        zero = (1,) * 15 + (0,)
+        self.assertEqual(audit.gap(zero, same, 0, 8, 16), Fraction(15, 8))
+        self.assertEqual(audit.gap(zero, same, 0, 15, 15), 1)
+
     def test_exact_arithmetic_only(self):
         weights = (2, 2) + (1,) * 14
         contrib = (0, 0, -1) + (0,) * 13
@@ -53,13 +77,14 @@ class InterventionTests(unittest.TestCase):
         def f32(x):
             return struct.unpack(">f", struct.pack(">f", x))[0]
 
-        w = (5,) * 8 + (1,) * 8
-        a, b, p = sum(w[:8]), sum(w), w[-1]
-        self.assertEqual(Fraction(p, b) * Fraction(b, a), Fraction(p, a))
-        direct = f32(p / a)
-        rescaled = f32(f32(p / b) * f32(b / a))
-        self.assertEqual(struct.pack(">f", direct).hex(), "3ccccccd")
-        self.assertEqual(struct.pack(">f", rescaled).hex(), "3cccccce")
+        for w, direct, rescaled in (
+            ((5,) * 8 + (1,) * 8, "3ccccccd", "3cccccce"),
+            ((4,) * 3 + (1,) * 13, "3d70f0f1", "3d70f0f0"),
+        ):
+            a, b, p = sum(w[:8]), sum(w), w[-1]
+            self.assertEqual(Fraction(p, b) * Fraction(b, a), Fraction(p, a))
+            self.assertEqual(struct.pack(">f", f32(p / a)).hex(), direct)
+            self.assertEqual(struct.pack(">f", f32(f32(p / b) * f32(b / a))).hex(), rescaled)
 
     def test_absorption_depends_on_direction_and_binade(self):
         def bits(x):

@@ -81,6 +81,14 @@ For the existing QSA score use the same orthogonal action on paired
 features, or provide an explicit invariant pairing. Repeating such
 blocks across 128 coordinates would be a new implementation choice.
 
+For square real matrices $A,B$, preserving every dot product
+$\langle Aq,Bk\rangle=\langle q,k\rangle$ is equivalent to
+$A^\top B=I$. Test all pairs of basis vectors for necessity.
+For orthogonal actions this gives $B=A$. A single query and key
+can agree for other choices. Without orthogonality the general
+square solution has invertible $A$ and $B=A^{-\top}$. That pairing
+does not automatically preserve Euclidean radii in a pruning bound.
+
 A Cayley rotation can have negative entries. Its entrywise squares
 form a doubly stochastic matrix, but need not preserve inner products.
 For example, squaring the entries of a rotation with cosine $3/5$ and

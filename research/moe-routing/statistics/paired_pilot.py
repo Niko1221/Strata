@@ -2,7 +2,7 @@
 from argparse import ArgumentParser
 from fractions import Fraction as F
 from hashlib import sha256
-from itertools import combinations
+from itertools import combinations, product
 import json
 from math import comb
 from pathlib import Path
@@ -95,7 +95,8 @@ def evidence():
 
 def measure(r, metric, tasks):
     if metric == "success":
-        return int(r["output"] == tasks[r["task"]]["expected"])
+        return int(r["status"] == "ok" and moe_eval.text(r["output"])
+                   and r["output"] == tasks[r["task"]]["expected"])
     if metric == "wall_ns":
         return r["wall_ns"]
     return F(r["decode_ns"], r["decode_steps"])
@@ -103,23 +104,30 @@ def measure(r, metric, tasks):
 
 def compare(tasks, rows):
     require(len(rows) == len(tasks) * len(ARMS) == 54, "need all 54 trials")
-    require(all(r["status"] == "ok" and moe_eval.text(r["output"]) for r in rows),
-            "incomplete pair, failed trial or no visible output")
     by_key = {(r["arm"], r["task"]): r for r in rows}
     require(set(by_key) == {(a, t) for a in ARMS for t in tasks}, "duplicate, missing or unexpected trial")
+    require(all(r["status"] in ("error", "timeout", "truncated") or
+                (r["status"] == "ok" and isinstance(r.get("output"), str)) for r in rows),
+            "invalid trial status or output")
+    timings = all(r["status"] == "ok" and moe_eval.text(r["output"]) for r in rows)
     p_values = {}
     results = {}
     for old, new in combinations(ARMS, 2):
         contrast = f"{new}_vs_{old}"
         for metric in ("success", "wall_ns", "step_ns"):
+            key = contrast + "." + metric
+            if metric != "success" and not timings:
+                # Keep all nine slots without inventing an observed time or a test.
+                p_values[key] = F(1)
+                results[key] = {"tested": False, "p_for_holm": "1"}
+                continue
             deltas = sorted(measure(by_key[new, t], metric, tasks) - measure(by_key[old, t], metric, tasks)
                             for t in tasks)
             direction = 1 if metric == "success" else -1
             wins = sum(direction * x > 0 for x in deltas)
             losses = sum(direction * x < 0 for x in deltas)
-            key = contrast + "." + metric
             p_values[key] = exact_p(wins, losses)
-            result = {"wins": wins, "losses": losses, "ties": len(tasks) - wins - losses,
+            result = {"tested": True, "wins": wins, "losses": losses, "ties": len(tasks) - wins - losses,
                       "p_exact": str(p_values[key])}
             if metric == "success":
                 result["success_rate_delta"] = str(F(wins - losses, len(tasks)))
@@ -130,6 +138,60 @@ def compare(tasks, rows):
     for key, p in adjust(p_values).items():
         results[key]["p_holm"] = str(p)
     return results
+
+
+def cross_check(tests, original):
+    """Reject a disagreement with the frozen decision procedure."""
+    for key, result in tests.items():
+        contrast, metric = key.split(".")
+        expected = original["contrasts"][contrast][metric]
+        require(result["tested"] == (expected is not None), "test availability mismatch: " + key)
+        if expected is not None:
+            require(all(result[k] == expected[k] for k in ("wins", "losses", "ties", "p_holm"))
+                    and result["p_exact"] == expected["p"], "score mismatch: " + key)
+
+
+def conditional_tests(tasks, rows, tests):
+    """Sensitivity to balanced order under a pairwise sharp null and no carryover.
+
+    Rows must follow the validated plan. Hold the third arm's position fixed.
+    For each of its three positions, six tasks split 3:3 between the two
+    possible orders of the remaining pair. Keep responses attached to slots.
+    """
+    slots = {t: [] for t in tasks}
+    for row in rows:
+        slots[row["task"]].append(row)
+    require(all(len(block) == 3 and {r["arm"] for r in block} == set(ARMS)
+                for block in slots.values()), "invalid three-arm schedule")
+    out, p_values = {}, {}
+    for old, new in combinations(ARMS, 2):
+        groups = [[], [], []]
+        for block in slots.values():
+            third = next(i for i, row in enumerate(block) if row["arm"] not in (old, new))
+            groups[third].append([row for i, row in enumerate(block) if i != third])
+        require(all(len(g) == 6 and sum(a["arm"] == old for a, b in g) == 3 for g in groups),
+                "expected each of the six orders three times")
+        for metric in ("success", "wall_ns", "step_ns"):
+            key = f"{new}_vs_{old}.{metric}"
+            if not tests[key]["tested"]:
+                out[key] = {"tested": False, "p_for_holm": "1"}
+                p_values[key] = F(1)
+                continue
+            observed = abs(tests[key]["wins"] - tests[key]["losses"])
+            sums = []
+            for group in groups:
+                changes = [measure(b, metric, tasks) - measure(a, metric, tasks) for a, b in group]
+                signs = [(x > 0) - (x < 0) for x in changes]
+                sums.append([2 * sum(signs[j] for j in subset) - sum(signs)
+                             for subset in combinations(range(6), 3)])
+            total = comb(6, 3)**3
+            extreme = sum(abs(sum(parts)) >= observed for parts in product(*sums))
+            p_values[key] = F(extreme, total)
+            out[key] = {"tested": True, "assignments": total, "extreme": extreme,
+                        "p_conditional": str(p_values[key])}
+    for key, p in adjust(p_values).items():
+        out[key]["p_holm"] = str(p)
+    return out
 
 
 def pilot(plan_path, runs_path):
@@ -144,7 +206,10 @@ def pilot(plan_path, runs_path):
     rows = moe_eval.read_runs(plan, runs_path)
     tests = compare(tasks, rows)
     original = moe_eval.score(plan, tasks, rows, [])
+    cross_check(tests, original)
     return {"plan_sha256": plan["plan_sha256"], "official_pr_condition": original["official_pr_condition"],
+            "failed_attempts": original["failed_attempts"],
+            "order_sensitivity": conditional_tests(tasks, rows, tests),
             "runs_sha256": sha256(runs_path.read_bytes()).hexdigest(), "tests": tests}
 
 

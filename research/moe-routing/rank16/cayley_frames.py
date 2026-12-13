@@ -83,6 +83,11 @@ def counterexamples():
     need(any(x < 0 for row in signed for x in row))
     need(all(sum(row) == 1 for row in mixing + trans(mixing)))
     need(mul(mixing, trans(mixing)) != rot(0))
+    a = ((2, 0), (0, 1))
+    b = ((Q(1, 2), 0), (0, 1))
+    need(mul(trans(a), b) == rot(0) and a != b)
+    need(dot(mv(a, prev), mv(a, prev)) == 4)
+    need(dot(mv(a, prev), mv(b, prev)) == 1)
     return {"unsafe_bound": int(partial), "actual": actual,
             "threshold": "1/2", "orthostochastic_norm_squared": str(dot(mixing[0], mixing[0]))}
 
