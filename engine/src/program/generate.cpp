@@ -79,6 +79,7 @@
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
+#include "strata/core/co_read.hpp"
 #include "strata/program/slot_slim.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -19294,12 +19295,12 @@ int main(int argc, char** argv) {
                 }
             }
         };
-        auto reclaim_idle_slot_kv = [&](int skip_slot) {
+        using CoFollowers = std::vector<const CoReq*>;
+        auto reclaim_idle_slot_kv = [&](int skip_slot, const CoFollowers* followers = nullptr) {
             if (!slot_kv_elastic || bslot_ss.empty()) return;
             for (size_t i = 0; i < bs.size(); ++i) {
-                if ((int) i == skip_slot) continue;
-                const BSlot& q = bs[i];
-                if (!q.active && !q.cached && !q.co_pending) shrink_slot_kv((int) i, slot_kv_init);
+                if (strata::core::slot_kv_reclaimable(bs[i], (int) i, skip_slot, followers))
+                    shrink_slot_kv((int) i, slot_kv_init);
             }
         };
         auto slot_kv_fits_active = [&]() -> bool {
@@ -19313,7 +19314,7 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        auto ensure_slot_kv = [&](int b, int64_t need_cells, std::string& e) -> bool {
+        auto ensure_slot_kv = [&](int b, int64_t need_cells, std::string& e, const CoFollowers* followers = nullptr) -> bool {
             if (!slot_kv_elastic || b < 0 || bslot_ss.empty() || (size_t) b >= bslot_ss[0].size()) return true;
             const int64_t clamped = std::min<int64_t>(need_cells, o.max_context);
             const int64_t target = strata::core::slot_kv_target_cells(clamped, o.max_context);
@@ -19322,7 +19323,7 @@ int main(int argc, char** argv) {
             for (int64_t j = 0; j < s0.qsa_alloc; ++j)
                 total_need += strata::core::qsa_state_elastic_need(s0.qsa_states[s0.qsa_ord0 + j], target);
             if (total_need == 0) return true;
-            reclaim_idle_slot_kv(b);
+            reclaim_idle_slot_kv(b, followers);
             const strata::core::OnDevice on_0(0);
             adapt_quiesce();
             int64_t from_free = 0, gave = 0, moved = 0;
@@ -24714,21 +24715,16 @@ int main(int argc, char** argv) {
                     lead.n = r - q;
                     lead.pos0 = q;
                     segs.push_back(lead);
-                    std::vector<const CoReq*> used;
-                    for (const CoReq& c : co_set) {
-                        if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot || bs[(size_t) c.slot].active ||
-                            bs[(size_t) c.slot].partial)
-                            continue;
-                        bool dup = false;
-                        for (const CoReq* u : used) dup = dup || u->slot == c.slot;
-                        if (dup) continue;
+                    // Protect the whole pass independently of BSlot resets and pending-cache timeouts.
+                    const auto used = strata::core::co_read_followers(co_set, bs, admit_slot);
+                    for (const CoReq* follower : used) {
+                        const CoReq& c = *follower;
                         PSeg sg;
                         sg.tokens = c.ids.data();
                         sg.n = (int64_t) c.ids.size() - 1;   // (the last token goes through the slot's own first window)
                         sg.pos0 = 0;
                         for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) c.slot].get());
                         segs.push_back(sg);
-                        used.push_back(&c);
                     }
 #ifdef STRATA_WITH_LOOP
                     if (segs.size() < 2) {
@@ -24742,13 +24738,25 @@ int main(int argc, char** argv) {
 #endif
                     for (const CoReq* c : used) {
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
-                        if (!ensure_slot_kv(c->slot, (int64_t) c->ids.size() + 64, ce)) return false;
+                        if (!ensure_slot_kv(c->slot, (int64_t) c->ids.size() + 64, ce, &used)) return false;
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
                             cudaDeviceSynchronize();
                         }
                         bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
+                    }
+                    if (slot_kv_elastic) {
+                        for (const CoReq* c : used) {
+                            const auto& state = *bslot_ss[0][(size_t) c->slot];
+                            for (int64_t j = 0; j < state.qsa_alloc; ++j) {
+                                const auto& layer = state.qsa_states[state.qsa_ord0 + j];
+                                if (strata::core::qsa_state_elastic_cells(layer) < (int64_t) c->ids.size() - 1) {
+                                    ce = "STRATA_SLOT_KV_ELASTIC: insufficient mapping for co-read slot " + std::to_string(c->slot);
+                                    return false;
+                                }
+                            }
+                        }
                     }
                     const auto tco = Clock::now();
                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
