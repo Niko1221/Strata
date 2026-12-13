@@ -7,10 +7,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <vector>
 
 #define CK(call) do { cudaError_t e=(call); if(e!=cudaSuccess) { \
-    std::fprintf(stderr,"%s: %s\\n",#call,cudaGetErrorString(e)); return 1; } } while(0)
+    std::fprintf(stderr,"%s: %s\n",#call,cudaGetErrorString(e)); return 1; } } while(0)
 
 int main() {
     int count_devices=0;
@@ -71,7 +72,7 @@ int main() {
             strata::kernels::native_moe_combine_multi_hits_added(
                 parts,hits,dst,n_dst,weights,shared,out_device,N,K,tokens,stream);
         } catch(const std::exception& e) {
-            std::fprintf(stderr,"native combine: %s\\n",e.what());
+            std::fprintf(stderr,"native combine: %s\n",e.what());
             return 1;
         }
         std::vector<float> a(size_t(tokens)*N),b(size_t(tokens)*N);
@@ -80,14 +81,14 @@ int main() {
         CK(cudaStreamSynchronize(stream));
         if(std::memcmp(a.data(),b.data(),out_bytes)!=0) {
             size_t i=0; while(i<a.size() && std::memcmp(&a[i],&b[i],sizeof(float))==0) ++i;
-            std::fprintf(stderr,"mapped/device mismatch tokens=%d index=%zu mapped=%.9g device=%.9g\\n",
+            std::fprintf(stderr,"mapped/device mismatch tokens=%d index=%zu mapped=%.9g device=%.9g\n",
                          tokens,i,i<a.size()?a[i]:0.0f,i<b.size()?b[i]:0.0f);
             return 2;
         }
-        std::printf("PASS mapped-host/device parity tokens=%d bytes=%zu\\n",tokens,out_bytes);
+        std::printf("PASS mapped-host/device parity tokens=%d bytes=%zu\n",tokens,out_bytes);
         ++cases;
     }
-    std::printf("PASS: %d pinned-mapped combine parity cases (K=%d N=%d)\\n",cases,K,N);
+    std::printf("PASS: %d pinned-mapped combine parity cases (K=%d N=%d)\n",cases,K,N);
     CK(cudaStreamDestroy(stream));
     CK(cudaFree(n_dst)); CK(cudaFree(dst)); CK(cudaFree(out_device)); CK(cudaFree(out_mapped));
     CK(cudaFree(shared)); CK(cudaFree(weights)); CK(cudaFree(hits)); CK(cudaFree(parts));
