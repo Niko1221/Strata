@@ -1,4 +1,5 @@
 """Offline regressions for the Q4 Lite attention and residual boundaries."""
+
 import itertools
 import os
 from pathlib import Path
@@ -21,8 +22,7 @@ class Control(unittest.TestCase):
             self.assertEqual(sum(y), 1024 * sum(x))
             self.assertEqual(max(y) - min(y), 1020 * (max(x) - min(x)))
             for p in (1, 2):
-                self.assertLessEqual(sum(abs(t) ** p for t in y),
-                                     sum(abs(1024 * t) ** p for t in x))
+                self.assertLessEqual(sum(abs(t) ** p for t in y), sum(abs(1024 * t) ** p for t in x))
             self.assertLessEqual(max(map(abs, y)), 1024 * max(map(abs, x)))
 
     def test_production_helper(self):
@@ -30,8 +30,7 @@ class Control(unittest.TestCase):
             exe = Path(directory) / "control.exe"
             inc = str(ROOT / "engine/include")
             src = str(Path(__file__).with_name("control.cpp"))
-            cmd = (["cl.exe", "/nologo", "/std:c++17", "/EHsc", "/O2", "/I" + inc, src, "/Fe:" + str(exe)]
-                   if os.name == "nt" else ["c++", "-std=c++17", "-O2", "-I", inc, src, "-o", str(exe)])
+            cmd = ["cl.exe", "/nologo", "/std:c++17", "/EHsc", "/O2", "/I" + inc, src, "/Fe:" + str(exe)] if os.name == "nt" else ["c++", "-std=c++17", "-O2", "-I", inc, src, "-o", str(exe)]
             subprocess.run(cmd, cwd=directory, check=True)
             subprocess.run([exe], check=True)
 

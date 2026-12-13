@@ -5,6 +5,25 @@ RTX 5060 Ti and a GeForce RTX 3080 on Windows with CUDA 13.5. Each device
 ran the same cases. Neither the measurements nor the proofs establish
 an improvement in model quality.
 
+## Paired language check
+
+Run `python pair_language.py check --config FILE` here to validate the
+[fixed setup](../../moe-routing/fixed/) and tokenizer. Under a resource
+guard use `run --config FILE --exe FILE --results NEW_DIR` to compare
+the same GSQ-RCO IQ3_S model and the same input IDs, first with
+`STRATA_HP_RESIDUAL=0` and then with `1`. Both arms keep the same
+causal selector, PHOTON settings, context, placement and greedy decoder.
+There is no draft or prompt reuse. Keep the output directory private.
+It includes local paths, device IDs, token IDs, logs and generated text.
+
+The first twelve prompts reuse the [language rubric](../../qwen4-reply-language/).
+Score digits, script and sentence form on ten questions and literal
+copying on two. Apply two-sided exact McNemar tests with Holm adjustment
+over these four outcomes. This is a separate exploratory comparison with
+fixed order and synthetic questions. The test assumes exchangeable signs
+for discordant pairs. The extra 2,307-token Japanese retrieval prompt
+is descriptive only. These checks cannot identify a training defect.
+
 ## Which cells can be read?
 
 For each query the causal selector returns ordered cell IDs below its
