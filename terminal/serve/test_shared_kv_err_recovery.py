@@ -162,6 +162,10 @@ while True:
                         t = threading.Thread(target=pump_slot, args=(slot, rem[1:], "stop", 0.08), daemon=True)
                         t.start()
                         active[slot] = t
+            elif tag == 98:
+                # Admission lost its pages after prefill. No T, LP, DONE or BADM follows.
+                print("PP 124 124 10 12.4", flush=True)
+                print("ERR shared_kv_pool: clone_prefix out of physical pages (34/64, need 31)", flush=True)
             elif tag == 99:
                 # Per-request pool exhaustion: emit PP progress, then ERR, and STAY ALIVE.
                 print("PP 4096 8192 10 409.6", flush=True)
@@ -303,6 +307,10 @@ class SharedKvErrRecoveryTest(unittest.TestCase):
         t0 = threading.Thread(target=run_slot0, daemon=True)
         t0.start()
         self.assertTrue(slot0_started.wait(timeout=5.0), "active slot 0 never emitted admission token")
+
+        out, err = self._run_req(eng, [98] * 124, max_new=8)
+        self.assertEqual(out, [])
+        self.assertIn("ValueError: shared_kv_pool: clone_prefix out of physical pages", err or "")
 
         # Send 5 consecutive prompts that hit non-fatal shared_kv_pool OOM (exceeds CRASH_LOOP_MAX=3).
         for _ in range(5):
