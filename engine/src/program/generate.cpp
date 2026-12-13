@@ -9024,7 +9024,7 @@ int main(int argc, char** argv) {
 #endif
                         if (!o.draft_conf_set && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true)) {
                             const char* ce = std::getenv("STRATA_R9700_Q4_DF2_CONF");
-                            o.draft_conf = (ce && ce[0]) ? std::atof(ce) : 0.15;
+                            o.draft_conf = (ce && ce[0]) ? std::atof(ce) : 0.30;
                         }
                         const int cap = o.draft_cap > 0 ? o.draft_cap
                             : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", true) && o.spec > 8 ? 15
@@ -24827,6 +24827,8 @@ int main(int argc, char** argv) {
             const bool srv_ubtree_req = serve_ubtree_ready && req_df2 && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                         hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
             double srv_ub_ema_rate = 0.0;
+            static thread_local strata::core::R9700LinearDinkelbach srv_dink;
+            const bool srv_dink_on = req_df2 && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
                 if (!flush_solo_df2(p)) return false;
@@ -24839,10 +24841,8 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (drafts.size() > (size_t) strata::core::Dflash2Drafter::kDrafts &&
                     strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", true)) {
-                    static const float cthresh = [] { const char* v = std::getenv("STRATA_R9700_Q4_DF2_CHAIN_THRESH"); return (v && v[0]) ? (float) std::atof(v) : 0.25f; }();
-                    float minp = 1.0f;
-                    for (int i = 0; i < strata::core::Dflash2Drafter::kDrafts; ++i) minp = std::min(minp, pp[i]);
-                    if (minp >= cthresh) {
+                    static const float csurv = [] { const char* v = std::getenv("STRATA_R9700_Q4_DF2_CHAIN_SURV"); return (v && v[0]) ? (float) std::atof(v) : 0.28f; }();
+                    if (srv_dink.should_chain(pp, csurv)) {
                         int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
                         float pp2[strata::core::Dflash2Drafter::kDrafts];
                         if (df2.draft_block_only(p + (a_ + 1) + strata::core::Dflash2Drafter::kDrafts, dd[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err)) {
@@ -24850,7 +24850,6 @@ int main(int argc, char** argv) {
                                 drafts[strata::core::Dflash2Drafter::kDrafts + i] = dd2[i];
                                 dprob[strata::core::Dflash2Drafter::kDrafts + i] = pp2[i];
                             }
-                            // High-confidence 2-block chain: prefer deep linear N=9..15 over T<=8 tree
                             srv_have_tree = false;
                         }
                     } else {
@@ -25034,34 +25033,32 @@ int main(int argc, char** argv) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
-                // R9700: never collapse linear DFlash2 to N=1/2 when N=3 costs only ~2ms over N=1
-                if (draft_on && req_df2 && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 &&
-                    strata::core::r9700_q4_draft_active()) {
-                    static const int min_lin_t = [] { const char* v = std::getenv("STRATA_R9700_Q4_DF2_MIN_T"); return (v && v[0]) ? std::atoi(v) : 3; }();
-                    const int room_lin = (int) std::min<int64_t>(S_mtp, o.max_context - p);
-                    if (T < min_lin_t && room_lin >= min_lin_t) T = min_lin_t;
+                // R9700 Online Empirical Dinkelbach linear/chained window optimizer (100% lossless)
+                if (srv_dink_on && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
+                    const int room_lin = (int) std::min<int64_t>(std::min<int>(S_mtp, (int) drafts.size() + 1), o.max_context - p);
+                    if (room_lin >= 2) T = srv_dink.choose_T(dprob.data(), room_lin);
                 }
                 bool srv_round_tree = false;
 #if defined(STRATA_HAVE_DFLASH2)
                 if (srv_ubtree_req && srv_have_tree && !first_window && !merged && !from_sfx && !gated_proposal &&
                     chain_n == 0 && !win_forced && srv_tree.tok[0] == x) {
                     const int room_t = (int) std::min<int64_t>(std::min<int>(strata::spec::TreePlan::kMaxT, S_mtp), o.max_context - p);
-                    const int tree_cap = strata::spec::ubtree_exact_qsa_cap(p, 0, room_t);
+                    // Strict bit-exact QSA cap (pos0 + cap <= idx_top_k + idx_block - 1) unless STRATA_R9700_Q4_UB_ALL_CTX=1
+                    const bool ub_all_ctx = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_UB_ALL_CTX", false);
+                    const int64_t qsa_cap_srv = ub_all_ctx ? 0 : (int64_t) (g.idx_top_k + g.idx_block - 1);
+                    const int tree_cap = strata::spec::ubtree_exact_qsa_cap(p, qsa_cap_srv, room_t);
                     if (tree_cap >= 2) {
-                        static const double ub_c0 = [] { const char* v = std::getenv("STRATA_R9700_Q4_UB_C0"); return (v && v[0]) ? std::atof(v) : 13.5; }();
-                        static const double ub_slo = [] { const char* v = std::getenv("STRATA_R9700_Q4_UB_SLO"); return (v && v[0]) ? std::atof(v) : 1.0; }();
-                        static const double ub_shi = [] { const char* v = std::getenv("STRATA_R9700_Q4_UB_SHI"); return (v && v[0]) ? std::atof(v) : 2.1; }();
-                        static const double ub_maxt = [] { const char* v = std::getenv("STRATA_R9700_Q4_UB_MAXTH"); return (v && v[0]) ? std::atof(v) : 0.25; }();
-                        static const int ub_mint = [] { const char* v = std::getenv("STRATA_R9700_Q4_UB_MINT"); return (v && v[0]) ? std::atoi(v) : 4; }();
-                        int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
+                        static const double ub_maxt = [] { const char* v = std::getenv("STRATA_R9700_Q4_UB_MAXTH"); return (v && v[0]) ? std::atof(v) : 0.36; }();
+                        const double ub_c0 = srv_dink.est_ms(1);
+                        const double ub_slo = std::max(0.35, 0.5 * (srv_dink.est_ms(4) - srv_dink.est_ms(2)));
+                        const double ub_shi = std::max(0.50, 0.25 * (srv_dink.est_ms(8) - srv_dink.est_ms(4)));
+                        const int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
                             ? tree_cap
                             : srv_tree.best_prefix_for_cost(tree_cap, ub_c0, ub_shi, srv_ub_ema_rate, ub_maxt, ub_slo);
-                        if (T_tree < ub_mint && tree_cap >= ub_mint) T_tree = ub_mint;
                         if (T_tree >= 2 && !srv_tree.is_linear_prefix(T_tree)) {
                             T = T_tree;
                             srv_round_tree = true;
-                        } else if (T_tree >= 2 && T_tree > T) {
-                            // Tree prefix is linear: run fast linear graph with the tree's optimal width!
+                        } else if (T_tree >= 2) {
                             T = T_tree;
                         }
                     }
@@ -25548,6 +25545,7 @@ int main(int argc, char** argv) {
                     if (r_ms > 0.1) {
                         const double r_rate = (double) (a + 1) / r_ms;
                         srv_ub_ema_rate = (srv_ub_ema_rate <= 0.0) ? r_rate : (0.85 * srv_ub_ema_rate + 0.15 * r_rate);
+                        if (req_df2 && !merged && !srv_round_tree) srv_dink.observe(T, r_ms);
                     }
                 }
                 x = outv[(size_t) a];

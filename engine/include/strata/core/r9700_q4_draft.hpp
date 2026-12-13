@@ -81,4 +81,77 @@ inline bool r9700_q4_draft_part(const char* name, bool def_on = true) {
     return halo_env_truthy(v);
 }
 
+
+/// Online empirical Dinkelbach (renewal-reward) linear/chained window optimizer (100% lossless).
+/// Maintains per-width EMA round latency ms[1..16] (adapting automatically to stock OR fast
+/// verifier, 4K OR 128K context) and chooses T* = argmax_{T in [1..cap]} E[C(T)] / ms[T],
+/// where E[C(T)] = 1 + sum_{k=0..T-2} prod_{j=0..k} p[j].
+struct R9700LinearDinkelbach {
+    static constexpr int kMaxN = 16;
+    double ms[kMaxN + 1] = {};
+    int    obs[kMaxN + 1] = {};
+
+    R9700LinearDinkelbach() { reset(); }
+
+    void reset() {
+        ms[0] = 14.0;
+        ms[1] = 14.5;
+        ms[2] = 15.0;
+        for (int t = 3; t <= kMaxN; ++t) ms[t] = 15.0 + 1.95 * (double) (t - 2);
+        for (int t = 0; t <= kMaxN; ++t) obs[t] = 0;
+    }
+
+    void observe(int T, double round_ms) {
+        if (T < 1 || T > kMaxN || round_ms <= 0.1 || round_ms > 500.0) return;
+        const double alpha = (obs[T] < 4) ? 0.40 : 0.12;
+        ms[T] = (obs[T] == 0) ? round_ms : ((1.0 - alpha) * ms[T] + alpha * round_ms);
+        ++obs[T];
+        // Keep estimated curve gently monotone for unobserved neighbors using observed slope
+        if (T >= 2 && obs[T] >= 2) {
+            for (int u = T + 1; u <= kMaxN; ++u) {
+                if (obs[u] == 0) {
+                    const double slope = (T >= 3 && obs[T - 1] > 0) ? std::max(0.25, ms[T] - ms[T - 1]) : 1.85;
+                    ms[u] = ms[u - 1] + slope;
+                }
+            }
+        }
+    }
+
+    double est_ms(int T) const {
+        if (T < 1) return ms[1];
+        if (T > kMaxN) return ms[kMaxN] + 1.85 * (double) (T - kMaxN);
+        return ms[T];
+    }
+
+    /// Optimal linear window width T* in [1..cap] maximizing expected tok/ms.
+    int choose_T(const float* dprob, int cap) const {
+        const int lim = std::min(cap, kMaxN);
+        if (lim <= 1 || dprob == nullptr) return 1;
+        double best_rate = 1.0 / std::max(est_ms(1), 0.5);
+        int best_T = 1;
+        double surv = 1.0;
+        double ec = 1.0;
+        for (int t = 2; t <= lim; ++t) {
+            const double p = std::clamp((double) dprob[t - 2], 0.0, 1.0);
+            surv *= p;
+            ec += surv;
+            const double rate = ec / std::max(est_ms(t), 0.5);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_T = t;
+            }
+            if (surv < 0.02) break;
+        }
+        return best_T;
+    }
+
+    /// True iff cumulative survival across Block 1 (7 drafts) justifies launching Block 2 (draft_block_only).
+    bool should_chain(const float* pp7, float min_surv = 0.28f) const {
+        if (pp7 == nullptr) return false;
+        double surv = 1.0;
+        for (int i = 0; i < 7; ++i) surv *= std::clamp((double) pp7[i], 0.0, 1.0);
+        return surv >= (double) min_surv;
+    }
+};
+
 }  // namespace strata::core
