@@ -10,6 +10,9 @@
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
 // computed once per (chunk, head) by the kkt kernel and read by the four column slices.
 #include "strata/prefill/gdn_chunk.hpp"
+#include "strata/core/emulate.hpp"
+#include "strata/prefill/gdn_chunk_layout.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 
 #include <cuda_runtime.h>
 #if !defined(__HIPCC__)
@@ -28,7 +31,9 @@ namespace strata::prefill {
 namespace {
 
 constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads, HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;  // as src/prefill/kernels.cu
-constexpr int CH = 64;                               // tokens per chunk (the reference's chunk)
+constexpr int CH = 64;                              // tokens per chunk (the reference's chunk)
+constexpr int KKT_SMEM_PADDED_BYTES = (int) strata::prefill::gdn_kkt_smem_bytes(S, strata::prefill::GdnKktLayout::Padded);
+constexpr int KKT_SMEM_SWIZZLED_BYTES = (int) strata::prefill::gdn_kkt_smem_bytes(S, strata::prefill::GdnKktLayout::Swizzled);
 constexpr int NS = 32;                               // value columns per fwd CTA
 constexpr int NSE = S / NS;                          // 4 slices per head
 constexpr int SEG = 32;                              // chunks per pipeline segment (sizes the workspace)
@@ -71,24 +76,31 @@ __global__ void __launch_bounds__(CH) gdn_chunk_cumsum_kernel(float* __restrict_
 // in f32 (CH x CH per chunk-head; the upper triangle of A and P is never written and never read).  Every
 // decay factor is a decay from a LATER token back to an EARLIER one - <= 1 for a real GDN gate - so nothing
 // here can overflow, and delta stays O(beta v) in the fwd solve (gdn_chunk.hpp derives the form).
+template<bool SWIZZLED>
 __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ A, float* __restrict__ P,
                                                             const float* __restrict__ h,
                                                             const float* __restrict__ beta,
                                                             const float* __restrict__ gcum, int nchunks) {
-    // 2 * CH * SP f32: the k and q tiles (opt-in, > 48 KB).  SP pads the row so the dot loop's row-strided
-    // reads do not all land in one shared bank (S = 128 floats is a whole number of bank rows).
-    constexpr int SP = S + 1;
+    // 2 * CH * SP f32: the k and q tiles (opt-in, > 48 KB). The padded layout adds one float per row;
+    // the swizzled layout keeps S columns and permutes them by row to spread shared-bank accesses.
+    // HIP always uses the 64 KiB XOR-swizzled layout. CUDA Turing uses that same layout because its padded
+    // tiles need 66,048 B, 512 B past sm_75's opt-in limit; other CUDA targets keep the padded layout.
+    constexpr int SP = S + (SWIZZLED ? 0 : 1);
+    constexpr strata::prefill::GdnKktLayout KKT_LAYOUT = SWIZZLED ? strata::prefill::GdnKktLayout::Swizzled
+                                                                   : strata::prefill::GdnKktLayout::Padded;
+    static_assert(S % 32 == 0, "KKT swizzle requires a whole number of 32-bank rows");
+#define KKT_AT(row, col) strata::prefill::gdn_kkt_index<KKT_LAYOUT>(row, col, S)
     extern __shared__ float sh[];
     float* ks = sh;
     float* qs = sh + CH * SP;
-    const int hh = blockIdx.y, ch = blockIdx.x, qh = hh % HK;
+    const int hh = blockIdx.y, ch = blockIdx.x, qh = STRATA_GDN_QH(hh, HK, HV);
     const int64_t base = (size_t) ch * CH;
     const float* kh = h + base * C + (size_t) HK * S + (size_t) qh * S;
     const float* qh_ = h + base * C + (size_t) qh * S;
     for (int i = threadIdx.x; i < CH * S; i += blockDim.x) {
         const int t = i / S, j = i % S;
-        ks[t * SP + j] = kh[(size_t) t * C + j];
-        qs[t * SP + j] = qh_[(size_t) t * C + j];
+        ks[KKT_AT(t, j)] = kh[(size_t) t * C + j];
+        qs[KKT_AT(t, j)] = qh_[(size_t) t * C + j];
     }
     __syncthreads();
     float* Ap = A + ((size_t) ch * HV + hh) * CH * CH;
@@ -100,16 +112,16 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ 
         float pq = 0.0f, pq1 = 0.0f;
 #pragma unroll 4
         for (int i = 0; i < S; i += 2) {
-            pq = fmaf(qs[t * SP + i], ks[s * SP + i], pq);
-            pq1 = fmaf(qs[t * SP + i + 1], ks[s * SP + i + 1], pq1);
+            pq = fmaf(qs[KKT_AT(t, i)], ks[KKT_AT(s, i)], pq);
+            pq1 = fmaf(qs[KKT_AT(t, i + 1)], ks[KKT_AT(s, i + 1)], pq1);
         }
         Pp[t * CH + s] = (pq + pq1) * dec;
         if (s < t) {
             float pk = 0.0f, pk1 = 0.0f;
 #pragma unroll 4
             for (int i = 0; i < S; i += 2) {
-                pk = fmaf(ks[t * SP + i], ks[s * SP + i], pk);
-                pk1 = fmaf(ks[t * SP + i + 1], ks[s * SP + i + 1], pk1);
+                pk = fmaf(ks[KKT_AT(t, i)], ks[KKT_AT(s, i)], pk);
+                pk1 = fmaf(ks[KKT_AT(t, i + 1)], ks[KKT_AT(s, i + 1)], pk1);
             }
             Ap[t * CH + s] = (pk + pk1) * dec * beta[(base + t) * HV + hh];
         }
@@ -128,7 +140,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
                                                             const float* __restrict__ gcum,
                                                             const float* __restrict__ A,
                                                             const float* __restrict__ P, int nchunks) {
-    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = STRATA_GDN_QH(hh, HK, HV);
     const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
     // red is double-buffered by token parity: the w==0 lane reads token t's partials while the other warps
     // may already be staging token t+1's into the other slot (one barrier per token, no reader/writer race)
@@ -245,7 +257,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
     float* dlt = (float*) (Ps + CH * CH);                          // [CH][NS]
     __half* dlt16 = (__half*) (dlt + CH * NS);                     // [CH][NS]
 
-    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = STRATA_GDN_QH(hh, HK, HV);
     const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
     // the state slice in through smem (load_matrix_sync of an accumulator tile is a shared-memory op on
     // sm_70): Ug first as the f32 staging, then W's f32 image in the fragments and its f16 image in W16
@@ -506,7 +518,7 @@ int gdn_chunk_cc_of(int dev) {
             cudaGetLastError();
             return 0;
         }
-        cc[dev] = p.major * 10 + p.minor;
+        cc[dev] = strata::cc_of(p.major, p.minor, strata::volta_forever_active());
     }
     return cc[dev];
 }
@@ -532,11 +544,7 @@ bool gdn_chunk_available() {
 
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream) {
-#if defined(__HIPCC__)
-    (void) state; (void) h; (void) gate; (void) beta; (void) oc; (void) T; (void) stream;
-    std::fprintf(stderr, "gdn_chunk_recurrence: not built for HIP\n");
-    std::exit(1);
-#else
+    // HIP: the FP32 chunk scan (cumsum / kkt / fwd kernels, plain float code) runs as it does below sm_70; the wmma variant is CUDA-only
     if (T <= 0) return;
     const int64_t T64 = T - T % CH;
     if (T64 <= 0) return;
@@ -552,7 +560,9 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         dev = 0;
     }
 #if !defined(__HIPCC__)
-    const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
+    const int cc = gdn_chunk_cc_of(dev);
+    const bool wmma_ok = cc == 70;
+    const bool kkt_swizzled = strata::prefill::gdn_kkt_cuda_layout(cc) == strata::prefill::GdnKktLayout::Swizzled;
 #else
     const bool wmma_ok = false;
 #endif
@@ -567,11 +577,23 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     {
         std::lock_guard<std::mutex> lk(attr_mu);
         if (dev >= 0 && dev < 64 && !attr_done[dev]) {
-            const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel,
+#if defined(__HIPCC__)
+            const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel<true>,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                        2 * CH * (S + 1) * (int) sizeof(float));
+                                                        KKT_SMEM_SWIZZLED_BYTES);
+#else
+            const cudaError_t ek = kkt_swizzled
+                ? cudaFuncSetAttribute(gdn_chunk_kkt_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       KKT_SMEM_SWIZZLED_BYTES)
+                : cudaFuncSetAttribute(gdn_chunk_kkt_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       KKT_SMEM_PADDED_BYTES);
+#endif
+#if !defined(__HIPCC__)
             const cudaError_t ew = cudaFuncSetAttribute(gdn_chunk_wmma_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, WMMA_SMEM);
+#else
+            const cudaError_t ew = cudaErrorInvalidValue;   // no wmma variant on HIP
+#endif
             cudaGetLastError();
             (void) ek;   // a refused opt-in leaves the FMA path's own launch to report it
             wmma_attr[dev] = ew == cudaSuccess;
@@ -601,12 +623,23 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
             cudaEventRecord(pe0, cs);
         }
         if (use_wmma) {
+#if !defined(__HIPCC__)
             gdn_chunk_wmma_kernel<<<dim3(NSE, HV), 128, WMMA_SMEM, cs>>>(
                 state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, nch);
             check("wmma");
+#endif
         } else {
-            gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, 2 * CH * (S + 1) * sizeof(float), cs>>>(
+#if defined(__HIPCC__)
+            gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), 128, KKT_SMEM_SWIZZLED_BYTES, cs>>>(
                 w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+#else
+            if (kkt_swizzled)
+                gdn_chunk_kkt_kernel<true><<<dim3((unsigned) nch, HV), 128, KKT_SMEM_SWIZZLED_BYTES, cs>>>(
+                    w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+            else
+                gdn_chunk_kkt_kernel<false><<<dim3((unsigned) nch, HV), 128, KKT_SMEM_PADDED_BYTES, cs>>>(
+                    w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+#endif
             check("kkt");
         }
         if (prof) {
@@ -632,7 +665,6 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         cudaEventDestroy(pe0);
         cudaEventDestroy(pe1);
     }
-#endif
 }
 
 }  // namespace strata::prefill

@@ -294,7 +294,20 @@ class FileLock:
 
 # --------------------------------------------------------------------------- the real session
 
+PORT_LOW, PORT_HIGH = 20000, 29999          # below every system's ephemeral range (Linux 32768+, Windows and macOS 49152+)
+
+
 def _free_port() -> int:
+    """A free loopback port for a measuring engine, NOT from the ephemeral range: while the engine restarts nothing listens there, and a probe
+    that connects to an ephemeral port can connect the socket to itself (Windows) and read its own request back (R2)."""
+    for _ in range(50):
+        port = random.randint(PORT_LOW, PORT_HIGH)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]

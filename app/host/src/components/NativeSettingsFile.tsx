@@ -34,8 +34,10 @@ export function NativeSettingsFile({ model }: { model: string }) {
     }
     const errors = info?.issues.filter(i => i.level === 'error') ?? [], warnings = info?.issues.filter(i => i.level === 'warning') ?? [];
     return <div className="native-settings-file">
-    <h3 className="small strong">{tr("Settings file")}</h3>
-    <div className="row"><Btn size="sm" disabled={pending || !info} onClick={() => void open()}>{tr("Open settings file")}</Btn><span className="small muted">{tr("Changes you make in the file apply the next time the model starts.")}</span></div>
+    <div className="native-settings-file__row">
+      <span><strong>{tr("Settings file")}</strong><small>{tr("Changes you make in the file apply the next time the model starts.")}</small></span>
+      <Btn size="sm" variant="secondary" disabled={pending || !info} onClick={() => void open()}>{tr("Open settings file")}</Btn>
+    </div>
     {tr(error ? <ErrorNotice message={error} next={tr("Open the file from its folder instead, or try again.")}/> : null)}
     {tr(errors.length ? <><ErrorNotice message={tr("Your settings file has a mistake, so the model will not start until it is fixed.")} next={tr("Open the settings file, fix the lines below, and load the model again.")}/>{tr(errors.map((issue, i) => <p className="small" key={`e${i}`}>{tr(issueText(issue))}</p>))}</> : null)}
     {tr(warnings.map((issue, i) => <p className="small muted" key={`w${i}`}>{tr(issueText(issue))}</p>))}

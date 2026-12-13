@@ -480,6 +480,34 @@ class PicturesParallelTuning(Base):
             self.assertIn("How many requests at the same time?", text_of(app))
         self.run_app(case)
 
+    def test_pictures_are_offered_and_on_for_a_qwen4_tier_on_a_fresh_intel_pc(self):
+        """rel0230 pass, fresh Intel B70 Terminal: "Yes, read pictures: not available for this model yet" (pictures off in the saved config). A Qwen4 tier on an Intel Arc card runs on strata-q4-lite, which reads
+        pictures itself: the screen offers them, on, with no engine installed and no feed kept."""
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from strata_control import qwen4_family as F
+        intel = {**HW_12, "gpus": [{"index": 0, "name": "Intel Arc Pro B70", "vram_gb": 32.0, "usable": True, "vendor": "intel", "arch": "bmg-g31"}]}
+        store.save(S.LaunchSettings(name="Q", family="qwen4-35b-a3b", model="Compact", context=131072))
+        with ExitStack() as st:
+            for p in (mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.feed_models.cached_feed", return_value=None),
+                      mock.patch("strata_control.shape_engine.planned_package", return_value=None),
+                      mock.patch("strata_control.updater.detect_hardware", return_value={"platform": "windows-x86_64", "backend": "sycl", "runtime": "0.1.79", "intel_archs": ["bmg-g31"]}),
+                      mock.patch.object(F, "sycl_tiers_platform", return_value=True)):
+                st.enter_context(p)
+
+            async def case(app, pilot, ctx):
+                await press(pilot, "e")                                                     # edit the saved preset, then Enter through the steps to Pictures
+                for _ in range(8):
+                    if "Should the model read pictures?" in text_of(app):
+                        break
+                    await press(pilot, "enter")
+                t = flat(app)
+                self.assertIn("Should the model read pictures?", t)
+                self.assertNotIn("not available", t)
+                self.assertIn("Yes, read pictures", t)
+                self.assertEqual(app.screen.menu().index, 1)                         # "Yes" is preselected: pictures on
+            self.run_app(case, ctx=make_ctx(intel))
+
     def test_pictures_no_is_one_key_away(self):
         async def case(app, pilot, ctx):
             await press(pilot, *self.reach_pictures())

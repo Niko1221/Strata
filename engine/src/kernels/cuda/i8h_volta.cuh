@@ -47,7 +47,7 @@ __device__ __forceinline__ uint2 i8h_cvt4(uint32_t w) {
     return make_uint2(*(const uint32_t*) &l, *(const uint32_t*) &h);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 __device__ __forceinline__ void i8h_mma(float (&d)[8], uint2 a, uint2 b) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
@@ -60,7 +60,7 @@ __global__ void __launch_bounds__(I8_NT, 2)
 i8h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     using SM = I8HSmem<T>;
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;

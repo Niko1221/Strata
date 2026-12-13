@@ -54,6 +54,22 @@ inline int df2_lookup_skip_min(int build_default) {
     return v;
 }
 
+/// STRATA_DF2_SHADOW_SKIP=N (match length in tokens for ShadowSam json/diff matches; 0 = off, >0 = source >= 3
+/// [json+diff shadow], <0 = source == 3 [json shadow only] at threshold -N). Default 8 so transformed shadow copies
+/// skip the redundant DFlash2 draft without removing DFlash2's veto on raw code edits (last_source == 1).
+inline int df2_shadow_skip_min(int build_default) {
+    const char* e = std::getenv("STRATA_DF2_SHADOW_SKIP");
+    return e != nullptr && e[0] != '\0' ? std::atoi(e) : build_default;
+}
+
+inline bool skip_draft_for_shadow_lookup(bool df2_active, int global_min_match, int shadow_min_match,
+                                         int lookup_k, int match, int source) {
+    if (skip_draft_for_lookup(df2_active, global_min_match, lookup_k, match)) return true;
+    if (shadow_min_match > 0) return source >= 3 && skip_draft_for_lookup(df2_active, shadow_min_match, lookup_k, match);
+    if (shadow_min_match < 0) return source == 3 && skip_draft_for_lookup(df2_active, -shadow_min_match, lookup_k, match);
+    return false;
+}
+
 inline int choose_window(const WindowRuleIn& in) {
     int T = in.start;
     if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {

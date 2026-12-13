@@ -9,7 +9,7 @@
  *    A driver that does not answer leaves the temperature "not available". Power, fan and the PCIe link stay "not available": D3DKMT gave
  *    0 for power and for the PCIe rate on that card.
  */
-import { createPowerShellLoop, endWithHost } from './windows-poll.mjs';
+import { createPowerShellLoop, endWithHost, untrackWithHost } from './windows-poll.mjs';
 import { utf8Script } from './powershell-utf8.mjs';
 
 export const DX_ADAPTERS_SCRIPT = utf8Script(
@@ -101,4 +101,13 @@ export function windowsGpuReading(luid) {
   if (process.platform !== 'win32' || !luid) return null;
   shared ??= endWithHost(createWindowsGpuReader());
   return shared.read(luid);
+}
+
+/** Ends the Windows GPU-counter PowerShell loop when the Monitor has been idle. */
+export function stopWindowsGpu() {
+  if (shared) {
+    shared.stop();
+    untrackWithHost(shared);
+    shared = null;
+  }
 }

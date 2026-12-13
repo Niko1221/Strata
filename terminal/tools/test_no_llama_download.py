@@ -2,7 +2,7 @@
 
 ggml (third_party/strata-ggml) and gguf-py (third_party/strata-gguf-py) are vendored at the llama.cpp pin; strata-vision is Strata's own reader since
 0.2.16 (third_party/strata-llama only feeds its test oracles). This test reads the release scripts, Docker files, CI workflows and setup.py and fails when one of them fetches llama.cpp again or requires a checkout.
-The overrides (STRATA_GGML_DIR, LLAMA, GG, --llama, STRATA_GGUF_PY) stay for two releases and are allowed: they only POINT at a checkout.
+The two-release overrides (STRATA_GGML_DIR, LLAMA, GG, --llama, STRATA_GGUF_PY) are gone; the only way to point a build at a llama.cpp checkout is the test oracle option -DSTRATA_ORACLE_GGML_DIR (tests only).
 
     python -m unittest tools.test_no_llama_download -v
 """
@@ -35,24 +35,23 @@ class NoLlamaDownload(unittest.TestCase):
     def test_setup_has_no_llama_cpp_zip_and_the_vendored_trees_are_the_defaults(self):
         import setup
         self.assertFalse(hasattr(setup, "LLAMA_CPP_ZIP"))
-        self.assertIsNone(setup.get_llama_cpp() if not setup.os.environ.get("STRATA_GGML_DIR") else None)
-        self.assertEqual(setup.VENDORED_LLAMA, ROOT.parent / "engine" / "third_party" / "strata-llama")
+        self.assertIsNone(setup.get_llama_cpp())
+        self.assertFalse(hasattr(setup, "VENDORED_LLAMA"))    # engine/third_party/strata-llama was deleted
         self.assertFalse(hasattr(setup, "vision_llama"))     # 0.2.16: no reader build points at a llama.cpp tree
-        self.assertEqual(setup.ggml_defs(None), [])
+        self.assertFalse(hasattr(setup, "ggml_defs"))
         for part in ("third_party/strata-ggml",):
             self.assertIn(part, setup.ENGINE_SOURCES)
         self.assertNotIn("third_party/strata-llama", setup.VISION_SOURCES)
         self.assertIn("tools/vision", setup.VISION_SOURCES)
         self.assertIn("third_party/stb", setup.VISION_SOURCES)
 
-    def test_tools_vision_takes_the_vendored_tree_by_default(self):
+    def test_tools_vision_has_no_llama_cpp_tree_in_the_repository(self):
+        """The picture reader's two oracle programs need an external llama.cpp checkout (-DLLAMA_DIR=...); none is vendored."""
         cm = (ROOT / "tools" / "vision" / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn('set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../engine/third_party/strata-llama"', cm)
-        tree = ROOT.parent / "engine" / "third_party" / "strata-llama"
-        for rel in ("CMakeLists.txt", "src/llama.cpp", "tools/mtmd/mtmd.cpp", "tools/mtmd/models/qwen3vl.cpp", "ggml/CMakeLists.txt", "ggml/src/ggml-backend-reg.cpp",
-                    "ggml/src/ggml-cuda/ggml-cuda.cu", "ggml/src/ggml-sycl/ggml-sycl.cpp", "ggml/src/ggml-metal/ggml-metal.cpp", "ggml/src/ggml-hip/CMakeLists.txt",
-                    "vendor/miniaudio/miniaudio.h", "vendor/stb/stb_image.h", "LICENSE"):
-            self.assertTrue((tree / rel).is_file(), rel)
+        self.assertNotIn("strata-llama", cm)
+        self.assertIn("STRATA_VISION_ORACLES", cm)
+        self.assertFalse((ROOT.parent / "engine" / "third_party" / "strata-llama").exists())
+        self.assertFalse((ROOT / "tools" / "vision" / "gguf_meta.h").exists())
 
     def test_the_nvfp4_tools_take_the_vendored_converter(self):
         """The NVFP4-local tools import torch and transformers (not on the test boxes), so only the wiring is checked: they compile, name no downloaded tree and

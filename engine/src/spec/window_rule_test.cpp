@@ -103,6 +103,19 @@ int main() {
         check(!mtp_q_applies(true, false, false, false, false, 4), "greedy / mode off: no q");
         check(!mtp_q_applies(false, false, true, false, false, 4), "no MTP: no q");
     }
+    {   // 4. Shadow-only DFlash2 lookup skip (STRATA_DF2_SHADOW_SKIP): preserves raw suffix (source==1) veto on edit_w64
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 24, 12, 1), "shadow skip: raw suffix source=1 does not skip");
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 24, 12, 2), "shadow skip: source=2 does not skip");
+        check(skip_draft_for_shadow_lookup(true, 0, 8, 24, 8, 3), "shadow skip: json shadow source=3 match=8 skips");
+        check(skip_draft_for_shadow_lookup(true, 0, 8, 24, 16, 4), "shadow skip: diff shadow source=4 match=16 skips");
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 24, 7, 3), "shadow skip: match=7 below threshold does not skip");
+        check(!skip_draft_for_shadow_lookup(true, 0, 8, 0, 12, 3), "shadow skip: lookup_k=0 does not skip");
+        check(!skip_draft_for_shadow_lookup(true, 0, 0, 24, 12, 3), "shadow skip: threshold 0 disables shadow skip");
+        check(!skip_draft_for_shadow_lookup(false, 0, 8, 24, 12, 4), "shadow skip: df2_active=false does not skip");
+        check(skip_draft_for_shadow_lookup(true, 8, 0, 24, 8, 1), "shadow skip: explicit global=8 still skips source=1");
+        check(skip_draft_for_shadow_lookup(true, 0, -8, 24, 8, 3), "shadow skip: negative -8 skips json source=3");
+        check(!skip_draft_for_shadow_lookup(true, 0, -8, 24, 16, 4), "shadow skip: negative -8 does not skip diff source=4");
+    }
     std::printf("%s\n", g_fail == 0 ? "window_rule_test: ok" : "window_rule_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }

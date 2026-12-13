@@ -57,11 +57,26 @@ inline bool ple_batch_resolve(const char* env, int cudart_version, bool hip, int
     return ple_batch_default(cudart_version, hip, major, minor);
 }
 
+/// STRATA_DF_PLE (windowed PLE post-ops + history snapshot on verify layer 1) when unset on sm_120:
+/// safe on CUDA 13.0+ (excludes CUDA 12.8's native_ple_postops compiler bug and non-CUDA/HIP builds).
+inline bool df_ple_default(int cudart_version, bool hip, int major, int minor) {
+    return !hip && cudart_version >= 13000 && is_sm120(major, minor);
+}
+
 /// the default of a bitwise switch of the set: on for a 12.0 card unless STRATA_SM120_PERF=0
 inline bool sm120_default(int major, int minor) { return is_sm120(major, minor) && sm120_series(); }
 
 /// the device is a GB10 (NVIDIA DGX Spark, compute capability 12.1, or emulates one)
 inline bool is_sm121(int major, int minor) { return cc_major_of(major) == 12 && cc_minor_of(minor) == 1; }
+
+/// STRATA_SM86_PERF (read once): unset or anything but "0" = on.  The Ampere sm_86 table of nv_defaults.cpp reads the same variable.
+inline bool sm86_series() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_SM86_PERF");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
 
 /// STRATA_SM121_PERF (read once): unset or anything but "0" = on.  The GB10 table of nv_defaults.cpp reads the same variable.
 inline bool sm121_series() {

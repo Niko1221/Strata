@@ -196,9 +196,10 @@ def install_logprobs():
 
     keys = Eng.sampling_keys
 
-    def sampling_keys(sampling):
-        k = top_logprobs(sampling or {})
-        return keys(sampling) + (f" logprobs={k}" if k is not None else "")
+    def sampling_keys(sampling, **kw):
+        s = sampling or {}
+        k = top_logprobs(s)
+        return keys(s, **kw) + (f" logprobs={k}" if k is not None else "")
     Eng.sampling_keys = staticmethod(sampling_keys)
 
     generate = Eng.generate
@@ -328,16 +329,31 @@ def top_logprobs(req: dict):
 def install_two_card_spec():
     """engine_args -> the config's --spec 2 on exactly two Arc B-series cards (strata_control/intel_spec.py), at every start: a
     config written before (by an older setup, or by the launcher) gets what a new setup run would write.  The person's own
-    --spec ("user_args", or a value other than setup's 4) is never touched; one plain line says what changed."""
+    --spec ("user_args", or a value other than setup's 4) is never touched; one plain line says what changed.
+    Also wraps layer_split_of so --expert-parallel-device (#3273) does not trigger an automatic --layer-split."""
     from strata_control import intel_spec
+    base_split = getattr(S, "_strata_base_layer_split_of", S.layer_split_of)
+    S._strata_base_layer_split_of = base_split
+
+    def layer_split_of(cfg):
+        if "--expert-parallel-device" in (cfg.get("args") or ()) or "--expert-parallel-device" in (cfg.get("user_args") or ()):
+            return False
+        return base_split(cfg)
+
+    S.layer_split_of = layer_split_of
     original = S.engine_args
 
     def engine_args(cfg, exe=None, *, announce=True):      # the base signature (serve/server.py engine_args): start calls it with exe, the budget check with announce=False
         args = original(cfg, exe, announce=announce)
         try:
-            if cfg.get("backend") == "sycl" and S.layer_split_of(cfg):
+            if cfg.get("backend") == "sycl":
                 sysfs = intel_spec.sysfs_cards()
-                cards = [sysfs[i] for i in S.gpu_list(cfg) if isinstance(i, int) and 0 <= i < len(sysfs)]
+                if S.layer_split_of(cfg):
+                    cards = [sysfs[i] for i in S.gpu_list(cfg) if isinstance(i, int) and 0 <= i < len(sysfs)]
+                else:                                               # one card: the config's index, else the first
+                    g = cfg.get("gpu")
+                    i = g if isinstance(g, int) and not isinstance(g, bool) else 0
+                    cards = [sysfs[i]] if 0 <= i < len(sysfs) else []
                 new, note = intel_spec.plan(args, cfg.get("user_args"), cards, mtp_off=cfg.get("mtp") is False)
                 if note:
                     if announce:                                   # (announce=False builds the arguments without any line)

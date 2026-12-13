@@ -18,6 +18,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/core/sm120_series.hpp"
 
 #include <cuda_runtime.h>
@@ -159,6 +160,61 @@ void ple(cudaStream_t s) {
     }
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+// Independent slots and interleaved proposals of the same slot, including the self-commit/no-snapshot case.
+void ple_slots(cudaStream_t s) {
+    constexpr int N = k::NG_N_EMBD, D = k::NG_HC_DIM, HS = k::NG_HIST * D;
+    std::mt19937 rng(213);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> nk(D), nq(D), nc(D);
+    for (auto* v : {&nk, &nq, &nc}) for (auto& x : *v) x = 1.f + 0.1f * nd(rng);
+    std::vector<uint16_t> conv((size_t) 4 * D);
+    for (auto& x : conv) x = k::f16_from_f32(0.3f * nd(rng));
+    k::PleWeights w{};
+    w.norm_key = upload(nk); w.norm_query = upload(nq); w.norm_conv = upload(nc); w.conv1d_f16 = upload(conv);
+    for (int n : {1, 8, 12, 16}) if (n <= k::kWindowMaxT) for (int mode : {0, 1, 2}) {
+        // mode 0: each row its own slot; mode 1: interleaved repeats; mode 2: repeats without snapshots.
+        const int slots = mode == 0 ? n : 3;
+        std::vector<float> key((size_t) n * D), hid((size_t) n * D), val((size_t) n * N), hist((size_t) slots * HS);
+        for (auto* v : {&key, &hid, &val, &hist}) for (auto& x : *v) x = nd(rng);
+        float *key0 = upload(key), *hid0 = upload(hid), *val0 = upload(val), *ha = upload(hist);
+        float *key1 = upload(key), *hid1 = upload(hid), *val1 = upload(val), *hb = upload(hist);
+        float *sa = dalloc<float>((size_t) n * HS), *sb = dalloc<float>((size_t) n * HS);
+        float *q = dalloc<float>(D), *norm = dalloc<float>(D), *gate0 = dalloc<float>(4);
+        float *gd = dalloc<float>(D), *cv = dalloc<float>(D);
+        float *qn = dalloc<float>((size_t) n * D), *gated = dalloc<float>((size_t) n * D);
+        float *gate = dalloc<float>((size_t) n * 4);
+        std::vector<float*> histories(n);
+        for (int t = 0; t < n; ++t) {
+            const int slot = mode == 0 ? t : t % slots;
+            histories[t] = hb + (size_t) slot * HS;
+            k::NativePlePostopsBuffers b{q, norm, gate0, gd, norm, cv, hid0 + (size_t) t * D};
+            float* h = ha + (size_t) slot * HS;
+            k::native_ple_postops(key0 + (size_t) t * D, hid0 + (size_t) t * D, val0 + (size_t) t * N, h, w, b, s);
+            k::ple_history_advance(h, norm, s);
+            if (mode != 2) ck(cudaMemcpyAsync(sa + (size_t) t * HS, h, (size_t) HS * 4, cudaMemcpyDeviceToDevice, s), "slot snap");
+        }
+        k::native_ple_postops_slot_batch(key1, hid1, val1, histories.data(), w, qn, gated, gate, n, mode == 2 ? nullptr : sb, s);
+        ck(cudaStreamSynchronize(s), "slot ple");
+        auto bits_equal = [](const std::vector<float>& a, const std::vector<float>& b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        char what[128];
+        std::snprintf(what, sizeof what, "slot PLE T=%d mode=%d results", n, mode);
+        report(what, bits_equal(read(hid0, hid.size()), read(hid1, hid.size())));
+        std::snprintf(what, sizeof what, "slot PLE T=%d mode=%d histories", n, mode);
+        report(what, bits_equal(read(ha, hist.size()), read(hb, hist.size())));
+        if (mode != 2) {
+            std::snprintf(what, sizeof what, "slot PLE T=%d mode=%d snapshots", n, mode);
+            report(what, bits_equal(read(sa, (size_t) n * HS), read(sb, (size_t) n * HS)));
+        }
+        for (float* p : {key0,hid0,val0,ha,key1,hid1,val1,hb,sa,sb,q,norm,gate0,gd,cv,qn,gated,gate}) cudaFree(p);
+    }
+    for (const void* p : {static_cast<const void*>(w.norm_key), static_cast<const void*>(w.norm_query),
+                          static_cast<const void*>(w.norm_conv), static_cast<const void*>(w.conv1d_f16)}) cudaFree(const_cast<void*>(p));
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -178,8 +234,12 @@ int main() {
     constexpr int kRt = 0;      // a HIP build has no CUDA toolkit version: the engine passes 0 and hip = true
     constexpr bool kHip = true;
 #endif
-    if (strata::ple_batch_resolve(std::getenv("STRATA_PLE_BATCH"), kRt, kHip, prop.major, prop.minor))
+    if (strata::ple_batch_resolve(std::getenv("STRATA_PLE_BATCH"), kRt, kHip, prop.major, prop.minor)) {
         ple(s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        ple_slots(s);
+#endif
+    }
     else
         std::printf("SKIP native_ple_postops_batch_snap: built with CUDA 12.8 for RTX 50: the batched PLE post-ops are switched off in this build "
                     "(STRATA_PLE_BATCH=1 runs the step anyway)\n");
