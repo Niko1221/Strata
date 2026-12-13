@@ -96,6 +96,7 @@ export interface AppState {
   theme: 'dark' | 'light' | 'system';
   contrast: 'standard' | 'increased';
   rail: boolean;
+  dockSidebar: boolean;
   /** Distraction-free reading: chrome recedes, the transcript narrows. */
   focus: boolean;
   /** Conversation prose size in px, 10–22. Does not touch the UI chrome. */
@@ -199,6 +200,7 @@ export interface Prefs {
   theme: 'dark' | 'light' | 'system';
   contrast: 'standard' | 'increased';
   rail: boolean;
+  dockSidebar: boolean;
   focus: boolean;
   contentFontSize: number;
   density: 'comfortable' | 'compact';
@@ -260,6 +262,7 @@ const PREFS_DEFAULTS: Prefs = {
   theme: 'system',
   contrast: 'standard',
   rail: false,
+  dockSidebar: false,
   focus: false,
   contentFontSize: DEFAULT_CONTENT_FS,
   density: 'comfortable',
@@ -335,6 +338,7 @@ function loadPrefs(): Prefs {
       return {
         ...PREFS_DEFAULTS,
         ...parsed,
+        dockSidebar: parsed.dockSidebar === true,
         language: validLanguage(parsed.language) ? parsed.language : 'en',
         fontFamily: typeof parsed.fontFamily === 'string' ? parsed.fontFamily.slice(0,128).replace(/[\x00-\x1f]/g,'') : '',
         ...savedSizes(parsed, CONTENT_FS_MIN, CONTENT_FS_MAX),
@@ -388,6 +392,7 @@ let state: AppState = {
   theme: prefs.theme,
   contrast: prefs.contrast,
   rail: prefs.rail,
+  dockSidebar: prefs.dockSidebar,
   focus: prefs.focus,
   contentFontSize: prefs.contentFontSize,
   density: prefs.density,
@@ -642,6 +647,7 @@ function savePrefs() {
     theme: state.theme,
     contrast: state.contrast,
     rail: state.rail,
+    dockSidebar: state.dockSidebar,
     focus: state.focus,
     contentFontSize: state.contentFontSize,
     density: state.density,
@@ -677,6 +683,11 @@ export function setTheme(theme: 'dark' | 'light' | 'system') {
 
 export function toggleRail() {
   set({ rail: !state.rail });
+  savePrefs();
+}
+
+export function setDockSidebar(value: boolean) {
+  set({ dockSidebar: value });
   savePrefs();
 }
 /** A language whose strings are already here switches at once; the first use of another one waits for its file (a moment), then switches everything together. The last pick wins. */
@@ -733,6 +744,7 @@ export function resetAppearance() {
     contentFontSize: PREFS_DEFAULTS.contentFontSize,
     density: PREFS_DEFAULTS.density,
     replyWidth: PREFS_DEFAULTS.replyWidth,
+    dockSidebar: PREFS_DEFAULTS.dockSidebar,
     motion: PREFS_DEFAULTS.motion,
     transparency: (() => { try { localStorage.removeItem(TRANSPARENCY_CHOSEN_KEY); } catch { /* nothing saved */ } return linuxTransparency(PREFS_DEFAULTS.transparency); })(),
     uiScale: PREFS_DEFAULTS.uiScale,

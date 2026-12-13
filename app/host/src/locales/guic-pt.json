@@ -120,5 +120,7 @@
   "guic119": "Salvar captura",
   "guic120": "Crie uma nova habilidade ou adicione uma pasta contendo SKILL.md.",
   "guic121": "Clique em um atalho e pressione as teclas desejadas. As alterações são salvas neste dispositivo. Escape cancela a gravação.",
-  "guic122": "Arquivos locais"
+  "guic122": "Arquivos locais",
+  "dockSidebarNarrow": "Acoplar a barra lateral em janelas estreitas",
+  "dockSidebarNarrowHint": "Mantém a lista de chats ao lado da conversa quando o espaço permitir."
 }

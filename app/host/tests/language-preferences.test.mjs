@@ -22,3 +22,16 @@ test('saved language applies on the first render; language and installed font pe
 test('invalid saved language falls back to English and font names reject control characters',()=>{
  const app=open({'strata.prefs.v2':JSON.stringify({language:'unknown',fontFamily:'Arial\u0000'})});assert.equal(app.currentLanguage(),'en');assert.equal(app.getState().fontFamily,'Arial');
 });
+
+test('a docked sidebar is a saved appearance preference',()=>{
+ const docked=open({'strata.prefs.v2':JSON.stringify({dockSidebar:true,rail:true})});
+ assert.equal(docked.getState().dockSidebar,true);
+ docked.resetAppearance();
+ assert.equal(docked.getState().dockSidebar,false);
+ assert.equal(docked.getState().rail,true);
+ assert.equal(JSON.parse(docked.data.get('strata.prefs.v2')).dockSidebar,false);
+ const older=open({'strata.prefs.v2':JSON.stringify({rail:true})});
+ assert.equal(older.getState().dockSidebar,false);
+ const invalid=open({'strata.prefs.v2':JSON.stringify({dockSidebar:'true'})});
+ assert.equal(invalid.getState().dockSidebar,false);
+});

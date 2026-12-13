@@ -120,5 +120,7 @@
   "guic119": "Save snapshot",
   "guic120": "Write a new skill or add a folder containing SKILL.md.",
   "guic121": "Click a shortcut, then press your preferred keys. Changes are saved on this device. Escape cancels recording.",
-  "guic122": "Local files"
+  "guic122": "Local files",
+  "dockSidebarNarrow": "Dock sidebar in narrow windows",
+  "dockSidebarNarrowHint": "Keeps the chat list beside the conversation when space allows."
 }

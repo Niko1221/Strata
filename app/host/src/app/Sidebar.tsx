@@ -24,13 +24,13 @@ import { Brand } from '../components/Brand';
 import { SidebarUpdateCard } from '../components/SidebarUpdateCard';
 import { DownloadsDock } from '../components/DownloadsPanel';
 import { addWorkspace, deleteDamagedChat, deleteSession, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore } from '../lib/store';
-export function Sidebar({ containerRef }: {
+export function Sidebar({ containerRef, compact }: {
     containerRef: RefObject<HTMLElement | null>;
+    compact: boolean;
 }) {
     useBindings();
     const location = useLocation();
     const boardNeed = useBoardNeed();
-    const compact = useMedia('(max-width: 1279px)');
     const rail = useStore(s => s.rail);
     const navOpen = useStore(s => s.navOpen);
     const collapsed = compact ? !navOpen : rail;
