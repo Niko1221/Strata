@@ -104,6 +104,7 @@ Dflash2Drafter::~Dflash2Drafter() {
 
 struct Dflash2Drafter::CtxBatch {
     static constexpr int kB = 64;
+    int batch_b = kB;
     int32_t* pos = nullptr;
     float* rt = nullptr;
     uint8_t* xqc = nullptr;
@@ -132,33 +133,38 @@ void Dflash2Drafter::free_ctx_batch() {
 
 bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
     if (ctx_batch_) return true;
-    auto* cb = new CtxBatch();
-    constexpr int B = CtxBatch::kB;
-    auto dev = [&](auto** p, size_t n) {
-        using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
-        return cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess;
-    };
+    const int try_b[2] = { r9700_q4_draft_active() ? 1024 : CtxBatch::kB, CtxBatch::kB };
+    const int n_try = (try_b[0] != try_b[1]) ? 2 : 1;
     const size_t tap_n = taps_.size() * (size_t) N_;
-    bool ok = dev(&cb->pos, B) && dev(&cb->rt, (size_t) B * 128) &&
-              dev(&cb->xqc, (size_t) B * tap_n + 4096) && dev(&cb->xdc, (size_t) B * (tap_n / 32) + 64) &&
-              dev(&cb->fcy, (size_t) B * N_) && dev(&cb->kc, (size_t) B * NKV_ * HD_) &&
-              dev(&cb->vc, (size_t) B * NKV_ * HD_);
-    for (int i = 0; ok && i < 2; ++i) {
-        ok = cudaEventCreateWithFlags(&cb->ev[i], cudaEventDisableTiming) == cudaSuccess;
-        if (ok && log_on_) {
-            ok = cudaHostAlloc((void**) &cb->h_logq[i], (size_t) B * N_, cudaHostAllocDefault) == cudaSuccess &&
-                 cudaHostAlloc((void**) &cb->h_logd[i], (size_t) B * (N_ / 32) * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+    for (int t = 0; t < n_try; ++t) {
+        const int B = try_b[t];
+        auto* cb = new CtxBatch();
+        cb->batch_b = B;
+        auto dev = [&](auto** p, size_t n) {
+            using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
+            return cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess;
+        };
+        bool ok = dev(&cb->pos, B) && dev(&cb->rt, (size_t) B * 128) &&
+                  dev(&cb->xqc, (size_t) B * tap_n + 4096) && dev(&cb->xdc, (size_t) B * (tap_n / 32) + 64) &&
+                  dev(&cb->fcy, (size_t) B * N_) && dev(&cb->kc, (size_t) B * NKV_ * HD_) &&
+                  dev(&cb->vc, (size_t) B * NKV_ * HD_);
+        for (int i = 0; ok && i < 2; ++i) {
+            ok = cudaEventCreateWithFlags(&cb->ev[i], cudaEventDisableTiming) == cudaSuccess;
+            if (ok && log_on_) {
+                ok = cudaHostAlloc((void**) &cb->h_logq[i], (size_t) B * N_, cudaHostAllocDefault) == cudaSuccess &&
+                     cudaHostAlloc((void**) &cb->h_logd[i], (size_t) B * (N_ / 32) * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+            }
         }
-    }
-    if (!ok) {
+        if (ok) {
+            ctx_batch_ = cb;
+            return true;
+        }
         (void) cudaGetLastError();
         ctx_batch_ = cb;
         free_ctx_batch();
-        (void) err;
-        return false;
     }
-    ctx_batch_ = cb;
-    return true;
+    (void) err;
+    return false;
 }
 
 // STRATA_DF2_PROFILE=1 (measurement only): the round runs without its graph and an event follows every stage; the per-stage averages print at exit
@@ -1276,7 +1282,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     bool ok = true;
     if (batch_on && rows > (size_t) kRows && prof_ == nullptr && ensure_ctx_batch(err)) {
         auto* cb = ctx_batch_;
-        constexpr size_t B = (size_t) CtxBatch::kB;
+        const size_t B = (size_t) cb->batch_b;
         try {
             for (size_t r0 = 0; r0 < rows; r0 += B) {
                 const int m = (int) std::min<size_t>(B, rows - r0);
@@ -1415,7 +1421,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     }();
     if (batch_on && n > kRows && prof_ == nullptr && ensure_ctx_batch(err)) {
         auto* cb = ctx_batch_;
-        constexpr int B = CtxBatch::kB;
+        const int B = cb->batch_b;
         h_meta_[18] = epoch_;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
