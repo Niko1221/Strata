@@ -4893,7 +4893,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                              && !loop_on
 #endif
-                             && (strata::kernels::cvec().n_embd == 0) && (tap_rows <= 0);
+                             && (strata::kernels::cvec().n_embd == 0);
         if (hand_in_ == nullptr) {
             if (use_r16) gr_broadcast_r16(m.emb, m.R16, T, m.cs);
             else gr_broadcast(m.emb, m.R, T, m.cs);
@@ -8944,12 +8944,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
                 if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&   // DFlash2: this layer's completed output, mean of the streams
-                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_))   // (a looped core: its final pass)
+                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_)) {   // (a looped core: its final pass)
 #else
-                if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
+                if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0) {   // DFlash2: this layer's completed output, mean of the streams
 #endif
+                    if (use_r16) r16_to_f32(m.R16 + (size_t) tap_t0 * D, m.R + (size_t) tap_t0 * D, tap_rows * D, m.cs);
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
                                                   (int) HC, (int) tap_rows, m.cs);
+                }
 #endif
             }
         }
