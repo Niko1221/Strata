@@ -835,7 +835,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
         const el = textareaRef.current;
         if (!el) return;
         const cap = composerCap(window.innerHeight);
-        if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content')) {
+        if (globalThis.CSS?.supports?.('field-sizing', 'content')) {
             el.style.maxHeight = `${cap}px`;
             return;
         }
@@ -959,10 +959,18 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
             }
         };
         syncClearance();
-        const ro = new ResizeObserver(syncClearance);
+        let lastWidth: number | undefined;
+        const ro = new ResizeObserver(([entry]) => {
+            syncClearance();
+            // An inline preview can rewrap the draft without a window resize.
+            const width = entry.contentRect.width;
+            if (width !== lastWidth && !globalThis.CSS?.supports?.('field-sizing', 'content'))
+                scheduleResize();
+            lastWidth = width;
+        });
         ro.observe(el);
         return () => ro.disconnect();
-    }, []);
+    }, [scheduleResize]);
     return (<div className="composerwrap" ref={wrapRef}>
       <div className="composer">
         <div className="composer__inner">
