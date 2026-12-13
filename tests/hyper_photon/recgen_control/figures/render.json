@@ -1,0 +1,21 @@
+{
+  "python": "3.12.10",
+  "manim": "0.19.0",
+  "manimpango": "0.6.0",
+  "numpy": "2.5.3",
+  "fonts": [
+    "Segoe UI",
+    "Noto Sans JP"
+  ],
+  "width": 3200,
+  "raw_SHA256": "f5b82d4ad4785dfc752c2c145fa75f0a95932be332f7c66e630010c1eaa979df",
+  "script_SHA256": "bfb203ca8e733ac8a9f0e648fb73f016bc42666481a1345cdaaaa63b2e12b8d0",
+  "figures": {
+    "recgen_1_refresh_ja.png": "114c8cb1f351c6299b587d0223d3a628334db001732a0bcb7d30a0977a7df130",
+    "recgen_2_pareto_ja.png": "43e88200834d03478fd4ec4afa752fe1f692a57d78c2be7f3e61d16a64f624c3",
+    "recgen_3_paired_ja.png": "f48947f9801ca033103f1f205ac88d38f0335419b52fb1a8b6d62c94101a8027",
+    "recgen_1_refresh_en.png": "0f7b5ff3bdf1de3c6d918f4cbf178e463230d6768f7585c434d22b902f0903c9",
+    "recgen_2_pareto_en.png": "12697501a80444d2842004c766ac498ff2ff7ecca4e174fea7ed7f789eed3a1b",
+    "recgen_3_paired_en.png": "544bc79ddae031d54f61ead8f23332b99da8e7c334329d6e27d66cb9db4c7dc2"
+  }
+}

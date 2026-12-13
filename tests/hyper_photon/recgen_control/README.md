@@ -2,7 +2,9 @@
 
 The [Japanese report](../RecGenBounds_ja.md) gives the paired results, the
 conditional error bounds and the separate Lean verification. All scripts
-use the Python standard library. Run the commands below in this directory.
+for the checks and statistics use the Python standard library.
+The optional [Manim figures](FIGURES.md) have separate dependencies.
+Run the commands below in this directory.
 The integer checks are deterministic. Timings depend on the machine and load.
 
 ## Reproduce the checks and analysis

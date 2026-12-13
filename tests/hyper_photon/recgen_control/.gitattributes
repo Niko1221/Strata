@@ -1,0 +1,3 @@
+manim_figures.py text eol=lf
+figures/*.json text eol=lf
+figures/*.csv text eol=lf
