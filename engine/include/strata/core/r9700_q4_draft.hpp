@@ -98,17 +98,30 @@ struct R9700LinearDinkelbach {
 
     R9700LinearDinkelbach() { reset(); }
 
-    static constexpr double kPrior[kMaxN + 1] = {
-        // Calibrated to R9700 Phase-2/3 verifier (T1=12.5..T16=20.4ms, T32~26ms) + ~1.0ms DFlash2.
-        13.4, 13.4, 13.4, 13.6, 13.8, 14.2, 14.6, 15.2, 15.8,
-        16.2, 16.6, 17.0, 17.4, 18.0, 18.6, 19.2, 19.8,
-        20.2, 20.6, 21.0, 21.4, 21.8, 22.2, 22.6, 23.0,
-        23.4, 23.8, 24.2, 24.6, 25.0, 25.4, 25.8, 26.2
+    // Calibrated directly to Phase-3 R9700 verifier curves (#1126) + ~1.24 ms DFlash2 draft.
+    static constexpr double kPriorFast[kMaxN + 1] = {
+        13.4, 13.41, 12.90, 13.31, 13.72, 14.32, 14.93, 15.83, 16.73,
+        17.11, 17.49, 17.87, 18.25, 18.85, 19.45, 20.05, 20.65,
+        // T=17..32 runs 2x16 verifier tiling (+~8ms step at T=17, refined online via observe())
+        28.50, 29.00, 29.50, 30.00, 30.50, 31.00, 31.50, 32.00,
+        32.50, 33.00, 33.50, 34.00, 34.50, 35.00, 35.50, 36.00
     };
+    static constexpr double kPriorExact[kMaxN + 1] = {
+        13.9, 13.98, 13.30, 14.22, 15.14, 16.48, 17.82, 19.22, 20.63,
+        21.49, 22.34, 23.20, 24.06, 25.53, 27.00, 28.48, 29.95,
+        // T=17..32 runs 2x16 exact tiling (+~7ms step at T=17, refined online via observe())
+        36.50, 37.50, 38.50, 39.50, 40.50, 41.50, 42.50, 43.50,
+        44.50, 45.50, 46.50, 47.50, 48.50, 49.50, 50.50, 51.50
+    };
+
+    static inline double prior_of(int t) {
+        const int idx = std::clamp(t, 0, kMaxN);
+        return r9700_q4_draft_exact() ? kPriorExact[idx] : kPriorFast[idx];
+    }
 
     void reset() {
         for (int t = 0; t <= kMaxN; ++t) {
-            ms[t] = kPrior[t];
+            ms[t] = prior_of(t);
             obs[t] = 0;
             rank_hit[t] = 0.0;
             rank_obs[t] = 0;
@@ -143,12 +156,12 @@ struct R9700LinearDinkelbach {
         double off_sum = 0.0;
         int off_n = 0;
         for (int u = 1; u <= kMaxN; ++u) {
-            if (obs[u] > 0) { off_sum += (ms[u] - kPrior[u]); ++off_n; }
+            if (obs[u] > 0) { off_sum += (ms[u] - prior_of(u)); ++off_n; }
         }
         const double shift = (off_n > 0) ? (off_sum / (double) off_n) : 0.0;
         for (int u = 1; u <= kMaxN; ++u) {
             if (obs[u] == 0) {
-                ms[u] = std::max(1.0, kPrior[u] + shift);
+                ms[u] = std::max(1.0, prior_of(u) + shift);
             }
             if (u >= 2 && ms[u] < ms[u - 1] + 0.10) {
                 ms[u] = ms[u - 1] + 0.10;
@@ -229,6 +242,16 @@ struct R9700LinearDinkelbach {
                 best_rate = std::max(best_rate, rate);
                 best_T = t;
             }
+        }
+        // For Tree32 widths (T > 16), optionally snap to {20, 24, 28, 32} to cap extra graph captures to 4
+        static const bool ladder_hi = [] {
+            const char* e = std::getenv("STRATA_R9700_Q4_TREE_LADDER");
+            return !(e && e[0] == '0');
+        }();
+        if (ladder_hi && best_T > 16) {
+            int snapped = ((best_T + 3) / 4) * 4;
+            if (snapped > lim) snapped = lim;
+            best_T = snapped;
         }
         return best_T;
     }

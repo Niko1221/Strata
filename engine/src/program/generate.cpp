@@ -9030,7 +9030,7 @@ int main(int argc, char** argv) {
                             o.draft_conf = (ce && ce[0]) ? std::atof(ce) : 0.30;
                         }
                         const int cap = o.draft_cap > 0 ? o.draft_cap
-                            : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", true) && o.spec > 8 ? 16
+                            : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", true) && o.spec > 8 ? (int) strata::kernels::kWindowMaxT
                                : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true) ? 8
                                   : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes)));
                         if (cap > 0 && o.spec > cap) {
@@ -14785,7 +14785,7 @@ int main(int argc, char** argv) {
             if (ubtree_want && !multi_gpu && n_stages == 1 && ple_tree_ok) {
                 if (strata::core::r9700_q4_draft_active() && o.spec > 8) {
                     df2.set_tree16_mode(true, true);
-                    std::fprintf(stderr, "strata serve: R9700 Hybrid Tree16 active (2-block chained Bayes-optimal T<=16 DFlash2 + suffix graft + 0-ULP QSA/GDN)\n");
+                    std::fprintf(stderr, "strata serve: R9700 Hybrid Tree%d active (Bayes-optimal T<=%d DFlash2 + multi-node spine suffix + 0-ULP QSA/GDN)\n", std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT), std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
                 } else {
                     df2.set_tree_mode(true, true);
                     std::fprintf(stderr, "strata serve: R9700 UBTree active (zero-retrain T<=8 Bayes-optimal DFlash2 tree + 0-ULP DFS GDN)\n");
@@ -25739,7 +25739,7 @@ int main(int argc, char** argv) {
             if (r97_trace && req_df2 && produced_n >= 16) {
                 const int64_t tr_rds = std::max<int64_t>(1, rounds - rounds_at_start);
                 std::fprintf(stderr,
-                    "r97_trace: tok=%lld rds=%lld E[C]=%.2f T=%.2f dec_ms=%.1f b1_ms=%.1f(%.2f/rd) b2_ms=%.1f chain1=%lld chain2=%lld d7_hit=%lld b2_acc=%lld sfx_root=%lld sfx_spine=%lld hist=[%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld|%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld]\n",
+                    "r97_trace: tok=%lld rds=%lld E[C]=%.2f T=%.2f dec_ms=%.1f b1_ms=%.1f(%.2f/rd) b2_ms=%.1f chain1=%lld chain2=%lld d7_hit=%lld b2_acc=%lld sfx_root=%lld sfx_spine=%lld d16_hit=%lld hist=[%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld|%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld]\n",
                     (long long) produced_n, (long long) tr_rds,
                     (double) produced_n / (double) tr_rds,
                     1.0 + (double) draft_offered / (double) tr_rds,
@@ -25747,6 +25747,7 @@ int main(int argc, char** argv) {
                     (long long) tr_chain1, (long long) tr_chain2,
                     (long long) tr_b1_d7_hit, (long long) tr_b2_tok_acc,
                     (long long) tr_sfx_root, (long long) tr_sfx_spine,
+                    (long long) (tr_hist[16]+tr_hist[17]+tr_hist[18]+tr_hist[19]+tr_hist[20]+tr_hist[21]+tr_hist[22]+tr_hist[23]+tr_hist[24]+tr_hist[25]+tr_hist[26]+tr_hist[27]+tr_hist[28]+tr_hist[29]+tr_hist[30]+tr_hist[31]),
                     (long long) tr_hist[0], (long long) tr_hist[1], (long long) tr_hist[2], (long long) tr_hist[3],
                     (long long) tr_hist[4], (long long) tr_hist[5], (long long) tr_hist[6], (long long) tr_hist[7],
                     (long long) tr_hist[8], (long long) tr_hist[9], (long long) tr_hist[10], (long long) tr_hist[11],
