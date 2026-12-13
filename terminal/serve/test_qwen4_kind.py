@@ -405,6 +405,23 @@ class StrataServe(unittest.TestCase):
         for flag in F.ALL_LOOP_FLAGS:
             self.assertNotIn(flag, off)
 
+    def test_a_stale_gguf_alias_does_not_replace_the_standalone_model(self):
+        stale = ["--native", "C:/m/main/compact/Compact.GGUF"]
+        for cfg in ({**self.CFG, "args": [*self.CFG["args"], *stale]}, {**self.CFG, "user_args": stale}):
+            with self.subTest(cfg=cfg):
+                args = server.engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=False)
+                self.assertEqual(args[args.index("--model") + 1], self.CFG["args"][1])
+                self.assertNotIn("--native", args)
+                self.assertIn("--ple-gguf", args)
+
+    def test_the_standalone_native_alias_still_accepts_a_strata_file(self):
+        native = ["--native", "C:/m/Qwen4-35B-A3B-Compact.strata"]
+        for args in (native, [*self.CFG["args"], *native]):
+            with self.subTest(args=args):
+                cfg = {**self.CFG, "args": args}
+                out = server.engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=False)
+                self.assertEqual(out[out.index("--native") + 1], native[1])
+
     def test_the_sidecar_key_becomes_mtp_and_spec_two(self):
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d) / F.MTP_FILE

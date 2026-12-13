@@ -597,6 +597,11 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine)]
+    # q4-lite treats --native as another spelling of --model. A GGUF left from the main route must not replace the standalone file.
+    groups = user_args.groups(args)
+    if any(len(group) == 2 and group[0] == "--model" and group[1].lower().endswith(".strata") for group in groups):
+        args = user_args.flat([group for group in groups
+                               if not (len(group) == 2 and group[0] == "--native" and group[1].lower().endswith(".gguf"))])
     if announce:
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
