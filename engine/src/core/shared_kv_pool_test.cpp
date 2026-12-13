@@ -147,6 +147,45 @@ int main() {
               arena.used_pages == 61 && a == 1, "late clone succeeds without releasing the active slot");
     }
 
+    {
+        // A ten-page follower fits the initial budget exactly, then five active
+        // writers grow between PREFILL_YIELD_TOKENS pieces of the same lead.
+        SharedKvPageCore arena;
+        arena.init(64, 64);
+        std::vector<int32_t> main(64, -1), held(64, -1), slot(64, -1), src, dst;
+        std::vector<std::vector<int32_t>> writer(5, std::vector<int32_t>(64, -1));
+        int64_t used[5]{}, m = 0, h = 0, s = 0;
+        std::string why;
+        bool ok = true;
+        for (int b = 0; b < 5; ++b)
+            ok &= arena.prepare_write(writer[b].data(), 64, used[b], 0, (9 + (b == 0)) * 64, why).ok;
+        check(ok && arena.used_pages == 46 &&
+              arena.prepare_write(main.data(), 64, m, 0, 128, why).ok &&
+              arena.prepare_write(held.data(), 64, h, 0, 640, why).ok,
+              "joint first piece leaves six pages");
+        for (int b = 0; b < 5; ++b)
+            ok &= arena.prepare_write(writer[b].data(), 64, used[b], used[b] * 64, 1, why).ok;
+        check(ok && arena.free_pages() == 1 && !arena.prepare_write(main.data(), 64, m, 128, 128, why).ok,
+              "writer growth blocks a yielded tail without reclaim");
+        const SharedKvAdmission lead(8, false);
+        auto fits = [&](int64_t& need) {
+            need = arena.estimate_write_pages(main.data(), 64, 128, 128);
+            return need <= arena.free_pages();
+        };
+        int reclaimed = 0;
+        auto reclaim = [&](int64_t need) {
+            if (need != 2) return false;
+            arena.release_from(held.data(), h, 0);
+            ++reclaimed;
+            return true;
+        };
+        check(lead.before_piece(true, fits, reclaim) && reclaimed == 1 &&
+              lead.before_piece(true, fits, reclaim) && reclaimed == 1 &&
+              arena.prepare_write(main.data(), 64, m, 128, 128, why).ok &&
+              arena.clone_prefix(main.data(), 64, slot.data(), 64, s, 256, src, dst, why) &&
+              arena.used_pages == 59, "reclaim before tail keeps all five writers and the lead clone");
+    }
+
     // 1. Write 25 tokens into slot A (25 % 4 == 1 -> 7 pages: 0..6)
     auto r1 = pool.prepare_write(ptA.data(), 32, actA, 0, 25, err);
     check(r1.ok && r1.dirty_lo == 0 && r1.dirty_hi == 6 && r1.cow_copies.empty(),

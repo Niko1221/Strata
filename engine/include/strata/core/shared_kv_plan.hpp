@@ -294,6 +294,14 @@ struct SharedKvAdmission {
         return !can_sync || tick <= reclaim_after;
     }
 
+    template<class Fits, class Reclaim>
+    bool before_piece(bool co_tried, Fits fits, Reclaim reclaim) const {
+        if (!clone || !co_tried) return true;
+        int64_t need = 0;
+        if (fits(need) || need <= 0) return true;
+        return reclaim(need);
+    }
+
     // Stage-local budget. Segment zero may be only one piece of the lead.
     // Its resident prefix already counts against free pages, but the clone is disjoint.
     template<class Segment>

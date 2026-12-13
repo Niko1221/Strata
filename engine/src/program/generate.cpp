@@ -19663,7 +19663,8 @@ int main(int argc, char** argv) {
                                         bool ignore_in_main, bool allow_evict_main,
                                         bool allow_sync = true,
                                         const std::function<bool(int)>& extra_protect = nullptr,
-                                        uint64_t reclaim_co_after = UINT64_MAX) -> bool {
+                                        uint64_t reclaim_co_after = UINT64_MAX,
+                                        std::string* sync_error = nullptr) -> bool {
             if (!ss.shared_kv || !ss.shared_kv->arena || need_pages <= 0) return true;
             if (shared_kv_min_free_pages() >= need_pages) return true;
             const bool do_sync = allow_sync && !in_conc_prompt_read;
@@ -19682,9 +19683,15 @@ int main(int argc, char** argv) {
             }
             const std::vector<int> order = strata::core::shared_kv_pick_evict_order(cands, prefer_slot);
             if (!order.empty() && do_sync) {
-                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                auto sync = [&](size_t k) {
                     const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                    (void) cudaDeviceSynchronize();
+                    return cudaDeviceSynchronize() == cudaSuccess;
+                };
+                if (sync_error) {
+                    if (!strata::core::co_read_fence(bslot_ss.size(), sync,
+                            [] { return cudaPeekAtLastError() == cudaSuccess; }, *sync_error)) return false;
+                } else {
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) (void) sync(k);
                 }
             }
             for (const int b : order) {
@@ -24852,6 +24859,31 @@ int main(int argc, char** argv) {
                                  std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
                     return true;
                 };
+                // Writers can grow after a joint read, even when the full prompt and clone
+                // originally fit. Recheck on the serving thread before any next piece, never
+                // in the reader thread that runs beside the decode windows.
+                auto prepare_piece = [&](int64_t q, int64_t r, bool ordinary_piece) {
+                    if (!ss.shared_kv || !ss.shared_kv->arena) return true;
+                    auto reclaim = [&](int64_t need) {
+                        const int preferred = admit_slot >= 0 && admit_slot != lent_slot ? admit_slot : -1;
+                        std::string sync_error;
+                        (void) evict_idle_shared_kv(need, lent_slot, preferred, /*ignore_in_main=*/true,
+                                                   /*allow_evict_main=*/false, true, nullptr, reclaim_co_after,
+                                                   clone_admission && co_tried ? &sync_error : nullptr);
+                        if (sync_error.empty()) return true;   // actual allocation still decides capacity
+                        batch_fatal = true;
+                        e = sync_error;
+                        return false;
+                    };
+                    if (!ordinary_piece || (clone_admission && co_tried)) {
+                        return admission.before_piece(co_tried, [&](int64_t& need) {
+                            return shared_kv_main_fits(q, r - q, need);
+                        }, reclaim);
+                    }
+                    const int64_t ps = ss.shared_kv->arena->page_size;
+                    const int64_t need = (r - q + ps - 1) / ps + 1;
+                    return shared_kv_min_free_pages() >= need || reclaim(need);
+                };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
@@ -25320,7 +25352,7 @@ int main(int argc, char** argv) {
                         int64_t q = a0;
                         while (q < b0) {
                             const int64_t r = pyr::piece_end(q, b0, py_piece);
-                            if (!run(q, r)) return false;
+                            if (!prepare_piece(q, r, false) || !run(q, r)) return false;
                             ++py_pieces;
                             q = r;
                             if (q >= b0) break;
@@ -25459,7 +25491,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 int64_t piece = piece_now();
-                if (piece <= 0) return run(a0, b0);
+                if (piece <= 0) return prepare_piece(a0, b0, false) && run(a0, b0);
                 const bool itl_on = itl_eligible && !pr_on && !planned;
                 int64_t itl_pieces = 0, itl_min_seen = 0;
                 auto piece_for = [&]() -> int64_t {
@@ -25468,15 +25500,7 @@ int main(int argc, char** argv) {
                 for (int64_t q = a0; q < b0;) {
                     const int64_t pc = piece_for();
                     const int64_t r = std::min(b0, q + pc);
-                    if (ss.shared_kv && ss.shared_kv->arena) {
-                        const int64_t ps = ss.shared_kv->arena->page_size;
-                        const int64_t chunk_need = (r - q + ps - 1) / ps + 1;
-                        if (shared_kv_min_free_pages() < chunk_need) {
-                            const int pref_evict = (admit_slot >= 0 && admit_slot != lent_slot) ? admit_slot : -1;
-                            (void) evict_idle_shared_kv(chunk_need, lent_slot, pref_evict, /*ignore_in_main=*/true,
-                                                        /*allow_evict_main=*/false, true, nullptr, reclaim_co_after);
-                        }
-                    }
+                    if (!prepare_piece(q, r, true)) return false;
                     const auto tq = Clock::now();
                     if (!run_conc(q, r)) return false;
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
@@ -27929,9 +27953,15 @@ int main(int argc, char** argv) {
                 if (cont) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
                 if (cont && clone_admission) {
                     const int64_t ps = ss.shared_kv->arena->page_size;
+                    std::string sync_error;
                     (void) evict_idle_shared_kv(((int64_t) live.size() + ps - 1) / ps, admit_slot, -1,
                                                 /*ignore_in_main=*/false, /*allow_evict_main=*/false,
-                                                true, nullptr, reclaim_co_after);
+                                                true, nullptr, reclaim_co_after, &sync_error);
+                    if (!sync_error.empty()) {
+                        std::printf("ERR %s\n", sync_error.c_str());
+                        std::fflush(stdout);
+                        return 1;
+                    }
                 }
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
