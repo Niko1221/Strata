@@ -578,7 +578,8 @@ bool fuse_convab_on() {
 #endif
 }
 
-// 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
+// STRATA_FUSE_HITS: fold moe_hit_add into the native combine. HIP keeps its gfx12 default;
+// CUDA remains OFF unless explicitly opted in (the CUDA path is experimental and parity-tested separately).
 bool fuse_hits_on() {
 #if defined(STRATA_USE_HIP)
     static const int env = [] { const char* v = std::getenv("STRATA_FUSE_HITS"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
@@ -592,7 +593,8 @@ bool fuse_hits_on() {
     }
     return per_dev[dev] == 2;
 #else
-    return false;
+    static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_HITS"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
 #endif
 }
 
