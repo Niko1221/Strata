@@ -5,6 +5,7 @@
 #include "q4_arch_switches.hpp"
 #include "q4_gdn_tc.hpp"
 #include "q4_bw.hpp"
+#include "q4_r9700.hpp"
 #include "q4_halo.hpp"
 #include "q4_gdn_halo.cuh"
 
@@ -134,8 +135,8 @@ void gates(const GdnShape& s, const GdnWeights& w, const float* a, const float* 
 __global__ void set_keep_kernel(int32_t* keep, int n) { keep[0] = n; }
 void set_keep(GdnScratch& sc, int n, cudaStream_t st) { set_keep_kernel<<<1, 1, 0, st>>>(sc.keep, n); }   // no host copy: nothing synchronises the stream
 
-#if !defined(STRATA_USE_HIP)
-// Blackwell 16-way single-warp split-CTA GDN recurrence (h_v * 16 = 512 CTAs saturating all 170-188 SMs vs stock's 32 CTAs).
+#if !defined(STRATA_HIP_GFX906)
+// 16-way single-warp split-CTA GDN recurrence (h_v * 16 = 512 CTAs, 0-ULP bitwise exact on CUDA & RDNA4 wave32).
 // Single-warp (32 threads = 8 cols x 4 row-groups) eliminates all __syncthreads() and uses exact warp-shuffle reductions.
 // Each column's arithmetic is 100% bitwise identical to fused_gdn_step_norm / gdn_step_norm_multi.
 constexpr int kBwGdnRg = 4;
@@ -288,7 +289,12 @@ k_bw_gdn_out_norm(const float* __restrict__ z, const float* __restrict__ gamma,
 
 inline bool bw_gdn_split_active() {
     int dev = 0;
-    return cudaGetDevice(&dev) == cudaSuccess && bw::gdn_split_on(dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+#if defined(STRATA_USE_HIP)
+    return r9700::gdn_split_on(dev);
+#else
+    return bw::gdn_split_on(dev);
+#endif
 }
 
 // =====================================================================================================================
@@ -655,7 +661,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
     if (N == 1) {   // decode: the fused Flash-Next kernels (or Blackwell 8-way split-CTA 256-CTA recurrence)
         K::fused_gdn_conv_l2(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps, stream);
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_HIP_GFX906)
         if (bw_gdn_split_active()) {
             k_bw_gdn_step_split<true, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
                 st.S, sc.h, C, sc.gate, sc.beta, y, s.hk, s.hv, 1, nullptr);
@@ -709,7 +715,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     static const bool single_tail = strata::core::q4_arch_flag("STRATA_Q4_M_NORM_FUSE");
     for (int t0 = T64; t0 < N; t0 += kGdnVerifyMax) {
         const int n = std::min(kGdnVerifyMax, N - t0);
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_HIP_GFX906)
         if (bw_gdn_split_active()) {
             k_bw_gdn_step_split<true, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
                 st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv,
@@ -804,7 +810,7 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
         conv_l2_kernel<<<dim3(static_cast<unsigned>(N), static_cast<unsigned>(C / S)), S, 0, stream>>>(
             st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps);                                 // history NOT written
     }
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_HIP_GFX906)
     if (bw_gdn_split_active()) {
         k_bw_gdn_step_split<true, false><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, y, s.hk, s.hv, N, nullptr);
@@ -840,7 +846,7 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     } else {
         k_bw_gdn_conv_commit_lin<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, vb.qkv, C, keep_dev);
     }
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_HIP_GFX906)
     if (bw_gdn_split_active()) {
         k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, nullptr, s.hk, s.hv, n, keep_dev);
@@ -870,7 +876,7 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     }
     set_keep(sc, n_keep, stream);
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
-#if !defined(STRATA_USE_HIP)
+#if !defined(STRATA_HIP_GFX906)
     if (bw_gdn_split_active()) {
         k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, nullptr, s.hk, s.hv, vb.n, sc.keep);
@@ -890,10 +896,10 @@ bool gdn_verify_tree(const GdnShape& s, const GdnWeights& w, const GdnState& st,
                      const float* qkv, const float* z, const float* a, const float* b, int N,
                      const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load,
                      float* y, cudaStream_t stream, std::string& err) {
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_GFX906)
     (void)s; (void)w; (void)st; (void)sc; (void)vb; (void)qkv; (void)z; (void)a; (void)b;
     (void)N; (void)d_parent; (void)d_gdn_save; (void)d_gdn_load; (void)y; (void)stream;
-    return fail(err, "gdn_verify_tree: CUDA only");
+    return fail(err, "gdn_verify_tree: unsupported on gfx906");
 #else
     if (!shape_ok(s, err)) return false;
     if (N < 1 || N > kGdnVerifyMax) return fail(err, "gdn_verify_tree: N out of range");
@@ -914,9 +920,9 @@ bool gdn_verify_tree(const GdnShape& s, const GdnWeights& w, const GdnState& st,
 
 bool gdn_commit_tree_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb,
                          int n, const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t stream, std::string& err) {
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_GFX906)
     (void)s; (void)w; (void)st; (void)sc; (void)vb; (void)n; (void)d_win_slots; (void)keep_dev; (void)stream;
-    return fail(err, "gdn_commit_tree_dev: CUDA only");
+    return fail(err, "gdn_commit_tree_dev: unsupported on gfx906");
 #else
     if (!shape_ok(s, err)) return false;
     if (n < 1 || n > kGdnVerifyMax) return fail(err, "gdn_commit_tree_dev: n out of range");

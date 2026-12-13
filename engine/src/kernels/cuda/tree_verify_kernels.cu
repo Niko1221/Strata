@@ -391,12 +391,13 @@ constexpr int kTreeDfsCols = 8;
 constexpr int kTreeDfsRG = 4;
 constexpr int kTreeDfsRPG = S / kTreeDfsRG;  // 32
 
+template <int kMaxStack>
 __global__ void __launch_bounds__(32) gdn_tree_dfs_split8_kernel(
     const float* state_, const float* hbuf_, int C,
     const float* gate_, const float* beta_, float* y_raw_,
     int h_k, int h_v, int T, const int32_t* d_dfs_ops_) {
     __shared__ __align__(16) float sk[S], sq[S];
-    __shared__ float s_stack[2][kTreeDfsRPG][32];
+    __shared__ float s_stack[kMaxStack][kTreeDfsRPG][32];
 
     const int head = (int) blockIdx.x;
     const int c0 = (int) blockIdx.y * kTreeDfsCols;
@@ -532,7 +533,7 @@ __global__ void __launch_bounds__(32) qsa_tree_append_ancestors_kernel(
     const int32_t w_hist = st_in[kStepWidth];
     const uint32_t inc = d_anc_mask[u] | (1u << u);
 
-    if (lane < kTreeMaxT && ((inc >> lane) & 1u)) {
+    if (lane < (int) gridDim.x && ((inc >> lane) & 1u)) {
         const int ord = __popc(inc & ((1u << lane) - 1u));
         const int dst = w_hist + ord;
         if (dst < (int) cap) sel[(size_t) u * cap + dst] = pos0 + lane;
@@ -878,7 +879,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
                       const uint32_t* d_anc_mask, void* stream, void* xq_q8_1,
                       const int32_t* d_dfs_ops) {
     (void) d_anc_mask;
-    if (T < 1 || T > kTreeMaxT) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 8]");
+    if (T < 1 || T > 16) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 16]");
     if (d_dfs_ops == nullptr) throw std::invalid_argument("gdn_tree_wy_norm: d_dfs_ops required");
     (void) d_parent;
 #if !defined(__HIPCC__)
@@ -890,7 +891,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
         int maj = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             strata::cc_major_of(maj) >= 8) {
-            (void) cudaFuncSetAttribute(gdn_tree_dfs_split8_kernel,
+            (void) cudaFuncSetAttribute(gdn_tree_dfs_split8_kernel<2>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 65);
             (void) cudaGetLastError();
         }
@@ -899,8 +900,13 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
 #endif
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const dim3 dfs_grid((unsigned) h_v, (unsigned) (S / kTreeDfsCols));
-    launch_pdl(gdn_tree_dfs_split8_kernel, dfs_grid, dim3(32), 0, cs,
-               state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    if (T <= kTreeMaxT) {
+        launch_pdl(gdn_tree_dfs_split8_kernel<2>, dfs_grid, dim3(32), 0, cs,
+                   state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    } else {
+        launch_pdl(gdn_tree_dfs_split8_kernel<3>, dfs_grid, dim3(32), 0, cs,
+                   state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    }
     const dim3 norm_grid((unsigned) h_v, (unsigned) T);
     if (xq_q8_1 != nullptr) {
         launch_pdl(gdn_tree_out_norm_kernel<true>, norm_grid, dim3(S), 0, cs,
@@ -914,7 +920,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
 
 void qsa_tree_append_ancestors(int32_t* sel, const int32_t* step_in, int32_t* step_attn,
                                const uint32_t* d_anc_mask, int T, int64_t cap, void* stream) {
-    if (T < 1 || T > kTreeMaxT) throw std::invalid_argument("qsa_tree_append_ancestors: T out of range [1, 8]");
+    if (T < 1 || T > 16) throw std::invalid_argument("qsa_tree_append_ancestors: T out of range [1, 16]");
     qsa_tree_append_ancestors_kernel<<<(unsigned) T, 32, 0, (cudaStream_t) stream>>>(
         sel, step_in, step_attn, d_anc_mask, cap);
     check("qsa_tree_append_ancestors");

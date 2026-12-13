@@ -386,6 +386,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     if (const char* np = std::getenv("STRATA_Q4_NO_PACKED")) if (np[0] == '1') return true;   // test switch: no packed copies (the file-form kernels run)
+    if (r9700::enabled(device_) && !r9700::pack_s8_on(device_)) return true;   // STRATA_R9700_Q4: keep 1.44 GiB free for 100% resident experts at 32K-128K + wire WMMA
     std::vector<DevMat*> mats;
     auto add = [&](DevMat& m) { if (m.p && !m.qp && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
     add(head);
@@ -423,6 +424,10 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
 }
 
 bool GpuModel::build_bw_vhead(uint64_t keep_free, std::string& err) {
+    if (r9700::vhead_on(device_) && has_data(head) && head.code == 8) {
+        if (!r9700::vhead_forced(device_) && experts_host > 0) return true;
+        return gpu::r9700_vhead_build(vhead_bp, head.p, head.qp, head.ep, head.rows, head.cols, keep_free, device_, err);
+    }
     if (!bw::vhead_on(device_) || !has_data(head) || head.code != 8) return true;
     // Never steal 242 MiB from MoE experts when any expert overflowed to host (5070 Ti / 5080 / 5090 high-ctx or C64) unless explicitly forced
     if (!bw::vhead_forced(device_) && experts_host > 0) return true;
@@ -488,7 +493,11 @@ bool GpuModel::load_ple_hot_seed(const Q4File& f, std::string& err) {
 }
 
 void GpuModel::release() {
+#if defined(STRATA_USE_HIP)
+    gpu::r9700_vhead_release(vhead_bp);
+#else
     gpu::bw_vhead_release(vhead_bp);
+#endif
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;
