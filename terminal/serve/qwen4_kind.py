@@ -64,15 +64,18 @@ def parse_features(text: str) -> dict:
     return {}
 
 
-def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) -> dict | None:
-    """What the standalone engine says it can do: `exe --features` (no model, no card).  None when it cannot be asked: an engine older than the question exits 2 (unknown option) and a failure
-    of any kind is the same answer, so the caller starts without the feature and never refuses a load.  Asked once per program file."""
+def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0, *, extra_args: tuple[str, ...] = ()) -> dict | None:
+    """What the standalone engine says it can do: `exe --features` (no model, no card).
+
+    Extra arguments ask the same parser whether it accepts an option before starting Serve.
+    An unavailable or incompatible engine returns None. Results are cached per program and argument tuple.
+    """
     import subprocess
     if not exe or not Path(str(exe)).is_file():
         return None
     try:
         st = Path(str(exe)).stat()
-        key = (str(exe), st.st_mtime_ns, st.st_size)
+        key = (str(exe), st.st_mtime_ns, st.st_size, extra_args)
     except OSError:
         return None
     if key in _FEATURES:
@@ -84,7 +87,7 @@ def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) ->
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
     try:
-        done = subprocess.run([str(exe), "--features"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        done = subprocess.run([str(exe), *extra_args, "--features"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         found = parse_features(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         found = None
@@ -607,11 +610,16 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend"), **_route(renv)) and engine_reads_pictures(exe, cfg))
     if wants_pictures and not pictures_ok and announce:
         print(f"[strata] {NO_IMAGES_NOTE}", flush=True)                 # the model loads and answers text: one line, never a refused start
-    df2_cap = engine_reads_dflash2(exe, cfg) if str(cfg.get("backend") or "cuda").lower() in ("cuda", "sycl") else False
+    backend = str(cfg.get("backend") or "cuda").lower()
+    df2_cap = engine_reads_dflash2(exe, cfg) if backend in ("cuda", "sycl") else False
+    kv_init_cells_ready = backend == "cuda" or (
+        backend == "hip" and "--kv-init-cells" in args
+        and features(exe, cfg, extra_args=("--kv-init-cells", "1")) is not None
+    )
     known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
              if k not in qwen4_family.STRATA_SERVE_GATED
              or (k in qwen4_family.PARALLEL_FLAGS and qwen4_family.parallel_offered(build, cfg.get("backend"), **_route(renv)))
-             or (k == "--kv-init-cells" and str(cfg.get("backend") or "cuda").lower() == "cuda")
+             or (k == "--kv-init-cells" and kv_init_cells_ready)
              or (k == "--ram-reserve-mib" and qwen4_family.ram_reserve_flag_ready())
              or (k == qwen4_family.VISION_RESERVE_FLAG and pictures_ok and str(cfg.get("backend") or "cuda").lower() == "cuda" and qwen4_family.engine_has("vision"))      # the person's own value; CUDA only (a Mac never gets it)
              or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
