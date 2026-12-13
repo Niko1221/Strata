@@ -19839,7 +19839,9 @@ int main(int argc, char** argv) {
                         if (gate_ok) {
                             batch_sfx_policy.set_context(q.p);
                             const int t_df2 = 1 + (q.draft_ready ? df2_snapped : std::min(df2_max, (int) strata::core::Dflash2Drafter::kDrafts));
-                            const strata::spec::DraftPolicy::Pick pk = batch_sfx_policy.choose(t_df2, sfx_n, sfx_m);
+                            // Probe only up to a width we can actually observe after row snapping.
+                            const int lookup_k = snap_slot_extra(sfx_n, max_sfx);
+                            const strata::spec::DraftPolicy::Pick pk = batch_sfx_policy.choose(t_df2, lookup_k, sfx_m);
                             if (pk.lookup && pk.t >= 2) {
                                 sfx_pick_extra = snap_slot_extra(std::min(sfx_n, pk.t - 1), max_sfx);
                                 take_sfx = sfx_pick_extra >= 1;

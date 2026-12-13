@@ -138,6 +138,34 @@ int main() {
               "probe: after probing, measured fast wider size is selected on merit");
     }
     {
+        // Batch slots share a window, not a per-slot time. Replay the canonical row sizes.
+        DraftPolicy p(32);
+        p.set_robust(true);
+        int wide = 0, short_lookup = 0;
+        for (int i = 0; i < 100; ++i) {
+            p.set_context(100 + 9 * i);
+            const auto pick = p.choose(4, 15, 40);
+            const int t = !pick.lookup ? 4 : pick.t >= 16 ? 16 : pick.t >= 8 ? 8 : 4;
+            wide += t == 16;
+            short_lookup += pick.lookup && t < 16;
+            p.observe(pick.lookup, t, t > 8 ? 8 : t - 1, pick.lookup ? 40 : 0, 0.0);
+        }
+        check(wide >= 3 && short_lookup >= 80, "batch: untimed wide probes yield to a better short lookup");
+    }
+    {
+        DraftPolicy p(6);
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 3, 0, cost(4));
+        p.observe(true, 6, 5, 40, 3.0 * cost(6));
+        p.observe(true, 6, 5, 40, 0.0);
+        check(p.choose(4, 5, 40).lookup, "batch: one timed and one untimed lookup leave one probe");
+        p.observe_committed(true, 6, 5, 40);
+        check(!p.choose(4, 5, 40).lookup, "batch: committed lookup completes the probe budget");
+        for (int i = 0; i < 310; ++i) p.observe(false, 4, 3, 0, cost(4));
+        check(p.choose(4, 5, 40).lookup, "batch: stale lookup still gets a retry");
+        p.observe(true, 6, 5, 40, 0.0);
+        check(!p.choose(4, 5, 40).lookup, "batch: untimed retry does not repeat immediately");
+    }
+    {
         // Gated proposals: within one generation the policy copy learns from committed outcomes only. A size
         // whose cost is still guessed is probed until kProbes rounds of it have run, timed or not, not every round.
         DraftPolicy live(6);
