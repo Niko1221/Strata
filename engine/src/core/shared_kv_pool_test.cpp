@@ -1,6 +1,7 @@
 // src/core/shared_kv_pool_test.cpp - SharedKvPageCore refcounting, CoW boundary split & atomic OOM rollback (CPU).
 #include "strata/core/shared_kv_plan.hpp"
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/co_read.hpp"
 
 #include <cstdio>
 #include <string>
@@ -18,6 +19,24 @@ void check(bool ok, const char* what) {
 
 int main() {
     std::printf("shared_kv_pool_test\n");
+    // A declined co-read may leave pinned page-table uploads on multiple stages.
+    for (int fault : {-1, 0, 1, 2}) {
+        std::string reason = "shared_kv_pool: out of physical pages";
+        bool pending = fault == 0;
+        std::vector<int> events;
+        const bool safe = co_read_fence(3, [&](std::size_t stage) {
+            events.push_back((int) stage);
+            if (fault == 2 && stage == 2) pending = true;
+            return !(fault == 1 && stage == 0);
+        }, [&] { return !pending; }, reason);
+        if (safe && shared_kv_is_pool_oom_error(reason)) events.push_back(3);  // release, retry lead
+        if (fault == -1) {
+            check(events == std::vector<int>({0, 1, 2, 3}), "fence every upload before release or fallback");
+        } else {
+            check(!safe && !shared_kv_is_pool_oom_error(reason) && events == std::vector<int>({0, 1, 2}),
+                  "pending, sync or late GPU error overrides OOM without skipping any stage or retrying");
+        }
+    }
     SharedKvPageCore pool;
     pool.init(32, 4);  // 32 pages = 128 cells
     check(pool.total_pages == 32 && pool.used_pages == 0 && pool.free_list.size() == 32,

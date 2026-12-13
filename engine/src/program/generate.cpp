@@ -24726,25 +24726,38 @@ int main(int argc, char** argv) {
                         for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) c.slot].get());
                         segs.push_back(sg);
                     }
+                    // A failed prepare may still be reading pinned page tables on any stage.
+                    // Drain before releasing pages, retrying, or letting the caller invalidate the prefix.
+                    auto fence = [&]() {
+                        const bool ok = strata::core::co_read_fence(bslot_ss.size(), [&](size_t k) {
+                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            return cudaDeviceSynchronize() == cudaSuccess;
+                        }, [] { return cudaPeekAtLastError() == cudaSuccess; }, ce);
+                        if (!ok) batch_fatal = true;
+                        return ok;
+                    };
+                    auto run_lead = [&]() {
 #ifdef STRATA_WITH_LOOP
-                    if (segs.size() < 2) {
                         if (req_la.loaded())
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                 think_before(lead.pos0));
-                        return sp.run(lead.tokens, lead.n, lead.pos0, ce);
-                    }
-#else
-                    if (segs.size() < 2) return sp.run(lead.tokens, lead.n, lead.pos0, ce);
 #endif
+                        if (sp.run(lead.tokens, lead.n, lead.pos0, ce)) return true;
+                        fence();
+                        return false;
+                    };
+                    if (segs.size() < 2) return run_lead();
+                    // session_zero itself releases the old shared prefix on the host.
+                    if (ss.shared_kv && !fence()) return false;
                     for (const CoReq* c : used) {
                         park_slot(c->slot);   // the conversation the slot holds, before this read overwrites it
                         if (!ensure_slot_kv(c->slot, (int64_t) c->ids.size() + 64, ce, &used)) return false;
+                        bs[(size_t) c->slot] = BSlot{};   // no cached prefix survives even a failed reset
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                             strata::core::session_zero(*bslot_ss[k][(size_t) c->slot], g, nullptr, nullptr);
-                            cudaDeviceSynchronize();
                         }
-                        bs[(size_t) c->slot] = BSlot{};   // (it holds nothing until the read is done)
+                        if (!fence()) return false;
                     }
                     if (slot_kv_elastic) {
                         for (const CoReq* c : used) {
@@ -24763,17 +24776,13 @@ int main(int argc, char** argv) {
                                  used.size(), (long long) lead.n);
                     std::fflush(stderr);
                     if (!sp.run_multi(segs, ce)) {
+                        if (!fence()) return false;
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0 ||
                             strata::core::shared_kv_is_pool_oom_error(ce)) {   // nothing was read: the usual run
                             for (const CoReq* c : used) release_slot_shared_kv(c->slot);
                             std::fprintf(stderr, "strata batch: co-read of %zu prompt(s) declined (%s)\n", used.size(), ce.c_str());
                             ce.clear();
-#ifdef STRATA_WITH_LOOP
-                            if (req_la.loaded())
-                                sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-                                                    think_before(lead.pos0));
-#endif
-                            return sp.run(lead.tokens, lead.n, lead.pos0, ce);
+                            return run_lead();
                         }
                         return false;
                     }
