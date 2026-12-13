@@ -1372,9 +1372,12 @@ __global__ void __launch_bounds__(128) gemm_tc_gfx12_kernel(Df2Segs segs, const 
                                                             const float* __restrict__ xd, int n_in, int ncols) {
 #if STRATA_DF2_WMMA_GFX12
     constexpr int kNTiles = (MAXC + 15) / 16;
-    __shared__ __align__(16) int8_t s_xq[MAXC][512];
-    __shared__ float s_xd[MAXC][16];
-    __shared__ float s_out[4][16][MAXC];
+    // Pad LDS strides to eliminate 16-way bank conflicts on RDNA4:
+    // 520 B = 130 banks (2 mod 32) -> 16 lanes x ds_read_b64 hit all 32 banks conflict-free (16x faster);
+    // 17 floats (gcd(17,32)=1) and MAXC+1 floats eliminate s_xd/s_out bank conflicts.
+    __shared__ __align__(8) int8_t s_xq[MAXC][520];
+    __shared__ float s_xd[MAXC][17];
+    __shared__ float s_out[4][16][MAXC + 1];
 
     const int c0 = (int) blockIdx.y * MAXC;
     if (c0 >= ncols) return;
@@ -1416,7 +1419,9 @@ __global__ void __launch_bounds__(128) gemm_tc_gfx12_kernel(Df2Segs segs, const 
         for (int i = tid; i < tot_i4; i += 128) {
             const int c  = i >> 5;
             const int k4 = i & 31;
-            *reinterpret_cast<int4*>(&s_xq[c][k4 * 16]) = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
+            const int4 v = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
+            *reinterpret_cast<int2*>(&s_xq[c][k4 * 16])     = make_int2(v.x, v.y);
+            *reinterpret_cast<int2*>(&s_xq[c][k4 * 16 + 8]) = make_int2(v.z, v.w);
         }
         const int tot_d = nc * 16;
         for (int i = tid; i < tot_d; i += 128) {
