@@ -724,10 +724,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 const bool is_down = name.ends_with("_down.weight");
                 const bool is_up = name.ends_with("_up.weight");
                 if (!is_down && !is_up) continue;
-                if (strata::kernels::fused_gr_hc_soa128_repack_inplace((uint8_t*) ref.hc_q8, ref.ne0, ref.ne1, is_up, nullptr)) {
-                    hc_soa_keys_.push_back(ref.hc_q8);
-                    ++soa_repacked;
+                // A pair must share one layout. Earlier in-place writes cannot fall back to AoS.
+                if (!strata::kernels::fused_gr_hc_soa128_repack_inplace((uint8_t*) ref.hc_q8, ref.ne0, ref.ne1, is_up, nullptr)) {
+                    err = "native dense (STRATA_HC_SOA128): failed to repack " + name;
+                    return false;
                 }
+                hc_soa_keys_.push_back(ref.hc_q8);
+                ++soa_repacked;
             }
             if (soa_repacked > 0) {
                 std::fprintf(stderr, "strata: STRATA_HC_SOA128=1: repacked %zu HC Q8_0 matrices in-place (+0.0 MiB VRAM)\n",
