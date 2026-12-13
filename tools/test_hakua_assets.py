@@ -20,6 +20,17 @@ import verify_hakua_assets as assets  # noqa: E402
 
 
 class ReleaseNames(unittest.TestCase):
+    def test_q4_install_example_checks_the_published_zip(self):
+        pins = (assets.ROOT / "docs/data/hakua-v0.11.18.SHA256SUMS").read_text(encoding="ascii")
+        archive = "Strata-Q4-Lite-v0.11.18-windows-x64-cuda13.zip"
+        (digest,) = [line.split()[0] for line in pins.splitlines() if line.split()[1] == archive]
+        self.assertRegex(digest, r"^[a-f0-9]{64}$")
+        notes = (assets.ROOT / "_docs/2026-12-13_v01118-release.md").read_text(encoding="utf-8")
+        example = notes.split("```powershell\n", 1)[1].split("```", 1)[0].splitlines()
+        self.assertIn(rf"$zip = '.\{archive}'", example)
+        (check,) = [line for line in example if "Get-FileHash" in line]
+        self.assertIn(f"(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '{digest}'", check)
+
     def test_q4_rejects_lookalike_manifest_before_reading_payloads(self):
         with tempfile.TemporaryDirectory() as work:
             file = Path(work) / assets.Q4_NAME
