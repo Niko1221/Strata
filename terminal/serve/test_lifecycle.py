@@ -165,6 +165,47 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("data: [DONE]", stream)
         self.assertEqual(self.engine.starts, 2)
 
+    def _assert_health(self, path, code, status, loaded):
+        got_code, body = self.request(path)
+        self.assertEqual((got_code, body["status"]), (code, status))
+        self.assertIs(body["loaded"], loaded)
+
+    def test_health_readiness_across_lazy_loaded_and_unloaded(self):
+        for path in ("/health", "/api/health", "/health?ready=0"):
+            self._assert_health(path, 200, "ok", False)
+        for path in ("/health?ready=1", "/api/health?ready=1"):
+            self._assert_health(path, 503, "unavailable", False)
+        self.assertEqual(self.engine.starts, 0)
+
+        self.assertEqual(self.request("/v1/load", {})[0], 200)
+        self.assertEqual(self.engine.starts, 1)
+        for path in ("/health", "/api/health", "/health?ready=0", "/health?ready=1", "/api/health?ready=1"):
+            self._assert_health(path, 200, "ok", True)
+
+        self.assertEqual(self.request("/v1/unload", {})[0], 200)
+        for path in ("/health", "/api/health", "/health?ready=0"):
+            self._assert_health(path, 200, "ok", False)
+        for path in ("/health?ready=1", "/api/health?ready=1"):
+            self._assert_health(path, 503, "unavailable", False)
+        self.assertEqual(self.engine.starts, 1)
+
+    def test_health_readiness_fails_while_spawned_engine_is_starting(self):
+        engine = StrataEngine("missing-executable", [], lazy=True)
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        engine.proc, engine.ended, engine.starting = proc, False, True
+        self.svc.engine = engine
+
+        for path in ("/health", "/api/health", "/health?ready=0", "/api/health?ready=0"):
+            self._assert_health(path, 200, "ok", True)
+        for path in ("/health?ready=1", "/api/health?ready=1"):
+            self._assert_health(path, 503, "unavailable", False)
+        self.assertIs(engine.proc, proc)
+
+        engine.starting = False
+        for path in ("/health?ready=1", "/api/health?ready=1"):
+            self._assert_health(path, 200, "ok", True)
+
     def test_busy_auth_and_foreign_origin_cannot_unload(self):
         self.engine.loaded = True
         with self.svc.fifo:
