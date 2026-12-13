@@ -40,6 +40,9 @@ inline bool enabled() {
     return on;
 }
 
+// Install the exit reporter even when none of the instrumented routes is reached.
+inline void initialize() { (void)enabled(); }
+
 inline void note_zero_copy_combine(uint64_t tokens) {
     if (!enabled()) return;
     counters.zero_copy_combine_batches.fetch_add(1, std::memory_order_relaxed);
