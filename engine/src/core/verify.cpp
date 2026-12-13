@@ -5020,10 +5020,10 @@ Qwen4OracleTraceWriter& qwen4_oracle_trace_writer() { static Qwen4OracleTraceWri
 void Verifier::oracle_trace_reset(int T, int64_t pos0) {
     oracle_trace_window_=false; oracle_trace_t_=0;
     oracle_trace_x_.clear(); oracle_trace_ids_.clear(); oracle_trace_positions_.clear(); oracle_trace_valid_.clear();
-    if (g_==nullptr || ss_==nullptr || !qwen4_oracle_trace_writer().enabled()) return;
+    if (g_==nullptr || ss_==nullptr) return;
     const ModelGeometry& g=*g_;
     if (g.family!=strata::ModelFamily::Qwen4Exp || next_!=nullptr || lb_!=0 || le_!=g.n_layers ||
-        T<1 || g.n_layers<1 || g.n_embd<1 || ss_->k<1) return;
+        T<1 || g.n_layers<1 || g.n_embd<1 || ss_->k<1 || !qwen4_oracle_trace_writer().enabled()) return;
     const size_t layer_rows=(size_t)g.n_layers*(size_t)T;
     try {
         oracle_trace_x_.resize(layer_rows*(size_t)g.n_embd);
