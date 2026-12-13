@@ -57,6 +57,7 @@ option(STRATA_BUILD_HY4_FLASH_METAL "Build the HY4-Flash GGUF Metal engine (opt-
 
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
