@@ -1,0 +1,123 @@
+--- a/engine/cmake/strata_geometry.cmake
++++ b/engine/cmake/strata_geometry.cmake
+@@ -16,6 +16,27 @@
+ file(GLOB _strata_geo_all RELATIVE "${_strata_geo_dir}" "${_strata_geo_dir}/*.hpp")
+ string(REGEX REPLACE "\.hpp" "" _strata_geo_names "${_strata_geo_all}")
+ list(SORT _strata_geo_names)
++
++# Private, separate-binary Q4 Lite experiment. Define the shape once for host and device.
++option(STRATA_Q4_K16 "Research only: route 16 experts on an 8-trained Q4 Lite GGUF" OFF)
++option(STRATA_Q4_TOKEN_ALPHA "Research only: normalize by the selected first eight" OFF)
++if(STRATA_Q4_K16 OR STRATA_Q4_TOKEN_ALPHA)
++  if(NOT STRATA_Q4_K16 OR STRATA_GEOMETRY_FILE OR NOT STRATA_GEOMETRY STREQUAL "q4_lite" OR
++     NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906 OR STRATA_ENABLE_SYCL OR STRATA_BW_Q4_BUILD)
++    message(FATAL_ERROR "The K16 trial needs the built-in CUDA q4_lite shape and STRATA_Q4_K16=ON")
++  endif()
++  # Require both routers and the combine kernels before enabling the experiment.
++  file(STRINGS "${_strata_geo_root}/src/prefill/kernels.cu" _k16_prefill REGEX "STRATA_Q4_K16" LIMIT_COUNT 1)
++  file(STRINGS "${_strata_geo_root}/src/kernels/cuda/router_top10.cu" _k16_router REGEX "STRATA_Q4_TOKEN_ALPHA" LIMIT_COUNT 1)
++  file(STRINGS "${_strata_geo_root}/src/kernels/cuda/native_moe.cu" _k16_combine REGEX "STRATA_Q4_K16" LIMIT_COUNT 1)
++  if(NOT _k16_prefill OR NOT _k16_router OR NOT _k16_combine)
++    message(FATAL_ERROR "Matching K16 prefill, decode and combine patches are required")
++  endif()
++  add_compile_definitions(STRATA_Q4_K16=1)
++  if(STRATA_Q4_TOKEN_ALPHA)
++    add_compile_definitions(STRATA_Q4_TOKEN_ALPHA=1)
++  endif()
++endif()
+ 
+ set(_strata_geo_header "")
+ if(STRATA_GEOMETRY_FILE)
+--- a/engine/include/strata/core/geometries/q4_lite.hpp
++++ b/engine/include/strata/core/geometries/q4_lite.hpp
+@@ -16,7 +16,11 @@
+     g.ssm_value_dim = g.ssm_state_size * g.ssm_v_heads;
+     g.hc_lr = 256;
+     g.n_expert = 256;
++#if defined(STRATA_Q4_K16) && STRATA_Q4_K16
++    g.n_expert_used = 16;  // Trial allocation and kernels only. The checkpoint must still say eight.
++#else
+     g.n_expert_used = 8;
++#endif
+     g.n_ff = 512;
+     g.n_ff_shexp = 512;
+     // Qwen4-35B-A3B ships its single MTP layer inside the model file as blk.40 (nextn_predict_layers=1).
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -5561,6 +5561,37 @@
+         const long long wr = w ? std::atoll(w) : 0;
+         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
+     }
++#if defined(STRATA_Q4_K16) && STRATA_Q4_K16
++    // One private GGUF experiment. Keep profiles read-only and prevent cross-run KV cache reuse.
++    static_assert(strata::kernels::kVerifyMaxT == 8 && strata::core::kCompiledGeometry.n_expert_used == 16);
++    {
++        int devices = 0;
++        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices != 1 || primary_device != 0 ||
++            !o.layer_split.empty() || !o.split_device.empty() || o.peer_device >= 0 || remote_caches ||
++            o.remote_expert_opt || std::any_of(o.expert_cache_remote_auto.begin(), o.expert_cache_remote_auto.end(),
++                                             [](bool on) { return on; })) {
++            std::fprintf(stderr, "K16 trial requires one visible CUDA GPU without split, peer or remote experts\n");
++            return 2;
++        }
++        if (o.native_preset.empty() || !o.serve || o.batch != 0 || o.spec != 2 || o.suffix_draft || o.lookup_chain ||
++            o.lookup_max_t || !o.mtp.empty() || !o.draft.empty() || !o.draft_model.empty() || o.batch_mtp ||
++            !o.loop_adapter.empty() || o.loop_passes || o.vision || !o.spec_oracle.empty() || !o.spec_follow.empty() ||
++            o.spec_corrupt || o.spec_split || o.gpu_only_full || o.gpu_stages || o.graph_only || !o.cvec_files.empty()) {
++            std::fprintf(stderr, "K16 trial requires native text --serve --spec 2 --suffix-draft 0 --lookup-max-t 0 "
++                                 "without batching, MTP, drafts or Loop\n");
++            return 2;
++        }
++        if (o.prompt_cache || o.conversation_cache_mib != 0 || o.conversation_spill_persist ||
++            !o.conversation_spill_dir.empty() || !o.expert_profile_save.empty() || !o.shared_expert_arena.empty() ||
++            std::getenv("STRATA_DBG_ROUTE_OVERRIDE") || std::getenv("STRATA_ROUTE_STATS") ||
++            std::getenv("STRATA_ROUTE_TAIL_SKIP") || std::getenv("STRATA_ROUTE_TAIL_RENORM") ||
++            std::getenv("STRATA_ROUTE_PRIOR") || std::getenv("STRATA_ROUTE_RESIDENT")) {
++            std::fprintf(stderr, "K16 trial requires --prompt-cache 0 --conversation-cache-mib 0 "
++                                 "without profile writes, shared arenas or routing overrides\n");
++            return 2;
++        }
++    }
++#endif
+     strata::core::layer_set_shared_early(!o.shared_late);
+     if (!o.native_preset.empty()) {
+         try {
+@@ -5864,6 +5895,17 @@
+         // anything is allocated: an unsupported down type used to exit from inside the first verify window, and
+         // an unsupported dequant type left the prompt path's fp16 buffer unwritten.
+         const auto& lay = strata::kernels::cpu::expert_layout();
++#if defined(STRATA_Q4_K16) && STRATA_Q4_K16
++        if (!lay.native || lay.n_layers != g0.n_layers || lay.n_expert != g0.n_expert ||
++            lay.fmt.size() != (size_t) g0.n_layers
++#ifdef STRATA_HAVE_Q4S
++            || lay.sk
++#endif
++        ) {
++            std::fprintf(stderr, "K16 trial requires a native 40-layer 256-expert GGUF pack\n");
++            return 2;
++        }
++#endif
+         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
+             const auto& f = lay.fmt[(size_t) l];
+             if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
+@@ -6136,6 +6178,20 @@
+                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
+                     return 1;
+                 }
++#if defined(STRATA_Q4_K16) && STRATA_Q4_K16
++                // Inspect the real checkpoint after both ordinary guards and before sizing any session.
++                if (g.n_expert != 256 || g.n_expert_used != 8 || K != 8) {
++                    std::fprintf(stderr, "K16 trial requires qwen4exp.expert_count=256 and expert_used_count=8\n");
++                    return 2;
++                }
++                K = g.n_expert_used = strata::core::kCompiledGeometry.n_expert_used;
++#if defined(STRATA_Q4_TOKEN_ALPHA) && STRATA_Q4_TOKEN_ALPHA
++                constexpr int norm_k = 8;
++#else
++                constexpr int norm_k = 16;
++#endif
++                std::fprintf(stderr, "K16 trial: trained=8 selected=%lld normalization_prefix=%d\n", (long long) K, norm_k);
++#endif
+                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
+                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
+                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) gguf_rope_type = v->s;

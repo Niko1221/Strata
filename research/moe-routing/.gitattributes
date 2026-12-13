@@ -1,0 +1,4 @@
+*.py text eol=lf
+*.cpp text eol=lf
+*.json text eol=lf
+*.patch -text whitespace=-blank-at-eol

@@ -1,0 +1,128 @@
+[
+  {
+    "id": "q01",
+    "cluster": "carry",
+    "language": "ja",
+    "prompt": "十進数で 8,996 と 2,175 の和から 236 を引きます。「答えはNです。」のNだけを桁区切りなしの半角数字に替えた一文を返してください。",
+    "expected": "答えは10935です。"
+  },
+  {
+    "id": "q02",
+    "cluster": "lcm",
+    "language": "en",
+    "prompt": "What is the least positive integer divisible by 18, 30, and 42? Replace # in 'The LCM is #.' with digits and give only that sentence.",
+    "expected": "The LCM is 630."
+  },
+  {
+    "id": "q03",
+    "cluster": "mod",
+    "language": "zh",
+    "prompt": "求 7 的 23 次方除以 13 的余数。只输出一句“余数是N。”，把N换成阿拉伯数字，不要引号。",
+    "expected": "余数是2。"
+  },
+  {
+    "id": "q04",
+    "cluster": "weekday",
+    "language": "ja",
+    "prompt": "今日は火曜日。今日を0日目とすると100日後は何曜日ですか。「何曜日です。」の何だけを漢字一文字に置き換えてください。",
+    "expected": "木曜日です。"
+  },
+  {
+    "id": "q05",
+    "cluster": "dedupe",
+    "language": "en",
+    "prompt": "Remove duplicate strings from [\"b\",\"a\",\"b\",\"c\",\"a\"] preserving first occurrence. Return only a compact JSON array with no spaces.",
+    "expected": "[\"b\",\"a\",\"c\"]"
+  },
+  {
+    "id": "q06",
+    "cluster": "coins",
+    "language": "zh",
+    "prompt": "一个袋子中有3个红球、2个蓝球。不放回抽两次，两个都是红球的概率是多少？按“概率为a/b。”的格式输出最简分数，只输出这一句。",
+    "expected": "概率为3/10。"
+  },
+  {
+    "id": "q07",
+    "cluster": "ferry",
+    "language": "ja",
+    "prompt": "上りの船が8時35分に発ち、到着まで1時間48分かかります。途中の待ち時間12分が別に必要です。到着時刻を「到着はHH時MM分です。」の型で半角数字を使い、一文だけ返してください。",
+    "expected": "到着は10時35分です。"
+  },
+  {
+    "id": "q08",
+    "cluster": "stack",
+    "language": "en",
+    "prompt": "A stack starts empty. Push 4, push 9, pop, push 3, push 6, pop twice. What is on top? Return precisely 'Top: N' with N replaced by a digit.",
+    "expected": "Top: 4"
+  },
+  {
+    "id": "q09",
+    "cluster": "unicode",
+    "language": "zh",
+    "prompt": "把“花紅柳綠，春風又至。”转换成简体中文，保持标点不变，只输出转换后的句子，不要引号。",
+    "expected": "花红柳绿，春风又至。"
+  },
+  {
+    "id": "q10",
+    "cluster": "lookup",
+    "language": "ja",
+    "prompt": "次の登録順は、青=426、緑=835、白=259、青=748、赤=183、白=101 です。同じ色は最後の値で更新します。青と白の最終値だけを「青はN、白はM。」の形式で返してください。",
+    "expected": "青は748、白は101。"
+  },
+  {
+    "id": "q11",
+    "cluster": "logic",
+    "language": "en",
+    "prompt": "If the switch is up, the hallway is lit. The hallway is dark. Treat dark as not lit. Reply only with 'It is up.', 'It is not up.', or 'Unknown.' as logically entailed.",
+    "expected": "It is not up."
+  },
+  {
+    "id": "q12",
+    "cluster": "grid",
+    "language": "zh",
+    "prompt": "从坐标 (1,2) 出发，向北走3格，向西走5格，向南走2格。北为 y 轴正方向，东为 x 轴正方向。只按“终点是(x,y)。”输出，数字前后无空格。",
+    "expected": "终点是(-4,3)。"
+  },
+  {
+    "id": "q13",
+    "cluster": "interval",
+    "language": "ja",
+    "prompt": "閉区間 [0,3]、[2,6]、[4,5]、[5,8]、[7,9] の全てを刺す整数点は最少で何個ですか。「最少N個です。」のNを半角数字に換えて一文のみで答えてください。",
+    "expected": "最少3個です。"
+  },
+  {
+    "id": "q14",
+    "cluster": "loop",
+    "language": "en",
+    "prompt": "Evaluate the Python expression sum(i for i in range(1, 31) if i % 3 == 0 and i % 5 != 0). Respond with just 'Sum = N' using digits for N.",
+    "expected": "Sum = 120"
+  },
+  {
+    "id": "q15",
+    "cluster": "area",
+    "language": "zh",
+    "prompt": "一个长12厘米、宽9厘米的长方形，四个角各剪去边长2厘米的小正方形。剩下的面积是多少？只按“面积为N平方厘米。”回答，使用阿拉伯数字。",
+    "expected": "面积为92平方厘米。"
+  },
+  {
+    "id": "q16",
+    "cluster": "suffix",
+    "language": "ja",
+    "prompt": "次の一文の最後の「ます」を「ました」に変更し、他の文字はそのままで、変更後の文だけを返してください。問題の解決に現在の結果を使用します。",
+    "expected": "問題の解決に現在の結果を使用しました。"
+  },
+  {
+    "id": "q17",
+    "cluster": "median",
+    "language": "en",
+    "prompt": "For 17, 8, 9, -1, 4, 20, find the median. Use a decimal with exactly one place. Reply with 'Median = N' and nothing else.",
+    "expected": "Median = 8.5"
+  },
+  {
+    "id": "q18",
+    "cluster": "cycle",
+    "language": "zh",
+    "prompt": "按红、黄、蓝、绿、白的顺序循环排列小旗，第1面是红色。第208面是什么颜色？只回答“第208面是X色。”，把X换成一个汉字。",
+    "expected": "第208面是蓝色。"
+  }
+]

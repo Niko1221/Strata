@@ -1,0 +1,37 @@
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -4046,12 +4046,18 @@
+                         stream, 0, /*with_out=*/false);
+ }
+ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
++#if defined(STRATA_Q4_K16) && STRATA_Q4_K16
++    // Use the decode/window router in both 16-way trials, including its tie and rounding rules.
++    static_assert(KU == 16 && strata::core::kCompiledGeometry.n_expert == 256, "expected 256x16");
++    strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
++#else
+     if (n_expert == 512)
+         route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+     else if (n_expert == 256)
+         route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+     else
+         strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
++#endif
+     check("route");
+ }
+ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
+--- a/engine/src/kernels/cuda/router_top10.cu
++++ b/engine/src/kernels/cuda/router_top10.cu
+@@ -180,7 +180,13 @@
+     // ---- renormalise, with ggml's lower clamp.  Order preserved.
+     if (tid == 0) {
+         double s = 0.0;
++#if defined(STRATA_Q4_TOKEN_ALPHA) && STRATA_Q4_TOKEN_ALPHA
++        // (p / S16) * (S16 / S8) = p / S8. Keep all picks, use the trained prefix mass.
++        const int norm_k = (n_expert == 256 && k == 16) ? 8 : k;
++        for (int i = 0; i < norm_k; ++i) s += (double) weights[(size_t) t * k + i];
++#else
+         for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
++#endif
+         const double sc = fmax(s, 6.103515625e-05);       // 2**-14
+         for (int i = 0; i < k; ++i)
+             weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
