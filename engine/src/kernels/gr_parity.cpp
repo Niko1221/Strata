@@ -23,6 +23,7 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/pdl.hpp"
@@ -780,7 +781,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         // Opt-in STRATA_HC_SOA128=1 parity:
         //   1. fused_gr_dequant_q8_0 bijection (0-ULP vs AoS for both q8_down and q8_up)
         //   2. T=1..8 decode/verify 0-ULP parity (r_out, rs, inject, mixed, q8_mixed) vs AoS
-        //   3. T=16 wide-window (B > 8 / W64) fallback 0-ULP parity vs two 8-token AoS slices
+        //   3. T=16 with the opt-in requested must preserve the default wide dispatch and results.
         if constexpr (N == 2048 && HC == 4 && LR == 256) {
             int soa_bad = 0;
             const char* prev_soa = std::getenv("STRATA_HC_SOA128");
@@ -802,12 +803,18 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             check(cudaMemcpyAsync(d_qu_soa, d_qu, qu_bytes, cudaMemcpyDeviceToDevice, stream), "soa qu copy");
 
             set_soa("1");
-            if (fused_gr_hc_soa128_enabled()) {
-                const bool ok_d = fused_gr_hc_soa128_repack_inplace(d_qd_soa, D, LR, false, stream);
-                const bool ok_u = fused_gr_hc_soa128_repack_inplace(d_qu_soa, LR, D, true, stream);
-                if (!ok_d || !ok_u) {
-                    ++soa_bad;
-                } else {
+            const bool use_soa = fused_gr_hc_soa128_enabled();
+            const char* wide_env = std::getenv("STRATA_HC_WIDE");
+            const bool wide = kFusedGrWideT > kFusedGrMaxT && (!wide_env || !*wide_env || std::atoi(wide_env) != 0)
+                              && dense_i8_tc_supported() && dense_i8_tc_type_ok(8);
+            if (wide && use_soa) {
+                std::printf("    *** STRATA_HC_SOA128 would replace wide AoS with slices ***\n");
+                ++soa_bad;
+            } else if (use_soa && (!fused_gr_hc_soa128_repack_inplace(d_qd_soa, D, LR, false, stream) ||
+                                   !fused_gr_hc_soa128_repack_inplace(d_qu_soa, LR, D, true, stream))) {
+                ++soa_bad;
+            } else {
+                if (use_soa) {
                     // 1. Dequant bijection check (AoS vs SoA128 for both q8_down and q8_up)
                     const int64_t nb_d = (int64_t) LR * D / 32;
                     const int64_t nb_u = (int64_t) D * LR / 32;
@@ -887,11 +894,11 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                             }
                         }
                     }
-
-                    // 3. Wide window (T=16 > kFusedGrMaxT, W64 / B >= 9): must reject fused_gr_q8_wide and match
-                    //    two 8-token AoS slices bit-for-bit with zero NaN/Inf.
-                    if constexpr (kFusedGrWideT >= 16) {
-                        constexpr int TW = 16;
+                }
+                // 3. Use the same contiguous window in both modes, including when HC_WIDE=0 forces slices.
+                if constexpr (kFusedGrWideT > kFusedGrMaxT) {
+                    if (wide || use_soa) {
+                        constexpr int TW = kFusedGrWideT < 16 ? kFusedGrWideT : 16;
                         const size_t w_qbytes = (size_t) TW * (N / 32) * 36;
                         std::vector<float> wr((size_t) TW * D), wbo((size_t) TW * N), winj((size_t) TW * HC);
                         for (int t = 0; t < TW; ++t) {
@@ -939,36 +946,43 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                         std::vector<float> ref_rs((size_t) TW * HC), soa_rs((size_t) TW * HC);
                         std::vector<uint8_t> ref_q(w_qbytes), soa_q(w_qbytes);
 
-                        // Reference: two 8-token AoS slices (matches sliced SoA128 contract)
+                        // Wide writes all normalized activations. Slices use only a prefix of each scratch region.
+                        float* tail = wd_xn + (size_t) TW * D - 1;
+                        float ref_tail, soa_tail;
+                        check(cudaMemsetAsync(tail, 0xff, sizeof(float), stream), "soaw poison ref");
                         set_soa("0");
                         for (int t = 0; t < TW; ++t) { wa[t].q8_down = d_qd; wa[t].q8_up = d_qu; }
                         check(cudaMemcpyAsync(wd_r, wr.data(), wr.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soaw R ref");
                         check(cudaMemsetAsync(wd_q, 0x5a, w_qbytes, stream), "soaw q ref");
-                        const bool w_ref0 = fused_gr_read_multi(wa.data(), 8, wd_xn, stream);
-                        const bool w_ref1 = fused_gr_read_multi(wa.data() + 8, 8, wd_xn + (size_t) 8 * D, stream);
+                        const bool w_ref = fused_gr_read_multi(wa.data(), TW, wd_xn, stream);
+                        check(cudaMemcpyAsync(&ref_tail, tail, sizeof(float), cudaMemcpyDeviceToHost, stream), "soaw ref tail");
                         check(cudaStreamSynchronize(stream), "soaw ref sync");
                         check(cudaMemcpy(ref_mx.data(), wd_mx, ref_mx.size() * sizeof(float), cudaMemcpyDeviceToHost), "soaw rmx");
                         check(cudaMemcpy(ref_rs.data(), wd_rs, ref_rs.size() * sizeof(float), cudaMemcpyDeviceToHost), "soaw rrs");
                         check(cudaMemcpy(ref_q.data(), wd_q, w_qbytes, cudaMemcpyDeviceToHost), "soaw rq");
 
-                        // Single T=16 wide call with SoA128-repacked pointers
+                        check(cudaMemsetAsync(tail, 0xff, sizeof(float), stream), "soaw poison opt");
                         set_soa("1");
                         for (int t = 0; t < TW; ++t) { wa[t].q8_down = d_qd_soa; wa[t].q8_up = d_qu_soa; }
                         check(cudaMemcpyAsync(wd_r, wr.data(), wr.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soaw R soa");
-                        check(cudaMemsetAsync(wd_q, 0x5a, w_qbytes, stream), "soaw q soa");
+                        check(cudaMemsetAsync(wd_q, 0xa5, w_qbytes, stream), "soaw q soa");
+                        check(cudaMemsetAsync(wd_mx, 0xff, (size_t) TW * N * sizeof(float), stream), "soaw poison mixed");
+                        check(cudaMemsetAsync(wd_rs, 0xff, (size_t) TW * HC * sizeof(float), stream), "soaw poison rs");
                         const bool w_soa = fused_gr_read_multi(wa.data(), TW, wd_xn, stream);
+                        check(cudaMemcpyAsync(&soa_tail, tail, sizeof(float), cudaMemcpyDeviceToHost, stream), "soaw opt tail");
                         check(cudaStreamSynchronize(stream), "soaw soa sync");
                         check(cudaMemcpy(soa_mx.data(), wd_mx, soa_mx.size() * sizeof(float), cudaMemcpyDeviceToHost), "soaw smx");
                         check(cudaMemcpy(soa_rs.data(), wd_rs, soa_rs.size() * sizeof(float), cudaMemcpyDeviceToHost), "soaw srs");
                         check(cudaMemcpy(soa_q.data(), wd_q, w_qbytes, cudaMemcpyDeviceToHost), "soaw sq");
 
-                        bool finite_ok = true;
+                        bool finite_ok = !wide || (std::isfinite(ref_tail) && std::isfinite(soa_tail));
                         for (float v : soa_mx) if (!std::isfinite(v)) { finite_ok = false; break; }
-                        if (!w_ref0 || !w_ref1 || !w_soa || !finite_ok ||
+                        for (float v : soa_rs) if (!std::isfinite(v)) { finite_ok = false; break; }
+                        if (!w_ref || !w_soa || !finite_ok ||
                             std::memcmp(soa_mx.data(), ref_mx.data(), ref_mx.size() * sizeof(float)) != 0 ||
                             std::memcmp(soa_rs.data(), ref_rs.data(), ref_rs.size() * sizeof(float)) != 0 ||
                             std::memcmp(soa_q.data(), ref_q.data(), w_qbytes) != 0) {
-                            std::printf("    *** STRATA_HC_SOA128 T=16 wide fallback DIFFER (finite=%d) ***\n", finite_ok ? 1 : 0);
+                            std::printf("    *** STRATA_HC_SOA128 T=%d DIFFER (wide=%d finite=%d) ***\n", TW, wide, finite_ok);
                             ++soa_bad;
                         }
                         cudaFree(wd_r); cudaFree(wd_ro); cudaFree(wd_bo); cudaFree(wd_in);
@@ -976,12 +990,13 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                         cudaFree(wd_xn); cudaFree(wd_q);
                     }
                 }
-                fused_gr_hc_soa128_unregister(d_qd_soa);
-                fused_gr_hc_soa128_unregister(d_qu_soa);
             }
+            fused_gr_hc_soa128_unregister(d_qd_soa);
+            fused_gr_hc_soa128_unregister(d_qu_soa);
             set_soa(prev_soa ? saved_soa.c_str() : nullptr);
             cudaFree(d_qd_soa); cudaFree(d_qu_soa);
-            std::printf("  fused GR STRATA_HC_SOA128 (dequant + T=1..8 + T=16 wide fallback): %s\n", soa_bad ? "FAIL" : "pass");
+            std::printf("  fused GR STRATA_HC_SOA128 (%s): %s\n", wide ? "wide AoS retained" : "repack",
+                        soa_bad ? "FAIL" : use_soa || wide ? "pass" : "skipped");
             bad += soa_bad;
         }
 #endif

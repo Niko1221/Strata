@@ -7400,6 +7400,13 @@ static int hc_wide_fused_mode() {
 }
 #endif  // STRATA_VERIFY_MAX_T >= 16
 
+static bool hc_wide_enabled() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HC_WIDE");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
+    }();
+    return env != 0;
+}
 #endif  // !defined(__HIPCC__)
 
 static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
@@ -7408,11 +7415,7 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     (void) a; (void) n_tok; (void) xn_scratch; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
     return false;
 #else
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_WIDE");
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
-    }();
-    if (env == 0 || n_tok <= kFusedGrMaxT || n_tok > 64) return false;
+    if (!hc_wide_enabled() || n_tok <= kFusedGrMaxT || n_tok > 64) return false;
     if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr ||
         (D % 32) != 0 || (LR % 32) != 0 || (N % 256) != 0 || !dense_i8_tc_supported() || !dense_i8_tc_type_ok(8)) return false;
 #if defined(STRATA_Q4_OPT)
@@ -7599,6 +7602,9 @@ bool fused_gr_hc_soa128_enabled() {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     const char* v = std::getenv("STRATA_HC_SOA128");
     if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
+    // Wide down quantizes normalized activations to Q8_1; SoA slices use FP32.
+    // Keep AoS at load time whenever a later window can take the wide path.
+    if (kFusedGrWideT > kFusedGrMaxT && hc_wide_enabled()) return false;
     // Require tc_mode == 1 so STRATA_HC_Q8_TC=0|2 never repacks in-place and then falls through to AoS kernels.
     return hc_q8_tc_mode() == 1 && hc_soa128_device_ok();
 #else
@@ -7608,7 +7614,7 @@ bool fused_gr_hc_soa128_enabled() {
 
 bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1, bool is_up, void* stream) {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-    if (!q8_dev || ((reinterpret_cast<uintptr_t>(q8_dev) & 15u) != 0) || !hc_soa128_device_ok()) return false;
+    if (!q8_dev || ((reinterpret_cast<uintptr_t>(q8_dev) & 15u) != 0) || !fused_gr_hc_soa128_enabled()) return false;
     if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
     if (!is_up && (ne0 != D || ne1 != LR)) return false;
     if (is_up && (ne0 != LR || ne1 != D)) return false;
