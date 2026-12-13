@@ -120,7 +120,10 @@ class FallbackFetch(FetchCase):
             return mirror(req, timeout)
 
         argv = ["mtp_fetch.py", "fetch", "--out", str(self.out), *args]
-        with mock.patch.dict(os.environ, {"STRATA_ALLOW_UNPINNED": "1"}), mock.patch.object(sys, "argv", argv), \
+        pinned = "https://mirror.invalid/Qwen/Flash-Next/resolve/" + M.PINNED_REVISION + "/"
+        with mock.patch.object(M, "REVISION", M.PINNED_REVISION), mock.patch.object(M, "PINNED", pinned), \
+             mock.patch.object(M, "REPO", pinned), mock.patch.dict(os.environ, {"STRATA_ALLOW_UNPINNED": "1"}), \
+             mock.patch.object(sys, "argv", argv), \
                 mock.patch.object(M, "exit_with_parent"), mock.patch.object(M, "lock_folder", return_value=None), \
                 mock.patch.object(M, "Watchdog"), mock.patch.object(M.netpolicy, "urlopen", serve), \
                 mock.patch.object(M, "_PROGRESS", [None]), contextlib.redirect_stdout(io.StringIO()), \
