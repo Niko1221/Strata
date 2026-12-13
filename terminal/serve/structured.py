@@ -9,6 +9,7 @@ JSON object, and the server says so once.
 """
 import json
 import threading
+from urllib.parse import unquote
 
 
 class StructuredOutputError(RuntimeError):
@@ -106,11 +107,21 @@ def _only_objects(node, root, refs=()):
     ref = node.get("$ref")
     if isinstance(ref, str) and ref.startswith("#") and ref not in refs:
         target = root
-        for part in ref[1:].split("/")[1:]:
+        # Decode the URI fragment before following the JSON Pointer (RFC 6901).
+        for part in unquote(ref[1:], errors="strict").split("/")[1:]:
             part = part.replace("~1", "/").replace("~0", "~")
-            if not isinstance(target, dict) or part not in target:
+            if isinstance(target, list):
+                try:
+                    index = int(part)
+                except ValueError:
+                    return False
+                if str(index) != part or not 0 <= index < len(target):
+                    return False
+                target = target[index]
+            elif isinstance(target, dict) and part in target:
+                target = target[part]
+            else:
                 return False
-            target = target[part]
         return _only_objects(target, root, refs + (ref,))
     for key in ("anyOf", "oneOf"):
         branches = node.get(key)
