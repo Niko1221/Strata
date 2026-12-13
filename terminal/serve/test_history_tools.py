@@ -102,5 +102,72 @@ class PrefixedNames(unittest.TestCase):
         self.assertEqual([c.name for c in calls], ["tools.write"])
 
 
+class ToolSearchAlias(unittest.TestCase):
+    """One-way alias from model XML `tool_search` to declared `tool_search_tool` with a string `query`."""
+
+    TOOL = {"name": "tool_search_tool", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}
+    TEXT = "<tool_call> <function=tool_search> <parameter=query> browser snapshot </parameter> </function> </tool_call>"
+
+    def parse(self, tools, text=None, chunked=False):
+        parser = OutputParser(thinking=False, tools=tools, stream_tools=True, recover=True, declared_only=True)
+        source = self.TEXT if text is None else text
+        chunks = source if chunked else (source,)
+        events = []
+        for chunk in chunks:
+            events.extend(parser.feed(chunk))
+        events.extend(parser.finish("stop"))
+        starts = [event.call.name for event in events if event.kind == "tool_start"]
+        calls = [event.call for event in events if event.kind == "tool_call"]
+        answer = "".join(event.text for event in events if event.kind == "content")
+        return starts, calls, answer
+
+    def test_aliases_to_tool_search_tool_in_one_chunk_and_char_chunks(self):
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                starts, calls, answer = self.parse([self.TOOL], chunked=chunked)
+                self.assertEqual(starts, ["tool_search_tool"])
+                self.assertEqual([(c.name, c.arguments["query"]) for c in calls],
+                                 [("tool_search_tool", " browser snapshot ")])
+                self.assertEqual(answer, "")
+
+    def test_exact_declaration_wins_when_both_present(self):
+        exact = {"name": "tool_search", "parameters": self.TOOL["parameters"]}
+        starts, calls, answer = self.parse([self.TOOL, exact])
+        self.assertEqual(starts, ["tool_search"])
+        self.assertEqual([(c.name, c.arguments["query"]) for c in calls], [("tool_search", " browser snapshot ")])
+        self.assertEqual(answer, "")
+
+    def test_text_preserved_with_no_declaration(self):
+        starts, calls, answer = self.parse([TODO])
+        self.assertEqual(starts, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(answer, self.TEXT)
+
+    def test_alias_is_one_way(self):
+        exact = {"name": "tool_search", "parameters": self.TOOL["parameters"]}
+        text = self.TEXT.replace("function=tool_search", "function=tool_search_tool")
+        starts, calls, answer = self.parse([exact], text=text)
+        self.assertEqual(starts, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(answer, text)
+
+    def test_text_preserved_with_non_string_query(self):
+        non_string = {"name": "tool_search_tool",
+                      "parameters": {"type": "object", "properties": {"query": {"type": "integer"}}}}
+        starts, calls, answer = self.parse([non_string])
+        self.assertEqual(starts, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(answer, self.TEXT)
+
+    def test_text_preserved_when_alternate_collides_with_other_tool_search(self):
+        other = {"name": "other.tool_search", "parameters": self.TOOL["parameters"]}
+        for tools in ([self.TOOL, other], [other, self.TOOL]):
+            with self.subTest(tools=[t["name"] for t in tools]):
+                starts, calls, answer = self.parse(tools)
+                self.assertEqual(starts, [])
+                self.assertEqual(calls, [])
+                self.assertEqual(answer, self.TEXT)
+
+
 if __name__ == "__main__":
     unittest.main()
