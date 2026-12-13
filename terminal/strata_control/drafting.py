@@ -196,17 +196,37 @@ def detect_hardware() -> tuple[str | None, list[str]]:
 _FAMILY_ARCH_PREFIX = {"cuda": "sm_", "hip": "gfx"}
 
 
-def hardware_for(engine_backend: str | None) -> tuple[str | None, list[str]]:
+def hardware_for(engine_backend: str | None, devices: Any = None) -> tuple[str | None, list[str]]:
     """#5109: detect_hardware() for a start whose config names its engine family (cfg["backend"]).  On a computer with an NVIDIA card beside the AMD
     card the engine serves from, detect_hardware() answers "cuda" with the NVIDIA card first, so the drafter's support line, card class and
     confidence were the idle NVIDIA card's.  The config's family wins, and only its own cards' architectures are kept (in detect_hardware's order).
-    Without a known family (or for one whose cards are not named here): detect_hardware() unchanged."""
+    Without a known family (or for one whose cards are not named here): detect_hardware() unchanged.
+    ``devices``: the NVIDIA cards the model runs on, as nvidia-smi numbers them (engine_component.cuda_devices_of_config).  With an older card
+    beside the serving one (a Quadro P620 as GPU 0 for the display, the model on --gpu 1), the first card listed is not the one that drafts:
+    only the named cards' architectures are kept.  None, or numbers that are not cards of this computer: every card, as before."""
     backend, archs = detect_hardware()
     want = str(engine_backend or "").strip().lower()
     prefix = _FAMILY_ARCH_PREFIX.get(want)
     if not prefix:
+        if devices and not want and str(backend or "").lower() == "cuda":      # a run config without a "backend" key (the Terminal's own launches): the detected family
+            from strata_control import engine_component
+            cuda = [a for a in archs if str(a).lower().startswith("sm_")]
+            return backend, engine_component.narrow_archs(cuda, devices) + [a for a in archs if not str(a).lower().startswith("sm_")]
         return backend, archs
-    return want, [a for a in archs if str(a).lower().startswith(prefix)]
+    own = [a for a in archs if str(a).lower().startswith(prefix)]
+    if want == "cuda" and devices:
+        from strata_control import engine_component
+        own = engine_component.narrow_archs(own, devices)
+    return want, own
+
+
+def hardware_of_config(cfg: Any, gpus: Any = None) -> tuple[str | None, list[str]]:
+    """hardware_for() for a run config: its engine family and, on NVIDIA, the cards it runs the model on (``gpus``: this launch's own choice, over the config's)."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    from strata_control import engine_component
+    run = {**cfg, "gpu": [int(g) for g in gpus]} if gpus else cfg
+    devices = engine_component.cuda_devices_of_config(run)
+    return hardware_for(cfg.get("backend"), devices) if devices else hardware_for(cfg.get("backend"))   # no card named: the call as it was
 
 
 def hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None) -> Support:
