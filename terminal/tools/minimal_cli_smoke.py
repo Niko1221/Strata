@@ -87,9 +87,13 @@ def smoke() -> dict:
                      "--offline", "--output", "jsonl")
         if (serve.returncode != 5 or serve.stdout.strip() or
                 "missing packages the API server needs" not in serve.stderr or
-                "never install anything" not in serve.stderr):
+                "never install anything" not in serve.stderr or
+                "python -m pip install -r terminal/requirements.txt" not in serve.stderr):
             raise RuntimeError(f"serve without server packages did not stop in the preflight: "
                                f"exit {serve.returncode}, stderr {serve.stderr.strip()!r}")
+        requirements = ROOT.parent / "terminal" / "requirements.txt"
+        if not requirements.is_file():
+            raise RuntimeError(f"serve preflight requirements file does not exist: {requirements}")
         code = _record(_run(str(ROOT / "strata.py"), "code", "run", "--prompt-file",
                             str(Path(directory) / "missing-prompt.txt"), "--policy", "review",
                             "--output", "jsonl"), 5)
