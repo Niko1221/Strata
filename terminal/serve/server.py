@@ -1439,6 +1439,12 @@ class StrataEngine:
             self.info["version"] = None
         if lazy:
             return
+        # Only an actual launch may solve a placement. Keep self.spawn and the
+        # learning destination unchanged for future restarts.
+        if env.get("STRATA_QWEN4_PLACEMENT_CACHE") and not admission.q36:
+            from strata_control import qwen4_placement_cache
+            args, placement_status = qwen4_placement_cache.prepare(args, env, cwd)
+            print(f"[strata] Qwen4 expert placement: {placement_status}", file=sys.stderr, flush=True)
         q36_cap = None
         memory_cap = None
         if admission.q36:

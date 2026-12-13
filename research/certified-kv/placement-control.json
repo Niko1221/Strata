@@ -1,0 +1,170 @@
+{
+  "reference": "auto_full",
+  "common_record": "residency.json",
+  "conditions": {
+    "auto_full": {
+      "expert_cache": "auto",
+      "kv_resident": 0,
+      "expert_slots": 6943,
+      "expert_cache_mib": 8294,
+      "wddm_bytes": [
+        13165965312,
+        13165965312,
+        13165965312
+      ],
+      "probes": {
+        "single_digit": {
+          "first_sha256": "58f775ef65995a187c734363a382e38f747ff3fad409cfc53aab42f699c0325c",
+          "tokens": [
+            20
+          ],
+          "finish": "length"
+        },
+        "repeat_letter": {
+          "first_sha256": "a6d726dc60c5390e209fce811e9a5cc541d066f73e3e7c3ce570c181f4f34d0b",
+          "tokens": [
+            49
+          ],
+          "finish": "length"
+        },
+        "countdown": {
+          "first_sha256": "614698c0665ea7c440bfc6d942e3a3e38b301ce56e59c7b2c5494c46d340d51d",
+          "tokens": [
+            24,
+            220,
+            23,
+            220,
+            22,
+            220,
+            21,
+            220
+          ],
+          "finish": "length"
+        }
+      }
+    },
+    "auto_stream": {
+      "expert_cache": "auto",
+      "kv_resident": 20480,
+      "expert_slots": 7681,
+      "expert_cache_mib": 9240,
+      "wddm_bytes": [
+        13141458944,
+        13141458944,
+        13141458944
+      ],
+      "probes": {
+        "single_digit": {
+          "first_sha256": "eb98e63d0113b4bc32f2472ebc27ee4052773f89949836f57ea7f7bf62af9b0a",
+          "tokens": [
+            20
+          ],
+          "finish": "length"
+        },
+        "repeat_letter": {
+          "first_sha256": "0dc5543dbb39ec7f1ed1f27229c9e56666d3afcf407b604f6e16f93a3ada0353",
+          "tokens": [
+            49
+          ],
+          "finish": "length"
+        },
+        "countdown": {
+          "first_sha256": "596b1429c5b9682d857f4c2d867b8fd0926cb8d93afeb00b2f9e7f7cfeb93647",
+          "tokens": [
+            24,
+            220,
+            23,
+            220,
+            22,
+            220,
+            21,
+            220
+          ],
+          "finish": "length"
+        }
+      }
+    },
+    "manual_display": {
+      "expert_cache": 6790,
+      "kv_resident": 20480,
+      "expert_slots": 7300,
+      "expert_cache_mib": 8751,
+      "wddm_bytes": [
+        12627652608,
+        12627652608,
+        12627652608
+      ],
+      "probes": {
+        "single_digit": {
+          "first_sha256": "4ee19e9a06d8aec9fe0ffe34e9c28b7cf23a30280ca85b8a97f2448385ec3626",
+          "tokens": [
+            20
+          ],
+          "finish": "length"
+        },
+        "repeat_letter": {
+          "first_sha256": "9595919308d551fc7c505749e1454bbe30b6688e338295f58ef79994261c9c88",
+          "tokens": [
+            49
+          ],
+          "finish": "length"
+        },
+        "countdown": {
+          "first_sha256": "d639758a11d117b6c4af8d4549d04cb26cf5e751b581ce5c140151141819dfa9",
+          "tokens": [
+            24,
+            220,
+            23,
+            220,
+            22,
+            220,
+            21,
+            220
+          ],
+          "finish": "length"
+        }
+      }
+    },
+    "manual_matched": {
+      "expert_cache": 6435,
+      "kv_resident": 20480,
+      "expert_slots": 6943,
+      "expert_cache_mib": 8294,
+      "wddm_bytes": [
+        12149497856,
+        12149497856,
+        12149497856
+      ],
+      "probes": {
+        "single_digit": {
+          "first_sha256": "58f775ef65995a187c734363a382e38f747ff3fad409cfc53aab42f699c0325c",
+          "tokens": [
+            20
+          ],
+          "finish": "length"
+        },
+        "repeat_letter": {
+          "first_sha256": "a6d726dc60c5390e209fce811e9a5cc541d066f73e3e7c3ce570c181f4f34d0b",
+          "tokens": [
+            49
+          ],
+          "finish": "length"
+        },
+        "countdown": {
+          "first_sha256": "614698c0665ea7c440bfc6d942e3a3e38b301ce56e59c7b2c5494c46d340d51d",
+          "tokens": [
+            24,
+            220,
+            23,
+            220,
+            22,
+            220,
+            21,
+            220
+          ],
+          "finish": "length"
+        }
+      }
+    }
+  }
+}

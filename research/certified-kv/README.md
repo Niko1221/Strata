@@ -1,6 +1,14 @@
 # Certified KV Tiering
 
-This directory contains a **one-decision research prototype**. It can choose
+The [Qwen4 residency experiment](RESIDENCY.md) uses the existing native
+streamer to keep 20,480 of 131,072 INT8 cells on the GPU in each QSA
+layer. With expert placement held fixed, three short questions gave
+byte-identical first-step scores and matching generated IDs. The
+[paired record](residency.json) includes the additional host memory cost.
+
+![Device KV payload and process memory measured after READY](residency-ja.png)
+
+The separate **one-decision research prototype** can choose
 which pages to read, re-evaluate a proposed answer and fall back to a full
 reference computation. Its file-backed demo uses a small attention model
 with integer scores. The [native logit audit](AUDIT.md) can read scores

@@ -1,4 +1,4 @@
-"""Draw both independent experiments from their checked JSON records."""
+"""Draw the KV experiments from their checked JSON records."""
 import argparse
 import hashlib
 import json
@@ -21,7 +21,7 @@ BG = "#FAFCFA"
 FONT = "Noto Sans JP"
 
 
-def render(target, cache):
+def render(target, cache, *, residency=False):
     for k in ("TEMP", "TMP", "TMPDIR", "MPLCONFIGDIR"):
         os.environ[k] = str(cache)
     import manim as m
@@ -30,12 +30,19 @@ def render(target, cache):
 
     if FONT not in manimpango.list_fonts():
         raise RuntimeError("Install Noto Sans JP before rendering")
-    tasks = json.loads((ROOT / "qwen4.json").read_bytes())
-    if check(tasks) != 2 or [t["id"] for t in tasks["tasks"]] != ["single_digit", "repeat_letter"]:
-        raise ValueError("first-token experiment changed")
-    report = json.loads((ROOT / "replay.json").read_bytes())
-    if report != experiment():
-        raise ValueError("replay drift")
+    if residency:
+        from qwen4_residency import plan
+        from residency_capture import check as verify_capture
+        record = json.loads((ROOT / "residency.json").read_bytes())
+        paired = verify_capture(record)
+        capacity = plan()
+    else:
+        tasks = json.loads((ROOT / "qwen4.json").read_bytes())
+        if check(tasks) != 2 or [t["id"] for t in tasks["tasks"]] != ["single_digit", "repeat_letter"]:
+            raise ValueError("first-token experiment changed")
+        report = json.loads((ROOT / "replay.json").read_bytes())
+        if report != experiment():
+            raise ValueError("replay drift")
 
     def at(x, y):
         return np.array([(x - W/2)/100, (H/2 - y)/100, 0.0])
@@ -56,8 +63,43 @@ def render(target, cache):
                 raise ValueError(text)
             self.add(obj)
 
+        def residency_plot(self):
+            b, t = self.box, self.label
+            b(0, 0, W, 14, TEAL)
+            t("STRATA     /     PHOTON KV                                         QWEN4-35B-A3B     •     GSQ-RCO IQ3_S", 88, 72, 26, TEAL, True)
+            t("KV を同じ INT8 のまま RAM と VRAM に分ける", 84, 166, 62, bold=True)
+            t("RTX 5060 Ti 16 GB    /    上限 131,072 セル    /    常駐枠 20,480 セル    /    エキスパート枠 102", 88, 248, 32, GREY)
+            b(88, 303, W-176, 2, INK)
+            b(W/2, 361, 2, 486, GRID)
+            full = capacity["gpu_payload_before"]
+            streamed = capacity["gpu_payload_after"]
+            if paired["wddm_saved_bytes"] <= 0:
+                raise ValueError("expected a measured decrease for this chart")
+            plots = [(88, "01    KV 本体の VRAM 容量", "計算値", [full, streamed]),
+                     (1200, "02    プロセスの専用 GPU メモリ", "実測値", paired["wddm_ready_bytes"])]
+            for x, title, subtitle, values in plots:
+                t(title, x, 383, 37, bold=True, limit=750)
+                t(subtitle, x+946, 383, 27, GREY, True, "right")
+                for i, (name, value, c) in enumerate(zip(("全常駐", "分散後"), values, (BLUE, TEAL))):
+                    y = 486 + 132*i
+                    t(name, x, y, 31, c, True)
+                    t(f"{value/2**20:,.2f} MiB", x+946, y, 33, c, True, "right")
+                    b(x, y+37, 946, 32, GRID)
+                    b(x, y+37, 946*value/values[0], 32, c)
+                saved = values[0] - values[1]
+                t(f"{saved/2**20:,.2f} MiB 減", x, 791, 49, TEAL, True)
+                t(f"{100*saved/values[0]:.3f} % 減", x+946, 791, 36, TEAL, True, "right")
+            b(88, 882, W-176, 2, GRID)
+            t("RAM に全層の正本 1,320 MiB を保持。右は READY 後の WDDM 3 標本の中央値で、作業領域も含む。", 88, 943, 32, GREY)
+            t(f"短文 {paired['first_vectors']} 問で先頭ロジット全要素と生成した計 {paired['emitted_ids']} トークンが一致", 88, 1055, 43, bold=True)
+            b(88, 1134, W-176, 2, INK)
+            t("入力は 41〜46 トークン。各設定 1 起動。128K 全長での出力一致や速度向上は未検証。", 88, 1194, 29, GREY)
+
         def construct(self):
             self.norm = m.Text("国", font=FONT, font_size=48).height * 100
+            if residency:
+                self.residency_plot()
+                return
             b, t = self.box, self.label
             b(0, 0, W, 14, TEAL)
             t("STRATA     /     KV CACHE RESEARCH", 88, 74, 26, TEAL, True)
@@ -119,9 +161,11 @@ def render(target, cache):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
-    output = parser.parse_args().output.resolve()
+    parser.add_argument("--residency", action="store_true")
+    args = parser.parse_args()
+    output = args.output.resolve()
     if output.exists() or output.suffix != ".png":
         parser.error("supply a fresh PNG path")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
-        render(output, Path(work))
+        render(output, Path(work), residency=args.residency)

@@ -1,0 +1,391 @@
+{
+  "device": "RTX 5060 Ti 16 GB, Windows x64",
+  "geometry": "q4_lite",
+  "sha256": {
+    "engine": "e1c4ac6e78e94ec0f7a40e74c496ff32c46553645e0c1f69f71b1d5daff548e1",
+    "experts": "fb87f9f05d5ba617ee3b169e72a48c455a272c85a121594b844f3cfc5800186c",
+    "index": "b2f3893249c7c402f072e8449b8a36fea5f7f82efc13abb08b6687627809601c",
+    "profile": "0adeafcca6d7b22d1d4271d8af49dd16fd4d231f64811ca81a3200d1722c72fd",
+    "trunk": "2f25086d79f24050cfc42aed60a249d7254645afc1a88d63167678db4294f773",
+    "ple": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "dense": "91a03984bc98782ae1f8c616a865c805259c8e475168672500ab553d703fb561"
+  },
+  "args": [
+    "--serve",
+    "--greedy",
+    "--mmap-experts",
+    "--pack",
+    "PACK",
+    "--native",
+    "TRUNK",
+    "--ple-gguf",
+    "PLE",
+    "--expert-profile",
+    "PROFILE",
+    "--spec",
+    "2",
+    "--max-context",
+    "131072",
+    "--kv",
+    "int8",
+    "--expert-cache",
+    "96",
+    "--prefill",
+    "256",
+    "--ple-io",
+    "mmap",
+    "--vram-reserve-mib",
+    "2048",
+    "--resident-budget-gib",
+    "0",
+    "--ram-keep-gib",
+    "7",
+    "--prompt-cache",
+    "0",
+    "--conversation-cache-mib",
+    "0",
+    "--lookup-max-t",
+    "0",
+    "--suffix-draft",
+    "0",
+    "--eos-ids",
+    "248044,248046"
+  ],
+  "env": {
+    "STRATA_ARENA_RAM_WAIT_S": "0",
+    "STRATA_HC_Q8": "1",
+    "STRATA_HP_LIGHTCONE": "1",
+    "STRATA_KV_STAGE_OWN": "1",
+    "STRATA_PHOTON_KV": "1",
+    "STRATA_PHOTON_ROUTER_EPS": "0",
+    "STRATA_PIN_RESERVE_MIB": "1280",
+    "STRATA_PREFILL_CPU_SHARE": "0",
+    "STRATA_RAM_SQUEEZE": "off",
+    "STRATA_VRAM_FREE": "device"
+  },
+  "cases": [
+    {
+      "id": "single_digit",
+      "limit": 1,
+      "prompt": "17 から 12 を引いた答えを、半角数字1文字で答えてください。",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        974,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        16,
+        22,
+        213668,
+        220,
+        16,
+        17,
+        91018,
+        96411,
+        148850,
+        187760,
+        28452,
+        5205,
+        96569,
+        96518,
+        99129,
+        16,
+        99943,
+        15685,
+        96517,
+        149657,
+        68798,
+        1710,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069
+      ],
+      "input_ids_sha256": "8335cb3d1751a5b57a2d6eb2abb67d2126e44dcf697736cb85db498588f0fed4"
+    },
+    {
+      "id": "repeat_letter",
+      "limit": 1,
+      "prompt": "次の角括弧内の英大文字を一文字だけ復唱してください。[R]",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        974,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        160868,
+        96518,
+        97728,
+        99430,
+        174641,
+        96592,
+        95779,
+        99943,
+        188067,
+        99943,
+        149130,
+        99370,
+        98054,
+        172808,
+        1710,
+        58,
+        49,
+        60,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069
+      ],
+      "input_ids_sha256": "4db2a99262ac436f59f19dde379e0505e0e0bd277c24071299287e7c25411e47"
+    },
+    {
+      "id": "countdown",
+      "limit": 8,
+      "prompt": "半角数字だけで、9から1までの整数を降順に半角スペースで区切って書いてください。",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        974,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        96569,
+        96518,
+        99129,
+        159524,
+        5205,
+        24,
+        52122,
+        16,
+        160203,
+        113282,
+        28452,
+        96728,
+        100345,
+        19054,
+        96569,
+        96518,
+        183390,
+        15685,
+        95969,
+        217149,
+        177527,
+        68798,
+        1710,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069
+      ],
+      "input_ids_sha256": "3545e4ba6fe9288156a025b8170d7d06358abea736125af493503d66fbf29db0"
+    }
+  ],
+  "full": {
+    "info": {
+      "context": 131072,
+      "kv_resident": 0,
+      "spec": 2,
+      "mtp_max": 0,
+      "lookup": 0,
+      "conversation_cache_mib": 0,
+      "expert_slots": 102,
+      "expert_cache_mib": 123,
+      "prefill_cap": 256,
+      "pool_workers": 5,
+      "arena_mib": 0,
+      "vram_free_mib": 10586,
+      "engine": "0.1.79",
+      "kv": "int8",
+      "pcie_frac": "0.10"
+    },
+    "outputs": [
+      {
+        "tokens": [
+          20
+        ],
+        "first_sha256": "8c66d547cc993bfd417591c2e2b661aa8105b52c5d050e95a9cd48cc4292dfe2",
+        "finish": "length",
+        "first_winner": 20
+      },
+      {
+        "tokens": [
+          49
+        ],
+        "first_sha256": "7ef172b7550a3a8d3262d72e78dda1d15b396e5983f0f4a9aef1be77f27bf687",
+        "finish": "length",
+        "first_winner": 49
+      },
+      {
+        "tokens": [
+          24,
+          220,
+          23,
+          220,
+          22,
+          220,
+          21,
+          220
+        ],
+        "first_sha256": "9fc7b524e95dbef7f95c0be92ec108f69497c3beb27b018105b1b68d7a5e9b0a",
+        "finish": "length",
+        "first_winner": 24
+      }
+    ],
+    "traffic": [],
+    "overflow": false,
+    "exit": 0,
+    "memory": {
+      "wddm_process_dedicated_bytes": [
+        4953456640,
+        4953456640,
+        4953456640
+      ],
+      "board_free_mib": {
+        "after": 14724,
+        "before": 14561,
+        "ready": 9990
+      },
+      "host_free_bytes": {
+        "after": 15332433920,
+        "before": 13629460480,
+        "ready": 12856152064
+      },
+      "rss_ready_mib": 2291.50390625,
+      "private_ready_mib": 7121.890625
+    }
+  },
+  "stream": {
+    "info": {
+      "context": 131072,
+      "kv_resident": 20480,
+      "spec": 2,
+      "mtp_max": 0,
+      "lookup": 0,
+      "conversation_cache_mib": 0,
+      "expert_slots": 102,
+      "expert_cache_mib": 123,
+      "prefill_cap": 256,
+      "pool_workers": 5,
+      "arena_mib": 0,
+      "vram_free_mib": 11558,
+      "engine": "0.1.79",
+      "kv": "int8",
+      "pcie_frac": "0.10"
+    },
+    "outputs": [
+      {
+        "tokens": [
+          20
+        ],
+        "first_sha256": "8c66d547cc993bfd417591c2e2b661aa8105b52c5d050e95a9cd48cc4292dfe2",
+        "finish": "length",
+        "first_winner": 20
+      },
+      {
+        "tokens": [
+          49
+        ],
+        "first_sha256": "7ef172b7550a3a8d3262d72e78dda1d15b396e5983f0f4a9aef1be77f27bf687",
+        "finish": "length",
+        "first_winner": 49
+      },
+      {
+        "tokens": [
+          24,
+          220,
+          23,
+          220,
+          22,
+          220,
+          21,
+          220
+        ],
+        "first_sha256": "9fc7b524e95dbef7f95c0be92ec108f69497c3beb27b018105b1b68d7a5e9b0a",
+        "finish": "length",
+        "first_winner": 24
+      }
+    ],
+    "traffic": [
+      {
+        "task": "single_digit",
+        "hit_pct": "95.65",
+        "lookups": 2760,
+        "rounded_mib": "0.5"
+      },
+      {
+        "task": "repeat_letter",
+        "hit_pct": "95.24",
+        "lookups": 2310,
+        "rounded_mib": "0.4"
+      },
+      {
+        "task": "countdown",
+        "hit_pct": "96.30",
+        "lookups": 3780,
+        "rounded_mib": "0.6"
+      }
+    ],
+    "overflow": false,
+    "exit": 0,
+    "memory": {
+      "wddm_process_dedicated_bytes": [
+        3936989184,
+        3936989184,
+        3936989184
+      ],
+      "board_free_mib": {
+        "after": 14378,
+        "before": 14609,
+        "ready": 10821
+      },
+      "host_free_bytes": {
+        "after": 17348022272,
+        "before": 15195131904,
+        "ready": 12689596416
+      },
+      "rss_ready_mib": 3632.03515625,
+      "private_ready_mib": 7530.8203125
+    }
+  }
+}
