@@ -68,6 +68,22 @@ inline bool df2_batch_backoff(int active_slots, int max_active_slots) {
     return max_active_slots > 0 && active_slots > max_active_slots;
 }
 
+/// Decide whether to collect this active slot's committed taps after verification.
+template<class Drafter>
+inline bool df2_collect_taps(bool backoff, bool& skipped, Drafter& drafter) {
+    if (backoff) {
+        skipped = true;
+        return false;
+    }
+    if (skipped) {
+        // Never catch up across a gap. Drop deferred rows and invalidate the
+        // old ring epoch before the first fresh rows are gathered or deferred.
+        drafter.reset();
+        skipped = false;
+    }
+    return true;
+}
+
 /// Pack active slots in canonical ascending slot order when they fit in one window so CUDA graphs reuse 100%.
 inline bool df2_canonical_slot_order(bool batch_df2, bool wide_df2, bool df2_backoff, int active_slots, int win_cap) {
     return batch_df2 && (wide_df2 || df2_backoff) && active_slots > 0 && active_slots <= win_cap;

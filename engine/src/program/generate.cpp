@@ -20314,9 +20314,9 @@ int main(int argc, char** argv) {
                     sl.p += 1;
                 }
 #if defined(STRATA_HAVE_DFLASH2)
-                if (batch_df2 && sl.active && (df2_backoff || sl.df2_skipped)) {
+                if (batch_df2 && sl.active && !strata::program::batch_groups::df2_collect_taps(
+                        df2_backoff, sl.df2_skipped, *slot_df2[(size_t) b])) {
                     sl.draft_ready = false;
-                    sl.df2_skipped = true;
                 } else if (batch_df2 && sl.active) {
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
                     // from the last committed token.  The window's host sync is behind us, so the taps are final.

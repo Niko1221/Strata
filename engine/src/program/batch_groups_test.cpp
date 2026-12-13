@@ -312,6 +312,22 @@ int main() {
           "df2 backoff: active <= threshold or disabled keeps DFlash2 active");
     check(bg::df2_batch_backoff(5, 4) && bg::df2_batch_backoff(16, 4) && bg::df2_batch_backoff(32, 4),
           "df2 backoff: active > threshold engages backoff");
+    {
+        struct Drafter {
+            int resets = 0;
+            void reset() { ++resets; }
+        } d;
+        bool skipped = false;
+        auto collect = [&](int active) {
+            return bg::df2_collect_taps(bg::df2_batch_backoff(active, 4), skipped, d);
+        };
+        check(collect(2) && !skipped && d.resets == 0, "df2: ordinary windows keep the ring");
+        check(!collect(5) && !collect(5) && skipped && d.resets == 0, "df2: high concurrency skips taps");
+        check(collect(2) && !skipped && d.resets == 1, "df2: 5 to 2 resets stale taps before collecting fresh rows");
+        check(collect(2) && d.resets == 1, "df2: subsequent windows retain fresh taps");
+        skipped = true;   // admitted during backoff
+        check(collect(4) && !skipped && d.resets == 2, "df2: skipped admission recovers at the threshold");
+    }
     check(bg::df2_canonical_slot_order(true, false, true, 8, 8) &&
           bg::df2_canonical_slot_order(true, true, false, 4, 64) &&
           !bg::df2_canonical_slot_order(true, false, true, 16, 8) &&
