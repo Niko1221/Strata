@@ -804,7 +804,10 @@ void Gemm::set_stream(void* stream, void* side_override) {
     side_stream_override_ = side_override;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     if (handle_ != nullptr) {
-        (void) cublasSetStream((cublasHandle_t) handle_, (cudaStream_t) stream);
+        auto h = (cublasHandle_t) handle_;
+        note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
+        // cublasSetStream resets the workspace on both entry and return.
+        note(cublasSetWorkspace(h, workspace_, ws_bytes_), "cublasSetWorkspace");
     }
 #endif
 }
