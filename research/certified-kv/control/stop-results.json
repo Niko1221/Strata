@@ -1,0 +1,584 @@
+{
+  "device": "NVIDIA GeForce RTX 5060 Ti",
+  "engine_sha256": "28ee5b6fe54fcab21d98dc25c1a6042dbb41fcb96e5c3aa44997b9d7c1443996",
+  "probe_sha256": "c4e7cac34e8c4632ddbec759d3fd6c199a7faa779de1332eb121b2d5a72ac81a",
+  "summary": {
+    "comparisons": {
+      "branch": {
+        "committed_hashes": {
+          "gdn": false,
+          "kv": false,
+          "ple": true,
+          "pooled": false
+        },
+        "first_logits_equal": false,
+        "ids_equal": true
+      },
+      "cap": {
+        "first_logits_equal": false,
+        "ids_equal": true
+      },
+      "live": {
+        "committed_hashes": {
+          "gdn": false,
+          "kv": false,
+          "ple": true,
+          "pooled": false
+        },
+        "first_logits_equal": false,
+        "ids_equal": true
+      },
+      "stop2051": {
+        "first_logits_equal": false,
+        "ids_equal": true
+      },
+      "stop2052": {
+        "first_logits_equal": false,
+        "ids_equal": true
+      }
+    },
+    "passed": false,
+    "scope": "First full vocabulary logit row per GEN and emitted IDs. State fingerprints are diagnostics, not proofs of cache equality. Synthetic single-GPU suffix windows only."
+  },
+  "stopped": {
+    "branch": {
+      "accepted": 0,
+      "cap": 4,
+      "checkpoint_at": [],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "b7c9534fcea3103ed96496274ad5f127d365516323dca5d60b24d93d6380d1f2",
+      "ids": [
+        25358,
+        78229,
+        83985,
+        28113
+      ],
+      "offered": 0,
+      "prompt": 2053,
+      "prompt_sha256": "94e6e6eaab353211b9543d393e39791545c025fe8957678059710c6314e5012d",
+      "resume": 2049,
+      "retained": 1,
+      "state": {
+        "L": "2056",
+        "dead": "61111b347b1f4bc7",
+        "gdn": "13936097960820db",
+        "kv": "af85af954a5e4254",
+        "mtp": "14650fb0739d0383",
+        "ple": "735637285005f903",
+        "ple_prev": "78229,83985",
+        "pooled": "0f017597c5d906e4",
+        "pooled_full": "b3f5f3150fa8ea40",
+        "stale": "14650fb0739d0383",
+        "tail": "6e0170d1ea024dcd"
+      },
+      "windows": [
+        [
+          2052,
+          1
+        ],
+        [
+          2053,
+          1
+        ],
+        [
+          2054,
+          1
+        ],
+        [
+          2055,
+          1
+        ]
+      ]
+    },
+    "cap": {
+      "accepted": 0,
+      "cap": 2,
+      "checkpoint_at": [],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "028b6a24683d4cc51c33305f193337f6a98fd1b7e97e4c5fbbf5e548a6dc68e9",
+      "ids": [
+        443,
+        4897
+      ],
+      "offered": 1,
+      "prompt": 2051,
+      "prompt_sha256": "26361b4af50cf1a67bb6f9b7053ff6e21f0e2137ed67fea7ac1812021b1ae0d5",
+      "resume": 2049,
+      "retained": 1,
+      "state": {
+        "L": "2052",
+        "dead": "61111b347b1f4bc7",
+        "gdn": "b1f7cb4bacf3d7c1",
+        "kv": "f3aed82f9b9d6478",
+        "mtp": "14650fb0739d0383",
+        "ple": "1567c617893e5b82",
+        "ple_prev": "66965,443",
+        "pooled": "67b6108c4982c29a",
+        "pooled_full": "ad91e3d0d40ad86e",
+        "stale": "14650fb0739d0383",
+        "tail": "cc81d950efafabef"
+      },
+      "windows": [
+        [
+          2050,
+          1
+        ],
+        [
+          2051,
+          2
+        ]
+      ]
+    },
+    "live": {
+      "accepted": 0,
+      "cap": 1,
+      "checkpoint_at": [],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "f3c59926b462e90d59f3d5ee147faae641202b749e66a57a980334c0e42d82fc",
+      "ids": [
+        29564
+      ],
+      "offered": 0,
+      "prompt": 2053,
+      "prompt_sha256": "c81ffcea581418d54eeae80611aae73e062b39c0db7c5d7970c8265e9415c760",
+      "resume": 2052,
+      "retained": 1,
+      "state": {
+        "L": "2053",
+        "dead": "61111b347b1f4bc7",
+        "gdn": "08f504adc82d3c03",
+        "kv": "597fe9986d0bdc5f",
+        "mtp": "14650fb0739d0383",
+        "ple": "ad2be50f25f49ccd",
+        "ple_prev": "443,4897",
+        "pooled": "67b6108c4982c29a",
+        "pooled_full": "ad91e3d0d40ad86e",
+        "stale": "2b9c9aef8e432d6d",
+        "tail": "8f3334e770d72aae"
+      },
+      "windows": [
+        [
+          2052,
+          1
+        ]
+      ]
+    },
+    "ready": {
+      "device_verified": true,
+      "expert_slots": 6944,
+      "fill_seconds": 98.0,
+      "info": {
+        "context": "131072",
+        "conversation_cache_mib": "0",
+        "cvec": "0",
+        "expert_slots": "6944",
+        "expert_slots_primary": "6944",
+        "experts": "10240",
+        "kv": "int8",
+        "kv_resident": "20480",
+        "lookup": "3",
+        "mtp_max": "2",
+        "prefill_cap": "256",
+        "spec": "2"
+      },
+      "k16_banner": false,
+      "normalization_prefix": 8,
+      "profile_filled": 6944,
+      "vram_gib": 8.1
+    },
+    "stop2051": {
+      "accepted": 0,
+      "cap": 32,
+      "checkpoint_at": [
+        2049
+      ],
+      "dropped": [
+        [
+          2051,
+          2,
+          1
+        ]
+      ],
+      "finish": "cancel",
+      "first_logits": "028b6a24683d4cc51c33305f193337f6a98fd1b7e97e4c5fbbf5e548a6dc68e9",
+      "ids": [
+        443
+      ],
+      "offered": 0,
+      "prompt": 2051,
+      "prompt_sha256": "26361b4af50cf1a67bb6f9b7053ff6e21f0e2137ed67fea7ac1812021b1ae0d5",
+      "resume": 0,
+      "retained": 1,
+      "state": {
+        "L": "2051",
+        "dead": "61111b347b1f4bc7",
+        "gdn": "5a80fe93790e7306",
+        "kv": "1ed49b65e6ed46ff",
+        "mtp": "14650fb0739d0383",
+        "ple": "ad2be50f25f49ccd",
+        "ple_prev": "2075,66965",
+        "pooled": "ff2bba3ef07d8633",
+        "pooled_full": "67b6108c4982c29a",
+        "stale": "5cbd9a8bc753f480",
+        "tail": "5534eccdcaf8df57"
+      },
+      "windows": [
+        [
+          2050,
+          1
+        ],
+        [
+          2051,
+          2
+        ]
+      ]
+    },
+    "stop2052": {
+      "accepted": 0,
+      "cap": 32,
+      "checkpoint_at": [],
+      "dropped": [
+        [
+          2052,
+          2,
+          1
+        ]
+      ],
+      "finish": "cancel",
+      "first_logits": "bbc47987c231c8b4bd1e84706b64791e1dfd507ddfd280dabbec96f2c3d7f8af",
+      "ids": [
+        4897
+      ],
+      "offered": 0,
+      "prompt": 2052,
+      "prompt_sha256": "e891afb18e6e85804d8aad9a38afaa540a27b235bdc9506ff18970695905b178",
+      "resume": 2049,
+      "retained": 1,
+      "state": {
+        "L": "2052",
+        "dead": "61111b347b1f4bc7",
+        "gdn": "29edd8c176e42ac5",
+        "kv": "5ad667580f961952",
+        "mtp": "14650fb0739d0383",
+        "ple": "2e9df8923226f269",
+        "ple_prev": "66965,443",
+        "pooled": "fc6bd4f3a4705652",
+        "pooled_full": "f8365d028e0b9b1e",
+        "stale": "14650fb0739d0383",
+        "tail": "18eb69871882a238"
+      },
+      "windows": [
+        [
+          2051,
+          1
+        ],
+        [
+          2052,
+          2
+        ]
+      ]
+    }
+  },
+  "fresh": {
+    "branch": {
+      "accepted": 0,
+      "cap": 4,
+      "checkpoint_at": [
+        2049
+      ],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "99e07d174250834856bfd56374828dede8fa812f92079206b3a3aaf4f6f53572",
+      "ids": [
+        25358,
+        78229,
+        83985,
+        28113
+      ],
+      "offered": 0,
+      "prompt": 2053,
+      "prompt_sha256": "94e6e6eaab353211b9543d393e39791545c025fe8957678059710c6314e5012d",
+      "resume": 0,
+      "retained": 1,
+      "state": {
+        "L": "2056",
+        "dead": "30a13fd57a3ed29c",
+        "gdn": "122a129ce13c41f9",
+        "kv": "bec24f41278662d1",
+        "mtp": "14650fb0739d0383",
+        "ple": "735637285005f903",
+        "ple_prev": "78229,83985",
+        "pooled": "7ae43482c5a83845",
+        "pooled_full": "c261b2d66cfc0d66",
+        "stale": "14650fb0739d0383",
+        "tail": "b989b99b708afb6b"
+      },
+      "windows": [
+        [
+          2052,
+          1
+        ],
+        [
+          2053,
+          1
+        ],
+        [
+          2054,
+          1
+        ],
+        [
+          2055,
+          1
+        ]
+      ]
+    },
+    "live": {
+      "accepted": 0,
+      "cap": 1,
+      "checkpoint_at": [
+        2049
+      ],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "e7422829d72718ae3c8129ff993995782b4996fc8ac24ab4a2ca49374b6a8df7",
+      "ids": [
+        29564
+      ],
+      "offered": 0,
+      "prompt": 2053,
+      "prompt_sha256": "c81ffcea581418d54eeae80611aae73e062b39c0db7c5d7970c8265e9415c760",
+      "resume": 0,
+      "retained": 1,
+      "state": {
+        "L": "2053",
+        "dead": "7516388564310168",
+        "gdn": "5de49aed15b2ba37",
+        "kv": "6175e9d558409c28",
+        "mtp": "14650fb0739d0383",
+        "ple": "ad2be50f25f49ccd",
+        "ple_prev": "443,4897",
+        "pooled": "3a8095ce9b287dbf",
+        "pooled_full": "f5d02e0d9965dca4",
+        "stale": "caeb7ae2f0433638",
+        "tail": "39840248c78abc8a"
+      },
+      "windows": [
+        [
+          2052,
+          1
+        ]
+      ]
+    },
+    "long": {
+      "accepted": 1,
+      "cap": 3,
+      "checkpoint_at": [
+        2049
+      ],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "5bc2563d1c2e6b5411a7561b5c3936b02ad4423f7a16751d6a59e5685ddd0813",
+      "ids": [
+        443,
+        4897,
+        29564
+      ],
+      "offered": 1,
+      "prompt": 2051,
+      "prompt_sha256": "26361b4af50cf1a67bb6f9b7053ff6e21f0e2137ed67fea7ac1812021b1ae0d5",
+      "resume": 0,
+      "retained": 1,
+      "state": {
+        "L": "2053",
+        "dead": "0016f200903ac4dc",
+        "gdn": "75575aa85e5692a3",
+        "kv": "c224ff1fe85e3c36",
+        "mtp": "14650fb0739d0383",
+        "ple": "ad2be50f25f49ccd",
+        "ple_prev": "443,4897",
+        "pooled": "52beefd56bf0ff78",
+        "pooled_full": "9905068c37b6fbef",
+        "stale": "3cb92e0c04281083",
+        "tail": "d9d4c173f1834340"
+      },
+      "windows": [
+        [
+          2050,
+          1
+        ],
+        [
+          2051,
+          2
+        ]
+      ]
+    },
+    "ready": {
+      "device_verified": true,
+      "expert_slots": 6944,
+      "fill_seconds": 44.5,
+      "info": {
+        "context": "131072",
+        "conversation_cache_mib": "0",
+        "cvec": "0",
+        "expert_slots": "6944",
+        "expert_slots_primary": "6944",
+        "experts": "10240",
+        "kv": "int8",
+        "kv_resident": "20480",
+        "lookup": "3",
+        "mtp_max": "2",
+        "prefill_cap": "256",
+        "spec": "2"
+      },
+      "k16_banner": false,
+      "normalization_prefix": 8,
+      "profile_filled": 6944,
+      "vram_gib": 8.1
+    },
+    "reset1": {
+      "accepted": 0,
+      "cap": 1,
+      "checkpoint_at": [],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "7747166a4b71b78dc52070cfb6abbac10c6d8c94a100f995de40d1343d47ed23",
+      "ids": [
+        25
+      ],
+      "offered": 0,
+      "prompt": 3,
+      "prompt_sha256": "9fed5c57e29c3410bec9f322145690681d2ead5cc95fc7b5e0950a7c397e9c35",
+      "resume": 0,
+      "retained": 0,
+      "state": {
+        "L": "3",
+        "dead": "5fc5c8937ec07b42",
+        "gdn": "4bb27420add184e5",
+        "kv": "0ee17d9a4b4e0b3b",
+        "mtp": "14650fb0739d0383",
+        "ple": "cd7088cf3eb23733",
+        "ple_prev": "11,1879",
+        "pooled": "14650fb0739d0383",
+        "pooled_full": "5fc5c8937ec07b42",
+        "stale": "f3ff75cf326f2e96",
+        "tail": "f3b35ce8207d862e"
+      },
+      "windows": [
+        [
+          2,
+          1
+        ]
+      ]
+    },
+    "reset2": {
+      "accepted": 0,
+      "cap": 1,
+      "checkpoint_at": [],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "7747166a4b71b78dc52070cfb6abbac10c6d8c94a100f995de40d1343d47ed23",
+      "ids": [
+        25
+      ],
+      "offered": 0,
+      "prompt": 3,
+      "prompt_sha256": "9fed5c57e29c3410bec9f322145690681d2ead5cc95fc7b5e0950a7c397e9c35",
+      "resume": 0,
+      "retained": 0,
+      "state": {
+        "L": "3",
+        "dead": "5fc5c8937ec07b42",
+        "gdn": "4bb27420add184e5",
+        "kv": "0ee17d9a4b4e0b3b",
+        "mtp": "14650fb0739d0383",
+        "ple": "cd7088cf3eb23733",
+        "ple_prev": "11,1879",
+        "pooled": "14650fb0739d0383",
+        "pooled_full": "5fc5c8937ec07b42",
+        "stale": "0b70032d27e6d5a0",
+        "tail": "f3b35ce8207d862e"
+      },
+      "windows": [
+        [
+          2,
+          1
+        ]
+      ]
+    },
+    "reset3": {
+      "accepted": 0,
+      "cap": 1,
+      "checkpoint_at": [],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "7747166a4b71b78dc52070cfb6abbac10c6d8c94a100f995de40d1343d47ed23",
+      "ids": [
+        25
+      ],
+      "offered": 0,
+      "prompt": 3,
+      "prompt_sha256": "9fed5c57e29c3410bec9f322145690681d2ead5cc95fc7b5e0950a7c397e9c35",
+      "resume": 0,
+      "retained": 0,
+      "state": {
+        "L": "3",
+        "dead": "5fc5c8937ec07b42",
+        "gdn": "4bb27420add184e5",
+        "kv": "0ee17d9a4b4e0b3b",
+        "mtp": "14650fb0739d0383",
+        "ple": "cd7088cf3eb23733",
+        "ple_prev": "11,1879",
+        "pooled": "14650fb0739d0383",
+        "pooled_full": "5fc5c8937ec07b42",
+        "stale": "fd9a52f7ded49667",
+        "tail": "f3b35ce8207d862e"
+      },
+      "windows": [
+        [
+          2,
+          1
+        ]
+      ]
+    },
+    "same": {
+      "accepted": 0,
+      "cap": 1,
+      "checkpoint_at": [
+        2049
+      ],
+      "dropped": [],
+      "finish": "length",
+      "first_logits": "8505ca86ba5efe5a8eebe2200589b9f13d2dc61dd6105e881256491c4b74461d",
+      "ids": [
+        4897
+      ],
+      "offered": 0,
+      "prompt": 2052,
+      "prompt_sha256": "e891afb18e6e85804d8aad9a38afaa540a27b235bdc9506ff18970695905b178",
+      "resume": 0,
+      "retained": 1,
+      "state": {
+        "L": "2052",
+        "dead": "8a57bfda148c8d7a",
+        "gdn": "8116ce98f2bbc92e",
+        "kv": "d8acb019baf6c3a7",
+        "mtp": "14650fb0739d0383",
+        "ple": "1567c617893e5b82",
+        "ple_prev": "66965,443",
+        "pooled": "a14097c9b34dcb38",
+        "pooled_full": "602a12e5c9254061",
+        "stale": "14650fb0739d0383",
+        "tail": "a6b80159a6b4e0a3"
+      },
+      "windows": [
+        [
+          2051,
+          1
+        ]
+      ]
+    }
+  }
+}

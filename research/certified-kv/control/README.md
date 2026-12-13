@@ -52,6 +52,22 @@ fresh requests, including all output IDs and the first vocabulary
 logits. Later logit vectors are outside this diagnostic. An unobserved
 drop cannot count as a pass.
 
+**The first [device run](stop-results.json) failed the exact numeric
+comparison.** On an RTX 5060 Ti with the Q4 Lite v0.11.18 executable,
+the server reported both deferred drops at 2,051 and 2,052, each with
+width two. The second request and the branch resumed at the 2,049
+checkpoint. Continuation after the cap resumed at 2,052. All five ID
+comparisons agreed. None of the five first-logit hashes agreed across
+the two processes. The GDN, KV and pooled-key fingerprints differed
+on the branch and continuation, while PLE matched.
+
+The first row already differed before the first STOP, when both
+processes started the same 2,051-token prompt without reuse. Within the
+first process the capped replay and first request had equal first-row
+hashes. The initial run retained hashes only. It can neither measure
+the numeric error nor isolate the cause. Do not infer suffix leakage,
+bitwise rollback or a verified margin from these observations.
+
 The [formal supplement](https://github.com/zapabob/photon-reset-certificates/tree/f6c642b8bb16e266c796d36048bfebdb79f2c09f/extensions/speculative)
 states the clean-prefix and side-state assumptions separately. Its
 noninterference theorem uses masked reads and append-only writes. A
