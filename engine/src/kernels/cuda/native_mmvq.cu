@@ -37,6 +37,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/core/r9700_q4.hpp"
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
@@ -3769,6 +3770,14 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
         if (ncols >= 1 && ncols <= 7 && rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     }
 #endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact()) {
+        if (ncols >= 4 && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_Q8_WMMA", false) &&
+            rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+        if (ncols >= 1 && ncols <= 3 && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_Q8_DPP", false) &&
+            rdna_q80_dpp_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+    }
+#endif
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -3852,9 +3861,14 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 static int dense_i8_tc_min_t() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
-        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+        if (e != nullptr && e[0] != '\0') return std::max(1, std::atoi(e));
+        return -1;
     }();
-    return v;
+    if (v > 0) return v;
+#if defined(__HIPCC__)
+    if (strata::core::r9700_q4_dense_wmma()) return strata::core::r9700_q4_dense_wmma_min_t();
+#endif
+    return 9;
 }
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

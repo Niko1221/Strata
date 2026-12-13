@@ -391,12 +391,13 @@ constexpr int kTreeDfsCols = 8;
 constexpr int kTreeDfsRG = 4;
 constexpr int kTreeDfsRPG = S / kTreeDfsRG;  // 32
 
+template <int kMaxStack>
 __global__ void __launch_bounds__(32) gdn_tree_dfs_split8_kernel(
     const float* state_, const float* hbuf_, int C,
     const float* gate_, const float* beta_, float* y_raw_,
     int h_k, int h_v, int T, const int32_t* d_dfs_ops_) {
     __shared__ __align__(16) float sk[S], sq[S];
-    __shared__ float s_stack[2][kTreeDfsRPG][32];
+    __shared__ float s_stack[kMaxStack][kTreeDfsRPG][32];
 
     const int head = (int) blockIdx.x;
     const int c0 = (int) blockIdx.y * kTreeDfsCols;
@@ -521,6 +522,51 @@ __global__ void __launch_bounds__(S) gdn_tree_out_norm_kernel(
 // ============================================================================
 // 4. QSA Tree Ancestor Cell Append (zero change to qsa_decode_attn.cu!)
 // ============================================================================
+__global__ void __launch_bounds__(32) qsa_tree_fill_sel_steps_kernel(
+    const int32_t* __restrict__ step_in, int32_t* __restrict__ step_attn,
+    const uint32_t* __restrict__ d_anc_mask, int T, int32_t idx_block, int32_t w_max) {
+    const int u = (int) threadIdx.x;
+    if (u >= T) return;
+    const int32_t pos0 = step_in[kStepPos];
+    const int32_t depth = __popc(d_anc_mask[u]);
+    const int32_t pos_u = pos0 + depth;
+    const int32_t n_kv = pos_u + 1;
+    const int32_t n_bid = n_kv / idx_block;
+    const int32_t width = (n_kv < w_max) ? n_kv : w_max;
+    int32_t* st_out = step_attn + u * kStepCount;
+    st_out[kStepPos]   = pos_u;
+    st_out[kStepNKv]   = n_kv;
+    st_out[kStepNBid]  = n_bid;
+    st_out[kStepWidth] = width;
+}
+
+__global__ void __launch_bounds__(256) qsa_tree_remap_sel_ids_kernel(
+    int32_t* __restrict__ sel, const int32_t* __restrict__ step_in,
+    const int32_t* __restrict__ step_attn, const uint32_t* __restrict__ d_anc_mask,
+    int64_t cap) {
+    const int u = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int32_t pos0 = step_in[kStepPos];
+    const int32_t width = step_attn[u * kStepCount + kStepWidth];
+    __shared__ int32_t s_anc[16];
+    const uint32_t inc = d_anc_mask[u] | (1u << u);
+    if (tid < 16) {
+        if ((inc >> tid) & 1u) {
+            const int ord = __popc(inc & ((1u << tid) - 1u));
+            s_anc[ord] = tid;
+        }
+    }
+    __syncthreads();
+    int32_t* row = sel + (size_t) u * cap;
+    for (int j = tid; j < width; j += 256) {
+        const int32_t c = row[j];
+        if (c >= pos0) {
+            const int d = c - pos0;
+            if (d < 16) row[j] = pos0 + s_anc[d];
+        }
+    }
+}
+
 __global__ void __launch_bounds__(32) qsa_tree_append_ancestors_kernel(
     int32_t* __restrict__ sel, const int32_t* __restrict__ step_in, int32_t* __restrict__ step_attn,
     const uint32_t* __restrict__ d_anc_mask, int64_t cap) {
@@ -532,7 +578,7 @@ __global__ void __launch_bounds__(32) qsa_tree_append_ancestors_kernel(
     const int32_t w_hist = st_in[kStepWidth];
     const uint32_t inc = d_anc_mask[u] | (1u << u);
 
-    if (lane < kTreeMaxT && ((inc >> lane) & 1u)) {
+    if (lane < (int) gridDim.x && ((inc >> lane) & 1u)) {
         const int ord = __popc(inc & ((1u << lane) - 1u));
         const int dst = w_hist + ord;
         if (dst < (int) cap) sel[(size_t) u * cap + dst] = pos0 + lane;
@@ -878,7 +924,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
                       const uint32_t* d_anc_mask, void* stream, void* xq_q8_1,
                       const int32_t* d_dfs_ops) {
     (void) d_anc_mask;
-    if (T < 1 || T > kTreeMaxT) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 8]");
+    if (T < 1 || T > 16) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 16]");
     if (d_dfs_ops == nullptr) throw std::invalid_argument("gdn_tree_wy_norm: d_dfs_ops required");
     (void) d_parent;
 #if !defined(__HIPCC__)
@@ -890,7 +936,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
         int maj = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             strata::cc_major_of(maj) >= 8) {
-            (void) cudaFuncSetAttribute(gdn_tree_dfs_split8_kernel,
+            (void) cudaFuncSetAttribute(gdn_tree_dfs_split8_kernel<2>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 65);
             (void) cudaGetLastError();
         }
@@ -899,8 +945,13 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
 #endif
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const dim3 dfs_grid((unsigned) h_v, (unsigned) (S / kTreeDfsCols));
-    launch_pdl(gdn_tree_dfs_split8_kernel, dfs_grid, dim3(32), 0, cs,
-               state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    if (T <= kTreeMaxT) {
+        launch_pdl(gdn_tree_dfs_split8_kernel<2>, dfs_grid, dim3(32), 0, cs,
+                   state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    } else {
+        launch_pdl(gdn_tree_dfs_split8_kernel<3>, dfs_grid, dim3(32), 0, cs,
+                   state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    }
     const dim3 norm_grid((unsigned) h_v, (unsigned) T);
     if (xq_q8_1 != nullptr) {
         launch_pdl(gdn_tree_out_norm_kernel<true>, norm_grid, dim3(S), 0, cs,
@@ -912,9 +963,26 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
     check("gdn_tree_wy_norm");
 }
 
+void qsa_tree_fill_sel_steps(const int32_t* step_in, int32_t* step_attn,
+                             const uint32_t* d_anc_mask, int T, const QsaShapes& s, void* stream) {
+    if (T < 1 || T > 16) throw std::invalid_argument("qsa_tree_fill_sel_steps: T out of range [1, 16]");
+    const int32_t w_max = (int32_t) (s.idx_top_k + s.idx_block - 1);
+    qsa_tree_fill_sel_steps_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+        step_in, step_attn, d_anc_mask, T, (int32_t) s.idx_block, w_max);
+    check("qsa_tree_fill_sel_steps");
+}
+
+void qsa_tree_remap_sel_ids(int32_t* sel, const int32_t* step_in, const int32_t* step_attn,
+                            const uint32_t* d_anc_mask, int T, int64_t cap, void* stream) {
+    if (T < 1 || T > 16) throw std::invalid_argument("qsa_tree_remap_sel_ids: T out of range [1, 16]");
+    qsa_tree_remap_sel_ids_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        sel, step_in, step_attn, d_anc_mask, cap);
+    check("qsa_tree_remap_sel_ids");
+}
+
 void qsa_tree_append_ancestors(int32_t* sel, const int32_t* step_in, int32_t* step_attn,
                                const uint32_t* d_anc_mask, int T, int64_t cap, void* stream) {
-    if (T < 1 || T > kTreeMaxT) throw std::invalid_argument("qsa_tree_append_ancestors: T out of range [1, 8]");
+    if (T < 1 || T > 16) throw std::invalid_argument("qsa_tree_append_ancestors: T out of range [1, 16]");
     qsa_tree_append_ancestors_kernel<<<(unsigned) T, 32, 0, (cudaStream_t) stream>>>(
         sel, step_in, step_attn, d_anc_mask, cap);
     check("qsa_tree_append_ancestors");

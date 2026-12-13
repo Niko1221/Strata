@@ -15,6 +15,8 @@
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
 #include "q4_verify_bw.hpp"
+#include "q4_r9700.hpp"
+#include "q4_verify_r9700.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -350,7 +352,7 @@ public:
                 // REVIEW-NV M6a: n = 2..4 as in 0.1.75.1 (the MTP K=2 / 3 windows); 8, 12, 16 (and 32 / 64) only when STRATA_NV_Q4 is on for this card
                 // or when DFlash2 was explicitly selected (`opt.warm_df2_windows`).  A failure above 4 turns off only the windows above 4.
                 std::vector<int> warm_ns = {2, 3, 4};
-                if (bw::enabled(device_) || opt.warm_df2_windows) {
+                if (bw::enabled(device_) || r9700::enabled(device_) || opt.warm_df2_windows) {
                     for (int n : {8, 12, 16}) warm_ns.push_back(n);
                     if (bw::enabled(device_)) {
                         if (max_ver_n_ >= 32) warm_ns.push_back(32);
@@ -831,6 +833,13 @@ public:
                 }
             }
         } else
+#else
+        if (n >= r9700::win_tc_min_n(device_) && n <= 16 && r9700::win_tc_on(device_) && gpu::r9700_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::r9700_verify_dense_use_x(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, n, pj_qkv_, c.conv_dim(), device_, s))
+                gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
+                gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        } else
 #endif
         {
             gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
@@ -889,6 +898,17 @@ public:
                 }
             }
         } else
+#else
+        if (n >= r9700::win_tc_min_n(device_) && n <= 16 && r9700::win_tc_on(device_) && gpu::r9700_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::r9700_verify_dense_use_x(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, n, pj_q_, 2 * c.q_dim(), device_, s))
+                gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, n, pj_k_, c.kv_dim(), device_, s))
+                gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, n, pj_v_, c.kv_dim(), device_, s))
+                gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, n, pj_ix_, as_.ix_width(), device_, s))
+                gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        } else
 #endif
         {
             gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
@@ -938,6 +958,13 @@ public:
             if (!gpu::bw_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
                 gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
         } else
+#else
+        if (n >= r9700::win_tc_min_n(device_) && n <= 16 && r9700::win_tc_on(device_) && gpu::r9700_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::r9700_verify_dense_use_x(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, n, pj_qkv_, c.conv_dim(), device_, s))
+                gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
+                gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        } else
 #endif
         {
             gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
@@ -984,6 +1011,17 @@ public:
                     gemv_dense(W.ix_qk, xr_sub, nb, ix_sub, as_.ix_width(), s);
                 }
             }
+        } else
+#else
+        if (n >= r9700::win_tc_min_n(device_) && n <= 16 && r9700::win_tc_on(device_) && gpu::r9700_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::r9700_verify_dense_use_x(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, n, pj_q_, 2 * c.q_dim(), device_, s))
+                gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, n, pj_k_, c.kv_dim(), device_, s))
+                gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, n, pj_v_, c.kv_dim(), device_, s))
+                gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            if (!gpu::r9700_verify_dense_use_x(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, n, pj_ix_, as_.ix_width(), device_, s))
+                gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
         } else
 #endif
         {
