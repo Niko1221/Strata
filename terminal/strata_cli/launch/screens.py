@@ -418,8 +418,9 @@ class StartScreen(Base):
                 self.say(f"Deleted '{name}'. Models and tuning results were not touched.")
 
         self.app.push_screen(ConfirmScreen(f"Delete the preset '{name}'?",
-                                           "Only the saved choices go. The model files and tuning results stay.",
-                                           [("yes", "Delete it"), ("no", "Keep it")]), done)
+                                           "Model files and tuning results stay.\n"
+                                           "Open Models in the Strata desktop app to remove downloads.",
+                                           [("yes", "Delete preset"), ("no", "Keep it")]), done)
 
     def action_back(self) -> None:
         self.app.exit(None)
