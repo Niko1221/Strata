@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/pr9539_diagnostics.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -5751,6 +5752,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
                 d.res_mut[lb + (size_t) e] = slot;
                 ++d.fetch_admitted;
+                strata::core::pr9539_diag::note_adaptive_fetch_admission();
                 d.res_dirty = true;
                 d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
                 d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
