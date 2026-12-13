@@ -128,17 +128,18 @@ export function withoutQwen4Loop(args) {
 /** A model file or name that is one of the owner's .strata builds (Compact, Balanced, Ultra: they run on the standalone strata-q4-lite), not the Unsloth GGUF and not unknown. */
 export const qwen4StrataModel = model => { const b = qwen4BuildOfConfig({ args: ['--model', String(model ?? '')], model_name: String(model ?? '') }); return !!b && qwen4LoopSource(b) === 'strata'; };
 /** A .strata tier on a Mac runs the qwen4exp `strata` (the GGUF spelling with the tier's coda), not the standalone strata-q4-lite (cuda / hip: the two flags only). */
-/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors qwen4_family.py QWEN4_ON_MAIN_ENV and ENGINE_CAPABILITY_FLAGS["strata_on_main"]). Off by default. */
+/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors qwen4_family.py QWEN4_ON_MAIN_ENV and ENGINE_CAPABILITY_FLAGS["strata_on_main"]). Unset: the Control chooses (the main engine when the model does not fit the card, NVIDIA and Intel, and the engine declares it); 1 forces it, 0 forces strata-q4-lite. */
 export const QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN';
 export const QWEN4_ON_MAIN_CAPABILITY = 'strata_on_main';
 export const QWEN4_ON_MAIN_SWITCH = Object.freeze({
   id: 'qwen4_on_main',
   label: 'Use main strata engine',
   group: 'Serving',
-  hint: 'Opt-in: converts the dense half of Compact/Balanced/Ultra once and runs routed experts in place on the main strata engine with CPU pool offload (sets STRATA_QWEN4_ON_MAIN=1).',
+  hint: 'Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel).',
   default: 'off',
   env: Object.freeze({ [QWEN4_ON_MAIN_ENV]: '1' }),
 });
+/** Is the main engine on for this env / these engine capabilities?  The switch says it when it is set; with a declared capability and no switch this only says the engine CAN run it: whether a given tier does is the Control's rule (qwen4_family.main_route_default). */
 export function qwen4OnMainEnabled(env = process.env, capabilities = null) {
   const raw = env?.[QWEN4_ON_MAIN_ENV];
   if (raw !== undefined && raw !== null && String(raw).trim() !== '') {

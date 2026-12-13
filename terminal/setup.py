@@ -868,7 +868,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
-from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit  # noqa: E402
+from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit, qwen4_update  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
@@ -11588,11 +11588,11 @@ def qwen4_have(a, dst: Path) -> bool:
     if done(dst) or bool(getattr(a, "gguf_dir", None)):
         return True
     pin = qwen4_family.FILES.get(dst.name)
-    return bool(pin and dst.stat().st_size == pin[0] and not dst.with_name(dst.name + ".part").exists())
+    return bool(pin and qwen4_family.size_matches(dst.name, dst.stat().st_size) and not dst.with_name(dst.name + ".part").exists())       # the earlier v2 file of a tier is an install too
 
 
 def qwen4_verify(dst: Path, name: str, own: bool) -> None:
-    size, sha = qwen4_family.FILES[name]
+    size, sha = qwen4_family.pin_for_file(name, dst) or qwen4_family.FILES[name]       # a v2 Compact / Balanced is checked against its own pin (never called wrong, never deleted for not being v3)
     verify_sha256(dst, size, sha, own=own)
 
 
@@ -12304,6 +12304,109 @@ def refresh_drafter_before_start(cfg_path: Path) -> None:
         warn(f"the draft layer was not refreshed ({e}); the model starts with the one it has")
 
 
+UPDATE_RESULT_PREFIX = "UPDATE-RESULT "
+
+
+def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=None, vram_gib=None, env: dict | None = None) -> dict:
+    """The v2 -> v3 update of the .strata Compact or Balanced a run config names (strata_control/qwen4_update.py has the order and the rollback): free disk first, the new file downloaded under a temporary name
+    beside the old one and checked (size and SHA-256), swapped in, the main-route conversion made again for it when the tier runs there (or when v3 does not fit the card and the route rule says main), and only
+    then the old file and its conversion deleted.  Any failure leaves the v2 file and its conversion where they were and the config as it was.  `fetch(new_path)`, `free_bytes`, `running(path)` and `vram_gib`
+    are for tests.  Returns {"needed", "updated", "rebuilt", "route_changed", "note", "failed"}."""
+    try:
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        return {"needed": False, "updated": False, "rebuilt": False, "route_changed": False, "failed": True, "note": f"{cfg_path}: could not be read ({e})"}
+    info = qwen4_update.update_for_config(cfg)
+    if info is None:
+        return {"needed": False, "updated": False, "rebuilt": False, "route_changed": False, "failed": False, "note": ""}
+    build, name = info["build"], info["name"]
+    folder = Path(info["path"]).parent
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    args = [str(x) for x in cfg.get("args") or []]
+    was_main = qwen4_family.is_main_converted_config(cfg, args)
+    ctx_word = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ("--max-ctx", "--max-context")), None)
+    try:
+        ctx_n = int(ctx_word) if ctx_word is not None else None
+    except ValueError:
+        ctx_n = None
+    par = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) and not isinstance(cfg.get("parallel"), bool) else 1
+    # the route of the NEW file: where the tier is on the main route already it stays there (also by the switch); else the default rule judges v3 against this card
+    to_main = was_main or qwen4_family.uses_main_converter(build, be, env=env, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=qwen4_family.FILES[name][0], pictures=qwen4_family.config_pictures(cfg, args))
+    size, sha = qwen4_family.FILES[name]
+    path = folder / name
+
+    def fetch_v3(new: Path) -> None:
+        if fetch is not None:
+            fetch(new)
+            return
+        last = None
+        for src in qwen4_family.sources():
+            for url in qwen4_family.urls_for(name, src):
+                try:
+                    download(url, new, f"{name} (v3)", expect=(size, sha))
+                    verify_sha256(new, size, sha)
+                    return
+                except SystemExit as e:                                        # fail() ended this source: the next one gets its turn (a wrong file is kept as .bad, removed with the stage)
+                    last = e
+        if last is not None:
+            raise last
+        raise OSError("no download source lists the new file")
+
+    result_cfg: dict = {}
+
+    def rebuild() -> bool:
+        old_main = qwen4_family.main_paths(folder, build)["dir"].with_name(build.lower() + qwen4_family.UPDATE_OLD_SUFFIX)
+        tok = {n: old_main / "hf" / rel for n, rel in qwen4_family.HF_DIR_LAYOUT.items()}
+        tok = tok if all(p.is_file() for p in tok.values()) else None
+        out = qwen4_main_prepare_if_needed(cfg, models_folder=folder, tok=tok, free_bytes=None, env=env, rebuild=True)
+        if out is cfg or not qwen4_family.is_main_converted_config(out):
+            return False
+        result_cfg.update(out)
+        return True
+
+    def read_mark(p: Path):
+        return mark_text(p)
+
+    def write_mark(p: Path, text) -> None:
+        if text is None:
+            p.with_name(p.name + ".done").unlink(missing_ok=True)
+        else:
+            mark(p, text)
+
+    try:
+        res = qwen4_update.apply_update(
+            folder, build, fetch=fetch_v3, rebuild=rebuild if (to_main or was_main) else None, rebuild_bytes=qwen4_family.main_disk_need_bytes(build) + qwen4_family.MAIN_DISK_HEADROOM_BYTES,
+            rebuild_wanted=to_main, free_bytes=free_bytes, running=running, read_mark=read_mark, write_mark=write_mark, say=lambda t: say("  " + t))
+    except acquisition.AcquisitionRefused as e:
+        res = {"needed": True, "updated": False, "rebuilt": False, "failed": True, "note": f"The new file could not be downloaded now ({e}). The model keeps running as it is."}
+    res["route_changed"] = False
+    if res.get("updated") and result_cfg and not was_main:                  # q4-lite -> main: the config now names the converted model (written whole, then moved over the old one)
+        try:
+            tmp = Path(cfg_path).with_name(Path(cfg_path).name + ".new")
+            tmp.write_text(json.dumps(result_cfg, indent=2), encoding="utf-8")
+            os.replace(tmp, cfg_path)
+            res["route_changed"] = True
+        except OSError as e:
+            warn(f"the run config could not be updated ({e}): the model keeps its earlier route, which reads the new file too")
+    if res.get("updated"):
+        ok(f"{name} is now the v3 file")
+    elif res.get("note"):
+        warn(res["note"])
+    print(UPDATE_RESULT_PREFIX + json.dumps(res), flush=True)
+    return res
+
+
+def update_tier_main(cfg_path: Path) -> int:
+    """`setup.py --update-tier CONFIG`: the update above, run by the Control (the app's Update, `strata models update`).  Exit 0 whatever happened to the update (the result line says it); 2 for a config that cannot be read."""
+    try:                                                     # the app host (or the Control that ran this) ended: stop with it; the old file is never touched before the new one is whole, and a half-made swap is put back by the next call
+        from strata_control.parentwatch import exit_with_parent
+        exit_with_parent()
+    except Exception:                                        # noqa: BLE001
+        pass
+    res = qwen4_update_tier(Path(cfg_path))
+    return 2 if (res.get("failed") and not res.get("needed") and "could not be read" in str(res.get("note"))) else 0
+
+
 def _shard_is_pinned(shard1: Path, build: str) -> bool:
     """The finish mark of this model file says it is the pinned (new) file."""
     kept = mark_text(shard1)
@@ -12412,7 +12515,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(4, "the Qwen4-35B-A3B engine")
     SHAPE_ENGINE.clear()
     SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
-    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    llama, eng, meta, lib_dirs, gpu, _vision = qwen4_engine_result(a, gpu, hip, amd, cuda_tk)
     if meta.get("component") != "missing":
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
 
@@ -12578,6 +12681,28 @@ def qwen4_engine_args(model, ple, loop, vision, ctx, kv=None, backend=None) -> l
     """The engine arguments of a Qwen4-35B-A3B start: the files and the context, from qwen4_family.engine_args (the ONE table of flags).  The MTP sidecar is NOT in them: it is kept in the run config's
     `qwen4_mtp` (Control reads an `--mtp <folder>` as Flash-Next's draft layer) and turned into the engine's flags at the start."""
     return qwen4_family.engine_args(model, ple=ple, loop=loop, vision=vision, ctx=ctx, kv=kv, backend=backend)
+
+
+def qwen4_engine_first(a, fam, gpu, hip, amd, cuda_tk, backend: str):
+    """THE ENGINE FIRST: the Qwen4 engine (component strata-q4-lite) is installed at the START of the install, before any decision that depends on what it declares: the route (strata_on_main), pictures and the draft
+    layer (vision_ready / mtp_ready read the route), the tiers an Intel Arc PC is offered (strata_tiers).  Deciding before the engine is on the disk read a manifest that was not there yet: a fresh install ran its first
+    start on strata-q4-lite where the rule says the main route, and lost its pictures (rel0230 pass: FAIL 1 / 3).  The result is kept on `a` for the steps that follow (qwen4_engine_result), so nothing runs twice.
+    Returns the engine step's tuple, or None where the engine is not this flow's to install (a Mac converts on `strata` in install_qwen4_metal; `--build` compiles at its own step)."""
+    if backend == "metal" or (getattr(a, "build", False) and not CONTROL):
+        return None
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
+    say()
+    say("  The engine first: pictures, the draft layer and the route depend on what it declares.")
+    res = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    a._qwen4_engine_first = res
+    return res
+
+
+def qwen4_engine_result(a, gpu, hip, amd, cuda_tk):
+    """The engine step of a Qwen4 install: what qwen4_engine_first already did, else the step itself (a Mac, `--build`, a caller that did not run the first one)."""
+    res = getattr(a, "_qwen4_engine_first", None)
+    return res if res is not None else engine_step(a, gpu, hip, amd, cuda_tk, "none")
 
 
 def qwen4_pick_engine(a, gpu, hip, backend: str) -> None:
@@ -12858,6 +12983,12 @@ def qwen4_main_vision(paths: dict, vision_strata: Path | None) -> bool:
     return paths["mmproj"].is_file()
 
 
+def qwen4_main_gguf_current(gguf: Path, strata: Path, ple: Path) -> bool:
+    """Is the converted dense GGUF of a tier on the main route made from THIS .strata file (its size and a digest of its ends, prepared_files.current: not the order of two file times) and not older than the PLE table?
+    A conversion of another .strata (v2 -> v3, a file put back by hand with an old time) is never taken for current."""
+    return prepared_files.current(gguf, strata, "qwen4_main_gguf") and qwen4_fresh(gguf, ple)
+
+
 def qwen4_main_prepare(
     paths: dict,
     strata: Path,
@@ -12882,7 +13013,7 @@ def qwen4_main_prepare(
     Returns `{"ok": bool, "reason": str | None, "message": str | None, "mtp_ok": bool, "vision_ok": bool}`."""
     tier = build or qwen4_family.build_of_file(strata) or qwen4_family.DEFAULT_BUILD
     gguf = paths["gguf"]
-    if not qwen4_fresh(gguf, strata, ple):
+    if not qwen4_main_gguf_current(gguf, strata, ple):
         disk_ok, disk_msg = qwen4_family.main_disk_check(
             paths["dir"].parent.parent,
             tier,
@@ -12898,14 +13029,16 @@ def qwen4_main_prepare(
     qwen4_ensure_zstd()
     qwen4_family.build_hf_dir(tok, paths["hf"])
 
-    if not qwen4_fresh(gguf, strata, ple):
+    if not qwen4_main_gguf_current(gguf, strata, ple):
         say("  Converting the model for the main engine (about 30 seconds, one time) ...")
         conv_env = {**os.environ, "Q4S_ROT": "0"}
+        paths["profile"].unlink(missing_ok=True)                 # the expert profile is read from the .strata too: made again with the new conversion (never one of another file)
         run(
             [sys.executable, str(qwen4_main_tool("to_gguf", "converts the model")),
              "--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(gguf)],
             env=conv_env,
         )
+        prepared_files.stamp(gguf, "qwen4_main_gguf", version=1, source=prepared_files.source_identity(strata))      # made from THIS .strata: another file (v2 -> v3) makes it again, whatever the file times say
 
     pack, mark = paths["pack"], paths["pack"] / ".strata-q4s-pack-fixed"
     if not (qwen4_fresh(mark, gguf, strata) and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file()):
@@ -12943,25 +13076,46 @@ def qwen4_main_prepare_if_needed(
     free_bytes: int | None = None,
     env: dict | None = None,
     components=None,
+    rebuild: bool = False,
+    vram_gib: float | None = None,
 ) -> dict:
-    """Lazy first-start preparation when `STRATA_QWEN4_ON_MAIN=1` (or capability `strata_on_main`) is turned on
-    for an already-downloaded `.strata` tier config: converts dense GGUF + Q4S v6 pack + calibrated profile + MTP rt + mmproj
-    without re-downloading any `.strata` file.
-    If free disk is short or conversion fails, prints a plain warning and returns `cfg` unchanged (staying on `strata-q4-lite`)."""
-    if not isinstance(cfg, dict) or qwen4_family.is_main_converted_config(cfg):
+    """Lazy preparation of an already-downloaded `.strata` tier config for the main `strata` engine, when the route says so (STRATA_QWEN4_ON_MAIN=1, or the default rule: the engine declares
+    `strata_on_main` and the tier does not fit the card, qwen4_family.main_route_default; `vram_gib` is the card when the caller knows it): converts dense GGUF + Q4S v6 pack + calibrated profile + MTP rt +
+    mmproj without re-downloading any `.strata` file.  `rebuild`: the config already runs on the main route and its conversion is made again for a new `.strata` (the v2 -> v3 update): the tier file is
+    found beside the PLE table.
+    If free disk is short or conversion fails, prints a plain warning and returns `cfg` unchanged (staying on its route)."""
+    if not isinstance(cfg, dict):
+        return cfg
+    if qwen4_family.is_main_converted_config(cfg) and not rebuild:
         return cfg
     be = str(cfg.get("backend") or "cuda").strip().lower()
     args = [str(a) for a in (cfg.get("args") or [])]
     build = qwen4_family.build_of_config(cfg, args)
     par = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) and not isinstance(cfg.get("parallel"), bool) else 1
-    if not qwen4_family.uses_main_converter(build, be, env=env, components=components, parallel=par):
-        return cfg
-    model_str = qwen4_family.model_arg(args)
-    if not model_str or not str(model_str).lower().endswith(".strata"):
-        return cfg
-    strata = Path(model_str)
-    if not strata.is_file():
-        return cfg
+    ctx_word = next((args[i + 1] for i, x in enumerate(args[:-1]) if x in ("--max-ctx", "--max-context")), None)
+    if rebuild:
+        tier_dir = qwen4_update.tier_folder_of_config(cfg, args)
+        strata = (tier_dir / qwen4_family.MODEL_FILES[build]) if (tier_dir is not None and build in qwen4_family.BUILDS) else None
+        if strata is None or not strata.is_file():
+            return cfg
+    else:
+        try:
+            ctx_n = int(ctx_word) if ctx_word is not None else None
+        except ValueError:
+            ctx_n = None
+        model_str = qwen4_family.model_arg(args)
+        have = Path(model_str) if model_str and str(model_str).lower().endswith(".strata") else None
+        try:
+            size_now = have.stat().st_size if have is not None and have.is_file() else None
+        except OSError:
+            size_now = None
+        if not qwen4_family.uses_main_converter(build, be, env=env, components=components, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=size_now, pictures=qwen4_family.config_pictures(cfg, args)):
+            return cfg
+        if have is None:
+            return cfg
+        strata = have
+        if not strata.is_file():
+            return cfg
     folder = Path(models_folder) if models_folder is not None else strata.parent
     ple = Path(args[args.index("--ple-gguf") + 1]) if "--ple-gguf" in args[:-1] else None
     if ple is None or not ple.is_file():
@@ -12982,6 +13136,13 @@ def qwen4_main_prepare_if_needed(
     mtp_strata = Path(mtp_raw) if mtp_raw and Path(str(mtp_raw)).is_file() else qwen4_family.find_mtp(strata, [folder])
     vis_arg = args[args.index("--vision") + 1] if "--vision" in args[:-1] and not str(args[args.index("--vision") + 1]).startswith("--") else None
     vision_strata = Path(vis_arg) if vis_arg and Path(vis_arg).is_file() else qwen4_family.find_vision(strata, [folder])
+    if rebuild:                                                       # the same model again for the new file: what the config had stays (no draft layer or pictures turned on that were off)
+        if not mtp_raw:
+            mtp_strata = None
+        if not (args and "--vision" in args) and not isinstance(cfg.get("vision"), dict):
+            vision_strata = None
+        if reader is None and isinstance(cfg.get("vision"), dict):
+            reader = cfg["vision"].get("exe")
     mp = qwen4_family.main_paths(folder, build)
     try:
         res = qwen4_main_prepare(mp, strata, ple, tok, mtp_strata, vision_strata, build=build, free_bytes=free_bytes)
@@ -13066,7 +13227,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(4, "the Qwen4-35B-A3B engine")
     SHAPE_ENGINE.clear()
     SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
-    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    llama, eng, meta, lib_dirs, gpu, _vision = qwen4_engine_result(a, gpu, hip, amd, cuda_tk)
     if meta.get("component") != "missing":
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
 
@@ -13168,6 +13329,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     say(f"  Its license: {fam['license']}")
     backend = qwen4_backend(a, hip)
     qwen4_pick_engine(a, gpu, hip, backend)
+    first = qwen4_engine_first(a, fam, gpu, hip, amd, cuda_tk, backend)
+    if first is not None:
+        gpu = first[4]
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
     vision = qwen4_vision_wanted(a)
     mtp_mode = qwen4_mtp_mode(a)
@@ -13237,7 +13401,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if qwen4_family.uses_metal_converter(model, backend):         # a .strata tier on a Mac: converted at install, runs on `strata` (Q4-METAL's flow: install_qwen4_metal)
         return install_qwen4_metal(a, family, fam, gpu, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, vram_gib=vram_gib, ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode,
                                    effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on)
-    if qwen4_family.uses_main_converter(model, backend):          # a .strata tier on CUDA/HIP/SYCL main `strata` (opt-in STRATA_QWEN4_ON_MAIN=1 or engine capability): falls back cleanly to strata-q4-lite when disk is short
+    tier_now = folder / qwen4_family.MODEL_FILES[model] if model in qwen4_family.BUILDS else None         # the file that is on the disk (v2 or v3) decides how big the tier is for the route rule; none yet: the current pin (v3)
+    tier_bytes = tier_now.stat().st_size if (tier_now is not None and tier_now.is_file()) else None
+    if qwen4_family.uses_main_converter(model, backend, vram_gib=0.0 if unified else vram_gib, ctx=ctx, model_bytes=tier_bytes, ram_gib=ram_gib, pictures=vision):          # a .strata tier on CUDA/SYCL main `strata` (STRATA_QWEN4_ON_MAIN=1/0 forces; else the default rule: it does not fit the card and the engine declares strata_on_main): falls back cleanly to strata-q4-lite when disk is short
         rc_main = install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib,
                                      unified=unified, mtp_mode=mtp_mode, effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on)
         if rc_main is not None:
@@ -13284,7 +13450,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     SHAPE_ENGINE.clear()
     SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = qwen4_family.SHAPE, fam["title"]
     SHAPE_ENGINE["program"] = qwen4_family.STRATA_PROGRAM          # a .strata build runs on the standalone host in the same component folder: "component:strata-q4-lite/strata-q4-lite"
-    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    llama, eng, meta, lib_dirs, gpu, _vision = qwen4_engine_result(a, gpu, hip, amd, cuda_tk)
     engine_program = None
     if meta.get("component") == "missing":
         pass                                           # no engine yet: the files download now, the engine is looked up when the model loads (set up again to finish the tokenizer)
@@ -14963,6 +15129,9 @@ def main() -> int:
     ap.add_argument("--refresh-draft-layer", metavar="CONFIG", default=None,
                     help="make the draft layer of the installed Qwen4 GGUF model in this run config again when it was built from Qwen's earlier weights (before 2026-12-07); "
                          "only that layer is fetched, nothing else is touched, the model is not started")
+    ap.add_argument("--update-tier", metavar="CONFIG", default=None,
+                    help="update the installed Qwen4-35B-A3B .strata v2 Compact or Balanced of this run config to the v3 file: downloaded beside the old one, checked, swapped in, the main-route conversion made again; "
+                         "the old file goes only after all of that (strata models update)")
     ap.add_argument("--rollback-engine", action="store_true",
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
@@ -15097,6 +15266,8 @@ def main() -> int:
         os.environ["STRATA_SOURCE"] = a.source
     if a.refresh_draft_layer:
         return refresh_stale_drafter(Path(a.refresh_draft_layer))
+    if a.update_tier:
+        return update_tier_main(Path(a.update_tier))
     if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
     if a.inspect:                                      # headers only: nothing is installed
