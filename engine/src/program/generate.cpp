@@ -5183,6 +5183,37 @@ int main(int argc, char** argv) {
         strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
 #endif
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (const char* v = std::getenv("STRATA_RDNA2_PERF"); v != nullptr && std::atoi(v) != 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, primary_device) == cudaSuccess &&
+            !p.integrated && p.warpSize == 32 &&
+            std::strstr(p.gcnArchName, "gfx103") != nullptr) {
+            auto set_rdna2_default = [](const char* name, const char* val) {
+                if (std::getenv(name) != nullptr) return;
+#if defined(_WIN32)
+                _putenv_s(name, val);
+#else
+                setenv(name, val, 0);
+#endif
+            };
+            static const char* const kRdna2Perf[][2] = {
+                {"STRATA_HIP_EXP8", "1"},
+                {"STRATA_GR_RDNA", "1"},
+                {"STRATA_ADAPT_OVERLAP", "1"},
+                {"STRATA_SH_STREAM", "1"},
+                {"STRATA_SIDE_MIXER", "2"},
+                {"STRATA_ROUTE_WIN", "1"},
+                {"STRATA_B6_MMVQ_ROWS", "1"},
+                {"STRATA_Q80_ROWS1", "1"},
+                {"STRATA_FUSE_WAIT", "1"},
+                {"STRATA_FUSE_HITS", "1"},
+            };
+            for (const auto& kv : kRdna2Perf) set_rdna2_default(kv[0], kv[1]);
+            std::fprintf(stderr, "strata: RDNA2 perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", p.gcnArchName);
+        }
+    }
+#endif
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
