@@ -732,9 +732,10 @@ inline void pack_panel_rows(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const
     const auto sg = it.get_sub_group();
 #pragma unroll
     for (int r = first; r < PanelM; r += kPanelN<PanelM> / 8) {
-        // Each subgroup packs two rows. Skip only whole unused 8-row DPAS
-        // fragments, and keep every subgroup operation converged.
-        if (r / 8 * 8 >= nt) continue;
+        // Skip whole fragments (in pairs for the largest panel) so
+        // every subgroup operation stays converged.
+        constexpr int span = PanelM == 64 ? 16 : 8;
+        if (r / span * span >= nt) continue;
         const auto* src = x + size_t(sm.src[r]) * K + k + kk;
         // Eight lanes cover one 64-element scale group, in the same order as xmx_phase_a.
         sycl::float8 v;
@@ -827,7 +828,11 @@ inline void panel_weight16(const uint8_t* block, int chunk, const uint32_t* tabl
     }
 }
 
-template <int C, int PanelM>
+// The complete 64-row panel dominates the routed GEMMs. Specialize it
+// outside the K loop so all of its DPAS fragments issue unconditionally.
+// An incomplete panel loads two 8-row fragments at a time. Unused rows
+// read the first valid token and never write to the output.
+template <int C, int PanelM, bool Full = false>
 inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const uint8_t* wbase, int columns, int K,
                           const float* x, float* out, int nt, int n0, const uint32_t* e8p) {
     namespace jm = sycl::ext::oneapi::experimental::matrix;
@@ -845,7 +850,7 @@ inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const u
 
     for (int k = 0; k < K; k += kScaleGroup) {
         const int plane = k / kScaleGroup % PanelScratch<PanelM>::planes;
-        pack_panel_rows(it, sm, x, K, k, nt, plane);
+        pack_panel_rows(it, sm, x, K, k, Full ? PanelM : nt, plane);
         auto ph = sycl::address_space_cast<sycl::access::address_space::local_space,
             sycl::access::decorated::no>(&sm.hi[plane][0][0][0]);
         auto pl = sycl::address_space_cast<sycl::access::address_space::local_space,
@@ -853,7 +858,7 @@ inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const u
         const uint8_t* block = row + (k / 256) * q4s_sb_bytes(C);
         const int group = k / kScaleGroup % 4;
         const float eff = h2f(uint16_t(ld16(block))) * q4s_div255(block[2 + group]);
-        sycl::group_barrier(it.get_group());
+        it.barrier(sycl::access::fence_space::local_space);
         // Accumulate hi, lo for each K tile before applying this group's scale.
         Acc acc[tiles];
 #pragma unroll
@@ -876,7 +881,7 @@ inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const u
             // across the whole work-group and skips a complete DPAS fragment.
 #pragma unroll
             for (int i = 0; i < tiles; ++i) {
-                if (i * 8 >= nt) continue;
+                if (!Full && (PanelM == 64 ? i / 2 * 16 : i * 8) >= nt) continue;
                 Activation h, l;
                 jm::joint_matrix_load(sg, h, ph + (s * PanelM + i * 8) * 16, 16);
                 jm::joint_matrix_load(sg, l, pl + (s * PanelM + i * 8) * 16, 16);
@@ -886,7 +891,7 @@ inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const u
         }
 #pragma unroll
         for (int i = 0; i < tiles; ++i) {
-            if (i * 8 >= nt) continue;
+            if (!Full && (PanelM == 64 ? i / 2 * 16 : i * 8) >= nt) continue;
             int j = 0;
             sycl::float8 inv;
             inv.load(0, sycl::address_space_cast<sycl::access::address_space::local_space,
@@ -896,14 +901,14 @@ inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const u
         }
         // With two planes the next pack writes a disjoint tile. Its barrier
         // also finishes every reader before this tile can be overwritten.
-        if constexpr (PanelScratch<PanelM>::planes == 1) sycl::group_barrier(it.get_group());
+        if constexpr (PanelScratch<PanelM>::planes == 1) it.barrier(sycl::access::fence_space::local_space);
     }
 #pragma unroll
     for (int i = 0; i < tiles; i++) {
         int j = i * 8;
         jm::joint_matrix_apply(sg, total[i], [&](float& v) {
             const int r = j++;
-            if (r < nt) out[size_t(sm.dst[r]) * columns + col] = v;
+            if (Full || r < nt) out[size_t(sm.dst[r]) * columns + col] = v;
         });
     }
 }
@@ -957,10 +962,17 @@ void launch_q4s_panel_gemm(sycl::queue& q, const uint8_t* const* grp_ptr, const 
                                sm.src[tid] = DN ? e : ent_tok[e];
                                sm.dst[tid] = DN ? ent_dst[e] : e;
                            }
-                           sycl::group_barrier(it.get_group());
+                           it.barrier(sycl::access::fence_space::local_space);
                            dispatch_code(code, [&](auto cc) {
-                               q4s_xmx_panel<decltype(cc)::value>(it, sm, wbase, rows, K, x, out, nt,
-                                                                  bid % column_panels * PanelN, e8p);
+                               constexpr int c = decltype(cc)::value;
+                               const int n0 = bid % column_panels * PanelN;
+                               if constexpr (PanelM == 64) {
+                                   if (nt == PanelM) {
+                                       q4s_xmx_panel<c, PanelM, true>(it, sm, wbase, rows, K, x, out, nt, n0, e8p);
+                                       return;
+                                   }
+                               }
+                               q4s_xmx_panel<c, PanelM>(it, sm, wbase, rows, K, x, out, nt, n0, e8p);
                            });
                        });
     });

@@ -3857,8 +3857,8 @@ inline sycl::uint4 qwen4_hc_unpack_words(sycl::uint2 sig, uint32_t exponents, un
     return sycl::uint4(words[0], words[1], words[2], words[3]);
 }
 
-template<size_t Elements>
-inline void qwen4_hc_down_weights(const uint8_t* packed, int row, int slice,
+template<size_t Elements, bool Mixed>
+inline void qwen4_hc_down_weights(const uint8_t* packed, const uint16_t* raw, int row, int slice,
                                  sycl::sub_group sg, sycl::uint4 (&weights)[4]) {
     using namespace sycl::ext::oneapi::experimental;
     constexpr auto props = properties{data_placement_striped, contiguous_memory, full_group};
@@ -3879,6 +3879,12 @@ inline void qwen4_hc_down_weights(const uint8_t* packed, int row, int slice,
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const unsigned bias = (biases >> (8 * j)) & 255u;
+        if (Mixed && bias == 255u) {
+            const int lane = int(sg.get_local_linear_id()) % 4;
+            const size_t start = size_t(row) * D + slice * GRS_COLS + j * Group;
+            weights[j] = reinterpret_cast<const sycl::uint4*>(raw + start)[lane];
+            continue;
+        }
         const uint32_t exponent = exponents[j];
         // The mantissa and low exponent bit are already in the low byte.
         auto expand = [bias](uint32_t delta) {
@@ -3897,7 +3903,8 @@ inline void qwen4_hc_down_weights(const uint8_t* packed, int row, int slice,
         weights[j] = sycl::uint4(result[0], result[1], result[2], result[3]);
     }
 }
-inline void qwen4_hc_up_weights(const uint8_t* packed, size_t row_base, int lane,
+template<bool Mixed>
+inline void qwen4_hc_up_weights(const uint8_t* packed, const sycl::uint4* raw, size_t row_base, int lane,
                                sycl::sub_group sg, sycl::uint4& first, sycl::uint4& second) {
     using namespace sycl::ext::oneapi::experimental;
     constexpr auto props = properties{data_placement_striped, contiguous_memory, full_group};
@@ -3912,8 +3919,10 @@ inline void qwen4_hc_up_weights(const uint8_t* packed, size_t row_base, int lane
     group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(sig + row_base * 2), low, props);
     group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(exp + row_base), high, props);
     const unsigned bias = metadata[row_base / 32] >> (8 * (lane / 8));
-    first = qwen4_hc_unpack_words({low[0], low[1]}, high[0], bias & 255u);
-    second = qwen4_hc_unpack_words({low[2], low[3]}, high[1], (bias >> 16) & 255u);
+    first = Mixed && (bias & 255u) == 255u ? raw[row_base + lane]
+        : qwen4_hc_unpack_words({low[0], low[1]}, high[0], bias & 255u);
+    second = Mixed && ((bias >> 16) & 255u) == 255u ? raw[row_base + 16 + lane]
+        : qwen4_hc_unpack_words({low[2], low[3]}, high[1], (bias >> 16) & 255u);
 }
 
 // The Q4S verifier supplies consecutive token planes. Read only one row
@@ -3961,7 +3970,7 @@ void norm(sycl::queue* q, const FusedGrArgs& a, int rows, float* xn) {
 
 // Four consecutive lanes own each 128-value slice. Preserve both the
 // original four chains of dot8 and the ordered accumulation of 64 slices.
-template<int T, bool Packed>
+template<int T, bool Packed, bool Mixed = false>
 void down(sycl::queue* q, const FusedGrArgs& a, const float* xn, float* part, const uint8_t* packed) {
     constexpr int lanes = 4, threads = lanes * GRS_SLICES;
     const auto *wd = a.w_down, *wi = a.w_inject;
@@ -3975,9 +3984,9 @@ void down(sycl::queue* q, const FusedGrArgs& a, const float* xn, float* part, co
                 sycl::uint4 wv[4];
                 if constexpr (Packed) {
                     if (row < LR)
-                        qwen4_hc_down_weights<hc_up_elements>(packed, row, slice, it.get_sub_group(), wv);
+                        qwen4_hc_down_weights<hc_up_elements, Mixed>(packed, wd, row, slice, it.get_sub_group(), wv);
                     else
-                        qwen4_hc_down_weights<hc_inject_elements>(packed + hc_down_packed_bytes, row - LR, slice,
+                        qwen4_hc_down_weights<hc_inject_elements, Mixed>(packed + hc_down_packed_bytes, wi, row - LR, slice,
                                                                  it.get_sub_group(), wv);
                 } else {
                     const auto* raw = row < LR ? wd + size_t(row) * D : wi + size_t(row - LR) * D;
@@ -4009,7 +4018,7 @@ void down(sycl::queue* q, const FusedGrArgs& a, const float* xn, float* part, co
 
 // One work-group owns one 32-element Q8_1 block across T tokens. Pair the
 // two halves of the BF16 dot and the quantizer before their SIMD16 XOR trees.
-template<int T, bool Packed>
+template<int T, bool Packed, bool Mixed = false>
 void up(sycl::queue* q, const FusedGrArgs& a, const float* xn, const float* part, const uint8_t* packed) {
     constexpr int width = 16, threads = 512, columns = 32;
     const auto* weights = reinterpret_cast<const sycl::uint4*>(a.w_up);
@@ -4034,7 +4043,7 @@ void up(sycl::queue* q, const FusedGrArgs& a, const float* xn, const float* part
                     const size_t base = size_t(index) * (LR / 8);
                     sycl::uint4 wa, wb;
                     if constexpr (Packed)
-                        qwen4_hc_up_weights(packed + hc_down_inject_packed_bytes, base, lane, sg, wa, wb);
+                        qwen4_hc_up_weights<Mixed>(packed + hc_down_inject_packed_bytes, weights, base, lane, sg, wa, wb);
                     else {
                         wa = weights[base + lane];
                         wb = weights[base + lane + width];
@@ -4078,7 +4087,7 @@ void up(sycl::queue* q, const FusedGrArgs& a, const float* xn, const float* part
     });
 }
 
-bool read(const FusedGrArgs& a, int rows, float* xn, sycl::queue* q, const uint8_t* packed) {
+bool read(const FusedGrArgs& a, int rows, float* xn, sycl::queue* q, const uint8_t* packed, bool has_raw_groups) {
     if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
     if (rows < 1 || rows > 8 || !xn || !a.w_down || !a.w_up || !a.w_inject || !a.w_norm ||
         !a.q8_mixed || a.s_down || a.s_up || a.q8_down || a.q8_up || !q->is_in_order()) return false;
@@ -4086,7 +4095,15 @@ bool read(const FusedGrArgs& a, int rows, float* xn, sycl::queue* q, const uint8
     if (!part) return false;
     norm(q, a, rows, xn);
     auto project = [&]<int T>() {
-        if (packed) {
+        // Mixed blocks require an extra read from BF16. At wider verification
+        // widths the up projection and then the down projection are faster
+        // directly from BF16. Keep the branch-free all-packed specialization.
+        if (packed && has_raw_groups) {
+            if constexpr (T >= 2 && T <= 6) down<T, true, true>(q, a, xn, part, packed);
+            else down<T, false>(q, a, xn, part, nullptr);
+            if constexpr (T <= 3) up<T, true, true>(q, a, xn, part, packed);
+            else up<T, false>(q, a, xn, part, nullptr);
+        } else if (packed) {
             down<T, true>(q, a, xn, part, packed);
             up<T, true>(q, a, xn, part, packed);
         } else {

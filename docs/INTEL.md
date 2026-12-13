@@ -39,7 +39,9 @@ The all-resident single-request verifier also fuses the native HC read and Q8_1 
 Explicit GR kernel overrides such as `STRATA_GR_MORE_GROUPS=0` keep the original verifier path.
 With a fixed memory budget and its own prompt buffers, the server can retain a second HC image with
 losslessly packed BF16 exponents. It requires about 491 MiB for Qwen4-35B and leaves the VRAM reserve
-plus 512 MiB free. If any matrix cannot be represented exactly, the verifier reads the BF16 weights.
+plus 512 MiB free. Groups outside the packed exponent range use their original BF16 values.
+For a mixed image, verification uses packed up weights for 1–3 rows and packed down weights for
+2–6 rows. Other row counts read the corresponding BF16 projection.
 
 With one GPU and one request slot, a full Q4S expert cache can stay resident during prefill. The server checks
 that the requested chunk fits alongside the cache, draft head and VRAM reserve. This automatic choice requires

@@ -16,7 +16,7 @@ namespace strata::kernels {
 #ifdef STRATA_Q4S_BMG_AOT
 struct FusedGrArgs;
 namespace q4s_hc {
-// BF16 exponent packing for the verifier only. Reject any unsupported block.
+// BF16 exponent packing for the verifier only. Keep the source BF16 image for wide exponent groups.
 inline constexpr size_t hc_up_rows = 8192;
 inline constexpr size_t hc_up_columns = 256;
 inline constexpr size_t hc_up_elements = hc_up_rows * hc_up_columns;
@@ -39,7 +39,7 @@ inline constexpr size_t hc_down_inject_packed_bytes =
 // The striped down layout stores the low BF16 byte and a nibble holding the
 // sign and high-exponent delta. Delta 7 encodes signed zero in this layout.
 template<bool Striped>
-inline bool pack_hc_weight(const uint16_t* bf16, size_t elements, uint8_t* packed) {
+inline bool pack_hc_weight(const uint16_t* bf16, size_t elements, uint8_t* packed, size_t* raw_groups = nullptr) {
     constexpr size_t Group = Striped ? hc_down_exponent_group : hc_exponent_group;
     constexpr unsigned Zero = Striped ? 7 : 15;
     constexpr size_t tile = Striped ? 512 : 8 * hc_up_lanes;
@@ -57,7 +57,14 @@ inline bool pack_hc_weight(const uint16_t* bf16, size_t elements, uint8_t* packe
                 high = std::max(high, upper);
             }
         }
-        if (low != 255 && high - low >= Zero) return false;
+        if (low != 255 && high - low >= Zero) {
+            // 255 cannot be a finite BF16 exponent. Mark just this group
+            // to read the original instead of discarding the whole layer.
+            if (!raw_groups) return false;
+            ++*raw_groups;
+            bases[block / Group] = 255;
+            continue;
+        }
         bases[block / Group] = low == 255 ? 0 : low;
         for (size_t i = block; i < block + Group; ++i) {
             const unsigned value = bf16[i], exponent = (value >> 7) & 255u;
@@ -90,7 +97,8 @@ inline constexpr size_t bank_bytes = hc_down_inject_packed_bytes + hc_up_packed_
 
 // Single-request verifier only. All rows in each input and output plane
 // are contiguous. The first row supplies the base addresses and weights.
-bool read(const FusedGrArgs& first, int rows, float* xn, sycl::queue* q, const uint8_t* packed = nullptr);
+bool read(const FusedGrArgs& first, int rows, float* xn, sycl::queue* q, const uint8_t* packed = nullptr,
+          bool has_raw_groups = false);
 }
 #endif
 

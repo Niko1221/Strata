@@ -672,8 +672,8 @@ void Verifier::prepare_q4s_hc(size_t spare_bytes) {
         return;
     const size_t bytes = size_t(2 * g_->n_layers) * bank_bytes;
     if (bytes > spare_bytes) return;
-    // The optional copy is all-or-nothing. A single incompatible block
-    // keeps every layer on the BF16 path, with no live partial allocation.
+    // Keep the original BF16 weights for prefill and for outlier groups.
+    size_t raw_groups = 0;
     auto release = [&](uint8_t* ptr) { sycl::free(ptr, *cs_); };
     std::unique_ptr<uint8_t, decltype(release)> slab(nullptr, release);
     try {
@@ -688,12 +688,12 @@ void Verifier::prepare_q4s_hc(size_t spare_bytes) {
                         w->ne1 != rows || w->ne2 != 0 || w->hc_q8 || w->q8_scale) return false;
                     const size_t count = size_t(cols) * rows;
                     cs_->memcpy(source.data(), w->data, count * sizeof(uint16_t)).wait_and_throw();
-                    return pack_hc_weight<Striped>(source.data(), count, image.data() + offset);
+                    return pack_hc_weight<Striped>(source.data(), count, image.data() + offset, &raw_groups);
                 };
                 if (!pack.template operator()<true>("down.weight", 8192, 256, 0) ||
                     !pack.template operator()<true>("inject.weight", 8192, 4, hc_down_packed_bytes) ||
                     !pack.template operator()<false>("up.weight", 256, 8192, hc_down_inject_packed_bytes)) {
-                    std::fprintf(stderr, "strata verify: Q4S HC keeps BF16, exponent range exceeds packed format\n");
+                    std::fprintf(stderr, "strata verify: Q4S HC keeps BF16, unsupported exponent\n");
                     return;
                 }
                 if (!slab) {
@@ -710,8 +710,9 @@ void Verifier::prepare_q4s_hc(size_t spare_bytes) {
         return;
     }
     q4s_hc_ = slab.release();
-    std::fprintf(stderr, "strata verify: Q4S HC lossless BF16 exponent packing, %.1f MiB\n",
-                 double(bytes) / (1024 * 1024));
+    q4s_hc_mixed_ = raw_groups != 0;
+    std::fprintf(stderr, "strata verify: Q4S HC lossless BF16 exponent packing, %.1f MiB, %zu original groups\n",
+                 double(bytes) / (1024 * 1024), raw_groups);
 }
 #endif
 
@@ -1354,7 +1355,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 auto first = fa[0];
                 first.q8_mixed = half == 0 ? xq_ : nat_xq_ + size_t(tb) * (N / 32) * 36;
                 const auto* packed = q4s_hc_ ? q4s_hc_ + (2 * l + half) * q4s_hc::bank_bytes : nullptr;
-                if (q4s_hc::read(first, n, xn_ + size_t(tb) * HC * N, cs, packed)) {
+                if (q4s_hc::read(first, n, xn_ + size_t(tb) * HC * N, cs, packed, q4s_hc_mixed_)) {
                     static std::once_flag announced;
                     std::call_once(announced, [] { std::fprintf(stderr, "strata verify: Q4S HC fused Q8_1 active\n"); });
                     return true;

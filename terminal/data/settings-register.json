@@ -14341,7 +14341,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:643"
+    "docs/INTEL.md:645"
    ],
    "status": "rollback",
    "owner": "sycl",
@@ -14685,7 +14685,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:637"
+    "docs/INTEL.md:639"
    ],
    "status": "rollback",
    "owner": "sycl",

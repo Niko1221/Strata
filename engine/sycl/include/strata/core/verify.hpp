@@ -564,6 +564,7 @@ private:
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr
                                   // unless some layer's gate/up is folded
 #if defined(STRATA_HAVE_Q4S)
+    bool q4s_hc_mixed_ = false;
     uint8_t* q4s_hc_ = nullptr; // Optional lossless verifier image. Prefill keeps using the BF16 projections.
     float* q4s_xr_ = nullptr;     // Q4S (.strata): FWHT-128 rotated float expert input [max_t, n_embd]
     float* q4s_gu_ = nullptr;     // Q4S (.strata): gate+up scratch [max_t * top_k, 2 * n_ff]

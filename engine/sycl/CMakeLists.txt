@@ -436,7 +436,8 @@ if(STRATA_HAVE_Q4S_BUILD AND NOT _sycl_with_spir64 AND
     src/kernels/cuda/qsa_select.dp.cpp src/kernels/cuda/qsa_decode_attn.dp.cpp
     src/kernels/cuda/fused_gr.dp.cpp src/kernels/sycl_q4s_parity.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS STRATA_Q4S_BMG_AOT=1)
-  target_sources(strata_prefill PRIVATE src/prefill/qwen4_gdn_mixer.dp.cpp src/prefill/qwen4_qsa_prompt.dp.cpp
+  target_sources(strata_prefill PRIVATE src/prefill/qwen4_gdn_mixer.dp.cpp src/prefill/qwen4_hc_down.dp.cpp
+    src/prefill/qwen4_qsa_prompt.dp.cpp
     src/prefill/qwen4_qsa_prepare.cpp src/prefill/qwen4_qsa_scores.dp.cpp)
   target_compile_definitions(strata_prefill PRIVATE STRATA_HAS_QWEN4_GDN_C16=1 STRATA_HAS_QWEN4_QSA_PACKED=1)
 endif()

@@ -142,7 +142,7 @@ bool upmix(Buffers& b) {
     return ok;
 }
 
-bool hc(Buffers& b) {
+bool hc(Buffers& b, int rows) {
     constexpr int k = 8192, n = 256, c = 4;
     auto* x = b.sample(rows * k);
     auto* down = b.sample(n * k);
@@ -158,6 +158,12 @@ bool hc(Buffers& b) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return false;
     }
+    const bool direct = rows == 2048 || rows == 2688 || rows == 4095 || rows == 4096;
+    if (hc_read_panels::project_down(b.q, x, down, inject, temp,
+            reinterpret_cast<float*>(gm.scratch()), rows) != direct ||
+        hc_read_panels::project_down(b.q, x + 1, down, inject, temp,
+            reinterpret_cast<float*>(gm.scratch()), rows))
+        return false;
     if (hc_read_panels::combined(small, x, down, inject, temp, y, inj, rows) ||
         !hc_read_panels::combined(gm, x, down, inject, temp, y, inj, rows))
         return false;
@@ -181,7 +187,7 @@ bool hc(Buffers& b) {
         ok &= inj[rows * c + i] == 55.f;
     const double rel = std::sqrt(se / ss);
     ok &= rel < .003;
-    std::printf("HC down/inject relative L2 %.4g %s\n", rel, ok ? "PASS" : "FAIL");
+    std::printf("HC down/inject %d rows relative L2 %.4g %s\n", rows, rel, ok ? "PASS" : "FAIL");
     return ok;
 }
 #endif
@@ -192,7 +198,11 @@ int main() {
     Buffers b{q, {}};
     if (!gates(b) || !routed_write(b, false) || !routed_write(b, true)) return 1;
 #ifndef STRATA_SYCL_NO_ONEMKL
-    if (!hc(b) || !upmix(b)) return 1;
+    if (!upmix(b)) return 1;
+    for (int n : {527, 2048, 2688, 4095, 4096}) {
+        Buffers test{q, {}};
+        if (!hc(test, n)) return 1;
+    }
 #endif
     return 0;
 }

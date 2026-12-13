@@ -220,9 +220,7 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
 }  // namespace
 
 #ifdef STRATA_Q4S_BMG_AOT
-// Use the two ordinary Q8_0 projections as the reference. The cached 512-row
-// matrices exercise the K/V case, and unequal rows exercise the GDN output strides.
-static bool check_native_hc(sycl::queue& q) {
+static bool check_native_hc(sycl::queue& q, bool mixed) {
     using namespace strata::kernels;
     constexpr int n = 2048, d = n * 4, rank = 256, hc = 4, width = 8;
     constexpr int rb = rank + 2 * hc + n + d, qb = n / 32 * 36;
@@ -248,14 +246,20 @@ static bool check_native_hc(sycl::queue& q) {
     };
     auto *wd = bf(d * rank), *wi = bf(d * hc), *wu = bf(d * rank);
     auto* packed = memory.template operator()<uint8_t>(q4s_hc::bank_bytes);
+    size_t raw_groups = 0;
+    if (mixed) {
+        // A single outlier in each tensor used to discard the whole packed image.
+        wd[9] = wi[d * hc - 5] = wu[d * rank - 56] = uint16_t(91 << 7);
+    }
     std::array<uint16_t, 512> outside{};
     outside[0] = 0x1000;
     outside[1] = 0x6000;
     if (q4s_hc::pack_hc_weight<true>(outside.data(), outside.size(), packed) ||
         q4s_hc::pack_hc_weight<false>(outside.data(), outside.size(), packed) ||
-        !q4s_hc::pack_hc_weight<true>(wd, d * rank, packed) ||
-        !q4s_hc::pack_hc_weight<true>(wi, d * hc, packed + q4s_hc::hc_down_packed_bytes) ||
-        !q4s_hc::pack_hc_weight<false>(wu, d * rank, packed + q4s_hc::hc_down_inject_packed_bytes))
+        !q4s_hc::pack_hc_weight<true>(wd, d * rank, packed, &raw_groups) ||
+        !q4s_hc::pack_hc_weight<true>(wi, d * hc, packed + q4s_hc::hc_down_packed_bytes, &raw_groups) ||
+        !q4s_hc::pack_hc_weight<false>(wu, d * rank, packed + q4s_hc::hc_down_inject_packed_bytes, &raw_groups) ||
+        raw_groups != size_t(mixed ? 3 : 0))
         return false;
     auto *wn = sample(d), *r = sample(width * d), *bo = sample(width * n), *inj = sample(width * hc);
     auto* xn = sample(width * d);
@@ -285,7 +289,7 @@ static bool check_native_hc(sycl::queue& q) {
                     native_quantize_q8_1(args[0].mixed, q8, n, count, &q);
                 } else {
                     args[0].q8_mixed = q8;
-                    ok &= q4s_hc::read(args[0], count, xn, &q, mode == 2 ? packed : nullptr);
+                    ok &= q4s_hc::read(args[0], count, xn, &q, mode == 2 ? packed : nullptr, mixed);
                 }
                 q.wait_and_throw();
                 const size_t bytes = size_t(count) * rb * sizeof(float);
@@ -306,6 +310,7 @@ static bool check_native_hc(sycl::queue& q) {
     return ok;
 }
 
+// Compare against the two ordinary Q8_0 projections, including unequal row counts.
 static bool check_cached_pair(sycl::queue& q, int a_rows, int b_rows) {
     using namespace strata::kernels;
     std::mt19937 rng(0x1234);
@@ -404,7 +409,8 @@ int main() {
     if (strata::kernels::b60_mtp_q8_cache_requested()) {
         all_ok &= check_cached_pair(*q, 8192, 4096);
         all_ok &= check_cached_pair(*q, 512, 512);
-        all_ok &= check_native_hc(*q);
+        all_ok &= check_native_hc(*q, false);
+        all_ok &= check_native_hc(*q, true);
     }
 #endif
 
