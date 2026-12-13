@@ -712,7 +712,8 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)                      # setup / the launcher keep the sidecar in the config key (not in "args": Control would read --mtp <folder> as Flash-Next's draft layer)
         if mtp and "--mtp" not in out and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
             if Path(str(mtp)).is_file():                                # the engine takes `--mtp <MTP.strata> --spec 2`; no --embed-host workaround (Q4-CORE #56)
-                out += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto")
+                mtp_args = qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto")
+                out += _without(mtp_args, ("--spec",)) if "--spec" in out else mtp_args
             elif announce:
                 print(f"[strata] Qwen4-35B-A3B: the draft layer file {mtp} is not there, so the model starts without it", flush=True)
     if draft_layer_off(cfg):                                            # the draft layer is OFF: authoritative over the sidecar key and any --mtp / --spec an earlier On left in the arguments

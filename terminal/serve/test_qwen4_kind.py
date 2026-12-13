@@ -426,6 +426,18 @@ class StrataServe(unittest.TestCase):
             gone = K.strata_engine_args({**cfg, F.MTP_CONFIG_KEY: str(Path(d) / "nowhere.strata")}, None, announce=False)
             self.assertNotIn("--mtp", gone)                                                # a missing file: the model starts without it
 
+    def test_the_sidecar_keeps_an_explicit_spec_value(self):
+        with tempfile.TemporaryDirectory() as d:
+            mtp = Path(d) / F.MTP_FILE
+            mtp.touch()
+            for depth in ("0", "3", "4"):
+                with self.subTest(depth=depth):
+                    cfg = {**self.CFG, F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "on",
+                           "args": [*self.CFG["args"], "--spec", depth]}
+                    args = K.strata_engine_args(cfg, None, announce=False)
+                    self.assertEqual(args[args.index("--mtp") + 1], str(mtp))
+                    self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--spec"], [depth])
+
     def test_the_loop_key_becomes_the_two_flags_once_and_the_server_sends_loop_passes_one_for_thinking_off(self):
         with tempfile.TemporaryDirectory() as d:
             loop = Path(d) / F.LOOP_FILE
