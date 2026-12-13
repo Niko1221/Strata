@@ -5,6 +5,7 @@ Ling, Inkling, Hy4 and the Qwen lists are checked unchanged at the end."""
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import tempfile
 import unittest
@@ -87,6 +88,72 @@ class Which(unittest.TestCase):
         self.assertEqual(value(args, "--mtp"), "off")
         for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
             self.assertNotIn(flag, args)
+
+
+class InstalledGguf(unittest.TestCase):
+    def setUp(self):
+        from strata_cli.launch.catalog import Catalog
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.data = root / "Strata"
+        self.own = root / "my files"
+        self.own.mkdir()
+        self.build = "GSQ-RCO-IQ3_XXS"
+        tag = F.model_key(self.build)
+        pack = self.data / "packs" / tag
+        pack.mkdir(parents=True)
+        trunk = self.data / "models" / FAM / "prepared" / self.build / F.gguf_trunk_view(self.build)
+        trunk.parent.mkdir(parents=True)
+        trunk.touch()
+        self.files = {role: str(self.own / (role + ".gguf")) for role in ("shard1", "shard2", "mmproj")}
+        for path in self.files.values():
+            Path(path).touch()
+        self.cfg = {**BASE, "model_name": tag, "own_gguf_dir": str(self.own), "own_gguf_files": self.files,
+                    "args": ["--native", str(trunk), "--ple-gguf", self.files["shard2"], "--pack", str(pack), "--max-context", "131072", "--kv", "int8"],
+                    "vision": {"mmproj": self.files["mmproj"], "gpu": False}}
+        self.path = root / f"strata-{tag}.json"
+        self.path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        cat = Catalog(src=Path(__file__).resolve().parents[2], root=root, hardware={"gpus": []})
+        cat.rows = lambda: []
+        self.r = R.Runner(S.LaunchSettings(family=FAM, model=self.build, context=98304, kv="int8", vision="cpu", mtp="off"), catalog=cat)
+        self.r.intel_chosen = lambda: False
+
+    def test_new_context_sends_the_original_files_and_separate_pack_location_to_setup(self):
+        with mock.patch.object(self.r, "_spawn", side_effect=InterruptedError) as spawn, self.assertRaises(InterruptedError):
+            self.r.ensure_model()
+        args = spawn.call_args.args[0]
+        self.assertEqual(value(args, "--context"), "98304")
+        self.assertEqual(value(args, "--data-dir"), str(self.data))
+        self.assertEqual(value(args, "--gguf-dir"), str(self.own))
+        self.assertCountEqual([args[i + 1] for i, a in enumerate(args) if a == "--gguf-file"], [f"{k}={v}" for k, v in self.files.items()])
+
+    def test_explicit_folders_win_over_the_installed_files(self):
+        self.r.s.model_path = str(self.data)
+        args = self.r.setup_args()
+        self.assertEqual(value(args, "--gguf-dir"), str(self.data))
+        self.assertNotIn("--gguf-file", args)
+        self.r.s.model_path = None
+        self.r.s.data_dir = str(self.data / "elsewhere")
+        args = self.r.setup_args()
+        self.assertNotIn("--gguf-dir", args)
+        self.assertNotIn("--gguf-file", args)
+
+    def test_a_folder_without_a_file_map_is_still_used(self):
+        del self.cfg["own_gguf_files"]
+        self.path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        args = self.r.setup_args()
+        self.assertEqual(value(args, "--gguf-dir"), str(self.own))
+        self.assertNotIn("--gguf-file", args)
+
+    def test_a_managed_install_or_a_stale_folder_does_not_turn_into_own_files(self):
+        del self.cfg["own_gguf_dir"], self.cfg["own_gguf_files"]
+        for extra in ({}, {"own_gguf_dir": str(self.own / "gone")}, {"own_gguf_dir": str(self.own), "model_name": F.model_key("UD-IQ3_XXS")}):
+            with self.subTest(extra=extra):
+                self.path.write_text(json.dumps({**self.cfg, **extra}), encoding="utf-8")
+                args = self.r.setup_args()
+                self.assertNotIn("--gguf-dir", args)
+                self.assertNotIn("--gguf-file", args)
 
 
 class Config(unittest.TestCase):
