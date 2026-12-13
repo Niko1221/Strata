@@ -42,11 +42,16 @@ bool env_flag_set(const char* name, bool& val) {
 }  // namespace
 
 bool shared_kv_pool_enabled() {
+#if defined(STRATA_GPU_METAL)
+    // Metal's window and slot copies do not use the shared page table.
+    return false;
+#else
     static const bool on = [] {
         bool v = false;
         return env_flag_set("STRATA_SHARED_KV_POOL", v) && v;
     }();
     return on;
+#endif
 }
 
 bool prefix_cow_enabled() {

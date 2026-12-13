@@ -2452,12 +2452,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         nullptr, nullptr, 0, cs);
                 }
 #endif
-                static const int dense_fuse_env = [] {
-                    const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
-                    if (e == nullptr || e[0] == '\0') return -1;
-                    return e[0] == '0' ? 0 : 1;
-                }();
-                const bool dense_fuse_on = dense_fuse_env == 1 || (dense_fuse_env < 0 && strata::nv8211_current());
+                const bool dense_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
                 static const int dense_fuse_min_t = [] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                     return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
@@ -2819,12 +2814,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qbr) {
                     try_fuse_qsa_qkv();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
-                    static const int qsa_fuse_env = [] {
-                        const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
-                        if (e == nullptr || e[0] == '\0') return -1;
-                        return e[0] == '0' ? 0 : 1;
-                    }();
-                    const bool qsa_fuse_on = qsa_fuse_env == 1 || (qsa_fuse_env < 0 && strata::nv8211_current());
+                    const bool qsa_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
                     static const int qsa_fuse_min_t = [] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
@@ -3050,20 +3040,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return;
                         }
                         if (rows_ok) {
-                            // QsaScoreRows holds at most 8 rows per launch (qsa_select.hpp), whereas rows_ok
-                            // allows up to kAttnRowsMax (16) for qsa_decode_attn_batch_rows; chunk scores by 8.
-                            for (int t0 = tb; t0 < te; t0 += 8) {
-                                const int m = std::min(te - t0, 8);
-                                strata::kernels::QsaScoreRows sr;
-                                sr.n = m;
-                                for (int i = 0; i < m; ++i) {
-                                    const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
-                                    sr.pooled[i] = sx.idx_pooled;
-                                    sr.dead[i] = sx.idx_dead;
-                                }
-                                qsa_block_scores_rows(sr, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
-                                                      max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, ns);
-                            }
+                            strata::kernels::qsa_block_scores_window(tb, te, [&](int t) {
+                                const QsaState& sx = slot_ss(t).qsa_states[qi];
+                                return strata::kernels::QsaScoreKeys{sx.idx_pooled, sx.idx_dead};
+                            }, qidx_, step_, max_blocks_, s, scores_, ns);
                             qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
                                            max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
                             return;

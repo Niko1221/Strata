@@ -253,7 +253,8 @@
         __syncthreads();                                          // srow
         // the rows past the item's end are not loaded: a warp entirely past it skips the products, and the columns
         // of a partial one are never written (no reduction mixes columns)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// The newer ring is the existing sm_120+ path. Earlier targets require an explicit build opt-in.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (__CUDA_ARCH__ >= 800 && defined(STRATA_CUDA_IQ_CUR_SLOT)))
         auto load_act = [&](int s, int slot) {
             uint8_t* st = stages + slot * ACT_STAGE;
             for (int c = tid; c < TR * 5; c += NT) {
@@ -300,7 +301,7 @@
         };
 #pragma unroll
         for (int s = 0; s < AST - 1; ++s) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (__CUDA_ARCH__ >= 800 && defined(STRATA_CUDA_IQ_CUR_SLOT)))
             if (s < NS) load_act(s, s);
 #else
             if (s < NS) load_act(s);
@@ -334,7 +335,7 @@
             for (int n = 0; n < 2; ++n)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (__CUDA_ARCH__ >= 800 && defined(STRATA_CUDA_IQ_CUR_SLOT)))
         static_assert(AST == 2 || AST == 3 || AST == 4, "AST ring depth");
         int cur_slot = 0;
         for (int s = 0; s < NS; ++s) {

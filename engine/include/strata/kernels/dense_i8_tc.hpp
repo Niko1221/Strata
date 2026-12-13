@@ -34,6 +34,9 @@ bool dense_i8_tc_prefill_enabled();
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);
 
+/// Verify policy for T<=8: FUSE override or nv8211 default, unless K512 is disabled.
+bool dense_i8_tc_q8_small_fuse_enabled();
+
 struct DenseI8TcQ8Out {
     const void* weights;
     float* y;

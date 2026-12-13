@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import errno
 import hashlib
 import http.server
 import json
@@ -252,7 +253,7 @@ class Choices(unittest.TestCase):
 class Install(unittest.TestCase):
     """install_qwen4 steps 2-7 end to end with the outside world replaced (engine fetch, pip, the downloads, the config writer): the config it writes is what serve and the launcher read."""
 
-    def run_install(self, **kw):
+    def run_install(self, *, previous=None, **kw):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, TINY):
             root = Path(d)
             backend = kw.pop("backend", "cuda")
@@ -272,6 +273,12 @@ class Install(unittest.TestCase):
             for name in seed:
                 (root / "models" / "qwen4-35b-a3b" / name).write_bytes(BLOB)
 
+            def capture_config(path, cfg, *args, after_carry=None):
+                if previous is not None:
+                    setup.carry_over(previous, cfg)
+                    after_carry(cfg)
+                written.update(path=path, cfg=cfg)
+
             def fake_fetch(a_, name, folder, own):
                 fetched.append(name)
                 p = Path(folder) / name
@@ -281,7 +288,7 @@ class Install(unittest.TestCase):
             patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
                            pip_install=lambda *x, **y: None, runtime_packages=lambda: [], own_strata_check=lambda p: None,
                            engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"), data_folder_for=lambda a: (root / "data", False), home=lambda: root,
-                           write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.bat"),
+                           write_setup_config=capture_config, write_run_script=lambda *x, **y: Path("run.bat"),
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
                            qwen4_tokenizer_dir=lambda *x, **y: tok, qwen4_fetch=fake_fetch, qwen4_backend=lambda *x, **y: backend,
                            hy4_pc=(lambda g, r: (None, float(r), True)) if unified else (lambda g, r: (g.get("vram_gb"), float(r), False)), explicit_args=lambda a: [])
@@ -652,7 +659,10 @@ class GgufBuild(unittest.TestCase):
                 rt = Path(w["cfg"][qwen4_family.MTP_CONFIG_KEY])
                 self.assertEqual(rt.name, "rt")
                 conv = next(c for c in ran if c[1].endswith("qwen4_mtp_strata_to_gguf.py"))
-                self.assertEqual(conv[conv.index("--out") + 1], str(rt.parent / qwen4_family.METAL_MTP_GGUF))                  # the GGUF beside the rt folder
+                staged = Path(conv[conv.index("--out") + 1])
+                self.assertEqual(staged.parent.parent, rt.parent.parent)
+                self.assertNotEqual(staged.parent, rt.parent)
+                self.assertEqual(staged.name, qwen4_family.METAL_MTP_GGUF)
                 self.assertEqual(conv[conv.index("--strata") + 1], str(root / "models" / "qwen4-35b-a3b" / qwen4_family.MTP_FILE))   # made from the .strata that stays where it is
                 self.assertEqual(w["cfg"][qwen4_family.MTP_SPEC_CONFIG_KEY], 3)
                 self.assertFalse(any("Draft layer not downloaded" in s for s in says))
@@ -1505,6 +1515,173 @@ class StandaloneMtpSidecar(unittest.TestCase):
         r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0)
         self.assertIn("--mtp-sidecar", r.stdout)
+
+    def test_tier_sidecar_install(self):
+        with tempfile.TemporaryDirectory() as sd:
+            custom = Path(sd) / "custom.strata"
+            custom.write_bytes(BLOB)
+            missing = custom.with_name("missing.strata")
+            for backend, main in (("cuda", True), ("cuda", False), ("metal", False)):
+                with self.subTest(backend=backend, main=main), mock.patch.object(qwen4_family, "uses_main_converter", return_value=main), \
+                        mock.patch.multiple(setup, free_gb=lambda _: 200, qwen4_tokenizer_raw=lambda *a: {}, qwen4_ensure_zstd=lambda: None, qwen4_metal_vision=lambda *a: False), \
+                        mock.patch.object(setup, "qwen4_main_prepare", side_effect=lambda *a, **kw: dict(ok=True, mtp_ok=a[4] is not None, vision_ok=False)) as prepare, \
+                        mock.patch.object(setup, "qwen4_metal_prepare", side_effect=lambda *a: a[4] is not None) as metal, \
+                        mock.patch.object(setup, "qwen4_refresh_sidecar") as refresh:
+                    def install(path, mode):
+                        return Install().run_install(model="Balanced", backend=backend, mtp_sidecar=str(path), mtp=mode, vision="off")
+
+                    with self.subTest(missing=True), self.assertRaises(SystemExit):
+                        install(missing, "on")
+                    _, written, _, fetched, _ = install(custom, "on")
+                    self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+                    self.assertEqual(written["cfg"][qwen4_family.MTP_SIDECAR_CONFIG_KEY], str(custom))
+                    if main or backend == "metal":
+                        self.assertEqual((prepare if main else metal).call_args.args[4], custom)
+                    else:
+                        self.assertEqual(written["cfg"][qwen4_family.MTP_CONFIG_KEY], str(custom))
+                    _, written, _, fetched, _ = install(missing, "off")
+                    self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+                    self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, written["cfg"])
+                    self.assertNotIn(qwen4_family.MTP_SIDECAR_CONFIG_KEY, written["cfg"])
+                    if main or backend == "metal":
+                        f = qwen4_family
+                        previous = {f.MTP_CONFIG_KEY: "previous/rt", f.MTP_MODE_KEY: "on", f.MTP_SPEC_CONFIG_KEY: 2}
+                        prepare.side_effect = metal.side_effect = None
+                        prepare.return_value = dict(ok=True, mtp_ok=False, vision_ok=False)
+                        metal.return_value = False
+                        with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail, self.assertRaises(SystemExit):
+                            Install().run_install(model="Balanced", backend=backend, mtp_sidecar=str(custom), mtp="on", previous=previous)
+                        self.assertIn(str(custom), fail.call_args.args[0])
+                    refresh.assert_not_called()
+
+    def test_metal_gguf_sidecar_failed_switch_preserves_cached_source(self):
+        with tempfile.TemporaryDirectory() as sd, mock.patch.object(setup, "qwen4_ensure_zstd"), \
+                mock.patch.object(setup, "qwen4_metal_tool", return_value="convert.py"):
+            root = Path(sd)
+            a, b = root / "a.strata", root / "b.strata"
+            a.write_bytes(b"A")
+            mdir = root / "mtp"
+            gguf = mdir / qwen4_family.METAL_MTP_GGUF
+            marker = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
+
+            def prepare(path):
+                return setup.qwen4_gguf_metal_mtp(ns(), root, root, False, None, [], False, strata_override=path)
+
+            def convert(cmd):
+                src = Path(cmd[cmd.index("--strata") + 1])
+                out = Path(cmd[cmd.index("--out") + 1])
+                out.write_bytes(src.read_bytes())
+                if src == b and out.stat().st_size:
+                    raise OSError("failed after writing B")
+
+            with mock.patch.object(setup, "run", side_effect=convert) as run:
+                self.assertEqual(prepare(a), mdir / "rt")
+                for data in (b"B", b""):
+                    with self.subTest(data=data):
+                        b.write_bytes(data)
+                        with self.assertRaises(SystemExit):
+                            prepare(b)
+                        self.assertEqual(prepare(a), mdir / "rt")
+                        self.assertEqual(gguf.read_bytes(), b"A")
+                        self.assertEqual(marker.read_text(encoding="utf-8"), str(a.resolve()))
+                        self.assertEqual(set(mdir.iterdir()), {gguf, marker, mdir / "rt"})
+                self.assertEqual(run.call_count, 3)
+                b.write_bytes(b"B")
+                run.side_effect = lambda cmd: Path(cmd[cmd.index("--out") + 1]).write_bytes(b"B")
+                with mock.patch.object(setup.atomic, "write_text", side_effect=OSError(errno.ENOSPC, "disk full")) as write:
+                    with self.assertRaises(SystemExit):
+                        prepare(b)
+                    self.assertEqual(write.call_args.args[0].name, marker.name)
+                self.assertEqual(gguf.read_bytes(), b"A")
+                self.assertEqual(marker.read_bytes(), str(a.resolve()).encode())
+                self.assertEqual(prepare(a), mdir / "rt")
+                self.assertEqual(run.call_count, 4)
+
+    def test_metal_gguf_keeps_inputs_and_unrelated_files_inside_mtp(self):
+        with tempfile.TemporaryDirectory() as sd, mock.patch.object(setup, "qwen4_ensure_zstd"), \
+             mock.patch.object(setup, "qwen4_metal_tool", return_value="convert.py"):
+            root = Path(sd)
+            mdir = root / "mtp"
+            rt = mdir / "rt"
+            rt.mkdir(parents=True)
+            source = mdir / "my.strata"
+            source.write_bytes(b"experts")
+            (mdir / "notes").write_bytes(b"notes")
+            (rt / "keep").write_bytes(b"keep")
+            def convert(cmd):
+                Path(cmd[cmd.index("--out") + 1]).write_bytes(b"gguf")
+            # Fail publishing the marker after the GGUF replacement, not during conversion.
+            gguf = mdir / qwen4_family.METAL_MTP_GGUF
+            gguf.write_bytes(b"old")
+            marker = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
+            marker.write_bytes(b"previous")
+            replace = os.replace
+            def fail_marker(src, dst):
+                if Path(dst) == marker:
+                    raise OSError(errno.ENOSPC, "disk full")
+                replace(src, dst)
+            with mock.patch.object(setup, "run", side_effect=convert), \
+                 mock.patch.object(setup.os, "replace", side_effect=fail_marker):
+                with self.assertRaises(SystemExit):
+                    setup.qwen4_gguf_metal_mtp(ns(), root, root, False, None, [], False, strata_override=source)
+            self.assertEqual(gguf.read_bytes(), b"old")
+            self.assertEqual(marker.read_bytes(), b"previous")
+            with mock.patch.object(setup, "run", side_effect=convert):
+                self.assertEqual(setup.qwen4_gguf_metal_mtp(
+                    ns(), root, root, False, None, [], False, strata_override=source), rt)
+            marker = mdir / qwen4_family.METAL_MTP_SOURCE_FILE
+            self.assertEqual(Path(marker.read_text()), source.resolve())
+            self.assertEqual(source.read_bytes(), b"experts")
+            self.assertEqual((mdir / "notes").read_bytes(), b"notes")
+            self.assertEqual((rt / "keep").read_bytes(), b"keep")
+
+    def test_metal_gguf_sidecar_conversion_failure(self):
+        with tempfile.TemporaryDirectory() as sd, mock.patch.object(setup, "qwen4_ensure_zstd", side_effect=OSError("conversion failed")), \
+                mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+            custom = Path(sd) / "custom.strata"
+            custom.write_bytes(BLOB)
+            with self.assertRaises(SystemExit):
+                setup.qwen4_gguf_metal_mtp(ns(), Path(sd), Path(sd), False, None, [], False, strata_override=custom)
+            self.assertIn(str(custom), fail.call_args.args[0])
+
+    def test_tier_sidecar_lazy_main_does_not_substitute_default(self):
+        f = qwen4_family
+        with tempfile.TemporaryDirectory() as sd, mock.patch.dict(f.FILES, TINY), mock.patch.object(setup, "qwen4_main_prepare", return_value={"ok": False}) as prepare:
+            root = Path(sd)
+            model, ple = root / f.build_file("Compact"), root / "PLE.gguf"
+            for path in (model, ple, root / f.MTP_FILE):
+                path.write_bytes(BLOB)
+            cfg = {"arch": f.ARCH, "model_name": f.model_key("Compact"), "args": ["--model", str(model), "--ple-gguf", str(ple)]}
+            def convert(**choice):
+                prepare.reset_mock()
+                return setup.qwen4_main_prepare_if_needed({**cfg, **choice}, tok={}, env={f.QWEN4_ON_MAIN_ENV: "1"})
+
+            convert()
+            self.assertEqual(prepare.call_args.args[4], root / f.MTP_FILE)
+            convert(mtp=False)
+            self.assertIsNone(prepare.call_args.args[4])
+            custom = root / "custom.strata"
+            custom.write_bytes(BLOB)
+            choice = {f.MTP_SIDECAR_CONFIG_KEY: str(custom), f.MTP_CONFIG_KEY: str(root / "previous" / "rt")}
+            prepare.return_value = dict(ok=True, mtp_ok=True, vision_ok=False)
+            converted = convert(**choice)
+            self.assertEqual(prepare.call_args.args[4], custom)
+            self.assertEqual(converted[f.MTP_CONFIG_KEY], str(f.main_paths(root, "Compact")["mtp_rt"]))
+            self.assertEqual(converted[f.MTP_SIDECAR_CONFIG_KEY], str(custom))
+            prepare.return_value["mtp_ok"] = False
+            self.assertFalse(convert(mtp=False, **choice)["mtp"])
+            self.assertIsNone(prepare.call_args.args[4])
+            self.assertNotIn(f.MTP_CONFIG_KEY, convert())
+            for result in (prepare.return_value, {"ok": False}, OSError("conversion failed")):
+                with self.subTest(result=result), mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+                    prepare.side_effect = [result]
+                    with self.assertRaises(SystemExit):
+                        convert(**choice)
+                    self.assertIn(str(custom), fail.call_args.args[0])
+            custom.unlink()
+            with self.assertRaises(SystemExit):
+                convert(**choice)
+            prepare.assert_not_called()
 
     def test_strata_build_accepts_explicit_sidecar_skips_refresh_and_clears_when_off(self):
         with tempfile.TemporaryDirectory() as sd:

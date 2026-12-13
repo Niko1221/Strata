@@ -14568,19 +14568,19 @@
   {
    "name": "STRATA_GREEN_PREFILL_MIN_TOKENS",
    "backends": [
-    "cuda-hip"
+    "cuda"
    ],
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 6800,
-     "backend": "cuda-hip",
+     "line": 6801,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "512",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -14591,26 +14591,26 @@
    ],
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Opt-in consolidated PR #9141 switch (STRATA_GREEN_PREFILL_MIN_TOKENS)",
+   "note": "Minimum concurrent prefill chunk size in tokens when the CUDA partition is active. Unset or empty means 512. Zero or negative allows every eligible chunk.",
    "retire_after": "",
    "retired_in": ""
   },
   {
    "name": "STRATA_GREEN_PREFILL_SMS",
    "backends": [
-    "cuda-hip"
+    "cuda"
    ],
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 6799,
-     "backend": "cuda-hip",
+     "line": 6800,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
+   "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -14621,7 +14621,7 @@
    ],
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Opt-in consolidated PR #9141 switch (STRATA_GREEN_PREFILL_SMS)",
+   "note": "Requested CUDA prefill SM count, rounded up to alignment and capped to leave room for decode. Unset, empty or nonpositive disables partitioning. Requires one GPU, --serve, --batch >= 2, --no-prefill-borrow and STRATA_BATCH_CONCURRENT_READ=1.",
    "retire_after": "",
    "retired_in": ""
   },
