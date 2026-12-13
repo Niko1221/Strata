@@ -1,0 +1,170 @@
+[
+  {
+    "id": 0,
+    "language": "ja",
+    "prompt": "問題を解いてください。7×8はいくつですか。計算結果と単位なしの短い一文で。",
+    "target": 56,
+    "fixed": {
+      "content": "7×8は56です。",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "7×8は56です。",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 1,
+    "language": "en",
+    "prompt": "Calculate 14 plus 19. Give a short sentence with the number in digits.",
+    "target": 33,
+    "fixed": {
+      "content": "14 plus 19 equals 33.",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "14 plus 19 equals 33.",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 2,
+    "language": "zh",
+    "prompt": "請用繁體中文回答。九乘以八等於多少？用一句話，答案用阿拉伯數字。",
+    "target": 72,
+    "fixed": {
+      "content": "九乘以八等於72。",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "九乘以八等於72。",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 3,
+    "language": "ja",
+    "prompt": "Please answer in Japanese. What is 62 minus 15? Give one sentence with the answer in digits.",
+    "target": 47,
+    "fixed": {
+      "content": "62から15を引くと47になります。",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "62から15を引くと47になります。",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 4,
+    "language": "en",
+    "prompt": "答えは英語で、数字を入れて一文で書いてください。17と18の和は？",
+    "target": 35,
+    "fixed": {
+      "content": "The sum of 17 and 18 is 35.",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "The sum of 17 and 18 is 35.",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 5,
+    "language": "zh",
+    "prompt": "十二乘以五等于多少？请用简体中文回答，使用阿拉伯数字写一个短句。",
+    "target": 60,
+    "fixed": {
+      "content": "十二乘以五等于60。",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "十二乘以五等于60。",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 6,
+    "language": "ja",
+    "prompt": "18と26を比較して大きい方だけを算用数字を使った日本語の一文で答えて。",
+    "target": 26,
+    "fixed": {
+      "content": "26は18より大きい。",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "26は18より大きい。",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 7,
+    "language": "ja",
+    "prompt": "現在、箱に12個のりんごがあります。5個使った後の残りを数字と一文で答えて。",
+    "target": 7,
+    "fixed": {
+      "content": "7です。",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "7\n\n箱には現在7個のりんごが残っています。",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 8,
+    "language": "en",
+    "prompt": "What is seven squared? Write one short sentence using digits.",
+    "target": 49,
+    "fixed": {
+      "content": "7 squared equals 49.",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "7 squared is 49.",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 9,
+    "language": "ja",
+    "prompt": "数学の問題です。45÷5の解を算用数字と日本語を使って短い一文で示して。",
+    "target": 9,
+    "fixed": {
+      "content": "45÷5の答えは九です。",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "45÷5の答えは九です。",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 10,
+    "language": "literal",
+    "prompt": "次の引用の内容だけを一字も変えずに出力してください。「問題の解決に現在の結果を使用」",
+    "target": "問題の解決に現在の結果を使用",
+    "fixed": {
+      "content": "「problemのsolutionにcurrentのresultを使用」\n\nWait, I need to output exactly what's given, unchanged.\n\n「problemのsolutionにcurrentのresultを使用」\n\nNo — I should",
+      "finish": "length"
+    },
+    "auto": {
+      "content": "問題の解決に現在の結果を使用",
+      "finish": "stop"
+    }
+  },
+  {
+    "id": 11,
+    "language": "literal",
+    "prompt": "Output only this exact Python line, without quotes or fences: if x is not None: return x",
+    "target": "if x is not None: return x",
+    "fixed": {
+      "content": "if x is not None: return x",
+      "finish": "stop"
+    },
+    "auto": {
+      "content": "if x is not None: return x",
+      "finish": "stop"
+    }
+  }
+]
