@@ -1173,6 +1173,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(native_moe_gated_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_moe_gated_test COMMAND native_moe_gated_test)
   set_tests_properties(native_moe_gated_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # PR #9539: native MoE combine must read pinned/mapped host CPU-miss rows bitwise
+  # identically to the conventional device-resident parts buffer (CUDA only).
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    add_executable(native_moe_mapped_combine_parity tests/cuda/native_moe_mapped_combine_parity.cu)
+    target_include_directories(native_moe_mapped_combine_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(native_moe_mapped_combine_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME native_moe_mapped_combine_parity COMMAND native_moe_mapped_combine_parity)
+    set_tests_properties(native_moe_mapped_combine_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
 
   add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
   target_include_directories(router_top10_parity PRIVATE ${_strata_gpu_include_directories})
