@@ -2,6 +2,7 @@
 #include "kernels.hpp"
 #include "engine_parts.hpp"
 #include "strata/kprof.hpp"
+#include "ze_peer.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -150,7 +151,25 @@ static void check_event_recording() {
     sycl::free(flag, q);
 }
 
-static void check_event_mailbox(bool profiling = false) {
+static int check_event_mailbox(bool profiling = false) {
+    // Guard cross-card EventMailbox waits before creating queues, allocating shared buffers, or submitting work.
+    const int peer_01 = fnx::sycl_port::ze_peer_access(dpct::get_device(0), dpct::get_device(1));
+    const int peer_10 = fnx::sycl_port::ze_peer_access(dpct::get_device(1), dpct::get_device(0));
+    auto peer_label = [](int status) {
+        return status > 0 ? "yes" : status == 0 ? "NO" : "unknown";
+    };
+    if (peer_01 == 0 || peer_10 == 0) {
+        std::cout << "SKIP event_mailbox unsupported: Level Zero peer access card 0 -> 1 "
+                  << peer_label(peer_01) << ", card 1 -> 0 " << peer_label(peer_10)
+                  << " (cross-card event wait requires peer access)" << std::endl;
+        return 77;
+    }
+    if (peer_01 < 0 || peer_10 < 0) {
+        throw std::runtime_error(
+            std::string("Event mailbox peer-access check returned unknown (card 0 -> 1 ") +
+            peer_label(peer_01) + ", card 1 -> 0 " + peer_label(peer_10) +
+            "); refusing unverified cross-card event wait");
+    }
     profiling = profiling || strata::kprof::enabled();
     auto& q = fnx::sycl_port::current_queue();
     const auto properties = profiling
@@ -267,6 +286,7 @@ static void check_event_mailbox(bool profiling = false) {
     }
     sycl::free(device_data, q);
     sycl::free(data, q);
+    return 0;
 }
 
 static void check_kernel_zero() {
@@ -358,8 +378,7 @@ int main(int argc, char** argv) {
                          std::string(argv[1]) == "--profile-queue-mailbox")) {
             const bool profiling = std::string(argv[1]) != "--event-mailbox";
             if (std::string(argv[1]) == "--profile-mailbox") setenv("STRATA_KPROF", "1", 1);
-            check_event_mailbox(profiling);
-            return 0;
+            return check_event_mailbox(profiling);
         }
         check_event_recording();
         if (argc == 2 && std::string(argv[1]) == "--event-recording") return 0;
