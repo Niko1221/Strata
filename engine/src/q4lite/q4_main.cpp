@@ -37,6 +37,7 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "q4_halo.hpp"
+#include "q4_r9700_draft.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -364,7 +365,7 @@ int main(int argc, char** argv) {
 #endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
 #if defined(STRATA_USE_HIP)
-    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=%s\n", Q4LITE_VERSION); return 0; }
+    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1%s version=%s\n", r9700_df2_on(o.device) ? " dflash2=1" : "", Q4LITE_VERSION); return 0; }
 #else
     if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=%s\n", Q4LITE_VERSION); return 0; }
 #endif
@@ -378,7 +379,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     // halo: every decode step (plain decode too, not only the drafter's windows) on hipGraphs on ONE stream (the two-stream fork / join breaks hipGraph); an explicit setting wins,
     // STRATA_HALO_Q4_GRAPH=0 leaves both alone
-    if (halo && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true)) {
+    if ((halo && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true)) || (r9700_draft_on(o.device) && r9700_mtp_graph_on(o.device))) {
 #ifdef _WIN32
         if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
         if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
@@ -753,7 +754,7 @@ int main(int argc, char** argv) {
         mtp.profile = eo.profile;
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
-        else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
+        else if ((halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true)) || (r9700_draft_on(o.device) && o.mtp_tail == 0)) { if (!mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; } }
         const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
         const bool no_screen_env = std::getenv("STRATA_Q4_NO_SCREEN") && std::getenv("STRATA_Q4_NO_SCREEN")[0] == '1';
 #if defined(STRATA_USE_HIP)
@@ -776,7 +777,7 @@ int main(int argc, char** argv) {
     Q4Dflash2 df2;
     Q4Dflash2Runner df2_runner;
     bool use_df2 = want_df2;
-    int eff_df2_tree_n = (o.df2_tree_n > 0) ? o.df2_tree_n : (bw::tree16_on(o.device) ? 16 : (o.spec_set ? std::max(2, std::min(16, o.spec)) : 8));
+    int eff_df2_tree_n = (o.df2_tree_n > 0) ? o.df2_tree_n : ((bw::tree16_on(o.device) || r9700_df2_on(o.device)) ? 16 : (o.spec_set ? std::max(2, std::min(16, o.spec)) : 8));
     if (o.draft_cap_set && o.draft_cap > 0) eff_df2_tree_n = std::max(2, std::min(eff_df2_tree_n, o.draft_cap));
     const float eff_draft_conf = (o.draft_conf >= 0.0f) ? o.draft_conf : 0.35f;
     if (use_df2) {

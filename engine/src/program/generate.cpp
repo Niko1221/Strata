@@ -117,6 +117,7 @@
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/gemm.hpp"
@@ -4711,7 +4712,7 @@ int main(int argc, char** argv) {
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
-    strata::spec::SuffixDrafter::set_v2_default(false);   // REVIEW-NV M3: the released suffix index unless the main card takes the #8211 defaults (below)
+    strata::spec::SuffixDrafter::set_v2_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX", true));   // REVIEW-NV M3: released index unless R9700/NV #8211 active
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
@@ -9021,7 +9022,12 @@ int main(int argc, char** argv) {
                             o.draft_conf = 0.35;
                         }
 #endif
-                        const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes);
+                        if (!o.draft_conf_set && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true)) {
+                            o.draft_conf = 0.35;
+                        }
+                        const int cap = o.draft_cap > 0 ? o.draft_cap
+                            : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true) ? 8
+                               : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes));
                         if (cap > 0 && o.spec > cap) {
                             std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
                                          o.draft_cap > 0 ? "as asked" : "the width measured best on this card");

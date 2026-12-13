@@ -20,6 +20,16 @@ __device__ __forceinline__ uint32_t hash2(int32_t a, int32_t b) {
     return (h ^ (h >> 16)) & static_cast<uint32_t>(BwGpuSuffixIndex::kMask);
 }
 
+__device__ __forceinline__ uint32_t hash6(int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4, int32_t t5) {
+    uint32_t h = static_cast<uint32_t>(t0) * 0x9E3779B1u;
+    h ^= static_cast<uint32_t>(t1) * 0x85EBCA77u + (h << 6) + (h >> 2);
+    h ^= static_cast<uint32_t>(t2) * 0xC2B2AE3Du + (h << 6) + (h >> 2);
+    h ^= static_cast<uint32_t>(t3) * 0x27D4EB2Fu + (h << 6) + (h >> 2);
+    h ^= static_cast<uint32_t>(t4) * 0x165667B1u + (h << 6) + (h >> 2);
+    h ^= static_cast<uint32_t>(t5) * 0x9E3779B9u + (h << 6) + (h >> 2);
+    return (h ^ (h >> 16)) & static_cast<uint32_t>(BwGpuSuffixIndex::kMask);
+}
+
 __global__ void k_suffix_ingest(int32_t* __restrict__ ring, int ring_cap, int prev_len,
                                 const int32_t* __restrict__ toks, int n) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -31,10 +41,16 @@ __global__ void k_suffix_ingest(int32_t* __restrict__ ring, int ring_cap, int pr
 
 __global__ void k_suffix_index(const int32_t* __restrict__ ring, int ring_cap, int prev_len, int n,
                                int32_t* __restrict__ tab3, uint32_t* __restrict__ cnt3,
-                               int32_t* __restrict__ tab2, uint32_t* __restrict__ cnt2) {
+                               int32_t* __restrict__ tab2, uint32_t* __restrict__ cnt2,
+                               int32_t* __restrict__ tab6, uint32_t* __restrict__ cnt6) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int pos = prev_len + i;
     if (i >= n || pos >= ring_cap) return;
+    if (tab6 && pos >= 5) {
+        const uint32_t h6 = hash6(ring[pos - 5], ring[pos - 4], ring[pos - 3], ring[pos - 2], ring[pos - 1], ring[pos]);
+        const uint32_t slot = atomicAdd(&cnt6[h6], 1u) & static_cast<uint32_t>(BwGpuSuffixIndex::kWays6 - 1);
+        tab6[static_cast<size_t>(h6) * BwGpuSuffixIndex::kWays6 + slot] = pos;
+    }
     if (pos >= 2) {
         const uint32_t h3 = hash3(ring[pos - 2], ring[pos - 1], ring[pos]);
         const uint32_t slot = atomicAdd(&cnt3[h3], 1u) & static_cast<uint32_t>(BwGpuSuffixIndex::kWays - 1);
@@ -57,7 +73,8 @@ __global__ void k_suffix_ingest_keep(int32_t* __restrict__ ring, int ring_cap,
                                      const int32_t* __restrict__ toks,
                                      const int32_t* __restrict__ d_keep, int max_n,
                                      int32_t* __restrict__ tab3, uint32_t* __restrict__ cnt3,
-                                     int32_t* __restrict__ tab2, uint32_t* __restrict__ cnt2) {
+                                     int32_t* __restrict__ tab2, uint32_t* __restrict__ cnt2,
+                                     int32_t* __restrict__ tab6, uint32_t* __restrict__ cnt6) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     const int prev = *d_ring_len;
     const int n = d_keep ? min(max_n, max(0, *d_keep)) : max_n;
@@ -68,6 +85,11 @@ __global__ void k_suffix_ingest_keep(int32_t* __restrict__ ring, int ring_cap,
     const int start_p = max(0, prev - 1);
     const int end_p   = prev + avail - 1;
     for (int pos = start_p; pos < end_p; ++pos) {
+        if (tab6 && pos >= 5) {
+            const uint32_t h6 = hash6(ring[pos - 5], ring[pos - 4], ring[pos - 3], ring[pos - 2], ring[pos - 1], ring[pos]);
+            const uint32_t slot = (cnt6[h6]++) & static_cast<uint32_t>(BwGpuSuffixIndex::kWays6 - 1);
+            tab6[static_cast<size_t>(h6) * BwGpuSuffixIndex::kWays6 + slot] = pos;
+        }
         if (pos >= 2) {
             const uint32_t h3 = hash3(ring[pos - 2], ring[pos - 1], ring[pos]);
             const uint32_t slot = (cnt3[h3]++) & static_cast<uint32_t>(BwGpuSuffixIndex::kWays - 1);
@@ -84,11 +106,35 @@ __global__ void k_suffix_ingest_keep(int32_t* __restrict__ ring, int ring_cap,
 
 __device__ __forceinline__ void suffix_propose_impl(const int32_t* __restrict__ ring, int ring_len,
                                                     const int32_t* __restrict__ tab3, const int32_t* __restrict__ tab2,
+                                                    const int32_t* __restrict__ tab6,
                                                     int max_draft, int32_t* __restrict__ out_toks,
                                                     int32_t* __restrict__ out_len, int32_t* __restrict__ out_ctx_len) {
     int best_pos = -1;
     int best_ctx = 0;
-    if (ring_len >= 4) {
+    if (tab6 && ring_len >= 7) {
+        const int32_t t0 = ring[ring_len - 6], t1 = ring[ring_len - 5], t2 = ring[ring_len - 4];
+        const int32_t t3 = ring[ring_len - 3], t4 = ring[ring_len - 2], t5 = ring[ring_len - 1];
+        const int32_t* row6 = tab6 + static_cast<size_t>(hash6(t0, t1, t2, t3, t4, t5)) * BwGpuSuffixIndex::kWays6;
+#pragma unroll
+        for (int w = 0; w < BwGpuSuffixIndex::kWays6; ++w) {
+            const int p = row6[w];
+            if (p < 5 || p >= ring_len - 1) continue;
+            if (ring[p] != t5 || ring[p - 1] != t4 || ring[p - 2] != t3 ||
+                ring[p - 3] != t2 || ring[p - 4] != t1 || ring[p - 5] != t0) continue;
+            int ctx = 6;
+            const int lim_ctx = min(BwGpuSuffixIndex::kMaxCtxScore, min(p + 1, ring_len));
+            while (ctx < lim_ctx && ring[p - ctx] == ring[ring_len - 1 - ctx]) ++ctx;
+            const int avail = (ring_len - 1) - p;
+            const bool good_av = (avail >= 4);
+            const bool best_good = (best_pos >= 0) && (((ring_len - 1) - best_pos) >= 4);
+            if (ctx > best_ctx ||
+                (ctx == best_ctx && (good_av != best_good ? good_av : (p > best_pos)))) {
+                best_ctx = ctx;
+                best_pos = p;
+            }
+        }
+    }
+    if (best_ctx < 6 && ring_len >= 4) {
         const int32_t a = ring[ring_len - 3];
         const int32_t b = ring[ring_len - 2];
         const int32_t c = ring[ring_len - 1];
@@ -143,18 +189,20 @@ __device__ __forceinline__ void suffix_propose_impl(const int32_t* __restrict__ 
 
 __global__ void k_suffix_propose(const int32_t* __restrict__ ring, int ring_len,
                                  const int32_t* __restrict__ tab3, const int32_t* __restrict__ tab2,
+                                 const int32_t* __restrict__ tab6,
                                  int max_draft, int32_t* __restrict__ out_toks,
                                  int32_t* __restrict__ out_len, int32_t* __restrict__ out_ctx_len) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    suffix_propose_impl(ring, ring_len, tab3, tab2, max_draft, out_toks, out_len, out_ctx_len);
+    suffix_propose_impl(ring, ring_len, tab3, tab2, tab6, max_draft, out_toks, out_len, out_ctx_len);
 }
 
 __global__ void k_suffix_propose_dyn(const int32_t* __restrict__ ring, const int32_t* __restrict__ d_ring_len,
                                      const int32_t* __restrict__ tab3, const int32_t* __restrict__ tab2,
+                                     const int32_t* __restrict__ tab6,
                                      int max_draft, int32_t* __restrict__ out_toks,
                                      int32_t* __restrict__ out_len, int32_t* __restrict__ out_ctx_len) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    suffix_propose_impl(ring, *d_ring_len, tab3, tab2, max_draft, out_toks, out_len, out_ctx_len);
+    suffix_propose_impl(ring, *d_ring_len, tab3, tab2, tab6, max_draft, out_toks, out_len, out_ctx_len);
 }
 
 // =====================================================================================================================
@@ -487,6 +535,149 @@ __global__ void k_tree16_build_mtp(
     finalize_tree_meta_single(parent, N, depth, causal_mask, anc, gdn_save, gdn_load);
 }
 
+// R9700 Hybrid Tree16 Builder for MTP:
+// Combines primary MTP chain + top-confidence-gap runner-up forks (d_mtp_alt) + 6-gram GPU SuffixIndex graft!
+// On strong long-context suffix matches (suf_ctx >= 4 && suf_len >= 8), prioritizes up to N-1 suffix tokens
+// (zero-cost copy acceleration on code/JSON/refactoring), filling remaining slots with MTP + forks.
+__global__ void k_tree16_build_mtp_hybrid(
+    int N,
+    const int32_t* __restrict__ d_anchor,
+    const int32_t* __restrict__ d_mtp_tok, const float* __restrict__ d_mtp_prob,
+    const int32_t* __restrict__ d_mtp_alt, int K_mtp,
+    const int32_t* __restrict__ d_suf_tok, const int32_t* __restrict__ d_suf_len,
+    const int32_t* __restrict__ d_suf_ctx_len,
+    int32_t* __restrict__ tokens, int32_t* __restrict__ parent,
+    int32_t* __restrict__ depth, uint16_t* __restrict__ causal_mask, int32_t* __restrict__ anc,
+    int32_t* __restrict__ gdn_save, int32_t* __restrict__ gdn_load) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (N < 2) N = 2;
+    if (N > 16) N = 16;
+
+    tokens[0] = *d_anchor;
+    parent[0] = -1;
+    int cnt = 1;
+
+    const int suf_l   = (d_suf_tok && d_suf_len) ? min(15, max(0, *d_suf_len)) : 0;
+    const int suf_ctx = d_suf_ctx_len ? max(0, *d_suf_ctx_len) : (suf_l >= 4 ? 3 : 0);
+    const bool strong_suf = (suf_ctx >= 4 && suf_l >= 8) || (suf_ctx >= 6 && suf_l >= 4);
+
+    if (strong_suf) {
+        // Strong context copy: lead with suffix continuation, then graft MTP primary chain as backup branch!
+        const int take_suf = min(suf_l, N - 1);
+        for (int i = 0; i < take_suf; ++i) {
+            tokens[cnt] = d_suf_tok[i];
+            parent[cnt] = cnt - 1;
+            ++cnt;
+        }
+        // Graft MTP chain starting from deepest matching prefix in tree
+        if (cnt < N && d_mtp_tok && K_mtp > 0) {
+            int cur = 0, mi = 0;
+            while (mi < K_mtp) {
+                const int ch = find_child(tokens, parent, cnt, cur, d_mtp_tok[mi]);
+                if (ch < 0) break;
+                cur = ch;
+                ++mi;
+            }
+            while (mi < K_mtp && cnt < N) {
+                tokens[cnt] = d_mtp_tok[mi];
+                parent[cnt] = cur;
+                cur = cnt;
+                ++cnt;
+                ++mi;
+            }
+        }
+    } else {
+        // Primary MTP chain first
+        const int max_prim = min(K_mtp, N - 1);
+        const int n_prim = max(1, max_prim);
+        for (int i = 0; i < n_prim && cnt < N; ++i) {
+            tokens[cnt] = d_mtp_tok[i];
+            parent[cnt] = cnt - 1;
+            ++cnt;
+        }
+
+        // Reserve up to 4 slots for GPU SuffixIndex graft when suffix exists, otherwise use all remaining for forks
+        const int suf_reserve = (suf_l > 0) ? min(suf_l, (N >= 12 ? 4 : 2)) : 0;
+        const int fork_limit = max(0, N - cnt - suf_reserve);
+
+        // Select up to fork_limit most uncertain positions i in [0, n_prim - 1] (lowest d_mtp_prob[i]) for runner-up forks
+        if (d_mtp_alt && fork_limit > 0) {
+            bool picked[16] = {};
+            int n_forks = 0;
+            for (int f = 0; f < fork_limit && cnt < N && n_forks < kBwTreeMaxGdnSave; ++f) {
+                int best_i = -1;
+                float best_score = 1e9f;
+                for (int i = 0; i < n_prim; ++i) {
+                    if (picked[i]) continue;
+                    const int32_t alt_tok = d_mtp_alt[i];
+                    if (alt_tok < 0 || find_child(tokens, parent, cnt, i, alt_tok) >= 0) continue;
+                    // Prefer earlier uncertain positions slightly (depth penalty) so early mismatches get saved!
+                    const float p = d_mtp_prob ? d_mtp_prob[i] : 0.5f;
+                    const float score = p + 0.08f * static_cast<float>(i);
+                    if (score < best_score) {
+                        best_score = score;
+                        best_i = i;
+                    }
+                }
+                if (best_i < 0) break;
+                picked[best_i] = true;
+                tokens[cnt] = d_mtp_alt[best_i];
+                parent[cnt] = best_i;
+                ++cnt;
+                ++n_forks;
+            }
+        }
+
+        // Graft GPU SuffixIndex match onto deepest matching tree node
+        if (suf_l > 0 && cnt < N) {
+            int cur = 0, si = 0;
+            while (si < suf_l) {
+                const int ch = find_child(tokens, parent, cnt, cur, d_suf_tok[si]);
+                if (ch < 0) break;
+                cur = ch;
+                ++si;
+            }
+            while (si < suf_l && cnt < N) {
+                tokens[cnt] = d_suf_tok[si];
+                parent[cnt] = cur;
+                cur = cnt;
+                ++cnt;
+                ++si;
+            }
+        }
+
+        // Fill any remaining slots with additional runner-up forks (respecting kBwTreeMaxGdnSave)
+        if (d_mtp_alt && cnt < N) {
+            for (int i = 0; i < n_prim && cnt < N; ++i) {
+                const int32_t alt_tok = d_mtp_alt[i];
+                if (alt_tok < 0 || find_child(tokens, parent, cnt, i, alt_tok) >= 0) continue;
+                int cur_saves = 0;
+                bool par_counted = false;
+                for (int s = 1; s < cnt; ++s) {
+                    if (parent[s] != s - 1) {
+                        bool seen = false;
+                        for (int q = 1; q < s; ++q) if (parent[q] != q - 1 && parent[q] == parent[s]) seen = true;
+                        if (!seen) ++cur_saves;
+                        if (parent[s] == i) par_counted = true;
+                    }
+                }
+                if (par_counted || cur_saves < kBwTreeMaxGdnSave) {
+                    tokens[cnt] = alt_tok;
+                    parent[cnt] = i;
+                    ++cnt;
+                }
+            }
+        }
+    }
+
+    while (cnt < N) {
+        tokens[cnt] = tokens[cnt - 1];
+        parent[cnt] = cnt - 1;
+        ++cnt;
+    }
+    finalize_tree_meta_single(parent, N, depth, causal_mask, anc, gdn_save, gdn_load);
+}
+
 // 100% Exact longest-path greedy tree verification on GPU (1 thread, < 0.5 us).
 __global__ void k_tree16_accept(
     const int32_t* __restrict__ tokens,
@@ -564,6 +755,8 @@ bool BwGpuSuffixIndex::init(int max_ctx, cudaStream_t s) {
         cudaMalloc(&d_cnt3, static_cast<size_t>(kBuckets) * sizeof(uint32_t)) == cudaSuccess &&
         cudaMalloc(&d_table2, static_cast<size_t>(kBuckets) * kWays2 * sizeof(int32_t)) == cudaSuccess &&
         cudaMalloc(&d_cnt2, static_cast<size_t>(kBuckets) * sizeof(uint32_t)) == cudaSuccess &&
+        cudaMalloc(&d_table6, static_cast<size_t>(kBuckets) * kWays6 * sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&d_cnt6, static_cast<size_t>(kBuckets) * sizeof(uint32_t)) == cudaSuccess &&
         cudaMalloc(&d_out_toks, 64 * sizeof(int32_t)) == cudaSuccess &&
         cudaMalloc(&d_out_len, sizeof(int32_t)) == cudaSuccess &&
         cudaMalloc(&d_out_ctx_len, sizeof(int32_t)) == cudaSuccess &&
@@ -584,6 +777,8 @@ void BwGpuSuffixIndex::reset(cudaStream_t s) {
     if (d_cnt3)        cudaMemsetAsync(d_cnt3,        0,    static_cast<size_t>(kBuckets) * sizeof(uint32_t), s);
     if (d_table2)      cudaMemsetAsync(d_table2,      0xFF, static_cast<size_t>(kBuckets) * kWays2 * sizeof(int32_t), s);
     if (d_cnt2)        cudaMemsetAsync(d_cnt2,        0,    static_cast<size_t>(kBuckets) * sizeof(uint32_t), s);
+    if (d_table6)      cudaMemsetAsync(d_table6,      0xFF, static_cast<size_t>(kBuckets) * kWays6 * sizeof(int32_t), s);
+    if (d_cnt6)        cudaMemsetAsync(d_cnt6,        0,    static_cast<size_t>(kBuckets) * sizeof(uint32_t), s);
     if (d_out_len)     cudaMemsetAsync(d_out_len,     0, sizeof(int32_t), s);
     if (d_out_ctx_len) cudaMemsetAsync(d_out_ctx_len, 0, sizeof(int32_t), s);
     if (d_ring_len)    cudaMemsetAsync(d_ring_len,    0, sizeof(int32_t), s);
@@ -595,13 +790,15 @@ void BwGpuSuffixIndex::destroy() {
     if (d_cnt3)        cudaFree(d_cnt3);
     if (d_table2)      cudaFree(d_table2);
     if (d_cnt2)        cudaFree(d_cnt2);
+    if (d_table6)      cudaFree(d_table6);
+    if (d_cnt6)        cudaFree(d_cnt6);
     if (d_out_toks)    cudaFree(d_out_toks);
     if (d_out_len)     cudaFree(d_out_len);
     if (d_out_ctx_len) cudaFree(d_out_ctx_len);
     if (d_ring_len)    cudaFree(d_ring_len);
     if (d_stage)       cudaFree(d_stage);
-    d_ring = d_table = d_table2 = d_out_toks = d_out_len = d_out_ctx_len = d_ring_len = d_stage = nullptr;
-    d_cnt3 = d_cnt2 = nullptr;
+    d_ring = d_table = d_table2 = d_table6 = d_out_toks = d_out_len = d_out_ctx_len = d_ring_len = d_stage = nullptr;
+    d_cnt3 = d_cnt2 = d_cnt6 = nullptr;
     ring_cap = ring_len = 0;
 }
 
@@ -612,10 +809,10 @@ void BwGpuSuffixIndex::ingest_host(const int32_t* h_toks, int n, cudaStream_t s)
     cudaMemcpyAsync(d_ring + ring_len, h_toks, static_cast<size_t>(avail) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const int idx_n = std::max(0, avail - 1);
     if (idx_n > 0) {
-        k_suffix_index<<<static_cast<unsigned>((idx_n + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, idx_n, d_table, d_cnt3, d_table2, d_cnt2);
+        k_suffix_index<<<static_cast<unsigned>((idx_n + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, idx_n, d_table, d_cnt3, d_table2, d_cnt2, d_table6, d_cnt6);
     }
     if (ring_len > 0) {
-        k_suffix_index<<<1, 32, 0, s>>>(d_ring, ring_cap, ring_len - 1, 1, d_table, d_cnt3, d_table2, d_cnt2);
+        k_suffix_index<<<1, 32, 0, s>>>(d_ring, ring_cap, ring_len - 1, 1, d_table, d_cnt3, d_table2, d_cnt2, d_table6, d_cnt6);
     }
     ring_len += avail;
     if (d_ring_len) k_suffix_set_len<<<1, 1, 0, s>>>(d_ring_len, ring_len);
@@ -626,7 +823,7 @@ void BwGpuSuffixIndex::ingest_host_dyn(const int32_t* h_toks, int n, cudaStream_
     for (int off = 0; off < n; off += 64) {
         const int nb = std::min(64, n - off);
         cudaMemcpyAsync(d_stage, h_toks + off, static_cast<size_t>(nb) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-        k_suffix_ingest_keep<<<1, 32, 0, s>>>(d_ring, ring_cap, d_ring_len, d_stage, nullptr, nb, d_table, d_cnt3, d_table2, d_cnt2);
+        k_suffix_ingest_keep<<<1, 32, 0, s>>>(d_ring, ring_cap, d_ring_len, d_stage, nullptr, nb, d_table, d_cnt3, d_table2, d_cnt2, d_table6, d_cnt6);
     }
 }
 
@@ -637,10 +834,10 @@ void BwGpuSuffixIndex::ingest_dev(const int32_t* d_toks, int n, cudaStream_t s) 
     k_suffix_ingest<<<static_cast<unsigned>((avail + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, d_toks, avail);
     const int idx_n = std::max(0, avail - 1);
     if (idx_n > 0) {
-        k_suffix_index<<<static_cast<unsigned>((idx_n + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, idx_n, d_table, d_cnt3, d_table2, d_cnt2);
+        k_suffix_index<<<static_cast<unsigned>((idx_n + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, idx_n, d_table, d_cnt3, d_table2, d_cnt2, d_table6, d_cnt6);
     }
     if (ring_len > 0) {
-        k_suffix_index<<<1, 32, 0, s>>>(d_ring, ring_cap, ring_len - 1, 1, d_table, d_cnt3, d_table2, d_cnt2);
+        k_suffix_index<<<1, 32, 0, s>>>(d_ring, ring_cap, ring_len - 1, 1, d_table, d_cnt3, d_table2, d_cnt2, d_table6, d_cnt6);
     }
     ring_len += avail;
     if (d_ring_len) k_suffix_set_len<<<1, 1, 0, s>>>(d_ring_len, ring_len);
@@ -648,17 +845,17 @@ void BwGpuSuffixIndex::ingest_dev(const int32_t* d_toks, int n, cudaStream_t s) 
 
 void BwGpuSuffixIndex::ingest_dev_keep(const int32_t* d_toks, const int32_t* d_keep, int max_n, cudaStream_t s) {
     if (!d_ring || !d_ring_len || !d_toks || !d_keep || max_n <= 0) return;
-    k_suffix_ingest_keep<<<1, 32, 0, s>>>(d_ring, ring_cap, d_ring_len, d_toks, d_keep, max_n, d_table, d_cnt3, d_table2, d_cnt2);
+    k_suffix_ingest_keep<<<1, 32, 0, s>>>(d_ring, ring_cap, d_ring_len, d_toks, d_keep, max_n, d_table, d_cnt3, d_table2, d_cnt2, d_table6, d_cnt6);
 }
 
 void BwGpuSuffixIndex::propose_dev(int max_draft, cudaStream_t s) {
     if (!d_ring) return;
-    k_suffix_propose<<<1, 32, 0, s>>>(d_ring, ring_len, d_table, d_table2, max_draft, d_out_toks, d_out_len, d_out_ctx_len);
+    k_suffix_propose<<<1, 32, 0, s>>>(d_ring, ring_len, d_table, d_table2, d_table6, max_draft, d_out_toks, d_out_len, d_out_ctx_len);
 }
 
 void BwGpuSuffixIndex::propose_dev_dyn(int max_draft, cudaStream_t s) {
     if (!d_ring || !d_ring_len) return;
-    k_suffix_propose_dyn<<<1, 32, 0, s>>>(d_ring, d_ring_len, d_table, d_table2, max_draft, d_out_toks, d_out_len, d_out_ctx_len);
+    k_suffix_propose_dyn<<<1, 32, 0, s>>>(d_ring, d_ring_len, d_table, d_table2, d_table6, max_draft, d_out_toks, d_out_len, d_out_ctx_len);
 }
 
 int BwGpuSuffixIndex::propose_host(int max_draft, int32_t* h_out, cudaStream_t s) {
@@ -805,6 +1002,20 @@ void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,
     if (!tr.arena || N < 2 || N > 16) return;
     k_tree16_build_mtp<<<1, 32, 0, s>>>(
         N, d_anchor, d_mtp_tok, K_mtp, d_suf_tok, d_suf_len,
+        tr.d_tokens, tr.d_parent, tr.d_depth, tr.d_causal_mask, tr.d_anc, tr.d_gdn_save, tr.d_gdn_load);
+}
+
+void bw_tree16_build_mtp_hybrid_dev(const BwTree16Dev& tr, int N,
+                                    const int32_t* d_anchor,
+                                    const int32_t* d_mtp_tok, const float* d_mtp_prob,
+                                    const int32_t* d_mtp_alt, int K_mtp,
+                                    const int32_t* d_suf_tok, const int32_t* d_suf_len,
+                                    const int32_t* d_suf_ctx_len,
+                                    cudaStream_t s) {
+    if (!tr.arena || N < 2 || N > 16) return;
+    k_tree16_build_mtp_hybrid<<<1, 32, 0, s>>>(
+        N, d_anchor, d_mtp_tok, d_mtp_prob, d_mtp_alt, K_mtp,
+        d_suf_tok, d_suf_len, d_suf_ctx_len,
         tr.d_tokens, tr.d_parent, tr.d_depth, tr.d_causal_mask, tr.d_anc, tr.d_gdn_save, tr.d_gdn_load);
 }
 

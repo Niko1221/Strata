@@ -34,6 +34,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -1443,7 +1444,7 @@ bool mtp_fuse_head_gr_on() {
         if (const char* v = std::getenv("STRATA_MTP_FUSE_HEAD_GR")) return std::atoi(v) != 0;
         if (const char* v = std::getenv("STRATA_FUSE_HEAD_GR")) return std::atoi(v) != 0;
 #if defined(STRATA_USE_HIP)
-        if (strata::core::halo_q4_active()) return true;   // the Strix Halo switch (both forms): on by default there; the fused_gr_supported() test stays at the call sites
+        if (strata::core::halo_q4_active() || strata::core::r9700_q4_draft_active()) return true;
 #endif
 #ifdef STRATA_Q4_OPT
         return strata::core::q4_opt_enabled();
@@ -1459,7 +1460,7 @@ bool mtp_head_mix_multi_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1); the gfx12 table sets it
         if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
-        return strata::core::halo_q4_active();
+        return strata::core::halo_q4_active() || strata::core::r9700_q4_draft_active();
     }();
     return on;
 #else
@@ -2281,7 +2282,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
-    const bool halo_pipe_minp = strata::core::halo_q4_active() && min_p > 0.0f && !cp && !chain_rule_ &&
+    const bool halo_pipe_minp = (strata::core::halo_q4_active() || strata::core::r9700_q4_draft_active()) && min_p > 0.0f && !cp && !chain_rule_ &&
                                 max_steps > 0 && !g_dt.on && !g_mp.on;
     if ((min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
