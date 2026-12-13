@@ -519,10 +519,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
             std::fclose(vf);
         }
-        // Optional R9700 L3-resident vocab cap (default 0 = keep full draft_vocab.bin for 100% multilingual coverage)
+        // R9700 L3-resident Q4_0 draft head vocab cap (default 49152 + specials ~= 55.1 MiB fits in 64 MiB L3,
+        // halving native_mmvq 0.340->0.169ms and accelerating all 4 classes incl. multilingual; set =0 for full vocab).
         if (!vocab.empty() && r9700_q4_draft_active()) {
             const char* ve = std::getenv("STRATA_R9700_Q4_DF2_VOCAB");
-            const int cap = (ve && ve[0]) ? std::atoi(ve) : 0;
+            const int cap = (ve && ve[0]) ? std::atoi(ve) : 49152;
             if (cap >= 8192 && (size_t) cap < vocab.size()) {
                 std::vector<int32_t> pruned;
                 pruned.reserve((size_t) cap + 512);

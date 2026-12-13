@@ -269,6 +269,17 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
     }
 }
 
+__device__ __forceinline__ float bw_gdn_sq_warp_sum(float oc) {
+#if defined(__HIPCC__)
+    // Prevent hipcc/LLVM from contracting `oc * oc + __shfl_xor_sync(..., 16)` into v_fma_f32 (0-ULP exact match).
+#pragma clang fp contract(off)
+#endif
+    float sq_part = oc * oc;
+#pragma unroll
+    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    return sq_part;
+}
+
 __global__ void __launch_bounds__(S)
 k_bw_gdn_out_norm(const float* __restrict__ z, const float* __restrict__ gamma,
                   float eps, float* __restrict__ y, int h_v) {
@@ -276,9 +287,7 @@ k_bw_gdn_out_norm(const float* __restrict__ z, const float* __restrict__ gamma,
     const int head = blockIdx.x, t = blockIdx.y, col = threadIdx.x;
     const int value_dim = S * h_v;
     const float oc = y[(size_t)t * value_dim + head * S + col];
-    float sq_part = oc * oc;
-#pragma unroll
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    const float sq_part = bw_gdn_sq_warp_sum(oc);
     if ((col & 31) == 0) wsum[col >> 5] = sq_part;
     __syncthreads();
     const float ss = ((wsum[0] + wsum[1]) + wsum[2]) + wsum[3];
@@ -318,10 +327,9 @@ __global__ void __launch_bounds__(S) k_bw_gdn_conv_l2_tree(
     x[0] = (a0 >= 0) ? qkv[static_cast<size_t>(a0) * C + c] : hist[static_cast<size_t>(c) * 3 + (a0 == -1 ? 2 : (a0 == -2 ? 1 : 0))];
     const float sum = x[0] * w[static_cast<size_t>(c) * 4] + x[1] * w[static_cast<size_t>(c) * 4 + 1] +
                       x[2] * w[static_cast<size_t>(c) * 4 + 2] + x[3] * w[static_cast<size_t>(c) * 4 + 3];
-    float y = sum / (1.0f + expf(-sum));
+    float y = sum / (1.0f + __expf(-sum));
     if (static_cast<int>(blockIdx.y) < qk_heads) {
-        float sq = y * y;
-        for (int o = kWarp / 2; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        float sq = bw_gdn_sq_warp_sum(y);
         if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;
         __syncthreads();
         float ss = 0.0f;
@@ -394,7 +402,7 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_tree(
         } else {
             bw_gdn_cp_wait<0>();
         }
-        __syncwarp();
+        __syncthreads();
         const int ld_slot = d_gdn_load[t];
         if (ld_slot >= 0 && ld_slot < 6) {
 #pragma unroll

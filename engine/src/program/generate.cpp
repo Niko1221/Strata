@@ -24863,34 +24863,34 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (drafts.size() > (size_t) strata::core::Dflash2Drafter::kDrafts &&
                     strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", true)) {
-                    static const float csurv = [] { const char* v = std::getenv("STRATA_R9700_Q4_DF2_CHAIN_SURV"); return (v && v[0]) ? (float) std::atof(v) : 0.18f; }();
-                    if (srv_dink.should_chain(pp, csurv)) {
+                    static const float csurv = [] { const char* v = std::getenv("STRATA_R9700_Q4_DF2_CHAIN_SURV"); return (v && v[0]) ? (float) std::atof(v) : 0.08f; }();
+                    int leaf_u = -1;
+                    float leaf_reach = 0.0f;
+                    if (srv_have_tree && df2.tree16_mode()) {
+                        for (int u = 1; u < srv_tree16.T; ++u) {
+                            if (srv_tree16.depth[u] == strata::core::Dflash2Drafter::kDrafts && srv_tree16.reach[u] > leaf_reach) {
+                                leaf_u = u;
+                                leaf_reach = srv_tree16.reach[u];
+                            }
+                        }
+                    }
+                    const bool do_chain = (leaf_u > 0) ? (leaf_reach >= csurv) : srv_dink.should_chain(pp, csurv);
+                    if (do_chain) {
+                        const int32_t anchor2 = (leaf_u > 0) ? srv_tree16.tok[leaf_u] : dd[strata::core::Dflash2Drafter::kDrafts - 1];
                         int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
                         float pp2[strata::core::Dflash2Drafter::kDrafts];
-                        if (df2.draft_block_only(p + (a_ + 1) + strata::core::Dflash2Drafter::kDrafts, dd[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err)) {
+                        if (df2.draft_block_only(p + (a_ + 1) + strata::core::Dflash2Drafter::kDrafts, anchor2, dd2, pp2, err)) {
                             for (size_t i = 0; i + strata::core::Dflash2Drafter::kDrafts < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
                                 drafts[strata::core::Dflash2Drafter::kDrafts + i] = dd2[i];
                                 dprob[strata::core::Dflash2Drafter::kDrafts + i] = pp2[i];
                             }
-                            if (srv_have_tree && df2.tree16_mode()) {
-                                // Find the depth-7 leaf matching dd[6] in Block-1 tree and merge Block-2 Tree16!
-                                int leaf_u = -1;
-                                for (int u = 1; u < srv_tree16.T; ++u) {
-                                    if (srv_tree16.depth[u] == strata::core::Dflash2Drafter::kDrafts &&
-                                        srv_tree16.tok[u] == dd[strata::core::Dflash2Drafter::kDrafts - 1]) {
-                                        leaf_u = u; break;
-                                    }
-                                }
+                            if (srv_have_tree && df2.tree16_mode() && leaf_u > 0) {
                                 strata::spec::TreePlan16 b2_t16{};
                                 df2.last_tree16(b2_t16);
-                                if (leaf_u > 0) {
-                                    strata::spec::TreePlan16 merged_t16{};
-                                    strata::core::r9700_merge_two_block_tree16(srv_tree16, b2_t16, leaf_u, merged_t16);
-                                    srv_tree16 = merged_t16;
-                                } else {
-                                    srv_have_tree = false;
-                                }
-                            } else {
+                                strata::spec::TreePlan16 merged_t16{};
+                                strata::core::r9700_merge_two_block_tree16(srv_tree16, b2_t16, leaf_u, merged_t16);
+                                srv_tree16 = merged_t16;
+                            } else if (leaf_u <= 0) {
                                 srv_have_tree = false;
                             }
                         }
@@ -25083,7 +25083,7 @@ int main(int argc, char** argv) {
                 }
                 bool srv_round_tree = false;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (srv_ubtree_req && srv_have_tree && !first_window && !merged && !from_sfx && !gated_proposal &&
+                if (srv_ubtree_req && srv_have_tree && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
                     chain_n == 0 && !win_forced && srv_tree16.tok[0] == x) {
                     const int max_t_tree = df2.tree16_mode() ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
                     const int room_t = (int) std::min<int64_t>(std::min<int>(max_t_tree, S_mtp), o.max_context - p);
@@ -25092,10 +25092,11 @@ int main(int argc, char** argv) {
                     const int64_t qsa_cap_srv = ub_all_ctx ? 0 : (int64_t) (g.idx_top_k + g.idx_block - 1);
                     const int tree_cap = strata::spec::ubtree_exact_qsa_cap(p, qsa_cap_srv, room_t);
                     if (tree_cap >= 2) {
-                        // Graft any non-dominant v2 SuffixDrafter match onto TreePlan16 at zero draft cost
+                        // Graft v2 SuffixDrafter match (up to 15 tokens) onto TreePlan16 at zero draft cost
                         if (o.suffix_draft > 0 && df2.tree16_mode() && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true)) {
-                            const int ks_g = sfx.propose(std::min(6, S_look - 1), sbuf.data());
-                            if (ks_g >= 2) strata::core::r9700_graft_suffix_tree16(srv_tree16, sbuf.data(), ks_g, sfx.last_match());
+                            const int ks_g = from_sfx ? std::min(15, std::max(0, T - 1)) : sfx.propose(std::min(15, S_look - 1), sbuf.data());
+                            const int ml_g = from_sfx ? sfx_match : sfx.last_match();
+                            if (ks_g >= 2) strata::core::r9700_graft_suffix_tree16(srv_tree16, sbuf.data(), ks_g, ml_g, from_sfx);
                         }
                         int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
                             ? std::min(tree_cap, srv_tree16.T)

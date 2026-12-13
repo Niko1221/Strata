@@ -95,38 +95,44 @@ struct R9700LinearDinkelbach {
 
     R9700LinearDinkelbach() { reset(); }
 
+    static constexpr double kPrior[kMaxN + 1] = {
+        // Calibrated to R9700 Phase-2 merged verifier (T1=12.5..T16=20.4ms) + ~0.85ms gfx1201 WMMA DFlash2.
+        13.4, 13.4, 13.4, 13.6, 13.8, 14.3, 14.8, 15.6, 16.4,
+        16.8, 17.2, 17.6, 18.0, 18.8, 19.6, 20.4, 21.2
+    };
+
     void reset() {
-        // Initial prior calibrated to R9700 merged verifier; EMA auto-adapts within ~10 rounds to exact/fast/any ctx.
-        static constexpr double kInit[kMaxN + 1] = {
-            12.5, 12.5, 12.2, 13.7, 15.0, 15.9, 16.8, 18.6, 20.4,
-            20.9, 21.3, 21.8, 22.2, 23.1, 24.0, 24.9, 25.9
-        };
-        for (int t = 0; t <= kMaxN; ++t) { ms[t] = kInit[t]; obs[t] = 0; }
+        for (int t = 0; t <= kMaxN; ++t) { ms[t] = kPrior[t]; obs[t] = 0; }
     }
 
     void observe(int T, double round_ms) {
         if (T < 1 || T > kMaxN || round_ms <= 0.1 || round_ms > 500.0) return;
         // Reject transient capture/OS spikes so a single outlier never poisons ms[T]
         if (obs[T] >= 1 && round_ms > 1.55 * ms[T]) return;
-        if (obs[T] == 0 && T >= 2 && round_ms > ms[T - 1] + 8.0) return;
+        if (obs[T] == 0 && T >= 2 && round_ms > ms[T - 1] + 12.0) return;
         const double alpha = (obs[T] < 4) ? 0.35 : 0.12;
         ms[T] = (obs[T] == 0) ? round_ms : ((1.0 - alpha) * ms[T] + alpha * round_ms);
         ++obs[T];
-        // Enforce isotonic monotonicity across neighbors (ms[t] >= ms[t-1] + 0.15)
-        for (int u = 2; u <= kMaxN; ++u) {
+        // Anchor unobserved widths smoothly to kPrior shifted by observed EMA offset (avoids penalizing T=6..16)
+        double off_sum = 0.0;
+        int off_n = 0;
+        for (int u = 1; u <= kMaxN; ++u) {
+            if (obs[u] > 0) { off_sum += (ms[u] - kPrior[u]); ++off_n; }
+        }
+        const double shift = (off_n > 0) ? (off_sum / (double) off_n) : 0.0;
+        for (int u = 1; u <= kMaxN; ++u) {
             if (obs[u] == 0) {
-                const double slope = (u >= 3 && obs[u - 1] > 0 && obs[u - 2] > 0)
-                    ? std::clamp(ms[u - 1] - ms[u - 2], 0.25, 3.0) : 1.85;
-                ms[u] = ms[u - 1] + slope;
-            } else if (ms[u] < ms[u - 1] + 0.15) {
-                ms[u] = ms[u - 1] + 0.15;
+                ms[u] = std::max(1.0, kPrior[u] + shift);
+            }
+            if (u >= 2 && ms[u] < ms[u - 1] + 0.10) {
+                ms[u] = ms[u - 1] + 0.10;
             }
         }
     }
 
     double est_ms(int T) const {
         if (T < 1) return ms[1];
-        if (T > kMaxN) return ms[kMaxN] + 1.85 * (double) (T - kMaxN);
+        if (T > kMaxN) return ms[kMaxN] + 0.75 * (double) (T - kMaxN);
         return ms[T];
     }
 
@@ -153,7 +159,7 @@ struct R9700LinearDinkelbach {
     }
 
     /// True iff cumulative survival across Block 1 (7 drafts) justifies launching Block 2 (draft_block_only).
-    bool should_chain(const float* pp7, float min_surv = 0.18f) const {
+    bool should_chain(const float* pp7, float min_surv = 0.10f) const {
         if (pp7 == nullptr) return false;
         double surv = 1.0;
         for (int i = 0; i < 7; ++i) surv *= std::clamp((double) pp7[i], 0.0, 1.0);
@@ -249,53 +255,88 @@ inline void r9700_merge_two_block_tree16(const strata::spec::TreePlan16& b1,
     out.T = cnt;
 }
 
-/// Graft a v2 SuffixDrafter match `sbuf[0..k-1]` directly into a TreePlan16 so both DFlash2 and
-/// context-suffix branches are verified in the same pass (zero extra draft latency!).
+/// Graft a v2 SuffixDrafter match `sbuf[0..k-1]` directly into a TreePlan16 using a best-first
+/// reach-sorted top-16 merger so both DFlash2 and context-suffix continuations (up to 14 tokens)
+/// are verified in the same pass in strictly non-increasing reach order (zero extra draft latency!).
 inline void r9700_graft_suffix_tree16(strata::spec::TreePlan16& plan,
-                                      const int32_t* sbuf, int k, int match_len) {
+                                      const int32_t* sbuf, int k, int match_len,
+                                      bool dominant = false) {
     if (sbuf == nullptr || k < 2 || plan.T < 1) return;
-    const int max_graft = std::min(k, (match_len >= 5) ? 6 : 4);
-    // Walk any already-present prefix of sbuf along the tree
+    const int max_graft = std::min(k, dominant ? 15 : ((match_len >= 6) ? 14 : ((match_len >= 4) ? 8 : 4)));
+    struct Cand {
+        int32_t tok;
+        int src_par;
+        float reach;
+    };
+    Cand pool[32];
+    int n_pool = 0;
+    for (int u = 0; u < plan.T && n_pool < 16; ++u) {
+        pool[n_pool++] = {plan.tok[u], plan.parent[u], plan.reach[u]};
+    }
+    // Walk any already-present prefix of sbuf along the existing tree, boosting reach on agreed nodes
     int cur = 0;
     int si = 0;
+    const float agree_floor = dominant ? 0.96f : ((match_len >= 6) ? 0.88f : ((match_len >= 4) ? 0.68f : 0.48f));
+    const float step_decay  = dominant ? 0.94f : ((match_len >= 6) ? 0.91f : ((match_len >= 4) ? 0.82f : 0.68f));
+    float cur_boost = agree_floor;
     while (si < max_graft) {
         int found = -1;
-        for (int u = cur + 1; u < plan.T; ++u) {
-            if (plan.parent[u] == cur && plan.tok[u] == sbuf[si]) { found = u; break; }
+        for (int u = cur + 1; u < n_pool; ++u) {
+            if (pool[u].src_par == cur && pool[u].tok == sbuf[si]) { found = u; break; }
         }
         if (found < 0) break;
-        // Boost reach slightly on agreed suffix-confirmed nodes
-        plan.reach[found] = std::max(plan.reach[found], (match_len >= 5) ? 0.65f : 0.45f);
+        pool[found].reach = std::max(pool[found].reach, cur_boost);
         cur = found;
+        cur_boost *= step_decay;
         ++si;
     }
-    // Append remaining suffix tokens as a clean branch under `cur` (only into free or lowest-reach leaf slots)
-    const float step_decay = (match_len >= 6) ? 0.88f : ((match_len >= 4) ? 0.78f : 0.65f);
-    float r_s = plan.reach[cur] * ((si == 0) ? ((match_len >= 5) ? 0.42f : 0.28f) : step_decay);
-    while (si < max_graft && r_s >= 0.14f) {
-        if (plan.T < strata::spec::TreePlan16::kMaxT) {
-            const int u = plan.T++;
-            plan.tok[u] = sbuf[si];
-            plan.parent[u] = cur;
-            plan.depth[u] = plan.depth[cur] + 1;
-            plan.anc_mask[u] = plan.anc_mask[cur] | (1u << cur);
-            plan.reach[u] = r_s;
-            cur = u;
-        } else {
-            // Only replace the tail node if it is a leaf with strictly lower reach than our suffix node
-            const int u = strata::spec::TreePlan16::kMaxT - 1;
-            if (u <= cur || plan.reach[u] >= r_s) break;
-            plan.tok[u] = sbuf[si];
-            plan.parent[u] = cur;
-            plan.depth[u] = plan.depth[cur] + 1;
-            plan.anc_mask[u] = plan.anc_mask[cur] | (1u << cur);
-            plan.reach[u] = r_s;
-            cur = u;
-            break;  // tail slot occupied, stop grafting
-        }
+    // Append remaining suffix tokens into candidate pool under `cur`
+    float r_s = dominant
+        ? std::max(0.15f, cur_boost)
+        : (pool[cur].reach * ((si == 0) ? ((match_len >= 6) ? 0.62f : ((match_len >= 4) ? 0.42f : 0.28f)) : step_decay));
+    while (si < max_graft && n_pool < 32 && r_s >= 0.08f) {
+        const int idx = n_pool++;
+        pool[idx] = {sbuf[si], cur, r_s};
+        cur = idx;
         r_s *= step_decay;
         ++si;
     }
+    // Best-first selection of top 16 reachable nodes (root first, strictly non-increasing reach order!)
+    int map_out[32];
+    for (int i = 0; i < 32; ++i) map_out[i] = -1;
+    strata::spec::TreePlan16 out{};
+    out.tok[0] = pool[0].tok;
+    out.parent[0] = -1;
+    out.depth[0] = 0;
+    out.anc_mask[0] = 0u;
+    out.reach[0] = 1.0f;
+    map_out[0] = 0;
+    int cnt = 1;
+    while (cnt < strata::spec::TreePlan16::kMaxT) {
+        int best = -1;
+        float best_r = 0.0f;
+        for (int i = 1; i < n_pool; ++i) {
+            if (map_out[i] >= 0 || map_out[i] == -2) continue;
+            if (pool[i].src_par < 0 || map_out[pool[i].src_par] < 0) continue;
+            if (pool[i].reach > best_r) { best_r = pool[i].reach; best = i; }
+        }
+        if (best < 0 || best_r <= 1e-5f) break;
+        const int pout = map_out[pool[best].src_par];
+        bool dup = false;
+        for (int u = 1; u < cnt; ++u) {
+            if (out.parent[u] == pout && out.tok[u] == pool[best].tok) { dup = true; break; }
+        }
+        if (dup) { map_out[best] = -2; continue; }
+        out.tok[cnt] = pool[best].tok;
+        out.parent[cnt] = pout;
+        out.depth[cnt] = out.depth[pout] + 1;
+        out.anc_mask[cnt] = out.anc_mask[pout] | (1u << pout);
+        out.reach[cnt] = best_r;
+        map_out[best] = cnt;
+        ++cnt;
+    }
+    out.T = cnt;
+    plan = out;
 }
 
 }  // namespace strata::core
