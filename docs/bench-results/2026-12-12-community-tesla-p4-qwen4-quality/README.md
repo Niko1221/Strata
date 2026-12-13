@@ -102,6 +102,15 @@ top_k 20, seed 1 — one run per cell):
 No level gains under vendor sampling either; which single cases flip between
 cells moves with temperature (`gpqa-8-8` recovers at t1/low, `mmlu-1890-7`
 drops out) while totals stand still — consistent with Track 3 noise readings.
+Wall times at temp 1.0 are **not** comparable across levels: an effort word
+adds only an instruction header, not a thinking length, and per-run thinking
+is stochastic at temp 1.0 — the decode rate is ~constant (~35 reasoning
+tok/s) and the totals track generated thinking tokens (t1: low 40.0k tok /
+1155 s, high 67.5k / 1940 s, xhigh 46.3k / 1321 s). The t1-high row is
+dominated by one rambling case (`mmlu-1890-7`: 12 305 reasoning tokens vs 885
+under t1-xhigh); the expected cost ordering appears only at temp 0, where
+deterministic decoding puts xhigh (1664 s, 62.8k reasoning tokens) above high
+(1381 s, 50.8k).
 `gpqa-151-6` fails every one of the nine ladder runs shipped here (5 temp-0
 configurations — two of which are duplicate `high` requests, see errata —,
 3 temp-1, plus the IQ3_XXS run) with short reasoning, i.e. it is stable
