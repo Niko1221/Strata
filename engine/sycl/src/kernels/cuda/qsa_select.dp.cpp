@@ -1,6 +1,10 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
+#if !defined(STRATA_NO_DG2_XMX) && !defined(STRATA_XMX_SG8_ONLY)   // the joint_matrix block scorer (block_scores_xmx)
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#endif
 #include "strata/kprof.hpp"
 #include "strata/core/geometry.hpp"
 #include <dpct/dpct.hpp>
@@ -17,6 +21,10 @@
 #include <cstring>
 
 namespace strata::kernels {
+// kernel names of the opt-in decode kernels (STRATA_QSA_SCORES_TRANSPOSED, STRATA_QSA_TOPK_SCAN): at namespace scope,
+// where a templated launcher can name them
+template <int NQ> class qsa_scores_transposed_k;
+class qsa_topk_wide_scan_k;
 namespace {
 
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
@@ -642,6 +650,167 @@ __dpct_inline__ void block_scores_tail_kernel(const float *__restrict__ dead,
     }
 }
 
+// ---- SYCL / XMX (Xe2: bmg-g31, lnl; sub-group 16): the block scores of many queries as one GEMM, the CUDA
+// tensor-core kernel's tiling (16 queries x 16 blocks per C tile, K = 128, the four indexer heads relu'd and summed
+// in head order) in joint_matrix.  A = 16 queries x 128 of one head (the indexer's queries are FP32, so they are
+// staged once per work-group as FP16; rows past nq are zero), B = 16 key blocks x 128 packed for the XMX B operand,
+// C = A . B^T (fp32).  Both operands are split into an FP16 hi and lo part and multiplied three ways (lo*hi, hi*lo,
+// hi*hi - the CUDA TF32 kernel's order), so hi + lo's ~22 mantissa bits keep FP32-level scores: the scores and the
+// selections match the warp kernel's (score max err 1e-7 of scale, 256/256 selections at 131k).
+// The tail block n_bid (the `dead` key, +1e9) stays the warp kernel's arithmetic (block_scores_tail_kernel, launched
+// after this).  Opt-in behind STRATA_SELECT_XMX=1 on Battlemage.
+#if !defined(STRATA_NO_DG2_XMX) && !defined(STRATA_XMX_SG8_ONLY)
+namespace jm = sycl::ext::oneapi::experimental::matrix;
+constexpr int XQ = 16;                     // queries per work-group (one m16 tile, every head)
+constexpr int XNB = 16;                    // key blocks per C tile (one XMX B tile)
+constexpr int XNT = 1;                     // C tiles (x XNB blocks) per sub-group: 2 measured slower in the
+                                           // engine (half the work-groups, and its reach is causal/small)
+constexpr int XSG = 16;                    // XMX sub-group size
+constexpr int XNSG = 8;                    // sub-groups per work-group
+constexpr int XWG = XSG * XNSG;
+constexpr int XSLAB = 32;                  // K per pass (the B packing's unit; a multiple of the 16 of one mad)
+constexpr int XPK = XNB * 2;               // a packed row: 16 blocks x (even k, odd k) halves
+constexpr int XHEADS_S = IDX_HEADS;        // the indexer heads, summed after their relu
+constexpr int XQROW = XHEADS_S * IDX_DIM;  // q_idx's row stride: 4 heads x 128 (floats)
+constexpr int XAROW = XHEADS_S * XSLAB;    // a staged A row: 4 heads x 32 of K (halves)
+
+// SYCL's matrix API wants an address-space-qualified pointer: `auto` keeps address_space_cast's type
+template <class T> inline auto xg(T* p) {
+    return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p);
+}
+template <class T> inline auto xl(T* p) {
+    return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p);
+}
+
+void block_scores_xmx(const float* pooled, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                      int64_t reach, float* out, sycl::queue& q) {
+    const int64_t nqt = (nq + XQ - 1) / XQ;
+    const int64_t span = (int64_t) XNB * XNT * XNSG;   // blocks one work-group covers
+    const int64_t nbg = (reach + span - 1) / span;
+    if (nqt <= 0 || nbg <= 0) return;
+    // one slab of shared memory, carved by hand: the B packing (per sub-group), the A tile (per work-group), the C tiles
+    const size_t packed_h = (size_t) XNSG * XNT * (XSLAB / 2) * XPK;
+    const size_t a_h = (size_t) XQ * XAROW;
+    const size_t bytes = packed_h * 4 + a_h * 4 + (size_t) XNSG * XNT * 256 * 4;   // the lo parts double each
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<uint8_t, 1> slm(sycl::range<1>(bytes), cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) nqt * nbg * XWG, XWG),
+                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(XSG)]] {
+            auto sg = it.get_sub_group();
+            const int lid = (int) it.get_local_id(0);
+            const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
+            const int64_t g = (int64_t) it.get_group(0);
+            const int64_t q0 = (g / nbg) * XQ;
+            const int64_t b0 = (g % nbg) * span + (int64_t) sgid * (XNB * XNT);
+            uint8_t* base = slm.get_multi_ptr<sycl::access::decorated::no>().get();
+            sycl::half* pk = (sycl::half*) base + (size_t) sgid * XNT * (XSLAB / 2) * XPK;
+            sycl::half* pkl = (sycl::half*) (base + packed_h * 2) + (size_t) sgid * XNT * (XSLAB / 2) * XPK;
+            sycl::half* sa = (sycl::half*) (base + packed_h * 4);   // the work-group's A tile (hi)
+            sycl::half* sal = (sycl::half*) (base + packed_h * 4 + a_h * 2);   // and its lo part
+            float* ct = (float*) (base + packed_h * 4 + a_h * 4) + (size_t) sgid * XNT * 256;
+            const bool alive = b0 < reach;   // this sub-group's blocks are past every query's: skip the work
+            jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 16, 16> acc[XHEADS_S][XNT];
+#pragma unroll
+            for (int h = 0; h < XHEADS_S; ++h)
+#pragma unroll
+                for (int t = 0; t < XNT; ++t) jm::joint_matrix_fill(sg, acc[h][t], 0.0f);
+            for (int ks = 0; ks < IDX_DIM; ks += XSLAB) {
+                // A: the 16 queries' 4 heads x 32 of K split into an FP16 hi and lo part (the indexer keeps FP32);
+                // rows past nq zero.  hi + lo carries ~22 mantissa bits: the products below match the warp kernel
+                // to FP32-level precision rather than FP16's.
+                for (int i = lid; i < XQ * XAROW; i += XWG) {
+                    const int r = i / XAROW, c = i - r * XAROW;
+                    const int h = c / XSLAB, j = c - h * XSLAB;
+                    const int64_t qi = q0 + r;
+                    const float v = (qi < nq) ? q_idx[qi * XQROW + h * IDX_DIM + ks + j] : 0.0f;
+                    const sycl::half hi = sycl::half(v);
+                    sa[r * XAROW + c] = hi;
+                    sal[r * XAROW + c] = sycl::half(v - (float) hi);
+                }
+                // B: the 32 blocks' 32 of K, packed for the XMX B operand: (k, n) at [(k/2) * 32 + n * 2 + (k & 1)]
+                if (alive) {
+                    for (int i = lane; i < XNB * XNT * XSLAB; i += XSG) {
+                        const int n = i / XSLAB, k = i - n * XSLAB;
+                        const int64_t b = b0 + n;
+                        const float v = (b < reach) ? pooled[b * IDX_DIM + ks + k] : 0.0f;
+                        const sycl::half hi = sycl::half(v);
+                        const size_t o = (size_t) (n / XNB) * (size_t) (XSLAB / 2) * XPK +
+                                         (size_t) (k >> 1) * XPK + (n % XNB) * 2 + (k & 1);
+                        pk[o] = hi;
+                        pkl[o] = sycl::half(v - (float) hi);
+                    }
+                }
+                sycl::group_barrier(it.get_group());   // the A tile: every thread of the work-group reaches this
+                if (alive) {
+                    for (int kk = 0; kk < XSLAB; kk += 16) {
+                        jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::b, 16, 16, jm::layout::ext_intel_packed>
+                            B[XNT], Bl[XNT];
+#pragma unroll
+                        for (int t = 0; t < XNT; ++t) {
+                            jm::joint_matrix_load(sg, B[t], xl(pk + (size_t) t * (XSLAB / 2) * XPK +
+                                                                  (size_t) (kk >> 1) * XPK), (size_t) XPK);
+                            jm::joint_matrix_load(sg, Bl[t], xl(pkl + (size_t) t * (XSLAB / 2) * XPK +
+                                                                     (size_t) (kk >> 1) * XPK), (size_t) XPK);
+                        }
+#pragma unroll
+                        for (int h = 0; h < XHEADS_S; ++h) {
+                            jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::a, 16, 16, jm::layout::row_major>
+                                A, Al;
+                            jm::joint_matrix_load(sg, A, xl(sa + h * XSLAB + kk), (size_t) XAROW);
+                            jm::joint_matrix_load(sg, Al, xl(sal + h * XSLAB + kk), (size_t) XAROW);
+#pragma unroll
+                            for (int t = 0; t < XNT; ++t) {
+                                // lo*hi, hi*lo, hi*hi: the CUDA kernel's TF32 order, the smallest term first
+                                jm::joint_matrix_mad(sg, acc[h][t], Al, B[t], acc[h][t]);
+                                jm::joint_matrix_mad(sg, acc[h][t], A, Bl[t], acc[h][t]);
+                                jm::joint_matrix_mad(sg, acc[h][t], A, B[t], acc[h][t]);
+                            }
+                        }
+                    }
+                    sycl::group_barrier(sg);   // the B packing's buffers are reused by the next slab
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            if (!alive) return;
+            // relu per head, heads added in head order; a lane owns one block column of each tile
+            float csum[XNT][XQ];
+#pragma unroll
+            for (int t = 0; t < XNT; ++t)
+#pragma unroll
+                for (int k = 0; k < XQ; ++k) csum[t][k] = 0.0f;
+#pragma unroll
+            for (int h = 0; h < XHEADS_S; ++h) {
+#pragma unroll
+                for (int t = 0; t < XNT; ++t)
+                    jm::joint_matrix_store(sg, acc[h][t], xl(ct + t * 256), (size_t) 16, jm::layout::row_major);
+                sycl::group_barrier(sg);
+#pragma unroll
+                for (int t = 0; t < XNT; ++t)
+#pragma unroll
+                    for (int k = 0; k < XQ; ++k) {
+                        const float d = ct[t * 256 + k * 16 + lane];
+                        csum[t][k] += d > 0.0f ? d : 0.0f;
+                    }
+                sycl::group_barrier(sg);
+            }
+#pragma unroll
+            for (int t = 0; t < XNT; ++t) {
+                const int64_t b = b0 + t * XNB + lane;   // lane == this tile's block column
+                if (b >= reach || b >= max_blocks) continue;
+#pragma unroll
+                for (int k = 0; k < XQ; ++k) {
+                    const int64_t qi = q0 + k;
+                    if (qi >= nq) break;
+                    // each query has its own n_bid: past it (and the tail block) is the warp kernel's
+                    const int64_t nb = steps[qi * kStepCount + kStepNBid];
+                    if (b < nb) out[qi * max_blocks + b] = csum[t][k];
+                }
+            }
+        });
+    });
+}
+#endif  // !STRATA_NO_DG2_XMX && !STRATA_XMX_SG8_ONLY
+
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
@@ -876,12 +1045,15 @@ auto &hist =
 // neighbours at a time.  The cells are emitted ascending in the order (warp, row, lane): warp w holds the `per` rows
 // of 32 consecutive blocks from block w * 32 * per.  block_topk_kernel's selection rule (radix threshold, ties to the
 // lowest index): identical ids.
+// SCAN (STRATA_QSA_TOPK_SCAN=1, opt-in): each pass's digit search, which thread 0 ran alone over 256 bins, as one
+// work-group scan and one reduce (see below); the same digit and count, so the same ids.
 /*
 DPCT1110: The total declared local variable size in device function
 block_topk_wide_kernel exceeds 128 bytes and may cause high register pressure.
 Consult with your hardware vendor to find the total register size available and
 adjust the code, or use smaller sub-group size to avoid high register pressure.
 */
+template <bool SCAN = false>
 __dpct_inline__ void block_topk_wide_kernel(const float *__restrict__ scores,
                                             const int32_t *__restrict__ steps,
                                             int64_t max_blocks, int64_t cap,
@@ -955,6 +1127,20 @@ auto &hist =
         better performance if there is no access to global memory.
         */
         item_ct1.barrier();
+        if constexpr (SCAN) {
+            // ge(t) = the cells in digits t..255. It does not grow with t, so `above + ge(t) >= width` holds for
+            // t = 1..d exactly, d being the digit the serial loop below stops at (0 when it holds for none), and the
+            // loop's count is above + ge(d + 1). Scan slot i holds digit 255 - i. Integers only.
+            const int i = t;
+            const int v = i < 256 ? hist[0][255 - i] : 0;
+            const int ge = sycl::inclusive_scan_over_group(item_ct1.get_group(), v, sycl::plus<int>());   // ge(255 - i)
+            const int hit = (i < 255 && (int64_t) above + ge >= width) ? 1 : 0;
+            const int d = sycl::reduce_over_group(item_ct1.get_group(), hit, sycl::plus<int>());
+            if (d <= 254 ? i == 254 - d : i == 0) {
+                s_digit = d;
+                s_above = d <= 254 ? above + ge : above;
+            }
+        } else
         if (t == 0) {
             int cum = above, d = 255;
 #pragma unroll
@@ -1212,6 +1398,100 @@ auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             }
         }
     }
+}
+
+// STRATA_QSA_SCORES_TRANSPOSED=1 (opt-in): block_scores_multi_kernel's early-exit form with the 4 * NQ (query, head)
+// sums of a block reduced together.
+template <int m, class SG>
+__dpct_inline__ void scores_halve(float* v, int lane, int o, const SG& sg) {
+    const bool up = (lane & o) != 0;   // this lane keeps the upper half
+#pragma unroll
+    for (int j = 0; j < m / 2; ++j) {
+        const float send = up ? v[j] : v[j + m / 2];
+        const float keep = up ? v[j + m / 2] : v[j];
+        v[j] = keep + sycl::permute_group_by_xor(sg, send, o);
+    }
+}
+template <int NQ>
+__dpct_inline__ void block_scores_multi_t_kernel(const float *__restrict__ pooled, const float *__restrict__ dead,
+                                                 const float *__restrict__ q_idx, const int32_t *__restrict__ steps,
+                                                 int64_t max_blocks, float *__restrict__ out) {
+    constexpr int C = NQ * IDX_HEADS;                                    // sums per block
+    constexpr int M = C <= 4 ? 4 : (C <= 8 ? 8 : (C <= 16 ? 16 : 32));   // values per lane, a power of two
+    constexpr int P = M == 4 ? 2 : (M == 8 ? 3 : (M == 16 ? 4 : 5));     // halving stages
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+    auto &qs = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[MQ * IDX_HEADS * IDX_DIM]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &s_nkv = *sycl::ext::oneapi::group_local_memory_for_overwrite<int64_t[MQ]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    auto &s_nbid = *sycl::ext::oneapi::group_local_memory_for_overwrite<int64_t[MQ]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    if (item_ct1.get_local_id(2) < (size_t) NQ) {
+        s_nkv[item_ct1.get_local_id(2)] = steps[item_ct1.get_local_id(2) * kStepCount + kStepNKv];
+        s_nbid[item_ct1.get_local_id(2)] = steps[item_ct1.get_local_id(2) * kStepCount + kStepNBid];
+    }
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    int64_t top = 0;
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
+    if ((int64_t)item_ct1.get_group(2) * SCORE_WARPS > top) return;   // CTA-uniform, as in the early-exit staging
+    for (int i = item_ct1.get_local_id(2); i < NQ * IDX_HEADS * IDX_DIM; i += item_ct1.get_local_range(2))
+        qs[i] = q_idx[i];
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    const int lane = item_ct1.get_local_id(2) & 31;
+    const int64_t wstride = (int64_t)item_ct1.get_group_range(2) * SCORE_WARPS;
+    for (int64_t b = (int64_t)item_ct1.get_group(2) * SCORE_WARPS + (item_ct1.get_local_id(2) >> 5);
+         b <= top && b < max_blocks; b += wstride) {
+        const sycl::float4 kp = *reinterpret_cast<const sycl::float4 *>(pooled + b * IDX_DIM + lane * 4);
+        const sycl::float4 kd = *reinterpret_cast<const sycl::float4 *>(dead + lane * 4);
+        float v[M];
+#pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) {   // a query past its n_bid is computed and not written
+            const sycl::float4 k4 = (b == s_nbid[qi]) ? kd : kp;
+            const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const sycl::float4 q4 = *reinterpret_cast<const sycl::float4 *>(q + h * IDX_DIM);
+                float d = k4.x() * q4.x() + k4.y() * q4.y() + k4.z() * q4.z() +
+                          k4.w() * q4.w();
+                v[qi * IDX_HEADS + h] = d;
+            }
+        }
+#pragma unroll
+        for (int c = C; c < M; ++c) v[c] = 0.0f;
+        scores_halve<M>(v, lane, 16, sg);
+        if constexpr (P >= 2) scores_halve<M / 2>(v, lane, 8, sg);
+        if constexpr (P >= 3) scores_halve<M / 4>(v, lane, 4, sg);
+        if constexpr (P >= 4) scores_halve<M / 8>(v, lane, 2, sg);
+        if constexpr (P >= 5) scores_halve<M / 16>(v, lane, 1, sg);
+        float r = v[0];
+#pragma unroll
+        for (int o = 16 >> P; o > 0; o >>= 1) r += sycl::permute_group_by_xor(sg, r, o);
+        // lane qi < NQ gathers its query's four head sums (sum 4 qi + h sits on lane (4 qi + h) << (5 - P))
+        const int qi = lane < NQ ? lane : 0;
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float d = sycl::select_from_group(sg, r, (unsigned) ((qi * IDX_HEADS + h) << (5 - P)));
+            score += d > 0.0f ? d : 0.0f;
+        }
+        if (lane < NQ && b <= s_nbid[lane]) {
+            if (b == s_nbid[lane] && s_nkv[lane] % R != 0) score += 1e9f;
+            out[lane * max_blocks + b] = score;
+        }
+    }
+}
+template <int NQ>
+void launch_scores_transposed(void* stream, const float* pooled, const float* dead, const float* q_idx,
+                              const int32_t* steps, int64_t max_blocks, float* scores) {
+    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->template parallel_for<qsa_scores_transposed_k<NQ>>(
+        sycl::nd_range<3>(sycl::range(1, 1, 256) * sycl::range(1, 1, SCORE_WARPS * 32),
+                          sycl::range(1, 1, SCORE_WARPS * 32)),
+        exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            block_scores_multi_t_kernel<NQ>(pooled, dead, q_idx, steps, max_blocks, scores);
+        });
 }
 
 #if !defined(__HIPCC__)
@@ -1569,6 +1849,28 @@ void block_topk_cluster_kernel(const float *__restrict__ scores,
 #endif
 }
 #endif  // !__HIPCC__
+
+// the opt-in decode switches (default off), read once, one log line when on
+bool scores_transposed_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_SCORES_TRANSPOSED");
+        const bool o = v != nullptr && v[0] == '1';
+        if (o) std::fprintf(stderr, "strata: STRATA_QSA_SCORES_TRANSPOSED=1 (decode QSA block scores: a block's "
+                                    "(query, head) sums reduced together; the same scores)\n");
+        return o;
+    }();
+    return on;
+}
+bool topk_scan_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_TOPK_SCAN");
+        const bool o = v != nullptr && v[0] == '1';
+        if (o) std::fprintf(stderr, "strata: STRATA_QSA_TOPK_SCAN=1 (wide QSA top-k: the digit search as a "
+                                    "work-group scan; the same ids)\n");
+        return o;
+    }();
+    return on;
+}
 }  // namespace
 
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -1634,6 +1936,19 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     if (multi && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
         // STRATA_QSA_EARLY_EXIT=0 keeps the old staging (every CTA loads the queries first); the scores are the same bits
         static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
+        if (scores_transposed_on() && early) {   // opt-in: block_scores_multi_t_kernel, the same scores
+            switch (nq) {
+                case 1: launch_scores_transposed<1>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
+                case 2: launch_scores_transposed<2>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
+                case 3: launch_scores_transposed<3>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
+                case 4: launch_scores_transposed<4>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
+                case 5: launch_scores_transposed<5>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
+                case 6: launch_scores_transposed<6>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
+                case 7: launch_scores_transposed<7>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
+                default: launch_scores_transposed<8>(stream, pooled, dead, q_idx, steps, max_blocks, scores); break;
+            }
+            return;
+        }
         {
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
                 ->submit([&](sycl::handler &cgh) {
@@ -1745,7 +2060,29 @@ bool qsa_block_scores_tc(const float *pooled, const float *dead,
             cc_major[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "select")) ? 7 : strata::cc_major_of(major);
         }
         (void) cc_major[dev];
-        return false;   // SYCL: the tensor-core kernel is not ported yet; the caller takes the older kernel
+#if !defined(STRATA_NO_DG2_XMX) && !defined(STRATA_XMX_SG8_ONLY)
+        static const bool xmx_on = [] {
+            const char* v = std::getenv("STRATA_SELECT_XMX");
+            return v != nullptr && v[0] == '1';
+        }();
+        static const bool warp_only = [] {
+            const char* v = std::getenv("STRATA_QSA_WARP");
+            return v != nullptr && (v[0] == '1' || !std::strcmp(v, "select"));
+        }();
+        sycl::queue* q = strata::q_of(stream);
+        if (xmx_on && !warp_only && strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Battlemage) {
+            const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+            block_scores_xmx(pooled, q_idx, steps, nq, max_blocks, reach, scores, *q);
+            q->parallel_for<class qsa_scores_tail_sycl>(
+                sycl::nd_range<3>(sycl::range<3>(1, 1, (size_t) nq) * sycl::range<3>(1, 1, 32),
+                                  sycl::range<3>(1, 1, 32)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    block_scores_tail_kernel(dead, q_idx, steps, max_blocks, scores);
+                });
+            return true;
+        }
+#endif
+        return false;   // default / STRATA_SELECT_XMX!=1 / non-Battlemage: the caller takes the warp kernel
     }
     static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs it on several)
     int adev = 0;
@@ -2059,6 +2396,16 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }();
+    if (topk_scan_on() && (reach > fit || (turing_wide && counted && reach > 22528))) {   // opt-in: the same ids
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
+        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->template parallel_for<qsa_topk_wide_scan_k>(
+            sycl::nd_range<3>(sycl::range(1, 1, (unsigned)nq) * sycl::range(1, 1, TK_T), sycl::range(1, 1, TK_T)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+                block_topk_wide_kernel<true>(scores, steps, max_blocks, cap, ids);
+            });
+        return;
+    }
     if (reach > fit || (turing_wide && counted && reach > 22528))   // past the register kernel's reach, or Turing's band
         /*
         DPCT1049: The work-group size passed to the SYCL kernel may exceed

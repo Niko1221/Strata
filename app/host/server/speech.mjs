@@ -1,7 +1,7 @@
 /** Only an explicitly selected local TTS file can be loaded. No model acquisition or shared server. */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, unlinkSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -28,6 +28,31 @@ export function speechInput({model, text, voice, language, voiceFile}) {
     args.push('--language',language);
   }
   return {args,text:text.trim()+'\n'};
+}
+
+/** Per-profile settings. Never store the spoken text or the recording in chat history. */
+export function readAloudSettings(directory) {
+  const path = join(directory, 'read-aloud.json');
+  function get() {
+    if (!existsSync(path)) return {enabled:false};
+    const {enabled,model,voice,language,voiceFile} = JSON.parse(readFileSync(path,'utf8'));
+    return {enabled:enabled===true,model,voice,language,voiceFile};
+  }
+  function save(input) {
+    const enabled = input.enabled === true;
+    // Turning the feature off must still work if a removable model drive is missing.
+    let next = {...get(),enabled:false};
+    if (enabled) {
+      const {model,voice,language='',voiceFile=''} = input;
+      speechInput({model,voice,language,voiceFile,text:'check'});
+      next = {enabled,model,voice,language,voiceFile};
+    }
+    const temp = path + '.' + randomUUID() + '.tmp';
+    writeFileSync(temp, JSON.stringify(next), {flag:'wx',mode:0o600});
+    try { renameSync(temp,path); } catch (err) { unlinkSync(temp); throw err; }
+    return next;
+  }
+  return {get,save};
 }
 
 export function createSpeech() {

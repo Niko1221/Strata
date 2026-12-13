@@ -17,6 +17,8 @@ import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
 import { inferenceFetch } from './inference-fetch.mjs';
 import { samplingForPolicy } from './request-sampling.mjs';
+import { cancelOnAbort } from './stream-abort.mjs';
+import { samplingFromExpert } from './agent/llm-shape.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
 const STRATA_DEFAULT_URL = 'http://127.0.0.1:8095/v1';

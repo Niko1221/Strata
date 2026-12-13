@@ -64,7 +64,7 @@ describe('KV prefix stability & Chat-only fast path (Step 5)', () => {
     const calls = [];
     const fakeLlm = {
       async resolveModelInfo() {
-        return { context: { contextWindow: 32768 } };
+        return { context: { contextWindow: 32768 }, reasoning: { efforts: [{ id: 'off' }] } };
       },
       async *stream(opts) {
         calls.push(opts);

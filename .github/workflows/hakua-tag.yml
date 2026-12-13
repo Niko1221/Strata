@@ -1,0 +1,38 @@
+name: Hakua tag and release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'zapabob/Strata'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Match the tag to the Windows release manifest
+        run: |
+          test "$GITHUB_REF_NAME" = "$(jq -r .tag docs/data/release.json)"
+          python tools/release_manifest.py --check
+          python tools/packaging/package_safe_constellations.py "$RUNNER_TEMP/addon"
+      - name: Read back and verify the published files
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files="$RUNNER_TEMP/published"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$files"
+          diff -u <(jq -r '.assets[]' docs/data/release.json | sort) <(ls -1 "$files" | sort)
+          cp "$files/SHA256SUMS" "$RUNNER_TEMP/published-sums"
+          python tools/packaging/verify_hakua_assets.py "$files" --against "$RUNNER_TEMP/published-sums"

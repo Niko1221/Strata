@@ -3917,5 +3917,8 @@
   "hakua115a60": "Voice",
   "hakua115a61": "Q38 Dense KV",
   "hakua115a62": "Wait for the current model operation to finish.",
-  "hakua115a63": "Finish or cancel the current replies before switching models."
+  "hakua115a63": "Finish or cancel the current replies before switching models.",
+  "speechReply0": "Read local replies aloud",
+  "speechReply1": "Stop reading aloud",
+  "speechReply2": "Apply voice settings"
 }

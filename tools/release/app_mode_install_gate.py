@@ -208,16 +208,18 @@ def stage_recorder(S) -> None:
                 shard1 = folder / "shard-1.gguf"
                 shard1.write_bytes(b"x")
                 before = len(recorded)
-                for what, fn in (("qwen4_gguf_mtp_rt", lambda: S.qwen4_gguf_mtp_rt(folder)), ("qwen4_gguf_prepare", lambda: S.qwen4_gguf_prepare(folder, shard1, folder / "pack", build))):
+                in_file = qwen4_family.gguf_mtp_in_file(build)          # a GSQ-RCO build's draft layer is inside its model file: one step (tools/qwen4_mtp_rt.py), not the three of the BF16 chain
+                drafter = (lambda: S.qwen4_gguf_file_mtp_rt(folder, build, shard1)) if in_file else (lambda: S.qwen4_gguf_mtp_rt(folder))
+                for what, fn in (("qwen4_gguf_mtp_rt", drafter), ("qwen4_gguf_prepare", lambda: S.qwen4_gguf_prepare(folder, shard1, folder / "pack", build))):
                     n0 = len(recorded)
                     try:
                         fn()
                     except BaseException as e:  # noqa: BLE001
                         print(f"RECORD-NOTE {what} {build} stopped: {type(e).__name__}: {str(e)[:100]}", file=sys.stderr)
-                    if len(recorded) - n0 < 2:
+                    if len(recorded) - n0 < (1 if in_file and what == "qwen4_gguf_mtp_rt" else 2):
                         line("recorder", False, f"{what}({build}) recorded {len(recorded) - n0} step(s): the gate cannot see what that install runs")
-                if len(recorded) - before < 5:
-                    line("recorder", False, f"the {build} install recorded {len(recorded) - before} preparation step(s), expected the draft-layer chain (3) and the trunk view and pack (2)")
+                if len(recorded) - before < (3 if in_file else 5):
+                    line("recorder", False, f"the {build} install recorded {len(recorded) - before} preparation step(s), expected the draft-layer chain ({1 if in_file else 3}) and the trunk view and pack (2)")
             recorded_tokenizer = _record_tokenizer_exports(S, tmp, recorder)
     ok_steps = sum(1 for argv, _k in recorded if guard.check(argv, "recorder"))
     if ok_steps == len(recorded):

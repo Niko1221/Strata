@@ -13,11 +13,12 @@
  * started fine from the folder Strata manages. This module is the decision that route asks, so the answer is the same
  * for both.
  */
+import { isQwen4Family, QWEN4_ARCH, QWEN4_FAMILY } from './qwen4.mjs';
 import { customLabel } from './local-models.mjs';
 
 /** The families whose model files one of Strata's own engines starts from the person's own folder (a Control local preview names them).
  *  qwen4exp_q4_lite: the fork's Qwen4-35B-A3B shape engine (the GSQ/IQ3 kernel build), named by the dense descriptor for 40- and 41-block files. */
-export const SHAPE_ENGINE_FAMILIES = Object.freeze(['inkling-2-mini', 'qwen4exp_q4_lite']);
+export const SHAPE_ENGINE_FAMILIES = Object.freeze(['inkling-2-mini', QWEN4_ARCH, QWEN4_FAMILY]);
 
 /**
  * The family of a Control local-file preview when the files are plausible and one of Strata's own engines runs them,
@@ -47,7 +48,7 @@ export function localShapeInstall(preview, { path, displayName, context = 32768 
     context,
     // Qwen4 has no image input on this release (the fork's Windows build): a stray mmproj beside
     // the weights must not ask setup for pictures it cannot serve.
-    vision: family === 'qwen4exp_q4_lite' ? 'no' : (preview.reads_pictures === true ? 'yes' : 'no'),
+    vision: isQwen4Family(family) ? 'no' : (preview.reads_pictures === true ? 'yes' : 'no'),
     ...(custom && label ? { custom_label: label, drafting: 'auto' } : {}),
   };
 }

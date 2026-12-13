@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +30,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -129,6 +130,7 @@ class ModelRow:
     mem_words: str = ""
     offered: bool = True          # False: a quant 0.2.23 no longer offers (Inkling-2-Mini); it is listed only because it is installed, never recommended, never downloaded
     update: bool = False          # installed, and the installed file is an older one than the one offered now (SQ-20 of 0.2.22 against SQv2-20): never deleted, offered on request
+    update_hint: str = ""         # a Qwen4 Compact / Balanced v2 on an AMD card the v3 file no longer fits: "v3 may run slower on this PC." (qwen4_family.tier_update_hint)
     credit: str = ""              # the line of credit shown with the model (GSQ-RCO: "GSQ + RCO by IST Austria DASLab, Apache-2.0")
     custom: bool = False          # a custom build: the person's own compatible .strata / .gguf files; `id` is its run config's id, `model` its base model
     display_name: str = ""        # ... and the name they gave it
@@ -294,6 +296,47 @@ def _arc_entry(did: str) -> tuple[str, float] | None:
     return None
 
 
+#: Files under /sys/class/drm/cardN that hold an Intel card's own memory size in bytes, where the kernel lets an ordinary user read them
+#: (xe: the tile's physical VRAM; i915: the local memory total). A card's PCI BAR is not used: it is a power of two (a 24 GB card has a
+#: 32 GiB BAR) or a 256 MiB window.
+ARC_VRAM_FILES = ("device/tile0/physical_vram_size_bytes", "device/tile0/gt0/lmem_total_bytes",
+                  "lmem_total_bytes", "device/lmem_total_bytes")
+_PCI_ADDRESS = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+_SYSMAN_TOTAL: dict[str, int | None] = {}
+
+
+def _sysman_total(pci: str) -> int | None:
+    """The card's memory size in bytes from Level Zero sysman (serve/telemetry.py _Zes, the Monitor's reader), asked once per card."""
+    if pci not in _SYSMAN_TOTAL:
+        try:
+            from serve.telemetry import _Zes
+            _SYSMAN_TOTAL[pci] = _Zes(pci).read()[1]
+        except Exception:                                    # noqa: BLE001 - no runtime, no card: the table's figure is used
+            _SYSMAN_TOTAL[pci] = None
+    return _SYSMAN_TOTAL[pci]
+
+
+def arc_vram_gb(card: Path) -> float | None:
+    """An Intel card's own memory in GiB (one decimal, as the NVIDIA and AMD readers count it): a sysfs size file, else sysman; None when
+    neither says, and then the id table's figure stands."""
+    size = None
+    for rel in ARC_VRAM_FILES:
+        try:
+            size = int((card / rel).read_text().strip(), 0)
+        except (OSError, ValueError):
+            continue
+        if size > 0:
+            break
+        size = None
+    if size is None:
+        try:
+            pci = os.path.basename(os.path.realpath(card / "device")).lower()
+        except OSError:
+            pci = ""
+        size = _sysman_total(pci) if _PCI_ADDRESS.fullmatch(pci) else None
+    return round(size / 2**30, 1) if size and size > 0 else None
+
+
 def intel_arc_cards(root: str = "/sys/class/drm") -> list[dict]:
     """The Intel Arc cards on this Linux computer, read from the kernel's device list (empty elsewhere). One unreadable entry or a card number
     above 9 never hides the others, and the cards of other makes beside them (an AMD APU's graphics) do not matter here (#4971, #5111)."""
@@ -366,11 +409,19 @@ class Catalog:
         hw["gpus"] = self._admit_old_nvidia(list(hw.get("gpus") or []))
         if not str(hw.get("os", "")).startswith("Windows"):
             arc = intel_arc_cards()
-            if arc:
-                # the shared hardware reader knows NVIDIA and AMD only; an Arc is added here, also beside other makes (the plan then says the
-                # Intel cards exist and how to use them: --backend intel); their numbers are the Intel engine's own (0, 1, ...)
-                have = list(hw.get("gpus") or [])
-                hw["gpus"] = have + arc
+        else:
+            try:
+                from strata_control import intel_app
+                arc = intel_app.windows_arc_cards()
+            except Exception:                                # noqa: BLE001
+                arc = []
+        have = list(hw.get("gpus") or [])
+        if arc and not any(g.get("vendor") == "intel" for g in have):
+            # the shared hardware reader adds the Arc only on a PC with no usable NVIDIA / AMD card and the Intel engine
+            # (strata_control/intel_app.py cards_to_add, the same reader); the rest get it here, also beside other makes (the plan
+            # then says the Intel cards exist and how to use them: --backend intel); their numbers are the Intel engine's own
+            # (0, 1, ...). Added once: an A750 with the Intel engine was listed twice ("Arc A750 8 GB x2", p1006 11-16).
+            hw["gpus"] = have + arc
         return hw
 
     @staticmethod
@@ -458,6 +509,9 @@ class Catalog:
         if family == "ling-3.2-air":
             from strata_control import ling32_family
             return list(ling32_family.CONTEXTS)
+        if family == "qwen4-35b-a3b":
+            from strata_control import qwen4_fit
+            return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)
         return self.contexts()
 
     def pack_limit(self, family: str | None, model: str | None) -> int | None:
@@ -481,11 +535,7 @@ class Catalog:
         vram = comp.main_vram_gb
         rec = self.recommendation(hw)
         out: list[ModelRow] = []
-        own_families = self.strata.own_families()
-        dsv41 = None
         for fam in self.strata.model_table(hw):
-            if fam["family"] in own_families and not own_families[fam["family"]].get("multi_file"):
-                continue
             for size in fam["sizes"]:
                 f = fit_on(size, hw.get("ram_gb"), vram)
                 if size.get("multi_file"):            # DeepSeek-V4.1-Flash: shared over every card (strata_control/dsv41_fit.py)
@@ -501,7 +551,8 @@ class Catalog:
                     installed=bool(size.get("installed")) or self.installed_config(str(size["id"])) is not None, mem_total=bool(size.get("mem_total")),
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
-                    offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available"))))
+                    offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available")),
+                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else ""))
         self.apply_disk(out, hw, own)
         for row in self.custom_rows(out, hw):                  # under the family of their base model, after its official builds
             at = max((i for i, r in enumerate(out) if r.family == row.family), default=len(out) - 1)
@@ -580,6 +631,11 @@ class Catalog:
                         from strata_control import ling32_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
                                   if f.name in ling32_family.FILES) / 1e9
+                    elif r.family == "qwen4-35b-a3b":
+                        from strata_control import qwen4_family
+                        gguf_names = {v[0] for v in qwen4_family.gguf_files(r.model).values()}      # this quant's shard 1 and the shared files
+                        got = sum(f.stat().st_size for f in folder.iterdir()
+                                  if f.name in qwen4_family.FILES or f.name in gguf_names) / 1e9
                     else:
                         got = sum(f.stat().st_size for f in folder.glob("*.gguf")
                                   if not f.name.lower().startswith("mmproj")) / 1e9
@@ -665,13 +721,12 @@ class Catalog:
         rule: "exact" (setup's spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback"
         (none is there: setup's spelling, where a download goes).  This fork's lookup rules are kept and reported; upstream's entry point
         is what `strata models explain` reads."""
-        _m, families, _c, _s = self.tables()
+        _m, all_families, _c, _s = self.tables()
         models = Path(base) / "models"
-        meta = families[family]
-        if meta.get('hy4') or meta.get('inkling') or meta.get('ling32'):
-            folder = models / family
-            return {"folder": folder, "rule": "family", "tried": [{"path": folder, "rule": "family", "exists": folder.is_dir()}]}
-        own = models / (meta.get('tag', '') + model)
+        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
+            fam_dir = models / family
+            return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
+        own = models / (all_families[family].get("tag", "") + model)
         lower = models / self.tag_of(family, model)
         tried = [{"path": own, "rule": "exact", "exists": own.is_dir()},
                  {"path": lower, "rule": "lower", "exists": lower.is_dir()}]
@@ -699,6 +754,9 @@ class Catalog:
         if family == "ling-3.2-air":
             from strata_control import ling32_fit
             return tokens * ling32_fit.LATENT_BYTES_PER_TOKEN / 1e9          # the 7 MLA layers' float32 latent cache; the 35 KDA layers keep a fixed state
+        if family == "qwen4-35b-a3b":
+            from strata_control import qwen4_fit
+            return tokens * qwen4_fit.kv_bytes_per_token(kv) / 1e9           # the 10 full-attention layers' K/V by format; the 30 GDN layers keep a fixed state
         mod = self.strata.setup_module()
         table = getattr(mod, "UD_FIT_KV_BYTES", None) or {"fp16": 2112, "int8": 1056, "q4_0": 576, "k8v4": 816}
         return tokens * 13 * table.get(kv, 1056) / 1e9
@@ -708,7 +766,7 @@ class Catalog:
         the one rule of the app, the Terminal and setup). A Mac keeps its unified-memory rule."""
         from strata_control import default_context
         hw = hw or self.hardware()
-        if hw.get("mac") and hw.get("ram_gb") and not self.strata.multi_family(family) and family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+        if hw.get("mac") and hw.get("ram_gb") and not self.strata.multi_family(family) and family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             mac = self.strata.mac()                           # a Mac: the context by unified memory (strata_control/mac_fit.py)
             if mac is not None:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
@@ -764,7 +822,7 @@ class Catalog:
     def reader_state(self, family: str | None = None) -> str:
         """"present" when the installed engine carries the picture reader (strata-vision), "missing" when an engine is installed without it,
         "unknown" before any engine is installed (the first launch fetches one that has it)."""
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             return "present"
         try:
             from strata_control import engine_component as ec
@@ -782,7 +840,7 @@ class Catalog:
         """The picture setting nobody chose: off for a model that cannot read pictures or an engine without the reader; else on, with the
         reader the one rule of strata_control/vision_reader.py gives: the CPU reader under 24 GB of graphics memory, the GPU reader from 24 GB,
         on every make of card (owner decision 2026-10-18); on a Mac the Metal reader (unified memory). Without a usable graphics card there is nothing to read on: the CPU reader."""
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air"):
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             return "on" if images else "off"
         from strata_control import vision_reader as VR
         if not images or self.reader_state() == "missing":
@@ -797,7 +855,7 @@ class Catalog:
         """T14: an Intel Arc card on Linux whose engine does not carry the picture reader (the engine route that builds the model's pack from the files itself
         fetches none) starts the engine text-only, so offering "Yes" would say "Pictures on" and then answer "I don't see a picture" (USERTEST-LIN, A750).
         An engine that carries the reader (reader_state "present", the B-series decision of 2026-10-22; or strata-hy4's native SYCL vision) keeps pictures on."""
-        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air") or not sys.platform.startswith("linux"):
+        if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b") or not sys.platform.startswith("linux"):
             return False
         try:
             return self.engine_backend() == 'sycl' and self.reader_state() != 'present'

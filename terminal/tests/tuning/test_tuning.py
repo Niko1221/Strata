@@ -501,5 +501,38 @@ class TestPersistenceAndReporting(TuningCase):
         self.assertEqual(tuner2._objective_metric(), "ttft_ms")
 
 
+class TestHeldDimensions(TuningCase):
+    def test_held_values_do_not_override_api_config_in_any_measurement(self):
+        from strata_control.tune_apply import apply_args_to_config, args_to_argv
+
+        plan = tuning.plan_tuning(Path("/nonexistent/strata"), "cuda", "test", "generation",
+                                  {"prompt_tokens": 128}, hold=("kv", "vram_reserve"),
+                                  max_trials=1, repeats=1)
+        plan.dimensions = [d for d in plan.dimensions if d["id"] == "ple_io"]
+        base = {"args": ["--kv", "int8", "--vram-reserve-mib", "1536", "--ple-io", "mmap"]}
+        seen = []
+
+        def measure(candidate):
+            cfg = apply_args_to_config(base, args_to_argv(candidate.args))
+            seen.append((candidate.kind, cfg["args"]))
+            return {"tokens_per_s": 100.0, "correct": True}
+
+        _, result = self.run_job(plan, measure)
+        self.assertEqual(result["report"]["trials_run"], 1)
+        self.assertEqual({kind for kind, _ in seen}, {"baseline", "trial", "recheck"})
+        for _, args in seen:
+            self.assertEqual(args[args.index("--kv") + 1], "int8")
+            self.assertEqual(args[args.index("--vram-reserve-mib") + 1], "1536")
+            self.assertNotIn("None", args)
+        self.assertEqual(base["args"], ["--kv", "int8", "--vram-reserve-mib", "1536", "--ple-io", "mmap"])
+
+    def test_none_is_omitted_without_dropping_explicit_false_or_zero(self):
+        tuner = tuning.Tuner(self.tmp / "runs", self.plan(), lambda c: {"tokens_per_s": 1.0})
+        args = tuner._args_for({"kv": None, "pool_workers": 0, "kv_grow": False})
+        self.assertNotIn("--kv", args)
+        self.assertEqual(args["--pool-workers"], "0")
+        self.assertEqual(args["--kv-grow"], "0")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import {useEffect, useRef, useState} from 'react';
+import {readAloudPath, type ReadAloud} from '../lib/read-aloud';
 import {api, synthesizeSpeech} from '../lib/client';
 import {tr} from '../lib/i18n';
 import type {LocalModelFolder} from '../lib/types';
@@ -10,6 +11,23 @@ export function SpeechPanel() {
   const [text,setText] = useState(''), [url,setUrl] = useState('');
   const [folder,setFolder] = useState<LocalModelFolder | null>(null);
   const [pending,setPending] = useState(false), [error,setError] = useState('');
+  const [enabled,setEnabled] = useState(false), [saving,setSaving] = useState(true);
+  useEffect(() => {
+    const task=new AbortController();
+    api.get<ReadAloud>(readAloudPath,task.signal).then(prefs=>{
+      if (task.signal.aborted) return;
+      setEnabled(prefs.enabled);
+      if(prefs.model) {setModel(prefs.model);setVoice(prefs.voice??'speaker');setVoiceFile(prefs.voiceFile??'');setLanguage(prefs.language??'');}
+    }).catch(e=>{if(!task.signal.aborted)setError(String(e));}).finally(()=>{if(!task.signal.aborted)setSaving(false);});
+    return ()=>task.abort();
+  },[]);
+  async function readReplies(next:boolean) {
+    setSaving(true);setError('');
+    try {
+      const prefs=await api.post<ReadAloud>(readAloudPath,{enabled:next,model:model.trim(),voice:voice.trim(),voiceFile:voiceFile.trim(),language:language.trim()});
+      setEnabled(prefs.enabled);
+    } catch(e) {setError(String(e));} finally {setSaving(false);}
+  }
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => { active.current?.abort(); },[]);
   useEffect(() => () => { if (url) URL.revokeObjectURL(url); },[url]);
@@ -57,6 +75,11 @@ export function SpeechPanel() {
     </div>
     <label>{tr('Voice file for Irodori or Drama 3')}<input className="st-input" disabled={pending} value={voiceFile}
       placeholder=".voice.gguf / .wav" onChange={e=>{setVoiceFile(e.target.value);if(e.target.value && !voiceFile){setLanguage('');setVoice('speaker');}}}/></label>
+    <div className="speech-actions">
+      <label><input type="checkbox" checked={enabled} disabled={saving || (!enabled && !model.trim())}
+        onChange={event=>void readReplies(event.target.checked)}/>{tr('Read local replies aloud')}</label>
+      {enabled && <Btn size="sm" disabled={saving || !model.trim()} onClick={()=>void readReplies(true)}>{tr('Apply voice settings')}</Btn>}
+    </div>
     <label>{tr('Text to speak')}<textarea className="st-input" disabled={pending} rows={3} maxLength={2000} value={text} onChange={e=>setText(e.target.value)}/></label>
     <div className="speech-actions">{pending ? <><span role="status">{tr('Generating audio…')}</span><Btn onClick={()=>active.current?.abort()}>{tr('Cancel')}</Btn></> :
       <Btn variant="primary" disabled={!model.trim() || !voice.trim() || !text.trim()} onClick={()=>void generate()}>{tr('Generate audio')}</Btn>}

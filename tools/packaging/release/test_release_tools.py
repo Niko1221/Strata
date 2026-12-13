@@ -6,6 +6,7 @@ against a local bare repository and a fake `gh`.
 """
 import copy
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -222,6 +223,82 @@ class AssembleAndCheck(unittest.TestCase):
         (self.fx.up / "strata-llama-thing.bin").write_bytes(b"x")
         self.assertIn("forbidden part", "\n".join(self.fx.check(dict(self.fx.plan_data, forbidden_name_parts=["llama"]))))
 
+    def test_a_retained_old_asset_may_sit_in_the_folder_only_when_the_plan_names_it(self):
+        """An attach never deletes: the complete folder of 0.1.75.1 also holds the 0.1.75.0 Controls; no feed points at them."""
+        name = "strata-control-9.9.7-linux-x86_64.tar.gz"
+        (self.fx.up / name).write_bytes(b"an older Control")
+        sums = self.fx.up / "SHA256SUMS.txt"
+        sums.write_text(sums.read_text(encoding="utf-8") + "%s *%s\n" % (hashlib.sha256(b"an older Control").hexdigest(), name), encoding="utf-8")
+        self.assertIn("unexpected", "\n".join(self.fx.check()))
+        ok = self.fx.check(dict(self.fx.plan_data, retained_assets=[name]))
+        self.assertFalse([b for b in ok if "folder has" in b], ok)
+        (self.fx.up / name).unlink()
+        sums.write_text("".join(ln + "\n" for ln in sums.read_text(encoding="utf-8").splitlines() if name not in ln), encoding="utf-8")
+        self.assertEqual(self.fx.check(dict(self.fx.plan_data, retained_assets=[name])), [])          # a retained name that is not there is no error
+
+    def write_up(self, name, data):
+        """Write a file into the upload folder and list the folder in SHA256SUMS.txt again."""
+        (self.fx.up / name).write_bytes(data)
+        files = sorted(p.name for p in self.fx.up.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
+        (self.fx.up / "SHA256SUMS.txt").write_text("".join("%s  %s\n" % (rp.sha256_file(self.fx.up / n), n) for n in files), encoding="utf-8")
+
+    def test_a_held_install_line_must_be_the_live_one_with_its_retained_archive(self):
+        """0.1.76 attach without a Mac update: the feeds carry no Mac Control, the Mac line of the live install-manifest.txt stays for install.sh."""
+        name, data = "strata-control-9.9.7-macos-arm64.tar.gz", b"the Mac Control of the live release"
+        line = "macos-arm64 9.9.7 %s %s %d" % (name, hashlib.sha256(data).hexdigest(), len(data))
+        (self.fx.dir / "live" / "install-manifest.txt").write_text("linux-x86_64 9.9.7 strata-control-9.9.7-linux-x86_64.tar.gz %s 5\n%s\n" % ("d" * 64, line), encoding="utf-8")
+        self.write_up(name, data)
+        new = (self.fx.up / "install-manifest.txt").read_text(encoding="utf-8")
+        self.write_up("install-manifest.txt", (new + line + "\n").encode())
+        held = dict(self.fx.plan_data, retained_assets=[name], held_install_lines=[line])
+        self.assertEqual(self.fx.check(held), [])
+        self.assertIn("install-manifest.txt has 2 lines besides the held ones", "\n".join(self.fx.check(dict(self.fx.plan_data, retained_assets=[name]))))
+        other = line.replace("9.9.7 strata", "9.9.6 strata")                       # not the live line
+        self.write_up("install-manifest.txt", (new + other + "\n").encode())
+        self.assertIn("is not a line of the live install-manifest.txt", "\n".join(self.fx.check(dict(held, held_install_lines=[other]))))
+        self.write_up("install-manifest.txt", (new + line + "\n").encode())
+        self.assertIn("is not in the plan's retained_assets", "\n".join(self.fx.check(dict(held, retained_assets=[]))))
+        self.write_up(name, b"another file")
+        self.assertIn("is missing or differs from the line", "\n".join(self.fx.check(held)))
+        with self.assertRaises(rp.PlanError):
+            rp.load_plan(write_plan(self.fx.dir, dict(held, held_install_lines=["macos-arm64 9.9.7"]), "plan-bad.json"))
+
+    def test_a_flat_row_at_another_version_is_held_only_by_a_rule_with_the_release_tag(self):
+        """0.1.76 attach: the Mac q4-lite 0.1.75.1 row stays word for word (flat url, its file already on the release) while the plan's engine_version moves on."""
+        import feed_tool as ft
+        from strata_control import signing
+        name = "strata-engine-9.9.7-macos-arm64-metal.tar.gz"
+        manifest = json.dumps({"id": "strata-engine", "version": "9.9.7"}).encode()
+        tgz = self.fx.dir / name
+        with tarfile.open(tgz, "w:gz") as t:
+            info = tarfile.TarInfo("engine-component.json")
+            info.size = len(manifest)
+            t.addfile(info, io.BytesIO(manifest))
+        data = tgz.read_bytes()
+        row = dict(live_entry(url=name, sha=hashlib.sha256(data).hexdigest()), platform="macos-arm64", backend="metal", variant="", archs=["apple-gpu"],
+                   min_driver={}, size=len(data), manifest_sha256=hashlib.sha256(manifest).hexdigest())
+        live = self.fx.dir / "live" / "strata-feed.json"
+        doc = json.loads(live.read_text(encoding="utf-8"))
+        doc["engine"]["packages"].append(row)
+        live.write_text(json.dumps(doc), encoding="utf-8")
+        feed = json.loads((self.fx.up / "strata-feed.json").read_text(encoding="utf-8"))
+        feed["engine"]["packages"].append(row)
+        payload = (json.dumps(feed, indent=1, sort_keys=True) + "\n").encode("utf-8")
+        key = ft._load_key(self.fx.key_dir / "feed-key.json")
+        (self.fx.up / "strata-feed.json.sig").write_text(json.dumps(signing.sign_bytes(key, payload)) + "\n", encoding="utf-8")
+        self.write_up("strata-feed.json", payload)
+        self.write_up(name, data)
+        rule = {"prefix": "strata-engine-9.9.7-macos-arm64", "tag": "v9.9.9", "version": "9.9.7"}
+        plan = dict(self.fx.plan_data, carried=self.fx.plan_data["carried"] + [rule])
+        self.assertEqual(self.fx.check(plan), [])
+        version = "%s has version 9.9.7, the plan says 9.9.8" % name
+        self.assertIn(version, "\n".join(self.fx.check()))                                                 # no rule
+        self.assertIn(version, "\n".join(self.fx.check(dict(plan, carried=self.fx.plan_data["carried"] + [dict(rule, tag="v9.9.7")]))))  # another release
+        self.assertIn(version, "\n".join(self.fx.check(dict(plan, carried=self.fx.plan_data["carried"] + [dict(rule, version="9.9.6")]))))  # another version
+        doc["engine"]["packages"][-1] = dict(row, manifest_sha256="e" * 64)
+        live.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertIn("held %s differs from the live feed entry of v9.9.7" % name, "\n".join(self.fx.check(plan)))
+
     def test_finalize_assets_orders_the_feed_last(self):
         root = self.fx.out
         finalize_assets.finalize(root)
@@ -299,12 +376,54 @@ class Plan(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("PLAN REFUSED", r.stdout)
 
+    def test_the_mac_control_commit_defaults_to_the_release_commit_and_must_be_hex(self):
+        with tempfile.TemporaryDirectory() as d:
+            plan = rp.load_plan(write_plan(d, base_plan()))
+            self.assertEqual(plan["mac_control_commit"], "")
+            self.assertEqual(rp.mac_commit(plan), plan["commit"])
+            other = "1" * 40
+            plan = rp.load_plan(write_plan(d, base_plan(mac_control_commit=other)))
+            self.assertEqual(rp.mac_commit(plan), other)
+            self.assertNotEqual(rp.mac_commit(plan), plan["commit"])
+            for bad in ("abc", "G" * 40, "1" * 12):
+                with self.assertRaises(rp.PlanError, msg=bad):
+                    rp.load_plan(write_plan(d, base_plan(mac_control_commit=bad)))
+
+    def test_the_manifest_engine_version_may_differ_from_the_uploaded_packages_version(self):
+        """0.1.75.1: the uploaded strata-q4-lite shape packages are 0.1.75.1, docs/data/release.json engine_version names the main engine family (0.1.74)."""
+        with tempfile.TemporaryDirectory() as d:
+            m = {"product_version": "9.9.9", "control_version": "9.9.8", "engine_version": "9.9.0", "tag": "v9.9.9", "planned_families": []}
+            mp = Path(d) / "release.json"
+            mp.write_text(json.dumps(m), encoding="utf-8")
+            with self.assertRaises(rp.PlanError):
+                rp.load_plan(write_plan(d, base_plan()), mp)
+            plan = rp.load_plan(write_plan(d, base_plan(manifest_engine_version="9.9.0")), mp)
+            self.assertEqual(plan["engine_version"], "9.9.8")
+            with self.assertRaises(rp.PlanError):
+                rp.load_plan(write_plan(d, base_plan(manifest_engine_version="9.9.1")), mp)
+            with self.assertRaises(rp.PlanError):
+                rp.load_plan(write_plan(d, base_plan(manifest_engine_version="x.y")))
+
+    def test_retained_assets_must_be_flat_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(rp.load_plan(write_plan(d, base_plan()))["retained_assets"], [])
+            self.assertEqual(rp.load_plan(write_plan(d, base_plan(retained_assets=["a.tar.gz"])))["retained_assets"], ["a.tar.gz"])
+            for bad in ("a.tar.gz", ["dir/a"], [""], [3]):
+                with self.assertRaises(rp.PlanError, msg=repr(bad)):
+                    rp.load_plan(write_plan(d, base_plan(retained_assets=bad)))
+
     def test_names_follow_from_the_versions(self):
         plan = rp.load_plan(HERE / "release-plan.example.json")
         names = rp.installer_names(plan)
         self.assertEqual(names["windows"], "Strata-%s-windows-x64-setup.exe" % plan["app_version"])
         self.assertIn(names["appimage"] + ".sig", rp.plain_files(plan))
         self.assertNotIn(names["dmg"] + ".sig", rp.plain_files(plan))
+        self.assertIn(names["mac_app"], rp.plain_files(plan))
+        nomac = dict(plan, without=["dmg", "macapp"])          # 0.2.29: the Mac app stays on the earlier release; Windows and Linux installers and latest.json ship
+        self.assertNotIn(names["mac_app"], rp.plain_files(nomac))
+        self.assertNotIn(names["mac_app"] + ".sig", rp.plain_files(nomac))
+        self.assertIn("latest.json", rp.plain_files(nomac))
+        self.assertIn(names["windows"] + ".sig", rp.plain_files(nomac))
         lean = dict(plan, without=["installers", "aarch64"])
         self.assertNotIn("latest.json", rp.plain_files(lean))
         self.assertNotIn("strata-feed-linux-aarch64.json", rp.plain_files(lean))
@@ -427,6 +546,39 @@ class MacChecks(unittest.TestCase):
         self.tar(pack, [("strata-inkling", bytes.fromhex("cffaedfe") + b"\0" * 40, 0o755), ("engine-component.json", json.dumps(manifest).encode(), 0o644)])
         bad = mc.check_engine_pack(plan, pack, folder, expect_shape="inkling2", expect_id="strata-inkling", log=quiet)
         self.assertTrue(any("without Developer ID" in b for b in bad) and any("content differs" in b for b in bad), bad)
+
+
+class MacControlCommit(unittest.TestCase):
+    """0.1.75.1: a Control-only commit after the owner signed the Mac kit; the Mac Control keeps the earlier commit, named by the plan's mac_control_commit."""
+
+    def tar(self, path, members, top=""):
+        import io
+        with tarfile.open(path, "w:gz") as t:
+            for name, data in members:
+                ti = tarfile.TarInfo(top + name)
+                ti.size, ti.mode = len(data), 0o644
+                t.addfile(ti, io.BytesIO(data))
+
+    def test_the_control_commit_is_checked_against_the_mac_commit(self):
+        d = Path(tempfile.mkdtemp(prefix="rt-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        mac = "2" * 40
+        plan = rp.load_plan(write_plan(d, base_plan(mac_control_commit=mac)))
+        macho = bytes.fromhex("cffaedfe") + b"Developer ID Application: x" + b"\0" * 20
+
+        def kit(commit):
+            members = [("VERSION", plan["control_version"].encode()), ("COMMIT", commit.encode()), ("bin/strata", macho)]
+            self.tar(d / "term.tar.gz", members, top="strata-terminal/")
+            self.tar(d / "ctl.tar.gz", members)
+            return mc.check_control(plan, d / "ctl.tar.gz", d / "term.tar.gz", log=lambda *_: None)
+
+        self.assertEqual(kit(mac), [])
+        bad = kit(plan["commit"])
+        self.assertTrue(any("COMMIT" in b for b in bad), bad)
+        plain = rp.load_plan(write_plan(d, base_plan()))
+        plan.update(mac_control_commit="")
+        self.assertEqual(rp.mac_commit(plan), plan["commit"])
+        self.assertEqual(kit(plain["commit"]), [])
 
 
 def make_fake_gh(d: Path) -> Path:

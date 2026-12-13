@@ -1,3 +1,4 @@
+import {useReadAloud} from '../lib/read-aloud';
 import {useEffect,useRef,useState} from 'react';
 import {tr} from '../lib/i18n';
 import {api} from '../lib/client';
@@ -17,6 +18,7 @@ export function HakuaLlamaChat({access,onClose,onOpenNativePage}:{access:LlamaMe
   const [workspaces,setWorkspaces]=useState<{id:string;name:string}[]>([]);
   const [workspaceId,setWorkspaceId]=useState(''),[workspaceLocked,setWorkspaceLocked]=useState(false);
   const controller=useRef<AbortController|null>(null);
+  const speaker=useReadAloud(access.runtimeId);
   const log=useRef<HTMLDivElement>(null);
   useEffect(()=>()=>controller.current?.abort(),[]);
   useEffect(()=>{
@@ -82,6 +84,7 @@ export function HakuaLlamaChat({access,onClose,onOpenNativePage}:{access:LlamaMe
           if(chunk.done){apply(pending);break;}
         }
         if(!done)throw new Error('The memory turn ended before completion.');
+        if(answer && !abort.signal.aborted) void speaker.speak(answer);
       }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
     }catch(error){
       if(abort.signal.aborted)setStatus(tr('Stopped. A completed summary may already have been saved.'));
@@ -91,6 +94,8 @@ export function HakuaLlamaChat({access,onClose,onOpenNativePage}:{access:LlamaMe
   return <Dialog open title={tr('Hakua memory chat')} onClose={close} wide className="hakua-memory-dialog"
     actions={<><Btn onClick={close}>{tr('Close')}</Btn>{onOpenNativePage?<Btn disabled={busy} onClick={onOpenNativePage}>{tr('Open native memory page')}</Btn>:null}{busy?<Btn onClick={()=>controller.current?.abort()}>{tr('Stop')}</Btn>:
       <Btn variant="primary" disabled={!input.trim()||(readAgent&&!workspaceId)} onClick={()=>void send()}>{tr('Send')}</Btn>}</>}>
+    {speaker.reading && <button type="button" className="st-btn st-btn--sm" onClick={speaker.stop}>{tr('Stop reading aloud')}</button>}
+      {speaker.problem && <span className="inline-error small" role="alert">{speaker.problem}</span>}
     <p>{tr('Choose read and save consent separately for each turn. This conversation stays in this window; only a consented summary enters Hakua-memory.')}</p>
     <div ref={log} className="hakua-memory-log" role="log" aria-label={tr('Memory conversation')} aria-busy={busy}>
       {messages.map((message,index)=><section key={index} className="hakua-memory-turn">

@@ -1,3 +1,11 @@
+## 0.11.16 Windows
+
+The [0.11.16 release](https://github.com/zapabob/Strata/releases/tag/v0.11.16)
+updates the Windows app and Terminal. Control remains at 0.8.0. The Q38 Dense
+and PrismML archives are unchanged from the 0.11.15a preview. Keep an existing
+Q4 Lite engine installed when using Qwen4. The installer carries no model weights
+or reference recordings. See the [setup example and limits](../_docs/2026-12-13_v01116-release.md).
+
 ## 0.11.15a Windows preview
 
 [Strata v0.11.15a](https://github.com/zapabob/Strata/releases/tag/v0.11.15a) uses
@@ -12,7 +20,7 @@ The Windows host checks the manifest and every file in local-backends/prism-sm86
 An earlier copy in local-backends/prism can stay in place.
 This preview does not change the automatic update feed.
 
-Upstream source baseline (app and Terminal 0.2.26, Control 0.1.74, engines 0.1.74).
+Upstream source baseline (app and Terminal 0.2.30, Control 0.1.79, engines 0.1.74).
 
 ## 0.11.8 Windows release
 

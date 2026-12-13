@@ -20,11 +20,11 @@ def sha(path):
         return hashlib.file_digest(fp, "sha256").hexdigest()
 
 
-def sources():
-    paths = [ROOT / "terminal/data/spin8/reference.profile", ROOT / "engine/src/kernels/cuda/fused_gdn.cu"]
+def sources(root: Path = ROOT):
+    paths = [root / "terminal/data/spin8/reference.profile", root / "engine/src/kernels/cuda/fused_gdn.cu"]
     for folder in ("engine/q38", "engine/include"):
-        paths.extend(p for p in (ROOT / folder).rglob("*") if p.is_file())
-    return {p.relative_to(ROOT).as_posix(): sha(p) for p in sorted(paths)}
+        paths.extend(p for p in (root / folder).rglob("*") if p.is_file())
+    return {p.relative_to(root).as_posix(): sha(p) for p in sorted(paths)}
 
 
 def pack(build, cuda, out):

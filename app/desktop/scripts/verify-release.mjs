@@ -132,6 +132,9 @@ if(process.platform==='win32') {
   if(denseComponent) {
    // This release ships only the signed Q38 component, independently of the ordinary engine.
    const folder=realpathSync(resolve(denseComponent));
+   // An independently versioned signed companion can be reused. Verify every
+   // input against its frozen source tree using this checkout’s verifier.
+   const denseSources=realpathSync(resolve(process.env.STRATA_Q38_DENSE_SOURCE_ROOT || root));
    const verify=[
     'import sys, pathlib, json, runpy',
     'sys.path.insert(0,sys.argv[1])',
@@ -144,9 +147,9 @@ if(process.platform==='win32') {
     'assert se._test_start(c.exe,shape=c.shape)[0]',
     'record=json.loads((folder/"q38-build.json").read_text(encoding="utf-8"))',
     'assert record["releaseQualified"] is False and record["sha256"]==ec._sha256(c.exe)',
-    'assert record["sources"]==runpy.run_path(sys.argv[3])["sources"]()',
+    'assert record["sources"]==runpy.run_path(sys.argv[3])["sources"](pathlib.Path(sys.argv[4]))',
    ].join('\n');
-   const checked=spawnSync(py,['-I','-B','-c',verify,control,folder,join(root,'tools/packaging/package_q38_dense.py')],{encoding:'utf8',timeout:180000,windowsHide:true});
+   const checked=spawnSync(py,['-I','-B','-c',verify,control,folder,join(root,'tools/packaging/package_q38_dense.py'),denseSources],{encoding:'utf8',timeout:180000,windowsHide:true});
    if(checked.error||checked.status!==0)throw new Error('Failed Q38 package signature, source or launch check: '+(checked.error??checked.stderr));
    console.log('Verified signed Q38 Dense component, compiled inputs, CUDA runtime and geometry');
   } else if(preview) {

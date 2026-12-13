@@ -1,3 +1,4 @@
+import {useReadAloud} from '../lib/read-aloud';
 import { FloatingMenu } from '../components/FloatingMenu';
 import { ChatTelemetry } from '../components/TelemetryPopover';
 import { WebSearchDialog } from '../components/WebSearchDialog';
@@ -283,6 +284,7 @@ export function ChatScreen() {
     }
     /* A run that finishes with a file the sidebar can show opens its main result there by itself (one file, never several). Only a run seen
        finishing here does it: opening an old chat shows nothing new. A file that cannot be read just stays a card with Open. */
+    const reader = useReadAloud(session?.id);
     const replyWasStreaming = useRef<Map<string, boolean>>(new Map());
     const lastReply = [...(session?.messages ?? [])].reverse().find(m => m.role === 'assistant');
     useEffect(() => {
@@ -290,6 +292,8 @@ export function ChatScreen() {
         const before = replyWasStreaming.current.get(lastReply.id);
         replyWasStreaming.current.set(lastReply.id, !!lastReply.streaming);
         if (before !== true || lastReply.streaming || lastReply.error) return;
+        if (!session.preferences?.remoteModel && !session.showcase && !lastReply.demo && lastReply.content)
+            void reader.speak(lastReply.content);
         const main = mainResult(lastReply.deliverables, lastReply.content);
         // No file to open: one whole HTML page in the answer goes to the sidebar too (a snippet keeps its preview button and lights the header preview cue).
         if (!main) {
@@ -723,6 +727,8 @@ export function ChatScreen() {
       {tr(selection && session ? <button type="button" className="quote-selection" style={{ left: selection.x, top: selection.y }} onMouseDown={e => e.preventDefault()} onClick={() => { addQuote(session.id, selection.text, selection.messageId, selection.role); window.getSelection()?.removeAllRanges(); setSelection(null); }}>{tr("Quote")}</button> : null)}
       <ChatToolbar onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate} previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previews} onCloseTab={closeTab} selected={setupVisible ? null : resolvedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>
 
+      {reader.reading && <button type="button" className="st-btn st-btn--sm" onClick={reader.stop}>{tr('Stop reading aloud')}</button>}
+      {reader.problem && <span className="inline-error small" role="alert">{reader.problem}</span>}
       {/* The composer belongs to the conversation column, not the window: with
                 the context panel open, a full-width composer sat underneath the panel
                 and drifted out of alignment with the transcript it belongs to. */}

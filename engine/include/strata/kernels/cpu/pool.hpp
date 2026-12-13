@@ -27,6 +27,9 @@
 // batch, whose description the host cannot change until that job's `done` has landed.
 #pragma once
 
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
@@ -67,6 +70,11 @@ struct ExpertJobMulti {
     /// 149-cold: this job's own layout (null: the layer's) - the GGUF read in place, where gate / up / down are three
     /// tensors: `blob` is the gate rows and the offsets reach the expert's up and down rows in the mapping.
     const NativeFmt* fmt = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+    /// Q4S (.strata Section 4): when non-null, `blob` is the raw Section 4 slab body and `*q4s` is its 256-B header
+    /// (zero-copy mmap); when null on a kNativeTypeQ4s layer, `blob` starts with Q4sBlobHeader followed by body at +256.
+    const strata::core::Q4sBlobHeader* q4s = nullptr;
+#endif
 };
 
 /// How worker threads are allocated across physical/logical CPU cores (#272).  `All` is the layout the pool has

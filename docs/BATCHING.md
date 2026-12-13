@@ -77,6 +77,8 @@ running in batch windows in the first two arms; the pipelined path of the third 
 | no `--batch-mtp`, one serial group | 77.3 | 2, 40 | 2.0 rows, 23.7 ms |
 | no `--batch-mtp`, `--batch-groups` unset (the 0.1.41 default: two pipelined groups of one slot) | 77.7 | 1, 20 | one row per group step |
 
+On SYCL with 2x Arc Pro B70 and all experts in VRAM (Swift 1.5 Flash-Next IQ2_XS, `"layer_split": "26"`, `--batch 2`, `--spec 4`), `--batch-mtp` with `--batch-groups 1` against the pipelined default (`--batch-groups 2`), two greedy requests at once: 102.9 against 84.9 tok/s (prose and code) and 84.1 against 74.7 (maths and an edit), each request's text the same as alone.
+
 That is +15.4% for `--batch-mtp` against serial windows without it (95% bootstrap interval of the ratio of medians
 +12.5% to +17.9%) and +14.8% against the pipelined default; the two arms without it tie. One stream alone decodes the
 same with and without it (81.7 and 82.0 tok/s), and the two slot drafters cost 35 to 110 expert-cache slots on the

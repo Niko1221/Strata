@@ -1,5 +1,16 @@
 # Install Hakua / Strata on Windows
 
+## Hakua 0.11.16 on Windows x64
+
+Download the [per-user installer](https://github.com/zapabob/Strata/releases/download/v0.11.16/Strata-v0.11.16-windows-x64-setup.exe) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.11.16/SHA256SUMS).
+Check the file with PowerShell `Get-FileHash .\Strata-v0.11.16-windows-x64-setup.exe`. The installer has no Windows Authenticode signature.
+Finish active requests and quit Strata from the tray. Close any servers using
+the bundled Python, then run the installer with the same Windows account.
+
+Keep the Q4 Lite engine for Qwen4. The optional Q38 Dense and PrismML archives
+are the same files as in 0.11.15a. For local speech, supply your own TTS model
+and reference voice. See [the setup example and test limits](../_docs/2026-12-13_v01116-release.md).
+
 ## Hakua 0.11.2-v5.4-v10.1 on Windows x64 (Local Build)
 
 **This is a local development build integrating v5.4 Hyper-Photon Sidecar headers and v10.1 performance fixes.**  

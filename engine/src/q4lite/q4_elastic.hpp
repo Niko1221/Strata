@@ -44,10 +44,17 @@ struct ElasticOptions {
     int ring_slots = 0;                       // slots of the pinned ring of the SSD tier (0: 1024; each slot is one expert slab, up to 1.7 MB)
     uint64_t kv_reserve_bytes = 0;
     std::string path;                         // the model file (for the SSD reads)
+    // runtime usage tracking and swaps (ExpertTracker): swaps_per_round 0 = off; usage_path: the per-user profile (read at start so the placement starts warm, written at the end), empty = none
+    int swaps_per_round = 64;
+    uint64_t test_pin_limit_bytes = 0;        // test hook (--test-pin-limit-mib): a pinned request above this size fails as if the driver could not pin it (0 = off)
+    std::string usage_path;
     bool quiet = false;
 };
 
-class ElasticExperts : public ChunkPool, public ExpertStager {
+// counts the routed experts of one MoE layer: one atomic add per (token, pick) into cnt[il * n_exp + expert]
+void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float* d_cnt, cudaStream_t s);
+
+class ElasticExperts : public ChunkPool, public ExpertStager, public ExpertTracker {
 public:
     ElasticExperts();
     ~ElasticExperts() override;
@@ -65,6 +72,8 @@ public:
     // ExpertStager: the experts of layer il selected by d_ridx that live on the drive are read into the pinned ring and the slab table points at them (synchronises s)
     bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) override;
     bool has_ssd() const;
+    bool tick(int n_tokens, cudaStream_t s, std::string& err) override;   // ExpertTracker
+    uint64_t pinned_bytes() const;            // pinned RAM the tier holds: the host copy of the experts plus the ring of the SSD tier
 
     // chunks that are free on the card right now (not mapped under experts or KV) cannot exist here: the tier maps everything it can; this says how many
     // chunks the KV can still take: mapped expert chunks (all of them can leave)

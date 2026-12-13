@@ -18,6 +18,7 @@
 
 #include "q4_batch.hpp"
 #include "q4_serve.hpp"
+#include "../program/prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS: the pass's tokens beside decoding slots
 
 #include <functional>
 
@@ -26,10 +27,11 @@ namespace strata::q4lite {
 inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx, S = E.slots();
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=0 loop=0 batch_slots=%d%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", S, cfg.extra_info.c_str());
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
+    bool mm_dirty = false;   // the engine's M-RoPE table holds a picture request's positions (picture requests run alone, as the single request)
     enum class St { Idle, Prefill, Decode };
     struct Sl {
         St st = St::Idle;
@@ -62,15 +64,20 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     auto solo = [&](const std::string& gline) -> int {
         GenReq q;
         std::string perr;
-        if (!parse_gen(gline, q, perr)) { proto("ERR %s", perr.c_str()); return 0; }
         in.stop.store(false);
-        if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); return 0; }
+        if (!parse_gen(gline, q, perr)) { proto("ERR %s", perr.c_str()); return 0; }
+        const double t_pic0 = now_s();
+        MmPrompt mp;
+        const int pr = pictures_prepare(E, cfg, q, mp);   // pictures: encoded here, the run expanded, the M-RoPE table built (a single request only: the table is the engine's one)
+        if (pr < 0) return 0;
+        const bool mm_req = pr > 0;
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); return 0; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return 0; }
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return 0; }
         Sl& s = sl[0];
         E.select_slot(0);
+        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { s.tok.clear(); s.fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int limit = std::min(q.max_new, std::max(0, max_ctx - T0 - 1));
         int common = 0;
@@ -79,21 +86,23 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             while (common < m && s.tok[common] == q.ids[common]) ++common;
         }
         int start = 0;
-        if (s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
+        if (!mm_req && s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         if (start == 0) { E.reset(); s.fed = 0; }
         if (spec) spec->resume_at(start);
         s.tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
-        const double t0 = now_s();
+        const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
         int done = start, last_off = 0, last_n = 0;
         bool cancelled = false;
         std::vector<float> lg;
+        std::vector<const float*> crow;
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
+            if (mm_req) chunk_rows(E, mp, done, n, crow);
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
-            if (spec) {
+            if (spec && !mm_req) {
                 if (last) { last_off = done; last_n = n; }
                 else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) { proto("ERR mtp: %s", err.c_str()); return 1; }
             }
@@ -122,7 +131,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
-            if (spec && made == 1) {
+            if (spec && !mm_req && made == 1) {
                 SpecSampling sp;
                 sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
@@ -167,7 +176,15 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::string perr;
         if (!parse_gen((co ? "GEN 1" : "GEN") + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
         if (k < 0 || k >= S || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
-        if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); return; }
+        if (q.has_image) { proto("ERR image: a picture request runs as a single request (GEN) while no other request is running"); return; }
+        if (mm_dirty) {   // the last single request was a picture: the identity table back, and slot 0 starts over (its cells were rotated by the picture's positions)
+            std::string e2;
+            bool mf = false;
+            const MmPrompt none;
+            mm_table_for(E, false, none, mm_dirty, e2, mf);
+            if (mf) { proto("ERR image: %s", e2.c_str()); return; }
+            sl[0].tok.clear(); sl[0].fed = 0; sl[0].colg_ok = false;
+        }
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); return; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return; }
@@ -312,12 +329,16 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (quit || (in.at_eof() && !any_busy())) break;
 
         // ---- one prompt chunk of the oldest admission
+        // (STRATA_PREFILL_YIELD_TOKENS=N, opt-in: with a slot decoding the pass reads at most N tokens - prefill_yield.hpp; off, or with no slot
+        // decoding, `pass` is cfg.chunk and nothing below changes - so the decode step below comes every N prompt tokens)
+        const int pass = cfg.prefill_yield_tokens > 0 ? strata::program::prefill_yield::q4_pass_tokens(cfg.chunk, cfg.prefill_yield_tokens, cfg.prefill_yield_exact, any_decode())
+                                                      : cfg.chunk;
         if (adm.size() > 1 || (adm.size() == 1 && sl[adm.front()].co)) {
             // several prompts at once (BGEN / BCO lines that arrived together): ONE pass over the rows of all of them, so every routed expert and dense weight is read once for all the prompts.
             // The pass holds at most one chunk of rows; the shortest remainders are served in full, the longer ones share what is left.
             std::vector<int> order(adm.begin(), adm.end());
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sl[a].goal - sl[a].done < sl[b].goal - sl[b].done; });
-            int left = cfg.chunk, cnt = static_cast<int>(order.size());
+            int left = pass, cnt = static_cast<int>(order.size());
             jk.clear(); jn.clear(); jw.clear(); jids.clear();
             for (int k : order) {
                 const Sl& s = sl[k];
@@ -363,9 +384,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int k = adm.front();
             Sl& s = sl[k];
             E.select_slot(k);
-            const int n = std::min(cfg.chunk, s.T0 - s.done);
+            const int n = std::min(pass, s.T0 - s.done);
             const bool last = s.done + n >= s.T0;
-            if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(cfg.chunk, s.T0 - s.done - n));
+            if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(pass, s.T0 - s.done - n));
             s.lg.clear();
             if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             s.done += n;

@@ -89,12 +89,12 @@ class StrataTiers(unittest.TestCase):
 class UnslothQuants(unittest.TestCase):
     def test_the_label_and_the_plan_count_the_shards_the_reader_and_the_drafters_tensors(self):
         for name, vram, ram, card in PCS:
-            for build in F.GGUF_BUILDS:
+            for build in (b for b in F.GGUF_BUILDS if not F.gsq_hidden(b, "cuda")):          # (GSQ-RCO-Q2_K_XL is Intel Arc only: not in the CUDA catalog, tests/tools/test_qwen4_intel_auto.py)
                 with self.subTest(pc=name, build=build), tempfile.TemporaryDirectory() as d:
                     files = F.gguf_files(build)
                     expect = setup.qwen4_gguf_bytes("shard1", build) + setup.qwen4_gguf_bytes("shard2", build) + setup.qwen4_gguf_bytes("mmproj", build)
                     mtp_on = qwen4_fit.mtp_auto_on(vram, False, build, card)
-                    expect += qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES if mtp_on else 0
+                    expect += qwen4_fit.gguf_mtp_fetch_bytes(build) if mtp_on else 0          # (0 for a GSQ-RCO build: its draft layer is in its file)
                     want = round(expect / 1e9, 1)
                     s = M.Strata(Path(d), HERE.parent)
                     hw = hardware(vram, ram, card)

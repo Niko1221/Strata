@@ -169,7 +169,7 @@ def _missing_parts(report: dict) -> list[dict]:
 
 
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = str(cfg.get('max_context')) if cfg.get('arch') == 'qwen38_dense' else _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--ctx" if cfg.get("arch") == "ling32" else "--max-context")        # each engine spells its context its own way
+    context = str(cfg.get("max_context")) if cfg.get("arch") == "qwen38_dense" else _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--ctx" if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else "--max-context")        # each engine spells its context its own way
     context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
         context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
     backend = cfg.get("backend")
@@ -434,6 +434,8 @@ def _list_strata(folder: Path) -> tuple[list[Path], list[str]]:
                     if "vision" in low:
                         visions.append(entry.name)
                     continue
+                if low.startswith("qwen4-35b-a3b-") and "-mtp" in low:
+                    continue                                 # Qwen4-35B-A3B's MTP sidecar is a companion of the model beside it, not a second model
                 models.append(Path(entry.path))
     except OSError:
         raise ProfileError("cannot inspect model directory", 5) from None
@@ -444,6 +446,9 @@ def _strata_build_for(family: str, total_bytes: int, name: str) -> str:
     """The closest published build of a .strata file of this family: by a size word in its name (sq-64 ...), else by size."""
     if family == "ling-3.2-air":
         return "SQ-96"                                   # the one build
+    if family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family, qwen4_fit
+        return qwen4_family.build_of_file(name) or min(qwen4_fit.BUILD_BYTES, key=lambda b: abs(qwen4_fit.BUILD_BYTES[b] - total_bytes))
     if family == "hy4-flash":
         from strata_control import hy4_fit
         low = str(name or "").lower().replace("_", "-")
@@ -459,6 +464,9 @@ def _official_strata(family: str, name: str, total_bytes: int) -> bool:
     if family == "ling-3.2-air":
         from strata_control import ling32_family
         return ling32_family.size_of(name) == total_bytes
+    if family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family
+        return qwen4_family.size_matches(name, total_bytes)          # the current pin or the earlier v2 file of Compact / Balanced
     if family == "hy4-flash":
         from strata_control import hy4_family
         return hy4_family.size_of(name) == total_bytes
@@ -543,8 +551,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     arch = None
     if family and not issues:
         build = _strata_build_for(family, total_bytes, shards[0].name)
-        arch = {"inkling-2-mini": "inkling2_loop", "ling-3.2-air": "ling32"}.get(family, "hy4flash")
-        basis = {"inkling-2-mini": "inkling2_strata", "ling-3.2-air": "ling32_strata"}.get(family, "hy4_strata")
+        arch = {"inkling-2-mini": "inkling2_loop", "ling-3.2-air": "ling32", "qwen4-35b-a3b": "qwen4exp_q4_lite"}.get(family, "hy4flash")
+        basis = {"inkling-2-mini": "inkling2_strata", "ling-3.2-air": "ling32_strata", "qwen4-35b-a3b": "qwen4_strata"}.get(family, "hy4_strata")
         candidate = {"family": family, "model": build, "basis": basis, "expected_expert_types": [], "expected_tensor_count": None,
                      "setup_args_hint": ["--family", family, "--model", build, "--gguf-dir", str(shards[0])]}
         _custom_candidate_info(candidate, official=_official_strata(family, shards[0].name, total_bytes),
@@ -813,6 +821,9 @@ SKIP_DIRS = frozenset({"packs", "mtp", "engine", "node_modules", "windows", "pro
 
 
 DRAFT_LAYER = re.compile(r"mtp[-_][a-z0-9_.-]*\.gguf")
+INKLING_AUX_GGUF = re.compile(r"(?:dspark|imatrix)[a-z0-9_.-]*\.gguf")
+#: Qwen4-35B-A3B's PLE (per-layer embeddings) tables (Qwen4-35B-A3B-PLE-Q4.gguf / -Q8_0.gguf) are companions of a .strata build, never a model of their own
+PLE_TABLE = re.compile(r"qwen4-35b-a3b-ple-[a-z0-9_.-]*\.gguf")
 
 
 def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
@@ -836,10 +847,8 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
                 if low.startswith("mmproj"):
                     readers.append(entry.name)
                     continue
-                if low.startswith(("dspark", "imatrix")):
-                    continue                          # companion data, never a primary model
-                if DRAFT_LAYER.fullmatch(low):
-                    continue                          # Strata's own draft layer (mtp-q2_0.gguf) is not a second model (#4693)
+                if DRAFT_LAYER.fullmatch(low) or INKLING_AUX_GGUF.fullmatch(low) or PLE_TABLE.fullmatch(low):
+                    continue                          # Strata's own draft layer (mtp-q2_0.gguf) or Inkling dspark/imatrix is not a second model (#4693)
                 if len(shards) >= MAX_LISTED:
                     cut = True
                     break
@@ -869,7 +878,10 @@ def _folders_with_models(root: Path) -> list[Path]:
                 entries = sorted(scan, key=lambda e: e.name.lower())
         except OSError:
             continue
-        if any(e.name.lower().endswith((".gguf", ".strata")) and not e.name.lower().startswith(("mmproj", "inkling-2-mini-vision")) for e in entries):
+        if any((e.name.lower().endswith(".gguf") and not e.name.lower().startswith("mmproj")
+                and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower()))
+               or (e.name.lower().endswith(".strata") and "vision" not in e.name.lower() and "engram" not in e.name.lower())
+               for e in entries):
             found.append(folder)
             continue
         if depth >= TREE_DEPTH:
@@ -1154,6 +1166,12 @@ def plan_import(raw_path: str) -> dict:
         if path.name.lower().startswith("mmproj"):
             raise ProfileError("this is a picture reader (mmproj), not a model. Choose the model's own "
                                ".gguf file; Strata finds the reader next to it", 5)
+        if PLE_TABLE.fullmatch(path.name.lower()):
+            raise ProfileError("this is the per-layer embeddings (PLE) table of a Qwen4-35B-A3B build, not a model. Choose the model's own "
+                               ".strata or .gguf file; Strata finds the table next to it", 5)
+        if INKLING_AUX_GGUF.fullmatch(path.name.lower()) or DRAFT_LAYER.fullmatch(path.name.lower()):
+            raise ProfileError("this is a drafter or calibration file, not a model. Choose the model's own "
+                               ".gguf file; Strata finds helper files next to it", 5)
         match = SHARD.fullmatch(path.name)
         if match:
             total = int(match.group(3))
@@ -1329,51 +1347,23 @@ def plan_import(raw_path: str) -> dict:
             quant = next((q for q in ("Q4_K_M", "Q3_K_M", "IQ4_XS", "Q5_K_M", "Q6_K", "Q8_0", "BF16")
                           if any(re.search(r"(?:^|[-_.])" + re.escape(q) + r"(?:[-_.]|$)", p.name, re.I)
                                  for p in shards)), None)
-            if dims.get("block_count") == 41 and dims.get("nextn_predict_layers") == 1 and dims.get("expert_count") == 256:
-                # Auto-split: the PLE n-gram table and the MTP draft block ride in this file. The engine reads
-                # the 40-layer dense trunk out of it, but the measured fast path (all experts VRAM-resident)
-                # needs the trunk in its own file so the PLE table can be mmap'd from NVMe independently.
-                # The splitter runs once at import; the original file is kept as the PLE source.
-                trunk = shards[0].parent / (shards[0].stem + "-trunk40.gguf")
-                needs_split = not trunk.is_file()
-                # The Qwen4-35B-A3B shape (q4_lite): the PLE n-gram table (per_layer_token_embd) and the MTP
-                # draft block (blk.40) ride in this file, and the engine cuts both - it reads the 40-layer
-                # dense trunk out of it and takes the table from the same file (--ple-gguf names it), while
-                # the draft block stays unused unless a run asks for it.  Recognised as the dense model it is,
-                # never as a Swift/Flash-Next file (which is what the generic descriptor below said).
+            if dims.get("block_count") in (40, 41) and dims.get("expert_count") == 256:
+                # A previously split file can still carry the original 41-layer metadata.
+                # Setup writes only to the managed data root and checks its source stamp.
+                from strata_control.qwen4_family import needs_trunk_view
+                needs_split = needs_trunk_view(gguf_preflight.tensor_types(shards[0]))
                 candidate = {
                     "family": "qwen4exp_q4_lite",
                     "model": quant or "Q4_K_M",
-                    "basis": "qwen4exp_q4_lite_dense_descriptor",
+                    "basis": "qwen4exp_q4_lite_dense_descriptor" if needs_split else "qwen4exp_q4_lite_trunk40_descriptor",
                     "expected_expert_types": list(observed_experts),
                     "expected_tensor_count": observed_tensor_count,
                     "needs_split": needs_split,
-                    "split_source": str(shards[0]),
-                    "split_target": str(trunk),
+                    "split_source": str(shards[0]) if needs_split else None,
+                    "native_path": None if needs_split else str(shards[0]),
                     "setup_args_hint": ["--family", "qwen4exp_q4_lite", "--model", quant or "Q4_K_M",
-                                        "--gguf-dir", str(shards[0].parent)],
-                    "native_path": str(trunk) if trunk.is_file() else None,
-                    "ple_source": str(shards[0]),
+                                        "--gguf-dir", str(shards[0])],
                 }
-            elif dims.get("block_count") == 40 and dims.get("expert_count") == 256:
-                # A pre-split trunk40 file: the PLE table and MTP block were cut out by the splitter.
-                # The PLE table lives in the original full GGUF beside this file.
-                quant = next((q for q in ("Q4_K_M", "Q3_K_M", "IQ4_XS", "Q5_K_M", "Q6_K", "Q8_0", "BF16", "IQ3_S")
-                              if any(re.search(r"(?:^|[-_.])" + re.escape(q) + r"(?:[-_.]|$)", p2.name, re.I)
-                                     for p2 in shards)), None)
-                candidate = {
-                    "family": "qwen4exp_q4_lite",
-                    "model": quant or "Q4_K_M",
-                    "basis": "qwen4exp_q4_lite_trunk40_descriptor",
-                    "expected_expert_types": list(observed_experts),
-                    "expected_tensor_count": observed_tensor_count,
-                    "setup_args_hint": ["--family", "qwen4exp_q4_lite", "--model", quant or "Q4_K_M",
-                                        "--gguf-dir", str(shards[0].parent)],
-                }
-                messages.append("This is a pre-split trunk40 file: the PLE n-gram table is in the original full GGUF beside this file.")
-                messages.append("The PLE n-gram table and the MTP draft block ride in this file: the engine reads "
-                                "the 40-layer dense trunk and takes the table from the same file (--ple-gguf may "
-                                "name it); the draft block stays unused unless a run asks for it.")
             elif (quant := _swift_quant_hint(shards)) is not None:
                 # A name supplies a preview hint, never a compatibility verdict.
                 candidate = {

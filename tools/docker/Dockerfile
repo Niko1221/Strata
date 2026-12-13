@@ -82,8 +82,33 @@ RUN python3 /src/packaging/package_terminal.py --out /out --cache /cache \
 # GitHub and the image needs no llama.cpp: check that it is there
 RUN test -f /opt/strata/terminal/third_party/strata-gguf-py/gguf/__init__.py
 
-# ---- 3. the runtime image (the same as docker/Dockerfile's, FLAVOR=cuda)
-FROM ${RUNTIME_BASE}
+# ---- 2. the engine package, checked before it is allowed into the image: every file's hash, and every library it imports is
+#         bundled or belongs to the OS / GPU driver (packaging/binary_deps.py, the check the packager runs)
+FROM ${BASE_IMAGE} AS verify
+COPY --from=terminal /opt/strata/terminal /opt/strata/terminal
+# package_engine.py imports its sibling modules (binary_deps, lib_notices, elf_check) and lib_notices reads the licence texts from notices/ beside it:
+# every one of them has to be here (test_docker_files checks the list against the imports)
+COPY terminal-src/tools/packaging/package_engine.py terminal-src/tools/packaging/binary_deps.py terminal-src/tools/packaging/lib_notices.py terminal-src/tools/packaging/elf_check.py /opt/strata/terminal/packaging/
+COPY terminal-src/tools/packaging/notices/ /opt/strata/terminal/packaging/notices/
+COPY engine/ /engine/
+COPY shapes/ /shapes/
+RUN set -e; n=0; for d in /engine/*/; do \
+      [ -d "$d" ] || continue; \
+      echo "== $d"; \
+      /opt/strata/terminal/python/bin/python3 /opt/strata/terminal/packaging/package_engine.py --verify "$d"; \
+      /opt/strata/terminal/python/bin/python3 /opt/strata/terminal/packaging/binary_deps.py "$d"; \
+      n=$((n+1)); \
+    done; [ "$n" -ge 1 ] || { echo "no engine package in the build context (engine/<package>/engine-component.json)"; exit 1; }; \
+    for d in /shapes/*/engine/*/; do \
+      [ -d "$d" ] || continue; \
+      echo "== shape $d"; \
+      /opt/strata/terminal/python/bin/python3 /opt/strata/terminal/packaging/package_engine.py --verify "$d"; \
+      /opt/strata/terminal/python/bin/python3 /opt/strata/terminal/packaging/binary_deps.py "$d"; \
+    done
+
+# ---- 3. the runtime image
+FROM ${BASE_IMAGE}
+ARG FLAVOR=cuda
 ARG STRATA_VERSION=dev
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates libgomp1 libatomic1 libnuma1 zlib1g \

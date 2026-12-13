@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from strata_cli.launch import settings as S
+from strata_control import qwen4_family
 from strata_cli.launch.catalog import pick_row
 
 EXAMPLES = """\
@@ -139,9 +140,11 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens (DeepSeek-V4.1-Flash: up to 512k and 1m)")
     g.add_argument("--hp-lightcone", type=_choice("a light-cone setting", S.HP_LIGHTCONE_MODES), metavar="on|off|auto",
-    help="the light-cone's exact sparse selection for the QSA decode (the fork's PR #8925 work). on forces it, off "
-    "forces the dense selection, auto (the default) rides the STRATA_HP_LIGHTCONE environment as before. The Qwen4-35B-A3B "
-    "q4_lite engine only; other engines ignore it")
+                   help="use light-cone selection for compatible QSA decode layers. auto respects "
+                        "STRATA_HP_LIGHTCONE and defaults to on. Unsupported layers use the regular path.")
+    g.add_argument("--photon-kv", type=_choice("a PHOTON KV setting", S.HP_LIGHTCONE_MODES), metavar="on|off|auto",
+                   help="use the CUDA PHOTON KV selector on supported Q4 Lite paths. "
+                        "auto leaves STRATA_PHOTON_KV unchanged. This is separate from --hp-lightcone.")
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0, k8v4, fp16 (Inkling-2-Mini: fp16, fp8, k8v8, k8v4; dense native: auto, f16, spin8_k8v4, f16_turbo2/3/4)")
     g.add_argument("--output-language", choices=("ja", "model-default"), help="owned dense native output language preference")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
@@ -174,8 +177,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
-                   help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps) thinks each word twice. Slower (about 40%% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. It has no effect while --effort is off. "
-                        "Coming soon: the engine support is not in this release yet, so on stays off for now (then: off unless you ask; on downloads the Loop file, 0.15 GB)")
+                   help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
                    help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
                         "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
@@ -315,6 +317,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.output_language = a.output_language
     if getattr(a, "hp_lightcone", None) is not None:
         s.hp_lightcone = a.hp_lightcone
+    if getattr(a, "photon_kv", None) is not None:
+        s.photon_kv = a.photon_kv
     if a.preset and s.family == "hy4-flash" and getattr(a, "resident_experts", None) is not None:
         s.extra.pop("--expert-host", None)
     if a.preset and getattr(a, "dfly_model", None):
@@ -908,6 +912,30 @@ def _screens_missing() -> str | None:
     return next((m for m in ("rich", "textual") if importlib.util.find_spec(m) is None), None)
 
 
+def keep_drafter_choices(a) -> bool:
+    """`strata launch --preset NAME --loop off` (or --mtp / --drafting) on a Qwen4 preset: the choice is kept in the preset.  Flags next to --preset change this start only, but the Loop and the draft layer are
+    written into the model's run config (their keys), so a preset that went on saying `loop on` brought an Off back at the next start from it (Docker: `docker exec ... launch --loop off`, then `docker restart`,
+    APP-QA).  Only these three settings, only for a Qwen4 preset, only the ones given.  Returns True when the preset was changed.  Never raises: keeping it is a convenience."""
+    from strata_cli.launch import store
+    given = {k: getattr(a, k) for k in ("loop", "mtp", "drafting") if getattr(a, k, None)}
+    if not given or not getattr(a, "preset", None):
+        return False
+    try:
+        saved = store.load(a.preset, missing_ok=True)
+        if saved is None or saved.family != S.QWEN4_FAMILY:
+            return False
+        changed = False
+        for key, value in given.items():
+            if getattr(saved, key, None) != value:
+                setattr(saved, key, value)
+                changed = True
+        if changed:
+            store.save(saved, saved.name or a.preset)
+        return changed
+    except Exception:                                       # noqa: BLE001
+        return False
+
+
 def final_hint_lines(s, preset_saved: bool) -> list[str]:
     """The last lines of a flag launch: how to connect an app and how to stop.  `--preset "<name>"` is suggested only when a preset by that name exists
     (--preset NAME, or --save-preset NAME); otherwise the plain command, and how to keep the settings."""
@@ -972,7 +1000,7 @@ def _cfg_context(cfg: dict) -> int | None:
 
 def launch_info(name: str | None = None) -> dict | None:
     """Address, key and model name of a launch that is running (or the named preset), for `connect` and the monitor's Connect view."""
-    from strata_cli.launch import store
+    from strata_cli.launch import access, store
     running = running_launches()
     pick = None
     if name:
@@ -990,7 +1018,10 @@ def launch_info(name: str | None = None) -> dict | None:
     if pick is None and preset is None:
         return None
     port = (pick or {}).get("port") or (preset.port if preset else S.DEFAULT_PORT)
-    return {"url": (pick or {}).get("url") or f"http://127.0.0.1:{port}", "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
+    url = (pick or {}).get("url") or f"http://127.0.0.1:{port}"
+    urls = access.urls_for(S.LaunchSettings(access="lan", port=port)) if (pick or {}).get("host") == "0.0.0.0" else [url]
+    return {"url": url, "urls": urls, "lan_url": urls[1] if len(urls) > 1 else None,
+            "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
             "model": cfg.get("model_name") or "strata", "context": _cfg_context(cfg), "running": bool(pick), "name": (pick or {}).get("name") or (preset.name if preset else None),
             "port": port, "access": preset.access if preset else None}
 
@@ -1110,6 +1141,12 @@ def run_launch(a: argparse.Namespace) -> int:
                     backend_note = (f"The engine for {made} cards is used, now and next time. "
                                     "`strata launch --backend auto` goes back to the PC's own choice.")
         try:
+            from strata_control import feed_models, intel_app
+            if intel_app.engine_is_intel():              # only an Intel PC needs it: the SYCL tier list is the one decision that waits for the feed's engine (the other backends use the release's own default)
+                feed_models.keep_feed()                   # read once, kept like the app's update check keeps it
+        except Exception:                                 # noqa: BLE001 - the list works without it
+            pass
+        try:
             catalog = Catalog()
         except CatalogUnavailable as e:
             catalog = None
@@ -1191,7 +1228,7 @@ def run_launch(a: argparse.Namespace) -> int:
                     _say(f"  speed     {plan['speed'].replace('Speed: ', '', 1)}")
                 _placement_lines(plan.get("placement"))
                 _parallel_lines(plan.get("parallel"))
-                tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune
+                tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune if s.tune == "skip" or runner.tuning_applies() else "skipped (no tuning settings)"
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
                      + ("    API key on" if s.api_key else ""))
                 for n in notes:
@@ -1247,7 +1284,8 @@ def run_launch(a: argparse.Namespace) -> int:
             saved = store.save(s, s.name)
             store.touch_used(saved.name)
         elif a.preset:
-            store.touch_used(a.preset)                      # flags next to --preset change this start only
+            store.touch_used(a.preset)                      # flags next to --preset change this start only ...
+            keep_drafter_choices(a)                         # ... except Qwen4's Loop and draft layer, which are saved in the run config and so stay in the preset too
         if not result.serving:
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "serving": False, "name": s.name, "profile": result.profile,

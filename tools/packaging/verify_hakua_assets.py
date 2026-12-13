@@ -15,6 +15,21 @@ from strata_control import engine_component, q38_release, signing  # noqa: E402
 
 PRISM_NAME = "Strata-PrismML-0.4.1-v0.11.15a-windows-x64-cuda13-sm86-sm120.zip"
 PRISM_ROOT = "local-backends/prism-sm86-sm120/"
+SC_NAME = "Strata-SafeConstellations-v0.11.16.zip"
+SC_FILES = ("strata_sc.py", "README.md", "safe_constellations/__init__.py", "safe_constellations/LICENSE",
+            "safe_constellations/memory_bank.py", "safe_constellations/steering.py")
+SC_SOURCE = Path(__file__).resolve().parents[1] / "safe_constellations"
+
+
+def verify_constellations(path: Path) -> None:
+    """Only the CLI, the upstream algorithms, their license and documentation belong in this ZIP."""
+    with ZipFile(path) as archive:
+        if sorted(archive.namelist()) != sorted(SC_FILES):
+            raise ValueError("Unexpected SafeConstellations package contents")
+        for name in SC_FILES:
+            source = (SC_SOURCE / name).read_bytes().replace(b"\r\n", b"\n")
+            if archive.getinfo(name).file_size != len(source) or archive.read(name) != source:
+                raise ValueError("SafeConstellations source mismatch: " + name)
 
 
 def sha(path: Path) -> str:
@@ -118,9 +133,9 @@ def verify_desktop_binary(original: bytes, packaged: bytes, nsis_input: str | No
 
 
 def verify(directory: Path, installer: Path | None, receipt: Path | None, prism_file: Path | None = None) -> None:
-    tag = "v0.11.15a"
+    tag = "v0.11.16"
     setup = directory / f"Strata-{tag}-windows-x64-setup.exe"
-    dense = directory / f"Strata-Q38-Dense-{tag}-windows-x64-cuda13.zip"
+    dense = directory / "Strata-Q38-Dense-v0.11.15a-windows-x64-cuda13.zip"
     prism = prism_file or directory / PRISM_NAME
     if prism.name != PRISM_NAME or (prism_file and (directory / PRISM_NAME).exists()
                                     and not prism.samefile(directory / PRISM_NAME)):
@@ -130,7 +145,9 @@ def verify(directory: Path, installer: Path | None, receipt: Path | None, prism_
         raise ValueError("Supply the original, separately verified NSIS build output")
     verify_dense(dense)
     verify_prism(prism)
-    expected = "".join(f"{sha(p)}  {p.name}\n" for p in (setup, dense, prism)).encode("ascii")
+    constellation = directory / SC_NAME
+    verify_constellations(constellation)
+    expected = "".join(f"{sha(p)}  {p.name}\n" for p in (setup, dense, prism, constellation)).encode("ascii")
     if installer is not None:
         with sums.open("xb") as stream:
             stream.write(expected)

@@ -1,34 +1,39 @@
 {
  "_about": "Current Hakua Windows fork source release. Upstream references and immutable historical installers are declared independently; the checker never rewrites their URLs.",
- "tag": "v0.11.15a",
- "public_version": "0.11.15a",
- "product_version": "0.11.15+1",
+ "tag": "v0.11.16",
+ "product_version": "0.11.16",
  "control_version": "0.8.0",
  "engine_version": "0.11.15",
+ "planned_families": ["ling32"],
  "installer_names": [
   "Strata-v{v}-windows-x64-setup.exe"
  ],
  "assets": [
-  "Strata-v0.11.15a-windows-x64-setup.exe",
+  "Strata-v0.11.16-windows-x64-setup.exe",
   "Strata-Q38-Dense-v0.11.15a-windows-x64-cuda13.zip",
   "Strata-PrismML-0.4.1-v0.11.15a-windows-x64-cuda13-sm86-sm120.zip",
+  "Strata-SafeConstellations-v0.11.16.zip",
   "SHA256SUMS"
  ],
  "upstream": {
   "_about": "The release the current docs describe. tools/release_manifest.py --write puts these values into the version lines and installer file names of the current pages; --check fails when a page or a version source disagrees. Historical pages (release notes, measurements, history/) keep their own versions.",
-  "tag": "v0.2.26",
-  "published": "2026-12-04",
-  "product_version": "0.2.26",
-  "terminal_version": "0.2.26",
-  "control_version": "0.1.74",
+  "tag": "v0.2.30",
+  "published": "2026-12-10",
+  "product_version": "0.2.30",
+  "terminal_version": "0.2.30",
+  "control_version": "0.1.79",
+  "engines_from": "v0.2.26",
   "engine_version": "0.1.74",
+  "planned_families": [
+   "ling32"
+  ],
   "assets": [
    "SHA256SUMS.txt",
-   "Strata-0.2.26-linux-x86_64.AppImage",
-   "Strata-0.2.26-linux-x86_64.AppImage.sig",
-   "Strata-0.2.26-macos-arm64.dmg",
-   "Strata-0.2.26-windows-x64-setup.exe",
-   "Strata-0.2.26-windows-x64-setup.exe.sig",
+   "Strata-0.2.30-linux-x86_64.AppImage",
+   "Strata-0.2.30-linux-x86_64.AppImage.sig",
+   "Strata-0.2.30-macos-arm64.dmg",
+   "Strata-0.2.30-windows-x64-setup.exe",
+   "Strata-0.2.30-windows-x64-setup.exe.sig",
    "Strata.app.tar.gz",
    "Strata.app.tar.gz.sig",
    "install-manifest.txt",
@@ -37,10 +42,10 @@
    "latest.json",
    "qwen3.8-flash-next-dflash2.strata1.q4_0-bf16sel.pack",
    "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
-   "strata-control-0.1.74-linux-aarch64.tar.gz",
-   "strata-control-0.1.74-linux-x86_64.tar.gz",
-   "strata-control-0.1.74-macos-arm64.tar.gz",
-   "strata-control-0.1.74-windows-x86_64.zip",
+   "strata-control-0.1.79-linux-aarch64.tar.gz",
+   "strata-control-0.1.79-linux-x86_64.tar.gz",
+   "strata-control-0.1.79-macos-arm64.tar.gz",
+   "strata-control-0.1.79-windows-x86_64.zip",
    "strata-dsv41-0.1.59-linux-x86_64-cuda-cuda13.tar.gz",
    "strata-dsv41-0.1.59-linux-x86_64-hip-rx9070.tar.gz",
    "strata-dsv41-0.1.59-macos-arm64-metal.tar.gz",
@@ -91,19 +96,21 @@
    "strata-ling32-0.1.74-windows-x86_64-cuda-cuda13.tar.gz",
    "strata-ling32-0.1.74-windows-x86_64-hip.tar.gz",
    "strata-ling32-0.1.74-windows-x86_64-sycl.tar.gz",
-   "strata-q4-lite-0.1.74-linux-aarch64-cuda-cuda13.tar.gz",
-   "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda12.tar.gz",
-   "strata-q4-lite-0.1.74-linux-x86_64-cuda-cuda13.tar.gz",
-   "strata-q4-lite-0.1.74-linux-x86_64-hip-halo.tar.gz",
-   "strata-q4-lite-0.1.74-linux-x86_64-hip-rx6000.tar.gz",
-   "strata-q4-lite-0.1.74-linux-x86_64-hip-rx7900.tar.gz",
-   "strata-q4-lite-0.1.74-linux-x86_64-hip-rx9070.tar.gz",
-   "strata-q4-lite-0.1.74-macos-arm64-metal.tar.gz",
-   "strata-q4-lite-0.1.74-windows-x86_64-cuda-cuda12.tar.gz",
-   "strata-q4-lite-0.1.74-windows-x86_64-cuda-cuda13.tar.gz",
-   "strata-q4-lite-0.1.74-windows-x86_64-hip-rdna2.tar.gz",
-   "strata-q4-lite-0.1.74-windows-x86_64-hip-rdna3.tar.gz",
-   "strata-q4-lite-0.1.74-windows-x86_64-hip-rx9070.tar.gz"
+   "strata-q4-lite-0.1.79-linux-aarch64-cuda-cuda13.tar.gz",
+   "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
+   "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+   "strata-q4-lite-0.1.79-linux-x86_64-hip-halo.tar.gz",
+   "strata-q4-lite-0.1.79-linux-x86_64-hip-rx6000.tar.gz",
+   "strata-q4-lite-0.1.79-linux-x86_64-hip-rx7900.tar.gz",
+   "strata-q4-lite-0.1.79-linux-x86_64-hip-rx9070.tar.gz",
+   "strata-q4-lite-0.1.79-linux-x86_64-sycl-port.tar.gz",
+   "strata-q4-lite-0.1.79-macos-arm64-metal.tar.gz",
+   "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
+   "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
+   "strata-q4-lite-0.1.79-windows-x86_64-hip-rdna2.tar.gz",
+   "strata-q4-lite-0.1.79-windows-x86_64-hip-rdna3.tar.gz",
+   "strata-q4-lite-0.1.79-windows-x86_64-hip-rx9070.tar.gz",
+   "strata-q4-lite-0.1.79-windows-x86_64-sycl-port.tar.gz"
   ]
  },
  "historical_releases": [
@@ -421,8 +428,24 @@
    "assets": [
     "Strata-0.11.10-windows-x64-setup.exe"
    ]
+  },
+  {
+   "tag": "v0.11.15a",
+   "product_version": "0.11.15a",
+   "assets": [
+    "Strata-v0.11.15a-windows-x64-setup.exe"
+   ]
+  },
+  {
+   "tag": "v0.2.26",
+   "product_version": "0.2.26",
+   "assets": [
+    "Strata-0.2.26-linux-x86_64.AppImage",
+    "Strata-0.2.26-macos-arm64.dmg",
+    "Strata-0.2.26-windows-x64-setup.exe"
+   ]
   }
  ],
- "terminal_version": "0.11.15+1",
- "engine_source_version": "0.1.77"
+ "terminal_version": "0.11.16",
+ "engine_source_version": "0.1.79"
 }

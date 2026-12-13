@@ -314,22 +314,25 @@ class StartScreen(Base):
         self.reload()
         self.paint()
 
-    def reload(self) -> None:
+    def reload(self, keep: int | None = None) -> None:
         self.presets = store.list_presets()
+        columns, with_used = self.preset_columns()
         items: list[Item] = []
         for p in self.presets:
             sm = store.summary(p)
-            req = (f"{p.parallel} request" + ("s" if p.parallel != 1 else "")) if p.parallel else "fit to card"
-            tuned = f"tuned {p.tuned_at[5:]}" if p.is_tuned and p.tuned_at else "not tuned"
+            is_hy4 = p.family == "hy4-flash"
+            is_native_strata = p.family in ("hy4-flash", "inkling-2-mini")
+            req = "1 request" if is_hy4 else ((f"{p.parallel} request" + ("s" if p.parallel != 1 else "")) if p.parallel else "fit to card")
+            tuned = "built-in" if is_native_strata else (f"tuned {p.tuned_at[5:]}" if p.is_tuned and p.tuned_at else "not tuned")
             used = f"last used {p.last_used[5:10]}" if p.last_used else "not used yet"
-            items.append(Item([p.name or "?", str(sm["model"]), S.context_label(p.context), req, Cell(tuned, MUTE if not p.is_tuned else ""),
-                               Cell(used, MUTE)], key=("preset", p.name)))
+            cells = [p.name or "?", str(sm["model"]), S.context_label(p.context), req, Cell(tuned, MUTE if (not p.is_tuned and not is_native_strata) else ""), Cell(used, MUTE)]
+            items.append(Item(cells if with_used else cells[:-1], key=("preset", p.name)))
         items.append(Item([Cell("Set up from the beginning", "")], key=("new", None)))
         items.append(Item([Cell("Use model files I already have", "")], key=("own", None)))
         m = self.query_one(Menu)
-        m.columns = [("", 34), ("", 14), ("", 8), ("", 14), ("", 14)]
+        m.columns = columns
         m.show_header = False
-        m.set_items(items, 0)
+        m.set_items(items, keep if keep is not None else 0)
 
     def refresh_body(self) -> None:
         intro = Text()
@@ -470,7 +473,7 @@ class ModelScreen(Base):
     help_text = ("Pick the model. 'Needs' is the RAM + graphics memory the model's files take (the app's figure; the n-gram table stays on your SSD and is not counted). 'fits' means they fit the RAM and "
                  "the graphics memory together; 'may run slower' means they do not, so part is read from the SSD while it answers. Neither is a block: you can still try it.")
 
-    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False)]
+    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False), Binding("u", "update_model", "Update to v3", show=False)]
 
     def body(self) -> ComposeResult:
         yield Static("", id="question", markup=False)
@@ -555,7 +558,9 @@ class ModelScreen(Base):
                     out.append("Your own files are used where they are; nothing is copied. Remove it with `strata models remove " + r.id + "` (only the run settings go).\n", style=MUTE)
                 if r.credit:
                     out.append(f"{r.credit}.\n", style=MUTE)
-                if r.update:
+                if r.update and r.family == "qwen4-35b-a3b":
+                    out.append(f"Update available: v3 ({self.update_words(r)}). Press u to update. The v2 file you have keeps working until the new one is downloaded and checked; it is deleted last." + (f" {r.update_hint}" if r.update_hint else "") + "\n", style=WARN)
+                elif r.update:
                     out.append("A newer file of this model is available (re-run setup for it); the one you have keeps working and is not deleted.\n", style=MUTE)
                 if r.verdict != "fits":
                     out.append(f"{r.sentence}. ", style=BAD if r.verdict == "no" else WARN)
@@ -579,6 +584,94 @@ class ModelScreen(Base):
 
     def on_cursor(self) -> None:
         pass
+
+    # ---- the .strata v3 update of an installed Qwen4-35B-A3B Compact or Balanced (strata_cli/tier_update_cmd.py: the same code the app's Update button runs)
+    def update_row(self):
+        m = self.menu()
+        cur = m.current if m else None
+        if cur is None or not hasattr(self, "rows"):
+            return None
+        return next((x for x in self.rows if row_key(x) == cur.key), None)
+
+    def update_words(self, r) -> str:
+        from strata_control import qwen4_family
+        try:
+            gb = qwen4_family.FILES[qwen4_family.MODEL_FILES[r.model]][0] / 1e9
+            return f"{gb:.0f} GB"
+        except KeyError:
+            return "a download"
+
+    def action_update_model(self) -> None:
+        if self.input_open():
+            return
+        r = self.update_row()
+        if r is None or r.family != "qwen4-35b-a3b" or not r.update:
+            self.say("There is no update for this model.")
+            return
+        if getattr(self, "_updating", False):
+            self.say("The update is running.")
+            return
+        cfg = self.ctx.catalog.installed_config(r.id)
+        if cfg is None:
+            self.say("This model's run settings were not found, so it cannot be updated from here.", True)
+            return
+
+        def done(choice: str | None) -> None:
+            if choice == "go":
+                self.start_update(r, Path(cfg))
+
+        self.app.push_screen(ConfirmScreen(f"Update {r.title} to the v3 file?",
+                                           f"About {self.update_words(r)} are downloaded next to the file you have, checked, and put in place; the old file is deleted last. "
+                                           "If anything fails the model keeps running as it is. Stop the model first if it is running." + (f" {r.update_hint}" if r.update_hint else ""),
+                                           [("go", "Update now"), ("no", "Later")]), done)
+
+    def start_update(self, r, cfg: Path) -> None:
+        import threading
+        from strata_cli import tier_update_cmd
+        self._updating = True
+        app = self.app
+        say = lambda text, warn=False: app.call_from_thread(self.say, text, warn)      # noqa: E731
+
+        def work() -> None:
+            res: dict = {}
+            try:
+                def on_event(ev: dict) -> None:
+                    if ev.get("event") == "progress" and ev.get("total"):
+                        say(f"Updating {r.title}: {ev['done'] / 1e9:.1f} of {ev['total'] / 1e9:.1f} GB")
+                    elif ev.get("event") == "line" and ev.get("text"):
+                        say(str(ev["text"])[:200])
+                res = tier_update_cmd.run_update(cfg, on_event)
+            except Exception as e:                           # noqa: BLE001 - the model keeps running as before
+                res = {"updated": False, "note": f"The update could not run ({e}). The model keeps running as it is."}
+            finally:
+                self._updating = False
+            if res.get("updated"):
+                app.call_from_thread(self.after_update, r, True, "")
+            else:
+                app.call_from_thread(self.after_update, r, False, str(res.get("note") or "The update did not finish. The model keeps running as before."))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.say(f"Updating {r.title} to the v3 file ... (Esc leaves it running; the old file stays until the new one is checked)")
+
+    def after_update(self, r, ok: bool, note: str) -> None:
+        if ok:
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.rows = self.ctx.rows
+                self.ctx.refresh_disk()
+                self.build_menu()
+            except Exception:                                # noqa: BLE001 - the list is read again at the next start
+                pass
+            self.say(f"{r.title} is now the v3 file.")
+        else:
+            self.say(note, True)
+
+    def flow(self) -> list[str]:
+        """S1: "Step 1 of 10" counts the steps of the model under the cursor, so the number is the one every later step shows (the Drafting step
+        exists only for some families); it changes while the cursor moves, never after the model is chosen."""
+        m = self.menu()
+        cur = m.current if m is not None else None
+        return flow_for(self.ctx, cur.key[0] if cur is not None and isinstance(cur.key, tuple) else None)
 
     def commit(self) -> None:
         if self.input_open():
@@ -741,14 +834,6 @@ class ModelScreen(Base):
             self.say("")
             return
         super().action_back()
-
-    def flow(self) -> list[str]:
-        """S1: "Step 1 of 10" counts the steps of the model under the cursor, so the number is the one every later step shows (the Drafting step
-        exists only for some families); it changes while the cursor moves, never after the model is chosen."""
-        m = self.menu()
-        cur = m.current if m is not None else None
-        return flow_for(self.ctx, cur.key[0] if cur is not None and isinstance(cur.key, tuple) else None)
-
 
 
 # ------------------------------------------------------------------------------------------------ 2 cards (only with 2+ cards)

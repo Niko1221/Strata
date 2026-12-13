@@ -23,10 +23,10 @@ def flat(app) -> str:
 
 
 class Connect(unittest.TestCase):
-    def run_app(self, coro, info=None):
+    def run_app(self, coro, info=None, size=(120, 40)):
         async def go():
             app = LaunchMonitor(Source(metrics("idle")), None, info=info or dict(INFO), interval=30)
-            async with app.run_test(size=(120, 40)) as pilot:
+            async with app.run_test(size=size) as pilot:
                 await pilot.pause(0.5)
                 return await coro(app, pilot)
         return asyncio.run(go())
@@ -71,6 +71,17 @@ class Connect(unittest.TestCase):
             await pilot.pause(0.2)
             self.assertNotIn("Connect an app", text_of(app))
         self.run_app(case)
+
+    def test_lan_address_remains_visible_in_the_compact_monitor(self):
+        async def case(app, pilot):
+            self.assertIn("LAN " + INFO["urls"][1], text_of(app))
+            await pilot.press("7")
+            await pilot.pause(0.2)
+            self.assertIn(INFO["urls"][1] + "/v1", text_of(app))
+            self.assertIn(INFO["url"] + "/v1", text_of(app))
+
+        with Home():
+            self.run_app(case, {**INFO, "lan_url": INFO["urls"][1]}, size=(60, 20))
 
     def test_choosing_an_app_shows_its_limits_in_words(self):
         async def case(app, pilot):

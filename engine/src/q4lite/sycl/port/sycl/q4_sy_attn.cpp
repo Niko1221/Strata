@@ -1,6 +1,7 @@
 // src/q4lite/sycl/q4_sy_attn.cpp - SYCL QSA attention + sparse indexer mixer for Qwen4-35B-A3B,
 // dispatching to engine/sycl QSA kernels (including Xe2 ESIMD & XMX prompt attention on B70).
 #include "../q4_attn.hpp"
+#include "../q4_stageprof.hpp"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -32,6 +33,10 @@ void b60_set_weights_packed(bool v) { g_b60_packed = v; }
 bool b60_main_actor() { return g_b60_actor; }
 void b60_set_main_actor(bool v) { g_b60_actor = v; }
 }  // namespace strata::kernels
+
+namespace strata::ling32::gpu {
+int moe_is_xe2(cudaStream_t s);
+}
 
 namespace strata::q4lite {
 
@@ -288,7 +293,9 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             vb->n = N;
             vb->pos0 = pos0;
         }
+        sp_mark(N, stream, "qsa_norm_rope_kv");
         indexer_append(s, w, st, sc, sc.raw, N, pos0, opt, stream);
+        sp_mark(N, stream, "qsa_indexer_append");
 
         upload_steps(s, sc, N, pos0, stream);
         std::vector<int32_t> nbid(N);
@@ -303,7 +310,25 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + static_cast<size_t>(t0) * sc.cap, qs, active);
         }
 
+        sp_mark(N, stream, "qsa_select_scores_topk");
         const K::QsaAttnPools pools = pools_of(st);
+        // The port keeps FP16 KV pools, which the int8 ESIMD prompt attention refuses; the XMX kernel takes them. It is off by default in
+        // the shared kernel file (slower than its fallback on other parts), so on Xe2 turn it on here unless the owner set the variable:
+        // STRATA_Q4_PROMPT_XMX=0 restores the old fallback, STRATA_PROMPT_ATTN_XMX=32 picks 32-cell chunks.
+        {
+            static const bool once = [stream] {
+                const char* off = std::getenv("STRATA_Q4_PROMPT_XMX");
+                if (std::getenv("STRATA_PROMPT_ATTN_XMX") == nullptr && !(off && off[0] == '0') && strata::ling32::gpu::moe_is_xe2(stream) != 0) {
+#ifdef _WIN32
+                    _putenv_s("STRATA_PROMPT_ATTN_XMX", "1");
+#else
+                    setenv("STRATA_PROMPT_ATTN_XMX", "1", 0);
+#endif
+                }
+                return true;
+            }();
+            (void) once;
+        }
         bool done = false;
         if (opt.prompt_tc && N >= 8)
             done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, qs);
@@ -316,7 +341,9 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             }
         }
 
+        sp_mark(N, stream, "qsa_attention");
         K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, qs);
+        sp_mark(N, stream, "qsa_gate_apply");
     } catch (const std::exception& e) {
         err = std::string("attn_run: ") + e.what();
         return false;

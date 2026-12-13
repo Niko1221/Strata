@@ -1,6 +1,7 @@
 // src/q4lite/q4_mixers_fn.cu - the production Mixers of strata-q4-lite: GatedDeltaNet (q4_gdn) and QSA attention (q4_attn) layers at the q4_lite
 // geometry, supporting speculative checkpoint/rollback, optional Q8_1 dp4a decode activations, and independent recurrent/KV slots for Loop passes.
 #include "q4_attn.hpp"
+#include "q4_stageprof.hpp"
 #include "q4_gdn.hpp"
 #include "q4_mixers.hpp"
 
@@ -147,6 +148,7 @@ public:
         gemv_dense(W.qkv, act_rot, act_q8, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, act_rot, act_q8, N, pj_z_, c.val_dim(), s);
         gpu::gemv2_f32(W.a, gs_.hv, pj_a_, W.b, gs_.hv, pj_b_, D_, x, N, s);
+        sp_mark(N, s, "gdn_proj_in");
         if (verify_mode_ && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             g.pending = true;
@@ -181,6 +183,7 @@ public:
         gemv_dense(W.k, act_rot, act_q8, N, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, act_rot, act_q8, N, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, act_rot, act_q8, N, pj_ix_, as_.ix_width(), s);
+        sp_mark(N, s, "qsa_proj_in");
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;

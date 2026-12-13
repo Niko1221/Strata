@@ -4,3 +4,4 @@
 !package_q38_dense.py
 !verify_hakua_assets.py
 !package_prism_cuda.py
+!package_safe_constellations.py

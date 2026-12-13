@@ -130,72 +130,74 @@ SHA256 = {
 }
 
 
-# Qwen/Qwen4-35B-A3B at QWEN4_REVISION: sha256 of every `mtp.*` tensor's bytes (31 tensors, 1,717,249,536 bytes), from two independent
-# fetches of that revision from Hugging Face on a rented box that agreed (DL-SPEED 2026-12-04).  The Qwen4 GGUF build's draft layer is built
+# Qwen/Qwen4-35B-A3B at QWEN4_REVISION: sha256 of every `mtp.*` tensor's bytes (31 tensors, 1,717,249,536 bytes).  Qwen replaced the draft layer
+# on 2026-12-07 (revision e45bb952, "Update MTP weights (1207)"; only model-00031/32/33-of-00033.safetensors changed, so all 31 hashes are new;
+# the first set, from revision 849378c8 of 2026-12-04, is gone).  Read from Hugging Face at that revision, then checked tensor by tensor against
+# ModelScope's copy (which already served the new files, so the old pins refused them there).  The Qwen4 GGUF build's draft layer is built
 # from these; ModelScope's copy and any HF_ENDPOINT mirror are checked against them too (#7909).
 SHA256_QWEN4 = {
     "mtp.fc_embedding.weight":
-        "70f96a0336b4c0cece6023eeb0a07f769a4d4f58cfb9382ec7e9b540067c3d6d",
+        "568a654732d80f4de43c0b8bc6de7e09172f204edf6be9b818f9e073914db036",
     "mtp.fc_hidden.weight":
-        "ce2ea0928ac4089db91bbc728e58772739df139f128764e005b1efadf05f15ef",
+        "d9f589995e5eba5bd834334a6c41546e6582fe8f71a942528ddcda5f1d7e240e",
     "mtp.hyper_connection_mixer.hc_norm.weight":
-        "d747b5de24a603b4918bb5b6daa8b5236bafd1363b36370120f302422456d748",
+        "7fe76e763722551197a07994ae8552c912034550d07b01b9b8edbc259bb797cc",
     "mtp.hyper_connection_mixer.input_mix_weight_down.weight":
-        "c38fa0bdbc371f51903512a37092129ebd11895f962300fa0e42eefc8f1e0ca1",
+        "898077b1da50ec6ce16d54395767b3768beaa807c55d206b02883c242aca9612",
     "mtp.hyper_connection_mixer.input_mix_weight_up.weight":
-        "c97337519b1166ac5c4c2841012e90334124a3dd25006b6f6d6871ded3505fa6",
+        "9ba21fb29d27f4aacc5dc3f442968f4c6672d7088a9d606319ff9568ffc230b2",
     "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight":
-        "6effd459ffc0f565c551fbabb2a909112039e5d13102817cc75986ffe1ea5943",
+        "a0f3d461ed630bec495e6c6c899c3cd78ace97d3a6d1264a2abd8fcf2b4890d7",
     "mtp.layers.0.attn_hyper_connection.hc_norm.weight":
-        "7e4573127f90aefbd8af066839412d537accf3783aee557be9ca00975d260769",
+        "336fba48c08dda383938bb3a878a288bd5d0f8b138b8273a8c223ef168d2a3ab",
     "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight":
-        "594b37816c2f9710092e19ee337eff519cc2febb5499b4b869802f631e10aad6",
+        "0fdb944192c862a9ab56e62ebddb6ad12da795322b6e27b68ff2b98bc47f9c43",
     "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight":
-        "967b805cdd2de89b042e204113b581fafe6d3c38176d18755f707000fbb771b1",
+        "9b9f446f00d2c16dfe80e4919f8b2d4c8968c3ef6eebdbfe0c7a539ce9c98fe2",
     "mtp.layers.0.mlp.experts.down_proj":
-        "772978567a3673a27bbd0194b16c4284cfa5d0bce07a96e8b19858bd435ce587",
+        "e58f7a94610a185b546bb14b39f7a49b581ee741c79b1431741497f68fecf5b2",
     "mtp.layers.0.mlp.experts.gate_up_proj":
-        "a47dff67896701c5c77c9406c62c10e986e6c0015d1d4a54ccd66c769ad9f16c",
+        "8ccb949cc60ecac36b928e4ea4efd20d6fe5fd19e1ca2cfc01c14af2ef522ae7",
     "mtp.layers.0.mlp.gate.weight":
-        "6609f8ff9cbd38a474877644e545193b62e499bac755394e7560f3217ec0c995",
+        "c9365d750b39777d11926b113d34ce68d758189814a0a9537df9cd62158b12cd",
     "mtp.layers.0.mlp.shared_expert.down_proj.weight":
-        "36583a890c2f1cfcfde018ef19f6abd9f30faa74fa0de1d657358631481c37a7",
+        "41e071e14f7464d1c4a19948722f8cd31456ef41c3f1f5457bcead5b8fac5e1e",
     "mtp.layers.0.mlp.shared_expert.gate_proj.weight":
-        "85b6518f00c852fdebc97311a665dbe00b9dce6eb6806da585ea94d150cd5840",
+        "43b5d46de6d04c37b94e62b8a327cf7cdeea69ed7104837ece24c55e04e7621a",
     "mtp.layers.0.mlp.shared_expert.up_proj.weight":
-        "412163d39d3a3a5478ec2a5437fcb790ff20e7a477a7b323f6cc1557ac6c3214",
+        "ca785076d6ba11d0f4f1e2df0058dad53349a99d8f5bcca2c4dfbda9987512e2",
     "mtp.layers.0.mlp.shared_expert_gate.weight":
-        "259ca31c02743d7419d0cddfe632a5d8b833161e9ad092f7c594ee3fa711b356",
+        "bc5a6ad5344a6e14be3446949ee8d7e2dc02faedb819f5c013660d0fd0a80f73",
     "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight":
-        "7cec61d5d9f34d1f80a71cafacda2bcda9bc02fe0350f1504910fcf769974aa3",
+        "83312096d21b8755327833969d150310de9a85c22c49a338d1253c2a80debd6a",
     "mtp.layers.0.mlp_hyper_connection.hc_norm.weight":
-        "33945a3748daa4be8bcc3ffcbe7638f69118667853f8df183cd6fa8984ad8d6d",
+        "4752d33e05fa5f8a183510636851fff1b06af81de4a235e24f3434bd6edbfd53",
     "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight":
-        "e2a5061497877c5f3bda9cf489edc18d915e88fe9241c51bde7cc1ecf4853a36",
+        "6780d4fc86fb626d1a17ee0f05a6a7af65bad397c7600e5a858acf22dcaa44ee",
     "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight":
-        "0869ca39a61a806d9968774af15dc24bdcb8c45b7e4dd84085567a50c00c3d26",
+        "a013bc35e1cb5f465073b7c66e579a808b612186d6e0152a6653225180dbb076",
     "mtp.layers.0.self_attn.indexer.index_qk_proj.weight":
-        "c0ed62e9e93c0b02837e36f49bd4ebcb58a56a484d5cc433d5704318162ca3f0",
+        "f097baf304d8b70eaa45770a04665a719dfef8047cab88bf843360f2ecb6c867",
     "mtp.layers.0.self_attn.indexer.k_layernorm.weight":
-        "a6d027a303e9701b66dd861344281f93b2541a603855cc953d14da5742fcb2a8",
+        "588c363f1acef0bd14e377b5d6b8867b3d499532b3977de3ddd05b2693067e51",
     "mtp.layers.0.self_attn.indexer.q_layernorm.weight":
-        "7f150fe6de78fa0ad811a1b1d8907f708c500456cdcd3cfdb9d5a08a6d245e13",
+        "d487a011f3ade242d923f35826f8b71b82b59181cfdee7149f6398b1964c5b86",
     "mtp.layers.0.self_attn.k_norm.weight":
-        "447c0aa09255a433b40a4255994b69135e8d8aec3bfd0d07c2470d3e3c7557ed",
+        "789aff916950077da61a3dc0f25cb61473026870a4f8d8537aeb813b07b2bd9b",
     "mtp.layers.0.self_attn.k_proj.weight":
-        "288f64fc07d45affd4bfe8bdab6843a43c1cc42d36a8760d6fb92c4ac00feead",
+        "1793e0a7fe34afeee576e3368cdf575ebdaf2c8dae6e39a1625d9183ce1daa35",
     "mtp.layers.0.self_attn.o_proj.weight":
-        "8988fdad0629d5f8ab2317bfc7a67e2ebe4289c4fd8d6eb5f5a3a7765efac69c",
+        "5a875408308e90a3321c7be1cbb63bf05d3ca2df6f36de2cd67233e1dfa27de6",
     "mtp.layers.0.self_attn.q_norm.weight":
-        "4ecf26611badd07daf29c5cf21093c6a5809f35fde22c8f73a9368c936daeb4c",
+        "b635fe5bfdd3d16d0000888aaece244c85c022591632c75b1dd1f6b04dfe5499",
     "mtp.layers.0.self_attn.q_proj.weight":
-        "6ceb720865ab39bbe1f7475cb4719a408e8be9b351f08fad5637528f7b1fe0c3",
+        "a889bfdf0209aecc1822ddbe85c4f1279f188cd2c67937ac2c48f90e9fb6b473",
     "mtp.layers.0.self_attn.v_proj.weight":
-        "7caf41ab1d263fea405f217d46b09a6022ebeb448165a466b1f30be6ef27eee0",
+        "e080919f317ad8bc419035854effdb687d758ec95253600d4f8346db5f1c24d1",
     "mtp.pre_fc_norm_embedding.weight":
-        "e7c52316fffec91d620987adaf10916646ff87b3a520473053646e3fa80afbad",
+        "3ec9e57faf8f7a2a61e0f0e3a02f10ef7586d09f1b7e68a1c4a36e92825a36c5",
     "mtp.pre_fc_norm_hidden.weight":
-        "21eddf1ff38bbfa236e81e30973ba9953d4a11247455f11db7e2afea8c8e4d02",
+        "8c5018a0100ac3be3ed17fdc85597df9532d1e363aec845171fcd8bc8127f3e7",
 }
 
 # Hugging Face answers a /resolve/ address with a redirect to a signed CDN address (valid for about an hour).  Every range of a
@@ -510,7 +512,7 @@ def check_range(status, content_range, start, end):
 
 
 QWEN4_REPO = "Qwen/Qwen4-35B-A3B"
-QWEN4_REVISION = "849378c8db0d4537b7c6731738147378729d8920"       # = strata_control/qwen4_family.HF_REVISION (a test keeps the two equal)
+QWEN4_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"       # = strata_control/qwen4_family.HF_REVISION (a test keeps the two equal)
 
 
 def pins() -> dict:

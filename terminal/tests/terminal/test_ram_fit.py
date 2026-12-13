@@ -139,13 +139,15 @@ def test_squeeze_bad_fake_is_ignored(monkeypatch):
 
 
 def test_the_server_squeezes_before_the_model_loads_and_warns():
-    """The squeeze line sits between the start's cards and the model load, and the budget warning reads the same
-    arguments after it (the freed RAM is what the warning then measures)."""
+    """Recheck RAM after the optional squeeze. Replicas use their own engine arguments."""
     src = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
-    sq = src.index("ram_fit.squeeze(")
+    sq = src.index("startup_squeeze(cfg, req_budget)")
     load = src.index("loading the model (the first start takes a minute or two)")
-    warn = src.index("warn_budget_over_ram(budget_args)")
-    assert sq < load < warn
+    groups = src.index("groups = rp.gpu_groups(cfg)", load)
+    warn = src.index("warn_budget_over_ram(engine_args(cfg, announce=False)", groups)
+    assert sq < load < groups < warn
+    assert "warn_budget_over_ram(engine_args(rc0, announce=False)" in src
+    assert "warn_budget_over_ram(engine_args(rc, announce=False)" in src
 
 
 def test_setup_says_when_the_commit_limit_cuts_the_budget():
