@@ -244,6 +244,8 @@ def gsq_hidden(build, backend=None, components=None) -> str | None:
         return f"{GGUF_QUANTS[build]['title']} is not offered on {_BACKEND_WORDS.get(be, be)}: its engine has no kernels for these files' expert types yet"
     if app_too_old("gsq_rco"):                               # the 0.2.28 app: Terminal only (APP_FEATURE_MIN)
         return f"GSQ-RCO builds need Strata app {APP_FEATURE_MIN['gsq_rco']} or newer"
+    if build in ABL_BUILDS and app_too_old("gsq_abl"):                          # SC117's abliterated builds (#9579): in the app's tables from 0.2.31, the Terminal has them with Control
+        return f"{GGUF_QUANTS[build]['title']} needs Strata app {APP_FEATURE_MIN['gsq_abl']} or newer"
     if build == "GSQ-RCO-Q2_K_XL" and app_too_old("gsq_rco_q2kxl"):          # the 0.2.29 app does not know this build (its tables name three GSQ-RCO builds): Terminal only until app 0.2.30
         return f"GSQ-RCO-Q2_K_XL needs Strata app {APP_FEATURE_MIN['gsq_rco_q2kxl']} or newer"
     try:
@@ -524,7 +526,7 @@ def engine_declares(flag: str, components=None) -> bool:
 #: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
 #: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
 #: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
-APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30", "ud_q4_k_m": "0.2.31"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does.  ud_q4_k_m: the same for UD-Q4_K_M, from 0.2.31 (the 0.2.30 app was built without it)
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30", "ud_q4_k_m": "0.2.31", "gsq_abl": "0.2.31"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does.  ud_q4_k_m: the same for UD-Q4_K_M, from 0.2.31 (the 0.2.30 app was built without it)
 
 
 def app_too_old(feature: str, environ=None) -> str | None:
@@ -1174,6 +1176,8 @@ BUILD_ABOUT = {
     "GSQ-RCO-Q2_K_XL": "ISTA-DASLab's GSQ-RCO Q2_K_XL GGUF of the model, 3.00 bits per weight (community-supported): compact K-quant mix for 12 to 16 GB cards; has its own Dec-7 draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, 3.50 bits per weight (community-supported): the largest of ISTA's builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ3_XXS-abliterated": "SC117's abliterated (uncensored) GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-made): ISTA's IQ3_XXS with fewer refusals; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ2_S-abliterated": "SC117's abliterated (uncensored) GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-made): ISTA's IQ2_S with fewer refusals, for 12 to 16 GB cards; has its own draft layer; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -1184,10 +1188,14 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs: GSQ_BUILDS; the first is the default pick
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S",
+               "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS): GSQ_BUILDS; the first is the default pick
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
-GSQ_BUILDS = GGUF_BUILDS[7:]                                  # the four GSQ-RCO builds, appended after the seven
+GSQ_BUILDS = GGUF_BUILDS[7:]                                  # the GSQ-RCO builds (ISTA's four, SC117's two abliterated), appended after the seven
+#: SC117's abliterated GSQ-RCO GGUFs (SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF, Apache-2.0): ISTA's IQ3_XXS / IQ2_S shard 1 with 78 middle-layer writers (L8-L33) changed to lower refusals and every other
+#: tensor, the Dec-7 draft layer blk.40 included, byte-identical to ISTA's (same size, same layout: the trunk view, the in-file drafter and the PLE table are ISTA's).  Opt-in only: never recommended by the fit rule.
+ABL_BUILDS = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -1258,6 +1266,21 @@ GGUF_QUANTS = {
                       "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
                       "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
                       "mtp_patch": {"offset": 16_127_157_536, "old_sha256": "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"}},
+    # SC117's abliterated builds (ABL_BUILDS): the same sizes, types and layout as ISTA's IQ3_XXS / IQ2_S rows above (checked: shard 1 is the same number of bytes, blk.40 the same Dec-7 draft layer), so their
+    # trunk_view / pack / mtp numbers are those rows'.  Pinned at SC117's revision a2172b7e (2026-12-07, after the draft-layer sync); no "mtp_patch": no earlier file of these was ever offered.  Measured by a
+    # community tester (issue #9237, RTX 4080 SUPER, IQ3_XXS): refusals on 24 gray-area prompts 14 -> 1, a 45-task check 135/135 like ISTA's, the same speed.  Not measured by the maintainers.
+    "GSQ-RCO-IQ3_XXS-abliterated": {"title": "GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)", "hint": "uncensored: ISTA-DASLab's IQ3_XXS with fewer refusals, by SC117", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,
+                            "trunk_view": 15_051_128_128, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.25, "maker": "SC117",
+                            "repo": "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF", "revision": "a2172b7ef252d1e0a0b533fe8dfb5d57c03cbc6f", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                            "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "abliterated by SC117 from ISTA-DASLab's GSQ-RCO file (made with GSQ and RCO at IST Austria)",
+                            "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf", 15_537_914_144, "8c10000e08a4c97def0fdddf0aeda3bb9c801c832eb256d56aee03c0b5e4b4f3"),
+                            "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf"},
+    "GSQ-RCO-IQ2_S-abliterated": {"title": "GSQ-RCO-IQ2_S uncensored (SC117 GGUF)", "hint": "uncensored: ISTA-DASLab's IQ2_S with fewer refusals, by SC117", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
+                          "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75, "maker": "SC117",
+                          "repo": "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF", "revision": "a2172b7ef252d1e0a0b533fe8dfb5d57c03cbc6f", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                          "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "abliterated by SC117 from ISTA-DASLab's GSQ-RCO file (made with GSQ and RCO at IST Austria)",
+                          "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf", 13_386_391_840, "e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38"),
+                          "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf"},
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
@@ -1841,6 +1864,8 @@ def gguf_title(build=None) -> str:
 
 def gguf_about(build=None) -> str:
     q = _quant(build)
+    if q in ABL_BUILDS:
+        return f"SC117's abliterated (uncensored) {q[:-len('-abliterated')].replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-made (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes"
     if q in GSQ_BUILDS:
         return f"ISTA-DASLab's {q.replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-supported (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes"
     return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"

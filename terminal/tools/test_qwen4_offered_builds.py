@@ -123,7 +123,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (gsq or g not in F.GSQ_BUILDS) and (q4km or g != "UD-Q4_K_M")], app)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS))], app)
 
 
 if __name__ == "__main__":
