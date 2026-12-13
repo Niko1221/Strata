@@ -61,6 +61,11 @@ int main() {
     CK(cudaMemcpyAsync(dst,h_dst.data(),h_dst.size()*sizeof(int),cudaMemcpyHostToDevice,stream));
     const int nd=int(h_dst.size());
     CK(cudaMemcpyAsync(n_dst,&nd,sizeof(nd),cudaMemcpyHostToDevice,stream));
+    std::printf("alignment mapped=%zu parts=%zu hits=%zu shared=%zu out_mapped=%zu out_device=%zu N_mod4=%d max_tokens=%d\\n",
+        reinterpret_cast<uintptr_t>(mapped)&15u, reinterpret_cast<uintptr_t>(parts)&15u,
+        reinterpret_cast<uintptr_t>(hits)&15u, reinterpret_cast<uintptr_t>(shared)&15u,
+        reinterpret_cast<uintptr_t>(out_mapped)&15u, reinterpret_cast<uintptr_t>(out_device)&15u,
+        N&3, strata::kernels::native_moe_combine_hits_supported(mapped,shared,out_mapped,N,K,8));
     int cases=0;
     for(int tokens : {1,2,4,8}) {
         const size_t part_bytes=size_t(tokens)*K*N*sizeof(float);
