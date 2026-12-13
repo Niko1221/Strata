@@ -212,9 +212,9 @@ __device__ __forceinline__ void finalize_tree_meta_single(
     const int32_t* parent, int N,
     int32_t* depth, uint16_t* causal_mask, int32_t* anc,
     int32_t* gdn_save, int32_t* gdn_load) {
-    int32_t need_save[16];
+    int32_t last_use[16];
     for (int i = 0; i < 16; ++i) {
-        need_save[i] = 0;
+        last_use[i] = -1;
         gdn_save[i] = -1;
         gdn_load[i] = -1;
     }
@@ -232,21 +232,32 @@ __device__ __forceinline__ void finalize_tree_meta_single(
             anc[s * 16 + d] = chain[len - 1 - d];
         }
         for (int d = len; d < 16; ++d) anc[s * 16 + d] = s;
-        // If node s does not continue directly from s - 1, its parent's GDN state must be saved & restored!
+        // If node s does not continue directly from s - 1, its parent's GDN state must stay live through step s.
         if (s > 0 && parent[s] != s - 1 && parent[s] >= 0) {
-            need_save[parent[s]] = 1;
+            last_use[parent[s]] = s;
         }
     }
-    int next_slot = 0;
+    // Liveness-based register allocator over kBwTreeMaxGdnSave=8 SMEM slots (0 overflow on any N<=16 tree).
+    int slot_owner[kBwTreeMaxGdnSave];
+    for (int k = 0; k < kBwTreeMaxGdnSave; ++k) slot_owner[k] = -1;
     for (int s = 0; s < N; ++s) {
-        if (need_save[s] && next_slot < kBwTreeMaxGdnSave) {
-            gdn_save[s] = next_slot++;
+        // Step s first loads from parent[s] if non-adjacent
+        if (s > 0 && parent[s] != s - 1 && parent[s] >= 0) {
+            const int p = parent[s];
+            const int sl = gdn_save[p];
+            gdn_load[s] = sl;
+            if (sl >= 0 && last_use[p] == s) slot_owner[sl] = -1;
         }
-    }
-    for (int s = 1; s < N; ++s) {
-        const int p = parent[s];
-        if (p != s - 1 && p >= 0) {
-            gdn_load[s] = gdn_save[p];
+        // Step s then saves its own state if any later non-adjacent node needs it
+        if (last_use[s] > s) {
+            int chosen = -1;
+            for (int k = 0; k < kBwTreeMaxGdnSave; ++k) {
+                if (slot_owner[k] < 0) { chosen = k; break; }
+            }
+            if (chosen >= 0) {
+                gdn_save[s] = chosen;
+                slot_owner[chosen] = s;
+            }
         }
     }
 }

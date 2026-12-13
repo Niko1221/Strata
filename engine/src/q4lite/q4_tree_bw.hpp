@@ -88,7 +88,7 @@ BwTreeVerifyOutcome bw_verify_tree16(const BwSpecTree16Window& win, const int32_
 // =====================================================================================================================
 // 100% GPU-Resident Tree16 State & Kernels (CUDA-Graph & Zero-Doorbell Conditional-Loop Safe!)
 // =====================================================================================================================
-static constexpr int kBwTreeMaxGdnSave = 6;   // max distinct branch parents in a 16-node tree (6 * 4 KiB = 24 KiB SMEM)
+static constexpr int kBwTreeMaxGdnSave = 8;   // max distinct branch parents in a 16-node tree (6 * 4 KiB = 24 KiB SMEM)
 
 struct BwTree16Dev {
     int32_t*  d_tokens        = nullptr;  // [16] token ids of tree nodes 0..N-1
