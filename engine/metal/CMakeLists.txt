@@ -57,6 +57,7 @@ option(STRATA_BUILD_HY4_FLASH_METAL "Build the HY4-Flash GGUF Metal engine (opt-
 
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
@@ -213,6 +214,7 @@ set(STRATA_METAL_HOST_SOURCES
   ${S}/core/native_head.cpp ${S}/core/native_dense.cpp ${S}/core/verify.cpp ${S}/core/mtp.cpp
   ${S}/core/conversation_snapshot.cpp ${S}/core/conversation_state.cpp ${S}/core/conversation_memory.cpp
   ${S}/core/peer_experts.cpp ${S}/core/arch_defaults.cpp ${S}/core/vmm.cpp ${S}/core/conversation_file.cpp
+  ${S}/core/shared_kv_pool.cpp
   ${S}/kernels/ngram.cpp ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
   ${S}/prefill/prefill.cpp ${S}/prefill/moe_fp8_mxf_tc_absent.cpp
   ${S}/spec/suffix_drafter.cpp ${S}/spec/pack_bpe_codec.cpp ${S}/spec/controller.cpp ${S}/spec/draft_policy.cpp ${S}/spec/draft_source.cpp
@@ -241,6 +243,11 @@ if(STRATA_OWN_CPU_QUANT)
   target_link_libraries(strata_metal_host PUBLIC strata_quant)
   target_compile_definitions(strata_metal_host PUBLIC STRATA_OWN_CPU_QUANT=1)
 endif()
+
+add_executable(metal_shared_kv_gate_test tests/shared_kv_gate_test.cpp)
+target_link_libraries(metal_shared_kv_gate_test PRIVATE strata_metal_host)
+add_test(NAME metal_shared_kv_gate COMMAND metal_shared_kv_gate_test)
+set_tests_properties(metal_shared_kv_gate PROPERTIES ENVIRONMENT "STRATA_SHARED_KV_POOL=1")
 
 add_library(strata_metal_kernels STATIC ${STRATA_METAL_ENGINE_SOURCES})
 target_include_directories(strata_metal_kernels PRIVATE src ${STRATA_ROOT}/third_party/ggml)
