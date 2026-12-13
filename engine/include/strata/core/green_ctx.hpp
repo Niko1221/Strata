@@ -54,6 +54,24 @@ namespace strata::core {
 /// Minimum SM partition alignment for Blackwell (sm_120) and Hopper/Ada Green Contexts.
 inline constexpr int kGreenMinPartitionSms = 8;
 
+// CUDA 12 headers expose only smCount. Even with newer headers, an older
+// driver cannot supply the extra fields. The driver validates the split.
+template <typename Sm, typename = void>
+inline constexpr bool kGreenHasAlignment = false;
+
+template <typename Sm>
+inline constexpr bool kGreenHasAlignment<Sm, std::void_t<decltype(Sm::minSmPartitionSize),
+                                                        decltype(Sm::smCoscheduledAlignment)>> = true;
+
+template <typename Sm>
+inline int green_sm_alignment(const Sm& sm, int driver_version) {
+    if constexpr (kGreenHasAlignment<Sm>) {
+        if (driver_version >= 13000)
+            return (std::max)({kGreenMinPartitionSms, (int) sm.minSmPartitionSize, (int) sm.smCoscheduledAlignment});
+    }
+    return kGreenMinPartitionSms;
+}
+
 /// Default G3 compute-bound chunk threshold (tokens) for routing concurrent prefill to the green partition.
 inline constexpr int64_t kGreenDefaultMinTokens = 512;
 
@@ -118,7 +136,7 @@ public:
         destroy();
         if (requested_prefill_sms <= 0) return false;
         if (!load_driver_api()) {
-            err = "CUDA driver does not expose cuGreenCtx* APIs (requires driver >= 550 / CUDA 12.4+)";
+            err = "CUDA driver lacks required Green Context APIs including cuGreenCtxStreamCreate";
             return false;
         }
         int prev_dev = 0;
@@ -141,9 +159,9 @@ public:
             if (had_prev) (void) cudaSetDevice(prev_dev);
             return false;
         }
-        const int align = (std::max)(
-            kGreenMinPartitionSms,
-            (std::max)((int) full_sm.sm.minSmPartitionSize, (int) full_sm.sm.smCoscheduledAlignment));
+        int driver_version = 0;
+        if (cudaDriverGetVersion(&driver_version) != cudaSuccess) driver_version = 0;
+        const int align = green_sm_alignment(full_sm.sm, driver_version);
         const GreenSplitPlan plan = plan_disjoint_split((int) full_sm.sm.smCount, requested_prefill_sms, align);
         if (!plan.valid) {
             err = "device SM count (" + std::to_string(full_sm.sm.smCount) + ") cannot satisfy two disjoint " +
