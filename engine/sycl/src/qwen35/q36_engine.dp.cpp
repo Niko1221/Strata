@@ -486,6 +486,56 @@ void k_attn_part(const float* q, const sycl::half* kc, const sycl::half* vc, con
         pl[o] = l;
     }
 }
+/// GQA decode attention (T=1, H=32, HKV=2, HD=256): one block per (KV head, 8 query heads, 256-cell chunk).
+/// The 8 query heads of a warp group share one K/V read; the existing split-K wrote one partial per query head and
+/// read the same K/V sixteen times.  grid (1, HKV*2, n_chunk), block 256.
+void k_attn_part_gqa(const float* q, const sycl::half* kc, const sycl::half* vc, const int32_t* pos0,
+                     int H, int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl,
+                     RowSel rs, float* ks, float* vs) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    constexpr int HD = 256, HEADS = 8, TILE = 8;
+    const int c = item_ct1.get_group(2), g1 = item_ct1.get_group(1);
+    const int kvh = g1 / 2, grp = g1 % 2;
+    const int tid = item_ct1.get_local_id(2), warp = tid / 32, lane = tid % 32;
+    const int h = kvh * (H / HKV) + grp * HEADS + warp;
+    const int npos = *pos0;
+    const int p0 = c * kChunkCells;
+    if (p0 > npos) return;
+    float qv[8];
+    for (int k = 0; k < 8; ++k) qv[k] = q[(size_t) h * HD + lane + 32 * k];
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float m = -INFINITY, l = 0.f;
+    const int n = sycl::min(kChunkCells, npos - p0 + 1);
+    for (int t0 = 0; t0 < n; t0 += TILE) {
+        const int tn = sycl::min(TILE, n - t0);
+        for (int k = 0; k < TILE; ++k) {
+            const int p = p0 + t0 + k;
+            const bool ok = k < tn;
+            ks[k * HD + tid] = ok ? (float) kc[((size_t) kvh * ctx + p) * HD + tid] : 0.f;
+            vs[k * HD + tid] = ok ? (float) vc[((size_t) kvh * ctx + p) * HD + tid] : 0.f;
+        }
+        item_ct1.barrier();
+        for (int k = 0; k < tn; ++k) {
+            float s = 0.f;
+            for (int j = 0; j < 8; ++j) s += qv[j] * ks[k * HD + lane + 32 * j];
+            s = sycl::reduce_over_group(item_ct1.get_sub_group(), s, sycl::plus<>()) * scale;
+            const float nm = sycl::fmax(m, s);
+            const float alpha = sycl::native::exp(m - nm);
+            const float w = sycl::native::exp(s - nm);
+            l = l * alpha + w;
+            for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + w * vs[k * HD + lane + 32 * j];
+            m = nm;
+        }
+        item_ct1.barrier();
+    }
+    const size_t o = (size_t) h * n_chunk + c;
+    for (int j = 0; j < 8; ++j) pacc[o * HD + lane + 32 * j] = acc[j];
+    if (lane == 0) {
+        pm[o] = m;
+        pl[o] = l;
+    }
+}
+
 /// The chunks merged, times sigmoid(gate): grid (n_rows), block HD.
 void k_attn_merge(const float* pacc, const float* pm, const float* pl, const float* gate,
                              const int32_t* pos0, int t0, int H, int n_chunk, float* out, RowSel rs) {
@@ -3476,8 +3526,10 @@ work-group size if needed.
                                 .get());
                     });
             });
-            const bool gemm_attn = T > kGemmT || std::getenv("STRATA_Q36_ATTN_GEMM") != nullptr ||
-                                   (T == 1 && p0 >= 12288);   // long-context decode: the FP16 GQA GEMM path reads K/V once
+            // Prompt chunks keep the FP16 GEMM path; a decode token takes the GQA kernel below (it reads K / V once per
+            // KV head and scales linearly: 30.6 / 26.8 / 22.5 tok/s at 16K / 32K / 64K against 21.5 / 16.6 / 7.4 for
+            // the GEMM path).  STRATA_Q36_ATTN_GEMM=1 still forces the GEMM path for an experiment.
+            const bool gemm_attn = T > kGemmT || std::getenv("STRATA_Q36_ATTN_GEMM") != nullptr;
             if (gemm_attn) {
                 // a prompt chunk (or, with STRATA_Q36_ATTN_GEMM=1, a decode token): scores = Q K^T and out = P V as FP16
                 // GEMMs (FP32 accumulation, FP32 scores) per KV
@@ -3613,10 +3665,42 @@ work-group size if needed.
                 // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
                 // context, past-the-end chunks return at once)
                 const int rows_per = att_rows / H;
+                // one decode row, H / HKV == 16: the GQA kernel gives every KV head eight warps of query heads and
+                // reads K / V once per block (the split-K below reads them once per query head)
+                const bool gqa = T == 1 && !rows_mode && H % HKV == 0 && H / HKV == 16 && HD == 256;
+                const bool gqa_on = gqa && std::getenv("STRATA_Q36_NO_GQA") == nullptr;
                 for (int t0 = 0; t0 < T; t0 += rows_per) {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
+                    if (gqa_on) {
+                        ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
+                            sycl::local_accessor<float, 1> ks_ct1(sycl::range<1>(8 * 256), cgh);
+                            sycl::local_accessor<float, 1> vs_ct1(sycl::range<1>(8 * 256), cgh);
+                            const float *q_ct0 = q;
+                            const sycl::half *kc_ct1_ = kc[li];
+                            const sycl::half *vc_ct2_ = vc[li];
+                            auto ctx_ct7 = ctx;
+                            auto sqrtf_float_HD_ct8 = 1.0f / sqrtf((float)HD);
+                            auto n_chunk_ct9 = n_chunk;
+                            auto pacc_ct10 = pacc;
+                            auto pm_ct11 = pm;
+                            auto pl_ct12 = pl;
+                            cgh.parallel_for(
+                                sycl::nd_range<3>(sycl::range<3>(1, HKV * 2, nc) *
+                                                      sycl::range<3>(1, 1, 256),
+                                                  sycl::range<3>(1, 1, 256)),
+                                [=](sycl::nd_item<3> item_ct1)
+                                    [[sycl::reqd_sub_group_size(32)]] {
+                                        k_attn_part_gqa(
+                                            q_ct0, kc_ct1_, vc_ct2_, dpos, H, HKV,
+                                            ctx_ct7, sqrtf_float_HD_ct8, n_chunk_ct9,
+                                            pacc_ct10, pm_ct11, pl_ct12, rs,
+                                            ks_ct1.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                            vs_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
+                                    });
+                        });
+                    } else {
                     ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
                         /*
                         DPCT1101:189: 'HD' expression was replaced with a value.
@@ -3678,6 +3762,7 @@ work-group size if needed.
                                         .get());
                             });
                     });
+                    }
                     /*
                     DPCT1049:37: The work-group size passed to the SYCL kernel
                     may exceed the limit. To get the device limit, query
