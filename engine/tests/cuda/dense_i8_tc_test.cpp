@@ -36,6 +36,22 @@ void ck(cudaError_t e, const char* w) {
     }
 }
 
+// Register one weight at a time as in-place. No kernel may launch for this group.
+// The bytes stay intact so the subsequent parity test can reuse the same buffers.
+template<class Launch>
+void check_inplace_rejected(int k, const strata::kernels::DenseI8TcQ8Out* outs, int count, Launch launch) {
+    for (int i = 0; i < count; ++i) {
+        const auto& out = outs[i];
+        strata::kernels::native_q8_0_packed_register(out.weights, out.weights, k, out.n_out);
+        const bool ran = launch();
+        strata::kernels::native_q8_0_packed_unregister(out.weights);
+        if (ran) {
+            std::fprintf(stderr, "FAIL fused Q8 accepted in-place output %d of %d\n", i, count);
+            std::exit(1);
+        }
+    }
+}
+
 void fill_weights(int ggml_type, int n_in, int n_out, std::vector<uint8_t>& buf, std::mt19937& rng) {
     buf.resize(strata::kernels::iq_row_bytes(ggml_type, n_in) * (size_t) n_out);
     if (ggml_type == 8) {
@@ -463,10 +479,14 @@ int main(int argc, char** argv) {
                 ck(cudaMemsetAsync(pw1, 0, 256u * (256u / 32u) * 34u, s), "mzpw1");
                 ck(cudaMemsetAsync(pxq, 0, 32u * strata::kernels::native_q8_1_bytes(256, 1), s), "mzpxq");
                 run_multi = strata::kernels::dense_i8_tc_q8_multi_mmvq(8, pxq, 256, 32, pw0, py0, 256, pw1, py1, 256, nullptr, nullptr, 0, s);
+                const char* fuse = std::getenv("STRATA_DENSE_I8_TC_FUSE");
+                if (fuse && fuse[0] == '0' && run_multi) {
+                    std::fprintf(stderr, "FAIL FUSE=0 accepted wide Q8 fusion\n"); std::exit(1);
+                }
                 ck(cudaStreamSynchronize(s), "mpsync");
                 cudaFree(pw0); cudaFree(pw1); cudaFree(pxq); cudaFree(py0); cudaFree(py1);
                 if (!run_multi) {
-                    std::printf("  Q8_MULTI skipped (no sm_80+ cp.async binary in fatbin)\n");
+                    std::printf("  Q8_MULTI skipped (fusion disabled or no sm_80+ cp.async binary in fatbin)\n");
                 }
             }
             if (run_multi) {
@@ -498,6 +518,14 @@ int main(int argc, char** argv) {
                 for (int t0 = 0; t0 < 64; t0 += 8)
                     strata::kernels::native_quantize_q8_1(
                         dx + (size_t) t0 * n_in, dxq + (size_t) t0 * strata::kernels::native_q8_1_bytes(n_in, 1), n_in, 8, s);
+
+                if (n0 >= 2048 && n1 >= 2048 && (!n2 || n2 >= 2048)) {
+                    const strata::kernels::DenseI8TcQ8Out outs[] = {{dw0, dg0, n0}, {dw1, dg1, n1}, {dw2, dg2, n2}};
+                    check_inplace_rejected(n_in, outs, n2 ? 3 : 2, [&] {
+                        return strata::kernels::dense_i8_tc_q8_multi_mmvq(
+                            8, dxq, n_in, 32, dw0, dg0, n0, dw1, dg1, n1, dw2, dg2, n2, s);
+                    });
+                }
 
                 // Verify invalid args cleanly return false
                 if (strata::kernels::dense_i8_tc_q8_multi_mmvq(12, dxq, n_in, 64, dw0, dg0, n0, dw1, dg1, n1, nullptr, nullptr, 0, s) ||
@@ -727,11 +755,11 @@ int main(int argc, char** argv) {
         }
         std::printf("  Q8_CPASYNC 8-layer PDL+Graph chain T={8,16,32,48,64} 0-ULP parity OK\n");
     }
-    // Native regression for shared-input dense_i8_tc_q8_multi_mmvq (K=512/2048/2560, T=1/5/8, 2 & 3 outputs + fallback checks).
+    // Shared-input Q8 parity and fallback checks, including registry-eligible shapes at K=1536.
     if (!bench_l2act && strata::kernels::dense_i8_tc_supported()) {
         std::mt19937 rng(86841u);
         std::normal_distribution<float> nd(0.0f, 0.25f);
-        const int ks[] = {512, 2048, 2560};
+        const int ks[] = {512, 2048, 2560, 1536};
         const int ts[] = {1, 5, 8};
         const int nouts_2[] = {2048, 1024};
         const int nouts_3[] = {2048, 512, 512};
@@ -749,7 +777,8 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "multi quant sync");
 
             for (int n_outs : {2, 3}) {
-                const int* nouts = (n_outs == 2) ? nouts_2 : nouts_3;
+                const int registry_shape[] = {2048, 2048, 2048};
+                const int* nouts = n_in == 1536 ? registry_shape : (n_outs == 2 ? nouts_2 : nouts_3);
                 uint8_t* dw[3] = {};
                 float* dy_ref[3] = {};
                 float* dy_got[3] = {};
@@ -764,7 +793,20 @@ int main(int argc, char** argv) {
                 strata::kernels::DenseI8TcQ8Out outs[3] = {};
                 for (int o = 0; o < n_outs; ++o) outs[o] = {dw[o], dy_got[o], nouts[o]};
 
+                if (n_in == 1536) {
+                    check_inplace_rejected(n_in, outs, n_outs, [&] {
+                        return strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, n_in, 8, outs, n_outs, s);
+                    });
+                }
+                const char* fuse = std::getenv("STRATA_DENSE_I8_TC_FUSE");
+                const char* k512 = std::getenv("STRATA_DENSE_I8_TC_K512");
                 for (int T : ts) {
+                    if ((fuse && fuse[0] == '0') || (k512 && k512[0] == '0')) {
+                        if (strata::kernels::dense_i8_tc_q8_multi_mmvq(dxq, n_in, T, outs, n_outs, s)) {
+                            std::fprintf(stderr, "FAIL FUSE=0 or K512=0 accepted small Q8 fusion\n"); std::exit(1);
+                        }
+                        continue;
+                    }
                     for (int o = 0; o < n_outs; ++o) {
                         if (!strata::kernels::dense_i8_tc_mmvq(8, dw[o], dxq, dy_ref[o], n_in, nouts[o], T, s)) {
                             std::fprintf(stderr, "FAIL multi ref launch K=%d T=%d o=%d\n", n_in, T, o);
@@ -810,7 +852,7 @@ int main(int argc, char** argv) {
             }
             cudaFree(dx); cudaFree(dxq);
         }
-        std::printf("  Q8_MULTI_MMVQ K={512,2048,2560} T={1,5,8} n_outs={2,3} (%d bitwise + 7 fallback checks) OK\n",
+        std::printf("  Q8_MULTI_MMVQ K={512,2048,2560,1536} T={1,5,8} n_outs={2,3} (%d bitwise + fallback checks) OK\n",
                     bitwise_checks);
     }
     // Q6_K cp.async edge, +2B weight alignment, +2B xq fallback, beta/ldy prefill, CUDA Graph, and real-shape tests (sm_80+).

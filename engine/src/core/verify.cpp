@@ -2452,12 +2452,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         nullptr, nullptr, 0, cs);
                 }
 #endif
-                static const int dense_fuse_env = [] {
-                    const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
-                    if (e == nullptr || e[0] == '\0') return -1;
-                    return e[0] == '0' ? 0 : 1;
-                }();
-                const bool dense_fuse_on = dense_fuse_env == 1 || (dense_fuse_env < 0 && strata::nv8211_current());
+                const bool dense_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
                 static const int dense_fuse_min_t = [] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                     return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
@@ -2819,12 +2814,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qbr) {
                     try_fuse_qsa_qkv();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
-                    static const int qsa_fuse_env = [] {
-                        const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
-                        if (e == nullptr || e[0] == '\0') return -1;
-                        return e[0] == '0' ? 0 : 1;
-                    }();
-                    const bool qsa_fuse_on = qsa_fuse_env == 1 || (qsa_fuse_env < 0 && strata::nv8211_current());
+                    const bool qsa_fuse_on = strata::kernels::dense_i8_tc_q8_small_fuse_enabled();
                     static const int qsa_fuse_min_t = [] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
