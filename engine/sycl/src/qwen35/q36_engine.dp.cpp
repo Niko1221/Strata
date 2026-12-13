@@ -3474,8 +3474,11 @@ work-group size if needed.
                                 .get());
                     });
             });
-            if (T > kGemmT) {
-                // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
+            const bool gemm_attn = T > kGemmT || std::getenv("STRATA_Q36_ATTN_GEMM") != nullptr ||
+                                   (T == 1 && p0 >= 12288);   // long-context decode: the FP16 GQA GEMM path reads K/V once
+            if (gemm_attn) {
+                // a prompt chunk (or, with STRATA_Q36_ATTN_GEMM=1, a decode token): scores = Q K^T and out = P V as FP16
+                // GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
                 // FP16 probabilities; the queries in slices whose scores fit
                 const int P = (int) p0 + T;
