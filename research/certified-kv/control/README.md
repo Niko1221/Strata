@@ -103,6 +103,13 @@ override unequal bits or a different committed-state fingerprint.
 The comparisons reuse requests and are diagnostic, not independent
 trials. They do not bound unobserved rows or provide a future error bound.
 
+**The [three-process control run](STOP_CONTROLS.md) failed strict parity.**
+All 27 output pairs matched. First logit rows matched bitwise in 25 pairs,
+and all four state fingerprints agreed in 20. The two differing first rows
+both involved live continuation versus fresh prefill after a cap. The
+difference also appeared without STOP. See the [aggregate](stop-controls-summary.json)
+for the phase and process comparisons.
+
 ## Does a longer draft help this copy prompt?
 
 On one Windows RTX 3080 (SM 86), all six runs copied the same 64 IDs.
