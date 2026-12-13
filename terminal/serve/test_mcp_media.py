@@ -45,6 +45,25 @@ class Configuration(unittest.TestCase):
                 hub_from_config({'mcp_servers': {'fake': {'command': 'unused'}},
                                  'mcp': {'image_results': value}})
 
+class TemplateCompatibility(unittest.TestCase):
+    def test_mcp_tool_arguments_render_with_jinja_items_filter(self):
+        template = ChatTemplate(Path(__file__).with_name('chat_template.jinja'))
+        messages = [
+            {'role': 'user', 'content': 'Inspect the returned image.'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [{
+                'id': 'call_image', 'type': 'function', 'function': {
+                    'name': 'fake__image',
+                    'arguments': {'url': 'strata-tool-media:' + 'a' * 64 + '.png',
+                                  'options': {'width': 1280, 'height': 720}},
+                },
+            }]},
+        ]
+        rendered = template.render(messages, tools=[{'type': 'function', 'function': {
+            'name': 'fake__image', 'parameters': {'type': 'object'}}}])
+        self.assertIn('<function=fake__image>', rendered)
+        self.assertIn('strata-tool-media:', rendered)
+        self.assertIn('{"width": 1280, "height": 720}', rendered)
+
 class Cache(unittest.TestCase):
 
     def test_image_text_obeys_result_cap(self):
