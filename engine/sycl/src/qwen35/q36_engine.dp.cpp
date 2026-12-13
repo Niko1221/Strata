@@ -487,17 +487,16 @@ void k_attn_part(const float* q, const sycl::half* kc, const sycl::half* vc, con
     }
 }
 /// GQA decode attention (T=1, H=32, HKV=2, HD=256): one block per (KV head, 8 query heads, 256-cell chunk).
-/// The 8 query heads of a warp group share one K/V read; the existing split-K wrote one partial per query head and
-/// read the same K/V sixteen times.  grid (1, HKV*2, n_chunk), block 256.
+/// Every query head of a KV head (H / HKV = 16 warps) shares one K/V read; the old split-K wrote one partial per
+/// query head and read the same K/V sixteen times.  grid (1, HKV, n_chunk), block 512.
 void k_attn_part_gqa(const float* q, const sycl::half* kc, const sycl::half* vc, const int32_t* pos0,
                      int H, int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl,
                      RowSel rs, float* ks, float* vs) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    constexpr int HD = 256, HEADS = 8, TILE = 8;
-    const int c = item_ct1.get_group(2), g1 = item_ct1.get_group(1);
-    const int kvh = g1 / 2, grp = g1 % 2;
+    constexpr int HD = 256, TILE = 8, NT = 512;
+    const int c = item_ct1.get_group(2), kvh = item_ct1.get_group(1);
     const int tid = item_ct1.get_local_id(2), warp = tid / 32, lane = tid % 32;
-    const int h = kvh * (H / HKV) + grp * HEADS + warp;
+    const int h = kvh * (H / HKV) + warp;
     const int npos = *pos0;
     const int p0 = c * kChunkCells;
     if (p0 > npos) return;
@@ -508,11 +507,12 @@ void k_attn_part_gqa(const float* q, const sycl::half* kc, const sycl::half* vc,
     const int n = sycl::min(kChunkCells, npos - p0 + 1);
     for (int t0 = 0; t0 < n; t0 += TILE) {
         const int tn = sycl::min(TILE, n - t0);
-        for (int k = 0; k < TILE; ++k) {
+        for (int i = tid; i < TILE * HD; i += NT) {
+            const int k = i / HD, d = i % HD;
             const int p = p0 + t0 + k;
             const bool ok = k < tn;
-            ks[k * HD + tid] = ok ? (float) kc[((size_t) kvh * ctx + p) * HD + tid] : 0.f;
-            vs[k * HD + tid] = ok ? (float) vc[((size_t) kvh * ctx + p) * HD + tid] : 0.f;
+            ks[i] = ok ? (float) kc[((size_t) kvh * ctx + p) * HD + d] : 0.f;
+            vs[i] = ok ? (float) vc[((size_t) kvh * ctx + p) * HD + d] : 0.f;
         }
         item_ct1.barrier();
         for (int k = 0; k < tn; ++k) {
@@ -3106,6 +3106,7 @@ work-group size if needed.
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
         const int C = (int) g.ssm_conv_channels;
         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        prof_begin();
         if (!L.attn) {
             float* qkv_b = verify ? v_qkv[li] : qkv;
             float* hc_b = verify ? v_hc[li] : hc;
@@ -3114,6 +3115,7 @@ work-group size if needed.
             prep_in(T);
             apply(L.qkv, xq, qkv_b, T);
             apply(L.zg, xq, z, T);
+            prof_mark(0);
             if (T <= kGemmT) {
                 ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
                     const float *h_ct2 = h;
@@ -3468,12 +3470,15 @@ work-group size if needed.
                     });
                 }
             }
+            prof_mark(1);
             mm(L.ssm_out, gdn_y, y, T);
+            prof_mark(2);
         } else {
             prep_in(T);
             apply(L.wq, xq, qg, T);
             apply(L.wk, xq, kx, T);
             apply(L.wv, xq, vx, T);
+            prof_mark(0);
             RowSel rs;
             if (rows_mode) {
                 rs.cell = d_rcell;
@@ -3687,9 +3692,9 @@ work-group size if needed.
                             auto pm_ct11 = pm;
                             auto pl_ct12 = pl;
                             cgh.parallel_for(
-                                sycl::nd_range<3>(sycl::range<3>(1, HKV * 2, nc) *
-                                                      sycl::range<3>(1, 1, 256),
-                                                  sycl::range<3>(1, 1, 256)),
+                                sycl::nd_range<3>(sycl::range<3>(1, HKV, nc) *
+                                                      sycl::range<3>(1, 1, 512),
+                                                  sycl::range<3>(1, 1, 512)),
                                 [=](sycl::nd_item<3> item_ct1)
                                     [[sycl::reqd_sub_group_size(32)]] {
                                         k_attn_part_gqa(
@@ -3789,9 +3794,12 @@ work-group size if needed.
                     });
                 }
             }
+            prof_mark(1);
             mm(L.wo, att, y, T);
+            prof_mark(2);
         }
         add_rms_post(L, T);
+        prof_mark(3);
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
@@ -3805,6 +3813,7 @@ work-group size if needed.
         const bool mmq_rows = !hy_rows && T > kGemmT && use_mmq;
         if (!(!mmq_rows && route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
+        prof_mark(4);
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
         if (hy_rows) {
@@ -3944,10 +3953,12 @@ work-group size if needed.
             });
             mm(L.sh_down, shh, sy, T);
         }
+        prof_mark(5);
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
+        prof_mark(6);
     }
     catch (sycl::exception const &exc) {
       std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -3958,6 +3969,36 @@ work-group size if needed.
     /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
     /// final normed hidden; `heads` rows from the end get logits (rows [T - heads, T): logits row r - (T - heads)) and
     /// their greedy picks (`pick`).  `verify`: a verify window (the GDN state left for commit()).
+    // Profiling (STRATA_Q36_PROFILE=1): wall time per phase of a layer, synchronized on the queue after each mark.
+    // Slots: 0 mixer prep/projections, 1 attention or GDN core, 2 out projection, 3 next norm, 4 router + topk,
+    // 5 routed + shared experts, 6 combine.  The marks add a queue sync each; the numbers are a guide, not free.
+    bool prof_on = std::getenv("STRATA_Q36_PROFILE") != nullptr;
+    double prof_t[7] = {0, 0, 0, 0, 0, 0, 0};
+    std::chrono::steady_clock::time_point prof_t0{};
+    void prof_begin() {
+        if (!prof_on) return;
+        st->wait_and_throw();
+        prof_t0 = std::chrono::steady_clock::now();
+    }
+    void prof_mark(int i) {
+        if (!prof_on) return;
+        st->wait_and_throw();
+        const auto now = std::chrono::steady_clock::now();
+        prof_t[i] += std::chrono::duration<double>(now - prof_t0).count();
+        prof_t0 = now;
+    }
+    void prof_reset() { for (int i = 0; i < 7; ++i) prof_t[i] = 0; }
+    void prof_dump(const char* tag, int ntok) const {
+        if (!prof_on) return;
+        const double d = 1000.0 / std::max(1, ntok);
+        std::fprintf(stderr,
+                     "strata-q36 PROF %s (ms/token, %.1f total): mixer %.2f core %.2f out %.2f norm %.2f "
+                     "router %.2f experts %.2f combine %.2f\n",
+                     tag, (prof_t[0] + prof_t[1] + prof_t[2] + prof_t[3] + prof_t[4] + prof_t[5] + prof_t[6]) * d,
+                     prof_t[0] * d, prof_t[1] * d, prof_t[2] * d, prof_t[3] * d, prof_t[4] * d, prof_t[5] * d,
+                     prof_t[6] * d);
+    }
+
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
@@ -7203,6 +7244,8 @@ int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const
     E1.st->memcpy(&x, E1.pick, 4).wait_and_throw();
     gen.push_back(x);
     const double prefill_ms = ms_since(t0);
+    E0.prof_reset();
+    E1.prof_reset();
 
     std::vector<float> hd((size_t) N);
     auto t1 = Clock::now();
@@ -7221,6 +7264,8 @@ int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const
         gen.push_back(x);
     }
     const double dec_ms = ms_since(t1);
+    E0.prof_dump("half0", n_gen);
+    E1.prof_dump("half1", n_gen);
     std::fprintf(stderr, "strata-q36 PIPE: split %d/%lld, prompt %d, prefill %.1f ms, decode %d in %.1f ms = %.2f tok/s; "
                  "half0 %.1f ms/token, half1 %.1f ms/token\n",
                  split, (long long) m0.g.n_layers, T, prefill_ms, n_gen, dec_ms,
