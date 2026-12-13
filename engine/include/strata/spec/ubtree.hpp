@@ -276,7 +276,7 @@ inline int pack_tree_dfs_ops(const int32_t* parent, int T, int32_t* ops_out) {
 
 /// Additive T<=16 rooted token-tree plan for R9700 (STRATA_R9700_Q4=1), leaving TreePlan::kMaxT == 8 untouched.
 struct TreePlan16 {
-    static constexpr int kMaxT = 16;
+    static constexpr int kMaxT = 32;
     int T = 1;
     int32_t tok[kMaxT] = {};
     int32_t parent[kMaxT] = {};
@@ -355,10 +355,13 @@ inline int pack_tree16_dfs_ops(const int32_t* parent, int T, int32_t* ops_out) {
                 }
             }
         }
-        ops_out[n_out++] = (u & 15) | (((rslot + 1) & 15) << 4) | (((sslot + 1) & 15) << 8);
+        ops_out[n_out++] = (u & 31) | (((rslot + 1) & 15) << 5) | (((sslot + 1) & 15) << 9);
     }
     for (int i = n_out; i < TreePlan16::kMaxT; ++i) ops_out[i] = 0;
-    if (linear && n_out > 0) ops_out[0] |= (1 << 16);
+    if (n_out > 0) {
+        ops_out[0] |= (1 << 17);   // 5-bit node id encoding for T<=32
+        if (linear) ops_out[0] |= (1 << 16);
+    }
     return max_sp;
 }
 

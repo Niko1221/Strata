@@ -2803,8 +2803,8 @@ void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd
 // or 2-block chained (deep + forked) DFlash2 candidate sets!
 // ============================================================================
 namespace {
-constexpr int kDf2Tree16MaxN = 16;
-constexpr int kDf2Tree16Frontier = 128;
+constexpr int kDf2Tree16MaxN = 32;
+constexpr int kDf2Tree16Frontier = 192;
 
 __device__ __forceinline__ float df2_t16_bf16(uint16_t u) {
     return __uint_as_float((uint32_t) u << 16);
@@ -2869,39 +2869,59 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
 
     for (int u = 0; u < budget; ++u) {
         if (u > 0) {
-            if (tid == 0) {
-                if (f_n <= 0) {
-                    t_tok[u] = t_tok[0];
-                    t_par[u] = 0;
-                    t_dep[u] = 1;
-                    t_anc[u] = 1u;
-                    t_reach[u] = 0.0f;
-                    cur_depth = rows;
+            if (w == 0) {
+                const int fn_cur = f_n;
+                if (fn_cur <= 0) {
+                    if (lane == 0) {
+                        t_tok[u] = t_tok[0];
+                        t_par[u] = 0;
+                        t_dep[u] = 1;
+                        t_anc[u] = 1u;
+                        t_reach[u] = 0.0f;
+                        cur_depth = rows;
+                    }
                 } else {
-                    int bi = 0;
-                    for (int i = 1; i < f_n; ++i) {
-                        const bool better = (f_reach[i] > f_reach[bi]) ||
-                                            (f_reach[i] == f_reach[bi] &&
-                                             (f_dep[i] < f_dep[bi] ||
-                                              (f_dep[i] == f_dep[bi] && f_j[i] < f_j[bi])));
-                        if (better) bi = i;
+                    int bi = -1;
+                    float br = -1.0f;
+                    int bdep = 1000000;
+                    int bj = 1000000;
+                    for (int i = lane; i < fn_cur; i += 32) {
+                        const float ri = f_reach[i];
+                        const int di = f_dep[i];
+                        const int ji = f_j[i];
+                        const bool better = (bi < 0) || (ri > br) ||
+                                            (ri == br && (di < bdep || (di == bdep && ji < bj)));
+                        if (better) { bi = i; br = ri; bdep = di; bj = ji; }
                     }
-                    const int p = f_par[bi];
-                    t_tok[u] = f_tok[bi];
-                    t_par[u] = p;
-                    t_dep[u] = f_dep[bi];
-                    t_anc[u] = t_anc[p] | (1u << p);
-                    t_reach[u] = f_reach[bi];
-                    --f_n;
-                    if (bi < f_n) {
-                        f_par[bi] = f_par[f_n];
-                        f_dep[bi] = f_dep[f_n];
-                        f_tok[bi] = f_tok[f_n];
-                        f_j[bi] = f_j[f_n];
-                        f_reach[bi] = f_reach[f_n];
+#pragma unroll
+                    for (int off = 16; off >= 1; off >>= 1) {
+                        const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                        const float orr = __shfl_xor_sync(0xffffffffu, br, off);
+                        const int od = __shfl_xor_sync(0xffffffffu, bdep, off);
+                        const int oj = __shfl_xor_sync(0xffffffffu, bj, off);
+                        const bool better = (oi >= 0) && ((bi < 0) || (orr > br) ||
+                                            (orr == br && (od < bdep || (od == bdep && oj < bj))));
+                        if (better) { bi = oi; br = orr; bdep = od; bj = oj; }
                     }
-                    cur_prev = t_tok[u];
-                    cur_depth = t_dep[u];
+                    if (lane == 0) {
+                        const int p = f_par[bi];
+                        t_tok[u] = f_tok[bi];
+                        t_par[u] = p;
+                        t_dep[u] = f_dep[bi];
+                        t_anc[u] = t_anc[p] | (1u << p);
+                        t_reach[u] = f_reach[bi];
+                        const int new_fn = fn_cur - 1;
+                        f_n = new_fn;
+                        if (bi < new_fn) {
+                            f_par[bi] = f_par[new_fn];
+                            f_dep[bi] = f_dep[new_fn];
+                            f_tok[bi] = f_tok[new_fn];
+                            f_j[bi] = f_j[new_fn];
+                            f_reach[bi] = f_reach[new_fn];
+                        }
+                        cur_prev = t_tok[u];
+                        cur_depth = t_dep[u];
+                    }
                 }
             }
             __syncthreads();
@@ -2957,7 +2977,7 @@ __global__ void __launch_bounds__(256) df2_select_tree16_kernel(
                 for (int j = 0; j < kDf2TopK; ++j) { sprob[j] = __expf(sc[j] - smax); z += sprob[j]; }
                 const float inv_z = z > 0.0f ? (p_in_top / z) : 0.0f;
                 uint32_t used_mask = 0u;
-                const int k_push = (budget - 1 - u < 6) ? (budget - 1 - u) : 6;
+                const int k_push = (budget - 1 - u < 4) ? (budget - 1 - u) : 4;
                 for (int k = 0; k < k_push && f_n < kDf2Tree16Frontier; ++k) {
                     int bj = -1;
                     float bv = -1e30f;

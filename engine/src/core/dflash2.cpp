@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -444,7 +445,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(256 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+    if (!mapped(512 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
@@ -827,10 +828,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 df2_select_tree16(hsel_, topval_, toptok_,
                                   reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                                   reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                                  rank_, ndraft_, strata::spec::TreePlan16::kMaxT, d_meta_ + 16,
-                                  out_tok_ + 128, out_tok_ + 144, out_tok_ + 160,
-                                  reinterpret_cast<uint32_t*>(out_tok_ + 176),
-                                  reinterpret_cast<float*>(out_tok_ + 192),
+                                  rank_, ndraft_, std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT), d_meta_ + 16,
+                                  out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
+                                  reinterpret_cast<uint32_t*>(out_tok_ + 224),
+                                  reinterpret_cast<float*>(out_tok_ + 256),
                                   tcs, cb_q4, d_lzt);
             } else {
                 df2_select_tree(hsel_, topval_, toptok_,
@@ -1059,17 +1060,17 @@ void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
 void Dflash2Drafter::last_tree16(strata::spec::TreePlan16& plan) const {
     plan = {};
     if (!tree16_mode_ || h_out_ == nullptr) return;
-    constexpr int kN = strata::spec::TreePlan16::kMaxT;
+    const int kN = std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT);
     plan.T = kN;
     const volatile int32_t* pi = h_out_;
     const volatile uint32_t* pu = reinterpret_cast<const volatile uint32_t*>(h_out_);
     const volatile float* pf = reinterpret_cast<const volatile float*>(h_out_);
     for (int u = 0; u < kN; ++u) {
         plan.tok[u] = pi[128 + u];
-        plan.parent[u] = pi[144 + u];
-        plan.depth[u] = pi[160 + u];
-        plan.anc_mask[u] = pu[176 + u];
-        plan.reach[u] = pf[192 + u];
+        plan.parent[u] = pi[160 + u];
+        plan.depth[u] = pi[192 + u];
+        plan.anc_mask[u] = pu[224 + u];
+        plan.reach[u] = pf[256 + u];
     }
 }
 
@@ -1540,8 +1541,9 @@ bool Dflash2Drafter::draft_block_only(int64_t s, int32_t anchor, int32_t* drafts
         if (!capture(0, nullptr, err)) return false;
     }
     for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s + i); }
+    const int64_t kv_len = (have_ctx_ > 0) ? std::min<int64_t>(s, have_ctx_) : s;
     h_meta_[16] = anchor;
-    h_meta_[17] = (int32_t) s;
+    h_meta_[17] = (int32_t) kv_len;   // bound KV ring attention strictly to valid target-tap slots [0..have_ctx_-1]
     h_meta_[18] = epoch_;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
@@ -1562,6 +1564,59 @@ bool Dflash2Drafter::draft_block_only(int64_t s, int32_t anchor, int32_t* drafts
         const bool made = i < ndraft_;
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+    }
+    return true;
+}
+
+bool Dflash2Drafter::draft_block_overlap(int64_t s_start, const int32_t* prefix_toks, int n_prefix,
+                                         int32_t* drafts, float* probs, int& n_out, std::string& err) {
+    n_out = 0;
+    if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (!context_wait(err)) return false;
+    if (prefix_toks == nullptr || n_prefix < 1 || n_prefix > 5) {
+        err = "dflash2: invalid overlap prefix";
+        return false;
+    }
+    if (n_prefix == 1) {
+        if (!draft_block_only(s_start, prefix_toks[0], drafts, probs, err)) return false;
+        n_out = ndraft_;
+        return true;
+    }
+    const OnDevice on_device(device_);
+    cudaGraphExec_t& ex = tree_mode_ ? exec_tree_[0] : exec_[0];
+    if (!prof_ && !ex) {
+        for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s_start + i); }
+        if (!capture(0, nullptr, err)) return false;
+    }
+    for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s_start + i); }
+    const int64_t kv_len = (have_ctx_ > 0) ? std::min<int64_t>(s_start, have_ctx_) : s_start;
+    h_meta_[16] = prefix_toks[0];
+    h_meta_[17] = (int32_t) kv_len;
+    h_meta_[18] = epoch_;
+    for (int i = 0; i < n_prefix; ++i) h_meta_[24 + i] = prefix_toks[i];
+    for (int i = n_prefix; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (prof_) {
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        if (!record_block(cs_, err)) return false;
+    } else if (cudaGraphLaunch(ex, cs_) != cudaSuccess) {
+        err = std::string("dflash2 draft_block_overlap: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2 draft_block_overlap: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int start_d = n_prefix - 1;   // row n_prefix is first MASK -> index n_prefix-1 in h_out_[0..ndraft_-1]
+    for (int d = start_d; d < ndraft_; ++d) {
+        drafts[n_out] = ((volatile int32_t*) h_out_)[d];
+        if (probs) probs[n_out] = ((volatile float*) h_out_)[16 + d];
+        ++n_out;
+    }
+    for (int i = n_out; i < kDrafts; ++i) {
+        drafts[i] = 0;
+        if (probs) probs[i] = 0.0f;
     }
     return true;
 }

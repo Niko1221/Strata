@@ -211,7 +211,7 @@ __global__ void history_batch_snap_kernel(float* history, const float* normalize
     }
 }
 
-constexpr int kPleTreeMaxT = 16;
+constexpr int kPleTreeMaxT = 32;
 
 __device__ __forceinline__ void ple_tree_anc_table(const int32_t* __restrict__ d_parent, int T,
                                                    int s_anc[kPleTreeMaxT][kPleTreeMaxT],

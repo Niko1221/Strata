@@ -1169,6 +1169,15 @@ __global__ void win_tree_pos_dev_kernel(const AttnShape s,
 // Exact per-node intra-window indexer block score for completed 4-token blocks b in [pos0/4, n_bid[t]).
 // Matches native_qsa_indexer.cu bit-for-bit without mutating st.ix_tail or st.ix_pooled.
 // Grid: (n, 5), Block: 128 (4 warps = ixd=128 dims).
+__device__ __forceinline__ float q4_tree_qsa_warp_sum_nc(float v) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
 __global__ void __launch_bounds__(128)
 k_tree_intra_block_scores(const float* __restrict__ ix_tail,
                           const float* __restrict__ raw_win,
@@ -1209,9 +1218,8 @@ k_tree_intra_block_scores(const float* __restrict__ ix_tail,
     }
     const float mean = __fmaf_rn(0.25f, sum, 0.0f);
 
-    float sq = mean * mean;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+    const float mean_sq = mean * mean;
+    float sq = q4_tree_qsa_warp_sum_nc(mean_sq);
     if ((d & 31) == 0) s_part[d >> 5] = sq;
     __syncthreads();
     const float tot_sq = s_part[0] + s_part[1] + s_part[2] + s_part[3];
@@ -1234,9 +1242,8 @@ k_tree_intra_block_scores(const float* __restrict__ ix_tail,
     const float* qt = qi + (size_t) t * 4 * 128;
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
-        float dot = ky * qt[h * 128 + d];
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        const float prod = ky * qt[h * 128 + d];
+        float dot = q4_tree_qsa_warp_sum_nc(prod);
         if ((d & 31) == 0) s_part[d >> 5] = dot;
         __syncthreads();
         if (d == 0) {

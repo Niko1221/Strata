@@ -275,6 +275,14 @@ bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<std::uintptr_t>(a.p), y = reinterpret_cast<std::uintptr_t>(b.p);
     return x < y + b.n && y < x + a.n;
 }
+__device__ __forceinline__ float tree_qsa_warp_sum_nc(float v) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
 template <bool TAB>
 __global__ void __launch_bounds__(128) tree_intra_block_scores_kernel(
     const float* __restrict__ idx_tail, const float* __restrict__ idx_raw,
@@ -294,10 +302,10 @@ __global__ void __launch_bounds__(128) tree_intra_block_scores_kernel(
 
     __shared__ __align__(16) float values[D];
     __shared__ float partials[32];
-    __shared__ int32_t s_anc[16];
+    __shared__ int32_t s_anc[32];
 
     const uint32_t inc = d_anc_mask[t] | (1u << t);
-    if (d < 16) {
+    if (d < 32) {
         if ((inc >> d) & 1u) {
             const int ord = __popc(inc & ((1u << d) - 1u));
             s_anc[ord] = d;
@@ -320,7 +328,8 @@ __global__ void __launch_bounds__(128) tree_intra_block_scores_kernel(
     }
     const float mean = __fmaf_rn(0.25f, sum, 0.0f);
     // 4-wave (128-thread) RMS reduction, 0-ULP bit-identical to norm_scale (warps 4..7 are 0.0f)
-    float square_sum = warp_sum(mean * mean);
+    const float mean_sq = mean * mean;
+    float square_sum = tree_qsa_warp_sum_nc(mean_sq);
     const int wlane = d & 31;
     if (wlane == 0) partials[d >> 5] = square_sum;
     __syncthreads();
@@ -342,8 +351,7 @@ __global__ void __launch_bounds__(128) tree_intra_block_scores_kernel(
     const float4 k4 = reinterpret_cast<const float4*>(values)[lane];
     const float4 q4 = reinterpret_cast<const float4*>(q_idx + ((size_t) t * 4 + h) * D)[lane];
     float dot = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    dot = tree_qsa_warp_sum_nc(dot);
     if (lane == 0) partials[h] = dot > 0.0f ? dot : 0.0f;
     __syncthreads();
 
@@ -508,15 +516,16 @@ void native_qsa_tree_intra_block_scores(const float* idx_tail, const float* idx_
                                         const int32_t* step_sel, const uint32_t* d_anc_mask, int T,
                                         int64_t max_blocks, const QsaShapes& s, const RopeScaling& scaling,
                                         float* scores, void* stream) {
-    if (T <= 0 || T > 16 || max_blocks <= 0) return;
+    if (T <= 0 || T > 32 || max_blocks <= 0) return;
     if (s.idx_dim != D || s.idx_block != R || s.idx_n_head != 4 || s.n_rot != ROT)
         throw std::invalid_argument("native_qsa_tree_intra_block_scores: unsupported QSA shape");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    // Max completed intra-window blocks across depth <= 15 is ceil((3 + 16) / 4) = 5.
-    const dim3 grid((unsigned) T, 5u, 1u);
+    // Max completed intra-window blocks across depth < T is ceil((3 + T) / 4).
+    const unsigned max_intra_b = (unsigned) ((3 + T + 3) / 4);
+    const dim3 grid((unsigned) T, max_intra_b, 1u);
     if (rt.cos != nullptr) {
         tree_intra_block_scores_kernel<true><<<grid, 128, 0, st>>>(
             idx_tail, idx_raw, gamma, epsilon, q_idx, step_in, step_sel, d_anc_mask, max_blocks,

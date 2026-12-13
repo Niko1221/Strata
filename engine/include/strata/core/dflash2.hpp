@@ -140,6 +140,10 @@ public:
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
     /// Block-only 2nd-block chained draft at anchor position `s` using existing KV ring (0 KV mutation, 0 rollback).
     bool draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    /// Overlap-bridged block-only draft: places `n_prefix` (1..5) known tail tokens of Block 1 into block slots 0..n_prefix-1
+    /// at RoPE `s_start..s_start+n_prefix-1` and MASK in remaining slots, outputting `8 - n_prefix` new drafts.
+    bool draft_block_overlap(int64_t s_start, const int32_t* prefix_toks, int n_prefix,
+                             int32_t* drafts, float* probs, int& n_out, std::string& err);
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.

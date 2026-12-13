@@ -424,12 +424,13 @@ __global__ void __launch_bounds__(32) gdn_tree_dfs_split8_kernel(
     const int32_t* STRATA_PDL_RESTRICT d_dfs_ops = d_dfs_ops_;
 
     const int my_op = (lane < T) ? d_dfs_ops[lane] : 0;
+    const bool wide_ops = ((__shfl_sync(0xffffffffu, my_op, 0) >> 17) & 1) != 0;
     const float inv_sqrt_s = rsqrtf((float) S);
     for (int step = 0; step < T; ++step) {
         const int op = __shfl_sync(0xffffffffu, my_op, step);
-        const int u = op & 15;
-        const int rslot = ((op >> 4) & 15) - 1;
-        const int sslot = ((op >> 8) & 15) - 1;
+        const int u = wide_ops ? (op & 31) : (op & 15);
+        const int rslot = wide_ops ? (((op >> 5) & 15) - 1) : (((op >> 4) & 15) - 1);
+        const int sslot = wide_ops ? (((op >> 9) & 15) - 1) : (((op >> 8) & 15) - 1);
         if (rslot >= 0) {
 #pragma unroll
             for (int r = 0; r < kTreeDfsRPG; ++r) s[r] = s_stack[rslot][r][lane];
@@ -559,9 +560,9 @@ __global__ void __launch_bounds__(256) qsa_tree_remap_sel_ids_kernel(
     const int tid = (int) threadIdx.x;
     const int32_t pos0 = step_in[kStepPos];
     const int32_t width = step_attn[u * kStepCount + kStepWidth];
-    __shared__ int32_t s_anc[16];
+    __shared__ int32_t s_anc[32];
     const uint32_t inc = d_anc_mask[u] | (1u << u);
-    if (tid < 16) {
+    if (tid < 32) {
         if ((inc >> tid) & 1u) {
             const int ord = __popc(inc & ((1u << tid) - 1u));
             s_anc[ord] = tid;
@@ -573,7 +574,7 @@ __global__ void __launch_bounds__(256) qsa_tree_remap_sel_ids_kernel(
         const int32_t c = row[j];
         if (c >= pos0) {
             const int d = c - pos0;
-            if (d < 16) row[j] = pos0 + s_anc[d];
+            if (d < 32) row[j] = pos0 + s_anc[d];
         }
     }
 }
@@ -922,7 +923,7 @@ void df2_select_tree(const float* hp, const float* unary, const int32_t* tok,
 
 void gdn_conv_l2_tree(const float* hist, const float* qkv, const float* w, float* h,
                       int C, int qk_heads, float eps, int T, const int32_t* d_parent, void* stream) {
-    if (T < 1 || T > 16 || (C % S) != 0)
+    if (T < 1 || T > 32 || (C % S) != 0)
         throw std::invalid_argument("gdn_conv_l2_tree: invalid T or C");
     gdn_conv_l2_tree_kernel<<<dim3((unsigned) (C / S), (unsigned) T), S, 0, (cudaStream_t) stream>>>(
         hist, qkv, w, h, C, qk_heads, eps, d_parent);
@@ -935,7 +936,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
                       const uint32_t* d_anc_mask, void* stream, void* xq_q8_1,
                       const int32_t* d_dfs_ops) {
     (void) d_anc_mask;
-    if (T < 1 || T > 16) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 16]");
+    if (T < 1 || T > 32) throw std::invalid_argument("gdn_tree_wy_norm: T out of range [1, 32]");
     if (d_dfs_ops == nullptr) throw std::invalid_argument("gdn_tree_wy_norm: d_dfs_ops required");
     (void) d_parent;
 #if !defined(__HIPCC__)
@@ -959,8 +960,11 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
     if (T <= kTreeMaxT) {
         launch_pdl(gdn_tree_dfs_split8_kernel<2>, dfs_grid, dim3(32), 0, cs,
                    state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
-    } else {
+    } else if (T <= 16) {
         launch_pdl(gdn_tree_dfs_split8_kernel<3>, dfs_grid, dim3(32), 0, cs,
+                   state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
+    } else {
+        launch_pdl(gdn_tree_dfs_split8_kernel<4>, dfs_grid, dim3(32), 0, cs,
                    state, hbuf, C, gate, beta, y, h_k, h_v, T, d_dfs_ops);
     }
     const dim3 norm_grid((unsigned) h_v, (unsigned) T);
@@ -976,7 +980,7 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
 
 void qsa_tree_fill_sel_steps(const int32_t* step_in, int32_t* step_attn,
                              const uint32_t* d_anc_mask, int T, const QsaShapes& s, void* stream) {
-    if (T < 1 || T > 16) throw std::invalid_argument("qsa_tree_fill_sel_steps: T out of range [1, 16]");
+    if (T < 1 || T > 32) throw std::invalid_argument("qsa_tree_fill_sel_steps: T out of range [1, 32]");
     const int32_t w_max = (int32_t) (s.idx_top_k + s.idx_block - 1);
     qsa_tree_fill_sel_steps_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
         step_in, step_attn, d_anc_mask, T, (int32_t) s.idx_block, w_max);
@@ -985,7 +989,7 @@ void qsa_tree_fill_sel_steps(const int32_t* step_in, int32_t* step_attn,
 
 void qsa_tree_remap_sel_ids(int32_t* sel, const int32_t* step_in, const int32_t* step_attn,
                             const uint32_t* d_anc_mask, int T, int64_t cap, void* stream) {
-    if (T < 1 || T > 16) throw std::invalid_argument("qsa_tree_remap_sel_ids: T out of range [1, 16]");
+    if (T < 1 || T > 32) throw std::invalid_argument("qsa_tree_remap_sel_ids: T out of range [1, 32]");
     qsa_tree_remap_sel_ids_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
         sel, step_in, step_attn, d_anc_mask, cap);
     check("qsa_tree_remap_sel_ids");
@@ -993,7 +997,7 @@ void qsa_tree_remap_sel_ids(int32_t* sel, const int32_t* step_in, const int32_t*
 
 void qsa_tree_append_ancestors(int32_t* sel, const int32_t* step_in, int32_t* step_attn,
                                const uint32_t* d_anc_mask, int T, int64_t cap, void* stream) {
-    if (T < 1 || T > 16) throw std::invalid_argument("qsa_tree_append_ancestors: T out of range [1, 16]");
+    if (T < 1 || T > 32) throw std::invalid_argument("qsa_tree_append_ancestors: T out of range [1, 32]");
     qsa_tree_append_ancestors_kernel<<<(unsigned) T, 32, 0, (cudaStream_t) stream>>>(
         sel, step_in, step_attn, d_anc_mask, cap);
     check("qsa_tree_append_ancestors");
