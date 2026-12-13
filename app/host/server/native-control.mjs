@@ -484,6 +484,17 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  else if(next.output_language!=null||next.dense_kv!=null)throw new Error('Only Q38 Dense accepts the dense KV and language settings.');
  copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);return settings(model);}
  function previousEngine(){if(packaged)return !!snapshot.engine?.previous;try{const data=snapshot.installed?.data_dir??snapshot.installed?.data_folder;return [join(repo(),'engine/.previous'),data&&join(data,'engine/.previous')].filter(Boolean).some(existsSync)&&readFileSync(join(repo(),'setup.py'),'utf8').includes('--rollback-engine');}catch{return false;}}
+ // The installer takes a catalog size, while Load and Reset use the run id.
+ // Resolve only a unique exact id. Keep canonical sizes and let Control reject unknown input.
+ function installSelection(args){
+  if(typeof args.model!=='string'||!args.model||args.custom_label)return args;
+  const families=(snapshot.catalog?.families??[]).filter(f=>args.family===undefined||f.family===args.family);
+  if(families.some(f=>f.sizes.some(s=>s.model===args.model)))return args;
+  const matches=families.flatMap(f=>f.sizes.filter(s=>s.id===args.model).map(s=>({family:f.family,size:s})));
+  if(matches.length!==1)return args;
+  const {family,size}=matches[0];
+  return size.custom||size.offered===false||!size.model?args:{...args,family,model:size.model};
+ }
  async function plan(args){await refresh();if(!snapshot.available)throw new Error(snapshot.error);args=await controlDrafter(args);const result=await tool('strata_install',installArgs(args,false));
   /* A chosen drafter that is not on this computer yet is part of the download: its size is listed beside the model's (Control decides; nothing is fetched here). */
   const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(packaged&&!isLing32Family(args.family)&&(!isQwen4Family(args.family)||args.drafting==='dflash2')&&typeof choice==='string'&&typeof control.draftingPlan==='function'){try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null,...(unloadsRunning(args)?{unloading:true}:{})});if(d.needed||d.mtp_needed)return {...result,drafting:{needed:true,drafter:d.needed?'dflash2':'mtp',gb:d.needed?d.gb:d.mtp_gb,line:d.line,...(d.needed&&d.tuned===true?{tuned:true}:{})}};}catch{/* the model plan still stands */}}
@@ -492,6 +503,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
     served, so a card where Auto means the MTP (a 12 GB CUDA card streaming IQ3_S, an RX 9070) was set up without the MTP layer and its first load ran undrafted (QAGUI 0213).
     No plan (an older Control, an error): the old rule (installArgs). A drafter named by the caller (the MTP layer fetch) is kept. */
  async function controlDrafter(args){
+  args=installSelection(args);
   if(!packaged||args.drafter!==undefined||typeof control.draftingPlan!=='function'||isLing32Family(args.family)||isQwen4Family(args.family)||(args.family==='hy4-flash'&&isHy4GgufModel(args.model)))return args;   /* a Hy4-Flash GGUF has no DFlash 2 or Qwen draft pack to plan */
   const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(typeof choice!=='string')return args;
   try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);
@@ -577,8 +589,11 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
      const finalResult=engineStep?job.result:result;
      if(note)return {...finalResult,summary:note};
      /* A context the person picked is kept with a marker (ui_context_chosen), so only an old saved 32K, which has no marker, is read as the old default. */
-     if(args.contextChosen===true){try{const id=customId??((result.install.family??args.family??'qwen')==='qwen'?String(args.model).toLowerCase():`${args.family}-${String(args.model).toLowerCase()}`);rememberSetting(record(id).path,'ui_context_chosen',true);}catch{/* the install itself is done */}}
-     if(args.loadAfter){const model=customId??((result.install.family??args.family??'qwen')==='qwen'?String(args.model).toLowerCase():`${args.family}-${String(args.model).toLowerCase()}`);const gpusArr=Array.isArray(args.gpus)?args.gpus:typeof args.gpus==='string'?args.gpus.split(',').map(Number).filter(Number.isInteger):args.gpu!==undefined&&Number.isInteger(Number(args.gpu))?[Number(args.gpu)]:undefined;return loadEngine(job,{model,firstLoad:true,multiple:!!args.multiple,resourceProfile:args.resourceProfile,vision:args.loadVision,...(args.visionUnavailable===true?{visionUnavailable:true}:{}),...(args.gpuRoles!==undefined?{gpuRoles:args.gpuRoles}:gpusArr?.length?{gpus:gpusArr}:{}),...(typeof args.drafting==='string'||(isLing32Family(args.family)&&LING32_SKIP_CHOICES.includes(args.ling_skip))?{values:{...(typeof args.drafting==='string'?{drafting:args.drafting}:{}),...(isLing32Family(args.family)&&LING32_SKIP_CHOICES.includes(args.ling_skip)?{ling_skip:args.ling_skip}:{})}}:{})});}
+     const family=result.install.family??args.family??'qwen';
+     const size=snapshot.catalog?.families?.find(f=>f.family===family)?.sizes.find(s=>s.model===args.model);
+     const model=customId??size?.id??(family==='qwen'?String(args.model).toLowerCase():`${family}-${String(args.model).toLowerCase()}`);
+     if(args.contextChosen===true){try{rememberSetting(record(model).path,'ui_context_chosen',true);}catch{/* the install itself is done */}}
+     if(args.loadAfter){const gpusArr=Array.isArray(args.gpus)?args.gpus:typeof args.gpus==='string'?args.gpus.split(',').map(Number).filter(Number.isInteger):args.gpu!==undefined&&Number.isInteger(Number(args.gpu))?[Number(args.gpu)]:undefined;return loadEngine(job,{model,firstLoad:true,multiple:!!args.multiple,resourceProfile:args.resourceProfile,vision:args.loadVision,...(args.visionUnavailable===true?{visionUnavailable:true}:{}),...(args.gpuRoles!==undefined?{gpuRoles:args.gpuRoles}:gpusArr?.length?{gpus:gpusArr}:{}),...(typeof args.drafting==='string'||(isLing32Family(args.family)&&LING32_SKIP_CHOICES.includes(args.ling_skip))?{values:{...(typeof args.drafting==='string'?{drafting:args.drafting}:{}),...(isLing32Family(args.family)&&LING32_SKIP_CHOICES.includes(args.ling_skip)?{ling_skip:args.ling_skip}:{})}}:{})});}
      return finalResult;
     }
    }
