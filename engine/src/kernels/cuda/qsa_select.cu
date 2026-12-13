@@ -6280,38 +6280,19 @@ bool qsa_block_scores_photon(const float* pooled, const float* dead, const float
                                          base, L.off_ub2, base + L.off_ub2, L.total - L.off_ub2, stream, active_blocks);
 }
 
-bool qsa_block_scores_photon_auto(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
-                                  int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
-                                  void* stream) {
-    if (!qsa_photon_on() || nq <= 0 || max_blocks < 256) return false;
+bool qsa_block_scores_photon_auto(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
+                                  const QsaShapes&, float*, void*) { return false; }
+
+bool qsa_block_scores_photon_steps(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                                   int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
+                                   void* scratch_ptr, uint64_t scratch_bytes, void* stream) {
+    if (!qsa_photon_on() || nq <= 0 || max_blocks <= 2048 || cap <= 0 ||
+        s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
+        !pooled || !dead || !q_idx || !steps || !scores || !scratch_ptr) return false;
+    const int64_t nq_cap = nq;
     const cudaStream_t st = (cudaStream_t) stream;
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(st, &cap_status) != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    struct DevBuf { void* ptr = nullptr; uint64_t bytes = 0; };
-    static std::mutex bufs_mu;
-    static DevBuf bufs[16];
-    void* scratch_ptr = nullptr;
-    uint64_t scratch_bytes = 0;
-    const int64_t nq_cap = std::max<int64_t>(nq, 16);
-    const uint64_t need = qsa_photon_scratch_bytes(nq_cap, max_blocks);
-    {
-        std::lock_guard<std::mutex> lk(bufs_mu);
-        DevBuf& db = bufs[dev];
-        if (db.bytes < need || db.ptr == nullptr) {
-            if (db.ptr != nullptr) cudaFree(db.ptr);
-            db.ptr = nullptr;
-            db.bytes = 0;
-            if (cudaMalloc(&db.ptr, (size_t) need) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-            db.bytes = need;
-        }
-        scratch_ptr = db.ptr;
-        scratch_bytes = db.bytes;
-    }
+    if (max_blocks <= ((cap + R - 1) / R) * 4 ||
+        scratch_bytes < qsa_photon_scratch_bytes(nq_cap, max_blocks)) return false;
     const PhotonLayout L = photon_layout(nq_cap, max_blocks);
     uint8_t* base = static_cast<uint8_t*>(scratch_ptr);
     float* c1 = reinterpret_cast<float*>(base + L.off_c1);
@@ -6339,6 +6320,8 @@ bool qsa_block_scores_photon(const float*, const float*, const float*, const int
 bool qsa_block_scores_photon_state(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
                                    int64_t, const QsaShapes&, float*, const void*, uint64_t, void*, uint64_t, void*,
                                    int64_t) { return false; }
+bool qsa_block_scores_photon_steps(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
+                                   const QsaShapes&, float*, void*, uint64_t, void*) { return false; }
 bool qsa_block_scores_photon_auto(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
                                   const QsaShapes&, float*, void*) { return false; }
 #endif  // !__HIPCC__

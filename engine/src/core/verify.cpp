@@ -1434,6 +1434,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
         scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        // Part of the verifier's normal allocation, including its sizing pass.
+        // No allocator, host reads or cross-session state during CUDA capture.
+        photon_bytes_ = strata::kernels::qsa_photon_on() && max_blocks_ > 2048
+            ? strata::kernels::qsa_photon_scratch_bytes(T, max_blocks_) : 0;
+        photon_scratch_ = photon_bytes_ ? b.take<uint8_t>(photon_bytes_) : nullptr;
+#endif
         if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
             topk_scratch_ = b.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
@@ -2955,9 +2962,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                         return;
                     }
-                    if (!qsa_block_scores_photon_auto(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
-                                                      step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                                                      scores_ + (size_t) tb * max_blocks_, ns)) {
+                    bool photon = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    // A split, tree or batched window can have independent step orders.
+                    if (photon_scratch_ && G == 1 && !tree_rec_ && !batch_rec_) {
+                        photon = qsa_block_scores_photon_steps(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                            step_ + tb * kStepCount, n, max_blocks_, cap_, s, scores_ + (size_t) tb * max_blocks_,
+                            photon_scratch_, photon_bytes_, ns);
+                        if (photon) {
+                            static const bool logged = [] {
+                                std::fprintf(stderr, "strata verify: QSA selection path: PHOTON KV (verifier scratch)\n");
+                                return true;
+                            }();
+                            (void) logged;
+                        }
+                    }
+#endif
+                    if (!photon) {
                         qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
                                          s, scores_ + (size_t) tb * max_blocks_, ns);
                     }

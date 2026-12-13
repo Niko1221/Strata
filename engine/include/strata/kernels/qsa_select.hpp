@@ -171,6 +171,11 @@ bool qsa_block_scores_photon_state(const float* pooled, const float* dead, const
                                    int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap, const QsaShapes& s,
                                    float* scores, const void* state_buf, uint64_t state_bytes,
                                    void* work_buf, uint64_t work_bytes, void* stream, int64_t active_blocks = -1);
+/// One monotonically increasing decode window. Rebuild coarse groups from device
+/// steps on each replay. The verifier owns scratch until all its graphs retire.
+bool qsa_block_scores_photon_steps(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                                   int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
+                                   void* scratch, uint64_t scratch_bytes, void* stream);
 /// Compatibility entry point: returns false so the caller uses its baseline.
 /// The former device-global scratch allocation was unsafe across streams. Use
 /// qsa_block_scores_photon_state with independently owned buffers for pruning.
