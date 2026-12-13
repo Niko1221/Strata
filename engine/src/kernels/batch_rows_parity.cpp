@@ -50,12 +50,12 @@ void report(const char* what, bool same) {
 }
 
 // ---- 1. the block scores ----
-void scores_case(int rows) {
+void scores_case(int rows, int split = 0) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t max_blocks = 4096;   // 16 distinct positions through 15655 at four cells per block
     std::mt19937 rng(11 + rows);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<const float*> pooled(rows), dead(rows);
+    std::vector<float*> pooled(rows), dead(rows);
     std::vector<float> q((size_t) rows * s.idx_n_head * s.idx_dim);
     for (auto& x : q) x = nd(rng);
     std::vector<int32_t> steps((size_t) rows * k::kStepCount);
@@ -71,23 +71,24 @@ void scores_case(int rows) {
         steps[(size_t) r * k::kStepCount + k::kStepNBid] = (int32_t) ((pos + 1) / s.idx_block);
         steps[(size_t) r * k::kStepCount + k::kStepWidth] = (int32_t) k::qsa_selection_width(pos + 1, s);
     }
-    const float* d_q = up(q);
-    const int32_t* d_steps = up(steps);
+    float* d_q = up(q);
+    int32_t* d_steps = up(steps);
     float *d_rows = nullptr, *d_ref = nullptr;
     const size_t n = (size_t) rows * max_blocks;
     ck(cudaMalloc(&d_rows, n * 4), "malloc");
     ck(cudaMalloc(&d_ref, n * 4), "malloc");
     ck(cudaMemset(d_rows, 0, n * 4), "memset");
     ck(cudaMemset(d_ref, 0, n * 4), "memset");
-    k::qsa_block_scores_window(0, rows, [&](int r) { return k::QsaScoreKeys{pooled[r], dead[r]}; },
-                               d_q, d_steps, max_blocks, s, d_rows, nullptr);
+    auto keys = [&](int r) { return k::QsaScoreKeys{pooled[r], dead[r]}; };
+    if (split) k::qsa_block_scores_window(0, split, keys, d_q, d_steps, max_blocks, s, d_rows, nullptr);
+    k::qsa_block_scores_window(split, rows, keys, d_q, d_steps, max_blocks, s, d_rows, nullptr);
     for (int r = 0; r < rows; ++r)
         k::qsa_block_scores(pooled[r], dead[r], d_q + (size_t) r * s.idx_n_head * s.idx_dim, d_steps + (size_t) r * k::kStepCount, 1,
                             max_blocks, s, d_ref + (size_t) r * max_blocks, nullptr);
     ck(cudaDeviceSynchronize(), "sync");
     const std::vector<float> a = down(d_rows, n), b = down(d_ref, n);
     char name[96];
-    std::snprintf(name, sizeof name, "qsa_block_scores_rows, %d rows (own keys each)", rows);
+    std::snprintf(name, sizeof name, "qsa_block_scores_rows, %d rows (own keys each, split %d)", rows, split);
     report(name, std::memcmp(a.data(), b.data(), n * 4) == 0);
     // the window selects with one top-k launch over all rows (row-independent) where the per-row path ran one per row
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
@@ -109,6 +110,16 @@ void scores_case(int rows) {
     }
     std::snprintf(name, sizeof name, "qsa_block_topk over %d rows == one call per row", rows);
     report(name, tsame);
+    for (int r = 0; r < rows; ++r) {
+        ck(cudaFree(pooled[r]), "free pooled");
+        ck(cudaFree(dead[r]), "free dead");
+    }
+    ck(cudaFree(d_q), "free queries");
+    ck(cudaFree(d_steps), "free steps");
+    ck(cudaFree(d_rows), "free scores");
+    ck(cudaFree(d_ref), "free reference scores");
+    ck(cudaFree(i_rows), "free ids");
+    ck(cudaFree(i_ref), "free reference ids");
 }
 
 // ---- 2. the decode attention ----
@@ -472,7 +483,9 @@ int main(int argc, char** argv) {
     (void) argc; (void) argv;
 #endif
     std::printf("batch rows parity (#2234 kernels against the per-row launches)\n");
-    for (int r : {1, 2, 4, 8, 9, 16}) scores_case(r);
+    for (int r : {1, 2, 4, 8}) scores_case(r);
+    for (int r = 9; r <= 16; ++r) scores_case(r);
+    scores_case(16, 3);   // the second window starts at a nonzero row and needs two launches
     for (int r : {1, 3, 8}) {
         attn_case(r, true);
         attn_case(r, false);
