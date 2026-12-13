@@ -1342,7 +1342,8 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-bool load(const std::string &path, Model &m, std::string &err, bool want_mtp) {
+bool load(const std::string &path, Model &m, std::string &err, bool want_mtp,
+          int64_t first_layer = 0, int64_t last_layer = -1) {
     dpct::device_ext &dev_ct1 = dpct::get_current_device();
     sycl::queue &q_ct1 = dev_ct1.in_order_queue();
     const auto t0 = Clock::now();
@@ -1353,9 +1354,16 @@ bool load(const std::string &path, Model &m, std::string &err, bool want_mtp) {
         err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) files only";
         return false;
     }
-    size_t checked = 0;
-    if (!strata::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
     const auto& g = m.g;
+    const int64_t first_l = std::max<int64_t>(0, std::min<int64_t>(first_layer, g.n_layers));
+    const int64_t last_l = last_layer < 0 ? g.n_layers
+                                          : std::max<int64_t>(first_l, std::min<int64_t>(last_layer, g.n_layers));
+    size_t checked = 0;
+    // A partial load (layer split) has no complete layout to check: the tensors it does read are still checked by
+    // the find() calls below.
+    if (first_l == 0 && last_l == g.n_layers) {
+        if (!strata::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
+    }
     if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
         return false;
@@ -1415,14 +1423,13 @@ bool load(const std::string &path, Model &m, std::string &err, bool want_mtp) {
         return w;
     };
     auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
-    m.layers.resize((size_t) g.n_layers);
-    // the MTP block whenever the file has one, with or without drafts (--mtp): the VRAM it takes is then the same
-    // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
-    (void) want_mtp;
-    m.has_mtp = g.n_mtp_layers > 0;
-    for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
-        const bool is_mtp = l == g.n_layers;
-        Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
+    m.layers.resize((size_t) (last_l - first_l));
+    // The MTP block belongs to the last half of a split; the first half never loads it.  A single-engine load
+    // passes want_mtp=true to keep the old behaviour (the block is loaded even with --mtp 0).
+    m.has_mtp = (last_l == g.n_layers) && g.n_mtp_layers > 0 && want_mtp;
+    for (int64_t l = first_l; l < last_l + (m.has_mtp ? 1 : 0); ++l) {
+        const bool is_mtp = m.has_mtp && l == g.n_layers;
+        Layer& y = is_mtp ? m.mtp : m.layers[(size_t) (l - first_l)];
         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
         y.attn_norm = f32(L(l, "attn_norm.weight"));
         y.post_norm = f32(L(l, "post_attention_norm.weight"));
@@ -1621,6 +1628,11 @@ struct Engine {
     sycl::half *x16 = nullptr;
     bool use_graph = true;
     int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only)
+    // --split: the two halves in one process.  The first half embeds and runs its layers, then hands hmain (normed
+    // with the second half's first-layer attn_norm) to the second half; the second half starts from that hidden and
+    // runs its layers + head.
+    bool pipe_in = false, pipe_first = false, pipe_in_raw = false, pipe_first_raw = false;
+    const float* pipe_out_norm = nullptr;
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
@@ -3865,6 +3877,7 @@ work-group size if needed.
                 if (lhy(l)) seq.push_back((int) l);
             stream_begin(seq);
         }
+        if (!pipe_in && !pipe_in_raw) {
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
             if (map_on)((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
                 auto x_ct0 = x;
@@ -3904,12 +3917,82 @@ work-group size if needed.
                             .get());
                 });
         }); // later layers: from k_moe_out
+        }
+        if (pipe_in_raw) {
+            ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
+                sycl::local_accessor<float, 1> sh_acc_ct1(sycl::range<1>(256), cgh);
+                const float *x_ct0 = x;
+                auto wn_ct1 = m->layers[0].attn_norm;
+                auto h_ct2 = h;
+                auto eps_ct4 = m->eps;
+                cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, T) * sycl::range<3>(1, 1, kThreads),
+                                                   sycl::range<3>(1, 1, kThreads)),
+                                 [=](sycl::nd_item<3> item_ct1) {
+                                     k_rms(x_ct0, wn_ct1, h_ct2, N, eps_ct4,
+                                           sh_acc_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
+                                 });
+            });
+        }
         for (size_t l = 0; l < m->layers.size(); ++l) {
             const bool last = l + 1 == m->layers.size();
-            layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, last ? m->out_norm : m->layers[l + 1].attn_norm,
-                  last ? hmain : h);
+            const float* wn = last ? m->out_norm : m->layers[l + 1].attn_norm;
+            if (last && pipe_first) wn = pipe_first_raw ? nullptr : pipe_out_norm;
+            layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, wn, last ? hmain : h);
         }
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+    }
+    /// --split first half: embed ids, run these layers, and hand the normed hidden state to the second half.
+    void forward_pipe_first(int T, int64_t p0, const int32_t* host_ids, float* host_hidden) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        int32_t pp = (int32_t) p0;
+        st->memcpy(tok, host_ids, (size_t) T * 4).wait_and_throw();
+        st->memcpy(pos0, &pp, 4).wait_and_throw();
+        pipe_in = false;
+        pipe_first = true;
+        forward(T, p0, 0, false, false);
+        st->memcpy(host_hidden, hmain, (size_t) T * N * 4).wait_and_throw();
+        pipe_first = false;
+    }
+    /// --split second half: take the first half's hidden state and run these layers + head.
+    void forward_pipe_last(int T, int64_t p0, const float* host_hidden, int heads) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        int32_t pp = (int32_t) p0;
+        st->memcpy(pos0, &pp, 4).wait_and_throw();
+        st->memcpy(h, host_hidden, (size_t) T * N * 4).wait_and_throw();
+        pipe_in = true;
+        forward(T, p0, heads, false, false);
+        pipe_in = false;
+    }
+    /// Raw-residual variant: the first half leaves x = residual after its last layer (wn=nullptr), the second half
+    /// applies its own first-layer attn_norm.  Mathematically the same handoff as the normed pair above, without a
+    /// boundary tensor copy.
+    void forward_pipe_first_raw(int T, int64_t p0, const int32_t* host_ids, float* host_hidden) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        int32_t pp = (int32_t) p0;
+        st->memcpy(tok, host_ids, (size_t) T * 4).wait_and_throw();
+        st->memcpy(pos0, &pp, 4).wait_and_throw();
+        pipe_in = false;
+        pipe_in_raw = false;
+        pipe_first = true;
+        pipe_first_raw = true;
+        forward(T, p0, 0, false, false);
+        st->memcpy(host_hidden, x, (size_t) T * N * 4).wait_and_throw();
+        pipe_first = false;
+        pipe_first_raw = false;
+    }
+    void forward_pipe_last_raw(int T, int64_t p0, const float* host_hidden, int heads) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        int32_t pp = (int32_t) p0;
+        st->memcpy(pos0, &pp, 4).wait_and_throw();
+        st->memcpy(x, host_hidden, (size_t) T * N * 4).wait_and_throw();
+        pipe_in = false;
+        pipe_in_raw = true;
+        forward(T, p0, heads, false, false);
+        pipe_in_raw = false;
     }
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
@@ -6259,7 +6342,7 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
 std::vector<int32_t> parse_ids(const char* s) {
     std::vector<int32_t> v;
     while (*s) {
-        while (*s == ',' || *s == ' ') ++s;
+        while (*s == ',' || *s == ' ' || *s == '\n' || *s == '\r' || *s == '\t') ++s;
         if (!*s) break;
         char* e = nullptr;
         const long x = std::strtol(s, &e, 10);
@@ -6964,15 +7047,111 @@ int serve(Engine& E) {
     return sv.run();
 }
 
+/// True layer split (prototype): layer 0 .. split-1 on device 0, split .. n-1 on device 1.  The first half embeds
+/// the prompt/next token, runs its layers and hands the normed hidden state to the second half; the second half
+/// runs its layers and the head.  One process, two Models/Engines, one queue per device.
+int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const std::string& tokens, int n_gen) {
+    auto ids = parse_ids(tokens.c_str());
+    if (ids.empty()) {
+        std::fprintf(stderr, "strata-q36: --split needs --tokens IDS\n");
+        return 2;
+    }
+    std::string err;
+    dpct::select_device(0);
+    Model m0;
+    if (!load(path, m0, err, false, 0, split)) {
+        std::fprintf(stderr, "strata-q36: first half: %s\n", err.c_str());
+        return 1;
+    }
+    Engine E0;
+    const int C = chunk > 0 ? std::min(chunk, 4096) : 4096;
+    E0.init(m0, ctx, C, 1, false);
+    if (!place_experts(m0, E0, -1.0, 8, 128, 0, err)) {
+        std::fprintf(stderr, "strata-q36: first half: %s\n", err.c_str());
+        return 1;
+    }
+    dpct::select_device(1);
+    Model m1;
+    if (!load(path, m1, err, false, split, m0.g.n_layers)) {
+        std::fprintf(stderr, "strata-q36: second half: %s\n", err.c_str());
+        return 1;
+    }
+    Engine E1;
+    E1.init(m1, ctx, C, 1, false);
+    if (!place_experts(m1, E1, -1.0, 8, 128, 0, err)) {
+        std::fprintf(stderr, "strata-q36: second half: %s\n", err.c_str());
+        return 1;
+    }
+    const int N = (int) m0.g.n_embd;
+    // The first half's last layer must leave the hidden state normed for the second half's first layer.  The norm
+    // lives on device 1; copy its N floats to device 0 once.
+    std::vector<float> hn((size_t) N);
+    E1.st->memcpy(hn.data(), m1.layers[0].attn_norm, (size_t) N * 4).wait_and_throw();
+    float* pn = (float*) checked_device_alloc((size_t) N * 4, *E0.st);
+    E0.st->memcpy(pn, hn.data(), (size_t) N * 4).wait_and_throw();
+    E0.pipe_out_norm = pn;
+
+    const int T = (int) ids.size();
+    std::vector<float> hidden((size_t) C * N);
+    auto dur = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    double h0_ms = 0, h1_ms = 0;
+    std::vector<int32_t> gen;
+    auto t0 = Clock::now();
+    for (int off = 0; off < T; off += C) {
+        const int n = std::min(C, T - off);
+        dpct::select_device(0);
+        auto a = Clock::now();
+        E0.forward_pipe_first_raw(n, off, ids.data() + off, hidden.data());
+        auto b = Clock::now();
+        dpct::select_device(1);
+        E1.forward_pipe_last_raw(n, off, hidden.data(), off + n == T ? 1 : 0);
+        auto c = Clock::now();
+        h0_ms += dur(a, b);
+        h1_ms += dur(b, c);
+    }
+    int32_t x = 0;
+    E1.st->memcpy(&x, E1.pick, 4).wait_and_throw();
+    gen.push_back(x);
+    const double prefill_ms = ms_since(t0);
+
+    std::vector<float> hd((size_t) N);
+    auto t1 = Clock::now();
+    for (int i = 0; i < n_gen; ++i) {
+        const int64_t p = (int64_t) T + i;
+        dpct::select_device(0);
+        auto a = Clock::now();
+        E0.forward_pipe_first_raw(1, p, &x, hd.data());
+        auto b = Clock::now();
+        dpct::select_device(1);
+        E1.forward_pipe_last_raw(1, p, hd.data(), 1);
+        auto c = Clock::now();
+        h0_ms += dur(a, b);
+        h1_ms += dur(b, c);
+        E1.st->memcpy(&x, E1.pick, 4).wait_and_throw();
+        gen.push_back(x);
+    }
+    const double dec_ms = ms_since(t1);
+    std::fprintf(stderr, "strata-q36 PIPE: split %d/%lld, prompt %d, prefill %.1f ms, decode %d in %.1f ms = %.2f tok/s; "
+                 "half0 %.1f ms/token, half1 %.1f ms/token\n",
+                 split, (long long) m0.g.n_layers, T, prefill_ms, n_gen, dec_ms,
+                 dec_ms > 0 ? (double) n_gen * 1000.0 / dec_ms : 0.0,
+                 (double) h0_ms / std::max(1, n_gen), (double) h1_ms / std::max(1, n_gen));
+    std::fprintf(stderr, "strata-q36 PIPE gen:");
+    for (size_t i = 0; i < gen.size() && i < 24; ++i) std::fprintf(stderr, " %d", gen[i]);
+    std::fprintf(stderr, "\n");
+    return 0;
+}
+
 }  // namespace
 
 int strata::qwen35::run(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, emb_file;
+    std::string model, tokens, tokens_file, force, dump_full, emb_file;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     int peer_device = -1, peer_slots = 0, peer_reserve = 600;
+    int split_at = 0;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -6991,6 +7170,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--max-context" || a == "--ctx") ctx = std::atoi(next().c_str());
         else if (a == "--chunk" || a == "--prefill") { const std::string v = next(); chunk = v == "auto" ? 0 : std::atoi(v.c_str()); }
         else if (a == "--tokens") tokens = next();
+        else if (a == "--tokens-file") tokens_file = next();
         else if (a == "--n") n_gen = std::atoi(next().c_str());
         else if (a == "--force") force = next();
         else if (a == "--emb") emb_file = next();   // --tokens with pictures: a strata-vision file (the ids carry <|image_pad|> runs)
@@ -7014,6 +7194,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--peer-device") peer_device = std::atoi(next().c_str());   // the second card's expert tier
         else if (a == "--peer-slots") peer_slots = std::atoi(next().c_str());     // 0: as many as fit
         else if (a == "--peer-reserve-mib") peer_reserve = std::atoi(next().c_str());
+        else if (a == "--split") split_at = std::atoi(next().c_str());   // true layer split: first half / second half
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
@@ -7033,6 +7214,20 @@ int strata::qwen35::run(int argc, char** argv) {
         }
     }
     if (model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    if (!tokens_file.empty()) {
+        std::FILE* f = std::fopen(tokens_file.c_str(), "rb");
+        if (!f) { std::fprintf(stderr, "strata-q36: --tokens-file %s: cannot open\n", tokens_file.c_str()); return 2; }
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::rewind(f);
+        tokens.resize((size_t) std::max(0L, n));
+        if (n > 0 && std::fread(tokens.data(), 1, (size_t) n, f) != (size_t) n) {
+            std::fclose(f);
+            std::fprintf(stderr, "strata-q36: --tokens-file %s: short read\n", tokens_file.c_str());
+            return 2;
+        }
+        std::fclose(f);
+    }
 #if !defined(_WIN32)
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);   // every kernel loaded with the context, not in the first prompt
     setenv("STRATA_Q8_PACKED", "1", 0);   // the packed Q8_0 decode copy unless STRATA_Q8_PACKED is set otherwise
@@ -7044,10 +7239,12 @@ int strata::qwen35::run(int argc, char** argv) {
 #endif
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
+    if (split_at > 0)
+        return pipeline_bench(model, split_at, ctx, chunk ? chunk : 512, tokens, n_gen);
     Model m;
     std::string err;
     try {
-        if (!load(model, m, err, mtp_d > 0)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
+        if (!load(model, m, err, true)) { std::fprintf(stderr, "strata-q36: %s\n", err.c_str()); return 1; }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
