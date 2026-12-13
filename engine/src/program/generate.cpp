@@ -137,6 +137,7 @@
 #include "strata/program/batch_read.hpp"
 #include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/core/green_ctx.hpp"
+#include "strata/program/cuda_stack.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -5948,10 +5949,9 @@ int main(int argc, char** argv) {
     // Opt-in STRATA_CUDA_STACK_BYTES=<N>: lower the per-thread CUDA ABI call stack limit once at context
     // initialization (before streams, graphs, and VRAM sizing) to reclaim per-SM stack VRAM on high-SM GPUs.
     if (const char* stk_env = std::getenv("STRATA_CUDA_STACK_BYTES"); stk_env != nullptr && stk_env[0] != '\0') {
-        char* endp = nullptr;
-        const unsigned long long req = std::strtoull(stk_env, &endp, 10);
-        if (endp == stk_env || *endp != '\0') {
-            std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%s is not an integer; ignored\n", stk_env);
+        unsigned long long req = 0;
+        if (!strata::program::parse_cuda_stack_bytes(stk_env, req)) {
+            std::fprintf(stderr, "strata generate: STRATA_CUDA_STACK_BYTES=%s is not an unsigned decimal integer; ignored\n", stk_env);
         } else if (req > 0) {
             constexpr unsigned long long kMinStack = 64;
             constexpr unsigned long long kMaxStack = 65536;
