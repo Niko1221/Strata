@@ -30,6 +30,7 @@ class FakeStrata(ThreadingHTTPServer):
     def __init__(self, ctx=32768, fail_after=None):
         super().__init__(("127.0.0.1", 0), Handler)
         self.ctx, self.prev, self.requests, self.fail_after = ctx, "", 0, fail_after
+        self.fail_on = set()
         self.lock = threading.Lock()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -84,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 common += 1
             s.prev = text
-        if s.fail_after is not None and n > s.fail_after:
+        if (s.fail_after is not None and n > s.fail_after) or n in s.fail_on:
             self.send_json({"error": "boom"}, 500)
             return
         prompt = max(1, len(text) // 4)
@@ -159,11 +160,23 @@ class SuiteTests(unittest.TestCase):
         self.assertTrue(out["agent"]["sessions"])
 
     def test_failures_are_reported_not_hidden(self):
-        self.srv.fail_after = 3                  # warm-up and calibration succeed, then every request fails
+        self.srv.fail_after = 3                  # warm-up chat and two calibration requests succeed, then every request fails
         out = self.suite(runs=1).run()
         self.assertTrue(out["failures"])
         self.assertTrue(all("HTTP 500" in f["error"] for f in out["failures"]))
         self.assertIsNone(out["chat"]["decode_tps"])
+
+    def test_warm_up_failures_are_reported_without_hiding_measured_runs(self):
+        self.srv.fail_on = {1, 4}                # only warm-up chat and warm-up 1K fail
+        out = self.suite(runs=1).run()
+        self.assertEqual([f["where"] for f in out["failures"]], ["warm-up chat", "warm-up 1K prompt"])
+        self.assertTrue(all("HTTP 500" in f["error"] for f in out["failures"]))
+        self.assertEqual(out["chat"]["decode_tps"]["median"], 60.0)
+        self.assertEqual(out["chat"]["decode_tps"]["n"], 3)
+        self.assertEqual(set(out["prompts"]), {"4K", "16K"})
+        for v in out["prompts"].values():
+            self.assertEqual(v["prompt_tps"]["n"], 1)
+            self.assertGreater(v["prompt_tps"]["median"], 0)
 
 
 class RedactionTests(unittest.TestCase):
