@@ -447,7 +447,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #if defined(STRATA_USE_HIP)
         // HIP: with the int8 dense GEMM on, the trunk projections of prompt batches (N >= 16) take the register-direct int8 WMMA kernel (q4_moe_i8_direct.inc) instead of Ling's fp16 GEMM;
         // STRATA_Q4_PF_I8_TRUNK=0 keeps them on Ling's (the shared expert still uses the int8 GEMM)
-        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && env_int("STRATA_Q4_PF_I8_TRUNK", 1) != 0) gpu::g_dense_tc_min_n = 16;
+        if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && env_int("STRATA_Q4_PF_I8_TRUNK", 1) != 0) gpu::g_dense_tc_min_n = r9700::enabled(opt.device) ? 24 : 16;
 #endif
         if (gpu::rdna23_rdna2_pf_on(opt.device) && !gpu::rdna23_exact_enabled() && gpu::g_dense_tc_min_n == 0) gpu::g_dense_tc_min_n = 16;
     }
@@ -461,11 +461,6 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if ((pd && pd[0] == '1' && ccmaj >= 9) || (!pd && bw::pdl_on(opt.device) && ccmaj >= 9)) strata::ling32::gpu::g_pdl_on = true;
     }
     gpu::bw_prefill_warmup(opt.device);
-    if (r9700::win_tc_on(opt.device)) {
-        if (!gpu::r9700_verify_init(opt.device)) {
-            std::fprintf(stderr, "r9700 verify: init failed, falling back to stock verify kernels\n");
-        }
-    }
     if (bw::win_tc_on(opt.device)) {
         if (!gpu::bw_verify_init(opt.device)) {
             std::fprintf(stderr, "q4lite bw: verify TC workspace unavailable\n");
@@ -473,12 +468,17 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     }
 #endif
 #if defined(STRATA_USE_HIP)
+    if (r9700::win_tc_on(opt.device)) {
+        if (!gpu::r9700_verify_init(opt.device)) {
+            std::fprintf(stderr, "r9700 verify: init failed, falling back to stock verify kernels\n");
+        }
+    }
     {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
         // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.
         cudaDeviceProp dp{};
         if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0)) {
             const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
-            ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
+            ling32::gpu::g_tc_min_n = e ? std::atoi(e) : (r9700::enabled(opt.device) ? 24 : 16);
             ling32::gpu::g_tc_mode = 2;
             if (std::strncmp(dp.gcnArchName, "gfx12", 5) == 0) {
                 if (ling32::gpu::g_w2_nt == 0) ling32::gpu::g_w2_nt = 4;
@@ -1673,7 +1673,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                                                      I.xr, I.gu, I.act, I.ye, opt.device, st, dn_mask);
             }
 #else
-            if (!spec_off_done && I.win_mode && m_->experts_host == 0 && N >= r9700::win_tc_min_n(opt.device) && N <= 16 && r9700::win_tc_on(opt.device)) {
+            if (!spec_off_done && I.win_mode && !m_->stager && N >= r9700::moe_tc_min_n(opt.device) && N <= 16 && r9700::win_tc_on(opt.device)) {
                 unsigned gu_mask = (il < 64) ? I.layer_gu_mask[il] : 0u;
                 unsigned dn_mask = (il < 64) ? I.layer_dn_mask[il] : 0u;
                 if (gu_mask == 0u) {
@@ -1690,6 +1690,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : ((I.win_mode && (N <= 16 || bw::exact_mode(opt.device))) ? 0 : opt.moe_tc_min_n);
                 static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 4);   // STRATA_HALO_Q4: verify windows take the grouped kernel from this many rows
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
+                else if (r9700::enabled(opt.device) && I.win_mode && r9700::win_grp_min_n(opt.device) > 0) eff_grp_min = r9700::win_grp_min_n(opt.device);
                 moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, xr_q8_ready);
             }
 #if !defined(STRATA_USE_HIP)

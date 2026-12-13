@@ -842,8 +842,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
 }
 #endif  // STRATA_ATTN_PRE75_BUILT
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-// gfx1201 Wave32 16x16x16 FP16->FP32 WMMA QSA decode attention chunk kernel (4 waves = 128 threads, ~56 VGPRs, 0 spills).
-// Computes exact selected-cell Q@K^T (FP16->FP32 WMMA), exact FP32 softmax, and P@V (FP16->FP32 WMMA).
+// gfx1201 Wave32 16x16x16 FP16->FP32 WMMA QSA decode attention chunk kernel (4 waves = 128 threads, 23 KB LDS, 0 spills).
+// 100% coalesced 32-lane-per-cell K & V staging + 4-wave K-parallel Q@K^T WMMA + transposed uint4 P@V WMMA.
 template <int KV_MODE>
 __global__ void __launch_bounds__(128) attn_chunk_wmma_r97_kernel(
     const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
@@ -863,35 +863,52 @@ __global__ void __launch_bounds__(128) attn_chunk_wmma_r97_kernel(
 
     const int n_ids = __ldg(step + kStepWidth);
     const int chunk = (int) blockIdx.x;
-    const int kvh   = (int) blockIdx.y;
-    const int tid   = (int) threadIdx.x;
-    const int wave  = tid >> 5;
-    const int lane  = tid & 31;
-    const int l16   = lane & 15;
-    const int hi    = lane >> 4;
+    const int kvh = (int) blockIdx.y;
+    const int slot = kvh * n_chunks + chunk;
     const int c0_blk = chunk * CHUNK;
-    const int n_here = min(CHUNK, n_ids - c0_blk);
-    const int slot   = kvh * n_chunks + chunk;
+    const int tid = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
 
-    if (n_here <= 0) {
+    if (c0_blk >= n_ids) {
         if (tid < G) { part_m[slot * G + tid] = -FLT_MAX; part_l[slot * G + tid] = 0.0f; }
+        for (int i = tid; i < G * HD; i += 128) part_acc[(size_t) slot * G * HD + i] = 0.0f;
         return;
     }
+    const int n_here = min(CHUNK, n_ids - c0_blk);
 
-    __shared__ __align__(16) _Float16 s_qv[16][HD + 8];   // 8,448 B: Q[16][256] then V_tile[16][256]
-    __shared__ float sp[G][CHUNK];                         // 3,072 B: FP32 scores
-    __shared__ __align__(16) _Float16 s_p[16][CHUNK + 8];  // 2,304 B: FP16 probs
-    __shared__ long long srow[CHUNK];                      //   512 B: pool rows
+    union SmemWmmaR97 {
+        struct {
+            _Float16 q[16][HD + 8];      // 8,448 B
+            _Float16 kv[16][HD + 8];     // 8,448 B
+            float part[4][G][16];        // 3,072 B
+        } qk;                            // 19,968 B
+        struct {
+            _Float16 vt[HD][24];         // 12,288 B (stride 24 -> 0 bank conflicts on uint4 reads)
+            _Float16 p[16][CHUNK + 8];   // 2,304 B
+        } pv;                            // 14,592 B
+    };
+    __shared__ __align__(16) SmemWmmaR97 sm;
+    __shared__ float sp[G][CHUNK];       // 3,072 B
+    __shared__ long long srow[CHUNK];    // 512 B
 
-    // 1. Stage Q[G][HD] as FP16 + zero padding rows G..15
-    const float* q_base = q + (size_t) (kvh * G) * HD;
-    for (int i = tid; i < G * HD; i += 128) {
-        s_qv[i / HD][i % HD] = (_Float16) q_base[i];
+    // 1. Load Q[0..G-1][0..HD-1] -> sm.qk.q[16][HD+8] (zero-pad rows G..15) and resolve srow[0..CHUNK-1].
+    const float* qkvh = q + (size_t) (kvh * G) * HD;
+    for (int i = tid; i < G * (HD / 4); i += 128) {
+        const int hr = i / (HD / 4);
+        const int d4 = (i % (HD / 4)) * 4;
+        const float4 qv = *reinterpret_cast<const float4*>(qkvh + (size_t) hr * HD + d4);
+        sm.qk.q[hr][d4 + 0] = (_Float16) qv.x;
+        sm.qk.q[hr][d4 + 1] = (_Float16) qv.y;
+        sm.qk.q[hr][d4 + 2] = (_Float16) qv.z;
+        sm.qk.q[hr][d4 + 3] = (_Float16) qv.w;
     }
     for (int i = tid; i < (16 - G) * (HD / 8); i += 128) {
         const int hr = G + i / (HD / 8);
         const int d8 = (i % (HD / 8)) * 8;
-        *reinterpret_cast<uint4*>(&s_qv[hr][d8]) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&sm.qk.q[hr][d8]) = make_uint4(0u, 0u, 0u, 0u);
     }
     if (tid < CHUNK) {
         long long r = -1;
@@ -904,63 +921,88 @@ __global__ void __launch_bounds__(128) attn_chunk_wmma_r97_kernel(
     }
     __syncthreads();
 
-    // 2. Scores S[G, CHUNK] = Q[G, HD] @ K[CHUNK, HD]^T via 16x16x16 FP16->FP32 WMMA
-    {
-        const int c_my = wave * 16 + l16;
-        const long long r_my = (c_my < n_here) ? srow[c_my] : -1LL;
-        f32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll 1
-        for (int d0 = 0; d0 < HD; d0 += 16) {
-            const uint4 qa_u = *reinterpret_cast<const uint4*>(&s_qv[l16][d0 + hi * 8]);
-            const uint32_t qa_w[4] = {qa_u.x, qa_u.y, qa_u.z, qa_u.w};
-            const f16x8_t a = __builtin_bit_cast(f16x8_t, qa_w);
-            f16x8_t b;
-            if (r_my >= 0) {
-                float k8[8];
-                load8<KV_MODE>(p, false, r_my, d0 + hi * 8, k8);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) b[j] = (_Float16) k8[j];
-            } else {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) b[j] = (_Float16) 0;
+    // 2. Scores S[G, CHUNK] = Q[G, HD] @ K[CHUNK, HD]^T via 100% coalesced K staging + 4-wave K-parallel WMMA.
+    for (int c0 = 0; c0 < CHUNK; c0 += 16) {
+        if (c0 >= n_here) {
+            for (int idx = tid; idx < G * 16; idx += 128) {
+                const int h = idx >> 4;
+                const int lc = idx & 15;
+                sp[h][c0 + lc] = -FLT_MAX;
             }
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+            continue;
         }
-        const bool ok = (c_my < n_here && r_my >= 0);
+        // Coalesced burst load of 16 cells x 256 dims of K (32 lanes per cell across d8 = 0..248)
+        for (int idx = tid; idx < 16 * 32; idx += 128) {
+            const int lc = idx >> 5;
+            const int d8 = (idx & 31) * 8;
+            const int c = c0 + lc;
+            const long long r = (c < n_here) ? srow[c] : -1LL;
+            if (r >= 0) {
+                float k8[8];
+                load8<KV_MODE>(p, false, r, d8, k8);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) sm.qk.kv[lc][d8 + j] = (_Float16) k8[j];
+            } else {
+                *reinterpret_cast<uint4*>(&sm.qk.kv[lc][d8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        // Each wave owns 64 dims (4 WMMAs): d0 = wave*64 + dt*16
+        f32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            const int d0 = wave * 64 + dt * 16;
+            const uint4 qa_u = *reinterpret_cast<const uint4*>(&sm.qk.q[l16][d0 + hi * 8]);
+            const uint4 kb_u = *reinterpret_cast<const uint4*>(&sm.qk.kv[l16][d0 + hi * 8]);
+            const uint32_t qa_w[4] = {qa_u.x, qa_u.y, qa_u.z, qa_u.w};
+            const uint32_t kb_w[4] = {kb_u.x, kb_u.y, kb_u.z, kb_u.w};
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                __builtin_bit_cast(f16x8_t, qa_w), __builtin_bit_cast(f16x8_t, kb_w), acc);
+        }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int h = hi * 8 + i;
-            if (h < G) sp[h][c_my] = ok ? (acc[i] * scale) : -FLT_MAX;
+            if (h < G) sm.qk.part[wave][h][l16] = acc[i];
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    // 3. Exact FP32 softmax -> s_p[16][CHUNK]
+        for (int idx = tid; idx < G * 16; idx += 128) {
+            const int h = idx >> 4;
+            const int lc = idx & 15;
+            const int c = c0 + lc;
+            const bool ok = (c < n_here && srow[c] >= 0);
+            const float sum = (sm.qk.part[0][h][lc] + sm.qk.part[1][h][lc]) +
+                              (sm.qk.part[2][h][lc] + sm.qk.part[3][h][lc]);
+            sp[h][c] = ok ? (sum * scale) : -FLT_MAX;
+        }
+        __syncthreads();
+    }
+
+    // 3. Exact FP32 softmax -> sm.pv.p[16][CHUNK+8] (sm.qk is now dead!)
     for (int h = wave; h < G; h += 4) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
         const float m = warp_max_x<true>(fmaxf(a, b));
         const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
         const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
-        s_p[h][lane] = (_Float16) ea;
-        s_p[h][lane + 32] = (_Float16) eb;
+        sm.pv.p[h][lane] = (_Float16) ea;
+        sm.pv.p[h][lane + 32] = (_Float16) eb;
         const float l = warp_sum_x<true>(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
     for (int i = tid; i < (16 - G) * (CHUNK / 8); i += 128) {
         const int hr = G + i / (CHUNK / 8);
         const int c8 = (i % (CHUNK / 8)) * 8;
-        *reinterpret_cast<uint4*>(&s_p[hr][c8]) = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&sm.pv.p[hr][c8]) = make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
 
-    // 4. Value sum O[G, HD] = P[G, CHUNK] @ V[CHUNK, HD] via 16x16x16 FP16->FP32 WMMA
-    //    Each wave owns 64 output dims (4 tiles of 16 dims): d_base = wave*64 + dt*16.
+    // 4. Value sum O[G, HD] = P[G, CHUNK] @ V[CHUNK, HD] via coalesced V staging + transposed uint4 WMMA.
     f32x8_t o_acc[4];
 #pragma unroll
     for (int dt = 0; dt < 4; ++dt) o_acc[dt] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     for (int c0 = 0; c0 < n_here; c0 += 16) {
-        // Cooperatively stage 16 cells x 256 dims of V into s_qv[16][HD+8]
         for (int idx = tid; idx < 16 * 32; idx += 128) {
             const int lc = idx >> 5;
             const int d8 = (idx & 31) * 8;
@@ -970,24 +1012,24 @@ __global__ void __launch_bounds__(128) attn_chunk_wmma_r97_kernel(
                 float v8[8];
                 load8<KV_MODE>(p, true, r, d8, v8);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) s_qv[lc][d8 + j] = (_Float16) v8[j];
+                for (int j = 0; j < 8; ++j) sm.pv.vt[d8 + j][lc] = (_Float16) v8[j];
             } else {
-                *reinterpret_cast<uint4*>(&s_qv[lc][d8]) = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) sm.pv.vt[d8 + j][lc] = (_Float16) 0;
             }
         }
         __syncthreads();
 
-        const uint4 pa_u = *reinterpret_cast<const uint4*>(&s_p[l16][c0 + hi * 8]);
+        const uint4 pa_u = *reinterpret_cast<const uint4*>(&sm.pv.p[l16][c0 + hi * 8]);
         const uint32_t pa_w[4] = {pa_u.x, pa_u.y, pa_u.z, pa_u.w};
         const f16x8_t ap = __builtin_bit_cast(f16x8_t, pa_w);
 
 #pragma unroll
         for (int dt = 0; dt < 4; ++dt) {
             const int d_col = wave * 64 + dt * 16 + l16;
-            f16x8_t bv;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) bv[j] = s_qv[hi * 8 + j][d_col];
-            o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ap, bv, o_acc[dt]);
+            const uint4 vb_u = *reinterpret_cast<const uint4*>(&sm.pv.vt[d_col][hi * 8]);
+            const uint32_t vb_w[4] = {vb_u.x, vb_u.y, vb_u.z, vb_u.w};
+            o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ap, __builtin_bit_cast(f16x8_t, vb_w), o_acc[dt]);
         }
         __syncthreads();
     }
@@ -1255,6 +1297,10 @@ bool pre75_slots_on() {
 
 // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
 bool lane_cell_attn() {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_LANECELL", false))
+        return false;
+#endif
     static const bool on = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
     return on;
 }

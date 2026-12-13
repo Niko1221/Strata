@@ -275,6 +275,83 @@ bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<std::uintptr_t>(a.p), y = reinterpret_cast<std::uintptr_t>(b.p);
     return x < y + b.n && y < x + a.n;
 }
+template <bool TAB>
+__global__ void __launch_bounds__(128) tree_intra_block_scores_kernel(
+    const float* __restrict__ idx_tail, const float* __restrict__ idx_raw,
+    const float* __restrict__ gamma, float epsilon, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ step_in, const int32_t* __restrict__ step_sel,
+    const uint32_t* __restrict__ d_anc_mask, int64_t max_blocks,
+    float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
+    const int32_t* __restrict__ mtab, RopeTab rt, float* __restrict__ scores) {
+    const int t = (int) blockIdx.x;
+    const int b_off = (int) blockIdx.y;
+    const int d = (int) threadIdx.x;  // 0..127
+    const int pos0 = step_in[kStepPos];
+    const int b0 = pos0 / R;
+    const int n_bid = step_sel[(size_t) t * kStepCount + kStepNBid];
+    const int b = b0 + b_off;
+    if (b >= n_bid || b >= max_blocks) return;
+
+    __shared__ __align__(16) float values[D];
+    __shared__ float partials[32];
+    __shared__ int32_t s_anc[16];
+
+    const uint32_t inc = d_anc_mask[t] | (1u << t);
+    if (d < 16) {
+        if ((inc >> d) & 1u) {
+            const int ord = __popc(inc & ((1u << d) - 1u));
+            s_anc[ord] = d;
+        }
+    }
+    __syncthreads();
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+        const int p = b * R + j;
+        float v;
+        if (p < pos0) {
+            v = idx_tail[(p & (R - 1)) * D + d];
+        } else {
+            const int anc_node = s_anc[p - pos0];
+            v = __half2float(__float2half_rn(idx_raw[(size_t) anc_node * D + d]));
+        }
+        sum = (j == 0) ? v : __fadd_rn(sum, v);
+    }
+    const float mean = __fmaf_rn(0.25f, sum, 0.0f);
+    // 4-wave (128-thread) RMS reduction, 0-ULP bit-identical to norm_scale (warps 4..7 are 0.0f)
+    float square_sum = warp_sum(mean * mean);
+    const int wlane = d & 31;
+    if (wlane == 0) partials[d >> 5] = square_sum;
+    __syncthreads();
+    square_sum = warp_sum(wlane < 4 ? partials[wlane] : 0.0f);
+    const float scale = rsqrtf(square_sum / D + epsilon);
+    values[d] = scale * mean * gamma[d];
+    __syncthreads();
+
+    const int rope_pos = R * b;
+    const float ky = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+                                       ext_factor, mscale, mtab, false, rt);
+    __syncthreads();
+    values[d] = ky;
+    __syncthreads();
+
+    // 4 waves (1 per indexer head), bit-identical float4 dot + warp XOR reduce + ReLU + head sum to qsa_block_scores.
+    const int h = d >> 5;
+    const int lane = d & 31;
+    const float4 k4 = reinterpret_cast<const float4*>(values)[lane];
+    const float4 q4 = reinterpret_cast<const float4*>(q_idx + ((size_t) t * 4 + h) * D)[lane];
+    float dot = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    if (lane == 0) partials[h] = dot > 0.0f ? dot : 0.0f;
+    __syncthreads();
+
+    if (d == 0) {
+        scores[(size_t) t * max_blocks + b] = ((partials[0] + partials[1]) + partials[2]) + partials[3];
+    }
+}
+
 } // namespace
 
 void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
@@ -426,4 +503,33 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+void native_qsa_tree_intra_block_scores(const float* idx_tail, const float* idx_raw, const float* gamma,
+                                        float epsilon, const float* q_idx, const int32_t* step_in,
+                                        const int32_t* step_sel, const uint32_t* d_anc_mask, int T,
+                                        int64_t max_blocks, const QsaShapes& s, const RopeScaling& scaling,
+                                        float* scores, void* stream) {
+    if (T <= 0 || T > 16 || max_blocks <= 0) return;
+    if (s.idx_dim != D || s.idx_block != R || s.idx_n_head != 4 || s.n_rot != ROT)
+        throw std::invalid_argument("native_qsa_tree_intra_block_scores: unsupported QSA shape");
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    // Max completed intra-window blocks across depth <= 15 is ceil((3 + 16) / 4) = 5.
+    const dim3 grid((unsigned) T, 5u, 1u);
+    if (rt.cos != nullptr) {
+        tree_intra_block_scores_kernel<true><<<grid, 128, 0, st>>>(
+            idx_tail, idx_raw, gamma, epsilon, q_idx, step_in, step_sel, d_anc_mask, max_blocks,
+            theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            mrope_table(), rt, scores);
+    } else {
+        tree_intra_block_scores_kernel<false><<<grid, 128, 0, st>>>(
+            idx_tail, idx_raw, gamma, epsilon, q_idx, step_in, step_sel, d_anc_mask, max_blocks,
+            theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            mrope_table(), rt, scores);
+    }
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
 } // namespace strata::kernels

@@ -117,8 +117,14 @@ inline bool r9700_q4_exact(int dev)  { return r9700_q4_mode(dev) == 1; }
 inline bool r9700_q4_exact()         { return r9700_q4_mode() == 1; }
 
 inline bool r9700_q4_dense_wmma() {
-    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_DENSE_WMMA", true);
-    return v && r9700_q4_active();
+    static const int env = []() -> int {
+        const char* v = std::getenv("STRATA_R9700_Q4_DENSE_WMMA");
+        if (!v || !v[0]) return -1;
+        return r9700_q4_env_truthy(v) ? 1 : 0;
+    }();
+    if (!r9700_q4_active()) return false;
+    if (env >= 0) return env != 0;
+    return !r9700_q4_exact();
 }
 inline int r9700_q4_dense_wmma_min_t() {
     static const int v = [] {
@@ -137,9 +143,20 @@ inline bool r9700_q4_hc_wide() {
     if (env >= 0) return env != 0;
     return !r9700_q4_exact();
 }
+inline bool r9700_q4_moe_wmma() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_MOE_WMMA", false);
+    return v && r9700_q4_active();
+}
+inline int r9700_q4_moe_wmma_min_e() {
+    static const int v = [] {
+        int m = r9700_q4_env_int("STRATA_R9700_Q4_MOE_WMMA_MIN_E", 32);
+        return m < 1 ? 1 : m;
+    }();
+    return v;
+}
 inline int r9700_q4_hc_wide_min_t() {
     static const int v = [] {
-        int m = r9700_q4_env_int("STRATA_R9700_Q4_HC_WIDE_MIN_T", 4);
+        int m = r9700_q4_env_int("STRATA_R9700_Q4_HC_WIDE_MIN_T", 9);
         return m < 1 ? 1 : m;
     }();
     return v;
@@ -149,14 +166,13 @@ inline bool r9700_q4_bf16_cols16() {
     return v && r9700_q4_active();
 }
 inline bool r9700_q4_attn_wmma() {
-    static const int env = []() -> int {
-        const char* v = std::getenv("STRATA_R9700_Q4_ATTN_WMMA");
-        if (!v || !v[0]) return -1;
-        return r9700_q4_env_truthy(v) ? 1 : 0;
-    }();
-    if (!r9700_q4_active()) return false;
-    if (env >= 0) return env != 0;
-    return !r9700_q4_exact();
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_WMMA", false);
+    return v && r9700_q4_active() && !r9700_q4_exact();
+}
+
+inline bool r9700_q4_tree_exact() {
+    static const bool v = r9700_q4_env_sub("STRATA_R9700_Q4_TREE_EXACT", true);
+    return v && r9700_q4_active();
 }
 
 }  // namespace strata::core

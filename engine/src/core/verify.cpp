@@ -2942,6 +2942,36 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         return;
                     }
+#if !defined(STRATA_GPU_METAL)
+                    if (tree_rec_ && strata::core::r9700_q4_tree_exact()) {
+                        // Exact per-node intra-window QSA block scoring & remapping along each node's ancestor path:
+                        // fixes pos0 > 2048 divergence where newly completed 4-token blocks inside the tree window
+                        // were previously unscored. Leaves st.idx_tail and st.idx_pooled untouched.
+                        int32_t* const st_sel = step_tree_attn_ + tb * kStepCount;
+                        qsa_tree_fill_sel_steps(step_ + tb * kStepCount, st_sel, d_tree_anc_, n, s, ns);
+                        if (sel_long_) {
+                            qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, st_sel, n,
+                                                  max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
+                        } else {
+                            qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, st_sel, n,
+                                             max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns);
+                        }
+                        native_qsa_tree_intra_block_scores(st.idx_tail, idx_raw + tb * ID, (const float*) wikn->data,
+                                                           EPS, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, st_sel,
+                                                           d_tree_anc_, n, max_blocks_, s, rope_scaling(),
+                                                           scores_ + (size_t) tb * max_blocks_, ns);
+                        if (sel_long_) {
+                            qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, st_sel, n, max_blocks_,
+                                                cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+                        } else {
+                            qsa_block_topk(scores_ + (size_t) tb * max_blocks_, st_sel, n, max_blocks_, cap_, s,
+                                           sel_ + (size_t) tb * cap_, ns);
+                        }
+                        qsa_tree_remap_sel_ids(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, st_sel,
+                                               d_tree_anc_, n, cap_, ns);
+                        return;
+                    }
+#endif
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);

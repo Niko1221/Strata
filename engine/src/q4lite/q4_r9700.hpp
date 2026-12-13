@@ -124,7 +124,19 @@ inline bool win_tc_on(int dev) {
 
 inline int win_tc_min_n(int dev) {
     if (!win_tc_on(dev)) return 9999;
-    static const int v = std::clamp(env_int("STRATA_R9700_Q4_WIN_TC_MIN_N", 2), 2, 16);
+    static const int v = std::clamp(env_int("STRATA_R9700_Q4_WIN_TC_MIN_N", 6), 2, 16);
+    return v;
+}
+
+inline int moe_tc_min_n(int dev) {
+    if (!win_tc_on(dev)) return 9999;
+    static const int v = std::clamp(env_int("STRATA_R9700_Q4_MOE_TC_MIN_N", 12), 2, 32);
+    return v;
+}
+
+inline int win_grp_min_n(int dev) {
+    if (!enabled(dev)) return 0;
+    static const int v = env_int("STRATA_R9700_Q4_WIN_GRP", 0);
     return v;
 }
 

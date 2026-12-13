@@ -79,7 +79,23 @@ __device__ __forceinline__ float ld_fp16_b2(const uint8_t* p) {
     return __half2float(__ushort_as_half(bits));
 }
 
-// Fast 16-entry signed int8 LUT via __byte_perm: maps 4 low nibbles -> .x and 4 high nibbles -> .y.
+// Fast 16-entry signed int8 LUT: maps 4 low nibbles -> .x and 4 high nibbles -> .y.
+#if defined(__HIPCC__)
+__device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
+    // Explicit 16-entry LUT on HIP (avoids AMDGPU v_perm_b32 selector nibbles >= 8 behavior).
+    static constexpr int8_t kTab[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    uint32_t lo = 0u, hi = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t b = (q4_bytes >> (8 * i)) & 0xFFu;
+        lo |= (static_cast<uint32_t>(static_cast<uint8_t>(kTab[b & 0xFu])) << (8 * i));
+        hi |= (static_cast<uint32_t>(static_cast<uint8_t>(kTab[b >> 4])) << (8 * i));
+    }
+    return make_uint2(lo, hi);
+}
+#else
 __device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
     const uint32_t sel = 0x32103210u | ((q4_bytes & 0x88888888u) >> 1);
     const uint32_t lo0 = __byte_perm(kIq4NlW0, kIq4NlW1, q4_bytes);
@@ -90,6 +106,7 @@ __device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
     const uint32_t t1 = __byte_perm(lo1, hi1, sel >> 16);
     return make_uint2(__byte_perm(t0, t1, 0x6420), __byte_perm(t0, t1, 0x7531));
 }
+#endif
 
 // Expand 4 sign bits (low nibble of n) into per-byte 0x00 / 0xFF mask, then negate masked positive grid bytes.
 __device__ __forceinline__ uint32_t apply_sign_nib4(uint32_t g, uint32_t n) {
@@ -1978,29 +1995,54 @@ __device__ __forceinline__ i32x8_t wmma_s8(i8x8_t a, i8x8_t b, i32x8_t c) {
 constexpr int kMaxSplitK = 8;
 constexpr int kMaxSplitOut = 512;
 constexpr int kMaxSplitT = 16;
+constexpr int kSplitSlots = 16;
 constexpr int kActPad = 264;  // 256B + 8B pad for low-conflict LDS reads
 
 static float* g_split_part[64] = {};
 static std::atomic<int> g_split_init[64]{};
+static std::atomic<uintptr_t> g_split_stream_key[64][kSplitSlots]{};
+
+static int split_slot_for_stream(int dev, cudaStream_t st) {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(st) + 1u;
+    for (int i = 0; i < kSplitSlots; ++i) {
+        uintptr_t cur = g_split_stream_key[dev][i].load(std::memory_order_acquire);
+        if (cur == key) return i;
+        if (cur == 0u) {
+            uintptr_t expected = 0u;
+            if (g_split_stream_key[dev][i].compare_exchange_strong(expected, key, std::memory_order_acq_rel)) {
+                return i;
+            }
+            if (expected == key) return i;
+        }
+    }
+    return -1;
+}
 
 static float* ensure_split_part(int dev, cudaStream_t st) {
     if (dev < 0 || dev >= 64) return nullptr;
+    const size_t slot_floats = (size_t) kMaxSplitK * (size_t) kMaxSplitT * (size_t) kMaxSplitOut;
     int state = g_split_init[dev].load(std::memory_order_acquire);
-    if (state == 1) return g_split_part[dev];
+    if (state == 1) {
+        const int slot = split_slot_for_stream(dev, st);
+        return slot >= 0 ? (g_split_part[dev] + (size_t) slot * slot_floats) : nullptr;
+    }
     if (state == 2) return nullptr;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (st != nullptr && cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone)
         return nullptr;
     int exp = 0;
     if (!g_split_init[dev].compare_exchange_strong(exp, 3, std::memory_order_acq_rel)) {
-        return g_split_init[dev].load(std::memory_order_acquire) == 1 ? g_split_part[dev] : nullptr;
+        if (g_split_init[dev].load(std::memory_order_acquire) != 1) return nullptr;
+        const int slot = split_slot_for_stream(dev, st);
+        return slot >= 0 ? (g_split_part[dev] + (size_t) slot * slot_floats) : nullptr;
     }
     float* buf = nullptr;
-    const size_t bytes = (size_t) kMaxSplitK * (size_t) kMaxSplitT * (size_t) kMaxSplitOut * sizeof(float);
+    const size_t bytes = (size_t) kSplitSlots * slot_floats * sizeof(float);
     if (cudaMalloc(&buf, bytes) == cudaSuccess && buf != nullptr) {
         g_split_part[dev] = buf;
         g_split_init[dev].store(1, std::memory_order_release);
-        return buf;
+        const int slot = split_slot_for_stream(dev, st);
+        return slot >= 0 ? (buf + (size_t) slot * slot_floats) : nullptr;
     }
     (void) cudaGetLastError();
     g_split_init[dev].store(2, std::memory_order_release);
@@ -2092,13 +2134,29 @@ __global__ void __launch_bounds__(WAVES * 32) dense_i8_wmma_r97_kernel(
                 const Q81Block& xb = xq[(size_t) tk * nb32 + (size_t) (kb0 + b)];
                 const float2 ds = __half22float2(xb.ds);
                 s_xd[tk][b] = ds.x;
-                s_xs[tk][b] = ds.y;
                 const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs);
+                const uint32_t q0 = s32[0], q1 = s32[1], q2 = s32[2], q3 = s32[3];
+                const uint32_t q4 = s32[4], q5 = s32[5], q6 = s32[6], q7 = s32[7];
                 uint2* d2 = reinterpret_cast<uint2*>(&s_xq[tk][b * 32]);
-                d2[0] = make_uint2(s32[0], s32[1]);
-                d2[1] = make_uint2(s32[2], s32[3]);
-                d2[2] = make_uint2(s32[4], s32[5]);
-                d2[3] = make_uint2(s32[6], s32[7]);
+                d2[0] = make_uint2(q0, q1);
+                d2[1] = make_uint2(q2, q3);
+                d2[2] = make_uint2(q4, q5);
+                d2[3] = make_uint2(q6, q7);
+                if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) {
+                    // Exact integer sum(qs[0..31]) * ds.x matches native_mmvq.cu q4/q5_q8_dot_impl bit-for-bit!
+                    int qsum = 0;
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q0, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q1, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q2, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q3, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q4, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q5, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q6, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q7, qsum, false);
+                    s_xs[tk][b] = ds.x * (float) qsum;
+                } else {
+                    s_xs[tk][b] = ds.y;
+                }
             } else {
                 s_xd[tk][b] = 0.0f;
                 s_xs[tk][b] = 0.0f;
@@ -2304,7 +2362,8 @@ static bool dispatch_type(const uint8_t* w, const Q81Block* xq, float* y,
 
         int split_k = 1;
         float* part = nullptr;
-        if (n_out <= kMaxSplitOut && nchunks >= 4) {
+        static const bool allow_split = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_DENSE_SPLITK", true);
+        if (allow_split && n_out <= kMaxSplitOut && nchunks >= 4) {
             part = ensure_split_part(dev, s);
             if (part != nullptr) {
                 split_k = (n_out <= 256 && nchunks >= 8) ? 8 : 4;

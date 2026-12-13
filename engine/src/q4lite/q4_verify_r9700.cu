@@ -935,7 +935,7 @@ bool r9700_verify_moe(const uint8_t* sec4, const ExpertDesc* desc, int layer_bas
 #else
     if (device < 0 || device >= 64) return false;
     const int P = N * top_k;
-    if (N < r9700::win_tc_min_n(device) || N > kVerMaxN || P > kVerMaxP || n_exp > kVerMaxExp || D > 2048 || I_moe > 2048) return false;
+    if (N < r9700::moe_tc_min_n(device) || N > kVerMaxN || P > kVerMaxP || n_exp > kVerMaxExp || D > 2048 || I_moe > 2048) return false;
     if ((D & 255) != 0 || (I_moe & 255) != 0) return false;
     const unsigned dn_mask = (dn_code_mask != 0u) ? dn_code_mask : gu_code_mask;
     constexpr unsigned kCompactLowBit = (1u << 1) | (1u << 2) | (1u << 7);
