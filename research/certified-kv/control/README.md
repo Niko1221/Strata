@@ -68,11 +68,40 @@ hashes. The initial run retained hashes only. It can neither measure
 the numeric error nor isolate the cause. Do not infer suffix leakage,
 bitwise rollback or a verified margin from these observations.
 
-The [formal supplement](https://github.com/zapabob/photon-reset-certificates/tree/f6c642b8bb16e266c796d36048bfebdb79f2c09f/extensions/speculative)
+The [formal supplement](https://github.com/zapabob/photon-reset-certificates/tree/7802636f18de3575f20f02e1f3e4045d4c736fcd/extensions/speculative)
 states the clean-prefix and side-state assumptions separately. Its
 noninterference theorem uses masked reads and append-only writes. A
 mutable indexer needs its own restoration rule. A token-match test
 cannot establish equality of all hidden state.
+
+### Separating STOP from a change of execution path
+
+The [second protocol](stop_controls.py) fixes GPU computation for missed
+experts (`--pcie-frac 1`), disables CPU prompt sharing, sets deterministic
+mode and fixes the speculative cost table. It compares three processes.
+One sends STOP twice. One ends the same requests with a one-token cap
+and reuses the same checkpoint. The third forces fresh prefill before
+each test. Initial and repeated requests in each process check how much
+the first logits differ before a STOP. A longer fresh continuation tests
+whether the two-token cap clipped an otherwise accepted proposal.
+
+With the same GSQ config and engine SHA-256, use a new private directory
+for every attempt. Run the device test under the same resource guard.
+
+```text
+python stop_controls.py run --config FILE --exe FILE --sha256 HEX --results NEW_DIR
+python stop_controls.py replay --results NEW_DIR
+```
+
+The replay reads the private binary32 rows without a GPU. It compares
+all vocabulary entries of the first target row of each paired request.
+It reports bit differences, numerical differences, maximum absolute
+error and both top-two gaps. The strict gap test uses integer multiples
+of $2^{-149}$. A gap greater than twice the observed maximum error
+certifies that comparison retrospectively. A matching winner cannot
+override unequal bits or a different committed-state fingerprint.
+The comparisons reuse requests and are diagnostic, not independent
+trials. They do not bound unobserved rows or provide a future error bound.
 
 ## Does a longer draft help this copy prompt?
 
