@@ -706,6 +706,23 @@ class UpdateBringsTheEngine(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), V3_BYTES)
         self.assertTrue(F.is_main_converted_config(json.loads(self.cfg_path.read_text(encoding="utf-8"))))
 
+    def test_the_v3_file_comes_through_the_one_download_function_after_the_engine(self):
+        """W1-12 + W1-13: the hosts of the v3 file (Hugging Face, modelscope.ai, modelscope.cn, by the Download source setting) are setup.qwen4_download's; the engine step still comes first."""
+        calls = []
+
+        def download(name, dest, label, **kw):
+            self.log.append("v3 download")
+            calls.append((name, Path(dest).name, kw.get("size"), kw.get("sha")))
+            self.fetch_ok(Path(dest))
+        outcome = {"ok": True, "mtp_ok": False, "vision_ok": False}
+        with mock.patch.object(F, "uses_main_converter", self.route), mock.patch.object(setup, "qwen4_main_prepare", lambda *a, **k: outcome), \
+                mock.patch.object(setup, "qwen4_download", download), mock.patch.dict(F.TOKENIZER_FILES, self.pins), mock.patch.object(setup, "verify_sha256", lambda *a, **k: None):
+            res = setup.qwen4_update_tier(self.cfg_path, free_bytes=10 ** 12, running=lambda p: False, engine_refresh=self.refresh_ok)
+        self.assertEqual((res["updated"], res["failed"]), (True, False), res)
+        self.assertEqual([x for x in self.log if x != "route"], ["engine", "v3 download"], self.log)
+        self.assertEqual(calls[0][0], COMPACT)
+        self.assertEqual(calls[0][2:], F.FILES[COMPACT])
+
     def test_a_failing_engine_download_leaves_v2_the_config_and_the_old_engine_alone(self):
         def refuse(plan):
             self.log.append("engine")
