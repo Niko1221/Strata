@@ -2,6 +2,7 @@
 machine already has; the objcopy / dsymutil steps are exercised by the release builds."""
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -48,10 +49,20 @@ class ParserTests(unittest.TestCase):
     def test_check_detects_different_code(self):
         with tempfile.TemporaryDirectory() as d:
             exe = first_existing("/bin/ls", "/usr/bin/ls", "/bin/sh")
-            other = first_existing("/bin/cat", "/usr/bin/cat", "/bin/echo")
-            if exe is None or other is None or ks.elf_sections(exe) is None or ks.elf_sections(other) is None:
-                self.skipTest("no two ELF files here")
-            args = type("A", (), {"a": str(exe), "b": str(other)})()
+            secs = ks.elf_sections(exe) if exe is not None else None
+            text_offset = next((off for name, off, size, typ in (secs or ())
+                                if name == ".text" and typ != 8 and size > 0), None)
+            if text_offset is None or text_offset >= exe.stat().st_size:
+                self.skipTest("no 64-bit ELF here")
+            copy = Path(d) / exe.name
+            shutil.copyfile(exe, copy)
+            os.chmod(copy, 0o600)
+            with open(copy, "r+b") as f:
+                f.seek(text_offset)
+                original_byte = f.read(1)
+                f.seek(text_offset)
+                f.write(bytes([original_byte[0] ^ 1]))
+            args = type("A", (), {"a": str(exe), "b": str(copy)})()
             self.assertEqual(ks.do_check(args), 1)
 
     def test_record_replaces_the_entry_of_a_file(self):
