@@ -1,12 +1,11 @@
 // tools/vision/own/image_prep.h - a picture to the tower's input: decode, size, resize, normalise (own-stack phase 3).
 //
-// Follows what llama.cpp's mtmd does for a Qwen-VL tower, step for step, so the pixels that reach the tower are the same ones (the resize
-// is a port of mtmd's Pillow-compatible fixed-point bicubic; its maths and its rounding are MIT, from llama.cpp tools/mtmd/mtmd-image.cpp):
+// The pixels that reach the tower: Pillow-exact resizing and the Hugging Face Qwen2-VL sizing rule (the maths is in image_resize.cpp):
 //   1. stb_image decodes to 8-bit RGB (JPEG, PNG, BMP, GIF first frame, ...);
 //   2. the target size is "smart_resize": both sides rounded to a multiple of patch * merge, then scaled down to the largest picture of at
 //      most max_pixels, or up to at least min_pixels (the limits are token counts times patch^2 * merge^2);
 //   3. the picture is resized with the aspect ratio kept (bicubic, a = -0.5; ceil rounding of the resized side) into the target and centred on
-//      a black canvas (mtmd's PAD_CEIL; nothing is padded when the picture already has the target's shape);
+//      a black canvas (the sides are rounded up; nothing is padded when the picture already has the target's shape);
 //   4. (v / 255 - mean) / std per channel, planar CHW float32.
 #pragma once
 
@@ -38,13 +37,13 @@ struct Size2 {
 bool image_decode(const uint8_t* data, size_t n, ImageU8& out, std::string& err);
 bool image_load_file(const std::string& path, ImageU8& out, std::string& err);
 
-// mtmd's calc_size_preserved_ratio (HF smart_resize): sides rounded to `align`, then bounded by max_pixels / min_pixels (0 = no bound)
+// The HF Qwen2-VL smart_resize: sides rounded to `align`, then bounded by max_pixels / min_pixels (0 = no bound)
 Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels);
 
-// Pillow-compatible separable bicubic (a = -0.5), 22-bit fixed point on uint8, as mtmd's resize_pillow
+// Pillow-compatible separable bicubic (a = -0.5), 22-bit fixed point on uint8: equal to Image.resize(..., BICUBIC) byte for byte
 void resize_bicubic(const ImageU8& src, ImageU8& dst, int target_w, int target_h);
 
-// mtmd's img_tool::resize with PAD_CEIL and a black canvas: aspect kept, centred, padded
+// aspect kept (each side rounded up), centred on a black canvas of the target size
 void resize_pad_ceil(const ImageU8& src, ImageU8& dst, Size2 target);
 
 // The whole step 2-4 for a geometry.  min_tokens / max_tokens > 0 replace the geometry's limits (the helper's --min-tokens / --max-tokens).

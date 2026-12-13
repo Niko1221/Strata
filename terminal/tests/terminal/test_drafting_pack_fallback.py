@@ -80,7 +80,8 @@ class FetchReadsTheStartedConfig(unittest.TestCase):
             return runner.card_signals(cfg, None, {"backend": cfg.get("backend"), "archs": ["sm_120"]})
 
     @unittest.skipIf(sys.platform == "darwin", "a Mac never raises the reserve for the picture reader (serve.server.vision_on_demand_by_default)")
-    def test_a_reserve_the_start_raises_is_the_one_the_fetch_reads(self):
+    @mock.patch("strata_control.vision_reader.shared_memory_nvidia_host", return_value=False)       # a DGX Spark keeps the reader loaded: no on-demand default, no raised reserve
+    def test_a_reserve_the_start_raises_is_the_one_the_fetch_reads(self, _discrete_card):
         from serve import server
         vision = {"gpu": True, "exe": "component:strata-vision", "cpu_exe": "component:strata-vision"}
         held_room = {"backend": "cuda", "model_name": IQ3S, "args": ["--max-context", "131072", "--vram-reserve-mib", "700"], "vision": dict(vision),

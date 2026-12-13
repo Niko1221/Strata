@@ -11,6 +11,7 @@
 //   7. STRATA_PIPE_ADAPT_EVERY=auto: starts at kPipeAdaptStart; a round that moved nearly all it may halves the
 //      interval, one that moved little doubles it, both within kPipeAdaptMin..kPipeAdaptMax.
 #include "strata/program/batch_groups.hpp"
+#include "strata/core/batch_rows.hpp"
 
 #include <cstdio>
 
@@ -32,6 +33,27 @@ bg::Input in(int batch, int stages) {
 
 int main() {
     std::printf("batch_groups_test\n");
+    check(bg::disable_default_self_commit("1", nullptr) && !bg::disable_default_self_commit("1", "1") &&
+          !bg::disable_default_self_commit("1", "0") && !bg::disable_default_self_commit("0", nullptr),
+          "pipeline request respects explicit self-commit");
+    check(bg::mtp_fallback_rows(16, 2, 8, 16) == 16 && bg::mtp_fallback_rows(32, 2, 8, 16) == 16 &&
+          bg::mtp_fallback_rows(4, 1, 8, 16) == 8, "fallback verifier capacity");
+    int rows[16]; int64_t pos[16] = {};
+    for (int i = 0; i < 16; ++i) rows[i] = i;
+    const int fallback = bg::mtp_fallback_rows(16, 2, 8, 16);
+    check(!strata::core::batch_rows_error(rows, 16, pos, 16, fallback, 0, true, 16) &&
+          !strata::core::batch_rows_error(rows + 8, 8, pos, 16, fallback, 8, true, 16),
+          "fallback verifier and handoff accept admissions and the second group");
+    check(bg::wide_batch_rows(true, 8, 4, 16) == 16, "wide DF2: four slots can use all 16 rows");
+    check(bg::wide_batch_rows(false, 8, 4, 16) == 8, "wide native MTP retains its prior reservation");
+    check(bg::wide_batch_rows(true, 8, 4, 8) == 8, "narrow build stays at eight rows");
+    for (int slot = 0; slot < 4; ++slot)
+        check(bg::df2_extra_rows(12, 4, slot, 7, 7, 100, 100, 99) == 3, "T16 DF2: each of four slots gets three proposals");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 1, 100, 100, 99) == 1, "DF2 cannot consume proposals its configured drafter did not make");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 2, 100, 99) == 2, "DF2 respects remaining output");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 1, 99) == 1, "DF2 respects remaining context");
+    check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 100, 0) == 0, "DF2 respects explicit cap");
+    check(bg::df2_extra_rows(12, 0, 0, 7, 7, 100, 100, 99) == 0, "DF2 handles no active slots");
     check(bg::auto_groups(0, 4) == 1, "auto: no layer split, one group");
     check(bg::auto_groups(1, 2) == 2 && bg::auto_groups(1, 4) == 2 && bg::auto_groups(1, 3) == 1,
           "auto: two GPUs, 2 groups when the slots divide by 2");

@@ -3,7 +3,8 @@
   "productName": "Strata",
   "identifier": "ai.strata.desktop",
   "build": {
-    "frontendDist": "../../host/dist"
+    "beforeBuildCommand": "node scripts/prepare-harness-bundle.mjs",
+    "frontendDist": "empty-dist"
   },
   "app": {
     "withGlobalTauri": false,

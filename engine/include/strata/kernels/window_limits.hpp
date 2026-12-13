@@ -21,7 +21,9 @@ namespace strata::kernels {
 inline constexpr int kVerifyNarrowT = 8;
 /// The most rows one window can hold in this build (8 or 16).
 inline constexpr int kWindowMaxT = STRATA_VERIFY_MAX_T;
+/// The most batch slots a single Strix Halo engine may hold under STRATA_HALO_Q4=1 (rotated in kWindowMaxT windows).
+inline constexpr int kBatchMaxSlots = 64;
 
-static_assert(kWindowMaxT == 8 || kWindowMaxT == 12 || kWindowMaxT == 16, "STRATA_VERIFY_MAX_T is 8, 12 or 16");
+static_assert(kWindowMaxT == 8 || kWindowMaxT == 12 || kWindowMaxT == 16 || kWindowMaxT == 32 || kWindowMaxT == 64, "STRATA_VERIFY_MAX_T is 8, 12, 16, 32 or 64");
 
 }  // namespace strata::kernels

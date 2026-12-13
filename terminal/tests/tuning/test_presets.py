@@ -151,8 +151,36 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(info["applied"])
         self.assertEqual(info["state"], "soft")
         self.assertTrue(any("driver" in r for r in info["reasons"]))
-        out, info = presets.overlay(CFG, now=identity(epoch=1))
+        now = identity()
+        now["engine"]["sha256"] = "rebuilt"            # the same engine version, rebuilt: soft
+        out, info = presets.overlay(CFG, now=now)
+        self.assertTrue(info["applied"])
         self.assertEqual(info["state"], "soft")
+
+    def test_a_tuning_made_on_another_engine_version_or_epoch_is_not_applied_on_its_own(self):
+        # our own old measurement: not auto-applied after a version change; the 2-minute re-check (record_recheck with an identity) refreshes it
+        p = self.make()
+        out, info = presets.overlay(CFG, now=identity(epoch=1))
+        self.assertFalse(info["applied"])
+        self.assertEqual(info["state"], "hard")
+        self.assertIn("older engine", info["why_not"])
+        newer = identity()
+        newer["engine"]["version"] = "0.1.74"
+        out, info = presets.overlay(CFG, now=newer)
+        self.assertFalse(info["applied"])
+        self.assertIn("0.1.45", info["why_not"])
+        self.assertIn("0.1.74", info["why_not"])
+        self.assertEqual(out, CFG, "the run config is left as it is")
+        presets.record_recheck(p["id"], {"verdict": "keep", "identity": newer})
+        out, info = presets.overlay(CFG, now=newer)
+        self.assertTrue(info["applied"], "kept by the re-check on this engine: applied again")
+
+    def test_a_preset_without_an_engine_version_is_not_judged(self):
+        p = self.make()
+        old = dict(p, identity={**p["identity"], "engine": {"sha256": "e1", "tuning_epoch": 0}})
+        newer = identity()
+        newer["engine"]["version"] = "0.1.74"
+        self.assertEqual(presets.staleness(old, newer)["state"], "fresh")
 
     def test_staleness_rules(self):
         p = self.make()
@@ -161,6 +189,22 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(presets.staleness(p, identity(ram=62))["state"], "fresh")     # within 10%
         old = dict(p, created_epoch=time.time() - 100 * 86400)
         self.assertEqual(presets.staleness(old, identity())["state"], "soft")
+
+    def test_recheck_detects_engine_digest_and_memory_policy_changes(self):
+        p = self.make()
+        now = identity()
+        now["engine"]["sha256"] = "rebuilt"
+        self.assertEqual(presets.staleness(p, now)["state"], "soft")
+
+        now = identity()
+        config = {**CFG, "args": CFG["args"] + ["--conversation-cache-mib", "4096"],
+                  "env": {"STRATA_RAM_KEEP_GIB": "12"}}
+        now["memory_policy"] = presets.memory_policy(config)
+        self.assertEqual(presets.staleness(p, now)["state"], "soft")  # legacy record
+        p["identity"] = copy.deepcopy(now)
+        self.assertEqual(presets.staleness(p, now)["state"], "fresh")
+        now["memory_policy"]["env"]["STRATA_RAM_KEEP_GIB"] = "8"
+        self.assertEqual(presets.staleness(p, now)["state"], "soft")
 
     def test_per_request_defaults_reach_the_sampling_block(self):
         res = copy.deepcopy(RESULT)

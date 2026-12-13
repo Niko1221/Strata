@@ -61,6 +61,13 @@ int main() {
         CHECK(uma_pinned_complement_cap_bytes(kv * 14) > 0);                  // 14 sessions: 1.05 GiB left
         CHECK(uma_pinned_complement_budget_bytes(kv * 5) == uma_pinned_complement_cap_bytes(kv * 5));   // above zero the budget is the cap itself
     }
+    // 96/32 BIOS split carve-out all-VRAM mode on Windows gfx1151
+    CHECK(uma_carveout_all_vram_default(true, true, false, 31 * GiB, 104 * GiB, 20 * GiB));
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 63 * GiB, 63 * GiB, 20 * GiB));    // 64/64 split keeps host arena
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 50 * GiB, 20 * GiB));    // small GPU pool
+    CHECK(!uma_carveout_all_vram_default(true, true, false, 31 * GiB, 64 * GiB, 52 * GiB));    // experts do not fit with 16 GiB headroom
+    CHECK(!uma_carveout_all_vram_default(true, false, false, 31 * GiB, 104 * GiB, 20 * GiB));  // prefill borrows cache slots
+    CHECK(!uma_carveout_all_vram_default(false, true, false, 31 * GiB, 104 * GiB, 20 * GiB));  // non-gfx1151 / Linux
     if (fails == 0) std::printf("uma_cache_test: all checks passed\n");
     return fails == 0 ? 0 : 1;
 }

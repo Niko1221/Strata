@@ -179,6 +179,31 @@ class CombinedFigure(unittest.TestCase):
         return [{"path": str(model), "bytes": 22_853_663_008, "role": "model"},
                 {"path": str(reader), "bytes": 899_283_584, "role": "vision"}]
 
+    def test_a_model_fetched_in_parts_counts_the_joined_bytes_and_the_part_in_flight(self):
+        """#7804: a file over 42 GiB is fetched as `<name>.part-NN` pieces, each joined into `<name>.joining`; `<name>` only appears at the very end.
+        The figure read 0.0 of 87.7 GB the whole time.  The joined bytes count, plus the part in flight by its piece ledger (not by its length)."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            name = "Ling-3.2-Air-SQ-96.strata"
+            model = folder / name
+            with open(folder / (name + ".joining"), "wb") as f:
+                f.truncate(40_000_000)
+            flight = folder / (name + ".part-02.part")
+            with open(flight, "wb") as f:
+                f.truncate(30_000_000)                    # the length runs ahead of the pieces
+            (folder / (name + ".part-02.part.chunks")).write_text(json.dumps({"v": 1, "total": 30_000_000, "chunk": 1_000_000, "done": [[0, 5]]}))
+            (folder / (name + ".part-02.part.src")).write_text("x" * 50)
+            files = [{"path": str(model), "bytes": 100_000_000, "role": "model"}]
+            prog_ = {"step": "5/7: downloading X", "download": {"file": name + " (part 2 of 3)", "done_gb": 0.005, "total_gb": 0.03, "percent": 16}}
+            out = strata_mcp.files_progress(prog_, {"total_gb": 0.1}, files)
+            self.assertAlmostEqual(out["download"]["done_gb"], 0.045, places=3)
+            self.assertAlmostEqual(out["download"]["total_gb"], 0.1, places=3)
+            self.assertEqual(out["download"]["percent"], 45)
+            self.assertEqual(out["parts"][0]["state"], "downloading")
+            self.assertEqual(strata_mcp.split_file_bytes(folder / "other.strata"), 0)
+
     def test_the_picture_reader_counts_by_its_own_figure(self):
         """DL99: setup names the picture reader "vision encoder" in its progress line, not by its file name, so its .part (filled ahead by
         the parallel pieces) was counted whole: the bar said 99% while 16-48% of it had arrived (Boston, 2026-11-15)."""

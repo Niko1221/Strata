@@ -1,0 +1,178 @@
+[
+ {
+  "first_token_s": 0.215,
+  "tokens": 256,
+  "tok_s_after_first": 97.77,
+  "total_s": 2.82,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 41,
+   "prompt_ms": 201.0,
+   "prompt_per_token_ms": 4.902,
+   "prompt_per_second": 204.0,
+   "predicted_n": 256,
+   "predicted_ms": 2619.6,
+   "predicted_per_token_ms": 10.233,
+   "predicted_per_second": 97.7,
+   "draft_n": 92,
+   "draft_n_accepted": 48
+  },
+  "text": "```python\ndef is_prime(n):\n    \"\"\"Return True if n is a prime number, False otherwise.\"\"\"\n    if n < 2:\n        return False\n    if n < 4:\n        return True  # 2 and 3 are prime\n    if n % 2 == 0 or n % 3 == 0:\n        return False\n    i = 5\n    while i * i <= n:\n        if n % i == 0 or n % (i + 2) == 0:\n            return False\n        i += 6\n    return True\n\n\n# --- Tests ---\ndef test_is_prime():\n    assert is_prime(0) is False\n    assert is_prime(1) is False\n    assert is_prime(2) is True\n    assert is_prime(3) is True\n    assert is_prime(4) is False\n    assert is_prime(17) is True\n    assert is_prime(100) is False\n    assert is_prime(97) is True\n    assert is_prime(7919) is True\n    assert is_prime(7920) is False\n    print(\"All",
+  "id": "s1-code",
+  "pass_": 1
+ },
+ {
+  "first_token_s": 0.255,
+  "tokens": 188,
+  "tok_s_after_first": 84.86,
+  "total_s": 2.46,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 38,
+   "prompt_ms": 242.1,
+   "prompt_per_token_ms": 6.371,
+   "prompt_per_second": 157.0,
+   "predicted_n": 188,
+   "predicted_ms": 2214.4,
+   "predicted_per_token_ms": 11.779,
+   "predicted_per_second": 84.9,
+   "draft_n": 4,
+   "draft_n_accepted": 2
+  },
+  "text": "A refrigerator keeps food cold through a continuous refrigeration cycle driven by a compressor and a volatile refrigerant. The refrigerant circulates through a closed loop of coils. Inside the freezer compartment, the refrigerant evaporates in the evaporator coils, absorbing heat from the surrounding air and lowering the temperature. The now-gaseous refrigerant is drawn into the compressor, which squeezes it into a high-pressure, high-temperature gas. This hot gas then flows through the condenser coils on the back or bottom of the unit, where it releases the absorbed heat to the surrounding room and condenses back into a liquid. The liquid refrigerant passes through an expansion valve, which rapidly reduces its pressure, cooling it dramatically before it re-enters the evaporator coils to repeat the cycle. This continuous loop steadily removes heat from inside the refrigerator and expels it outside, maintaining a consistently cold interior that slows bacterial growth and preserves food.",
+  "id": "s2-prose",
+  "pass_": 1
+ },
+ {
+  "first_token_s": 0.324,
+  "tokens": 100,
+  "tok_s_after_first": 91.44,
+  "total_s": 1.41,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 54,
+   "prompt_ms": 310.0,
+   "prompt_per_token_ms": 5.741,
+   "prompt_per_second": 174.2,
+   "predicted_n": 100,
+   "predicted_ms": 1093.9,
+   "predicted_per_token_ms": 10.939,
+   "predicted_per_second": 91.4,
+   "draft_n": 28,
+   "draft_n_accepted": 14
+  },
+  "text": "## Solution\n\n**Step 1:** From 09:40 to 13:40 would be exactly 4 hours.\n\n**Step 2:** But the train arrives at 13:15, which is 25 minutes *before* 13:40.\n\n**Step 3:** 4 hours − 25 minutes = **3 hours 35 minutes**\n\nThe trip takes **3 hours and 35 minutes**.",
+  "id": "s3-math",
+  "pass_": 1
+ },
+ {
+  "first_token_s": 0.246,
+  "tokens": 81,
+  "tok_s_after_first": 83.85,
+  "total_s": 1.2,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 37,
+   "prompt_ms": 231.3,
+   "prompt_per_token_ms": 6.251,
+   "prompt_per_second": 160.0,
+   "predicted_n": 81,
+   "predicted_ms": 965.0,
+   "predicted_per_token_ms": 11.914,
+   "predicted_per_second": 83.9,
+   "draft_n": 0,
+   "draft_n_accepted": 0
+  },
+  "text": "1. Hydrogen (H)\n2. Helium (He)\n3. Lithium (Li)\n4. Beryllium (Be)\n5. Boron (B)\n6. Carbon (C)\n7. Nitrogen (N)\n8. Oxygen (O)\n9. Fluorine (F)\n10. Neon (Ne)",
+  "id": "s4-list",
+  "pass_": 1
+ },
+ {
+  "first_token_s": 0.247,
+  "tokens": 256,
+  "tok_s_after_first": 96.57,
+  "total_s": 2.89,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 41,
+   "prompt_ms": 233.7,
+   "prompt_per_token_ms": 5.7,
+   "prompt_per_second": 175.4,
+   "predicted_n": 256,
+   "predicted_ms": 2651.5,
+   "predicted_per_token_ms": 10.357,
+   "predicted_per_second": 96.5,
+   "draft_n": 92,
+   "draft_n_accepted": 48
+  },
+  "text": "```python\ndef is_prime(n):\n    \"\"\"Return True if n is a prime number, False otherwise.\"\"\"\n    if n < 2:\n        return False\n    if n < 4:\n        return True  # 2 and 3 are prime\n    if n % 2 == 0 or n % 3 == 0:\n        return False\n    i = 5\n    while i * i <= n:\n        if n % i == 0 or n % (i + 2) == 0:\n            return False\n        i += 6\n    return True\n\n\n# --- Tests ---\ndef test_is_prime():\n    assert is_prime(0) is False\n    assert is_prime(1) is False\n    assert is_prime(2) is True\n    assert is_prime(3) is True\n    assert is_prime(4) is False\n    assert is_prime(17) is True\n    assert is_prime(100) is False\n    assert is_prime(97) is True\n    assert is_prime(7919) is True\n    assert is_prime(7920) is False\n    print(\"All",
+  "id": "s1-code",
+  "pass_": 2
+ },
+ {
+  "first_token_s": 0.215,
+  "tokens": 188,
+  "tok_s_after_first": 85.43,
+  "total_s": 2.4,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 38,
+   "prompt_ms": 202.6,
+   "prompt_per_token_ms": 5.332,
+   "prompt_per_second": 187.6,
+   "predicted_n": 188,
+   "predicted_ms": 2199.7,
+   "predicted_per_token_ms": 11.701,
+   "predicted_per_second": 85.5,
+   "draft_n": 4,
+   "draft_n_accepted": 2
+  },
+  "text": "A refrigerator keeps food cold through a continuous refrigeration cycle driven by a compressor and a volatile refrigerant. The refrigerant circulates through a closed loop of coils. Inside the freezer compartment, the refrigerant evaporates in the evaporator coils, absorbing heat from the surrounding air and lowering the temperature. The now-gaseous refrigerant is drawn into the compressor, which squeezes it into a high-pressure, high-temperature gas. This hot gas then flows through the condenser coils on the back or bottom of the unit, where it releases the absorbed heat to the surrounding room and condenses back into a liquid. The liquid refrigerant passes through an expansion valve, which rapidly reduces its pressure, cooling it dramatically before it re-enters the evaporator coils to repeat the cycle. This continuous loop steadily removes heat from inside the refrigerator and expels it outside, maintaining a consistently cold interior that slows bacterial growth and preserves food.",
+  "id": "s2-prose",
+  "pass_": 2
+ },
+ {
+  "first_token_s": 0.304,
+  "tokens": 100,
+  "tok_s_after_first": 94.51,
+  "total_s": 1.35,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 54,
+   "prompt_ms": 290.6,
+   "prompt_per_token_ms": 5.381,
+   "prompt_per_second": 185.8,
+   "predicted_n": 100,
+   "predicted_ms": 1059.1,
+   "predicted_per_token_ms": 10.591,
+   "predicted_per_second": 94.4,
+   "draft_n": 28,
+   "draft_n_accepted": 14
+  },
+  "text": "## Solution\n\n**Step 1:** From 09:40 to 13:40 would be exactly 4 hours.\n\n**Step 2:** But the train arrives at 13:15, which is 25 minutes *before* 13:40.\n\n**Step 3:** 4 hours − 25 minutes = **3 hours 35 minutes**\n\nThe trip takes **3 hours and 35 minutes**.",
+  "id": "s3-math",
+  "pass_": 2
+ },
+ {
+  "first_token_s": 0.234,
+  "tokens": 81,
+  "tok_s_after_first": 84.37,
+  "total_s": 1.18,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 37,
+   "prompt_ms": 221.3,
+   "prompt_per_token_ms": 5.981,
+   "prompt_per_second": 167.2,
+   "predicted_n": 81,
+   "predicted_ms": 958.8,
+   "predicted_per_token_ms": 11.837,
+   "predicted_per_second": 84.5,
+   "draft_n": 0,
+   "draft_n_accepted": 0
+  },
+  "text": "1. Hydrogen (H)\n2. Helium (He)\n3. Lithium (Li)\n4. Beryllium (Be)\n5. Boron (B)\n6. Carbon (C)\n7. Nitrogen (N)\n8. Oxygen (O)\n9. Fluorine (F)\n10. Neon (Ne)",
+  "id": "s4-list",
+  "pass_": 2
+ }
+]

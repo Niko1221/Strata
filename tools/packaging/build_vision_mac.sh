@@ -1,7 +1,7 @@
 #!/bin/bash
 # tools/packaging/build_vision_mac.sh - the picture reader for the Mac engine package: strata-vision for macOS arm64, Strata's own tower with its
 # Metal kernels (`--gpu` reads pictures on the Mac's GPU, without it on the CPU). One program for both: Apple Silicon always has
-# the Metal framework, the Metal engine needs it too. No llama.cpp source is compiled; --llama is still accepted and ignored.
+# the Metal framework, the Metal engine needs it too. No llama.cpp source is compiled.
 #
 #   tools/packaging/build_vision_mac.sh --out <folder> [--build <build folder>] [--jobs N]
 #
@@ -13,7 +13,6 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out="" build="" jobs=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --llama) shift 2 ;;     # (no longer used: the reader holds no llama.cpp code)
     --out) out="$2"; shift 2 ;;
     --build) build="$2"; shift 2 ;;
     --jobs) jobs="$2"; shift 2 ;;

@@ -130,7 +130,7 @@ test('the composer is wired to the guard, before the command menu and the send b
   assert.match(chat, /const ime = useRef\(createImeGuard\(\)\)/);
   assert.match(chat, /onCompositionStart=\{\(\) => ime\.current\.compositionStart\(\)\}/);
   assert.match(chat, /onCompositionEnd=\{\(e\) => ime\.current\.compositionEnd\(e\.timeStamp\)\}/);
-  assert.match(chat, /onBlur=\{\(\) => ime\.current\.reset\(\)\}/);
+  assert.match(chat, /onBlur=\{\(\) => (?:\{ )?ime\.current\.reset\(\)/);
   const at = chat.indexOf('ime.current.keyDown(');
   assert.ok(at > 0);
   assert.ok(at < chat.indexOf("// The command menu owns the keyboard while it is open."), 'the guard runs before the command menu');

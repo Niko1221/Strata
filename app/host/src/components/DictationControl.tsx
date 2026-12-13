@@ -104,15 +104,16 @@ export function DictationControl({ draft, onDraft, sessionId, disabled }: {
         }
     }, [draft]);
     const title = state === 'unsupported' ? 'Dictation unavailable' : state === 'error' ? 'Dictation stopped' : state === 'finished' ? 'Dictation finished' : state === 'starting' ? 'Starting microphone…' : state === 'finishing' ? 'Finishing dictation…' : state === 'speaking' ? 'Listening to you…' : 'Ready to listen';
+    const portalHost = (typeof document !== 'undefined' && document.getElementById('composer-dictation-slot')) || (typeof document !== 'undefined' ? document.body : null);
     return <>
     <button className="composer-mic" data-speech-supported={!!constructor} aria-label={tr("Speech to text")} title={tr("Speech to text \u00B7 {0}", [shortcut])} aria-keyshortcuts={ariaShortcut} disabled={disabled && !listening} aria-pressed={listening} aria-controls={visible ? 'dictation-feedback' : undefined} onClick={toggle}><Icon name="mic" size={19}/></button>
-    {tr(visible ? createPortal(<aside id="dictation-feedback" className="dictation-feedback" aria-label={tr("Dictation")} data-active={listening || undefined}>
+    {tr(visible && portalHost ? createPortal(<aside id="dictation-feedback" className="dictation-feedback" aria-label={tr("Dictation")} data-active={listening || undefined}>
       <div className="dictation-feedback__head"><span className="dictation-feedback__icon"><Icon name={state === 'finished' ? 'check' : 'mic'} size={19}/></span><strong role="status">{tr(title)}</strong><IconBtn name="x" title={tr("Close dictation")} onClick={close}/></div>
       {tr(listening ? <div className="voice-wave" data-speaking={state === 'speaking' || undefined} aria-hidden="true">{tr([0, 1, 2, 3, 4].map(i => <span key={i} style={{ animationDelay: `${i * 100}ms` }}/>))}</div> : null)}
       <p className="small muted">{tr(state === 'unsupported' ? 'This browser does not provide speech recognition. Use your computer’s built-in dictation in the message box.' : state === 'error' ? error : state === 'finished' ? (spoken ? 'Text is in your message box. Review it before sending.' : 'No text was added. Your draft is ready to edit.') : 'Speak naturally. A 3.5-second pause finishes dictation. Text appears in your message box without sending.')}</p>
       {tr(spoken ? <p className="dictation-feedback__transcript">{tr(spoken)}</p> : null)}
       <div className="dictation-feedback__actions"><kbd>{tr(shortcut)}</kbd>{tr(listening ? <Btn size="sm" onClick={() => controller.current?.stop()} disabled={state === 'finishing'}>{tr("Stop")}</Btn> : <>{tr(constructor ? <Btn size="sm" onClick={toggle}>{tr(state === 'error' ? 'Try again' : 'Speak again')}</Btn> : null)}<Btn size="sm" onClick={close}>{tr("Done")}</Btn></>)}</div>
       {tr(listening ? <p className="xs muted dictation-feedback__provider">{tr("Uses your browser\u2019s speech service.")}</p> : null)}
-    </aside>, document.body) : null)}
+    </aside>, portalHost) : null)}
   </>;
 }

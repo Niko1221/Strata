@@ -30,5 +30,5 @@ test('the Models page waits on it for the download size, Tune model and the prim
   assert.match(src, /!loadedSelected && !listPending && !installed\?\.ready && selectedSize\?\.download_gb/);
   assert.match(src, /<Btn icon="gauge" disabled=\{listPending \|\|/);
   assert.match(src, /<Btn variant="primary" icon="models" disabled=\{pending \|\| listPending \|\|/);
-  assert.match(src, /tr\(pending \|\| listPending \? 'Checking…' : installed\?\.ready \? 'Load model' : 'Download & load'\)/);
+  assert.match(src, /tr\(pending \|\| listPending \? 'Checking…' : installed\?\.ready \? \(installed\.settings_epoch\?\.refresh \? 'Prepare again & load' : 'Load model'\) : 'Download & load'\)/);
 });

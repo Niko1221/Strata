@@ -43,7 +43,7 @@ Like any download, each connection below shows the other side your IP address an
 | What | Where it goes | When |
 | --- | --- | --- |
 | Model files, the picture reader, the speed-up layer (MTP) | huggingface.co, or the mirror in `HF_ENDPOINT` if you set one | When you install a model |
-| The same files from ModelScope, for PCs that cannot reach Hugging Face | modelscope.cn | Only if you ask for it (`--source modelscope`). Strata never switches to it by itself |
+| The same files from ModelScope | modelscope.cn | For the Qwen4 files that both hosts hold and Strata pins by SHA-256 (Unsloth's GGUFs and the draft layer), the **Download source** setting decides: **Automatic** (the default) measures both hosts for a few seconds when the download starts, uses the faster one, says which and why, and switches to the other if the first fails or crawls; **Hugging Face** never touches ModelScope; **ModelScope** uses it first. Every file is checked against the same pinned SHA-256 whichever host sent it. Other models come from Hugging Face unless you ask for ModelScope (`--source modelscope`, or the setting) |
 | Engine, Terminal and Control updates | The signed feed on GitHub Releases of Niko1221/Strata | When you install an engine, press **Update engine** or **Check for updates**, or run `strata update`. Opening **Settings, Engine** does not connect: it shows the result of your last check |
 | App updates | `latest.json` on the same GitHub Releases, through Tauri's updater | When you press **Check for updates** or **Update Strata** |
 | llama.cpp source code (a fixed commit) | github.com/ggml-org/llama.cpp | During a model install, if it is not on your PC yet. Strata uses only its model-preparation scripts |
