@@ -17,6 +17,15 @@ void check(bool cond, const char* msg) {
 int main() {
     using namespace strata::core;
 
+    // Older headers have no alignment fields. An older driver cannot populate them either.
+    struct LegacySm { unsigned smCount; };
+    struct ExtendedSm { unsigned smCount, minSmPartitionSize, smCoscheduledAlignment; };
+    check(green_sm_alignment(LegacySm{160}, 13000) == 8 &&
+          green_sm_alignment(ExtendedSm{160, 16, 32}, 12090) == 8 &&
+          green_sm_alignment(ExtendedSm{160, 16, 32}, 13000) == 32 &&
+          green_sm_alignment(ExtendedSm{160, 16, 8}, 13000) == 16,
+          "use alignment metadata only with capable headers and driver");
+
     // Env parsing: unset/0 stays off
     check(green_prefill_sms_env(nullptr) == 0 && green_prefill_sms_env("") == 0 &&
           green_prefill_sms_env("0") == 0 && green_prefill_sms_env("-16") == 0,

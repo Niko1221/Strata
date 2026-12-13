@@ -217,13 +217,13 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
     100% GPU-resident with unchanged arithmetic). (Latency-budget prefill sizing follows Perence's compute+BW chunk
     sizing, MIT, and vLLM's chunked-prefill token budget, Apache-2.0.)
   - **Two-way disjoint CUDA Green Contexts (opt-in, one GPU with `--no-prefill-borrow` + `STRATA_BATCH_CONCURRENT_READ=1`):**
-    `STRATA_GREEN_PREFILL_SMS=N` (requires CUDA 12.4+ / driver >= 550, e.g., `98` or `128` on RTX 5090) partitions the
-    GPU into two disjoint 8-SM-aligned green contexts: a prefill partition (`N` rounded up to alignment) and a decode
-    partition (remaining SMs). Decode streams and CUDA graphs bind to the decode partition while concurrent prefill
-    chunks meeting the compute-bound gate `STRATA_GREEN_PREFILL_MIN_TOKENS` (default `512` tokens) run on the prefill
-    partition via a persistent unpinned worker thread, restoring full-GPU streams when idle. Falls back cleanly to
-    default streams on older drivers, unsupported GPUs, or non-CUDA backends. (Two-way disjoint 8-SM partitioning
-    follows Perence, MIT.)
+    `STRATA_GREEN_PREFILL_SMS=N` requests prefill SMs. Unset, empty or nonpositive disables the split.
+    Use `--serve` and set `--batch` to at least 2. The planner rounds up to alignment (at least 8 SMs) and caps the request
+    to leave room for decode. Check the startup log for the actual split. Decode streams and graphs use the rest.
+    `STRATA_GREEN_PREFILL_MIN_TOKENS` sets the minimum concurrent chunk size for the prefill partition (default
+    `512` tokens; zero or negative allows every eligible chunk). This needs CUDA 12.4+ headers and a driver with
+    Green Context support including `cuGreenCtxStreamCreate`. Otherwise the engine uses the default streams.
+    (Two-way disjoint partitioning follows Perence, MIT.)
 - **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
   half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
   so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
