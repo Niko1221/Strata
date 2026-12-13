@@ -99,14 +99,14 @@ export const QWEN4_RAM_RESERVE_WORK_HINT = 'Keeps 20% of memory free for other p
 export const QWEN4_RAM_RESERVE_PERFORMANCE_HINT = 'Keeps 2 GB of memory free for the system.';
 export const qwen4RamReserveHint = (profile?: string | null): string => String(profile ?? '').toLowerCase() === 'performance' ? QWEN4_RAM_RESERVE_PERFORMANCE_HINT : QWEN4_RAM_RESERVE_WORK_HINT;
 
-/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors server/qwen4.mjs and terminal/strata_control/qwen4_family.py). Off by default. */
+/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors server/qwen4.mjs and terminal/strata_control/qwen4_family.py). Unset: the Control chooses (the main engine when the model does not fit the card, NVIDIA and Intel, and the engine declares it); 1 forces it, 0 forces strata-q4-lite. */
 export const QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN';
 export const QWEN4_ON_MAIN_CAPABILITY = 'strata_on_main';
 export const QWEN4_ON_MAIN_SWITCH = Object.freeze({
   id: 'qwen4_on_main',
   label: 'Use main strata engine',
   group: 'Serving',
-  hint: 'Opt-in: converts the dense half of Compact/Balanced/Ultra once and runs routed experts in place on the main strata engine with CPU pool offload (sets STRATA_QWEN4_ON_MAIN=1).',
+  hint: 'Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel).',
   default: 'off' as const,
   env: Object.freeze({ [QWEN4_ON_MAIN_ENV]: '1' }),
 });

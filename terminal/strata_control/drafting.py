@@ -940,7 +940,7 @@ def is_qwen4_strata_tier(model_name: str | None = None, *, args: list[Any] | Non
         build = qwen4_family.build_of_model_name(model_name or (cfg or {}).get("model_name"))
         if not build and args:
             build = qwen4_family.build_of_file(_flag_value(args, "--model") or _flag_value(args, "--native"))
-        return bool(build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, be))
+        return bool(build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, be, **({"env": qwen4_family.saved_route_env(cfg, args)} if isinstance(cfg, dict) and qwen4_family.saved_route_env(cfg, args) else {})))
     except Exception:                                    # noqa: BLE001
         return False
 
