@@ -12324,6 +12324,13 @@ def qwen4_mtp_sidecar(a, own: bool = False) -> tuple[Path | None, str | None]:
     return qwen4_family.mtp_sidecar_choice(getattr(a, "mtp_sidecar", None), own_mtp=own_mtp)
 
 
+def qwen4_require_sidecar(path: Path | None, ready: bool, reason=None) -> None:
+    """Stop before carrying an old draft into a config that asked for a different one."""
+    if path is not None and not ready:
+        detail = f" ({reason})" if reason else ""
+        fail(f"could not prepare the requested MTP sidecar: {path}{detail}", "check the sidecar and try again, or use --mtp off")
+
+
 def qwen4_gguf_sidecar_mtp_rt(prep: Path, sidecar: Path, kind: str) -> Path:
     """Prepare or resolve an explicit standalone MTP sidecar for a Qwen4 GGUF build (non-Metal):
     - `kind == "rt"`: already-packed runtime folder holding dense.bin, returned as-is (never modified).
@@ -12355,7 +12362,7 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     """The draft layer of a UD build on a Mac (Q4-METAL2, M5 Max, released engine 0.1.74: greedy-identical to no drafting, 1.45-1.8x faster): the .strata tiers' Metal layout.  MTP.strata (0.38 GB, fetched with
     a fresh download or when the person names the layer; an installed model with Auto only uses one that is already there) -> qwen4_mtp_strata_to_gguf.py -> <prep>/mtp/mtp-q2_0.gguf, and <prep>/mtp/rt holding the
     draft vocab; the start passes `--mtp <prep>/mtp/rt --spec 3`.  The GGUF reads the MTP experts from the .strata it was made from, so the path is recorded beside it (mtp-source.txt) and the start
-    checks it.  None (one plain line) when it cannot be made: the model runs without drafting."""
+    checks it.  A failed explicit sidecar stops setup; a failed default leaves drafting off."""
     if strata_override is not None:
         strata = strata_override
     elif defer:
@@ -12382,9 +12389,12 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
         if vocab.is_file() and not (rt / vocab.name).is_file():
             shutil.copyfile(vocab, rt / vocab.name)
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
+        qwen4_require_sidecar(strata_override, False, e)
         warn(f"the draft layer could not be prepared ({e}): the model runs without drafting")
         return None
-    return rt if gguf.is_file() else None
+    ready = gguf.is_file()
+    qwen4_require_sidecar(strata_override, ready)
+    return rt if ready else None
 
 
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
@@ -12861,6 +12871,8 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     mtp_ok = qwen4_metal_prepare(mp, strata, ple_path, tok, mtp_strata)
     mtp_rt_out = sidecar_path if (mtp_mode != "off" and sidecar_kind == "rt") else (mp["mtp_rt"] if mtp_ok else None)
     mtp_ok = mtp_rt_out is not None
+    if mtp_mode != "off":
+        qwen4_require_sidecar(sidecar_path, mtp_ok)
     vision_ok = qwen4_metal_vision(mp, vision_strata) if vision else False
     reader = Path(eng) / VEXE
     if vision_ok and not reader.is_file():
@@ -13069,18 +13081,22 @@ def qwen4_main_prepare_if_needed(
         mtp_strata = None
     elif explicit:
         mtp_strata = Path(explicit)
-        if not mtp_strata.is_file():
-            return cfg
     else:
         mtp_strata = Path(mtp_raw) if mtp_raw and Path(str(mtp_raw)).is_file() else qwen4_family.find_mtp(strata, [folder])
     vis_arg = args[args.index("--vision") + 1] if "--vision" in args[:-1] and not str(args[args.index("--vision") + 1]).startswith("--") else None
     vision_strata = Path(vis_arg) if vis_arg and Path(vis_arg).is_file() else qwen4_family.find_vision(strata, [folder])
     mp = qwen4_family.main_paths(folder, build)
+    # An explicit draft is the exception to fallback: cfg may still name a previous runtime.
+    requested = mtp_strata if explicit else None
+    if requested is not None:
+        qwen4_require_sidecar(requested, requested.is_file(), "file not found")
     try:
         res = qwen4_main_prepare(mp, strata, ple, tok, mtp_strata, vision_strata, build=build, free_bytes=free_bytes)
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
+        qwen4_require_sidecar(requested, False, e)
         warn(f"could not prepare {build} for the main strata engine ({e}); staying on {qwen4_family.STRATA_PROGRAM}")
         return cfg
+    qwen4_require_sidecar(requested, res["ok"] and res["mtp_ok"], res.get("message"))
     if not res["ok"]:
         return cfg
 
@@ -13197,6 +13213,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if not prep["ok"]:
         return None
     mtp_ok = bool(prep["mtp_ok"])
+    qwen4_require_sidecar(sidecar_path, mtp_ok)
     vision_ok = bool(prep["vision_ok"])
     reader = Path(eng) / VEXE
     if vision_ok and not reader.is_file():
