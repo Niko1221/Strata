@@ -1,0 +1,111 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,4 @@
++#include "window.hpp"
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
+ #include "../comm/split_dflash2.hpp"
+@@ -5392,6 +5393,7 @@
+         for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
+         std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
+                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
++        vm103::setup();
+     }
+ #if defined(STRATA_USE_HIP)
+     {
+@@ -14424,39 +14426,12 @@
+                 float*& h = hand[si];
+                 const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
+                 const int dev_to = split_same ? dev_from : stages[si]->dev;
+-                bool p2p_allocated = false;
+-                // STRATA_P2P_HANDOFF=1 (opt-in; #6023 did it whenever two cards can reach each other): the hand-off buffer sits in
+-                // the next stage's VRAM and the stage before writes it over P2P; unset, it is pinned host memory as before
+-                static const bool p2p_handoff = [] {
+-                    const char* v = std::getenv("STRATA_P2P_HANDOFF");
+-                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+-                }();
+-                if (p2p_handoff && !split_same && dev_from != dev_to) {
+-                    int can01 = 0, can10 = 0;
+-                    if (cudaDeviceCanAccessPeer(&can01, dev_from, dev_to) == cudaSuccess &&
+-                        cudaDeviceCanAccessPeer(&can10, dev_to, dev_from) == cudaSuccess && can01 && can10) {
+-                        cudaError_t e0 = cudaSuccess, e1 = cudaSuccess;
+-                        {
+-                            const strata::core::OnDevice on0(dev_from);
+-                            e0 = cudaDeviceEnablePeerAccess(dev_to, 0);
+-                            if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
+-                        }
+-                        {
+-                            const strata::core::OnDevice on1(dev_to);
+-                            e1 = cudaDeviceEnablePeerAccess(dev_from, 0);
+-                            if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
+-                        }
+-                        if (e0 == cudaSuccess && e1 == cudaSuccess) {
+-                            const strata::core::OnDevice on_dst(dev_to);
+-                            if (cudaMalloc((void**) &h, hb) == cudaSuccess && cudaMemset(h, 0, hb) == cudaSuccess) {
+-                                p2p_allocated = true;
+-                            } else {
+-                                cudaGetLastError();
+-                                if (h != nullptr) { cudaFree(h); h = nullptr; }
+-                            }
+-                        }
+-                    }
+-                }
++
++                if (dev_from!=0 || dev_to!=1 || hb>vm103::reserved || !vm103::address) return 1;
++                h=reinterpret_cast<float*>(vm103::address);
++                if (cudaMemset(h,0,hb)!=cudaSuccess || cudaDeviceSynchronize()!=cudaSuccess) return 1;
++                std::fprintf(stderr,"transfer check: decode 0 -> 1, %zu bytes, peer VRAM\n",hb);
++                bool p2p_allocated=true;
+                 if (!p2p_allocated) {
+                     float* hh = nullptr;
+                     if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -1,3 +1,4 @@
++#include "window.hpp"
+ // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/prefill/prefill.hpp"
+@@ -8813,25 +8814,9 @@
+             // The current hand-off slot was used two chunks ago.
+             float* h = m.hand[hand_buf_];
+             const int hp = m.hand_pieces;
+-            bool p2p_stage = false;
+-            if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
+-                next_->impl_->R != nullptr && T <= next_->impl_->T) {
+-                int can01 = 0, can10 = 0;
+-                if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
+-                    cudaDeviceCanAccessPeer(&can10, next_->impl_->device, m.device) == cudaSuccess && can01 && can10) {
+-                    int prevd = 0;
+-                    cudaGetDevice(&prevd);
+-                    cudaSetDevice(m.device);
+-                    cudaError_t pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
+-                    if (pe0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+-                    cudaSetDevice(next_->impl_->device);
+-                    cudaError_t pe1 = cudaDeviceEnablePeerAccess(m.device, 0);
+-                    if (pe1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+-                    cudaSetDevice(prevd);
+-                    p2p_stage = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
+-                                (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
+-                }
+-            }
++
++            bool p2p_stage=hp==0 && next_->impl_ && m.device==0 && next_->impl_->device==1 && next_->impl_->R && T<=next_->impl_->T;
++            if(!p2p_stage){err="Unexpected transfer route";return false;}
+             if (hp > 0) {
+                 // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
+                 // state on_stage_chunk saves, the error check), the next stage's uploads wait on the pieces' events
+@@ -8879,11 +8864,12 @@
+                     err = std::string("prefill: the layer split's P2P hand-off event: ") + cudaGetErrorString(cudaGetLastError());
+                     return false;
+                 }
+-                if (cudaMemcpyPeerAsync(next_->impl_->R, next_->impl_->device, m.R, m.device, (size_t) T * D * 4, m.cs) != cudaSuccess ||
++                if (!vm103::copy(next_->impl_->R, m.R, (size_t) T * D * 4, m.cs) ||
+                     cudaEventRecord(m.p2p_ev, m.cs) != cudaSuccess) {
+                     err = std::string("prefill: the layer split's P2P hand-off copy: ") + cudaGetErrorString(cudaGetLastError());
+                     return false;
+                 }
++                std::fprintf(stderr,"transfer check: prefill 0 -> 1, %zu bytes, peer VRAM\n",(size_t) T * D * 4);
+                 next_->hand_in_ = next_->impl_->R;
+             } else {
+                 next_->hand_in_ = h;
