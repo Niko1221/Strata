@@ -345,15 +345,13 @@ inline float g_route_prior() {
 // other backend OFF unless STRATA_ROUTE_WIN=1 (#3476: the PR measured +9% decode on a gfx1201 R9700 with bitwise equal outputs and
 // had it on for every HIP card; we have not repeated that measurement, so it is opt-in).  STRATA_ROUTE_WIN=0 turns it off on gfx906.
 inline bool route_window_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_ROUTE_WIN");
+    const char* v = std::getenv("STRATA_ROUTE_WIN");
 #if defined(STRATA_HIP_GFX906)
-        return v == nullptr || v[0] != '0';
+    return v == nullptr || v[0] != '0';
 #else
-        return v != nullptr && v[0] == '1';
+    if (v != nullptr) return v[0] == '1';
+    return strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_WIN", true);
 #endif
-    }();
-    return on;
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #ifdef STRATA_Q4_OPT
