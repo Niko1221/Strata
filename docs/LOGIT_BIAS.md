@@ -72,5 +72,22 @@ being silently ignored. The engine advertises
 MTP target verification applies the bias; the draft model is not biased, so a
 restrictive list may reduce draft acceptance. Ordinary MTP was tested. The
 experimental coupled/rejection-sampling combinations and multi-GPU execution
-were not validated in this campaign. There is no startup bias-file option in
-this change: send the field with each request.
+were not validated in this campaign.
+
+## Startup defaults in the Hakua native engine
+
+Use `--logit-bias-file PATH` for a fixed table. A nonempty command-line
+path takes precedence over `STRATA_LOGIT_BIAS_FILE`. The engine reads the
+file once at startup. Without either setting there is no default table.
+
+- A lowercase `.f32` or `.bin` suffix selects one little-endian float32 per
+  vocabulary entry, in token ID order. Rename older binary files that lack
+  one of these suffixes.
+- All other filenames select a single text line such as `42:2.5,43:-100`.
+  A text file can have exactly the same byte count as a binary table.
+
+The input range and exclusion rule above apply to both sources. Each
+served request starts from the default table. Omitting the request field
+keeps those defaults. Finite entries add, even if their sum equals -100.
+An explicit ban in either input wins. If their union excludes every token,
+the native server rejects the request before assigning a batch slot.

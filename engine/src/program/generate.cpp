@@ -1360,7 +1360,7 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
-                 "  --logit-bias-file PATH  default GPU logit bias table (.f32[n_vocab] or id:value text; also STRATA_LOGIT_BIAS_FILE)\n"
+                 "  --logit-bias-file PATH  default GPU bias from .f32/.bin or id:value text (overrides STRATA_LOGIT_BIAS_FILE)\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -9259,6 +9259,10 @@ int main(int argc, char** argv) {
         }
         if (!bias_path.empty()) {
             std::string berr;
+            if (n_vocab <= 0 || n_vocab > std::numeric_limits<int>::max()) {
+                std::fprintf(stderr, "strata generate: invalid logit_bias vocabulary size\n");
+                return 1;
+            }
             if (!strata::core::load_logit_bias_file(bias_path, (int) n_vocab, default_logit_bias, berr)) {
                 std::fprintf(stderr, "strata generate: --logit-bias-file: %s\n", berr.c_str());
                 return 1;
@@ -21013,9 +21017,11 @@ int main(int argc, char** argv) {
             }
 #endif
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
-            std::vector<float> req_bias;
+            // Both admission paths use the same merged bias for sampling and slot padding.
+            std::vector<float> effective_bias;
             std::string bias_error;
-            if (req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) {
+            if ((req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, effective_bias, bias_error)) ||
+                !strata::core::merge_logit_bias(default_logit_bias, effective_bias, bias_error)) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
             }
@@ -21517,8 +21523,7 @@ int main(int argc, char** argv) {
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
                     bs[(size_t) b].pad_ready = false;
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
-                    const std::vector<float> eff_bias_b = strata::core::merge_logit_bias(default_logit_bias, req_bias);
-                    if (!ver.set_slot_logit_bias(b, eff_bias_b, err)) {   // and its own logit bias
+                    if (!ver.set_slot_logit_bias(b, effective_bias, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -21533,7 +21538,7 @@ int main(int argc, char** argv) {
                     held.resize((size_t) rd_from);
                     const bool held_cvec = sl.cvec;
                     sl = BSlot{};
-                    sl.pad_bias_free = req_bias.empty();
+                    sl.pad_bias_free = effective_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
@@ -23737,8 +23742,7 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
-            const std::vector<float> eff_bias = strata::core::merge_logit_bias(default_logit_bias, req_bias);
-            if (!ver.set_logit_bias(eff_bias, err) || (pipe && !ver_b.set_logit_bias(eff_bias, err))) {
+            if (!ver.set_logit_bias(effective_bias, err) || (pipe && !ver_b.set_logit_bias(effective_bias, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -26009,8 +26013,7 @@ int main(int argc, char** argv) {
                 if (cont) {
                     bs[(size_t) admit_slot].pad_ready = false;
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
-                    const std::vector<float> eff_bias_admit = strata::core::merge_logit_bias(default_logit_bias, req_bias);
-                    if (!ver.set_slot_logit_bias(admit_slot, eff_bias_admit, err)) {   // and its own logit bias
+                    if (!ver.set_slot_logit_bias(admit_slot, effective_bias, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -26018,7 +26021,7 @@ int main(int argc, char** argv) {
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                     sl = BSlot{};
-                    sl.pad_bias_free = req_bias.empty();
+                    sl.pad_bias_free = effective_bias.empty();
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     sl.req_gen = next_batch_gen++;
