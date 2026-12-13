@@ -163,8 +163,32 @@ def _missing_parts(report: dict) -> list[dict]:
     return found[:12]
 
 
+def context_flags(arch) -> tuple[str, ...]:
+    """The flags a run config of this engine spells its context with, in the order they are tried (each engine spells it its own way).  The Qwen4-35B-A3B engine (`qwen4exp_q4_lite`) takes it three ways:
+    `--max-ctx` (the .strata tiers, qwen4_family.STRATA_BUILD_FLAGS), `--max-context` (the GGUF builds and the main route) and `--ctx`; it was read as `--ctx` only, so the app saw no context for any of
+    them and its Load model ran the whole setup again (W1-14: a re-run that also fetched a newer engine).  The ONE table of both readers (this file and tools/strata_mcp.py)."""
+    if arch == "hy4-flash":
+        return ("--context",)
+    if arch == "ling32":
+        return ("--ctx",)
+    if arch == "qwen4exp_q4_lite":
+        return ("--max-ctx", "--max-context", "--ctx")
+    return ("--max-context",)
+
+
+def context_word(cfg: dict, args=None) -> str | None:
+    """The context a run config names, as the word in its args (None when it names none)."""
+    args = args if args is not None else cfg.get("args")
+    args = [str(x) for x in args] if isinstance(args, list) else []
+    for flag in context_flags(cfg.get("arch")):
+        word = _arg(args, flag)
+        if word is not None:
+            return word
+    return None
+
+
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--ctx" if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else "--max-context")        # each engine spells its context its own way
+    context = context_word(cfg, cfg["args"])
     context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
         context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
     backend = cfg.get("backend")
