@@ -1589,11 +1589,15 @@ def gpu_reader(index=0, amd=False):
     return nv
 
 
-def monitor_reader(index=0, amd=False):
-    """The Monitor's reader (Telemetry): gpu_reader's, except that with the AMD backend on Windows, where the amdgpu sysfs reader
-    has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
-    (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
-    gpu_reader, so their decisions are unchanged."""
+def monitor_reader(index=0, amd=False, *, backend=None):
+    """Read the engine's GPU for the Monitor. Linux SYCL uses the Intel reader even when NVML sees another card (#9823).
+    Windows AMD uses the driver's ADL2 when sysfs is unavailable (#4884). Apple Silicon temperature and power are
+    available here with STRATA_MACOS_SENSORS=1. VRAM checks and drafter sizing still use gpu_reader."""
+    if backend == "sycl" and not amd and sys.platform.startswith("linux"):
+        reader = _Intel(index)
+        if not reader.ok():
+            reader.note = "Intel GPU telemetry is unavailable"
+        return reader
     g = gpu_reader(index, amd)
     if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
@@ -1864,19 +1868,20 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, *, backend=None):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
         PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay card 0's, gpu_pcie_bottleneck names the
         card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
-        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301)."""
+        AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301). `backend`: the engine backend, used
+        to select the Linux SYCL reader even on a machine that also has an NVIDIA card."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
+        self.gpus = [(i, monitor_reader(i, amd, backend=backend)) for i in idx]
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
         try:
