@@ -1098,6 +1098,7 @@ struct Options {
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
+    int64_t spec_long_ctx = 0;   ///< ONE-ENG: a request whose prompt has this many tokens or more drafts one token (a window of 2) whatever --spec K says; 0 = off
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -1416,6 +1417,8 @@ void usage() {
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
                  "                       (setup writes 0.5; --calibrate measures it on this PC, see docs/DETAILS.md)\n"
+                 "  --spec-long-ctx N    a request whose prompt has N tokens or more drafts one token per check whatever\n"
+                 "                       --spec says (a deeper window pays at a short context, costs at a long one); 0 = off\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
@@ -4291,6 +4294,7 @@ int main(int argc, char** argv) {
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") { o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0; o.adapt_async_given = o.adapt_async; }
         else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
+        else if (a == "--spec-long-ctx") o.spec_long_ctx = std::max<int64_t>(0, std::atoll(next("--spec-long-ctx")));
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
@@ -18687,6 +18691,7 @@ int main(int argc, char** argv) {
         // --draft auto: a request that drafts with the MTP layer has its own widest window (the MTP loses to itself above 4 on Blackwell), the DFlash2 requests S_mtp_wide
         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
+        int S_mtp_uncapped = -1;  // --spec-long-ctx: the window before a long prompt capped it
         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
         int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
@@ -22668,6 +22673,15 @@ int main(int argc, char** argv) {
                 S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
                 S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+            }
+            // ONE-ENG --spec-long-ctx N: a deeper MTP window pays at a short context and costs at a long one (RTX 5070, v2 Compact: --spec 3
+            // short 131.8 vs 118.1 tok/s, 16K 159.4 vs 180.8); the drafts are only proposals, the verified tokens are the same (200 of 200 ids
+            // in 8 of 8 cases on a P100).  A request whose prompt has N tokens or more drafts one token.
+            if (o.spec_long_ctx > 0 && use_mtp && !req_df2) {
+                if (S_mtp_uncapped < 0) S_mtp_uncapped = S_mtp;
+                else if (!(use_df2 && o.draft_auto)) S_mtp = S_mtp_uncapped;
+                if (n >= o.spec_long_ctx && S_mtp > 2) S_mtp = 2;
+                mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
