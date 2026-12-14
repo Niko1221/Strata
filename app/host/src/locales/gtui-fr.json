@@ -144,7 +144,6 @@
  "q485": "{0} · +{1} Go à télécharger · lue depuis le disque ici",
  "q486": "Table des mots standard",
  "q487": "Table des mots en pleine précision",
- "q488": "Un peu plus proche du modèle d'origine sur les versions les plus grandes (quelques pour cent sur Q4_K_S), aucun changement sur la plus petite.",
- "q489": "Sur ce PC, elle est lue depuis le disque : les réponses commencent un peu plus tard.",
- "q490": "Sur ce Mac, elle est lue depuis le disque : les réponses commencent un peu plus tard."
+ "q488": "Jusqu'à quelques pour cent plus proche du modèle d'origine sur Q4_K_S, aucun changement sur les plus petites versions.",
+ "q489": "Sur ce PC, elle est lue depuis le disque : les réponses commencent un peu plus tard."
 }

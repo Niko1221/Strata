@@ -83,20 +83,30 @@ class Offer(unittest.TestCase):
                     self.assertIn("not published yet", why, (b, be))
                 self.assertFalse(set(KQ) & set(F.offered_builds(be)), be)
 
-    def test_once_public_they_run_on_nvidia_amd_and_intel_and_the_mac_waits_for_its_kernels(self):
+    def test_once_public_they_run_on_nvidia_amd_intel_and_a_mac_with_the_new_engine(self):
         with mock.patch.object(F, "KQ_PUBLIC", True), engine(None):
-            for be in ("cuda", "hip", "sycl"):
+            for be in ("cuda", "hip", "sycl", "metal"):                                          # no engine installed: offered (the install brings the current one)
                 self.assertEqual([b for b in KQ if F.gsq_hidden(b, be)], [], be)
                 self.assertTrue(set(KQ) <= set(F.offered_builds(be)), be)
-            self.assertEqual(F.ENGINE_FEATURE_MIN["metal_kquants"], None)
             for b in KQ:
-                self.assertIn("no kernels", F.gsq_hidden(b, "metal"), b)
-            with mock.patch.dict(F.ENGINE_FEATURE_MIN, {"metal_kquants": "0.1.81"}):        # the one change once the Mac engine has Q2_K / Q3_K expert kernels
+                self.assertIn("metal", F.GGUF_QUANTS[b]["backends"], b)
+            self.assertIs(F.ENGINE_FEATURE_MIN["metal_kquants"], F.METAL_KQ_ENGINE)            # THE one constant: the 0.2.32 Metal engine's version
+        old = ".".join(F.METAL_KQ_ENGINE.split(".")[:-1] + [str(int(F.METAL_KQ_ENGINE.split(".")[-1]) - 1)])
+        with mock.patch.object(F, "KQ_PUBLIC", True):
+            with engine(old):                                                                     # an older Mac engine refuses their Q2_K / IQ4_XS experts at load
+                for b in KQ:
+                    self.assertIn("no kernels", F.gsq_hidden(b, "metal"), b)
+                    self.assertNotIn("metal", F.kq_backends(b))
+                self.assertFalse(set(KQ) & set(F.offered_builds("metal")))
+            with engine(F.METAL_KQ_ENGINE):
                 self.assertEqual([b for b in KQ if F.gsq_hidden(b, "metal")], [])
-                with engine("0.1.80"):
-                    self.assertTrue(all(F.gsq_hidden(b, "metal") for b in KQ))
-                with engine("0.1.81"):
-                    self.assertEqual([b for b in KQ if F.gsq_hidden(b, "metal")], [])
+            with mock.patch.dict(F.ENGINE_FEATURE_MIN, {"metal_kquants": None}), engine(None):     # None: never on a Mac
+                self.assertTrue(all(F.gsq_hidden(b, "metal") for b in KQ))
+            with mock.patch.dict(F.ENGINE_FEATURE_MIN, {"metal_kquants": "9.9.9"}), engine("1.0.0"):  # the Mac takes its own minimum, not the CUDA one
+                self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", "cuda"))
+                self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal"))
+            with engine(None):
+                self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-IQ3_S", "metal"))                  # the earlier GSQ-RCO rows are not touched by this gate
 
     def test_the_engine_and_app_versions(self):
         with mock.patch.object(F, "KQ_PUBLIC", True):
@@ -117,7 +127,7 @@ class Offer(unittest.TestCase):
         self.assertIn("qwen4_family.gsq_hidden(model, backend, public=True)", src)          # the files on the disk skip only the "not published" reason: engine, app and backend still decide
         with engine(None):
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", "cuda", public=True))
-            self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal", public=True))
+            self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal", public=True))
         with engine("0.1.80"):
             self.assertIn("needs engine", F.gsq_hidden("GSQ-RCO-Q4_K_S", "hip", public=True))
 
@@ -165,11 +175,15 @@ class PleChoice(unittest.TestCase):
         b = "GSQ-RCO-Q3_K_XXS"
         line = qwen4_fit.ple_stream_note(b, "bf16", 16.0, 32.0)
         self.assertEqual(line, "On this PC it is read from the disk: replies start a little slower.")          # measured: decode unchanged, a 1K-4K prompt 21-23% slower from the SSD
-        self.assertEqual(qwen4_fit.ple_stream_note(b, "bf16", None, 32.0, unified=True, mac=True), "On this Mac it is read from the disk: replies start a little slower.")
+        self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", None, 16.0, unified=True, mac=True))          # a Mac: no line (its engine always reads the table from the SSD, at no measured cost)
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, 256.0))
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "default", 16.0, 32.0))
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, None))
-        self.assertEqual(F.PLE_BF16_LINE, "Slightly closer to the original model on the larger builds (a few percent on Q4_K_S), no change on the smallest.")      # golden KL 0.02146 -> 0.02033 (Q4_K_S), 0.0982 / 0.0991 (Q3_K_XXS)
+        self.assertEqual(F.PLE_BF16_LINE, "Up to a few percent closer to the original model on Q4_K_S, no change on the smallest builds.")      # golden KL Q4_K_S -5.3% CUDA / -1.6% HIP, Q3_K_XXS none
+        mac_bf16 = setup.qwen4_gguf_advise(None, 16.0, unified=True, mac=True, build=b, ple="bf16")
+        mac_own = setup.qwen4_gguf_advise(None, 16.0, unified=True, mac=True, build=b)
+        self.assertEqual((mac_bf16["mode"], mac_bf16["ram_need_gib"], mac_bf16["ple_note"]), (mac_own["mode"], mac_own["ram_need_gib"], None))   # the Mac plan is the build's own
+        self.assertEqual(mac_bf16["files"][1], BF16[0])
         adv = setup.qwen4_gguf_advise(16.0, 32.0, build=b, ple="bf16")
         self.assertEqual(adv["ple_choice"], "bf16")
         self.assertIn(line, adv["warnings"])

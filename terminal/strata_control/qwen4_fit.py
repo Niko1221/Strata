@@ -346,13 +346,13 @@ def gguf_ple_bytes(build: str | None = None, ple: str | None = None) -> int:
 
 def ple_stream_note(build: str | None, ple: str | None, vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, mac: bool = False, ctx: int | None = None, kv: str | None = None) -> str | None:
     """The ONE plain line for the full-precision (BF16) PLE table when this PC cannot keep it in memory (gguf_plan with that table says "drive", while the build's own table does not): it still runs, the table is read
-    from the drive (recommend and warn, never hide or force).  None for the default table, a build without the choice, a PC that holds it, or unknown memory."""
+    from the drive (recommend and warn, never hide or force).  None for the default table, a build without the choice, a PC that holds it, unknown memory, or a Mac."""
     from strata_control import qwen4_family
-    if qwen4_family.gguf_ple_choice(build, ple) == "default" or ram_gib is None:
+    if mac or qwen4_family.gguf_ple_choice(build, ple) == "default" or ram_gib is None:          # a Mac: no line (its engine always reads the table from the SSD, at no measured cost)
         return None
     if gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, build=build, ple=ple)[2] != "drive":
         return None
-    return qwen4_family.PLE_BF16_STREAM_LINE.format(where="Mac" if mac else "PC")
+    return qwen4_family.PLE_BF16_STREAM_LINE
 
 
 def gguf_mtp_bytes(build: str | None = None) -> int:

@@ -257,7 +257,7 @@ def gsq_hidden(build, backend=None, components=None, *, public: bool | None = No
     try:
         version = installed_engine_version(components)
         from strata_control import engine_component as ec
-        need = ENGINE_FEATURE_MIN["gsq_kq"] if build in KQ_BUILDS else ENGINE_FEATURE_MIN["gsq_rco"]
+        need = (ENGINE_FEATURE_MIN["metal_kquants"] if be == "metal" else ENGINE_FEATURE_MIN["gsq_kq"]) if build in KQ_BUILDS else ENGINE_FEATURE_MIN["gsq_rco"]
         if version and ec._version_key(version) < ec._version_key(need):
             return f"{GGUF_QUANTS[build]['title']} needs engine {need} or newer (this PC has {version}); update the engine to use it"
     except Exception:                                        # noqa: BLE001 - not judged: offered
@@ -266,13 +266,13 @@ def gsq_hidden(build, backend=None, components=None, *, public: bool | None = No
 
 
 def kq_backends(build, components=None) -> tuple:
-    """The backends a GSQ-RCO build is offered on: its row's "backends", plus "metal" for a kquants build once the Mac engine has their Q2_K / Q3_K expert kernels (ENGINE_FEATURE_MIN["metal_kquants"]: the
-    installed engine that version or newer, or no engine installed yet while that version is set: the install brings the current one).  None as the version = no Mac engine has them: never on a Mac."""
+    """The backends a GSQ-RCO build is offered on: its row's "backends"; a kquants build keeps "metal" only with a Mac engine whose host gate takes their Q2_K / Q3_K experts (ENGINE_FEATURE_MIN["metal_kquants"]:
+    the installed engine that version or newer, or no engine installed yet: the install brings the current one).  None as the version = never on a Mac."""
     row = GGUF_QUANTS.get(build, {})
     out = tuple(row.get("backends") or ("cuda", "hip", "sycl", "metal"))
-    if build in KQ_BUILDS and "metal" not in out and ENGINE_FEATURE_MIN.get("metal_kquants"):
-        if installed_engine_version(components) is None or engine_has("metal_kquants", components):
-            out += ("metal",)
+    if build in KQ_BUILDS and "metal" in out:
+        if not ENGINE_FEATURE_MIN.get("metal_kquants") or not (installed_engine_version(components) is None or engine_has("metal_kquants", components)):
+            out = tuple(b for b in out if b != "metal")
     return out
 
 
@@ -448,11 +448,14 @@ PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spelli
 #: ENGINE FEATURES BY INSTALLED VERSION (0.2.28 ships with the released engines; the flags below are new in the engine head and the released strata-q4-lite "rejects any flag it does not know with exit 2").
 #: A feature is on when the table above says so (a development engine) OR the newest installed q4_lite component is this version or newer; an engine that cannot be read counts as the released one.
 #: When the feed delivers 0.1.75 engines the features switch on by themselves, with no Control update.
+#: THE version of the first Mac engine whose host gate takes the kquants' Q2_K / Q3_K experts (the 0.2.32 Metal engine, quants-0232 c54d8792fb; the engine-component.json version).  An installed older Mac
+#: engine refuses their files at load ("layer 0's experts are Q2_K/IQ4_XS (ggml types 10/23), which this engine has no GPU kernels for"), so a Mac with one is not offered them; no engine installed =
+#: offered (the install brings the current one).  None would hide them on every Mac.
+METAL_KQ_ENGINE = "0.1.81"
 ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "vision": "0.1.75", "metal_q5_q8": "0.1.74.1", "gsq_rco": "0.1.76", "exact_defaults": "0.1.76",
-                      "gsq_kq": "0.1.81", "metal_kquants": None}
+                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE}
 #: gsq_kq: the kquants (KQ_BUILDS) run on the engine of 0.2.32 (0.1.81) or newer: its Q2_K / Q3_K / Q2_0 expert pairs on CUDA, HIP and SYCL are the ones the kquants were tested with (an older engine is not offered them).
-#: metal_kquants: the first Mac engine with the Q2_K / Q3_K expert kernels the kquants need; None = no released Mac engine has them yet, so a Mac never lists the kquants.  Setting the version is the ONE change that
-#: offers them on a Mac (gsq_hidden adds "metal" to their backends from that engine on).
+#: metal_kquants: METAL_KQ_ENGINE (the kquants rows list "metal"; kq_backends drops it on a Mac whose installed engine is older).
 #: parallel / ram_reserve / context_1m / vision are the CUDA and HIP engines' (strata-q4-lite, 0.1.75 and newer; a 0.1.74.1 HIP engine is the released engine plus one fix and has none of them; `vision` = the
 #: picture reader of a .strata tier, `--vision Vision.strata`: the released engines exit 2 on it).  metal_q5_q8 is the Mac
 #: package's: 0.1.74.1 = the released 0.1.74 Metal engine + the hyper-connection kernel fix (UD-Q8_K_XL is NaN without it) + the 40-block streaming / arena plan fix (a UD quant that streams on a Mac stops
@@ -1361,25 +1364,25 @@ GGUF_QUANTS = {
     # layer, Q4_K, 486,792,192 B) is the last stretch of each file.  trunk_view = blk.40's start + 6,176 B, the difference every measured ISTA row shows (an ESTIMATE until an install measures it); vram_min_gib / extra_gb
     # scale from the measured ISTA rows by trunk size; bpw is ISTA's own scale (linear in trunk size: it gives their IQ2_S / IQ3_XXS / IQ3_S labels exactly).  Expert types (gate+up / down): Q3_K_XXS Q2_K / Q2_0 /
     # Q3_K / Q4_K, Q3_K Q3_K / Q2_K / Q2_0 / Q4_K / Q5_K, Q3_K_XL Q3_K / IQ4_XS / Q2_K / Q4_K, Q4_K_S IQ4_XS / Q4_K / Q3_K / Q2_K.  CUDA, HIP and SYCL have kernels for every pair (tools/qwen4_intake.py's tables);
-    # the Mac engine gets Q2_K / Q3_K expert kernels in 0.2.32 (ENGINE_FEATURE_MIN["metal_kquants"]).  `ple_options`: the PLE tables a person may choose instead of the row's own ("BF16": GGUF_PLE_OPTIONS).
+    # Metal: the Q2_K / Q3_K expert kernels were always there, the 0.2.32 Mac engine's host gate takes them (quants-0232 c54d8792fb; an older one refuses the file at load: ENGINE_FEATURE_MIN["metal_kquants"]).  `ple_options`: the PLE tables a person may choose instead of the row's own ("BF16": GGUF_PLE_OPTIONS).
     "GSQ-RCO-Q3_K_XXS": {"title": "GSQ-RCO-Q3_K_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 3.0 bits per weight: small, for 16 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 16.5,
                          "trunk_view": 13_973_740_864, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.00, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                         "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                         "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                          "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, "a14506ffd049926cfa7e3b15992c7c190759c1e1170f728fd7d33055f3e731bd"),
                          "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf"},
     "GSQ-RCO-Q3_K": {"title": "GSQ-RCO-Q3_K (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 3.5 bits per weight: a balance of size and quality for 16 to 24 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
                      "trunk_view": 16_127_950_144, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                     "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                     "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                      "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16_614_736_160, "a1c3c47b3c37f4163e7618c92d5b2acab8d0d41300593e84bfaf1ad80bb7d06b"),
                      "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf"},
     "GSQ-RCO-Q3_K_XL": {"title": "GSQ-RCO-Q3_K_XL (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 4.0 bits per weight: higher quality, for 24 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 20.0, "extra_gb": 21.5,
                         "trunk_view": 18_285_919_552, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 4.00, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                        "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                        "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                         "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf", 18_772_705_568, "4e2eb154f46317735a9d6ab93e6dc20526b648d2e3840ce6e8e543e8dbd735ad"),
                         "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf"},
     "GSQ-RCO-Q4_K_S": {"title": "GSQ-RCO-Q4_K_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 4.5 bits per weight: the best quality of their builds, for 24 GB cards or more, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 22.0, "extra_gb": 23.5,
                        "trunk_view": 20_437_597_504, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 4.50, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                       "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                       "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                        "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 20_924_383_520, "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374"),
                        "remote": "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"},
 }
@@ -1416,11 +1419,12 @@ PLE_CHOICE_KIND = {"bf16": "BF16"}
 PLE_CHOICE_LABELS = {"default": "Standard word table", "bf16": "Full-precision word table"}
 #: THE one line of what the full-precision table buys (coordinator-approved text, 2026-12-14).  Measured (golden KL against BF16, lane QUANTS): GSQ-RCO-Q4_K_S 0.02146 with the Q8_0 table, 0.02033 with BF16 on CUDA (-5.3%; -1.6% on HIP)
 #: GSQ-RCO-Q3_K_XXS 0.0982 / 0.0991 (no change).  One string: change it here when new builds are measured.
-PLE_BF16_LINE = "Slightly closer to the original model on the larger builds (a few percent on Q4_K_S), no change on the smallest."
+PLE_BF16_LINE = "Up to a few percent closer to the original model on Q4_K_S, no change on the smallest builds."
 PLE_CHOICE_HINT = PLE_BF16_LINE
 #: one plain line when this PC cannot keep the BF16 table in memory (the fit rule's "drive" with that table): it still runs, the table is read from the disk.  Recommend and warn, never hide or force.
-#: Measured (lane QUANTS): read from the SSD, decoding is unchanged and reading a 1K-4K prompt is 21-23% slower; kept in RAM the table adds about 18 GB of RSS.  "{where}" is "PC" or "Mac".
-PLE_BF16_STREAM_LINE = "On this {where} it is read from the disk: replies start a little slower."
+#: Measured (lane QUANTS): read from the SSD, decoding is unchanged and reading a 1K-4K prompt is 21-23% slower; kept in RAM the table adds about 18 GB of RSS.  Never on a Mac: the Mac engine always reads
+#: the table from the SSD and the M5 Max shows no cost (Q4_K_S decode 115 / 114 tok/s, prompt 3,206 / 3,028 tok/s).
+PLE_BF16_STREAM_LINE = "On this PC it is read from the disk: replies start a little slower."
 
 
 def gguf_ple_options(build=None) -> tuple:
