@@ -1741,10 +1741,10 @@ void FileExpertSource::close() {
             adaptive_file_pin_event_ = nullptr;
         }
         adaptive_file_pin_event_live_ = false;
-        if (adaptive_file_pin_bytes_ != 0 && cudaHostUnregister((void*) adaptive_file_pin_begin_) == cudaSuccess)
-            strata::core::pr9539_diag::note_adaptive_file_unpin();
-        adaptive_file_pin_begin_ = 0;
-        adaptive_file_pin_bytes_ = 0;
+        for (const auto& range : adaptive_file_pin_ranges_)
+            if (cudaHostUnregister((void*) range.first) == cudaSuccess)
+                strata::core::pr9539_diag::note_adaptive_file_unpin();
+        adaptive_file_pin_ranges_.clear();
         adaptive_file_pin_layer_ = -1;
     }
 #endif
@@ -2456,8 +2456,10 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
 #if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
     const uintptr_t p = (uintptr_t) blob;
-    if (adaptive_file_pin_bytes_ == 0 || p < adaptive_file_pin_begin_ ||
-        p >= adaptive_file_pin_begin_ + adaptive_file_pin_bytes_) return;
+    bool covered = false;
+    for (const auto& range : adaptive_file_pin_ranges_)
+        if (p >= range.first && p < range.first + range.second) { covered = true; break; }
+    if (!covered) return;
     if (adaptive_file_pin_event_ == nullptr) {
         cudaEvent_t ev = nullptr;
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
@@ -3885,8 +3887,8 @@ void RouterLookahead::run() {
 }
 
 #if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
-// Opt-in, bounded pinning for the contiguous experts.bin mmap.  One layer is registered at a time;
-// a later layer replaces it only after the previous copy-stream event has completed.
+// Opt-in, bounded pinning for only the routed experts in one experts.bin layer.
+// The selected blobs' page ranges are merged before registration, avoiding overlapping cudaHostRegister calls.
 static uint64_t adaptive_file_pin_budget_bytes() {
     static const uint64_t bytes = [] {
         const char* on = std::getenv("STRATA_ADAPT_FILE_PIN");
@@ -3897,6 +3899,21 @@ static uint64_t adaptive_file_pin_budget_bytes() {
     }();
     return bytes;
 }
+static uintptr_t adaptive_file_pin_page_size() {
+    const long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? (uintptr_t) n : (uintptr_t) 4096;
+}
+static bool adaptive_file_pin_bounds(const uint8_t* blob, uint64_t bytes, uintptr_t page,
+                                     uintptr_t map_lo, uintptr_t map_hi_page,
+                                     uintptr_t& lo, uintptr_t& hi) {
+    const uintptr_t p = (uintptr_t) blob;
+    if (blob == nullptr || bytes == 0 || bytes > UINTPTR_MAX - p) return false;
+    const uintptr_t end = p + (uintptr_t) bytes;
+    if (end > UINTPTR_MAX - (page - 1)) return false;
+    lo = p & ~(page - 1);
+    hi = (end + page - 1) & ~(page - 1);
+    return lo >= map_lo && hi <= map_hi_page && hi > lo;
+}
 #endif
 
 void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
@@ -3905,53 +3922,85 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
     if (pin_budget != 0 && ids != nullptr && k > 0 && !complement_ready_ && !staged() && role_ptr_.empty() &&
         direct_.empty() && !unmapped_ && base_ != nullptr && layer >= 0 && layer < n_layers_) {
         std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
-        bool can_replace = true;
-        if (adaptive_file_pin_event_live_ && adaptive_file_pin_event_ != nullptr) {
-            const cudaError_t q = cudaEventQuery((cudaEvent_t) adaptive_file_pin_event_);
-            if (q == cudaErrorNotReady) can_replace = false;
-            else if (q != cudaSuccess) can_replace = false;  // retain the registration on an uncertain completion
-            else adaptive_file_pin_event_live_ = false;
-        }
-        if (can_replace) {
-            if (adaptive_file_pin_event_ != nullptr) {
-                (void) cudaEventDestroy((cudaEvent_t) adaptive_file_pin_event_);
-                adaptive_file_pin_event_ = nullptr;
+        if (adaptive_file_pin_layer_ != layer || adaptive_file_pin_ranges_.empty()) {
+            bool can_replace = true;
+            if (adaptive_file_pin_event_live_ && adaptive_file_pin_event_ != nullptr) {
+                const cudaError_t q = cudaEventQuery((cudaEvent_t) adaptive_file_pin_event_);
+                if (q == cudaErrorNotReady || q != cudaSuccess) can_replace = false;
+                else adaptive_file_pin_event_live_ = false;
             }
-            if (adaptive_file_pin_bytes_ != 0) {
-                if (cudaHostUnregister((void*) adaptive_file_pin_begin_) == cudaSuccess)
-                    strata::core::pr9539_diag::note_adaptive_file_unpin();
-                adaptive_file_pin_begin_ = 0;
-                adaptive_file_pin_bytes_ = 0;
-                adaptive_file_pin_layer_ = -1;
-            }
-            const uint8_t* first = mapped_blob(layer, 0);
-            const uint64_t blob = layer_blob_bytes_[(size_t) layer];
-            if (first != nullptr && blob != 0 && (uint64_t) n_expert_ <= UINT64_MAX / blob) {
-                const uint64_t raw = blob * (uint64_t) n_expert_;
-                const long page_raw = sysconf(_SC_PAGESIZE);
-                const uintptr_t page = page_raw > 0 ? (uintptr_t) page_raw : (uintptr_t) 4096;
-                const uintptr_t p = (uintptr_t) first;
-                const uintptr_t lo = p & ~(page - 1);
-                const uintptr_t raw_end = p + (uintptr_t) raw;
-                const uintptr_t hi = (raw_end + page - 1) & ~(page - 1);
-                const uint64_t bytes = hi > lo ? (uint64_t) (hi - lo) : 0;
-                const uintptr_t map_lo = (uintptr_t) base_;
-                const uintptr_t map_hi = map_lo + (uintptr_t) mapped_bytes_;
-                const uintptr_t map_hi_page = (map_hi + page - 1) & ~(page - 1);
-                if (lo >= map_lo && hi <= map_hi_page && bytes != 0 && bytes <= pin_budget &&
-                    cudaHostRegister((void*) lo, (size_t) bytes, cudaHostRegisterPortable) == cudaSuccess) {
-                    adaptive_file_pin_begin_ = lo;
-                    adaptive_file_pin_bytes_ = (size_t) bytes;
-                    adaptive_file_pin_layer_ = layer;
-                    strata::core::pr9539_diag::note_adaptive_file_pin(bytes);
-                } else {
-                    (void) cudaGetLastError();
+            if (can_replace) {
+                if (adaptive_file_pin_event_ != nullptr) {
+                    (void) cudaEventDestroy((cudaEvent_t) adaptive_file_pin_event_);
+                    adaptive_file_pin_event_ = nullptr;
+                }
+                std::vector<std::pair<uintptr_t, size_t>> remaining;
+                for (const auto& range : adaptive_file_pin_ranges_) {
+                    if (cudaHostUnregister((void*) range.first) == cudaSuccess)
+                        strata::core::pr9539_diag::note_adaptive_file_unpin();
+                    else
+                        remaining.push_back(range);
+                }
+                adaptive_file_pin_ranges_.swap(remaining);
+                if (adaptive_file_pin_ranges_.empty()) {
+                    adaptive_file_pin_layer_ = -1;
+                    const uintptr_t page = adaptive_file_pin_page_size();
+                    const uintptr_t map_lo = (uintptr_t) base_;
+                    const uintptr_t map_hi = map_lo + (uintptr_t) mapped_bytes_;
+                    const uintptr_t map_hi_page = (map_hi + page - 1) & ~(page - 1);
+                    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+                    const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
+                    if (blob_bytes != 0) {
+                        for (int64_t i = 0; i < k; ++i) {
+                            const int32_t e = ids[i];
+                            if (e < 0 || e >= n_expert_) continue;
+                            const uint8_t* b = mapped_blob(layer, e);
+                            uintptr_t lo = 0, hi = 0;
+                            if (adaptive_file_pin_bounds(b, blob_bytes, page, map_lo, map_hi_page, lo, hi))
+                                ranges.emplace_back(lo, hi);
+                        }
+                    }
+                    std::sort(ranges.begin(), ranges.end());
+                    std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+                    for (const auto& r : ranges) {
+                        if (merged.empty() || r.first > merged.back().second) merged.push_back(r);
+                        else merged.back().second = std::max(merged.back().second, r.second);
+                    }
+                    uint64_t total = 0;
+                    bool fits = !merged.empty();
+                    for (const auto& r : merged) {
+                        const uint64_t n = (uint64_t) (r.second - r.first);
+                        if (n > pin_budget - std::min<uint64_t>(total, pin_budget)) { fits = false; break; }
+                        total += n;
+                    }
+                    if (fits) {
+                        std::vector<std::pair<uintptr_t, size_t>> registered;
+                        for (const auto& r : merged) {
+                            const size_t n = (size_t) (r.second - r.first);
+                            const cudaError_t e = cudaHostRegister((void*) r.first, n, cudaHostRegisterPortable);
+                            if (e != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                for (const auto& done : registered) {
+                                    if (cudaHostUnregister((void*) done.first) == cudaSuccess)
+                                        strata::core::pr9539_diag::note_adaptive_file_unpin();
+                                }
+                                registered.clear();
+                                break;
+                            }
+                            registered.emplace_back(r.first, n);
+                        }
+                        if (registered.size() == merged.size()) {
+                            adaptive_file_pin_ranges_.swap(registered);
+                            adaptive_file_pin_layer_ = layer;
+                            strata::core::pr9539_diag::note_adaptive_file_pin(total);
+                        }
+                    }
                 }
             }
         }
     }
 #endif
-    (void) ids;
+
     (void) k;
     if (!staged()) return;
     bool new_window = false;
@@ -5430,9 +5479,19 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
 #if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
-    if (adaptive_file_pin_budget_bytes() != 0 && !complement_ready_ && !staged() && role_ptr_.empty() && direct_.empty() && !unmapped_) {
-        std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
-        if (adaptive_file_pin_layer_ == layer && adaptive_file_pin_bytes_ != 0) return true;
+    if (adaptive_file_pin_budget_bytes() != 0 && !complement_ready_ && !staged() && role_ptr_.empty() &&
+        direct_.empty() && !unmapped_ && adaptive_file_pin_layer_ == layer) {
+        const uint8_t* b = mapped_blob(layer, expert);
+        uintptr_t lo = 0, hi = 0;
+        const uintptr_t page = adaptive_file_pin_page_size();
+        const uintptr_t map_lo = (uintptr_t) base_;
+        const uintptr_t map_hi = map_lo + (uintptr_t) mapped_bytes_;
+        const uintptr_t map_hi_page = (map_hi + page - 1) & ~(page - 1);
+        if (adaptive_file_pin_bounds(b, layer_blob_bytes_[(size_t) layer], page, map_lo, map_hi_page, lo, hi)) {
+            std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
+            for (const auto& range : adaptive_file_pin_ranges_)
+                if (lo >= range.first && hi <= range.first + range.second) return true;
+        }
     }
 #endif
     if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr) return false;
