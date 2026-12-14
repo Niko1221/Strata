@@ -5,10 +5,11 @@
 // card; the search priced a stage without them (0.32 GiB of 2.2 GiB on the 48-layer UD-Q4_K_XL file, a 421 MiB WARNING on
 // every start of a two-card `--layer-split auto`).  The test builds a synthetic GGUF with two layers of projections, their
 // Q8_0 hyper-connection rows and the final mixer, and checks for each stage range that the price equals what `load` took
-// (every matrix in the first fixture is under 1 MiB, so both are exact payload sums) and that a stage's price counts its own layers' rows only.
+// (every matrix is under 1 MiB here, so both are exact payload sums) and that a stage's price counts its own layers' rows only.
 // Needs a CUDA device for the arena (exits 77 without one).
 #include "gguf_fixture.hpp"
 
+#include "strata/core/geometry.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/weights.hpp"
 
@@ -51,10 +52,11 @@ constexpr uint64_t NE0 = 256, NE1 = 4;
 constexpr uint64_t Q8_BYTES = NE0 / 32 * 34 * NE1;   // 1088 B: a Q8_0 matrix of 256 x 4
 
 std::vector<fixture::Kv> arch_keys() {
-    return {fixture::str("general.architecture", "qwen4exp"), fixture::u32("qwen4exp.block_count", 48),
-            fixture::u32("qwen4exp.embedding_length", 2560), fixture::u32("qwen4exp.expert_count", 512),
-            fixture::u32("qwen4exp.expert_used_count", 10), fixture::u32("qwen4exp.attention.head_count", 24),
-            fixture::u32("qwen4exp.attention.head_count_kv", 2)};
+    constexpr auto& g = strata::core::kCompiledGeometry;
+    return {fixture::str("general.architecture", "qwen4exp"), fixture::u32("qwen4exp.block_count", g.n_layers),
+            fixture::u32("qwen4exp.embedding_length", g.n_embd), fixture::u32("qwen4exp.expert_count", g.n_expert),
+            fixture::u32("qwen4exp.expert_used_count", g.n_expert_used), fixture::u32("qwen4exp.attention.head_count", g.n_head),
+            fixture::u32("qwen4exp.attention.head_count_kv", g.n_head_kv)};
 }
 
 const std::vector<std::string>& names() {
@@ -122,14 +124,6 @@ Stage run(const fs::path& pack, const std::string& shard, int64_t lb, int64_t le
     cudaFree(arena);
     return s;
 }
-
-void set_flag(const char* name, const char* value) {
-#if defined(_WIN32)
-    _putenv_s(name, value);
-#else
-    setenv(name, value, 1);
-#endif
-}
 }  // namespace
 
 int main() {
@@ -138,8 +132,15 @@ int main() {
         std::printf("native_dense_price_test: no CUDA device, skipped\n");
         return 77;
     }
+    auto set_flag = [](const char* name, const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 1);
+#endif
+    };
     set_flag("STRATA_HC_Q8", "1");
-    // These flags are cached on first use. The small projections below are not packed.
+    set_flag("STRATA_NATIVE_DENSE_ARENA", "0");
     set_flag("STRATA_Q8_PACKED", "1");
     set_flag("STRATA_Q8_INPLACE", "0");
     set_flag("STRATA_Q8_SM60", "0");
@@ -166,19 +167,25 @@ int main() {
     check(s01.priced == s01.loaded, "layers [0, 2): priced == allocated by load (" + std::to_string(s01.priced) + " / " + std::to_string(s01.loaded) + ")");
     check(s0.weights == s0.loaded && s1.weights == s1.loaded, "weight_bytes() counts the hc rows too");
 
-    // Both matrices have a packable shape, but the PLE key uses its own kernel.
-    // Each 4.25 MiB allocation rounds to 6 MiB, not 10 MiB for the projection pair together.
+    // Each 2048 x 2048 Q8_0 matrix takes 4.25 MiB. Only the projection gets a second copy.
     std::ofstream(pack / "index.txt", std::ios::binary)
         << "# align 256 pool 256 tensors 2\n"
         << "blk.1.attn_qkv.weight 0 0 0 0 0 0 2048 2048 8 0 32 0 0 0 0 0 0 0\n"
         << "blk.1.ple_key.weight 0 0 0 0 0 0 2048 2048 8 0 32 0 0 0 0 0 0 0\n";
     fixture::write(shard, arch_keys(), {{"blk.1.attn_qkv.weight", {2048, 2048}, 8, 1},
                                         {"blk.1.ple_key.weight", {2048, 2048}, 8, 2}});
+    const Stage separate = run(pack, shard, 1, 2);
+    check(separate.ok, "packed stage loads " + separate.err);
+    check(separate.priced == (18ull << 20), "price rounds the projection, packed copy and PLE key separately");
+    check(separate.loaded == (18ull << 20), "allocated_bytes counts all three allocations");
+    check(separate.weights == 2 * (2048 / 32 * 34 * 2048), "weight_bytes excludes the packed copy");
+
+    set_flag("STRATA_NATIVE_DENSE_ARENA", "1");
     const Stage packed = run(pack, shard, 1, 2);
-    check(packed.ok, "packed stage loads " + packed.err);
-    check(packed.priced == (18ull << 20), "price rounds the projection, packed copy and PLE key separately");
-    check(packed.loaded == (18ull << 20), "allocated_bytes counts all three allocations");
-    check(packed.weights == 2 * (2048 / 32 * 34 * 2048), "weight_bytes excludes the packed copy");
+    check(packed.ok, "packed arena stage loads " + packed.err);
+    check(packed.loaded == (14ull << 20), "two projection copies and one PLE key round together to 14 MiB");
+    check(packed.priced == packed.loaded, "packed arena price matches load (" + std::to_string(packed.priced) +
+                                          " / " + std::to_string(packed.loaded) + ")");
 
     std::printf(g_fail ? "native_dense_price_test: %d FAILED\n" : "native_dense_price_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

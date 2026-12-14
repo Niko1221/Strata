@@ -194,6 +194,30 @@ class AskTheEngine(Base):
 
 
 class StrataImportPlan(Base):
+    def test_a_qwen4_strata_import_from_a_folder_passes_the_checked_file_to_setup(self):
+        folder = self.folder("Qwen4 local files")
+        compact = folder / "Qwen4-35B-A3B-Compact-v3.strata"
+        data = synthetic_strata({"config": {"model_type": "qwen4_moe"}}, k16=True)
+        compact.write_bytes(data)
+        plan = models.plan_import(str(folder))
+        self.assertEqual(plan["file_set_status"], "plausible", plan["issues"])
+        self.assertEqual(plan["setup_path"], str(compact))
+        self.assertEqual(models.import_target(str(folder), plan), str(compact))
+        self.assertEqual(models.import_target(str(compact), plan), str(compact))
+        self.assertEqual(compact.read_bytes(), data)
+
+        (folder / "Qwen4-35B-A3B-Balanced-v3.strata").write_bytes(data)
+        multi = models.plan_import(str(folder))
+        self.assertIn("multiple_model_groups", multi["issues"])
+        self.assertNotIn("setup_path", multi)
+
+        other = self.folder("Inkling local files")
+        (other / "Inkling tune.strata").write_bytes(inkling_strata())
+        other_plan = models.plan_import(str(other))
+        self.assertEqual(other_plan["file_set_status"], "plausible", other_plan["issues"])
+        self.assertNotIn("setup_path", other_plan)
+        self.assertEqual(models.import_target(str(other), other_plan), str(other))
+
     def test_a_custom_named_inkling_strata_is_found_by_its_manifest_in_both_layouts(self):
         for k16 in (False, True):
             f = self.folder(f"ink{int(k16)}")

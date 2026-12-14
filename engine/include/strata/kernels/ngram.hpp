@@ -208,6 +208,10 @@ public:
     /// table: scale 0 and code 8 everywhere, which decode to the +0.0f gather_batch writes) for ple_iq4nl_dequant on the device.  False (nothing
     /// written) unless the table is in memory (--ple-io ram / mmap) and IQ4_NL.
     bool gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
+    /// STRATA_PLE_COMPACT: the same rows as their raw Q8_0 bytes (n_tokens x 16 rows of PLE_ROW_BYTES_Q8_0; a row past
+    /// the table is zero-filled, decoding to +0.0f) for ple_q8_0_dequant on the device.  False unless the table is in
+    /// memory (--ple-io ram / mmap) and Q8_0.
+    bool gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
 
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // the q4_lite shape only (cmake/strata_geometry.cmake): the other builds keep this header as it was
     /// SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH): async raw-bytes batch prefetch + collect for speculative verify windows

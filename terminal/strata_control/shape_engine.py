@@ -579,6 +579,43 @@ LOCK_WAIT_S = 120.0
 LOCK_POLL_S = 1.0
 
 
+def refresh(shape: str, source: str, *, components: Path | None = None, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None,
+            title: str | None = None, progress: Callable[[int, int], None] | None = None) -> dict:
+    """The explicit "bring the engine of `shape` up to the feed's" of a person's Update (the Qwen4 v3 update, strata_control/qwen4_update.py): the same signed feed, download, checks and test start as
+    ``ensure`` / ``update_one``, but the outcome is a RESULT the caller can act on (``ensure`` hides an offline feed and a refused package behind the engine that is installed).  An engine that is current
+    downloads nothing.  ``progress(done, total)`` is the package download in bytes.
+    Returns {"ok", "changed", "status", "version", "note"}: ok False with the one plain line in ``note`` when the feed cannot be read, the package is refused or does not start, or there is no engine of
+    this shape for this PC and none installed; ok True otherwise (installed, updated, current, or nothing for this PC while one is installed).  Never raises for what goes wrong on a PC."""
+    from strata_control import acquisition, feed as feedmod, signing, updater
+    components = Path(components) if components else ec.components_dir()
+    hw = hardware or updater.detect_hardware()
+    have = newest_version(shape, components)
+    name = shown(shape, title)
+
+    def on_event(event: dict) -> None:
+        if event.get("event") == "progress" and progress is not None:
+            progress(int(event.get("done") or 0), int(event.get("total") or 0))
+        elif event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed":
+            emit(event["message"])
+    ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel, feed_timeout=30.0, emit=on_event)
+    try:
+        with updater.update_lock(components):
+            state = updater.State(components)
+            try:
+                feed = updater.open_feed(ctx, state)
+            except feedmod.FeedError as exc:
+                return {"ok": False, "changed": False, "status": "feed", "version": have, "note": WORDS["fetch_failed"].format(model=name, why=str(exc).rstrip("."))}
+            state.save()
+            result = update_one(ctx, feed, shape, title=title)
+            state.save()
+    except (updater.UpdateError, feedmod.FeedError, signing.SignatureError, acquisition.AcquisitionRefused, OSError) as exc:
+        why = getattr(exc, "refused_why", None) or str(exc).rstrip(".")
+        return {"ok": False, "changed": False, "status": "failed", "version": have, "note": WORDS["newer_failed"].format(model=name, why=why, have=have) if have else WORDS["fetch_failed"].format(model=name, why=why)}
+    status = result.get("status")
+    ok = status in ("installed", "updated", "current") or (status == "none-for-this-pc" and bool(have))
+    return {"ok": ok, "changed": bool(result.get("changed")), "status": status, "version": newest_version(shape, components), "note": result.get("note") or ""}
+
+
 def ensure(shape: str, source: str, *, components: Path | None = None, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None,
            quiet_when_current: bool = True, title: str | None = None, automatic: bool = False, progress: Callable[[int], None] | None = None) -> Path | None:
     """The engine of `shape` is installed and up to date, from the signed feed at `source` (a URL or a folder). Returns its program, or None with one plain line through `emit` when

@@ -6,6 +6,8 @@ layer), the run config for the Metal engine `strata`, the program table by backe
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -37,6 +39,12 @@ def fake_tools(ran: list, fail: str | None = None):
             out = Path(cmd[cmd.index("--out") + 1])
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(b"gguf")
+        elif tool == "qwen4_mtp_strata_rt.py":
+            out = Path(cmd[cmd.index("--out") + 1])
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "dense.bin").write_bytes(Path(cmd[cmd.index("--strata") + 1]).read_bytes())
+            (out / "dense.txt").write_text("dense")
+            (out / "experts.txt").write_text("strata_file " + cmd[cmd.index("--strata") + 1])
         elif tool == "iq_pack.py":
             out = Path(cmd[cmd.index("--out") + 1])
             (out / "tokenizer").mkdir(parents=True, exist_ok=True)
@@ -123,7 +131,8 @@ class Chain(unittest.TestCase):
             self.assertEqual(ran[0][2:], ["--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(paths["gguf"])])
             self.assertEqual(ran[1][2:], ["--gguf", str(paths["gguf"]), "--out", str(paths["pack"]), "--compat-bf16"])
             self.assertEqual(ran[2][2:], [str(paths["pack"])])
-            self.assertEqual(ran[3][2:], ["--strata", str(mtp), "--out", str(paths["mtp_gguf"])])
+            self.assertEqual(ran[3][2:-1], ["--strata", str(mtp), "--out"])
+            self.assertEqual(paths["mtp_gguf"].read_bytes(), b"gguf")
             self.assertTrue((paths["hf"] / "tokenizer-compat" / "tokenizer.json").is_file())          # the HF directory the converter reads
             self.assertTrue((paths["mtp_dir"] / "rt").is_dir())                                       # the engine reads mtp-q2_0.gguf next to the rt folder it is given
             self.assertEqual(paths["profile"].stat().st_size, 81944)                                 # the neutral 40 x 256 profile
@@ -144,6 +153,152 @@ class Chain(unittest.TestCase):
                 os.utime(strata, None)                                                                # a newer .strata: the conversion and what depends on it run again, not the draft layer
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
             self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py"])
+
+    def test_tier_conversion_does_not_write_through_linked_draft_directories(self):
+        for main in (False, True):
+            for key in ("mtp_dir", "mtp_rt"):
+                with self.subTest(main=main, key=key), tempfile.TemporaryDirectory() as sd:
+                    root = Path(sd)
+                    paths = (F.main_paths if main else F.metal_paths)(root, "Compact")
+                    a, b = root / "a.strata", root / "b.strata"
+                    a.write_bytes(b"A")
+                    b.write_bytes(b"B")
+                    paths["dir"].mkdir(parents=True, exist_ok=True)
+                    with mock.patch.object(setup, "run", fake_tools([])):
+                        setup.qwen4_convert_tier_draft(paths, a, main=main)
+                        target = root / "other"
+                        paths[key].rename(target)
+                        try:
+                            paths[key].symlink_to(target, target_is_directory=True)
+                        except (NotImplementedError, OSError):
+                            self.skipTest("directory symlinks unavailable")
+                        def contents():
+                            return {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+                        before = contents()
+                        with self.assertRaises(OSError):
+                            setup.qwen4_convert_tier_draft(paths, b, main=main)
+                        self.assertEqual(contents(), before)
+                        self.assertTrue(paths[key].is_symlink())
+
+    def test_tier_partial_write_keeps_previous_draft_launchable(self):
+        for main in (False, True):
+            with self.subTest(main=main), tempfile.TemporaryDirectory() as sd:
+                root = Path(sd)
+                strata, ple, a = self.inputs(root)
+                b = root / "B.strata"
+                b.write_bytes(b"B")
+                paths = (F.main_paths if main else F.metal_paths)(root, "Compact")
+                tok = tok_files(root)
+
+                def prepare(source):
+                    if main:
+                        return setup.qwen4_main_prepare(paths, strata, ple, tok, source, free_bytes=10**12)["mtp_ok"]
+                    return setup.qwen4_metal_prepare(paths, strata, ple, tok, source)
+
+                def partial(cmd, **kw):
+                    out = Path(cmd[cmd.index("--out") + 1])
+                    if main:
+                        out.mkdir(parents=True, exist_ok=True)
+                        out = out / "dense.bin"
+                    out.write_bytes(b"partial B")
+                    raise OSError("disk full")
+
+                with mock.patch.multiple(setup, run=fake_tools([]), qwen4_ensure_zstd=lambda: None):
+                    self.assertTrue(prepare(a))
+                    args = F.main_engine_args(paths, ple, ctx=65536, kv="int8", build="Compact", backend="cuda") if main else F.metal_engine_args(paths, ple, 65536)
+                    cfg = {"args": args, "exe": "component:strata-q4-lite", "model_name": F.model_key("Compact"), "backend": "cuda" if main else "metal",
+                           F.MTP_CONFIG_KEY: str(paths["mtp_rt"]), F.MTP_SIDECAR_CONFIG_KEY: str(a)}
+                    def snapshot():
+                        return {p.name: p.read_bytes() for p in paths["mtp_dir"].rglob("*") if p.is_file()}
+
+                    before = snapshot()
+                    with mock.patch.object(setup, "run", partial):
+                        self.assertFalse(prepare(b))
+                    self.assertEqual(snapshot(), before)
+                    self.assertEqual((paths["mtp_dir"] / F.METAL_MTP_SOURCE_FILE).read_text(), str(a.resolve()))
+                    flags = K.extra_args(cfg, args, announce=False)
+                    self.assertEqual(flags[flags.index("--mtp") + 1], cfg[F.MTP_CONFIG_KEY])
+
+    @unittest.skipUnless(hasattr(setup, "qwen4_update_tier"), "this version predates tier updates")
+    def test_v3_update_preserves_installed_main_draft_while_off(self):
+        old, new = b"v2" * 500, b"v3" * 800
+        name = F.MODEL_FILES["Compact"]
+
+        def pin(data):
+            return len(data), hashlib.sha256(data).hexdigest()
+
+        for choice in ("default", "explicit", "absent", "shared", "legacy", "competing", "failed"):
+            with self.subTest(choice=choice), tempfile.TemporaryDirectory() as sd, \
+                    mock.patch.dict(F.FILES, {name: pin(new), F.MTP_FILE: pin(b"default")}), \
+                    mock.patch.dict(F.FILES_V2, {name: pin(old)}), \
+                    mock.patch.object(F, "main_disk_check", return_value=(True, None)), \
+                    mock.patch.multiple(setup, run=fake_tools([]), qwen4_ensure_zstd=lambda: None):
+                root = Path(sd)
+                strata, ple = root / name, root / F.PLE_FILES["Q4"]
+                strata.write_bytes(old)
+                ple.write_bytes(b"ple")
+                (root / F.MTP_FILE).write_bytes(b"default")
+                source = root / F.MTP_FILE if choice != "absent" else None
+                paths = F.main_paths(root, "Compact")
+                args = F.main_engine_args(paths, ple, ctx=65536, kv="int8", build="Compact", backend="cuda")
+                cfg = {"args": args, "exe": "component:strata-q4-lite", "model_name": F.model_key("Compact"), "backend": "cuda", "mtp": False}
+                if choice in ("shared", "legacy", "competing", "failed"):
+                    shared = root / "data" / "models" / F.FAMILY
+                    shared.mkdir(parents=True)
+                    source = source.rename(shared / F.MTP_FILE)
+                if choice == "explicit":
+                    source = root / "custom.strata"
+                    source.write_bytes(b"explicit")
+                    cfg[F.MTP_SIDECAR_CONFIG_KEY] = str(source)
+                if source:
+                    cfg[F.MTP_CONFIG_KEY] = str(paths["mtp_rt"])
+                setup.qwen4_main_prepare(paths, strata, ple, tok_files(root), source)
+                if choice == "competing":
+                    (root / F.MTP_FILE).write_bytes(b"another")
+                if choice == "legacy":
+                    (paths["mtp_dir"] / F.METAL_MTP_SOURCE_FILE).unlink()
+                config = root / "config.json"
+                config.write_text(json.dumps(cfg))
+                ran = []
+                fail = "qwen4_mtp_strata_rt.py" if choice == "failed" else None
+                with mock.patch.object(setup, "run", fake_tools(ran, fail)), \
+                        mock.patch.object(setup, "download", side_effect=AssertionError("unexpected download")):
+                    result = setup.qwen4_update_tier(config, fetch=lambda p: p.write_bytes(new), free_bytes=10**12, running=lambda p: False)
+                self.assertEqual(result["updated"], not fail, result)
+                if fail:
+                    self.assertTrue(any(c[1].endswith(fail) for c in ran))
+                self.assertEqual(strata.read_bytes(), old if fail else new)
+                self.assertEqual(json.loads(config.read_text()), cfg)
+                self.assertNotIn("--mtp", K.extra_args(cfg, args, announce=False))
+                if not source:
+                    self.assertFalse(paths["mtp_dir"].exists())
+                    self.assertFalse(any("qwen4_mtp" in c[1] for c in ran))
+                    continue
+                flags = K.extra_args({**cfg, "mtp": True}, args, announce=False)
+                self.assertIn("--mtp", flags)
+                self.assertEqual(flags[flags.index("--mtp") + 1], cfg[F.MTP_CONFIG_KEY])
+                self.assertEqual((paths["mtp_rt"] / "dense.bin").read_bytes(), source.read_bytes())
+                self.assertEqual((paths["mtp_dir"] / F.METAL_MTP_SOURCE_FILE).read_text(), str(source.resolve()))
+
+    def test_tier_sidecar_switches_older_sources_and_returns_to_default(self):
+        for main in (False, True):
+            with self.subTest(main=main), tempfile.TemporaryDirectory() as sd:
+                root = Path(sd)
+                strata, ple, _ = self.inputs(root)
+                tok = tok_files(root)
+                paths = (F.main_paths if main else F.metal_paths)(root, "Compact")
+                default, a, b = (root / name for name in (F.MTP_FILE, "A.strata", "B.strata"))
+                for source in (default, a, b):
+                    source.write_bytes(BLOB)
+                    os.utime(source, (100, 100))
+                ran = []
+                with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None):
+                    for source in (default, a, a, b, default):
+                        if main:
+                            self.assertTrue(setup.qwen4_main_prepare(paths, strata, ple, tok, source, free_bytes=100_000_000_000)["mtp_ok"])
+                        else:
+                            self.assertTrue(setup.qwen4_metal_prepare(paths, strata, ple, tok, source))
+                self.assertEqual([Path(c[c.index("--strata") + 1]) for c in ran if "qwen4_mtp_strata" in c[1]], [default, a, b, default])
 
     def test_a_failing_draft_layer_step_is_one_warning_and_mtp_off(self):
         with tempfile.TemporaryDirectory() as d:
