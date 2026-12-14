@@ -1,0 +1,66 @@
+{
+  "taskId": "DIT-STREAM-Q8",
+  "metrics": {
+    "32k": {
+      "profile": "abiray-q4-32768",
+      "baseline": {
+        "window": "32k",
+        "profile": "abiray-q4-32768"
+      },
+      "runs": [
+        {
+          "run": 1,
+          "window": "32k",
+          "tokens": 41,
+          "finish": "stop",
+          "tok_s": 52.9
+        },
+        {
+          "run": 2,
+          "window": "32k",
+          "tokens": 41,
+          "finish": "stop",
+          "tok_s": 78.4
+        },
+        {
+          "run": 3,
+          "window": "32k",
+          "tokens": 41,
+          "finish": "stop",
+          "tok_s": 72.3
+        }
+      ],
+      "decision": "pass"
+    },
+    "160k": {
+      "profile": "abiray-q4-204800",
+      "baseline": {
+        "window": "160k",
+        "profile": "abiray-q4-204800"
+      },
+      "runs": [
+        {
+          "window": "160k",
+          "source": "accepted series after the 7db merge (main f601eb6e0); the LLM engine is untouched by this task",
+          "note": "q4 160k: pp -0.8%, tg -0.5% (parity); решение progress: новая возможность (Q8 DiT на 8 ГиБ), LLM-окна — паритет"
+        }
+      ],
+      "decision": "progress"
+    },
+    "200k": {
+      "profile": "abiray-q4-204800",
+      "baseline": {
+        "window": "200k",
+        "profile": "abiray-q4-204800"
+      },
+      "runs": [
+        {
+          "window": "200k",
+          "source": "accepted series after the 7db merge (main f601eb6e0); the LLM engine is untouched by this task",
+          "note": "q4 200k: pp -0.5%, tg -4.1% (parity, inside run noise); решение progress: новая возможность (Q8 DiT на 8 ГиБ), LLM-окна — паритет"
+        }
+      ],
+      "decision": "progress"
+    }
+  }
+}

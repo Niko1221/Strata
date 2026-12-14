@@ -51,7 +51,10 @@ LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 # a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
+# (plus the architecture switches q4_arch_flag/q4_arch_int/sub_on/sub_exact — the upstream scanner has them)
 CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# the q36 levers take the environment name as knob("<flag>", "STRATA_...", ...): the scanner must see those too
+KN_RE = re.compile(r'knob\s*\(\s*"[^"]*"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
 # q4lite's sub_on(name, exact_name) (q4_arch_switches.hpp) reads both names
 SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
 # the architecture switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp): unset follows STRATA_Q4_ARCH (=1 turns them on)
@@ -336,6 +339,15 @@ def scan_engine():
         for i, l in enumerate(lines):
             if "STRATA_" not in l:
                 continue
+            for m in KN_RE.finditer(l):
+                name = m.group(1)
+                if states is None:
+                    states = _pp_states(lines)
+                reads[name].append({
+                    "file": rel, "line": i + 1,
+                    "backend": _backend_of(rel, states[i])[0],
+                    "fn": "knob", "parse": "knob", "default_state": "", "code_default": "",
+                })
             for m in [*CALL_RE.finditer(l), *SECOND_RE.finditer(l)]:
                 fn, name = m.group(1), m.group(2)
                 if states is None:

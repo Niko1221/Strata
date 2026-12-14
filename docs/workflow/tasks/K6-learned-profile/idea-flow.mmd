@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Старт: learned expert profile (save/learned)"])
+  impl["H: реализация отдельным файлом/адаптером"]
+  fast["FAST 32k x3 на сборке нового ядра"]
+  full["FULL 160k/200k при необходимости"]
+  review{"N-ревью, C1-C10"}
+  finish(["Приёмка: hit первых 256 ток +2 п.п.; tg не хуже"])
+
+  start --> impl
+  impl --> fast
+  fast --> full
+  full --> review
+  review --> finish

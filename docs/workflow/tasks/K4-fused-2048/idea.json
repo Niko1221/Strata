@@ -1,0 +1,58 @@
+{
+ "taskId": "K4-fused-2048",
+ "title": "fused prompt-ядра на 2048 (если остался staged)",
+ "nodes": [
+  {
+   "id": "start",
+   "label": "Старт: fused prompt-ядра на 2048 (если остался staged)",
+   "shape": "start"
+  },
+  {
+   "id": "impl",
+   "label": "H: реализация отдельным файлом/адаптером",
+   "shape": "process"
+  },
+  {
+   "id": "fast",
+   "label": "FAST 32k x3 на сборке нового ядра",
+   "shape": "process"
+  },
+  {
+   "id": "full",
+   "label": "FULL 160k/200k при необходимости",
+   "shape": "process"
+  },
+  {
+   "id": "review",
+   "label": "N-ревью, C1-C10",
+   "shape": "decision"
+  },
+  {
+   "id": "finish",
+   "label": "Приёмка: pp +5% на 32k",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "start",
+   "to": "impl"
+  },
+  {
+   "from": "impl",
+   "to": "fast"
+  },
+  {
+   "from": "fast",
+   "to": "full"
+  },
+  {
+   "from": "full",
+   "to": "review"
+  },
+  {
+   "from": "review",
+   "to": "finish"
+  }
+ ]
+}

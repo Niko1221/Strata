@@ -1,0 +1,15 @@
+{
+  "taskId": "IMG-DF2-ON",
+  "metrics": {
+    "pack_bytes": 405419008,
+    "pack_sha256": "0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29",
+    "tensors": 81,
+    "cfg": {
+      "drafting": "dflash2",
+      "spec": 6,
+      "draft_conf": 0.35,
+      "drafter_mib": 580
+    },
+    "speed_ab": "pending"
+  }
+}

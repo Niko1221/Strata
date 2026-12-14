@@ -1,0 +1,290 @@
+diff --git a/engine/src/image/qi21_image_main.cpp b/engine/src/image/qi21_image_main.cpp
+index ca6325406..1dc1741c2 100644
+--- a/engine/src/image/qi21_image_main.cpp
++++ b/engine/src/image/qi21_image_main.cpp
+@@ -89,6 +89,83 @@ using clk = std::chrono::steady_clock;
+ 
+ double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
+ 
++// ---- condition cache: prompt + TE file -> the condition rows, so a repeated prompt skips the text encoder.
++// Key = TE absolute path + size + mtime + te-mode + cfg flag + prompt + negative; a hit short-circuits TE open.
++struct CondCache {
++    int C = 0, L = 0, L0 = 0;
++    std::vector<float> cond, cond0;
++};
++
++uint64_t fnv1a64(const std::string& s) {
++    uint64_t h = 1469598103934665603ull;
++    for (unsigned char c : s) {
++        h ^= c;
++        h *= 1099511628211ull;
++    }
++    return h;
++}
++
++std::string cond_cache_key(const std::string& te_path, const std::string& prompt, const std::string& negative, int te_mode,
++                           bool cfg) {
++    std::error_code ec;
++    const auto size = (long long) fs::file_size(te_path, ec);
++    const auto mt = (long long) fs::last_write_time(te_path, ec).time_since_epoch().count();
++    std::string s = "strata-cond-v1|";
++    s += fs::absolute(te_path, ec).lexically_normal().string();
++    s += "|" + std::to_string(size) + "|" + std::to_string(mt) + "|te" + std::to_string(te_mode) + "|" +
++         (cfg ? "cfg" : "nocfg");
++    s += "|" + prompt + "\x1f" + negative;
++    char b[17];
++    std::snprintf(b, sizeof b, "%016llx", (unsigned long long) fnv1a64(s));
++    return b;
++}
++
++bool cond_cache_load(const fs::path& p, CondCache* c) {
++    std::ifstream in(p, std::ios::binary);
++    if (!in) return false;
++    char magic[8];
++    uint32_t ver = 0, C = 0, L = 0, L0 = 0, rsv = 0;
++    in.read(magic, 8);
++    if (!in || std::memcmp(magic, "STRCOND1", 8) != 0) return false;
++    in.read(reinterpret_cast<char*>(&ver), 4);
++    in.read(reinterpret_cast<char*>(&C), 4);
++    in.read(reinterpret_cast<char*>(&L), 4);
++    in.read(reinterpret_cast<char*>(&L0), 4);
++    in.read(reinterpret_cast<char*>(&rsv), 4);
++    if (!in || ver != 1 || C == 0 || L == 0 || L > 100000 || L0 > 100000) return false;
++    c->C = (int) C;
++    c->L = (int) L;
++    c->L0 = (int) L0;
++    c->cond.assign((size_t) C * L, 0.0f);
++    c->cond0.assign((size_t) C * L0, 0.0f);
++    in.read(reinterpret_cast<char*>(c->cond.data()), (std::streamsize) c->cond.size() * 4);
++    in.read(reinterpret_cast<char*>(c->cond0.data()), (std::streamsize) c->cond0.size() * 4);
++    return (bool) in && in.peek() == std::char_traits<char>::eof();
++}
++
++bool cond_cache_save(const fs::path& p, const CondCache& c) {
++    std::error_code ec;
++    fs::create_directories(p.parent_path(), ec);
++    const fs::path tmp = fs::path(p.string() + ".tmp");
++    {
++        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++        if (!out) return false;
++        const uint32_t ver = 1, C = (uint32_t) c.C, L = (uint32_t) c.L, L0 = (uint32_t) c.L0, rsv = 0;
++        out.write("STRCOND1", 8);
++        out.write(reinterpret_cast<const char*>(&ver), 4);
++        out.write(reinterpret_cast<const char*>(&C), 4);
++        out.write(reinterpret_cast<const char*>(&L), 4);
++        out.write(reinterpret_cast<const char*>(&L0), 4);
++        out.write(reinterpret_cast<const char*>(&rsv), 4);
++        out.write(reinterpret_cast<const char*>(c.cond.data()), (std::streamsize) c.cond.size() * 4);
++        out.write(reinterpret_cast<const char*>(c.cond0.data()), (std::streamsize) c.cond0.size() * 4);
++        if (!out) return false;
++    }
++    fs::remove(p, ec);
++    fs::rename(tmp, p, ec);
++    return !ec;
++}
++
+ double host_peak_gb() {
+ #if defined(_WIN32)
+     PROCESS_MEMORY_COUNTERS_EX c{};
+@@ -184,7 +261,8 @@ int usage() {
+                  "usage: strata-image --te TE.gguf --dit DIT.gguf --vae VAE.safetensors --prompt TEXT -o OUT.png\n"
+                  "                    [--width 1024] [--height 1024] [--seed 42] [--steps 8] [--dump DIR] [--report FILE]\n"
+                  "                    [--threads N] [--plan auto|resident|te-released] [--te-mode auto|resident|streamed]\n"
+-                 "                    [--dit-mode auto|resident|streamed] [--prompt-file FILE (instead of --prompt)]\n");
++                 "                    [--dit-mode auto|resident|streamed] [--prompt-file FILE (instead of --prompt)]\n"
++                 "                    [--cond-cache DIR (skip the text encoder on a repeated prompt+TE)]\n");
+     return 2;
+ }
+ 
+@@ -193,7 +271,7 @@ int usage() {
+ int main(int argc, char** argv) {
+     std::string te_path, dit_path, vae_path, prompt, out_png, dump_dir, report_path, plan_arg = "auto";
+     int width = 1024, height = 1024, steps = 8, threads = 8, te_mode = 0, dit_mode = 0;
+-    std::string sigmas_arg;
++    std::string sigmas_arg, cond_cache_arg;
+     double cfg_scale = 1.0;
+     std::string negative;
+     uint64_t seed = 42;
+@@ -230,6 +308,7 @@ int main(int argc, char** argv) {
+         else if (a == "--sigmas" && (v = next())) sigmas_arg = v;
+         else if (a == "--cfg-scale" && (v = next())) cfg_scale = std::atof(v);
+         else if (a == "--negative" && (v = next())) negative = v;
++        else if (a == "--cond-cache" && (v = next())) cond_cache_arg = v;
+         else return usage();
+     }
+     if (te_path.empty() || dit_path.empty() || vae_path.empty() || !have_prompt || out_png.empty()) return usage();
+@@ -277,6 +356,18 @@ int main(int argc, char** argv) {
+     const int lw = width / 16, lh = height / 16;   // the latent: [64][lh][lw]
+ 
+     std::vector<Stage> stages;
++    std::string cache_dir = cond_cache_arg;
++    if (cache_dir.empty()) {
++        if (const char* e = std::getenv("STRATA_IMAGE_COND_CACHE")) cache_dir = e;
++    }
++    std::string cache_key;
++    bool cache_hit = false;
++    CondCache cc;
++    if (!cache_dir.empty()) {
++        cache_key = cond_cache_key(te_path, prompt, negative, te_mode, cfg_scale != 1.0);
++        cache_hit = cond_cache_load(fs::path(cache_dir) / (cache_key + ".cond"), &cc);
++    }
++
+     MemSampler mem;
+     const size_t total = mem.total();
+     if ((plan_arg != "auto" && plan_arg != "resident" && plan_arg != "te-released") || te_mode < 0 || dit_mode < 0)
+@@ -328,47 +419,64 @@ int main(int argc, char** argv) {
+ 
+     // ---- open
+     auto t_open = clk::now();
+-    std::unique_ptr<Qwen2Tok> tok = Qwen2Tok::from_gguf(te_path, &err);
+-    if (!tok) return fail("tokenizer: " + err);
+-    te = qwen3vl_te_open(te_path, -1, &err, te_mode, threads);
+-    if (!te) return fail("text encoder: " + err);
+-    te_live = true;
+-    open_ms += ms_since(t_open);
+-    open_note += "te: " + qwen3vl_te_open_report(te) + "; ";
++    std::unique_ptr<Qwen2Tok> tok;
++    QwenImageTokens toks;
++    int C = cc.C, L = cc.L, L0 = cc.L0;
++    std::vector<float> cond = std::move(cc.cond), cond0 = std::move(cc.cond0);
++    if (!cache_hit) {
++        tok = Qwen2Tok::from_gguf(te_path, &err);
++        if (!tok) return fail("tokenizer: " + err);
++        te = qwen3vl_te_open(te_path, -1, &err, te_mode, threads);
++        if (!te) return fail("text encoder: " + err);
++        te_live = true;
++        open_ms += ms_since(t_open);
++        open_note += "te: " + qwen3vl_te_open_report(te) + "; ";
++    } else {
++        open_note += "te: condition cache hit, " + cache_key + "; ";
++    }
+     if (resident && !open_dit_vae()) return fail("open: " + err);
+     stages.push_back({"open", open_ms, -1, 0, mem.take_stage_gb(), host_peak_gb(), open_note});
+ 
+     // ---- encode
+     auto t_enc = clk::now();
+-    QwenImageTokens toks;
+-    err = qwen_image_tokens(*tok, prompt, &toks);
+-    if (!err.empty()) return fail("tokens: " + err);
+-    const int n = (int) toks.ids.size(), C = qwen3vl_te_hidden(te);
+-    std::vector<float> hidden((size_t) n * C);
+-    err = qwen3vl_te_encode(te, toks.ids.data(), n, hidden.data(), &te_st);
+-    if (!err.empty()) return fail("encode: " + err);
+-    const std::vector<float> cond = qi21_condition(std::move(hidden), n, C, toks.weights, toks.n_system);
+-    const int L = n - toks.n_system;
+-    // CFG: the empty negative's condition rows, encoded while the text encoder is still open
+-    std::vector<float> cond0;
+-    int L0 = 0;
+-    if (cfg_scale != 1.0) {
+-        QwenImageTokens t0;
+-        err = qwen_image_tokens(*tok, negative, &t0);
+-        if (!err.empty()) return fail("negative: " + err);
+-        std::vector<float> h0((size_t) t0.ids.size() * C);
+-        err = qwen3vl_te_encode(te, t0.ids.data(), (int) t0.ids.size(), h0.data());
+-        if (!err.empty()) return fail("negative encode: " + err);
+-        cond0 = qi21_condition(std::move(h0), (int) t0.ids.size(), C, t0.weights, t0.n_system);
+-        L0 = (int) t0.ids.size() - t0.n_system;
+-        if (L0 <= 0) return fail("the empty negative has no condition rows for CFG");
++    if (!cache_hit) {
++        err = qwen_image_tokens(*tok, prompt, &toks);
++        if (!err.empty()) return fail("tokens: " + err);
++        const int n = (int) toks.ids.size();
++        C = qwen3vl_te_hidden(te);
++        std::vector<float> hidden((size_t) n * C);
++        err = qwen3vl_te_encode(te, toks.ids.data(), n, hidden.data(), &te_st);
++        if (!err.empty()) return fail("encode: " + err);
++        cond = qi21_condition(std::move(hidden), n, C, toks.weights, toks.n_system);
++        L = n - toks.n_system;
++        // CFG: the empty negative's condition rows, encoded while the text encoder is still open
++        if (cfg_scale != 1.0) {
++            QwenImageTokens t0;
++            err = qwen_image_tokens(*tok, negative, &t0);
++            if (!err.empty()) return fail("negative: " + err);
++            std::vector<float> h0((size_t) t0.ids.size() * C);
++            err = qwen3vl_te_encode(te, t0.ids.data(), (int) t0.ids.size(), h0.data());
++            if (!err.empty()) return fail("negative encode: " + err);
++            cond0 = qi21_condition(std::move(h0), (int) t0.ids.size(), C, t0.weights, t0.n_system);
++            L0 = (int) t0.ids.size() - t0.n_system;
++            if (L0 <= 0) return fail("the empty negative has no condition rows for CFG");
++        }
++        if (!cache_dir.empty()) {
++            CondCache out{C, L, L0, cond, cond0};
++            if (!cond_cache_save(fs::path(cache_dir) / (cache_key + ".cond"), out))
++                std::fprintf(stderr, "strata-image: condition cache: cannot write %s\n", cache_dir.c_str());
++        }
+     }
+-    stages.push_back({"encode", ms_since(t_enc), te_st.encode_ms, ours_gb(), mem.take_stage_gb(), host_peak_gb(),
+-                      std::to_string(n) + " tokens, " + std::to_string(L) + " condition rows" +
+-                          (te_st.streamed ? ", streamed" : ", resident")});
++    stages.push_back({"encode", ms_since(t_enc), cache_hit ? -1 : te_st.encode_ms, ours_gb(), mem.take_stage_gb(),
++                      host_peak_gb(),
++                      cache_hit ? "cond cache hit, " + std::to_string(L) + " condition rows"
++                                : std::to_string((int) toks.ids.size()) + " tokens, " + std::to_string(L) +
++                                      " condition rows" + (te_st.streamed ? ", streamed" : ", resident")});
+     if (!dump.empty()) {
+-        write_bin(dump / "tokens.bin", toks.ids.data(), toks.ids.size() * 4);
+-        std::ofstream(dump / "tokens.start") << toks.n_system << "\n";
++        if (!cache_hit) {
++            write_bin(dump / "tokens.bin", toks.ids.data(), toks.ids.size() * 4);
++            std::ofstream(dump / "tokens.start") << toks.n_system << "\n";
++        }
+         dump_f32(dump, "cond", cond, std::to_string(C) + " " + std::to_string(L));
+     }
+     if (!resident) {
+@@ -456,13 +564,15 @@ int main(int argc, char** argv) {
+         std::printf(" | parts' own device memory %.3f GB | driver in use %.3f GB | host peak %.3f GB | %s\n",
+                     s.ours_gb, s.driver_gb, s.host_gb, s.note.c_str());
+     }
+-    std::printf("total %.1f ms; text encoder weights %.3f GB, DiT weights %.3f GB (%s), VAE weights %.3f GB\n", total_ms,
+-                te_st.weight_bytes / 1e9, dit_st.weight_bytes / 1e9, dit_st.streamed ? "streamed" : "resident",
+-                vae_st.weight_bytes / 1e9);
++    std::printf("total %.1f ms; text encoder weights %.3f GB%s, DiT weights %.3f GB (%s), VAE weights %.3f GB\n", total_ms,
++                te_st.weight_bytes / 1e9, cache_hit ? " (cond cache hit)" : "", dit_st.weight_bytes / 1e9,
++                dit_st.streamed ? "streamed" : "resident", vae_st.weight_bytes / 1e9);
+     if (!report_path.empty()) {
+         std::ofstream r(report_path);
+         r << "{\"width\": " << width << ", \"height\": " << height << ", \"seed\": " << seed << ", \"steps\": " << steps
+           << ", \"plan\": \"" << plan << "\", \"device_total_gb\": " << total / 1e9 << ", \"total_ms\": " << total_ms
++          << ", \"cond_cache_hit\": " << (cache_hit ? "true" : "false") << ", \"cond_cache_key\": \""
++          << (cache_hit ? json_escape(cache_key) : std::string()) << "\""
+           << ", \"te_weight_gb\": " << te_st.weight_bytes / 1e9 << ", \"dit_weight_gb\": " << dit_st.weight_bytes / 1e9
+           << ", \"vae_weight_gb\": " << vae_st.weight_bytes / 1e9
+           << ", \"dit_streamed\": " << (dit_st.streamed ? "true" : "false") << ", \"dit_slots\": " << dit_st.slots
+diff --git a/terminal/tools/image/animate.py b/terminal/tools/image/animate.py
+index 302ea2fd9..01828f7be 100644
+--- a/terminal/tools/image/animate.py
++++ b/terminal/tools/image/animate.py
+@@ -28,6 +28,7 @@ sys.path.insert(0, str(HERE))
+ import sakura  # noqa: E402
+ 
+ EXE = ROOT.parent / "engine-image" / "strata-image.exe"
++COND_CACHE = ""
+ CUDA = r"F:/CUDA/cuda-13.3/bin"
+ 
+ 
+@@ -54,6 +55,8 @@ def frame(profile: str, prompt: str, w: int, h: int, seed: int, out: Path) -> fl
+         cmd += ["--sigmas", str(sec["sigmas"])]
+     if sec.get("cfg_scale") and float(sec["cfg_scale"]) != 1.0:
+         cmd += ["--cfg-scale", str(sec["cfg_scale"])]
++    if COND_CACHE:
++        cmd += ["--cond-cache", COND_CACHE]
+     t0 = time.monotonic()
+     r = subprocess.run(cmd, env=image_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+     if r.returncode != 0 or not out.is_file():
+@@ -72,6 +75,8 @@ def zoom_crop(img, t: float):
+ 
+ 
+ def build(args) -> int:
++    global COND_CACHE
++    COND_CACHE = args.cond_cache
+     from PIL import Image, ImageChops
+     if not EXE.is_file():
+         raise SystemExit(f"no strata-image at {EXE}")
+@@ -131,6 +136,7 @@ def main() -> int:
+     ap.add_argument("--seed", type=int, default=42)
+     ap.add_argument("--motion", choices=["vary", "blend", "zoompan"], default="blend")
+     ap.add_argument("--profile", choices=sorted(sakura.PROFILES), default="viggle4")
++    ap.add_argument("--cond-cache", default="", help="directory of the TE condition cache: a repeated prompt skips the text encoder")
+     ap.add_argument("-o", "--out", default="animation.apng")
+     ap.add_argument("--gif", help="GIF path (default: same name as -o with .gif)")
+     ap.add_argument("--loop", type=int, default=0)

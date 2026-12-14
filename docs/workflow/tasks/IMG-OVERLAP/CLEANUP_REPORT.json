@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-OVERLAP",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-OVERLAP"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": false
+}

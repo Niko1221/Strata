@@ -1,0 +1,167 @@
+{
+ "taskId": "UPSTREAM-209BE8E61",
+ "title": "Merge upstream 209be8e61 в форк",
+ "nodes": [
+  {
+   "id": "start",
+   "label": "Старт: upstream v0.2.28 ушёл на 1785 коммитов",
+   "shape": "start"
+  },
+  {
+   "id": "upstream",
+   "label": "upstream/main 209be8e61 (Control 0.1.75.2)",
+   "shape": "process"
+  },
+  {
+   "id": "merge",
+   "label": "merge нашего main 89cf9a8c4 в sync/upstream-209be8e61",
+   "shape": "process"
+  },
+  {
+   "id": "r_iq",
+   "label": "iq_kernels.cu: сторона upstream (kCanSub8/NT512 уже в апстриме)",
+   "shape": "process"
+  },
+  {
+   "id": "r_i8",
+   "label": "i8_expert.cuh: union предикатов (20/23 upstream, 12 Q4_OPT форк)",
+   "shape": "process"
+  },
+  {
+   "id": "r_moe",
+   "label": "moe_fused_iq.cu: IQ4_XS upstream + Q5_K/Q6_K форк",
+   "shape": "process"
+  },
+  {
+   "id": "r_git",
+   "label": ".gitignore: оба блока",
+   "shape": "process"
+  },
+  {
+   "id": "r_ink",
+   "label": "inkling_fit.py: сторона upstream (fp8_kv)",
+   "shape": "process"
+  },
+  {
+   "id": "r_doc",
+   "label": "SETTINGS.md: upstream 483 (docs skip по указанию хозяина)",
+   "shape": "process"
+  },
+  {
+   "id": "r_reg",
+   "label": "settings-register.json: пересобран генератором (1847)",
+   "shape": "process"
+  },
+  {
+   "id": "r_ck",
+   "label": "check.yml: удалён форком; вопрос CI python-тестов — хозяину",
+   "shape": "decision"
+  },
+  {
+   "id": "cand",
+   "label": "кандидат f0343f3d2",
+   "shape": "process"
+  },
+  {
+   "id": "build",
+   "label": "build + parity/smoke (Qwen3.6 и Qwen4)",
+   "shape": "process"
+  },
+  {
+   "id": "evidence",
+   "label": "evidence: fast 32k >=3, full 160k/200k",
+   "shape": "process"
+  },
+  {
+   "id": "finish",
+   "label": "G5: ревью и решение о merge",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "start",
+   "to": "upstream"
+  },
+  {
+   "from": "upstream",
+   "to": "merge"
+  },
+  {
+   "from": "merge",
+   "to": "r_iq"
+  },
+  {
+   "from": "merge",
+   "to": "r_i8"
+  },
+  {
+   "from": "merge",
+   "to": "r_moe"
+  },
+  {
+   "from": "merge",
+   "to": "r_git"
+  },
+  {
+   "from": "merge",
+   "to": "r_ink"
+  },
+  {
+   "from": "merge",
+   "to": "r_doc"
+  },
+  {
+   "from": "merge",
+   "to": "r_reg"
+  },
+  {
+   "from": "merge",
+   "to": "r_ck"
+  },
+  {
+   "from": "r_iq",
+   "to": "cand"
+  },
+  {
+   "from": "r_i8",
+   "to": "cand"
+  },
+  {
+   "from": "r_moe",
+   "to": "cand"
+  },
+  {
+   "from": "r_git",
+   "to": "cand"
+  },
+  {
+   "from": "r_ink",
+   "to": "cand"
+  },
+  {
+   "from": "r_doc",
+   "to": "cand"
+  },
+  {
+   "from": "r_reg",
+   "to": "cand"
+  },
+  {
+   "from": "r_ck",
+   "to": "cand"
+  },
+  {
+   "from": "cand",
+   "to": "build"
+  },
+  {
+   "from": "build",
+   "to": "evidence"
+  },
+  {
+   "from": "evidence",
+   "to": "finish"
+  }
+ ]
+}

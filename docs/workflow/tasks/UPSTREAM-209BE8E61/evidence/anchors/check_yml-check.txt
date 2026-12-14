@@ -1,0 +1,31 @@
+209be8e61:.github/workflows/check.yml:3:# The fast checks (tools/check), one job per step so a failure names its step: the CPU CMake preset, the Python suites, the host's
+209be8e61:.github/workflows/check.yml:4:# typecheck / test / build.  No GPU, no model and no download of weights.  The config snapshot has its own workflow (snapshot.yml)
+209be8e61:.github/workflows/check.yml:5:# and the backend compile checks theirs (backends.yml).  Run the same thing by hand:  python tools/check --only <step>
+209be8e61:.github/workflows/check.yml:11:      - .github/workflows/check.yml
+209be8e61:.github/workflows/check.yml:12:      - tools/check
+209be8e61:.github/workflows/check.yml:37:      - .github/workflows/check.yml
+209be8e61:.github/workflows/check.yml:38:      - tools/check
+209be8e61:.github/workflows/check.yml:67:  group: checks-${{ github.ref }}
+209be8e61:.github/workflows/check.yml:85:          - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
+209be8e61:.github/workflows/check.yml:87:      - uses: actions/checkout@v4
+209be8e61:.github/workflows/check.yml:103:      - name: tools/check
+209be8e61:.github/workflows/check.yml:104:        run: python tools/check --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+209be8e61:.github/workflows/check.yml:109:          name: check-linux-${{ strategy.job-index }}
+209be8e61:.github/workflows/check.yml:111:            ${{ runner.temp }}/check/*.log
+209be8e61:.github/workflows/check.yml:112:            ${{ runner.temp }}/check/result.json
+209be8e61:.github/workflows/check.yml:132:          - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
+209be8e61:.github/workflows/check.yml:134:      - uses: actions/checkout@v4
+209be8e61:.github/workflows/check.yml:150:      # Diagnostic, not a check: what a Windows PowerShell 5.1 child returns when its parent runs under PowerShell 7 (a user who starts
+209be8e61:.github/workflows/check.yml:167:      # tools/check finds Visual Studio's compiler itself (vcvars64.bat); bash is Git for Windows' (the tester-README tests need it)
+209be8e61:.github/workflows/check.yml:168:      - name: tools/check
+209be8e61:.github/workflows/check.yml:169:        run: python tools/check --only "${{ matrix.only }}" ${{ matrix.shard && format('--shard {0}', matrix.shard) || '' }} --keep --scratch "$env:RUNNER_TEMP\check" --json "$env:RUNNER_TEMP\check\result.json"
+209be8e61:.github/workflows/check.yml:174:          name: check-windows-${{ strategy.job-index }}
+209be8e61:.github/workflows/check.yml:176:            ${{ runner.temp }}\check\*.log
+209be8e61:.github/workflows/check.yml:177:            ${{ runner.temp }}\check\result.json
+209be8e61:.github/workflows/check.yml:192:          - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
+209be8e61:.github/workflows/check.yml:194:      - uses: actions/checkout@v4
+209be8e61:.github/workflows/check.yml:210:      - name: tools/check
+209be8e61:.github/workflows/check.yml:211:        run: python tools/check --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+209be8e61:.github/workflows/check.yml:216:          name: check-macos-${{ strategy.job-index }}
+209be8e61:.github/workflows/check.yml:218:            ${{ runner.temp }}/check/*.log
+209be8e61:.github/workflows/check.yml:219:            ${{ runner.temp }}/check/result.json

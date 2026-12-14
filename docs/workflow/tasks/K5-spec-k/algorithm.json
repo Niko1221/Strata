@@ -1,0 +1,58 @@
+{
+ "taskId": "K5-spec-k",
+ "title": "K5-spec-k",
+ "nodes": [
+  {
+   "id": "start",
+   "label": "Старт: K5-spec-k",
+   "shape": "start"
+  },
+  {
+   "id": "impl",
+   "label": "H: файл-политика + подключение в server.py",
+   "shape": "process"
+  },
+  {
+   "id": "unit",
+   "label": "Юнит: engine_args выдаёт выбранные значения",
+   "shape": "process"
+  },
+  {
+   "id": "run",
+   "label": "Прогоны: агент x3 / 200k",
+   "shape": "process"
+  },
+  {
+   "id": "review",
+   "label": "N-ревью C1-C10",
+   "shape": "decision"
+  },
+  {
+   "id": "finish",
+   "label": "Приёмка и merge",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "start",
+   "to": "impl"
+  },
+  {
+   "from": "impl",
+   "to": "unit"
+  },
+  {
+   "from": "unit",
+   "to": "run"
+  },
+  {
+   "from": "run",
+   "to": "review"
+  },
+  {
+   "from": "review",
+   "to": "finish"
+  }
+ ]
+}

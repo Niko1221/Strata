@@ -1,0 +1,26 @@
+{
+  "taskId": "DIT-DEQ1",
+  "title": "Алгоритм: декант в слот один раз",
+  "nodes": [
+    {"id": "start", "label": "open: raw layout + f16 layout (align 256)", "shape": "start"},
+    {"id": "alloc", "label": "staging (raw, один) + N f16-слотов", "shape": "process"},
+    {"id": "issue", "label": "issue(i): raw -> staging (copy stream)", "shape": "process"},
+    {"id": "deq", "label": "te_dequant_f16 по каждому тензору в f16-слот", "shape": "process"},
+    {"id": "up", "label": "record up_ev[slot]", "shape": "process"},
+    {"id": "wait", "label": "compute wait up_ev[slot]", "shape": "process"},
+    {"id": "gemm", "label": "GEMM TE_F16 по указателю слота", "shape": "process"},
+    {"id": "done", "label": "done_ev[slot]; issue(i+2)", "shape": "process"},
+    {"id": "finish", "label": "бит-в-бит с resident; шаг ближе к resident", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "alloc"},
+    {"from": "alloc", "to": "issue"},
+    {"from": "issue", "to": "deq"},
+    {"from": "deq", "to": "up"},
+    {"from": "up", "to": "wait"},
+    {"from": "wait", "to": "gemm"},
+    {"from": "gemm", "to": "done"},
+    {"from": "done", "to": "issue", "label": "i+=1"},
+    {"from": "done", "to": "finish", "label": "последний блок"}
+  ]
+}

@@ -1,0 +1,22 @@
+# DOC_IMPL STREAM-DEPTH-3-4 — #64
+
+- math: пул имеет глубину `D = 2` по умолчанию, `D = 3|4` для opt-in, `D = 2` для диагностического `STRATA_Q36_STREAM_DEPTH=1`; `STRATA_Q36_STAGING_ONE` даёт `D = 1`. Prefetch depth равен `D`, кроме depth=1 и staging-one, где он равен 1. Буфер слоя `i` выбирается как `i % D`; следующий запуск после `pos` — `pos + prefetch`. VRAM staging равен `D * (max_layer + kMmqTail)`, pinned prefetch — тот же объём при включённом expert cache.
+- code_map:
+  - `engine/src/qwen35/q36_stream_depth.cuh:1` — pure host-only parse/pool/prefetch/ring/schedule/warm helper.
+  - `engine/src/qwen35/q36_stream_plan.cuh:1` — depth plan над прежним `hybrid_plan_with`; старый `hybrid_fit.hpp` не изменён.
+  - `engine/src/qwen35/q36_stream_ring.cuh:27` — template adapter для join readers, `begin/kick/take/done`, copy/reader/event lifetime и allocation fallback.
+  - `engine/src/qwen35/q36_engine.cu:1984` — только поля/массивы ring state.
+  - `engine/src/qwen35/q36_engine.cu:3114` — graph-safe eager `hy_rows` guard.
+  - `engine/src/qwen35/q36_engine.cu:3788` — тонкие обёртки к ring adapter.
+  - `engine/src/qwen35/q36_engine.cu:4558` — вызовы env/plan adapter и effective depth assignments.
+  - `engine/src/qwen35/q36_engine.cu:4698` — единственный вызов allocation adapter.
+  - `engine/tests/prefill/q36_stream_depth_test.cpp:1` — pure helper tests; `q36_stream_plan_test.cpp:1` — planner/default/fallback tests.
+- algorithm_argumentation: pure арифметика, planner и CUDA/thread adapter разделены. Ядро не содержит substantive copy/schedule/allocation алгоритмов и не расширяет старый planner. Adapter получает Engine по узкому структурному контракту и callable `expert_blob`, поэтому не зависит от конкретного типа `Engine`.
+- planner_argumentation: `plan_ring` копирует `HybridIn`, подставляет запрошенный staging pool и вызывает прежний `hybrid_plan_with`. Порядок остаётся `requested → depth=2 → 0`; для depth=2 результат совпадает с прежним `hybrid_plan`, что закреплено host-only test.
+- lifetime_argumentation: adapter ждёт `ev_used` до повторного kick, `ev_copy` до take и `ev_mread` до перезаписи pinned host буфера. Reader threads join-ятся перед перезаписью и в деструкторе.
+- graph_argumentation: adapter `begin` сразу возвращается при `graph_mode` без CUDA streaming вызовов; core выбирает eager hybrid rows. `main_hybrid` по-прежнему отключает graphs при инициализации.
+- default_argumentation: при unset env effective `pool=2/prefetch=2`; warm count 2, initial kicks 2, ring `i % 2`, reader lookahead `i + 2`, next kick `pos + 2`. Старый planner и его test не изменены; runtime exact parity ещё должен подтвердить A.
+- depth1_argumentation: depth=1 сохраняет два staging буфера, но запускает один prefetch; следующий слой запускается после `pos + 1`, поэтому диагностический режим остаётся полным и не пропускает слои.
+- fallback_argumentation: planner fallback и allocation fallback находятся в новых headers. Allocation fallback освобождает все extras, оставляет два рабочих буфера и печатает фактическую эффективную глубину и объёмы.
+- algorithm_diagram: algorithm-flow.mmd
+- verification: H выполнил только статические проверки diff/SHA/структуры. Tests, CUDA build, CTest, GPU, exact parity, quality, MTP2, cancellation, session copy и speed acceptance не запускались и остаются за A.

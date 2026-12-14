@@ -1,0 +1,30 @@
+{
+  "taskId": "K8-prefetch-next",
+  "status": "PENDING",
+  "before": {
+    "branches": [],
+    "worktrees": []
+  },
+  "after": {
+    "branches": [],
+    "worktrees": []
+  },
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "keptBranches": [
+    "main",
+    "feat/k8-prefetch-next"
+  ],
+  "toolsDocsOnly": [],
+  "bundleVerify": "PENDING",
+  "zipCrc": "PENDING",
+  "dirtyWorktrees": [],
+  "remoteMutated": false,
+  "postState": {
+    "branches": [
+      "main",
+      "feat/k8-prefetch-next"
+    ],
+    "worktrees": []
+  }
+}

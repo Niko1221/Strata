@@ -1,0 +1,19 @@
+{
+  "taskId": "IMG-Q4FAST",
+  "title": "Быстрый профиль: Q4 resident",
+  "nodes": [
+    {"id": "start", "label": "Q8 streamed: 1470 мс/шаг (512²)", "shape": "start"},
+    {"id": "obs", "label": "Q4 3.77 ГиБ + TE 0.24 + VAE 0.79 влезают в VRAM", "shape": "process"},
+    {"id": "idea", "label": "профиль fast: Q4 resident, без слотов/PCIe", "shape": "process"},
+    {"id": "gate", "label": "PASS и VRAM <= 8 ГиБ на 512/768", "shape": "decision"},
+    {"id": "finish", "label": "sakura.py profiles + fork_setup --images-fast", "shape": "end"},
+    {"id": "arch", "label": "иначе ARCHIVED", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "obs"},
+    {"from": "obs", "to": "idea"},
+    {"from": "idea", "to": "gate"},
+    {"from": "gate", "to": "finish", "label": "да"},
+    {"from": "gate", "to": "arch", "label": "нет"}
+  ]
+}

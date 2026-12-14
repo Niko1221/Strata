@@ -1,0 +1,11 @@
+{
+  "taskId": "IMG-UTF8PROMPT",
+  "metrics": {
+    "prompt_lang": "ru",
+    "frames": 2,
+    "size": "256x256",
+    "rc": 0,
+    "apng_bytes": 298925,
+    "gif_bytes": 103733
+  }
+}

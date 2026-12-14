@@ -1,0 +1,36 @@
+{
+  "taskId": "IMG-HQ",
+  "status": "DONE",
+  "before": {
+    "branches": [
+      "main",
+      "task/IMG-HQ"
+    ],
+    "worktrees": []
+  },
+  "after": {
+    "branches": [
+      "main",
+      "task/IMG-HQ"
+    ],
+    "worktrees": []
+  },
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "keptBranches": [
+    "main",
+    "task/IMG-HQ"
+  ],
+  "toolsDocsOnly": [],
+  "bundleVerify": "n/a (no branches removed)",
+  "zipCrc": "n/a (no branches removed)",
+  "dirtyWorktrees": [],
+  "remoteMutated": false,
+  "postState": {
+    "branches": [
+      "main",
+      "task/IMG-HQ"
+    ],
+    "worktrees": []
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "taskId": "K4-fused-2048",
+  "status": "PENDING",
+  "before": {
+    "branches": [],
+    "worktrees": []
+  },
+  "after": {
+    "branches": [],
+    "worktrees": []
+  },
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "keptBranches": [
+    "main",
+    "feat/k4-fused-2048"
+  ],
+  "toolsDocsOnly": [],
+  "bundleVerify": "PENDING",
+  "zipCrc": "PENDING",
+  "dirtyWorktrees": [],
+  "remoteMutated": false,
+  "postState": {
+    "branches": [
+      "main",
+      "feat/k4-fused-2048"
+    ],
+    "worktrees": []
+  }
+}

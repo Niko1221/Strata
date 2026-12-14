@@ -1,0 +1,58 @@
+{
+  "taskId": "IMG-DF2-MEASURE",
+  "metrics": {
+    "mtp": {
+      "32k": {
+        "pp_s": 22.113,
+        "pp_tok_s": 1276.4,
+        "tg_s": 2.866,
+        "tg_tok_s": 33.5,
+        "drafts": "0/4"
+      },
+      "160k": {
+        "pp_s": 97.377,
+        "pp_tok_s": 1241.4,
+        "tg_s": 2.003,
+        "tg_tok_s": 47.9,
+        "drafts": "1/2"
+      },
+      "200k": {
+        "pp_s": 34.494,
+        "pp_tok_s": 1138.3,
+        "tg_s": 1.964,
+        "tg_tok_s": 48.9,
+        "drafts": "0/0"
+      }
+    },
+    "df2": {
+      "32k": {
+        "pp_s": 21.123,
+        "pp_tok_s": 1336.3,
+        "tg_s": 3.249,
+        "tg_tok_s": 29.6,
+        "drafts": "41/85"
+      },
+      "160k": {
+        "pp_s": 95.766,
+        "pp_tok_s": 1262.2,
+        "tg_s": 2.026,
+        "tg_tok_s": 47.4,
+        "drafts": "44/84"
+      },
+      "200k": {
+        "pp_s": 33.568,
+        "pp_tok_s": 1169.7,
+        "tg_s": 1.97,
+        "tg_tok_s": 48.7,
+        "drafts": "48/81"
+      }
+    },
+    "wall_delta_pct": [
+      -2.8,
+      -1.6,
+      -2.7
+    ],
+    "decision": "ARCHIVED",
+    "prefill": "8192 clamped to 4096 on 8 GiB"
+  }
+}

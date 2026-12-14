@@ -1,0 +1,15 @@
+flowchart TD
+  start(["Старт: cfg + args движка"])
+  opt{"draft_off_when_cached == true?"}
+  def["Обычный путь: K2 conf / штатные флаги"]
+  heavy{"conversation-cache-mib &gt; 0 и prompt-cache-every &lt;= 1024?"}
+  off["Снять --draft*, поставить --spec 2"]
+  end(["Запуск движка"])
+
+  start --> opt
+  opt -- "да" --> heavy
+  opt -- "нет" --> def
+  heavy -- "да" --> off
+  heavy -- "нет" --> def
+  off --> end
+  def --> end

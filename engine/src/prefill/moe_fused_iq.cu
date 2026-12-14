@@ -27,6 +27,7 @@
 #include "strata/prefill/fused_tq_default.hpp"
 #include "strata/prefill/fused_tq_hip.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
@@ -70,11 +71,29 @@ bool wanted();
 namespace strata::prefill::fused {
 namespace {
 
+#include "moe_fused_iq_parity.cuh"
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "prefill fused experts (native): %s: %s\n", what, cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+
+void i8_parity_init() {
+    static const int on = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_I8_PARITY");
+        return v != nullptr && v[0] == '1' ? 1 : 0;
+    }();
+    static const cudaError_t copied = on ? cudaMemcpyToSymbol(g_i8_parity, &on, sizeof(on)) : cudaSuccess;
+    ck(copied, "STRATA_PF_FUSED_I8_PARITY");
+    static const int dp4a = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_I8_DP4A");
+        return v != nullptr && v[0] == '1' ? 1 : 0;
+    }();
+    static const cudaError_t copied_dp4a = dp4a ? cudaMemcpyToSymbol(g_i8_dp4a, &dp4a, sizeof(dp4a)) : cudaSuccess;
+    ck(copied_dp4a, "STRATA_PF_FUSED_I8_DP4A");
 }
 
 // STRATA_PF_SYNC_DEBUG=1 (a diagnostic, #7115): the launch check ck() after a launch reports the first error the process has pending, which can come from
@@ -280,8 +299,18 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
             a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
         }
         uint8_t* out = xa + w * AB;
-        const int c0 = (a0 > 0.0f && isfinite(a0)) ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0)))) : 0;
-        const int c1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
+        const bool i8_parity = g_i8_parity != 0;
+        int c0, c1;
+        float di0 = 0.0f, di1 = 0.0f;
+        if (i8_parity) {
+            di0 = i8_parity_d_inv(a0);
+            di1 = i8_parity_d_inv(a1);
+            c0 = i8_parity_code(v0, di0, a0);
+            c1 = i8_parity_code(v1, di1, a1);
+        } else {
+            c0 = (a0 > 0.0f && isfinite(a0)) ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0)))) : 0;
+            c1 = (a1 > 0.0f && isfinite(a1)) ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1)))) : 0;
+        }
         out[lane] = (uint8_t) (int8_t) c0;
         out[32 + lane] = (uint8_t) (int8_t) c1;
         int s0 = c0, s1 = c1;   // the codes' sums per 32 values (the formats with a minimum read them)
@@ -290,7 +319,13 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
             s0 += __shfl_xor_sync(0xffffffffu, s0, o);
             s1 += __shfl_xor_sync(0xffffffffu, s1, o);
         }
-        if (lane == 0) *(float4*) (out + 64) = make_float4(isfinite(a0) ? a0 / 127.0f : 0.0f, isfinite(a1) ? a1 / 127.0f : 0.0f, (float) s0, (float) s1);
+        if (lane == 0) {
+            if (i8_parity) {
+                *(float4*) (out + 64) = make_float4(i8_parity_scale(a0, di0), i8_parity_scale(a1, di1), (float) s0, (float) s1);
+            } else {
+                *(float4*) (out + 64) = make_float4(isfinite(a0) ? a0 / 127.0f : 0.0f, isfinite(a1) ? a1 / 127.0f : 0.0f, (float) s0, (float) s1);
+            }
+        }
     }
 }
 
@@ -331,6 +366,7 @@ __global__ void rot_quant_h_kernel(const float* __restrict__ hf, const int32_t* 
                                    const float* __restrict__ signs, uint8_t* __restrict__ ha) {
     constexpr int BLK = D_ROWS_K / 128;   // Hadamard blocks a row (5 for n_ff 640)
     const int lane = threadIdx.x & 31;
+    const bool i8_parity = g_i8_parity != 0;
     const int64_t warps_per_blk = (int64_t) (blockDim.x / 32);
     const int64_t stride = (int64_t) gridDim.x * warps_per_blk;
     const int64_t total = n * BLK;
@@ -352,14 +388,29 @@ __global__ void rot_quant_h_kernel(const float* __restrict__ hf, const int32_t* 
             float am = fabsf(vk);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-            const int code = (am > 0.0f && isfinite(am)) ? max(-127, min(127, __float2int_rn(vk * (127.0f / am)))) : 0;
+            int code;
+            float di = 0.0f;
+            if (i8_parity) {
+                di = i8_parity_d_inv(am);
+                code = i8_parity_code(vk, di, am);
+            } else {
+                code = (am > 0.0f && isfinite(am)) ? max(-127, min(127, __float2int_rn(vk * (127.0f / am)))) : 0;
+            }
             int cs = code;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);
             uint8_t* o = ha + row * H_ROW_BYTES + ((128 * b + 32 * k) / 64) * AB;
             const int hh = k & 1;
             o[32 * hh + lane] = (uint8_t) (int8_t) code;
-            if (lane == 0) { *(float*) (o + 64 + 4 * hh) = isfinite(am) ? am / 127.0f : 0.0f; *(float*) (o + 72 + 4 * hh) = (float) cs; }
+            if (lane == 0) {
+                if (i8_parity) {
+                    *(float*) (o + 64 + 4 * hh) = i8_parity_scale(am, di);
+                    *(float*) (o + 72 + 4 * hh) = (float) cs;
+                } else {
+                    *(float*) (o + 64 + 4 * hh) = isfinite(am) ? am / 127.0f : 0.0f;
+                    *(float*) (o + 72 + 4 * hh) = (float) cs;
+                }
+            }
         }
     }
 }
@@ -1329,7 +1380,16 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             uint4* d = (uint4*) (wt + buf * WT_BYTES + ur * WLD + 32 * uj);
             d[0] = make_uint4(q[0], q[1], q[2], q[3]);
             d[1] = make_uint4(q[4], q[5], q[6], q[7]);
-            *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+            if constexpr (WT == T_IQ4_XS) {
+                if (g_i8_parity) {
+                    *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) =
+                        make_float2(half_at(raw[4]), (float) ((int) (raw[4] >> 16) - 32));
+                } else {
+                    *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+                }
+            } else {
+                *(float2*) (ws + buf * WS_FLOATS + ur * 4 + 2 * uj) = make_float2(s0, s1);
+            }
             }
         };
 #pragma unroll
@@ -1585,6 +1645,43 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 } else
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {                     // the stage's two 32-value halves
+                    if constexpr (WT == T_IQ4_XS) {
+                        if (g_i8_parity && g_i8_dp4a) {
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const int wr0 = 64 * wf + 16 * i + g, wr1 = wr0 + 8;
+                                const uint4 w00 = *(const uint4*) (W + wr0 * WLD + 32 * h);
+                                const uint4 w01 = *(const uint4*) (W + wr0 * WLD + 32 * h + 16);
+                                const uint4 w10 = *(const uint4*) (W + wr1 * WLD + 32 * h);
+                                const uint4 w11 = *(const uint4*) (W + wr1 * WLD + 32 * h + 16);
+                                const float2 swa = *(const float2*) (S + wr0 * 4 + 2 * h);
+                                const float2 swb = *(const float2*) (S + wr1 * 4 + 2 * h);
+                                const int m0 = __float2int_rn(swa.y), m1 = __float2int_rn(swb.y);
+#pragma unroll
+                                for (int n = 0; n < 2; ++n) {
+                                    if (n == 1 && !on1) break;
+                                    const int ar0 = nb0 + 8 * n + 2 * tig, ar1 = ar0 + 1;
+                                    const uint4 a00 = *(const uint4*) (sa + ar0 * AB + 32 * h);
+                                    const uint4 a01 = *(const uint4*) (sa + ar0 * AB + 32 * h + 16);
+                                    const uint4 a10 = *(const uint4*) (sa + ar1 * AB + 32 * h);
+                                    const uint4 a11 = *(const uint4*) (sa + ar1 * AB + 32 * h + 16);
+                                    const float dx0 = *(const float*) (sa + ar0 * AB + 64 + 4 * h);
+                                    const float dx1 = *(const float*) (sa + ar1 * AB + 64 + 4 * h);
+                                    const int d00 = i8_parity_dot32(w00, w01, a00, a01);
+                                    const int d01 = i8_parity_dot32(w00, w01, a10, a11);
+                                    const int d10 = i8_parity_dot32(w10, w11, a00, a01);
+                                    const int d11 = i8_parity_dot32(w10, w11, a10, a11);
+                                    const float p00 = __fmul_rn(swa.x, dx0), p01 = __fmul_rn(swa.x, dx1);
+                                    const float p10 = __fmul_rn(swb.x, dx0), p11 = __fmul_rn(swb.x, dx1);
+                                    acc[i][n][0] = fmaf((float) (d00 * m0), p00, acc[i][n][0]);
+                                    acc[i][n][1] = fmaf((float) (d01 * m0), p01, acc[i][n][1]);
+                                    acc[i][n][2] = fmaf((float) (d10 * m1), p10, acc[i][n][2]);
+                                    acc[i][n][3] = fmaf((float) (d11 * m1), p11, acc[i][n][3]);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     uint32_t bq[4];                               // {n0 bytes 0-15, n0 16-31, n1 0-15, n1 16-31}
                     ldsm4(bq, sa + b_off + 32 * h);
 #pragma unroll
@@ -1612,10 +1709,23 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                                 mma32(d, a, bq[2 * n], bq[2 * n + 1]);
 #pragma unroll
                                 for (int q = 0; q < 4; ++q) {
-                                    const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
-                                    acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
-                                    if constexpr (has_min(WT))   // w = s0 q + s1: + s1 d_x (sum of the codes), as native_w11_kernel
-                                        acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
+                                    if constexpr (WT == T_IQ4_XS) {
+                                        if (g_i8_parity) {
+                                            const int dot = d[q] - MAGIC;
+                                            const int m = q < 2 ? __float2int_rn(wa1) : __float2int_rn(wb1);
+                                            const int t = dot * m;
+                                            const float p = __fmul_rn(q < 2 ? wa0 : wb0, h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                            acc[i][n][q] = fmaf((float) t, p, acc[i][n][q]);
+                                        } else {
+                                            const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                            acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
+                                        }
+                                    } else {
+                                        const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
+                                        acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
+                                        if constexpr (has_min(WT))   // w = s0 q + s1: + s1 d_x (sum of the codes), as native_w11_kernel
+                                            acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
+                                    }
                                 }
                             }
                         }
@@ -1662,13 +1772,17 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                     for (int i = 0; i < 4; ++i) {
                         float gt = acc[i][n][c], up = acc[i][n][2 + c];
                         if constexpr (WT == T_NVFP4) { gt *= t_gate; up *= t_up; }   // (the expert's s_gate / s_up)
-                        const float hv = gt / (1.0f + __expf(-gt)) * up;
+                        const float hv = g_i8_parity
+                            ? __fmul_rn(i8_parity_div(gt, 1.0f + __expf(-gt)), up)
+                            : gt / (1.0f + __expf(-gt)) * up;
                         h[i] = isfinite(hv) ? hv : 0.0f;
                         am = fmaxf(am, fabsf(h[i]));
                     }
 #pragma unroll
                     for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
                     const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
+                    const float d_inv = g_i8_parity ? i8_parity_d_inv(am) : 0.0f;
+                    const float hscale = g_i8_parity ? i8_parity_scale(am, d_inv) : am / 127.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
                     if constexpr (is_tq(WT)) {
                         // (CUDA, STRATA_PF_FUSED_TQ=1, a Hadamard-folded down: set_down_rotation) H as FP32, n_ff values at the start of the row's
@@ -1688,7 +1802,10 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                         // activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
                         int code[4], cs = 0;
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) { code[i] = __float2int_rn(h[i] * inv); cs += code[i]; }
+                        for (int i = 0; i < 4; ++i) {
+                            code[i] = g_i8_parity ? i8_parity_code(h[i], d_inv, am) : __float2int_rn(h[i] * inv);
+                            cs += code[i];
+                        }
 #pragma unroll
                         for (int o = 4; o < 32; o <<= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);
                         if (r < nrows) {
@@ -1697,7 +1814,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
 #pragma unroll
                             for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) code[i];
                             if (g == 0) {
-                                *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                                *(float*) (o + 64 + 4 * hh) = hscale;
                                 *(float*) (o + 72 + 4 * hh) = (float) cs;
                             }
                         }
@@ -1706,8 +1823,11 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                         uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (blk >> 1) * AB;
                         const int hh = blk & 1;
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) __float2int_rn(h[i] * inv);
-                        if (g == 0) *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                        for (int i = 0; i < 4; ++i) {
+                            const int code = g_i8_parity ? i8_parity_code(h[i], d_inv, am) : __float2int_rn(h[i] * inv);
+                            o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) code;
+                        }
+                        if (g == 0) *(float*) (o + 64 + 4 * hh) = hscale;
                     }
                 }
             }
@@ -1798,7 +1918,7 @@ native_ws_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const
     constexpr int ACT_LD = NS * AB;
     constexpr int BS = block_bytes(WT);
     constexpr int WT_BYTES = WR * WLDH, ACT_STAGE = TR * AB;
-    constexpr bool GU256 = GU && WT != T_Q2_0;
+    constexpr bool GU256 = GU ? WT != T_Q2_0 : (WT == T_IQ4_XS && D_ROWS_K % 256 == 0);
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t* wt = smem;                                         // [SLOTS][WR][WLDH] F16 weights
     uint8_t* stages = smem + WS_SLOTS * WS_KS * WT_BYTES;       // [SLOTS * KS][TR][AB] activations
@@ -3368,7 +3488,9 @@ struct DevInfo {
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
     bool q8gu = false;  // sm_80+ with STRATA_PF_FUSED_Q8GU=1: the Q8_0 gate/up kernels, and the Q8_0 down ones behind them (opt-in, phase 4)
     int occ_q8gu = 1;   // the Q8_0 gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
-    bool q6k = false;   // sm_80+ with STRATA_PF_FUSED_Q6K=1: the Q6_K gate/up kernels, and the Q8_0 down ones behind them (opt-in, phase 4)
+    bool q6k = false;  // sm_80+ with STRATA_PF_FUSED_Q6K=1: the Q6_K gate/up kernels, and the Q8_0 down ones behind them (opt-in, phase 4)
+    bool q4nlgu = false;   // 0216-accel P3: STRATA_PF_FUSED_Q4NL=1 - an IQ4_NL gate/up (the HauhauCS pack)
+    int occ_q4nlgu = 1;
     int occ_q6k = 1;    // the Q6_K gate/up kernels' blocks per multiprocessor (the down keeps occ_kq8)
     bool tq = false;    // the trellis kernels (TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down) are set up: by default on sm_86 with 80+ SMs, STRATA_PF_FUSED_TQ=1 on any sm_80+ (fused_tq_default.hpp)
     int occ_tq_gu = 1, occ_tq_d = 1;   // their blocks per multiprocessor (their own)
@@ -3635,6 +3757,11 @@ const DevInfo& dev_info() {
                 d.occ_q6k = o9;
                 d.occ_kq8 = o10;
             }
+            static const bool q4nlgu = [] {   // 0216-accel P3
+                const char* v = std::getenv("STRATA_PF_FUSED_Q4NL");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (int o11 = 1 << 20; q4nlgu && setup_ww<T_IQ4_NL, true, 2>(o11)) { d.q4nlgu = true; d.occ_q4nlgu = o11; }
         }
         d.occ = d.ok ? occ : 1;
         cudaGetLastError();
@@ -3642,7 +3769,7 @@ const DevInfo& dev_info() {
     }
     d.ok = setup_one<T_IQ2_XXS, true>(occ) && setup_one<T_IQ2_XS, true>(occ) && setup_one<T_IQ2_S, true>(occ) &&
            setup_one<T_IQ3_XXS, true>(occ) && setup_one<T_IQ3_S, true>(occ) && setup_one<T_IQ4_XS, true>(occ) &&
-           setup_one<T_Q2_0, false>(occ) && setup_one<T_IQ4_NL, false>(occ);   // (Q2_0 gate/up: the Turing opt-in's, or below)
+           setup_one<T_Q2_0, false>(occ) && setup_one<T_IQ4_NL, false>(occ) && setup_one<T_IQ4_XS, false>(occ);   // (Q2_0 gate/up: the Turing opt-in's, or below)
     // STRATA_PF_FUSED_Q2N=1: the native Q2_0 pack's Q2_0 gate/up on these kernels here too (what #2145 took with
     // STRATA_PF_FUSED=1 on every CUDA card until b6443f3a kept it to Turing).  Its own variable, so STRATA_PF_FUSED=1 keeps
     // its bits: unset, the kernel is not set up and the Q2_0 layers keep MMQ.  A failed setup leaves occ as it was.
@@ -3731,7 +3858,7 @@ const DevInfo& dev_info() {
         int o2 = 1 << 20;
         const bool ok2 = setup_nt<T_IQ2_XXS, true>(o2) && setup_nt<T_IQ2_XS, true>(o2) && setup_nt<T_IQ2_S, true>(o2) &&
                          setup_nt<T_IQ3_XXS, true>(o2) && setup_nt<T_IQ3_S, true>(o2) && setup_nt<T_IQ4_XS, true>(o2) &&
-                         setup_nt<T_Q2_0, false>(o2) && setup_nt<T_IQ4_NL, false>(o2) &&
+                         setup_nt<T_Q2_0, false>(o2) && setup_nt<T_IQ4_NL, false>(o2) && setup_nt<T_IQ4_XS, false>(o2) &&
                          (!d.q2n || setup_nt<T_Q2_0, true>(o2));   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
         d.occ_nt = ok2 ? o2 : 0;
         if (!ok2) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_NT=256 is not available here\n");
@@ -3739,7 +3866,7 @@ const DevInfo& dev_info() {
     if (d.ok && ws_requested()) {
         d.ws = setup_ws<T_IQ2_XXS, true>() && setup_ws<T_IQ2_XS, true>() && setup_ws<T_IQ2_S, true>() &&
                setup_ws<T_IQ3_XXS, true>() && setup_ws<T_IQ3_S, true>() && setup_ws<T_IQ4_XS, true>() &&
-               setup_ws<T_Q2_0, false>() && setup_ws<T_IQ4_NL, false>() &&
+               setup_ws<T_Q2_0, false>() && setup_ws<T_IQ4_NL, false>() && setup_ws<T_IQ4_XS, false>() &&
                (!d.q2n || setup_ws<T_Q2_0, true>());   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
         if (!d.ws) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_WS=1 is not available here\n");
     }
@@ -3802,6 +3929,7 @@ bool q6k_hip_requested();    // (STRATA_PF_FUSED_Q6K on HIP: below)
 #endif
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
+           || (t == T_IQ4_NL && dev_info().q4nlgu)
 #if !defined(__HIPCC__)
            || (t == T_Q2_0 && (dev_info().t75 || dev_info().q2n))   // Q2_0 gate/up: the Turing opt-in, or STRATA_PF_FUSED_Q2N=1 on sm_80+
            || ((t == T_Q4_K || t == T_Q5_K) && dev_info().kq)       // STRATA_PF_FUSED_KQ=1 and its kernels set up
@@ -3821,7 +3949,7 @@ bool gu_covered(int t) {
         ;
 }
 bool d_covered(int t) {
-    return t == T_Q2_0 || t == T_IQ4_NL
+    return t == T_Q2_0 || t == T_IQ4_NL || t == T_IQ4_XS
 #if defined(__HIPCC__)
            || ((t == T_Q5_1 || t == T_Q8_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && kq_on())
 #endif
@@ -4380,6 +4508,7 @@ bool native_supported(int gu_type, int d_type) {
 
 void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
+    i8_parity_init();
     const int64_t nblk = rows * (cols / 64);
     quant_act_nat_kernel<<<blocks(nblk, 8), 256, 0, (cudaStream_t) stream>>>(x, nblk, (uint8_t*) xa);
     ck(cudaGetLastError(), "quantize_act_native");
@@ -4479,6 +4608,7 @@ void hadamard128_rows(float* x, int64_t rows, int64_t cols, const float* signs, 
 
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
+    i8_parity_init();
     g_dm16_used = false;
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
@@ -4684,6 +4814,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q5_0) STRATA_NW_D(T_Q5_0);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
+        else if (g.d_type == T_IQ4_XS) STRATA_NW_D(T_IQ4_XS);
         else if constexpr (D_ROWS_K % 256 == 0) {
             if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
             else if (g.d_type == T_Q6_K) native_w11_kernel<T_Q6_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
@@ -4835,6 +4966,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
     }
 #endif
+    else if (g.d_type == T_IQ4_XS) launch<T_IQ4_XS, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     dbg_sync(s, "gate/up + down", b, g.gu_type, g.d_type, n, n_expert, ww, g_d);
     ck(cudaGetLastError(), "experts_native");

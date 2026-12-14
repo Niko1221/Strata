@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-PROFILE",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-PROFILE"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

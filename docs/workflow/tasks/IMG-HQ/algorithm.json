@@ -1,0 +1,21 @@
+{
+  "taskId": "IMG-HQ",
+  "title": "Алгоритм выбора рабочего кванта",
+  "nodes": [
+    {"id": "start", "label": "sakura.FILES: VIGGLE4_Q5, VIGGLE4_Q8", "shape": "start"},
+    {"id": "prof", "label": "PROFILES: viggle4_q5 (resident,TE4), viggle4_q8 (streamed,TE8)", "shape": "process"},
+    {"id": "run", "label": "strata-image: 4 шага, dynamic sigmas", "shape": "process"},
+    {"id": "vram", "label": "driver VRAM: Q5 resident / Q8 streamed", "shape": "process"},
+    {"id": "psnr", "label": "PSNR Q8 vs Q4 (512, seed 42)", "shape": "process"},
+    {"id": "gate", "label": "PASS и PSNR > 25 дБ", "shape": "decision"},
+    {"id": "finish", "label": "профили в main, Q4 удалить", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "prof"},
+    {"from": "prof", "to": "run"},
+    {"from": "run", "to": "vram"},
+    {"from": "vram", "to": "psnr"},
+    {"from": "psnr", "to": "gate"},
+    {"from": "gate", "to": "finish", "label": "да"}
+  ]
+}

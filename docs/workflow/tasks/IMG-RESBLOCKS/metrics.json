@@ -1,0 +1,26 @@
+{
+  "taskId": "IMG-RESBLOCKS",
+  "metrics": {
+    "vg768": {
+      "rb0_s": 14.82,
+      "rb12_s": 14.38,
+      "rb0_steps_s": 9.52,
+      "rb12_steps_s": 8.53
+    },
+    "sk768": {
+      "rb0_s": 22.32,
+      "rb12_s": 21.56,
+      "rb0_steps_s": 17.08,
+      "rb12_steps_s": 15.69
+    },
+    "series6_512": {
+      "rb0_s": 43.88,
+      "rb12_s": 31.27,
+      "gain_pct": 28.7,
+      "png_same": true
+    },
+    "driver_rb12_gb": 7.49,
+    "default_rb": 0,
+    "env": "STRATA_DIT_RESIDENT_BLOCKS"
+  }
+}

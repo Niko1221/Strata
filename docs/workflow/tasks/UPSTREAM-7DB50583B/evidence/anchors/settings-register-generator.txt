@@ -1,0 +1,10 @@
+ours sym: KN_RE knob
+upstream sym: CALL_RE+SECDON_RE+ARCH_FNS
+--- diff 3c..7db (upstream changes in file) ---
+ tools/settings_register.py | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+--- our anchors in candidate ---
+HEAD:tools/settings_register.py:57:KN_RE = re.compile(r'knob\s*\(\s*"[^"]*"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
+HEAD:tools/settings_register.py:342:            for m in KN_RE.finditer(l):
+

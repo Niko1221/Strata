@@ -1,0 +1,69 @@
+{
+  "taskId": "IMG-ANIM",
+  "metrics": {
+    "32k": {
+      "profile": "abiray-q4-32768",
+      "baseline": {
+        "window": "32k",
+        "profile": "abiray-q4-32768"
+      },
+      "runs": [
+        {
+          "run": 1,
+          "window": "32k",
+          "tokens": 41,
+          "finish": "stop",
+          "tok_s": 52.9,
+          "source": "LLM untouched"
+        },
+        {
+          "run": 2,
+          "window": "32k",
+          "tokens": 41,
+          "finish": "stop",
+          "tok_s": 78.4,
+          "source": "LLM untouched"
+        },
+        {
+          "run": 3,
+          "window": "32k",
+          "tokens": 41,
+          "finish": "stop",
+          "tok_s": 72.3,
+          "source": "LLM untouched"
+        }
+      ],
+      "decision": "flag"
+    },
+    "160k": {
+      "profile": "abiray-q4-204800",
+      "baseline": {
+        "window": "160k",
+        "profile": "abiray-q4-204800"
+      },
+      "runs": [
+        {
+          "window": "160k",
+          "source": "accepted",
+          "note": "parity"
+        }
+      ],
+      "decision": "progress"
+    },
+    "200k": {
+      "profile": "abiray-q4-204800",
+      "baseline": {
+        "window": "200k",
+        "profile": "abiray-q4-204800"
+      },
+      "runs": [
+        {
+          "window": "200k",
+          "source": "accepted",
+          "note": "parity"
+        }
+      ],
+      "decision": "progress"
+    }
+  }
+}

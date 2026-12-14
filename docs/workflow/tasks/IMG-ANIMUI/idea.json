@@ -1,0 +1,39 @@
+{
+ "taskId": "IMG-ANIMUI",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "UI умел только 1 картинку",
+   "shape": "start"
+  },
+  {
+   "id": "p",
+   "label": "Animate + /v1/images/animations",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "APNG/GIF из UI",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "main",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "p"
+  },
+  {
+   "from": "p",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "f"
+  }
+ ]
+}

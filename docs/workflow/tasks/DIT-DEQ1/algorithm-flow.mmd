@@ -1,0 +1,20 @@
+flowchart TD
+  start(["open: raw layout + f16 layout (align 256)"])
+  alloc["staging (raw, один) + N f16-слотов"]
+  issue["issue(i): raw -&gt; staging (copy stream)"]
+  deq["te_dequant_f16 по каждому тензору в f16-слот"]
+  up["record up_ev[slot]"]
+  wait["compute wait up_ev[slot]"]
+  gemm["GEMM TE_F16 по указателю слота"]
+  done["done_ev[slot]; issue(i+2)"]
+  finish(["бит-в-бит с resident; шаг ближе к resident"])
+
+  start --> alloc
+  alloc --> issue
+  issue --> deq
+  deq --> up
+  up --> wait
+  wait --> gemm
+  gemm --> done
+  done -- "i+=1" --> issue
+  done -- "последний блок" --> finish

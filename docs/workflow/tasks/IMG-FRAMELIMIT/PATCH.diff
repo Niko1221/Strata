@@ -1,0 +1,15 @@
+diff --git a/terminal/tools/image/animate.py b/terminal/tools/image/animate.py
+index 30f4ce7ca..2631720b3 100644
+--- a/terminal/tools/image/animate.py
++++ b/terminal/tools/image/animate.py
+@@ -165,8 +165,8 @@ def main() -> int:
+     ap.add_argument("--keep-frames", action="store_true")
+     ap.add_argument("--work", help="folder for the frames (default: a temp dir)")
+     a = ap.parse_args()
+-    if not 2 <= a.frames <= 32:
+-        ap.error("--frames 2..32")
++    if not 2 <= a.frames <= 512:
++        ap.error("--frames 2..512")
+     if not 1 <= a.fps <= 30:
+         ap.error("--fps 1..30")
+     return build(a)

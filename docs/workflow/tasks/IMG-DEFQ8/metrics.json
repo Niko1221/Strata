@@ -1,0 +1,33 @@
+{
+  "taskId": "IMG-DEFQ8",
+  "metrics": {
+    "512": {
+      "quality": {
+        "total_s": 36.47,
+        "steps_s": 31.5,
+        "driver_steps_gb": 2.29,
+        "cold": true
+      },
+      "chatr_bf16": {
+        "total_s": 237.54,
+        "steps_s": 231.77,
+        "gpu_steps_s": 97.9,
+        "driver_steps_gb": 3.2
+      }
+    },
+    "768": {
+      "quality": {
+        "total_s": 23.12,
+        "steps_s": 18.71,
+        "driver_steps_gb": 2.79
+      }
+    },
+    "1024": {
+      "quality": {
+        "total_s": 27.86,
+        "steps_s": 23.1,
+        "driver_decode_gb": 4.82
+      }
+    }
+  }
+}

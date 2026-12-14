@@ -1,0 +1,25 @@
+diff --git a/terminal/fork_setup.py b/terminal/fork_setup.py
+index fef1bbbb6..efb740181 100644
+--- a/terminal/fork_setup.py
++++ b/terminal/fork_setup.py
+@@ -173,7 +173,7 @@ def serve_cfg(model: str, ctx: int, port: int, ssd: bool = False, images: bool =
+     m = MODELS[model]
+     if m["engine"] == "qwen4":
+         q4_pack = pathlib.Path(r"D:/Strata/dflash2/qwen4-35b-a3b-dflash2.q4_0.pack")
+-        draft_on = draft_mode == "dflash2" or (draft_mode == "auto" and q4_pack.is_file())
++        draft_on = draft_mode == "dflash2"      # measured 2026-12-12: DFlash2 is not faster on 8 GiB; opt-in only
+         args = ["--pack", r"D:/Strata/packs/qwen4-abiray-iq4",
+                 "--native", r"D:/Strata/qwen4/trunk-abiray-iq4.gguf",
+                 "--native-dense-gguf", r"D:/Strata/qwen4/trunk-abiray-iq4.gguf",
+@@ -260,8 +260,9 @@ def main() -> int:
+         warm_images(a.images_profile)                  # the first picture then reads no weights from the SSD
+     if a.model == "abiray":
+         q4_pack = pathlib.Path(r"D:/Strata/dflash2/qwen4-35b-a3b-dflash2.q4_0.pack")
+-        draft_on = a.draft == "dflash2" or (a.draft == "auto" and q4_pack.is_file())
+-        print(f"  qwen4 drafter: {'DFlash2 (--draft dflash2)' if draft_on else 'MTP (--spec 2)'}")
++        draft_on = a.draft == "dflash2"
++        pack_note = " (DFlash2 pack present; --draft dflash2 to try)" if q4_pack.is_file() and a.draft == "auto" else ""
++        print(f"  qwen4 drafter: {'DFlash2 (--draft dflash2)' if draft_on else 'MTP (--spec 2)'}{pack_note}")
+     print(f"  starting {MODELS[a.model]['title']}")
+     print(f"  OpenAI base URL: http://127.0.0.1:{a.port}/v1")
+     return subprocess.call([sys.executable, "-m", "serve.server", "--engine", "strata",

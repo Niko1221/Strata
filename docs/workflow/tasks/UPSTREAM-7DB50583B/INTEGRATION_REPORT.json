@@ -1,0 +1,12 @@
+{
+ "taskId": "UPSTREAM-7DB50583B",
+ "verdict": "INTEGRATION_APPROVED",
+ "summary": "upstream 7db50583b (+94): q36 не изменён; новые q4-модули opt-in; hybrid settings_register. Parity 4/4. FAST 32k q4 pp -0.01%/tg -2.26%, q36 pp -0.85%/tg -3.76%. 160k q4: pp -0.81% tg -0.48% | q36: pp +0.22% tg -3.55%; 200k q4: pp -0.50% tg -4.06% | q36: pp +0.74% tg +4.41%. Регресс не подтверждён.",
+ "artifacts": {
+  "metrics": "metrics.json",
+  "fast": "FAST_RUN_REPORT.json",
+  "full": "FULL_RUN_REPORT.json",
+  "review": "REVIEW_REPORT.md",
+  "tests": "evidence/tests.txt"
+ }
+}

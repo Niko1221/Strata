@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-UTF8PROMPT",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-UTF8PROMPT"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

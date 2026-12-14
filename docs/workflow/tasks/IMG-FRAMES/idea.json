@@ -1,0 +1,39 @@
+{
+ "taskId": "IMG-FRAMES",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "6 одиночных процессов = 6 open/encode",
+   "shape": "start"
+  },
+  {
+   "id": "p",
+   "label": "--frames N в одном процессе",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "кадры бит-в-бит и >=5%",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "main",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "p"
+  },
+  {
+   "from": "p",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "f"
+  }
+ ]
+}

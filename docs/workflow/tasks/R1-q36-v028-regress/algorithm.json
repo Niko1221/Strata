@@ -1,0 +1,22 @@
+{
+  "taskId": "R1-q36-v028-regress",
+  "title": "Алгоритм реализации",
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Старт",
+      "shape": "start"
+    },
+    {
+      "id": "finish",
+      "label": "Завершение",
+      "shape": "end"
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "finish"
+    }
+  ]
+}

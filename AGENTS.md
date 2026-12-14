@@ -81,6 +81,18 @@ Source setup does not make an unsupported model or backend compatible. Strata's 
   through for weeks. See [CONTRIBUTING.md](.github/CONTRIBUTING.md#run-the-whole-check-before-you-merge) for the Windows and macOS side.
 - Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
   with what they were measured on. Make no claim without a measurement.
+- После #67 новые улучшения форка по возможности оформляй в новые файлы или узкие адаптеры; в существующем ядре
+  оставляй только подключения и вызовы. Перед PR проверяй, что substantive logic не вернулась в core.
+- Перед добавлением raw log в список удаления A обязана доказать docs coverage: вся нужная информация перенесена
+  в `docs/` с provenance и проверенными ссылками, coverage manifest PASS. ZIP не используется для логов.
+- Архивация GitHub-ветки — это close/archive/mark merged на GitHub, а не создание ZIP. В отчёте/PR обязательно указать,
+  какая ветка и почему закрыта; влитые ветки должны отображаться на GitHub как merged, предпочтительно через merged PR.
+  Объяснение — по формату тела коммита: что сделано, что проверено, каково было ожидание, результат
+  (полностью/частично/сверх ожиданий/не подтвердилось/только портит), почему закрываем и ссылки на evidence.
+
+## Workflow v3
+
+Для изменений форка действует `docs/workflow/README.md`: отдельные сеансы A/H/N, запрет субагентов и self-approval, task-worktree, артефакты с SHA-256, A генерирует диаграмму идеи до G1, H генерирует диаграмму алгоритма до G3, fast 32k ≥3 и full 160k/200k отдельно. Merge разрешён только при progress на обоих full-окнах; no_change архивируется. Инструмент — `tools/workflow/workflow.py`, guard — `tools/workflow/workflow_hook.ps1`.
 
 ## Contributing a change or report
 

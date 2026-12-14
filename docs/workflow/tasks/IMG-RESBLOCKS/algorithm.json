@@ -1,0 +1,17 @@
+{
+ "taskId": "IMG-RESBLOCKS",
+ "steps": [
+  {
+   "n": 1,
+   "do": "rb = STRATA_DIT_RESIDENT_BLOCKS (0..n_layer); resident_bytes += rb*slot"
+  },
+  {
+   "n": 2,
+   "do": "block<rb -> d_res; issue/wait/done skip"
+  },
+  {
+   "n": 3,
+   "do": "open copies the first rb blocks then sync"
+  }
+ ]
+}

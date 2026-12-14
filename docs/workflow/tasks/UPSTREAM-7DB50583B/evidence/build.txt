@@ -1,0 +1,5 @@
+Дата: 2026-12-10T12:53:54+03:00
+Кандидат: 0afb6598fbe4dd0c26f41643ad1dd82dee217911
+Сборка: G:/tmp/build-sync7db (strata.exe, strata-q36.exe); лог build-sync7db-all.log, rc=7 только гигиена ggml-pin
+-rwxr-xr-x 1 eXample 197121 44825088 Dec 10 11:00 G:/tmp/build-sync7db/strata-q36.exe
+-rwxr-xr-x 1 eXample 197121 77708288 Dec 10 11:00 G:/tmp/build-sync7db/strata.exe

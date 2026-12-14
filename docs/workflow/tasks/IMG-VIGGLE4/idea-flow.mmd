@@ -1,0 +1,15 @@
+flowchart TD
+  start(["Sakura Turbo: 8 шагов, 1.5-2.6 с/шаг"])
+  model["Viggle 4-step DMD GGUF (официальный студент)"]
+  code["--steps N + --sigmas; 4 шага — равномерные flow-match"]
+  te["uncensored TE Sakura + официальный VAE"]
+  gate{"PASS, шаги ~2x быстрее 8-шаговых"}
+  finish(["4-step профиль"])
+  arch(["иначе ARCHIVED"])
+
+  start --> model
+  model --> code
+  code --> te
+  te --> gate
+  gate -- "да" --> finish
+  gate -- "нет" --> arch

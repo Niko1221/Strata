@@ -1,0 +1,966 @@
+diff --git a/terminal/serve/web/app.css b/terminal/serve/web/app.css
+index cd9140cf5..c728d5721 100644
+--- a/terminal/serve/web/app.css
++++ b/terminal/serve/web/app.css
+@@ -271,6 +271,9 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none;
+ .img-results figure{margin:0}
+ .img-results img{max-width:100%;border-radius:var(--st-r-lg);display:block}
+ .img-results figcaption{font-size:var(--st-fs-sm, 13px);color:var(--st-ink-2, inherit);margin-top:4px}
++.img-help{font-size:var(--st-fs-sm, 13px);color:var(--st-ink-2, inherit)}
++.img-help summary{cursor:pointer;color:var(--st-ink-1, inherit)}
++.img-help ul{margin:8px 0 0 18px;padding:0;display:flex;flex-direction:column;gap:6px}
+ 
+ /* Raster MCP results remain visible outside the collapsed tool details. */
+ .tool-image { margin: 16px 0; max-width: 100%; }
+diff --git a/terminal/serve/web/index.html b/terminal/serve/web/index.html
+index 5bcec84ad..cbb9d6639 100644
+--- a/terminal/serve/web/index.html
++++ b/terminal/serve/web/index.html
+@@ -121,8 +121,20 @@
+             <select class="st-input" id="img-motion"><option value="vary">vary</option><option value="blend">blend</option><option value="zoompan">zoompan</option></select></label>
+           <label class="st-field">Animation file
+             <select class="st-input" id="img-anim-format"><option value="apng">APNG</option><option value="gif">GIF</option></select></label>
+-          <button type="button" class="st-btn" id="img-anim">Animate</button>
++          <button type="button" class="st-btn" id="img-anim" data-i18n="images.animate">Animate</button>
+         </div>
++        <details class="img-help">
++          <summary data-i18n="images.help.title">Which settings: faster or better</summary>
++          <ul>
++            <li data-i18n="images.help.size">Size: bigger means more detail and slower. 512x512 is the fastest, 768x768 the all-rounder.</li>
++            <li data-i18n="images.help.seed">Seed: the same seed repeats the picture; empty picks a random one.</li>
++            <li data-i18n="images.help.motion">Motion: vary makes N different frames (slowest); blend is one smooth transition between two stills; zoompan is one still with a slow zoom (fastest).</li>
++            <li data-i18n="images.help.frames">Frames: how many pictures; the duration is Frames / FPS seconds. More frames take longer.</li>
++            <li data-i18n="images.help.fps">FPS: playback smoothness; 8-12 for gestures, 24 for cinema-like motion.</li>
++            <li data-i18n="images.help.format">Animation file: APNG keeps full quality and is larger; GIF is smaller (256 colours) and plays anywhere.</li>
++            <li data-i18n="images.help.profile">The image model and steps come from the server profile: viggle4 is 4 steps (fast), quality is Sakura at 8 steps (best), chatr_bf16 is 35 steps (slowest).</li>
++          </ul>
++        </details>
+         <span class="composer-hint" id="img-hint">One job at a time; a chat request waits for it (and the other way round).</span>
+       </form>
+       <div class="img-results" id="img-results"></div>
+diff --git a/terminal/serve/web/locales/de.json b/terminal/serve/web/locales/de.json
+index 382dfca8e..41c170883 100644
+--- a/terminal/serve/web/locales/de.json
++++ b/terminal/serve/web/locales/de.json
+@@ -14,6 +14,9 @@
+   "chat.deleted": "Chat gelöscht",
+   "chat.empty": "Fragen Sie, was Sie möchten",
+   "chat.emptyModel": "{model} läuft auf diesem PC. Nichts verlässt ihn.",
++  "chat.finishFromThinking": "Aus diesen Überlegungen antworten",
++  "chat.finishFromThinkingTitle": "Schreibt eine Antwort aus dem, was das Modell erarbeitet hatte, bevor Sie es gestoppt haben. Es denkt nicht weiter.",
++  "chat.fromStoppedThinking": "Antwort aus den gestoppten Überlegungen",
+   "chat.image": "Bild",
+   "chat.interrupted": "Unterbrochen",
+   "chat.interruptedLower": "unterbrochen",
+@@ -24,8 +27,14 @@
+   "chat.projectionOn": "Projektion an",
+   "chat.stopped": "Gestoppt",
+   "chat.stoppedLower": "gestoppt",
+-  "chat.tokens": {"one": "{n} Token", "other": "{n} Tokens"},
+-  "chat.toolCalls": {"one": "{n} Werkzeugaufruf", "other": "{n} Werkzeugaufrufe"},
++  "chat.tokens": {
++    "one": "{n} Token",
++    "other": "{n} Tokens"
++  },
++  "chat.toolCalls": {
++    "one": "{n} Werkzeugaufruf",
++    "other": "{n} Werkzeugaufrufe"
++  },
+   "chat.toolLimit": "bei der Grenze von {n} Werkzeugrunden gestoppt (mcp.max_rounds)",
+   "chat.untitled": "Neuer Chat",
+   "chat.you": "Sie",
+@@ -116,15 +125,24 @@
+   "hist.editAnswerTitle": "Den Text der Antwort korrigieren. Es wird keine Anfrage gesendet.",
+   "hist.editLabel": "Antwort bearbeiten",
+   "hist.editNote": "Das bisherige Denken und die Werkzeugaufrufe der Antwort werden entfernt. Es wird keine Anfrage gesendet.",
+-  "hist.editRemoves": {"one": "Speichern blendet die {n} Nachricht danach aus. ", "other": "Speichern blendet die {n} Nachrichten danach aus. "},
++  "hist.editRemoves": {
++    "one": "Speichern blendet die {n} Nachricht danach aus. ",
++    "other": "Speichern blendet die {n} Nachrichten danach aus. "
++  },
+   "hist.edited": "Bearbeitet",
+-  "hist.editedHidden": {"one": "Antwort bearbeitet, {n} Nachricht ausgeblendet", "other": "Antwort bearbeitet, {n} Nachrichten ausgeblendet"},
++  "hist.editedHidden": {
++    "one": "Antwort bearbeitet, {n} Nachricht ausgeblendet",
++    "other": "Antwort bearbeitet, {n} Nachrichten ausgeblendet"
++  },
+   "hist.editedOnly": "Antwort bearbeitet",
+   "hist.empty": "Die Antwort ist leer",
+   "hist.emptyText": "Schreiben Sie etwas, bevor Sie speichern.",
+   "hist.finishFirst": "Schließen Sie zuerst ab, was offen ist",
+   "hist.finishFirstText": "Speichern Sie es oder drücken Sie Abbrechen.",
+-  "hist.hidden": {"one": "{n} Nachricht ausgeblendet", "other": "{n} Nachrichten ausgeblendet"},
++  "hist.hidden": {
++    "one": "{n} Nachricht ausgeblendet",
++    "other": "{n} Nachrichten ausgeblendet"
++  },
+   "hist.lostText": "Dieser Browser hat nur die Namen behalten, nicht den Inhalt. Starten Sie einen neuen Chat und hängen Sie sie erneut an.",
+   "hist.lostText2": "Dieser Browser hat nur die Namen behalten, nicht den Inhalt. Hängen Sie sie erneut an.",
+   "hist.lostTitle": "Anhänge müssen erneut hinzugefügt werden",
+@@ -137,6 +155,15 @@
+   "hist.rewind": "Bis hier zurückgehen",
+   "hist.rewindTitle": "Zu diesem Punkt im Chat zurückgehen",
+   "hist.save": "Speichern",
++  "images.animate": "Animieren",
++  "images.help.format": "Datei: APNG behält volle Qualität und ist größer; GIF ist kleiner (256 Farben) und läuft überall.",
++  "images.help.fps": "FPS: Flüssigkeit; 8–12 für Gesten, 24 für Kino-Look.",
++  "images.help.frames": "Frames: Anzahl der Bilder; Dauer = Frames / FPS Sekunden. Mehr Frames dauern länger.",
++  "images.help.motion": "Motion: vary erzeugt N verschiedene Bilder (am langsamsten); blend ist ein weicher Übergang zwischen zwei Standbildern; zoompan ist ein Standbild mit langsamem Zoom (am schnellsten).",
++  "images.help.profile": "Modell und Schritte kommen aus dem Serverprofil: viggle4 = 4 Schritte (schnell), quality = Sakura mit 8 Schritten (beste), chatr_bf16 = 35 Schritte (am langsamsten).",
++  "images.help.seed": "Seed: gleicher Seed wiederholt das Bild; leer = zufällig.",
++  "images.help.size": "Größe: größer = mehr Detail und langsamer. 512x512 ist am schnellsten, 768x768 der Allrounder.",
++  "images.help.title": "Welche Einstellungen schneller oder besser sind",
+   "math.source": "Formelquelltext ({reason})",
+   "model.alreadyUnloaded": "Bereits entladen",
+   "model.busy": "Das Modell ist beschäftigt",
+@@ -209,7 +236,14 @@
+   "sidebar.delete": "Diesen Chat löschen",
+   "sidebar.deleteShort": "Löschen",
+   "sidebar.expand": "Die Chatliste öffnen",
+-  "sidebar.foot": {"one": "{n} Chat · in diesem Browser gespeichert", "other": "{n} Chats · in diesem Browser gespeichert"},
++  "sidebar.foot": {
++    "one": "{n} Chat · in diesem Browser gespeichert",
++    "other": "{n} Chats · in diesem Browser gespeichert"
++  },
++  "sidebar.import": "Gespeicherten Chat zurückholen",
++  "sidebar.importFailed": "Nichts zurückzuholen",
++  "sidebar.importFailedText": "Diese Datei enthält keine Chat-Beiträge. Wählen Sie eine Datei, die mit „Diesen Chat als Markdown speichern“ gespeichert wurde.",
++  "sidebar.imported": "Chat zurückgeholt",
+   "sidebar.nameFor": "Name für diesen Chat",
+   "sidebar.noMatch": "Kein Chat passt",
+   "sidebar.none": "Noch keine Chats",
+@@ -238,8 +272,8 @@
+   "toast.keyAbout2": "API-Schlüssel nötig: Tragen Sie ihn unter Info > Einstellungen ein.",
+   "toast.keyFrom": "Das ist der Schlüssel, mit dem der Server gestartet wurde: --api-key, STRATA_API_KEY, api_key in der Startkonfiguration oder der Schlüssel mit sk-strata-, den strata launch beim Teilen über diesen Computer hinaus erstellt hat.",
+   "toast.keyNeeded": "Dieser Server braucht einen API-Schlüssel: Tragen Sie ihn unter Info > Einstellungen ein.",
+-  "toast.requestFailed": "Die Anfrage ist fehlgeschlagen",
+   "toast.pictureDraft": "Entfernen Sie das unlesbare Bild aus dem Nachrichtenfeld und senden Sie erneut.",
++  "toast.requestFailed": "Die Anfrage ist fehlgeschlagen",
+   "tool.arguments": "Argumente",
+   "tool.beingWritten": "(wird geschrieben)",
+   "tool.chars": "{n} Zeichen",
+@@ -250,12 +284,5 @@
+   "tool.running": "Läuft",
+   "tool.skipped": "Nicht ausgeführt",
+   "tool.writing": "Schreibt",
+-  "undo": "Rückgängig",
+-  "sidebar.import": "Gespeicherten Chat zurückholen",
+-  "sidebar.imported": "Chat zurückgeholt",
+-  "sidebar.importFailed": "Nichts zurückzuholen",
+-  "sidebar.importFailedText": "Diese Datei enthält keine Chat-Beiträge. Wählen Sie eine Datei, die mit „Diesen Chat als Markdown speichern“ gespeichert wurde.",
+-  "chat.finishFromThinking": "Aus diesen Überlegungen antworten",
+-  "chat.finishFromThinkingTitle": "Schreibt eine Antwort aus dem, was das Modell erarbeitet hatte, bevor Sie es gestoppt haben. Es denkt nicht weiter.",
+-  "chat.fromStoppedThinking": "Antwort aus den gestoppten Überlegungen"
++  "undo": "Rückgängig"
+ }
+diff --git a/terminal/serve/web/locales/en.json b/terminal/serve/web/locales/en.json
+index d44c9321e..fa68f5ec1 100644
+--- a/terminal/serve/web/locales/en.json
++++ b/terminal/serve/web/locales/en.json
+@@ -155,6 +155,15 @@
+   "hist.rewind": "Rewind to here",
+   "hist.rewindTitle": "Go back to this point in the chat",
+   "hist.save": "Save",
++  "images.animate": "Animate",
++  "images.help.format": "Animation file: APNG keeps full quality and is larger; GIF is smaller (256 colours) and plays anywhere.",
++  "images.help.fps": "FPS: playback smoothness; 8-12 for gestures, 24 for cinema-like motion.",
++  "images.help.frames": "Frames: how many pictures; the duration is Frames / FPS seconds. More frames take longer.",
++  "images.help.motion": "Motion: vary makes N different frames (slowest); blend is one smooth transition between two stills; zoompan is one still with a slow zoom (fastest).",
++  "images.help.profile": "The image model and steps come from the server profile: viggle4 is 4 steps (fast), quality is Sakura at 8 steps (best), chatr_bf16 is 35 steps (slowest).",
++  "images.help.seed": "Seed: the same seed repeats the picture; empty picks a random one.",
++  "images.help.size": "Size: bigger means more detail and slower. 512x512 is the fastest, 768x768 the all-rounder.",
++  "images.help.title": "Which settings: faster or better",
+   "math.source": "Math source ({reason})",
+   "model.alreadyUnloaded": "Already unloaded",
+   "model.busy": "Model is busy",
+diff --git a/terminal/serve/web/locales/es.json b/terminal/serve/web/locales/es.json
+index 07d8c8edc..5a115fc07 100644
+--- a/terminal/serve/web/locales/es.json
++++ b/terminal/serve/web/locales/es.json
+@@ -14,6 +14,9 @@
+   "chat.deleted": "Chat eliminado",
+   "chat.empty": "Pregunta lo que quieras",
+   "chat.emptyModel": "{model} se ejecuta en este PC. Nada sale de él.",
++  "chat.finishFromThinking": "Responder a partir de este razonamiento",
++  "chat.finishFromThinkingTitle": "Escribe una respuesta con lo que el modelo había resuelto antes de que lo detuvieras. No sigue pensando.",
++  "chat.fromStoppedThinking": "respuesta a partir del razonamiento detenido",
+   "chat.image": "imagen",
+   "chat.interrupted": "Interrumpida",
+   "chat.interruptedLower": "interrumpida",
+@@ -24,8 +27,14 @@
+   "chat.projectionOn": "proyección activada",
+   "chat.stopped": "Detenida",
+   "chat.stoppedLower": "detenida",
+-  "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},
+-  "chat.toolCalls": {"one": "{n} llamada a herramienta", "other": "{n} llamadas a herramientas"},
++  "chat.tokens": {
++    "one": "{n} token",
++    "other": "{n} tokens"
++  },
++  "chat.toolCalls": {
++    "one": "{n} llamada a herramienta",
++    "other": "{n} llamadas a herramientas"
++  },
+   "chat.toolLimit": "detenida en el límite de {n} rondas de herramientas (mcp.max_rounds)",
+   "chat.untitled": "Nuevo chat",
+   "chat.you": "Tú",
+@@ -116,15 +125,24 @@
+   "hist.editAnswerTitle": "Corrige el texto de la respuesta. No se envía ninguna solicitud.",
+   "hist.editLabel": "Editar la respuesta",
+   "hist.editNote": "Se quitan el razonamiento y las llamadas a herramientas anteriores de la respuesta. No se envía ninguna solicitud.",
+-  "hist.editRemoves": {"one": "Al guardar se oculta el {n} mensaje posterior. ", "other": "Al guardar se ocultan los {n} mensajes posteriores. "},
++  "hist.editRemoves": {
++    "one": "Al guardar se oculta el {n} mensaje posterior. ",
++    "other": "Al guardar se ocultan los {n} mensajes posteriores. "
++  },
+   "hist.edited": "Editada",
+-  "hist.editedHidden": {"one": "Respuesta editada, {n} mensaje oculto", "other": "Respuesta editada, {n} mensajes ocultos"},
++  "hist.editedHidden": {
++    "one": "Respuesta editada, {n} mensaje oculto",
++    "other": "Respuesta editada, {n} mensajes ocultos"
++  },
+   "hist.editedOnly": "Respuesta editada",
+   "hist.empty": "La respuesta está vacía",
+   "hist.emptyText": "Escribe algo antes de guardar.",
+   "hist.finishFirst": "Termina primero lo que está abierto",
+   "hist.finishFirstText": "Guárdalo o pulsa Cancelar.",
+-  "hist.hidden": {"one": "{n} mensaje oculto", "other": "{n} mensajes ocultos"},
++  "hist.hidden": {
++    "one": "{n} mensaje oculto",
++    "other": "{n} mensajes ocultos"
++  },
+   "hist.lostText": "Este navegador guardó los nombres, no el contenido. Empieza un chat nuevo y adjúntalos de nuevo.",
+   "hist.lostText2": "Este navegador guardó los nombres, no el contenido. Adjúntalos de nuevo.",
+   "hist.lostTitle": "Hay que volver a adjuntar los archivos",
+@@ -137,6 +155,15 @@
+   "hist.rewind": "Volver hasta aquí",
+   "hist.rewindTitle": "Volver a este punto del chat",
+   "hist.save": "Guardar",
++  "images.animate": "Animar",
++  "images.help.format": "Archivo: APNG conserva toda la calidad y es más grande; GIF es más pequeño (256 colores) y se reproduce en cualquier sitio.",
++  "images.help.fps": "FPS: fluidez; 8–12 para gestos, 24 para estilo cine.",
++  "images.help.frames": "Fotogramas: cuántas imágenes; la duración = fotogramas / FPS segundos. Más fotogramas tardan más.",
++  "images.help.motion": "Motion: vary crea N imágenes distintas (el más lento); blend es una transición suave entre dos imágenes fijas; zoompan es una imagen fija con zoom lento (el más rápido).",
++  "images.help.profile": "El modelo y los pasos vienen del perfil del servidor: viggle4 = 4 pasos (rápido), quality = Sakura con 8 pasos (mejor), chatr_bf16 = 35 pasos (el más lento).",
++  "images.help.seed": "Seed: el mismo seed repite la imagen; vacío = aleatorio.",
++  "images.help.size": "Tamaño: más grande = más detalle y más lento. 512x512 es el más rápido, 768x768 el todoterreno.",
++  "images.help.title": "Qué ajustes son más rápidos o de mayor calidad",
+   "math.source": "Código de la fórmula ({reason})",
+   "model.alreadyUnloaded": "Ya estaba descargado",
+   "model.busy": "El modelo está ocupado",
+@@ -209,7 +236,14 @@
+   "sidebar.delete": "Eliminar este chat",
+   "sidebar.deleteShort": "Eliminar",
+   "sidebar.expand": "Abrir la lista de chats",
+-  "sidebar.foot": {"one": "{n} chat · guardado en este navegador", "other": "{n} chats · guardados en este navegador"},
++  "sidebar.foot": {
++    "one": "{n} chat · guardado en este navegador",
++    "other": "{n} chats · guardados en este navegador"
++  },
++  "sidebar.import": "Recuperar un chat guardado",
++  "sidebar.importFailed": "Nada que recuperar",
++  "sidebar.importFailedText": "Este archivo no contiene turnos de chat. Elige un archivo guardado con «Guardar este chat como Markdown».",
++  "sidebar.imported": "Chat recuperado",
+   "sidebar.nameFor": "Nombre de este chat",
+   "sidebar.noMatch": "Ningún chat coincide",
+   "sidebar.none": "Aún no hay chats",
+@@ -238,8 +272,8 @@
+   "toast.keyAbout2": "Falta la clave de API: añádela en Acerca de > Ajustes.",
+   "toast.keyFrom": "Es la clave con la que se inició el servidor: --api-key, STRATA_API_KEY, api_key de la configuración de ejecución o la clave sk-strata- que strata launch creó al compartir más allá de este equipo.",
+   "toast.keyNeeded": "Este servidor necesita una clave de API: añádela en Acerca de > Ajustes.",
+-  "toast.requestFailed": "La solicitud falló",
+   "toast.pictureDraft": "Quite la imagen ilegible del cuadro de mensaje y vuelva a enviar.",
++  "toast.requestFailed": "La solicitud falló",
+   "tool.arguments": "Argumentos",
+   "tool.beingWritten": "(se está escribiendo)",
+   "tool.chars": "{n} caracteres",
+@@ -250,12 +284,5 @@
+   "tool.running": "En marcha",
+   "tool.skipped": "No ejecutada",
+   "tool.writing": "Escribiendo",
+-  "undo": "Deshacer",
+-  "sidebar.import": "Recuperar un chat guardado",
+-  "sidebar.imported": "Chat recuperado",
+-  "sidebar.importFailed": "Nada que recuperar",
+-  "sidebar.importFailedText": "Este archivo no contiene turnos de chat. Elige un archivo guardado con «Guardar este chat como Markdown».",
+-  "chat.finishFromThinking": "Responder a partir de este razonamiento",
+-  "chat.finishFromThinkingTitle": "Escribe una respuesta con lo que el modelo había resuelto antes de que lo detuvieras. No sigue pensando.",
+-  "chat.fromStoppedThinking": "respuesta a partir del razonamiento detenido"
++  "undo": "Deshacer"
+ }
+diff --git a/terminal/serve/web/locales/fr.json b/terminal/serve/web/locales/fr.json
+index a2601a3cc..b71dc13fa 100644
+--- a/terminal/serve/web/locales/fr.json
++++ b/terminal/serve/web/locales/fr.json
+@@ -14,6 +14,9 @@
+   "chat.deleted": "Conversation supprimée",
+   "chat.empty": "Posez n’importe quelle question",
+   "chat.emptyModel": "{model} tourne sur ce PC. Rien n’en sort.",
++  "chat.finishFromThinking": "Répondre à partir de cette réflexion",
++  "chat.finishFromThinkingTitle": "Rédige une réponse à partir de ce que le modèle avait trouvé avant que vous ne l’arrêtiez. Il ne réfléchit pas davantage.",
++  "chat.fromStoppedThinking": "réponse tirée de la réflexion arrêtée",
+   "chat.image": "image",
+   "chat.interrupted": "Interrompue",
+   "chat.interruptedLower": "interrompue",
+@@ -24,7 +27,10 @@
+   "chat.projectionOn": "projection activée",
+   "chat.stopped": "Arrêtée",
+   "chat.stoppedLower": "arrêtée",
+-  "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},
++  "chat.tokens": {
++    "one": "{n} token",
++    "other": "{n} tokens"
++  },
+   "chat.toolCalls": {
+     "one": "{n} appel d’outil",
+     "other": "{n} appels d’outils"
+@@ -149,6 +155,15 @@
+   "hist.rewind": "Revenir ici",
+   "hist.rewindTitle": "Revenir à ce point de la conversation",
+   "hist.save": "Enregistrer",
++  "images.animate": "Animer",
++  "images.help.format": "Fichier : APNG garde la pleine qualité et est plus gros ; GIF est plus petit (256 couleurs) et se lit partout.",
++  "images.help.fps": "FPS : fluidité ; 8–12 pour les gestes, 24 pour un rendu cinéma.",
++  "images.help.frames": "Images : nombre d'images ; la durée = images / FPS secondes. Plus d'images, plus long.",
++  "images.help.motion": "Motion : vary produit N images différentes (le plus lent) ; blend est une transition douce entre deux images fixes ; zoompan est une image fixe avec un zoom lent (le plus rapide).",
++  "images.help.profile": "Le modèle et les étapes viennent du profil serveur : viggle4 = 4 étapes (rapide), quality = Sakura à 8 étapes (meilleur), chatr_bf16 = 35 étapes (le plus lent).",
++  "images.help.seed": "Seed : le même seed répète l'image ; vide = aléatoire.",
++  "images.help.size": "Taille : plus grand = plus de détail et plus lent. 512x512 est le plus rapide, 768x768 le polyvalent.",
++  "images.help.title": "Quels réglages sont plus rapides ou de meilleure qualité",
+   "math.source": "Source mathématique ({reason})",
+   "model.alreadyUnloaded": "Déjà déchargé",
+   "model.busy": "Le modèle est occupé",
+@@ -225,6 +240,10 @@
+     "one": "{n} conversation · gardée dans ce navigateur",
+     "other": "{n} conversations · gardées dans ce navigateur"
+   },
++  "sidebar.import": "Récupérer une conversation enregistrée",
++  "sidebar.importFailed": "Rien à récupérer",
++  "sidebar.importFailedText": "Ce fichier ne contient aucun échange de conversation. Choisissez un fichier enregistré avec « Enregistrer cette conversation en Markdown ».",
++  "sidebar.imported": "Conversation récupérée",
+   "sidebar.nameFor": "Nom de cette conversation",
+   "sidebar.noMatch": "Aucune conversation ne correspond",
+   "sidebar.none": "Aucune conversation pour l’instant",
+@@ -253,8 +272,8 @@
+   "toast.keyAbout2": "Clé API requise : ajoutez-la dans À propos > Paramètres.",
+   "toast.keyFrom": "C’est la clé avec laquelle le serveur a été démarré : --api-key, STRATA_API_KEY, api_key de la configuration d’exécution, ou la clé sk-strata- créée par strata launch lors d’un partage au-delà de cet ordinateur.",
+   "toast.keyNeeded": "Ce serveur a besoin d’une clé API : ajoutez-la dans À propos > Paramètres.",
+-  "toast.requestFailed": "La requête a échoué",
+   "toast.pictureDraft": "Retirez l'image illisible du champ de message, puis envoyez à nouveau.",
++  "toast.requestFailed": "La requête a échoué",
+   "tool.arguments": "Arguments",
+   "tool.beingWritten": "(en cours d’écriture)",
+   "tool.chars": "{n} caractères",
+@@ -265,12 +284,5 @@
+   "tool.running": "En cours",
+   "tool.skipped": "Non exécuté",
+   "tool.writing": "Écriture",
+-  "undo": "Annuler",
+-  "sidebar.import": "Récupérer une conversation enregistrée",
+-  "sidebar.imported": "Conversation récupérée",
+-  "sidebar.importFailed": "Rien à récupérer",
+-  "sidebar.importFailedText": "Ce fichier ne contient aucun échange de conversation. Choisissez un fichier enregistré avec « Enregistrer cette conversation en Markdown ».",
+-  "chat.finishFromThinking": "Répondre à partir de cette réflexion",
+-  "chat.finishFromThinkingTitle": "Rédige une réponse à partir de ce que le modèle avait trouvé avant que vous ne l’arrêtiez. Il ne réfléchit pas davantage.",
+-  "chat.fromStoppedThinking": "réponse tirée de la réflexion arrêtée"
++  "undo": "Annuler"
+ }
+diff --git a/terminal/serve/web/locales/he.json b/terminal/serve/web/locales/he.json
+index 719e4714e..ed68e4814 100644
+--- a/terminal/serve/web/locales/he.json
++++ b/terminal/serve/web/locales/he.json
+@@ -160,6 +160,15 @@
+   "hist.rewind": "חזרה לכאן",
+   "hist.rewindTitle": "חזרה לנקודה הזו בצ'אט",
+   "hist.save": "שמירה",
++  "images.animate": "יצירת אנימציה",
++  "images.help.format": "קובץ: APNG שומר על איכות מלאה וגדול יותר; GIF קטן יותר (256 צבעים) ומתנגן בכל מקום.",
++  "images.help.fps": "FPS: חלקות; 8–12 למחוות, 24 למראה קולנועי.",
++  "images.help.frames": "פריימים: מספר התמונות; משך = פריימים / FPS שניות. יותר פריימים = יותר זמן.",
++  "images.help.motion": "Motion: vary יוצר N תמונות שונות (הכי איטי); blend מעבר חלק בין שתי תמונות; zoompan תמונה אחת עם זום איטי (הכי מהיר).",
++  "images.help.profile": "המודל ומספר הצעדים מגיעים מפרופיל השרת: viggle4 — 4 צעדים (מהיר), quality — Sakura עם 8 צעדים (הטוב ביותר), chatr_bf16 — 35 צעדים (האיטי ביותר).",
++  "images.help.seed": "Seed: אותו seed חוזר על אותה תמונה; ריק = אקראי.",
++  "images.help.size": "גודל: גדול יותר = יותר פרטים ואיטי יותר. 512x512 הכי מהיר, 768x768 הבחירה המאוזנת.",
++  "images.help.title": "אילו הגדרות מהירות יותר ואילו איכותיות יותר",
+   "math.source": "מקור הנוסחה ({reason})",
+   "model.alreadyUnloaded": "כבר נפרק",
+   "model.busy": "המודל עסוק",
+@@ -269,8 +278,8 @@
+   "toast.keyAbout2": "נדרש מפתח API: אפשר להוסיף אותו באודות > הגדרות.",
+   "toast.keyFrom": "זה המפתח שבו השרת הופעל: ‎--api-key‎, ‎STRATA_API_KEY‎, ‎api_key‎ בתצורת ההרצה, או המפתח ‎sk-strata-‎ ש-strata launch יצר בעת שיתוף מעבר למחשב הזה.",
+   "toast.keyNeeded": "השרת הזה דורש מפתח API: אפשר להוסיף אותו באודות > הגדרות.",
+-  "toast.requestFailed": "הבקשה נכשלה",
+   "toast.pictureDraft": "הסירו את התמונה הלא קריאה מתיבת ההודעה ושלחו שוב.",
++  "toast.requestFailed": "הבקשה נכשלה",
+   "tool.arguments": "ארגומנטים",
+   "tool.beingWritten": "(בכתיבה)",
+   "tool.chars": "{n} תווים",
+diff --git a/terminal/serve/web/locales/ja.json b/terminal/serve/web/locales/ja.json
+index b6c1ba0d6..fffa93f89 100644
+--- a/terminal/serve/web/locales/ja.json
++++ b/terminal/serve/web/locales/ja.json
+@@ -14,6 +14,9 @@
+   "chat.deleted": "チャットを削除しました",
+   "chat.empty": "なんでも聞いてください",
+   "chat.emptyModel": "{model} はこの PC で動いています。外部には何も送られません。",
++  "chat.finishFromThinking": "この思考から回答する",
++  "chat.finishFromThinkingTitle": "停止する前にモデルが考えた内容から回答を書きます。これ以上は考えません。",
++  "chat.fromStoppedThinking": "停止した思考からの回答",
+   "chat.image": "画像",
+   "chat.interrupted": "中断しました",
+   "chat.interruptedLower": "中断",
+@@ -24,8 +27,12 @@
+   "chat.projectionOn": "プロジェクションオン",
+   "chat.stopped": "停止しました",
+   "chat.stoppedLower": "停止",
+-  "chat.tokens": {"other": "{n} トークン"},
+-  "chat.toolCalls": {"other": "ツール呼び出し {n} 回"},
++  "chat.tokens": {
++    "other": "{n} トークン"
++  },
++  "chat.toolCalls": {
++    "other": "ツール呼び出し {n} 回"
++  },
+   "chat.toolLimit": "ツールのラウンド上限 {n} 回で停止 (mcp.max_rounds)",
+   "chat.untitled": "新しいチャット",
+   "chat.you": "あなた",
+@@ -116,15 +123,21 @@
+   "hist.editAnswerTitle": "回答の文章を直します。リクエストは送られません。",
+   "hist.editLabel": "回答を編集",
+   "hist.editNote": "回答のこれまでの思考とツール呼び出しは削除されます。リクエストは送られません。",
+-  "hist.editRemoves": {"other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"},
++  "hist.editRemoves": {
++    "other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"
++  },
+   "hist.edited": "編集済み",
+-  "hist.editedHidden": {"other": "回答を編集しました。{n} 件のメッセージを非表示"},
++  "hist.editedHidden": {
++    "other": "回答を編集しました。{n} 件のメッセージを非表示"
++  },
+   "hist.editedOnly": "回答を編集しました",
+   "hist.empty": "回答が空です",
+   "hist.emptyText": "保存する前に何か入力してください。",
+   "hist.finishFirst": "先に開いているものを終えてください",
+   "hist.finishFirstText": "保存するか、キャンセルを押してください。",
+-  "hist.hidden": {"other": "{n} 件のメッセージを非表示"},
++  "hist.hidden": {
++    "other": "{n} 件のメッセージを非表示"
++  },
+   "hist.lostText": "このブラウザーには名前だけが残り、内容は残っていません。新しいチャットを始めて、もう一度添付してください。",
+   "hist.lostText2": "このブラウザーには名前だけが残り、内容は残っていません。もう一度添付してください。",
+   "hist.lostTitle": "添付をもう一度追加してください",
+@@ -137,6 +150,15 @@
+   "hist.rewind": "ここまで戻す",
+   "hist.rewindTitle": "チャットのこの時点まで戻ります",
+   "hist.save": "保存",
++  "images.animate": "アニメーション作成",
++  "images.help.format": "ファイル: APNG は高品質のまま大きく、GIF は小さく（256 色）どこでも再生できます。",
++  "images.help.fps": "FPS: 滑らかさ。8–12 はジェスチャー向け、24 は映画風。",
++  "images.help.frames": "フレーム: 画像の枚数。再生時間 = フレーム / FPS 秒。多いほど時間がかかります。",
++  "images.help.motion": "Motion: vary は N 枚の異なる画像（最も遅い）、blend は 2 枚の静止画の滑らかな遷移、zoompan は 1 枚をゆっくりズーム（最速）。",
++  "images.help.profile": "モデルとステップ数はサーバーのプロファイルで決まります: viggle4 は 4 ステップ（速い）、quality は Sakura 8 ステップ（最高）、chatr_bf16 は 35 ステップ（最も遅い）。",
++  "images.help.seed": "Seed: 同じ seed で同じ画像を再現します。空欄はランダム。",
++  "images.help.size": "サイズ: 大きいほど精細で遅くなります。512x512 が最速、768x768 が万能です。",
++  "images.help.title": "どの設定が速いか、どれが高品質か",
+   "math.source": "数式のソース ({reason})",
+   "model.alreadyUnloaded": "すでに解放済みです",
+   "model.busy": "モデルは使用中です",
+@@ -209,7 +231,13 @@
+   "sidebar.delete": "このチャットを削除",
+   "sidebar.deleteShort": "削除",
+   "sidebar.expand": "チャット一覧を開く",
+-  "sidebar.foot": {"other": "{n} 件のチャット · このブラウザーに保存"},
++  "sidebar.foot": {
++    "other": "{n} 件のチャット · このブラウザーに保存"
++  },
++  "sidebar.import": "保存したチャットを戻す",
++  "sidebar.importFailed": "戻せるものがありません",
++  "sidebar.importFailedText": "このファイルにはチャットのやり取りがありません。「このチャットを Markdown で保存」で保存したファイルを選んでください。",
++  "sidebar.imported": "チャットを戻しました",
+   "sidebar.nameFor": "このチャットの名前",
+   "sidebar.noMatch": "一致するチャットはありません",
+   "sidebar.none": "チャットはまだありません",
+@@ -238,8 +266,8 @@
+   "toast.keyAbout2": "API キーが必要です。「情報」>「設定」で入力してください。",
+   "toast.keyFrom": "これはサーバーを起動したときのキーです。--api-key、STRATA_API_KEY、実行設定の api_key、またはこのコンピューターの外へ共有するときに strata launch が作成した sk-strata- のキーのいずれかです。",
+   "toast.keyNeeded": "このサーバーには API キーが必要です。「情報」>「設定」で入力してください。",
+-  "toast.requestFailed": "リクエストに失敗しました",
+   "toast.pictureDraft": "読み取れない画像をメッセージ欄から削除して、もう一度送信してください。",
++  "toast.requestFailed": "リクエストに失敗しました",
+   "tool.arguments": "引数",
+   "tool.beingWritten": "(書き込み中)",
+   "tool.chars": "{n} 文字",
+@@ -250,12 +278,5 @@
+   "tool.running": "実行中",
+   "tool.skipped": "未実行",
+   "tool.writing": "書き込み中",
+-  "undo": "元に戻す",
+-  "sidebar.import": "保存したチャットを戻す",
+-  "sidebar.imported": "チャットを戻しました",
+-  "sidebar.importFailed": "戻せるものがありません",
+-  "sidebar.importFailedText": "このファイルにはチャットのやり取りがありません。「このチャットを Markdown で保存」で保存したファイルを選んでください。",
+-  "chat.finishFromThinking": "この思考から回答する",
+-  "chat.finishFromThinkingTitle": "停止する前にモデルが考えた内容から回答を書きます。これ以上は考えません。",
+-  "chat.fromStoppedThinking": "停止した思考からの回答"
++  "undo": "元に戻す"
+ }
+diff --git a/terminal/serve/web/locales/ko.json b/terminal/serve/web/locales/ko.json
+index bbd00fca0..b95dee9c9 100644
+--- a/terminal/serve/web/locales/ko.json
++++ b/terminal/serve/web/locales/ko.json
+@@ -14,6 +14,9 @@
+   "chat.deleted": "채팅을 삭제했습니다",
+   "chat.empty": "무엇이든 물어보세요",
+   "chat.emptyModel": "{model}은(는) 이 PC에서 실행됩니다. 밖으로 나가는 것은 없습니다.",
++  "chat.finishFromThinking": "이 생각으로 답하기",
++  "chat.finishFromThinkingTitle": "멈추기 전까지 모델이 생각해 낸 내용으로 답을 씁니다. 더 생각하지 않습니다.",
++  "chat.fromStoppedThinking": "멈춘 생각에서 나온 답변",
+   "chat.image": "이미지",
+   "chat.interrupted": "중단됨",
+   "chat.interruptedLower": "중단됨",
+@@ -24,8 +27,12 @@
+   "chat.projectionOn": "프로젝션 켜짐",
+   "chat.stopped": "중지됨",
+   "chat.stoppedLower": "중지됨",
+-  "chat.tokens": {"other": "토큰 {n}개"},
+-  "chat.toolCalls": {"other": "도구 호출 {n}회"},
++  "chat.tokens": {
++    "other": "토큰 {n}개"
++  },
++  "chat.toolCalls": {
++    "other": "도구 호출 {n}회"
++  },
+   "chat.toolLimit": "도구 라운드 한도 {n}회에서 중지됨 (mcp.max_rounds)",
+   "chat.untitled": "새 채팅",
+   "chat.you": "나",
+@@ -116,15 +123,21 @@
+   "hist.editAnswerTitle": "답변의 텍스트를 고칩니다. 요청은 전송되지 않습니다.",
+   "hist.editLabel": "답변 편집",
+   "hist.editNote": "답변의 이전 추론과 도구 호출이 제거됩니다. 요청은 전송되지 않습니다.",
+-  "hist.editRemoves": {"other": "저장하면 이후 메시지 {n}개가 숨겨집니다. "},
++  "hist.editRemoves": {
++    "other": "저장하면 이후 메시지 {n}개가 숨겨집니다. "
++  },
+   "hist.edited": "편집됨",
+-  "hist.editedHidden": {"other": "답변을 편집했습니다. 메시지 {n}개 숨김"},
++  "hist.editedHidden": {
++    "other": "답변을 편집했습니다. 메시지 {n}개 숨김"
++  },
+   "hist.editedOnly": "답변을 편집했습니다",
+   "hist.empty": "답변이 비어 있습니다",
+   "hist.emptyText": "저장하기 전에 내용을 입력하세요.",
+   "hist.finishFirst": "먼저 열려 있는 것을 마무리하세요",
+   "hist.finishFirstText": "저장하거나 취소를 누르세요.",
+-  "hist.hidden": {"other": "메시지 {n}개 숨김"},
++  "hist.hidden": {
++    "other": "메시지 {n}개 숨김"
++  },
+   "hist.lostText": "이 브라우저에는 이름만 남아 있고 내용은 없습니다. 새 채팅을 시작해 다시 첨부하세요.",
+   "hist.lostText2": "이 브라우저에는 이름만 남아 있고 내용은 없습니다. 다시 첨부하세요.",
+   "hist.lostTitle": "첨부 파일을 다시 추가해야 합니다",
+@@ -137,6 +150,15 @@
+   "hist.rewind": "여기로 되감기",
+   "hist.rewindTitle": "채팅의 이 지점으로 돌아갑니다",
+   "hist.save": "저장",
++  "images.animate": "애니메이션 만들기",
++  "images.help.format": "파일: APNG는 최고 품질로 더 크고, GIF는 더 작고(256색) 어디서나 재생됩니다.",
++  "images.help.fps": "FPS: 부드러움. 8–12는 제스처, 24는 영화 느낌.",
++  "images.help.frames": "프레임: 이미지 수. 재생 시간 = 프레임 / FPS 초. 많을수록 오래 걸립니다.",
++  "images.help.motion": "Motion: vary는 서로 다른 N장(가장 느림), blend는 두 정지 이미지의 부드러운 전환, zoompan은 한 장을 천천히 확대(가장 빠름).",
++  "images.help.profile": "모델과 단계 수는 서버 프로필에서 옵니다: viggle4는 4단계(빠름), quality는 Sakura 8단계(최고), chatr_bf16은 35단계(가장 느림).",
++  "images.help.seed": "Seed: 같은 seed는 같은 그림을 재현합니다. 비우면 무작위.",
++  "images.help.size": "크기: 클수록 더 자세하고 느립니다. 512x512가 가장 빠르고, 768x768이 만능입니다.",
++  "images.help.title": "어떤 설정이 더 빠르고 더 좋은지",
+   "math.source": "수식 원문 ({reason})",
+   "model.alreadyUnloaded": "이미 해제되어 있습니다",
+   "model.busy": "모델이 사용 중입니다",
+@@ -209,7 +231,13 @@
+   "sidebar.delete": "이 채팅 삭제",
+   "sidebar.deleteShort": "삭제",
+   "sidebar.expand": "채팅 목록 열기",
+-  "sidebar.foot": {"other": "채팅 {n}개 · 이 브라우저에 저장됨"},
++  "sidebar.foot": {
++    "other": "채팅 {n}개 · 이 브라우저에 저장됨"
++  },
++  "sidebar.import": "저장한 채팅 가져오기",
++  "sidebar.importFailed": "가져올 내용이 없습니다",
++  "sidebar.importFailedText": "이 파일에는 채팅 내용이 없습니다. '이 채팅을 Markdown으로 저장'으로 저장한 파일을 고르세요.",
++  "sidebar.imported": "채팅을 가져왔습니다",
+   "sidebar.nameFor": "이 채팅의 이름",
+   "sidebar.noMatch": "일치하는 채팅이 없습니다",
+   "sidebar.none": "아직 채팅이 없습니다",
+@@ -238,8 +266,8 @@
+   "toast.keyAbout2": "API 키가 필요합니다. 정보 > 설정에 입력하세요.",
+   "toast.keyFrom": "서버를 시작할 때 사용한 키입니다. --api-key, STRATA_API_KEY, 실행 설정의 api_key, 또는 이 컴퓨터 밖으로 공유할 때 strata launch가 만든 sk-strata- 키입니다.",
+   "toast.keyNeeded": "이 서버에는 API 키가 필요합니다. 정보 > 설정에 입력하세요.",
+-  "toast.requestFailed": "요청이 실패했습니다",
+   "toast.pictureDraft": "읽을 수 없는 사진을 메시지 입력란에서 제거한 다음 다시 보내세요.",
++  "toast.requestFailed": "요청이 실패했습니다",
+   "tool.arguments": "인수",
+   "tool.beingWritten": "(작성 중)",
+   "tool.chars": "{n}자",
+@@ -250,12 +278,5 @@
+   "tool.running": "실행 중",
+   "tool.skipped": "실행 안 됨",
+   "tool.writing": "작성 중",
+-  "undo": "실행 취소",
+-  "sidebar.import": "저장한 채팅 가져오기",
+-  "sidebar.imported": "채팅을 가져왔습니다",
+-  "sidebar.importFailed": "가져올 내용이 없습니다",
+-  "sidebar.importFailedText": "이 파일에는 채팅 내용이 없습니다. '이 채팅을 Markdown으로 저장'으로 저장한 파일을 고르세요.",
+-  "chat.finishFromThinking": "이 생각으로 답하기",
+-  "chat.finishFromThinkingTitle": "멈추기 전까지 모델이 생각해 낸 내용으로 답을 씁니다. 더 생각하지 않습니다.",
+-  "chat.fromStoppedThinking": "멈춘 생각에서 나온 답변"
++  "undo": "실행 취소"
+ }
+diff --git a/terminal/serve/web/locales/pt.json b/terminal/serve/web/locales/pt.json
+index fc2b61ad7..71478186d 100644
+--- a/terminal/serve/web/locales/pt.json
++++ b/terminal/serve/web/locales/pt.json
+@@ -14,6 +14,9 @@
+   "chat.deleted": "Chat excluído",
+   "chat.empty": "Pergunte o que quiser",
+   "chat.emptyModel": "{model} roda neste PC. Nada sai dele.",
++  "chat.finishFromThinking": "Responder a partir deste raciocínio",
++  "chat.finishFromThinkingTitle": "Escreve uma resposta com o que o modelo tinha descoberto antes de você pará-lo. Ele não pensa mais.",
++  "chat.fromStoppedThinking": "resposta a partir do raciocínio interrompido",
+   "chat.image": "imagem",
+   "chat.interrupted": "Interrompida",
+   "chat.interruptedLower": "interrompida",
+@@ -24,8 +27,14 @@
+   "chat.projectionOn": "projeção ativada",
+   "chat.stopped": "Parada",
+   "chat.stoppedLower": "parada",
+-  "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},
+-  "chat.toolCalls": {"one": "{n} chamada de ferramenta", "other": "{n} chamadas de ferramenta"},
++  "chat.tokens": {
++    "one": "{n} token",
++    "other": "{n} tokens"
++  },
++  "chat.toolCalls": {
++    "one": "{n} chamada de ferramenta",
++    "other": "{n} chamadas de ferramenta"
++  },
+   "chat.toolLimit": "parada no limite de {n} rodadas de ferramentas (mcp.max_rounds)",
+   "chat.untitled": "Novo chat",
+   "chat.you": "Você",
+@@ -116,15 +125,24 @@
+   "hist.editAnswerTitle": "Corrija o texto da resposta. Nenhuma solicitação é enviada.",
+   "hist.editLabel": "Editar a resposta",
+   "hist.editNote": "O raciocínio e as chamadas de ferramenta anteriores da resposta são removidos. Nenhuma solicitação é enviada.",
+-  "hist.editRemoves": {"one": "Ao salvar, a {n} mensagem seguinte fica oculta. ", "other": "Ao salvar, as {n} mensagens seguintes ficam ocultas. "},
++  "hist.editRemoves": {
++    "one": "Ao salvar, a {n} mensagem seguinte fica oculta. ",
++    "other": "Ao salvar, as {n} mensagens seguintes ficam ocultas. "
++  },
+   "hist.edited": "Editada",
+-  "hist.editedHidden": {"one": "Resposta editada, {n} mensagem oculta", "other": "Resposta editada, {n} mensagens ocultas"},
++  "hist.editedHidden": {
++    "one": "Resposta editada, {n} mensagem oculta",
++    "other": "Resposta editada, {n} mensagens ocultas"
++  },
+   "hist.editedOnly": "Resposta editada",
+   "hist.empty": "A resposta está vazia",
+   "hist.emptyText": "Escreva algo antes de salvar.",
+   "hist.finishFirst": "Termine primeiro o que está aberto",
+   "hist.finishFirstText": "Salve ou pressione Cancelar.",
+-  "hist.hidden": {"one": "{n} mensagem oculta", "other": "{n} mensagens ocultas"},
++  "hist.hidden": {
++    "one": "{n} mensagem oculta",
++    "other": "{n} mensagens ocultas"
++  },
+   "hist.lostText": "Este navegador guardou os nomes, não o conteúdo. Comece um novo chat e anexe-os de novo.",
+   "hist.lostText2": "Este navegador guardou os nomes, não o conteúdo. Anexe-os de novo.",
+   "hist.lostTitle": "É preciso anexar os arquivos de novo",
+@@ -137,6 +155,15 @@
+   "hist.rewind": "Voltar até aqui",
+   "hist.rewindTitle": "Voltar a este ponto do chat",
+   "hist.save": "Salvar",
++  "images.animate": "Animar",
++  "images.help.format": "Arquivo: APNG mantém a qualidade total e é maior; GIF é menor (256 cores) e roda em qualquer lugar.",
++  "images.help.fps": "FPS: fluidez; 8–12 para gestos, 24 para estilo cinema.",
++  "images.help.frames": "Quadros: quantas imagens; a duração = quadros / FPS segundos. Mais quadros demoram mais.",
++  "images.help.motion": "Motion: vary cria N imagens diferentes (o mais lento); blend é uma transição suave entre duas imagens fixas; zoompan é uma imagem fixa com zoom lento (o mais rápido).",
++  "images.help.profile": "O modelo e os passos vêm do perfil do servidor: viggle4 = 4 passos (rápido), quality = Sakura com 8 passos (melhor), chatr_bf16 = 35 passos (o mais lento).",
++  "images.help.seed": "Seed: o mesmo seed repete a imagem; vazio = aleatório.",
++  "images.help.size": "Tamanho: maior = mais detalhe e mais lento. 512x512 é o mais rápido, 768x768 o versátil.",
++  "images.help.title": "Que ajustes são mais rápidos ou de melhor qualidade",
+   "math.source": "Código da fórmula ({reason})",
+   "model.alreadyUnloaded": "Já estava descarregado",
+   "model.busy": "O modelo está ocupado",
+@@ -209,7 +236,14 @@
+   "sidebar.delete": "Excluir este chat",
+   "sidebar.deleteShort": "Excluir",
+   "sidebar.expand": "Abrir a lista de chats",
+-  "sidebar.foot": {"one": "{n} chat · guardado neste navegador", "other": "{n} chats · guardados neste navegador"},
++  "sidebar.foot": {
++    "one": "{n} chat · guardado neste navegador",
++    "other": "{n} chats · guardados neste navegador"
++  },
++  "sidebar.import": "Recuperar uma conversa salva",
++  "sidebar.importFailed": "Nada a recuperar",
++  "sidebar.importFailedText": "Este arquivo não tem mensagens de chat. Escolha um arquivo salvo com “Salvar este chat como Markdown”.",
++  "sidebar.imported": "Conversa recuperada",
+   "sidebar.nameFor": "Nome deste chat",
+   "sidebar.noMatch": "Nenhum chat corresponde",
+   "sidebar.none": "Ainda não há chats",
+@@ -238,8 +272,8 @@
+   "toast.keyAbout2": "Falta a chave de API: adicione-a em Sobre > Configurações.",
+   "toast.keyFrom": "É a chave com a qual o servidor foi iniciado: --api-key, STRATA_API_KEY, api_key da configuração de execução ou a chave sk-strata- que o strata launch criou ao compartilhar além deste computador.",
+   "toast.keyNeeded": "Este servidor precisa de uma chave de API: adicione-a em Sobre > Configurações.",
+-  "toast.requestFailed": "A solicitação falhou",
+   "toast.pictureDraft": "Remova a imagem ilegível da caixa de mensagem e envie novamente.",
++  "toast.requestFailed": "A solicitação falhou",
+   "tool.arguments": "Argumentos",
+   "tool.beingWritten": "(sendo escrito)",
+   "tool.chars": "{n} caracteres",
+@@ -250,12 +284,5 @@
+   "tool.running": "Em execução",
+   "tool.skipped": "Não executada",
+   "tool.writing": "Escrevendo",
+-  "undo": "Desfazer",
+-  "sidebar.import": "Recuperar uma conversa salva",
+-  "sidebar.imported": "Conversa recuperada",
+-  "sidebar.importFailed": "Nada a recuperar",
+-  "sidebar.importFailedText": "Este arquivo não tem mensagens de chat. Escolha um arquivo salvo com “Salvar este chat como Markdown”.",
+-  "chat.finishFromThinking": "Responder a partir deste raciocínio",
+-  "chat.finishFromThinkingTitle": "Escreve uma resposta com o que o modelo tinha descoberto antes de você pará-lo. Ele não pensa mais.",
+-  "chat.fromStoppedThinking": "resposta a partir do raciocínio interrompido"
++  "undo": "Desfazer"
+ }
+diff --git a/terminal/serve/web/locales/ru.json b/terminal/serve/web/locales/ru.json
+index 33f710707..dde6572ad 100644
+--- a/terminal/serve/web/locales/ru.json
++++ b/terminal/serve/web/locales/ru.json
+@@ -14,6 +14,9 @@
+   "chat.deleted": "Чат удалён",
+   "chat.empty": "Спрашивайте что угодно",
+   "chat.emptyModel": "{model} работает на этом ПК. Ничто не уходит наружу.",
++  "chat.finishFromThinking": "Ответить по этим рассуждениям",
++  "chat.finishFromThinkingTitle": "Пишет ответ по тому, что модель успела продумать до остановки. Дальше она не рассуждает.",
++  "chat.fromStoppedThinking": "ответ по остановленным рассуждениям",
+   "chat.image": "изображение",
+   "chat.interrupted": "Прервано",
+   "chat.interruptedLower": "прервано",
+@@ -24,8 +27,18 @@
+   "chat.projectionOn": "проекция включена",
+   "chat.stopped": "Остановлено",
+   "chat.stoppedLower": "остановлено",
+-  "chat.tokens": {"one": "{n} токен", "few": "{n} токена", "many": "{n} токенов", "other": "{n} токена"},
+-  "chat.toolCalls": {"one": "{n} вызов инструмента", "few": "{n} вызова инструмента", "many": "{n} вызовов инструмента", "other": "{n} вызова инструмента"},
++  "chat.tokens": {
++    "one": "{n} токен",
++    "few": "{n} токена",
++    "many": "{n} токенов",
++    "other": "{n} токена"
++  },
++  "chat.toolCalls": {
++    "one": "{n} вызов инструмента",
++    "few": "{n} вызова инструмента",
++    "many": "{n} вызовов инструмента",
++    "other": "{n} вызова инструмента"
++  },
+   "chat.toolLimit": "остановлено на пределе в {n} раундов инструментов (mcp.max_rounds)",
+   "chat.untitled": "Новый чат",
+   "chat.you": "Вы",
+@@ -116,15 +129,30 @@
+   "hist.editAnswerTitle": "Исправить текст ответа. Запрос не отправляется.",
+   "hist.editLabel": "Правка ответа",
+   "hist.editNote": "Прежнее рассуждение и вызовы инструментов в ответе удаляются. Запрос не отправляется.",
+-  "hist.editRemoves": {"one": "При сохранении скроется {n} следующее сообщение. ", "few": "При сохранении скроются {n} следующих сообщения. ", "many": "При сохранении скроются {n} следующих сообщений. ", "other": "При сохранении скроются {n} следующих сообщения. "},
++  "hist.editRemoves": {
++    "one": "При сохранении скроется {n} следующее сообщение. ",
++    "few": "При сохранении скроются {n} следующих сообщения. ",
++    "many": "При сохранении скроются {n} следующих сообщений. ",
++    "other": "При сохранении скроются {n} следующих сообщения. "
++  },
+   "hist.edited": "Изменено",
+-  "hist.editedHidden": {"one": "Ответ изменён, скрыто {n} сообщение", "few": "Ответ изменён, скрыто {n} сообщения", "many": "Ответ изменён, скрыто {n} сообщений", "other": "Ответ изменён, скрыто {n} сообщения"},
++  "hist.editedHidden": {
++    "one": "Ответ изменён, скрыто {n} сообщение",
++    "few": "Ответ изменён, скрыто {n} сообщения",
++    "many": "Ответ изменён, скрыто {n} сообщений",
++    "other": "Ответ изменён, скрыто {n} сообщения"
++  },
+   "hist.editedOnly": "Ответ изменён",
+   "hist.empty": "Ответ пуст",
+   "hist.emptyText": "Напишите что-нибудь перед сохранением.",
+   "hist.finishFirst": "Сначала закончите то, что открыто",
+   "hist.finishFirstText": "Сохраните это или нажмите «Отмена».",
+-  "hist.hidden": {"one": "Скрыто {n} сообщение", "few": "Скрыто {n} сообщения", "many": "Скрыто {n} сообщений", "other": "Скрыто {n} сообщения"},
++  "hist.hidden": {
++    "one": "Скрыто {n} сообщение",
++    "few": "Скрыто {n} сообщения",
++    "many": "Скрыто {n} сообщений",
++    "other": "Скрыто {n} сообщения"
++  },
+   "hist.lostText": "Браузер сохранил только имена, без содержимого. Начните новый чат и прикрепите их снова.",
+   "hist.lostText2": "Браузер сохранил только имена, без содержимого. Прикрепите их снова.",
+   "hist.lostTitle": "Вложения нужно добавить заново",
+@@ -137,6 +165,15 @@
+   "hist.rewind": "Вернуться сюда",
+   "hist.rewindTitle": "Вернуться к этому месту в чате",
+   "hist.save": "Сохранить",
++  "images.animate": "Анимировать",
++  "images.help.format": "Файл: APNG — полное качество, крупнее; GIF — меньше (256 цветов), играет везде.",
++  "images.help.fps": "FPS: плавность; 8–12 для жестов, 24 — кино.",
++  "images.help.frames": "Кадры: сколько картинок; длительность = кадры / FPS секунд. Больше кадров — дольше задача.",
++  "images.help.motion": "Motion: vary — N разных кадров (дольше всех); blend — плавный переход между двумя кадрами; zoompan — один кадр с медленным зумом (быстрее всех).",
++  "images.help.profile": "Модель и число шагов задаёт профиль сервера: viggle4 — 4 шага (быстро), quality — Sakura 8 шагов (максимум качества), chatr_bf16 — 35 шагов (медленнее всех).",
++  "images.help.seed": "Seed: одинаковый seed повторяет картинку; пусто — случайный.",
++  "images.help.size": "Размер: больше — детальнее и медленнее. 512x512 — самый быстрый, 768x768 — универсальный.",
++  "images.help.title": "Какие настройки быстрее, а какие качественнее",
+   "math.source": "Исходный текст формулы ({reason})",
+   "model.alreadyUnloaded": "Уже выгружена",
+   "model.busy": "Модель занята",
+@@ -209,7 +246,16 @@
+   "sidebar.delete": "Удалить этот чат",
+   "sidebar.deleteShort": "Удалить",
+   "sidebar.expand": "Открыть список чатов",
+-  "sidebar.foot": {"one": "{n} чат · хранится в этом браузере", "few": "{n} чата · хранятся в этом браузере", "many": "{n} чатов · хранятся в этом браузере", "other": "{n} чата · хранятся в этом браузере"},
++  "sidebar.foot": {
++    "one": "{n} чат · хранится в этом браузере",
++    "few": "{n} чата · хранятся в этом браузере",
++    "many": "{n} чатов · хранятся в этом браузере",
++    "other": "{n} чата · хранятся в этом браузере"
++  },
++  "sidebar.import": "Вернуть сохранённый чат",
++  "sidebar.importFailed": "Возвращать нечего",
++  "sidebar.importFailedText": "В этом файле нет сообщений чата. Выберите файл, сохранённый через «Сохранить этот чат как Markdown».",
++  "sidebar.imported": "Чат возвращён",
+   "sidebar.nameFor": "Название этого чата",
+   "sidebar.noMatch": "Подходящих чатов нет",
+   "sidebar.none": "Чатов пока нет",
+@@ -238,8 +284,8 @@
+   "toast.keyAbout2": "Нужен ключ API: укажите его в разделе «О программе» > «Настройки».",
+   "toast.keyFrom": "Это ключ, с которым запущен сервер: --api-key, STRATA_API_KEY, api_key в конфигурации запуска или ключ sk-strata-, который strata launch создал при открытии доступа за пределы этого компьютера.",
+   "toast.keyNeeded": "Этому серверу нужен ключ API: укажите его в разделе «О программе» > «Настройки».",
+-  "toast.requestFailed": "Запрос не удался",
+   "toast.pictureDraft": "Удалите нечитаемое изображение из поля сообщения и отправьте снова.",
++  "toast.requestFailed": "Запрос не удался",
+   "tool.arguments": "Аргументы",
+   "tool.beingWritten": "(пишется)",
+   "tool.chars": "{n} симв.",
+@@ -250,12 +296,5 @@
+   "tool.running": "Выполняется",
+   "tool.skipped": "Не выполнен",
+   "tool.writing": "Пишется",
+-  "undo": "Отменить",
+-  "sidebar.import": "Вернуть сохранённый чат",
+-  "sidebar.imported": "Чат возвращён",
+-  "sidebar.importFailed": "Возвращать нечего",
+-  "sidebar.importFailedText": "В этом файле нет сообщений чата. Выберите файл, сохранённый через «Сохранить этот чат как Markdown».",
+-  "chat.finishFromThinking": "Ответить по этим рассуждениям",
+-  "chat.finishFromThinkingTitle": "Пишет ответ по тому, что модель успела продумать до остановки. Дальше она не рассуждает.",
+-  "chat.fromStoppedThinking": "ответ по остановленным рассуждениям"
++  "undo": "Отменить"
+ }
+diff --git a/terminal/serve/web/locales/zh.json b/terminal/serve/web/locales/zh.json
+index 0b685f13c..72e50f881 100644
+--- a/terminal/serve/web/locales/zh.json
++++ b/terminal/serve/web/locales/zh.json
+@@ -14,6 +14,9 @@
+   "chat.deleted": "聊天已删除",
+   "chat.empty": "想问什么都可以",
+   "chat.emptyModel": "{model} 运行在这台电脑上，不会向外发送任何内容。",
++  "chat.finishFromThinking": "根据这段思考作答",
++  "chat.finishFromThinkingTitle": "根据你停止前模型已想出的内容写出回答。它不会继续思考。",
++  "chat.fromStoppedThinking": "根据已停止的思考作答",
+   "chat.image": "图片",
+   "chat.interrupted": "已打断",
+   "chat.interruptedLower": "已打断",
+@@ -24,8 +27,12 @@
+   "chat.projectionOn": "投影开启",
+   "chat.stopped": "已停止",
+   "chat.stoppedLower": "已停止",
+-  "chat.tokens": {"other": "{n} 个 token"},
+-  "chat.toolCalls": {"other": "{n} 次工具调用"},
++  "chat.tokens": {
++    "other": "{n} 个 token"
++  },
++  "chat.toolCalls": {
++    "other": "{n} 次工具调用"
++  },
+   "chat.toolLimit": "已在 {n} 轮工具调用的上限处停止 (mcp.max_rounds)",
+   "chat.untitled": "新聊天",
+   "chat.you": "你",
+@@ -116,15 +123,21 @@
+   "hist.editAnswerTitle": "修改回答的文字。不会发送请求。",
+   "hist.editLabel": "编辑回答",
+   "hist.editNote": "该回答之前的思考过程和工具调用会被移除。不会发送请求。",
+-  "hist.editRemoves": {"other": "保存会隐藏其后的 {n} 条消息。"},
++  "hist.editRemoves": {
++    "other": "保存会隐藏其后的 {n} 条消息。"
++  },
+   "hist.edited": "已编辑",
+-  "hist.editedHidden": {"other": "回答已编辑，隐藏了 {n} 条消息"},
++  "hist.editedHidden": {
++    "other": "回答已编辑，隐藏了 {n} 条消息"
++  },
+   "hist.editedOnly": "回答已编辑",
+   "hist.empty": "回答是空的",
+   "hist.emptyText": "保存前请先写点内容。",
+   "hist.finishFirst": "请先完成打开着的内容",
+   "hist.finishFirstText": "保存它，或点击取消。",
+-  "hist.hidden": {"other": "已隐藏 {n} 条消息"},
++  "hist.hidden": {
++    "other": "已隐藏 {n} 条消息"
++  },
+   "hist.lostText": "此浏览器只保留了名称，没有保留内容。请开始新聊天并重新附加。",
+   "hist.lostText2": "此浏览器只保留了名称，没有保留内容。请重新附加。",
+   "hist.lostTitle": "需要重新添加附件",
+@@ -137,6 +150,15 @@
+   "hist.rewind": "回退到此处",
+   "hist.rewindTitle": "回到聊天中的这个位置",
+   "hist.save": "保存",
++  "images.animate": "生成动画",
++  "images.help.format": "文件：APNG 保持完整质量、体积更大；GIF 更小（256 色），处处可播放。",
++  "images.help.fps": "FPS：流畅度；8–12 适合手势，24 接近电影感。",
++  "images.help.frames": "帧数：图片数量；时长 = 帧数 / FPS 秒。帧越多越久。",
++  "images.help.motion": "Motion：vary 生成 N 张不同画面（最慢）；blend 在两张静图间平滑过渡；zoompan 对一张图缓慢缩放（最快）。",
++  "images.help.profile": "模型和步数来自服务器配置：viggle4 为 4 步（快），quality 为 Sakura 8 步（最佳），chatr_bf16 为 35 步（最慢）。",
++  "images.help.seed": "Seed：相同的 seed 会重复同一张图；留空则随机。",
++  "images.help.size": "尺寸：越大越精细、越慢。512x512 最快，768x768 最通用。",
++  "images.help.title": "哪些设置更快，哪些质量更高",
+   "math.source": "公式源码 ({reason})",
+   "model.alreadyUnloaded": "已经卸载",
+   "model.busy": "模型正忙",
+@@ -209,7 +231,13 @@
+   "sidebar.delete": "删除此聊天",
+   "sidebar.deleteShort": "删除",
+   "sidebar.expand": "展开聊天列表",
+-  "sidebar.foot": {"other": "{n} 个聊天 · 保存在此浏览器中"},
++  "sidebar.foot": {
++    "other": "{n} 个聊天 · 保存在此浏览器中"
++  },
++  "sidebar.import": "恢复已保存的对话",
++  "sidebar.importFailed": "没有可恢复的内容",
++  "sidebar.importFailedText": "此文件中没有聊天内容。请选择用“将此聊天保存为 Markdown”保存的文件。",
++  "sidebar.imported": "对话已恢复",
+   "sidebar.nameFor": "此聊天的名称",
+   "sidebar.noMatch": "没有匹配的聊天",
+   "sidebar.none": "还没有聊天",
+@@ -238,8 +266,8 @@
+   "toast.keyAbout2": "需要 API 密钥: 请在“关于”>“设置”中填写。",
+   "toast.keyFrom": "它是启动服务器时使用的密钥: --api-key、STRATA_API_KEY、运行配置中的 api_key，或向本机以外共享时 strata launch 生成的 sk-strata- 密钥。",
+   "toast.keyNeeded": "此服务器需要 API 密钥: 请在“关于”>“设置”中填写。",
+-  "toast.requestFailed": "请求失败",
+   "toast.pictureDraft": "请从消息框中移除无法读取的图片，然后重新发送。",
++  "toast.requestFailed": "请求失败",
+   "tool.arguments": "参数",
+   "tool.beingWritten": "(正在写入)",
+   "tool.chars": "{n} 个字符",
+@@ -250,12 +278,5 @@
+   "tool.running": "运行中",
+   "tool.skipped": "未运行",
+   "tool.writing": "正在写入",
+-  "undo": "撤销",
+-  "sidebar.import": "恢复已保存的对话",
+-  "sidebar.imported": "对话已恢复",
+-  "sidebar.importFailed": "没有可恢复的内容",
+-  "sidebar.importFailedText": "此文件中没有聊天内容。请选择用“将此聊天保存为 Markdown”保存的文件。",
+-  "chat.finishFromThinking": "根据这段思考作答",
+-  "chat.finishFromThinkingTitle": "根据你停止前模型已想出的内容写出回答。它不会继续思考。",
+-  "chat.fromStoppedThinking": "根据已停止的思考作答"
++  "undo": "撤销"
+ }

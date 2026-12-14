@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-GUIDE",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-GUIDE"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

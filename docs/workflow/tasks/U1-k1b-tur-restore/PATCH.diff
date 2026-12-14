@@ -1,0 +1,22 @@
+diff --git a/engine/src/q4lite/q4_serve.hpp b/engine/src/q4lite/q4_serve.hpp
+index 13e2affe0..f6261f535 100644
+--- a/engine/src/q4lite/q4_serve.hpp
++++ b/engine/src/q4lite/q4_serve.hpp
+@@ -413,6 +413,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
+         tok.assign(q.ids.begin(), q.ids.end());
+         if (start > 0) proto("RESUME %d", start);
++        // STRATA_Q4_PROFILE=1: the same stage profiler the bench path prints, here per serve request (diagnostics only)
++        static const bool prof_on = [] { const char* v = std::getenv("STRATA_Q4_PROFILE"); return v && v[0] != '0'; }();
+ 
+         // ---- prefill, in chunks
+         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
+@@ -444,6 +446,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
+             if (!last && in.stop.load()) { cancelled = true; break; }
+         }
+         const double prompt_ms = (now_s() - t0) * 1000.0;
++        if (prof_on) std::printf("strata profile: prefill %d rows (%d reused):
++%s", T0 - start, start, E.profile_report(true).c_str());
+         if (cancelled) {
+             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
+             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);

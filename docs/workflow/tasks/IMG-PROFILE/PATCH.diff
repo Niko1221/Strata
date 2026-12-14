@@ -1,0 +1,227 @@
+diff --git a/engine/src/image/qi21_image_main.cpp b/engine/src/image/qi21_image_main.cpp
+index 8cfbadc54..d29d15503 100644
+--- a/engine/src/image/qi21_image_main.cpp
++++ b/engine/src/image/qi21_image_main.cpp
+@@ -512,7 +512,7 @@ int main(int argc, char** argv) {
+     }
+ 
+     // ---- frames: one open/encode, then N seeds (--frames N; -o is a directory then)
+-    const int nframes = std::max(1, std::min(64, frames));
++    const int nframes = std::max(1, std::min(1024, frames));
+     fs::path out_path(out_png);
+     if (nframes > 1) {
+         std::error_code ec;
+diff --git a/terminal/fork_setup.py b/terminal/fork_setup.py
+index a6032ea4f..0f2523b13 100644
+--- a/terminal/fork_setup.py
++++ b/terminal/fork_setup.py
+@@ -198,8 +198,12 @@ def serve_cfg(model: str, ctx: int, port: int, ssd: bool = False, images: bool =
+            "log": str(pathlib.Path(tempfile.gettempdir()) / f"strata-fork-{model}-{port}.log"),
+            "port": port, "lazy_load": False, "min_free_vram_mib": 0}
+     if images:
+-        # the image job shares the GPU through gpu_policy (auto -> unload the text engine on an 8 GiB card)
+-        cfg["images"] = sakura.section(sakura.MODELS_DIR, IMAGE_EXE, profile=images_profile)
++        # the image job shares the GPU through gpu_policy (auto -> unload the text engine on an 8 GiB card);
++        # "profiles" lets one request pick another model/steps (viggle4 / quality / chatr_bf16) from the UI
++        img = sakura.section(sakura.MODELS_DIR, IMAGE_EXE, profile=images_profile)
++        img["profiles"] = {name: sakura.section(sakura.MODELS_DIR, IMAGE_EXE, profile=name)
++                           for name in sakura.PROFILES}
++        cfg["images"] = img
+     return cfg
+ 
+ 
+diff --git a/terminal/serve/images.py b/terminal/serve/images.py
+index 4557b801a..878404bd2 100644
+--- a/terminal/serve/images.py
++++ b/terminal/serve/images.py
+@@ -109,6 +109,15 @@ def _int_field(req: dict, key: str, lo: int, hi: int, default):
+     return v
+ 
+ 
++def _profile_field(req: dict, cfg: dict) -> str:
++    """The profile of one request: a name from the config's "profiles" map, else the server's own."""
++    name = req.get("profile") or cfg.get("profile") or ""
++    known = set((cfg.get("profiles") or {}).keys()) or ({cfg.get("profile")} if cfg.get("profile") else set())
++    if name and known and name not in known:
++        raise ImageRequestError(f"profile: {', '.join(sorted(known))}")
++    return str(name)
++
++
+ def parse_request(req: dict, cfg: dict) -> dict:
+     """The fields of one /v1/images/generations request, checked.  Unknown OpenAI fields (quality, style, user,
+     moderation) are accepted and ignored; an output format other than PNG is refused.  OpenAI's background:
+@@ -131,12 +140,13 @@ def parse_request(req: dict, cfg: dict) -> dict:
+         raise ImageRequestError("background: transparent, opaque or auto")
+     w, h = parse_size(req.get("size"), int(cfg.get("max_side") or 2048))
+     n = _int_field(req, "n", 1, int(cfg.get("max_n") or 4), 1)
+-    steps = _int_field(req, "steps", 1, 100, int(cfg.get("steps") or TURBO_STEPS))
++    prof = (cfg.get("profiles") or {}).get(_profile_field(req, cfg)) or cfg
++    steps = _int_field(req, "steps", 1, 100, int(prof.get("steps") or TURBO_STEPS))
+     seed = _int_field(req, "seed", 0, 2**62, None)
+     if seed is None:
+         seed = random.SystemRandom().randrange(0, 2**31)
+     return {"prompt": prompt, "width": w, "height": h, "n": n, "steps": steps, "seed": seed, "response_format": fmt,
+-            "background": background}
++            "background": background, "profile": _profile_field(req, cfg)}
+ 
+ 
+ ANIM_MOTIONS = ("vary", "blend", "zoompan")
+@@ -150,7 +160,7 @@ def parse_animation(req: dict, cfg: dict) -> dict:
+     if len(prompt) > 16000 or "\0" in prompt:
+         raise ImageRequestError("prompt: at most 16000 characters, no NUL")
+     w, h = parse_size(req.get("size"), int(cfg.get("max_side") or 2048))
+-    frames = _int_field(req, "frames", 2, 64, 8)
++    frames = _int_field(req, "frames", 2, 512, 8)
+     fps = _int_field(req, "fps", 1, 30, 4)
+     motion = req.get("motion") or "vary"
+     if motion not in ANIM_MOTIONS:
+@@ -161,9 +171,10 @@ def parse_animation(req: dict, cfg: dict) -> dict:
+     seed = _int_field(req, "seed", 0, 2**62, None)
+     if seed is None:
+         seed = random.SystemRandom().randrange(0, 2**31)
+-    return {"prompt": prompt, "width": w, "height": h, "n": 1, "steps": int(cfg.get("steps") or TURBO_STEPS),
++    prof = (cfg.get("profiles") or {}).get(_profile_field(req, cfg)) or cfg
++    return {"prompt": prompt, "width": w, "height": h, "n": 1, "steps": int(prof.get("steps") or TURBO_STEPS),
+             "seed": seed, "frames": frames, "fps": fps, "motion": motion, "format": fmt,
+-            "response_format": "url", "background": "auto"}
++            "response_format": "url", "background": "auto", "profile": _profile_field(req, cfg)}
+ 
+ 
+ def write_prompt(work: Path, prompt: str) -> Path:
+@@ -498,6 +509,17 @@ class ImageGen:
+         p = self.dir / name
+         return p if p.is_file() else None
+ 
++    def cfg_for(self, job: dict) -> dict:
++        """The config of the request's profile: a "profiles" entry merged over the server's own section."""
++        name = job.get("profile") or self.cfg.get("profile")
++        prof = (self.cfg.get("profiles") or {}).get(name or "")
++        if not prof or name == self.cfg.get("profile"):
++            return self.cfg
++        merged = dict(self.cfg)
++        merged.update(prof)
++        merged["profile"] = name
++        return merged
++
+     def run(self, job: dict, cancel: threading.Event | None = None) -> tuple[list[bytes], dict]:
+         """Run sd-cli for `job` (parse_request's dict) -> (the PNG files' bytes in order, figures).  The caller holds
+         the GPU turn.  ImageJobFailed when sd-cli fails, times out or is cancelled."""
+@@ -505,16 +527,17 @@ class ImageGen:
+         if problem:
+             self.totals["failed"] += 1
+             raise ImageJobFailed(problem)
++        run_cfg = self.cfg_for(job) if self.runner == "strata" else self.cfg
+         work = Path(tempfile.mkdtemp(prefix="job-", dir=self.dir))
+         prompt_file = str(write_prompt(work, job["prompt"]))
+         report_file = work / "report.json"
+         try:
+             if self.runner == "strata":
+                 pattern = str(work / "img_0.png")
+-                cmd = strata_cli_args(self.cfg, job, pattern, prompt_file, str(report_file))
++                cmd = strata_cli_args(run_cfg, job, pattern, prompt_file, str(report_file))
+             else:
+                 pattern = str(work / "img_%d.png")
+-                cmd = sd_cli_args(self.cfg, job, pattern, prompt_file)
++                cmd = sd_cli_args(run_cfg, job, pattern, prompt_file)
+         except BaseException:                       # the prompt file was not made: nothing else is in the folder yet
+             for p in work.iterdir():
+                 with contextlib.suppress(OSError):
+@@ -522,7 +545,7 @@ class ImageGen:
+             with contextlib.suppress(OSError):
+                 work.rmdir()
+             raise
+-        timeout = float(self.cfg.get("timeout_s") or 3600)
++        timeout = float(run_cfg.get("timeout_s") or 3600)
+         logf = work / "sd-cli.log"
+         t0 = time.monotonic()
+         self.progress = (0, job["steps"])
+@@ -531,7 +554,7 @@ class ImageGen:
+                 try:
+                     from serve import lifeline
+                     proc = lifeline.popen(cmd, "image", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+-                                          stdin=subprocess.DEVNULL, env=image_env(self.cfg),
++                                          stdin=subprocess.DEVNULL, env=image_env(run_cfg),
+                                           cwd=str(work), text=True, errors="replace", bufsize=1)
+                 except OSError as e:
+                     raise ImageJobFailed(f"sd-cli did not start ({cmd[0]}): {e}") from e
+@@ -584,7 +607,8 @@ class ImageGen:
+                 work.rmdir()
+         figures = {"seconds": round(secs, 2), "steps": job["steps"], "n": job["n"],
+                    "size": f"{job['width']}x{job['height']}", "seed": job["seed"],
+-                   "backend": self.cfg.get("backend"), "quant": self.cfg.get("quant")}
++                   "backend": run_cfg.get("backend"), "quant": run_cfg.get("quant"),
++                   "profile": run_cfg.get("profile")}
+         figures.update(log_figures(log))
+         if rep:
+             figures.update({"total_ms": rep.get("total_ms"), "dit_streamed": rep.get("dit_streamed"),
+@@ -648,7 +672,8 @@ class ImageGen:
+         work = self.dir / f"animwork_{token}"
+         cmd = [sys.executable, str(script), "--prompt", job["prompt"], "--frames", str(job["frames"]),
+                "--fps", str(job["fps"]), "--size", f"{job['width']}x{job['height']}", "--motion", job["motion"],
+-               "--seed", str(job["seed"]), "--profile", str(self.cfg.get("profile") or "quality"),
++               "--seed", str(job["seed"]),
++               "--profile", str(job.get("profile") or self.cfg.get("profile") or "quality"),
+                "--work", str(work), "-o", str(out)]
+         if job["format"] == "gif":
+             cmd += ["--gif", str(gif)]
+diff --git a/terminal/serve/web/app.js b/terminal/serve/web/app.js
+index 4e0cd7b53..b4725dbb3 100644
+--- a/terminal/serve/web/app.js
++++ b/terminal/serve/web/app.js
+@@ -1893,7 +1893,7 @@ $("img-form").onsubmit = async (ev) => {
+   ev.preventDefault();
+   const prompt = $("img-prompt").value.trim();
+   if (!prompt) return;
+-  const body = {prompt, size: $("img-size").value, response_format: "b64_json"};
++  const body = {prompt, size: $("img-size").value, response_format: "b64_json", profile: $("img-profile").value};
+   if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
+   imageBusy = true;
+   $("img-go").disabled = true;
+@@ -1930,7 +1930,7 @@ $("img-anim").onclick = async () => {
+   const prompt = $("img-prompt").value.trim();
+   if (!prompt) { $("img-prompt").focus(); return; }
+   const body = {prompt, size: $("img-size").value, motion: $("img-motion").value,
+-                format: $("img-anim-format").value,
++                format: $("img-anim-format").value, profile: $("img-profile").value,
+                 frames: Number($("img-frames").value || 8), fps: Number($("img-fps").value || 4)};
+   if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
+   imageBusy = true;
+diff --git a/terminal/serve/web/index.html b/terminal/serve/web/index.html
+index cbb9d6639..318aef6b5 100644
+--- a/terminal/serve/web/index.html
++++ b/terminal/serve/web/index.html
+@@ -104,6 +104,10 @@
+         <span class="card-title" id="img-title">Make an image</span>
+         <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" aria-label="Prompt"></textarea>
+         <div class="img-row">
++          <label class="st-field">Profile
++            <select class="st-input" id="img-profile">
++              <option value="quality">quality — Sakura 8 steps</option><option value="viggle4">viggle4 — 4 steps</option>
++              <option value="chatr_bf16">chatr_bf16 — 35 steps</option></select></label>
+           <label class="st-field">Size
+             <select class="st-input" id="img-size">
+               <option>1024x1024</option><option>1536x1024</option><option>1024x1536</option>
+@@ -114,7 +118,7 @@
+         </div>
+         <div class="img-row">
+           <label class="st-field">Frames
+-            <input class="st-input" id="img-frames" type="number" min="2" max="64" value="8"></label>
++            <input class="st-input" id="img-frames" type="number" min="2" max="512" value="8"></label>
+           <label class="st-field">FPS
+             <input class="st-input" id="img-fps" type="number" min="1" max="30" value="4"></label>
+           <label class="st-field">Motion
+diff --git a/terminal/tools/image/sakura.py b/terminal/tools/image/sakura.py
+index 721569db2..9f96f55d7 100644
+--- a/terminal/tools/image/sakura.py
++++ b/terminal/tools/image/sakura.py
+@@ -75,4 +75,10 @@ def section(models_dir: str | Path = MODELS_DIR, exe: str | Path = "", profile:
+            "keep_files": 64}
+     if sigmas:
+         cfg["sigmas"] = sigmas
++    if exe:                                  # DLL search path for a server started without START-HERE's PATH
++        dirs = [str(Path(exe).resolve().parent)]
++        cuda = Path(r"F:/CUDA/cuda-13.3/bin")
++        if cuda.is_dir():
++            dirs.append(str(cuda))
++        cfg["lib_dirs"] = dirs
+     return cfg

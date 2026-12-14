@@ -102,6 +102,40 @@ and the other way round. The config's `images.gpu_policy` decides what the text 
 Each image runs its own `sd-cli` process, so no image memory stays on the GPU between images. Loading the three files
 takes a few seconds per image from the page cache.
 
+## Fork: Sakura Qwen-Image-2.1-Turbo Uncensored through Strata's own runner
+
+The fork also serves a text-to-image model through **Strata's own pipeline** (`engine-image/strata-image.exe`,
+`engine/src/image/*`), not stable-diffusion.cpp. The profile is Sakura (`webmp3/Sakura-Qwen-Image-2.1-Turbo-Uncensored-GGUF`):
+the official Turbo DiT (8 steps, CFG 1, euler, Turbo sigmas), an abliterated Qwen3-VL-8B text encoder and the
+official VAE.
+
+| Piece | File | Lives in |
+| --- | --- | --- |
+| DiT Q8_0, 7.07 GiB | `Sakura-Image-2.1-Turbo-Q8_0-7.07GiB.gguf` | block weights **streamed** through VRAM from RAM/SSD; two slots at a time |
+| Text encoder 4bit, 4.68 GiB | `Sakura-TextEncoder-Qwen3VL-8B-Uncensored-4bit-4.68GiB.gguf` | layers **streamed** (two on the device), mmap pages from RAM, cold ones from the SSD |
+| VAE | `qwen_image_2.1_vae_bf16.safetensors` | weights in VRAM, activations in bands |
+
+Start it through the fork's front door (`terminal/fork_setup.py --images on`; `auto` enables it when the program
+and the three files are in `D:/Strata/models/webmp3/`), then the usual
+`POST /v1/images/generations` (one image per request, `size` up to 2048). The text engine gives the GPU up for
+the job (`gpu_policy: auto` -> unload on 8 GiB) and comes back on the next chat request. The model is under the
+Qwen Research License (non-commercial).
+
+Profiles (the Q8+/BF16 defaults): `quality` (Sakura Q8 + the 8-bit uncensored TE, 8 steps, streamed — the
+default), `viggle4` / `viggle4_q8` (Viggle Qwen-Image-2.1-viggle-turbo 4-step DMD at Q8_0 streamed + the 8-bit
+TE — 512² 11.0 s warm, 768×1152 14.5 s, driver 2.8 GB) and `chatr_bf16` (ChatR base BF16 14.2 GB, streamed,
+35 steps, CFG 5 + the 8-bit TE — 512² in ~3.5 min at driver ~3.9 GB). The Q5/TE4 entries stay in the code for
+broad quant support, but are opt-in probes: Q5/Q8 against the old Q4 probe gave PSNR 20.2/19.0 dB and SSIM
+0.85/0.83 at 512² (composition and details match; the per-pixel gap is edge micro-drift of a 4-step DMD model),
+and lower quants are not shipped because of that quality loss.
+
+## Animations (frame-level, no video model)
+
+`terminal/tools/image/animate.py` makes APNG/GIF from strata-image frames: `--motion vary` (seed+i stills),
+`blend` (two stills cross-faded) or `zoompan` (one still, Ken Burns). Example:
+`python tools/image/animate.py --prompt "..." --frames 8 --fps 4 --motion blend -o out.apng`.
+Each frame is a full generation (~6 s on viggle4 at 512²). Not motion-coherent video.
+
 ## History / older measurements
 
 > **Measured on:** seconds per image through the API, Q8_0, 8 steps, one `sd-cli` process per image with loading

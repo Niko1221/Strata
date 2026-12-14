@@ -1,0 +1,48 @@
+{
+ "taskId": "IMG-TE-CACHE",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "prompt повторяется (серии, правки)",
+   "shape": "start"
+  },
+  {
+   "id": "k",
+   "label": "ключ: TE+файл+mtime+prompt+negative+cfg",
+   "shape": "process"
+  },
+  {
+   "id": "c",
+   "label": "cond/cond0 на диске (STRCOND1)",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "PNG бит-в-бит и >=5 %",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "main",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "k"
+  },
+  {
+   "from": "k",
+   "to": "c"
+  },
+  {
+   "from": "c",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "f"
+  }
+ ]
+}

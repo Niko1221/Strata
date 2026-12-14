@@ -1,0 +1,31 @@
+{
+  "taskId": "ADAPTER-ROUTE",
+  "metrics": {
+    "32k": {
+      "profile": "q4_0_graph_fa-2_super8_mtp0",
+      "baseline": {"window": "32k", "profile": "q4_0_graph_fa-2_super8_mtp0", "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"},
+      "runs": [
+        {"window": "32k", "pp": 1464.4, "tg": 21.3, "completionTokens": 32, "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3", "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"},
+        {"window": "32k", "pp": 1481.3, "tg": 21.3, "completionTokens": 32, "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3", "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"},
+        {"window": "32k", "pp": 1480.5, "tg": 22.5, "completionTokens": 32, "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3", "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"}
+      ],
+      "decision": "pass"
+    },
+    "160k": {
+      "profile": "q4_0_graph_fa-2_super8_mtp0",
+      "baseline": {"window": "160k", "profile": "q4_0_graph_fa-2_super8_mtp0", "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"},
+      "runs": [
+        {"window": "160k", "pp": 908.1, "tg": 16.0, "completionTokens": 512, "contentSha256": "aa623c6ccf39c4b153e45923d7f9a6114ef4ab34ea0fcf95f3134a4036b64df5", "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"}
+      ],
+      "decision": "progress"
+    },
+    "200k": {
+      "profile": "q4_0_graph_fa-2_super8_mtp0",
+      "baseline": {"window": "200k", "profile": "q4_0_graph_fa-2_super8_mtp0", "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"},
+      "runs": [
+        {"window": "200k", "pp": 747.5, "tg": 12.7, "completionTokens": 512, "contentSha256": "80da283900013e75ef679585cddda22a3650d526493975add66b9c6b40a24708", "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"}
+      ],
+      "decision": "progress"
+    }
+  }
+}

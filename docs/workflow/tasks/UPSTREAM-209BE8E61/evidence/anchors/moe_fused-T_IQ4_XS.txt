@@ -1,0 +1,31 @@
+209be8e61:engine/src/prefill/moe_fused_iq.cu:151:              T_IQ3_XXS = (int) strata::quant::Type::IQ3_XXS, T_IQ3_S = (int) strata::quant::Type::IQ3_S, T_IQ4_XS = (int) strata::quant::Type::IQ4_XS,
+209be8e61:engine/src/prefill/moe_fused_iq.cu:173:    return t == T_IQ2_XXS ? 0 : t == T_IQ2_XS ? 1 : t == T_IQ2_S ? 2 : t == T_IQ3_XXS ? 3 : t == T_IQ3_S ? 4 : t == T_IQ4_XS ? 5 : t == T_IQ4_NL ? 6 : -1;
+209be8e61:engine/src/prefill/moe_fused_iq.cu:176:constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
+209be8e61:engine/src/prefill/moe_fused_iq.cu:191:         : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_0 ? 22 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
+209be8e61:engine/src/prefill/moe_fused_iq.cu:220:    return gu ? (t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q4_K || t == T_Q5_K)
+209be8e61:engine/src/prefill/moe_fused_iq.cu:538:    } else if constexpr (T == T_IQ4_XS) {
+209be8e61:engine/src/prefill/moe_fused_iq.cu:652:    } else if constexpr (T == T_IQ4_XS) {
+209be8e61:engine/src/prefill/moe_fused_iq.cu:831:    } else if constexpr (T == T_IQ4_XS || T == T_IQ4_NL) {
+209be8e61:engine/src/prefill/moe_fused_iq.cu:834:        s0 = s1 = T == T_IQ4_XS ? half_at(w[4]) * (float) ((int) (w[4] >> 16) - 32) : half_at(w[4]);
+209be8e61:engine/src/prefill/moe_fused_iq.cu:987:    if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
+209be8e61:engine/src/prefill/moe_fused_iq.cu:1385:                    if constexpr (has_min(WT) || (kKqDownGeo && WT == T_IQ4_XS)) {   // (kKqDownGeo: UD-IQ4_XS's IQ4_XS gate/up feeds a Q4_K down, which has a minimum: the sums are written behind it too)
+209be8e61:engine/src/prefill/moe_fused_iq.cu:1547:        if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
+209be8e61:engine/src/prefill/moe_fused_iq.cu:1907:    if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
+209be8e61:engine/src/prefill/moe_fused_iq.cu:2348:    if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
+209be8e61:engine/src/prefill/moe_fused_iq.cu:2613:    if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
+209be8e61:engine/src/prefill/moe_fused_iq.cu:2967:            t75_setup<T_IQ3_XXS, true>(d, occ); t75_setup<T_IQ3_S, true>(d, occ); t75_setup<T_IQ4_XS, true>(d, occ);
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3000:           setup_one<T_IQ3_XXS, true>(occ) && setup_one<T_IQ3_S, true>(occ) && setup_one<T_IQ4_XS, true>(occ) &&
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3080:                         setup_nt<T_IQ3_XXS, true>(o2) && setup_nt<T_IQ3_S, true>(o2) && setup_nt<T_IQ4_XS, true>(o2) &&
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3088:               setup_ws<T_IQ3_XXS, true>() && setup_ws<T_IQ3_S, true>() && setup_ws<T_IQ4_XS, true>() &&
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3122:    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3132:    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3571:        if (gu_type == T_IQ4_XS && d_type == T_Q4_K) {   // UD-IQ4_XS: the i-quant gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3648:        !(gfx12_iq2s_default() && (gu_type == T_IQ2_S || gu_type == T_IQ4_XS))
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3728:                       gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3781:    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3825:                default: STRATA_NH_GU(T_IQ4_XS); break;
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3859:                            g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS || g.gu_type == T_Q2_0 ||
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3899:                default: STRATA_F16_GU(T_IQ4_XS); break;
+209be8e61:engine/src/prefill/moe_fused_iq.cu:3919:            default: STRATA_NW_GU(T_IQ4_XS); break;
+209be8e61:engine/src/prefill/moe_fused_iq.cu:4048:        default: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+209be8e61:engine/src/prefill/moe_fused_iq.cu:4113:        default: launch<T_IQ4_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;

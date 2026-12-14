@@ -1,0 +1,1 @@
+Regression: q36 diff 3c..7db=0; parity 4/4; speed пары — accept-7db.

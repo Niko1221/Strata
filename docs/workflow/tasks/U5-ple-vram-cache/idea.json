@@ -1,0 +1,20 @@
+{
+ "taskId": "U5-ple-vram-cache",
+ "title": "VRAM hot-cache PLE-строк поверх host-кэша",
+ "nodes": [
+  {"id": "start", "label": "Старт: PLE gather host→H2D", "shape": "start"},
+  {"id": "hit", "label": "Строка в VRAM-кэше?", "shape": "decision"},
+  {"id": "fast", "label": "Попадание: сразу в эмбеддинг", "shape": "process"},
+  {"id": "miss", "label": "Промах: host/SSD → H2D", "shape": "process"},
+  {"id": "gate", "label": "pp дельты +5 % и ответы равны?", "shape": "decision"},
+  {"id": "end", "label": "FAST/FULL, N-ревью", "shape": "end"}
+ ],
+ "edges": [
+  {"from": "start", "to": "hit"},
+  {"from": "hit", "to": "fast", "label": "да"},
+  {"from": "hit", "to": "miss", "label": "нет"},
+  {"from": "fast", "to": "gate"},
+  {"from": "miss", "to": "gate"},
+  {"from": "gate", "to": "end", "label": "да"}
+ ]
+}

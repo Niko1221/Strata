@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Старт: кэш полного префикса (restore)"])
+  impl["H: реализация отдельным файлом/адаптером"]
+  fast["FAST 32k x3 на сборке нового ядра"]
+  full["FULL 160k/200k при необходимости"]
+  review{"N-ревью, C1-C10"}
+  finish(["Приёмка: сценарий 5 туров ≤70 с; reuse=prompt-1; ответы побайтово равны base"])
+
+  start --> impl
+  impl --> fast
+  fast --> full
+  full --> review
+  review --> finish

@@ -1,0 +1,4 @@
+# INTEGRATION_REPORT IMG-RESBLOCKS
+
+- ветка task/IMG-RESBLOCKS, база 4d466fb65; ff-мерж в main.
+- verdict: INTEGRATION_APPROVED.

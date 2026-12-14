@@ -1,0 +1,1373 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index fdcad91cc..a3e64d015 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -564,6 +564,10 @@ if(STRATA_BUILD_TESTS)
+   add_executable(q36_prompt_route_test tests/prefill/q36_prompt_route_test.cpp)
+   target_include_directories(q36_prompt_route_test PRIVATE include)
+   add_test(NAME q36_prompt_route_test COMMAND q36_prompt_route_test)
++  add_executable(q36_divergence_trace_test tests/prefill/q36_divergence_trace_test.cpp)
++  target_include_directories(q36_divergence_trace_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35")
++  target_compile_features(q36_divergence_trace_test PRIVATE cxx_std_17)
++  add_test(NAME q36_divergence_trace_test COMMAND q36_divergence_trace_test)
+   # from which chunk size a prompt chunk takes the long-prompt path: 1,024, or the lower floor of a layer set that is fused-only on every layer on Windows gfx1151 (header-only, no GPU)
+   add_executable(stream_floor_rule_test tests/prefill/stream_floor_rule_test.cpp)
+   target_include_directories(stream_floor_rule_test PRIVATE include)
+diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
+index f9b086f65..0569ca454 100644
+--- a/engine/src/qwen35/q36_engine.cu
++++ b/engine/src/qwen35/q36_engine.cu
+@@ -41,6 +41,7 @@
+ #include "q36_fa.cuh"
+ #include "q36_fdec_decode.cuh"   // the code unpackers, also checked by tests/cuda/fdec_decode_golden.cu
+ #include "q36_route_adapter.cuh"
++#include "q36_divergence_trace.cuh"
+ #if defined(STRATA_Q36_CPU_POOL)
+ #include "strata/kernels/cpu/native_expert.hpp"
+ #include "strata/kernels/cpu/pool.hpp"
+@@ -96,22 +97,18 @@ bool divergence_env_is_one(const char* name) {
+ }
+ 
+ uint64_t fnv1a64_floats(const float* values, size_t count) {
+-    const auto* bytes = reinterpret_cast<const unsigned char*>(values);
+-    uint64_t hash = 1469598103934665603ULL;
+-    for (size_t i = 0; i < count * sizeof(float); ++i) {
+-        hash ^= bytes[i];
+-        hash *= 1099511628211ULL;
+-    }
+-    return hash;
++    return q36trace::fnv1a64_floats(values, count);
+ }
+ 
+ uint64_t fnv1a64_bytes(const void* values, size_t count, uint64_t hash = 1469598103934665603ULL) {
+-    const auto* bytes = reinterpret_cast<const unsigned char*>(values);
+-    for (size_t i = 0; i < count; ++i) {
+-        hash ^= bytes[i];
+-        hash *= 1099511628211ULL;
+-    }
+-    return hash;
++    return q36trace::fnv1a64_bytes(values, count, hash);
++}
++
++void emit_divergence_json(uint64_t& sequence, q36trace::TraceRecord record) {
++    record.sequence = ++sequence;
++    const std::string json = q36trace::serialize_trace_record(record);
++    std::fprintf(stderr, "strata-q36: divergence-json %s\n", json.c_str());
++    std::fflush(stderr);
+ }
+ 
+ constexpr int kThreads = 256;
+@@ -1783,6 +1780,7 @@ struct Engine {
+     bool route_trace = false;
+     uint64_t fused_route_mask = q36route::fused_mask_from_env();
+     bool divergence_trace = divergence_env_is_one("STRATA_Q36_DIVERGENCE_TRACE");
++    uint64_t divergence_sequence = 0;
+     bool divergence_trace_floats = divergence_env_is_one("STRATA_Q36_DIVERGENCE_TRACE_FLOATS");
+     int divergence_trace_layer = [] {
+         const char* value = std::getenv("STRATA_Q36_DIVERGENCE_TRACE_LAYER");
+@@ -3120,9 +3118,11 @@ struct Engine {
+         const bool route_measure = route_trace && !use_mmq && T > kGemmT;
+         int route_id = -1;
+         const bool trace_layer0 = divergence_trace && !graph_mode && li == 0;
++        const bool trace_layer = divergence_trace && !graph_mode &&
++                                 (divergence_trace_layer < 0 || (int) li == divergence_trace_layer);
+         std::vector<float> input_host;
+         std::vector<int32_t> ids_host;
+-        if (trace_layer0) {
++        if (trace_layer0 || trace_layer) {
+             const int sample = std::min(64, N);
+             input_host.resize((size_t) sample);
+             ids_host.resize((size_t) n_ent);
+@@ -3380,6 +3380,137 @@ struct Engine {
+                              (long long) n_ent, N, (unsigned long long) routed_hash);
+             }
+         }
++        if (trace_layer) {
++            CK(cudaStreamSynchronize(st));
++            q36trace::TraceRecord input_record;
++            input_record.layer = li;
++            input_record.stage = "input";
++            input_record.p0 = p0;
++            input_record.T = T;
++            input_record.route = route_id;
++            input_record.hash = fnv1a64_floats(input_host.data(), input_host.size());
++            input_record.row = T - 1;
++            input_record.sample_scope = "last64";
++            if (divergence_trace_floats) {
++                input_record.include_floats = true;
++                input_record.floats.assign(input_host.begin(), input_host.end());
++            }
++            emit_divergence_json(divergence_sequence, input_record);
++
++            uint64_t metadata_hash = q36trace::kFnvOffset;
++            for (int64_t e = 0; e < n_ent; ++e) {
++                const int32_t token = (int32_t) (e / Kp);
++                const int32_t pick = (int32_t) (e % Kp);
++                const int32_t expert = ids_host[(size_t) e];
++                metadata_hash = fnv1a64_bytes(&token, sizeof(token), metadata_hash);
++                metadata_hash = fnv1a64_bytes(&pick, sizeof(pick), metadata_hash);
++                metadata_hash = fnv1a64_bytes(&expert, sizeof(expert), metadata_hash);
++            }
++            const bool image_ready = (route_id == 0 && fha != nullptr) || (route_id == 1 && i8scr != nullptr);
++            if (!image_ready) {
++                q36trace::TraceRecord himage_record;
++                himage_record.layer = li;
++                himage_record.stage = "himage";
++                himage_record.status = "unavailable";
++                himage_record.reason = route_id == 0 || route_id == 1 ? "buffer_unavailable" : "route_not_fused_or_i8";
++                himage_record.p0 = p0;
++                himage_record.T = T;
++                himage_record.route = route_id;
++                emit_divergence_json(divergence_sequence, himage_record);
++            } else {
++                const int blocks = FF / 32;
++                const size_t row_bytes = route_id == 0 ? (size_t) (FF / 64) * 80 : (size_t) blocks * 36;
++                std::vector<uint8_t> image_host((size_t) n_ent * row_bytes);
++                std::vector<int32_t> slot_host;
++                std::vector<int32_t> ent_dst_host;
++                std::vector<int32_t> original_to_group;
++                if (route_id == 0) {
++                    slot_host.resize((size_t) n_ent);
++                    CK(cudaMemcpyAsync(image_host.data(), fha, image_host.size(), cudaMemcpyDeviceToHost, st));
++                    CK(cudaMemcpyAsync(slot_host.data(), fslot, slot_host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
++                } else {
++                    ent_dst_host.resize((size_t) n_ent);
++                    original_to_group.resize((size_t) n_ent);
++                    CK(cudaMemcpyAsync(image_host.data(), i8scr, image_host.size(), cudaMemcpyDeviceToHost, st));
++                    CK(cudaMemcpyAsync(ent_dst_host.data(), ent_dst, ent_dst_host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
++                }
++                CK(cudaStreamSynchronize(st));
++                uint64_t image_hash = q36trace::kFnvOffset;
++                if (route_id == 0) {
++                    for (int64_t e = 0; e < n_ent; ++e) {
++                        const uint8_t* row = image_host.data() + (size_t) slot_host[(size_t) e] * row_bytes;
++                        for (int blk = 0; blk < FF / 64; ++blk) {
++                            const uint8_t* ab = row + (size_t) blk * 80;
++                            for (int half = 0; half < 2; ++half) {
++                                image_hash = fnv1a64_bytes(ab + 64 + 4 * half, 4, image_hash);
++                                image_hash = fnv1a64_bytes(ab + 32 * half, 32, image_hash);
++                            }
++                        }
++                    }
++                } else {
++                    for (int64_t p = 0; p < n_ent; ++p)
++                        original_to_group[(size_t) ent_dst_host[(size_t) p]] = (int32_t) p;
++                    for (int64_t e = 0; e < n_ent; ++e) {
++                        const uint8_t* row = image_host.data() + (size_t) original_to_group[(size_t) e] * row_bytes;
++                        for (int blk = 0; blk < blocks; ++blk) {
++                            const uint8_t* q81 = row + (size_t) blk * 36;
++                            image_hash = fnv1a64_bytes(q81, 4, image_hash);
++                            image_hash = fnv1a64_bytes(q81 + 4, 32, image_hash);
++                        }
++                    }
++                }
++                q36trace::TraceRecord himage_record;
++                himage_record.layer = li;
++                himage_record.stage = "himage";
++                himage_record.p0 = p0;
++                himage_record.T = T;
++                himage_record.route = route_id;
++                himage_record.hash = image_hash;
++                himage_record.layout = route_id == 0 ? "fused" : "i8";
++                himage_record.entries = n_ent;
++                himage_record.blocks = blocks;
++                himage_record.metadata_hash = metadata_hash;
++                emit_divergence_json(divergence_sequence, himage_record);
++            }
++            if (!image_ready || eparts == nullptr) {
++                q36trace::TraceRecord routed_record;
++                routed_record.layer = li;
++                routed_record.stage = "routed";
++                routed_record.status = "unavailable";
++                routed_record.reason = route_id == 0 || route_id == 1 ? "buffer_unavailable" : "route_not_fused_or_i8";
++                routed_record.p0 = p0;
++                routed_record.T = T;
++                routed_record.route = route_id;
++                emit_divergence_json(divergence_sequence, routed_record);
++            } else {
++                std::vector<float> routed_host((size_t) n_ent * (size_t) N);
++                std::vector<int32_t> routed_slot;
++                if (route_id == 0) {
++                    routed_slot.resize((size_t) n_ent);
++                    CK(cudaMemcpyAsync(routed_slot.data(), fslot, routed_slot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
++                }
++                CK(cudaMemcpyAsync(routed_host.data(), eparts, routed_host.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
++                CK(cudaStreamSynchronize(st));
++                uint64_t routed_hash = q36trace::kFnvOffset;
++                for (int64_t e = 0; e < n_ent; ++e) {
++                    const size_t row = route_id == 0 ? (size_t) routed_slot[(size_t) e] : (size_t) e;
++                    routed_hash = fnv1a64_bytes(routed_host.data() + row * (size_t) N,
++                                                (size_t) N * sizeof(float), routed_hash);
++                }
++                q36trace::TraceRecord routed_record;
++                routed_record.layer = li;
++                routed_record.stage = "routed";
++                routed_record.p0 = p0;
++                routed_record.T = T;
++                routed_record.route = route_id;
++                routed_record.hash = routed_hash;
++                routed_record.layout = route_id == 0 ? "fused" : "i8";
++                routed_record.entries = n_ent;
++                routed_record.features = N;
++                routed_record.metadata_hash = metadata_hash;
++                emit_divergence_json(divergence_sequence, routed_record);
++            }
++        }
+         // the shared expert, scaled by sigmoid(w . h)
+         if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+         if (T <= kGemmT) {
+@@ -3408,6 +3539,27 @@ struct Engine {
+                          "strata-q36: divergence stage=shared layer=0 p0=%lld T=%d route=%d fnv1a64=%016llx\n",
+                          (long long) p0, T, route_id, (unsigned long long) hash);
+         }
++        if (trace_layer) {
++            const int sample = std::min(64, N);
++            std::vector<float> host((size_t) sample);
++            CK(cudaMemcpyAsync(host.data(), sy + (size_t) (T - 1) * N,
++                               (size_t) sample * sizeof(float), cudaMemcpyDeviceToHost, st));
++            CK(cudaStreamSynchronize(st));
++            q36trace::TraceRecord shared_record;
++            shared_record.layer = li;
++            shared_record.stage = "shared";
++            shared_record.p0 = p0;
++            shared_record.T = T;
++            shared_record.route = route_id;
++            shared_record.hash = fnv1a64_floats(host.data(), host.size());
++            shared_record.row = T - 1;
++            shared_record.sample_scope = "last64";
++            if (divergence_trace_floats) {
++                shared_record.include_floats = true;
++                shared_record.floats.assign(host.begin(), host.end());
++            }
++            emit_divergence_json(divergence_sequence, shared_record);
++        }
+         // the combine, the shared expert's gate, the residual add and the next norm in one launch
+         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
+         if (divergence_trace && !graph_mode &&
+@@ -3427,6 +3579,20 @@ struct Engine {
+                 for (float value : host) std::fprintf(stderr, " %.9g", value);
+                 std::fprintf(stderr, "\n");
+             }
++            q36trace::TraceRecord out_record;
++            out_record.layer = li;
++            out_record.stage = "out";
++            out_record.p0 = p0;
++            out_record.T = T;
++            out_record.route = route_id;
++            out_record.hash = hash;
++            out_record.row = T - 1;
++            out_record.sample_scope = "last64";
++            if (divergence_trace_floats) {
++                out_record.include_floats = true;
++                out_record.floats.assign(host.begin(), host.end());
++            }
++            emit_divergence_json(divergence_sequence, out_record);
+         }
+         if (pf) {
+             cudaEventRecord(prof_b, st);
+@@ -5381,7 +5547,7 @@ int strata::qwen35::run(int argc, char** argv) {
+     double expert_vram = -1.0;
+     bool warm = true;
+     int expert_slots = 0, batch = 0, draft_vocab = -1, vram_reserve_mib = 768;
+-    bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
++    bool serve_mode = false, graph = true, vision = false, batch_mtp = false, trace_divergence = false;
+     int kv_type = KV_F32;
+     // the five levers from the command line: kKnobUnset leaves the environment and the engine's own value in play
+     int cli_super_chunk = Engine::kKnobUnset, cli_fa_layer = Engine::kKnobUnset, cli_fa_tile = Engine::kKnobUnset,
+@@ -5424,6 +5590,7 @@ int strata::qwen35::run(int argc, char** argv) {
+         else if (a == "--bench-pp") bench_pp = std::atoi(next().c_str());
+         else if (a == "--bench-tg") bench_tg = std::atoi(next().c_str());
+         else if (a == "--no-graph") graph = false;
++        else if (a == "--trace-divergence") trace_divergence = true;
+         else if (a == "--no-warmup") warm = false;
+         else if (a == "--mtp") {
+             // a number of drafts; Flash-Next's "--mtp <draft layer dir>" means nothing for this family
+@@ -5473,7 +5640,7 @@ int strata::qwen35::run(int argc, char** argv) {
+             if (val) ++i;
+         } else {
+             std::fprintf(stderr,
+-                         "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
++                         "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph] [--trace-divergence]\n"
+                          "       [--super-chunk N] [--fa all|N] [--fa-tile 0..3] [--pinned-layers N] "
+                          "[--read-windows N]\n"
+                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
+@@ -5538,6 +5705,7 @@ int strata::qwen35::run(int argc, char** argv) {
+     }
+     Engine E;
+     E.att_mb = att_mb;
++    E.divergence_trace = trace_divergence || E.divergence_trace;
+     E.use_graph = graph && !E.divergence_trace;
+     if (E.divergence_trace)
+         std::fprintf(stderr, "strata-q36: divergence trace enabled; CUDA graph disabled\n");
+diff --git a/engine/src/qwen35/q36_divergence_trace.cuh b/engine/src/qwen35/q36_divergence_trace.cuh
+new file mode 100644
+index 000000000..2a549cf9a
+--- /dev/null
++++ b/engine/src/qwen35/q36_divergence_trace.cuh
+@@ -0,0 +1,139 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <cmath>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace q36trace {
++
++inline constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
++inline constexpr uint64_t kFnvPrime = 1099511628211ULL;
++
++inline uint64_t fnv1a64_bytes(const void* values, size_t count, uint64_t hash = kFnvOffset) {
++    const auto* bytes = static_cast<const unsigned char*>(values);
++    for (size_t i = 0; i < count; ++i) {
++        hash ^= bytes[i];
++        hash *= kFnvPrime;
++    }
++    return hash;
++}
++
++inline uint64_t fnv1a64_floats(const float* values, size_t count, uint64_t hash = kFnvOffset) {
++    return fnv1a64_bytes(values, count * sizeof(float), hash);
++}
++
++inline std::string json_escape(const char* value) {
++    std::string out;
++    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(value); *p != 0; ++p) {
++        switch (*p) {
++            case '"': out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\b': out += "\\b"; break;
++            case '\f': out += "\\f"; break;
++            case '\n': out += "\\n"; break;
++            case '\r': out += "\\r"; break;
++            case '\t': out += "\\t"; break;
++            default:
++                if (*p < 0x20) {
++                    char buf[7];
++                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(*p));
++                    out += buf;
++                } else {
++                    out += static_cast<char>(*p);
++                }
++        }
++    }
++    return out;
++}
++
++inline std::string json_escape(const std::string& value) {
++    return json_escape(value.c_str());
++}
++
++inline std::string json_hash(uint64_t hash) {
++    char buf[17];
++    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(hash));
++    return std::string("\"") + buf + "\"";
++}
++
++struct TraceRecord {
++    int schema_version = 1;
++    uint64_t sequence = 0;
++    size_t layer = 0;
++    std::string stage;
++    std::string status = "ok";
++    std::string reason;
++    int64_t p0 = 0;
++    int T = 0;
++    int route = -1;
++    std::optional<uint64_t> hash;
++    std::string layout;
++    std::optional<int64_t> entries;
++    std::optional<int> blocks;
++    std::optional<int> features;
++    std::optional<int> row;
++    std::string sample_scope;
++    std::optional<uint64_t> metadata_hash;
++    bool include_floats = false;
++    std::vector<float> floats;
++};
++
++inline std::string serialize_trace_record(const TraceRecord& record) {
++    std::string out = "{";
++    out.reserve(256 + record.floats.size() * 16);
++    auto field = [&](const char* name) {
++        if (out.size() > 1) out += ',';
++        out += '"';
++        out += name;
++        out += "\":";
++    };
++    auto string_field = [&](const char* name, const std::string& value) {
++        field(name);
++        out += '"';
++        out += json_escape(value);
++        out += '"';
++    };
++
++    field("schema"); out += std::to_string(record.schema_version);
++    field("sequence"); out += std::to_string(record.sequence);
++    field("layer"); out += std::to_string(record.layer);
++    string_field("stage", record.stage);
++    string_field("status", record.status);
++    string_field("reason", record.reason);
++    field("p0"); out += std::to_string(record.p0);
++    field("T"); out += std::to_string(record.T);
++    field("route"); out += std::to_string(record.route);
++    field("hash"); out += record.hash ? json_hash(*record.hash) : "null";
++    if (!record.layout.empty()) string_field("layout", record.layout);
++    if (record.entries) { field("entries"); out += std::to_string(*record.entries); }
++    if (record.blocks) { field("blocks"); out += std::to_string(*record.blocks); }
++    if (record.features) { field("features"); out += std::to_string(*record.features); }
++    if (record.row) { field("row"); out += std::to_string(*record.row); }
++    if (!record.sample_scope.empty()) string_field("sample_scope", record.sample_scope);
++    if (record.metadata_hash) { field("metadata_hash"); out += json_hash(*record.metadata_hash); }
++    if (record.include_floats) {
++        field("floats");
++        out += '[';
++        for (size_t i = 0; i < record.floats.size(); ++i) {
++            if (i != 0) out += ',';
++            char buf[64];
++            const double value = static_cast<double>(record.floats[i]);
++            if (std::isnan(value)) out += "\"nan\"";
++            else if (std::isinf(value)) out += value < 0 ? "\"-inf\"" : "\"inf\"";
++            else {
++                std::snprintf(buf, sizeof(buf), "%.9g", value);
++                out += buf;
++            }
++        }
++        out += ']';
++    }
++    out += '}';
++    return out;
++}
++
++}  // namespace q36trace
+diff --git a/engine/tests/prefill/q36_divergence_trace_test.cpp b/engine/tests/prefill/q36_divergence_trace_test.cpp
+new file mode 100644
+index 000000000..b838dabb5
+--- /dev/null
++++ b/engine/tests/prefill/q36_divergence_trace_test.cpp
+@@ -0,0 +1,56 @@
++#include "q36_divergence_trace.cuh"
++
++#include <cstdint>
++#include <limits>
++#include <string>
++
++#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
++
++int main() {
++    CHECK(q36trace::fnv1a64_bytes("", 0) == 0x14650fb0739d0383ULL);
++    CHECK(q36trace::fnv1a64_bytes("hello", 5) == 0x005a0d15131ec7a1ULL);
++    const unsigned char binary[] = {0, 1, 2, 255};
++    CHECK(q36trace::fnv1a64_bytes(binary, sizeof(binary)) == 0x28b11aa081bf2473ULL);
++    const float values[] = {1.0f, -2.0f};
++    CHECK(q36trace::fnv1a64_floats(values, 2) == q36trace::fnv1a64_bytes(values, sizeof(values)));
++
++    CHECK(q36trace::json_escape("a\"b\\c\n\x01") == "a\\\"b\\\\c\\n\\u0001");
++
++    q36trace::TraceRecord record;
++    record.sequence = 7;
++    record.layer = 3;
++    record.stage = "input";
++    record.p0 = 12;
++    record.T = 8;
++    record.route = 0;
++    record.hash = 1;
++    CHECK(q36trace::serialize_trace_record(record) ==
++          "{\"schema\":1,\"sequence\":7,\"layer\":3,\"stage\":\"input\",\"status\":\"ok\",\"reason\":\"\","
++          "\"p0\":12,\"T\":8,\"route\":0,\"hash\":\"0000000000000001\"}");
++
++    q36trace::TraceRecord unavailable;
++    unavailable.sequence = 8;
++    unavailable.layer = 3;
++    unavailable.stage = "himage";
++    unavailable.status = "unavailable";
++    unavailable.reason = "route_not_fused_or_i8";
++    unavailable.p0 = 12;
++    unavailable.T = 8;
++    unavailable.route = 2;
++    CHECK(q36trace::serialize_trace_record(unavailable) ==
++          "{\"schema\":1,\"sequence\":8,\"layer\":3,\"stage\":\"himage\",\"status\":\"unavailable\","
++          "\"reason\":\"route_not_fused_or_i8\",\"p0\":12,\"T\":8,\"route\":2,\"hash\":null}");
++
++    unavailable.status = "ok";
++    unavailable.reason.clear();
++    unavailable.hash = 2;
++    unavailable.include_floats = true;
++    unavailable.floats = {1.25f, -2.0f};
++    CHECK(q36trace::serialize_trace_record(unavailable).find("\"floats\":[1.25,-2]") != std::string::npos);
++    unavailable.floats = {std::numeric_limits<float>::quiet_NaN(),
++                          std::numeric_limits<float>::infinity(),
++                          -std::numeric_limits<float>::infinity()};
++    const auto non_finite = q36trace::serialize_trace_record(unavailable);
++    CHECK(non_finite.find("\"floats\":[\"nan\",\"inf\",\"-inf\"]") != std::string::npos);
++    return 0;
++}
+diff --git a/tools/q36_divergence_trace.py b/tools/q36_divergence_trace.py
+new file mode 100644
+index 000000000..aa777b027
+--- /dev/null
++++ b/tools/q36_divergence_trace.py
+@@ -0,0 +1,636 @@
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import os
++import signal
++import socket
++import subprocess
++import sys
++import threading
++import time
++import urllib.error
++import urllib.request
++from pathlib import Path
++
++JSON_PREFIX = "strata-q36: divergence-json "
++CANONICAL_STAGES = ("input", "himage", "routed", "shared", "out")
++TERMINAL_ROOT = Path(__file__).resolve().parents[1] / "terminal"
++
++
++def sha256_file(path: Path) -> str:
++    digest = hashlib.sha256()
++    with path.open("rb") as stream:
++        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++def write_json(path: Path, data) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
++
++
++def split_complete_lines(data: bytes) -> tuple[list[bytes], bytes]:
++    parts = data.split(b"\n")
++    return parts[:-1], parts[-1]
++
++
++def decode_records(data: bytes) -> tuple[list[dict], bytes, list[dict]]:
++    lines, tail = split_complete_lines(data)
++    records = []
++    errors = []
++    for index, raw in enumerate(lines):
++        text = raw.decode("utf-8", "replace")
++        if not text.startswith(JSON_PREFIX):
++            continue
++        payload = text[len(JSON_PREFIX):]
++        try:
++            record = json.loads(payload)
++            if not isinstance(record, dict):
++                raise ValueError("record is not an object")
++            records.append(record)
++        except (ValueError, TypeError) as exc:
++            errors.append({"line": index, "error": str(exc), "payload": payload})
++    return records, tail, errors
++
++
++def canonical_key(record: dict) -> tuple:
++    return (
++        record.get("schema"), record.get("sequence"), record.get("layer"), record.get("stage"),
++        record.get("status"), record.get("reason"), record.get("p0"), record.get("T"),
++        record.get("entries"), record.get("blocks"), record.get("features"),
++        record.get("row"), record.get("sample_scope"), record.get("metadata_hash"),
++    )
++
++
++def validate_canonical(records: list[dict]) -> list[dict]:
++    errors = []
++    previous_sequence = -1
++    groups: list[tuple[tuple, list[str]]] = []
++    for record in records:
++        sequence = record.get("sequence")
++        if not isinstance(sequence, int) or sequence <= previous_sequence:
++            errors.append({"kind": "sequence", "record": record})
++        previous_sequence = sequence if isinstance(sequence, int) else previous_sequence
++        key = (record.get("layer"), record.get("p0"), record.get("T"))
++        stage = record.get("stage")
++        if not groups or groups[-1][0] != key:
++            groups.append((key, []))
++        groups[-1][1].append(stage)
++    for key, stages in groups:
++        if tuple(stages) != CANONICAL_STAGES:
++            errors.append({"kind": "canonical_order", "layer": key[0], "p0": key[1], "T": key[2], "stages": stages})
++    return errors
++
++
++def compare_record(baseline: dict, candidate: dict) -> dict | None:
++    identity = ("schema", "sequence", "layer", "stage", "p0", "T")
++    if any(baseline.get(key) != candidate.get(key) for key in identity):
++        return {"kind": "schema_order_mismatch", "baseline": baseline, "candidate": candidate}
++    baseline_status = baseline.get("status")
++    candidate_status = candidate.get("status")
++    if baseline_status != candidate_status:
++        if {baseline_status, candidate_status} == {"ok", "unavailable"}:
++            return {"kind": "availability_difference", "baseline": baseline, "candidate": candidate}
++        return {"kind": "schema_order_mismatch", "baseline": baseline, "candidate": candidate}
++    if canonical_key(baseline) != canonical_key(candidate):
++        return {"kind": "schema_order_mismatch", "baseline": baseline, "candidate": candidate}
++    if baseline_status == "unavailable":
++        return None
++    if baseline_status != "ok":
++        return {"kind": "schema_order_mismatch", "baseline": baseline, "candidate": candidate}
++    if baseline.get("hash") is None or candidate.get("hash") is None:
++        return {"kind": "schema_order_mismatch", "baseline": baseline, "candidate": candidate}
++    if baseline.get("hash") != candidate.get("hash"):
++        return {"kind": "numerical_mismatch", "field": "hash", "baseline": baseline, "candidate": candidate}
++    if ("floats" in baseline) != ("floats" in candidate):
++        return {"kind": "numerical_mismatch", "field": "floats_presence", "baseline": baseline, "candidate": candidate}
++    if baseline.get("floats") != candidate.get("floats"):
++        return {"kind": "numerical_mismatch", "field": "floats", "baseline": baseline, "candidate": candidate}
++    return None
++
++
++class StreamComparator:
++    def __init__(self, baseline: list[dict]):
++        self.baseline = baseline
++        self.index = 0
++        self.candidate: list[dict] = []
++        self.events: list[dict] = []
++        self.fatal: dict | None = None
++
++    def push(self, record: dict) -> None:
++        if self.fatal is not None:
++            return
++        self.candidate.append(record)
++        if self.index >= len(self.baseline):
++            self.fatal = {"kind": "schema_order_mismatch", "reason": "extra_record", "candidate": record}
++            return
++        event = compare_record(self.baseline[self.index], record)
++        if event is not None:
++            self.events.append(event)
++            if event["kind"] in {"numerical_mismatch", "schema_order_mismatch"}:
++                self.fatal = event
++        self.index += 1
++
++    def finish(self) -> dict:
++        if not self.baseline or not self.candidate:
++            return {"verdict": "incomplete", "reason": "empty_sequence", "events": self.events,
++                    "compared": self.index, "baseline_records": len(self.baseline), "candidate_records": len(self.candidate)}
++        if self.fatal is not None:
++            return {"verdict": self.fatal["kind"], "mismatch": self.fatal, "events": self.events,
++                    "compared": self.index, "baseline_records": len(self.baseline), "candidate_records": len(self.candidate)}
++        if self.index != len(self.baseline):
++            return {"verdict": "incomplete", "reason": "missing_records", "events": self.events,
++                    "compared": self.index, "baseline_records": len(self.baseline), "candidate_records": len(self.candidate)}
++        errors = validate_canonical(self.candidate)
++        if errors:
++            return {"verdict": "incomplete", "reason": "canonical_sequence", "errors": errors, "events": self.events,
++                    "compared": self.index, "baseline_records": len(self.baseline), "candidate_records": len(self.candidate)}
++        return {"verdict": "pass", "events": self.events, "compared": self.index,
++                "baseline_records": len(self.baseline), "candidate_records": len(self.candidate)}
++
++
++def compare_records(baseline: list[dict], candidate: list[dict], *, ignore_hash: bool = False) -> dict:
++    comparator = StreamComparator(baseline)
++    for record in candidate:
++        if ignore_hash and record.get("status") == "ok":
++            record = dict(record)
++            record["hash"] = comparator.baseline[comparator.index].get("hash") if comparator.index < len(comparator.baseline) else record.get("hash")
++        comparator.push(record)
++    return comparator.finish()
++
++
++def run_process_inventory(command: list[str], timeout: float) -> str:
++    try:
++        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
++    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
++        raise RuntimeError(f"process inventory failed: {type(exc).__name__}: {exc}") from exc
++    if result.returncode != 0 or result.stdout is None or not result.stdout.strip():
++        raise RuntimeError(f"process inventory failed: rc={result.returncode}, stdout={result.stdout!r}")
++    return result.stdout
++
++
++def baseline_incomplete(result: dict) -> bool:
++    return any(result.get(key) for key in ("error", "parse_errors", "canonical_errors", "orphans", "partial_tail"))
++
++
++def apply_partial_tail(result: dict, partial_tail: str) -> dict:
++    if partial_tail and result.get("verdict") == "pass":
++        return {"verdict": "incomplete", "reason": "partial_tail", "events": result.get("events", []),
++                "compared": result.get("compared"), "baseline_records": result.get("baseline_records"),
++                "candidate_records": result.get("candidate_records")}
++    return result
++
++
++def pid_alive(pid: int) -> bool:
++    if pid <= 0:
++        return False
++    if os.name == "nt":
++        output = run_process_inventory(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], 5.0)
++        return str(pid) in output
++    try:
++        os.kill(pid, 0)
++        return True
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    except OSError as exc:
++        raise RuntimeError(f"process liveness check failed: {exc}") from exc
++
++
++def descendant_pids(pid: int) -> list[int]:
++    pairs = []
++    root_seen = False
++    for attempt in range(5):
++        if os.name == "nt":
++            command = ["powershell", "-NoProfile", "-Command",
++                       "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1}' -f $_.ProcessId,$_.ParentProcessId }"]
++            output = run_process_inventory(command, 10.0)
++        else:
++            output = run_process_inventory(["ps", "-eo", "pid=,ppid="], 5.0)
++        lines = [line for line in output.splitlines() if line.strip()]
++        if not lines:
++            raise RuntimeError("process inventory is empty")
++        pairs = []
++        for line in lines:
++            parts = line.split()
++            if len(parts) != 2:
++                raise RuntimeError(f"process inventory parse failed: {line!r}")
++            try:
++                pairs.append((int(parts[0]), int(parts[1])))
++            except ValueError as exc:
++                raise RuntimeError(f"process inventory parse failed: {line!r}") from exc
++        root_seen = any(child == pid for child, _ in pairs)
++        if root_seen:
++            break
++        if attempt != 4:
++            time.sleep(0.1)
++    if not root_seen:
++        raise RuntimeError(f"process inventory missing root pid: {pid}")
++    children = {pid}
++    changed = True
++    while changed:
++        changed = False
++        for child, parent in pairs:
++            if parent in children and child not in children:
++                children.add(child)
++                changed = True
++    children.discard(pid)
++    return sorted(children)
++
++
++def stop_process_tree(process: subprocess.Popen, grace: float = 10.0) -> list[int]:
++    descendants = descendant_pids(process.pid)
++    watched = [process.pid, *descendants]
++
++    def terminate(sig: int) -> None:
++        if os.name == "nt":
++            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
++                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
++            return
++        try:
++            group_leader = os.getpgid(process.pid) == process.pid
++        except OSError:
++            group_leader = False
++        if group_leader:
++            os.killpg(process.pid, sig)
++        else:
++            for pid in descendants:
++                try:
++                    os.kill(pid, sig)
++                except ProcessLookupError:
++                    pass
++            try:
++                process.terminate()
++            except ProcessLookupError:
++                pass
++
++    if process.poll() is None:
++        terminate(signal.SIGTERM)
++        try:
++            process.wait(timeout=grace)
++        except subprocess.TimeoutExpired:
++            if os.name == "nt":
++                process.kill()
++            else:
++                terminate(signal.SIGKILL)
++            process.wait(timeout=grace)
++    elif descendants:
++        terminate(signal.SIGKILL)
++    deadline = time.monotonic() + grace
++    survivors = []
++    while time.monotonic() < deadline:
++        survivors = [pid for pid in watched if pid_alive(pid)]
++        if not survivors:
++            break
++        time.sleep(0.05)
++    return survivors
++
++
++def free_port() -> int:
++    with socket.socket() as sock:
++        sock.bind(("127.0.0.1", 0))
++        return int(sock.getsockname()[1])
++
++
++def http_json(url: str, payload=None, timeout: float = 10.0):
++    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
++    request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
++    with urllib.request.urlopen(request, timeout=timeout) as response:
++        return json.loads(response.read().decode("utf-8"))
++
++
++def wait_health(port: int, process: subprocess.Popen, timeout: float) -> None:
++    deadline = time.monotonic() + timeout
++    url = f"http://127.0.0.1:{port}/health"
++    while time.monotonic() < deadline:
++        if process.poll() is not None:
++            raise RuntimeError(f"server exited before health: rc={process.returncode}")
++        try:
++            http_json(url, timeout=2.0)
++            return
++        except (OSError, ValueError, urllib.error.URLError):
++            time.sleep(0.1)
++    raise TimeoutError("server health timeout")
++
++
++def start_server(config_path: Path, port: int, server_log_fd: int) -> subprocess.Popen:
++    command = [sys.executable, "-m", "serve.server", "--engine", "strata",
++               "--config", str(config_path), "--port", str(port)]
++    kwargs = {"cwd": str(TERMINAL_ROOT), "stdout": server_log_fd, "stderr": subprocess.STDOUT}
++    if os.name == "nt":
++        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
++    else:
++        kwargs["start_new_session"] = True
++    return subprocess.Popen(command, **kwargs)
++
++
++def dummy_process_kwargs() -> dict:
++    return {} if os.name == "nt" else {"start_new_session": True}
++
++
++def make_config(exe: Path, model: Path, tokenizer: Path, log_path: Path, route: str,
++                max_context: int, chunk: int, extra_args: list[str], floats: bool, cli_flag: bool = True) -> dict:
++    env = {
++        "STRATA_Q36_ROUTE_SELECTOR": route,
++        "STRATA_Q36_DIVERGENCE_TRACE": "1",
++        "STRATA_Q36_DIVERGENCE_TRACE_FLOATS": "1" if floats else "0",
++        "STRATA_PF_FUSED_I8_PARITY": "1",
++        "STRATA_PF_FUSED_I8_DP4A": "0",
++    }
++    args = ["--model", str(model.resolve()), "--max-context", str(max_context), "--chunk", str(chunk)]
++    if cli_flag:
++        args.append("--trace-divergence")
++    args.extend(extra_args)
++    return {
++        "exe": str(exe.resolve()),
++        "args": args,
++        "cwd": str(exe.resolve().parent),
++        "tokenizer": str(tokenizer.resolve()),
++        "model_name": "q36-divergence-trace",
++        "log": str(log_path.resolve()),
++        "env": env,
++    }
++
++
++def read_new(path: Path, offset: int) -> tuple[bytes, int]:
++    if not path.exists():
++        return b"", offset
++    with path.open("rb") as stream:
++        stream.seek(offset)
++        data = stream.read()
++    return data, offset + len(data)
++
++
++def run_baseline(exe: Path, model: Path, tokenizer: Path, prompt: str, max_tokens: int,
++                 max_context: int, chunk: int, extra_args: list[str], floats: bool,
++                 timeout: float, out_dir: Path, port: int | None = None) -> dict:
++    side_dir = out_dir / "baseline"
++    side_dir.mkdir(parents=True, exist_ok=True)
++    log_path = side_dir / "engine.log"
++    server_log_path = side_dir / "server.log"
++    config_path = side_dir / "config.json"
++    config = make_config(exe, model, tokenizer, log_path, "default", max_context, chunk, extra_args, floats, cli_flag=False)
++    write_json(config_path, config)
++    port = port or free_port()
++    payload = {"model": "q36-divergence-trace", "messages": [{"role": "user", "content": prompt}],
++               "max_tokens": max_tokens, "temperature": 0, "stream": False}
++    result = {"side": "baseline", "port": port, "config": str(config_path), "engine_log": str(log_path),
++              "server_log": str(server_log_path), "request": payload}
++    with server_log_path.open("w", encoding="utf-8", errors="replace") as server_log:
++        process = start_server(config_path, port, server_log.fileno())
++        try:
++            wait_health(port, process, timeout)
++            result["response"] = http_json(f"http://127.0.0.1:{port}/v1/chat/completions", payload, timeout=timeout)
++        except Exception as exc:
++            result["error"] = f"{type(exc).__name__}: {exc}"
++        finally:
++            result["orphans"] = stop_process_tree(process)
++    data = log_path.read_bytes() if log_path.exists() else b""
++    records, tail, errors = decode_records(data)
++    result["records"] = records
++    result["partial_tail"] = tail.decode("utf-8", "replace")
++    result["parse_errors"] = errors
++    result["canonical_errors"] = validate_canonical(records)
++    if not records:
++        result["canonical_errors"].append({"kind": "empty_sequence"})
++    (side_dir / "records.jsonl").write_text("".join(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in records), encoding="utf-8")
++    (side_dir / "partial-tail.txt").write_text(result["partial_tail"], encoding="utf-8")
++    return result
++
++
++def run_candidate(exe: Path, model: Path, tokenizer: Path, prompt: str, max_tokens: int,
++                  max_context: int, chunk: int, extra_args: list[str], floats: bool,
++                  timeout: float, out_dir: Path, baseline_records: list[dict], port: int | None = None) -> dict:
++    side_dir = out_dir / "candidate"
++    side_dir.mkdir(parents=True, exist_ok=True)
++    log_path = side_dir / "engine.log"
++    server_log_path = side_dir / "server.log"
++    config_path = side_dir / "config.json"
++    config = make_config(exe, model, tokenizer, log_path, "fused", max_context, chunk, extra_args, floats)
++    write_json(config_path, config)
++    port = port or free_port()
++    payload = {"model": "q36-divergence-trace", "messages": [{"role": "user", "content": prompt}],
++               "max_tokens": max_tokens, "temperature": 0, "stream": False}
++    comparator = StreamComparator(baseline_records)
++    request_result = {}
++    request_done = threading.Event()
++
++    def request() -> None:
++        try:
++            request_result["response"] = http_json(f"http://127.0.0.1:{port}/v1/chat/completions", payload, timeout=timeout)
++        except Exception as exc:
++            request_result["error"] = f"{type(exc).__name__}: {exc}"
++        finally:
++            request_done.set()
++
++    result = {"side": "candidate", "port": port, "config": str(config_path), "engine_log": str(log_path),
++              "server_log": str(server_log_path), "request": payload}
++    with server_log_path.open("w", encoding="utf-8", errors="replace") as server_log:
++        process = start_server(config_path, port, server_log.fileno())
++        thread = None
++        offset = 0
++        pending = b""
++        parse_errors = []
++        try:
++            wait_health(port, process, timeout)
++            thread = threading.Thread(target=request, name="q36-divergence-request", daemon=True)
++            thread.start()
++            deadline = time.monotonic() + timeout
++            while True:
++                data, offset = read_new(log_path, offset)
++                if data:
++                    pending += data
++                    lines, pending = split_complete_lines(pending)
++                    for raw in lines:
++                        text = raw.decode("utf-8", "replace")
++                        if not text.startswith(JSON_PREFIX):
++                            continue
++                        records, _, errors = decode_records(raw + b"\n")
++                        parse_errors.extend(errors)
++                        for record in records:
++                            comparator.push(record)
++                        if errors and comparator.fatal is None:
++                            comparator.fatal = {"kind": "schema_order_mismatch", "reason": "invalid_json", "errors": errors}
++                if comparator.fatal is not None:
++                    result["early_stop"] = True
++                    break
++                if request_done.is_set():
++                    break
++                if time.monotonic() >= deadline:
++                    result["timeout"] = True
++                    break
++                if process.poll() is not None:
++                    result["unexpected_exit"] = process.returncode
++                    break
++                time.sleep(0.05)
++            if thread is not None and not request_done.is_set():
++                thread.join(timeout=max(0.1, deadline - time.monotonic()))
++        except Exception as exc:
++            result["error"] = f"{type(exc).__name__}: {exc}"
++        finally:
++            result["orphans"] = stop_process_tree(process)
++            data, offset = read_new(log_path, offset if 'offset' in locals() else 0)
++            pending += data
++            lines, pending = split_complete_lines(pending)
++            for raw in lines:
++                text = raw.decode("utf-8", "replace")
++                if not text.startswith(JSON_PREFIX):
++                    continue
++                records, _, errors = decode_records(raw + b"\n")
++                parse_errors.extend(errors)
++                for record in records:
++                    comparator.push(record)
++                if errors and comparator.fatal is None:
++                    comparator.fatal = {"kind": "schema_order_mismatch", "reason": "invalid_json", "errors": errors}
++    result["request_result"] = request_result
++    result["parse_errors"] = parse_errors
++    result["partial_tail"] = pending.decode("utf-8", "replace")
++    result["compare"] = comparator.finish()
++    if result.get("timeout"):
++        result["compare"] = {"verdict": "incomplete", "reason": "timeout", "events": comparator.events}
++    elif result.get("unexpected_exit") is not None and comparator.fatal is None:
++        result["compare"] = {"verdict": "incomplete", "reason": "unexpected_exit", "events": comparator.events}
++    elif result.get("error") and comparator.fatal is None:
++        result["compare"] = {"verdict": "error", "reason": result["error"], "events": comparator.events}
++    elif result["orphans"]:
++        result["compare"] = {"verdict": "error", "reason": "orphan_processes", "orphans": result["orphans"], "events": comparator.events}
++    result["compare"] = apply_partial_tail(result["compare"], result["partial_tail"])
++    (side_dir / "records.jsonl").write_text("".join(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in comparator.candidate), encoding="utf-8")
++    (side_dir / "partial-tail.txt").write_text(result["partial_tail"], encoding="utf-8")
++    if result["compare"].get("mismatch"):
++        write_json(side_dir / "mismatch.json", result["compare"]["mismatch"])
++    return result
++
++
++def self_test() -> int:
++    base = {"schema": 1, "sequence": 0, "layer": 0, "stage": "input", "status": "ok", "reason": "",
++            "p0": 0, "T": 8, "route": 2, "hash": "0000000000000001", "row": 7, "sample_scope": "last64"}
++    candidate = dict(base, route=0)
++    if compare_record(base, candidate) is not None:
++        return 1
++    if compare_record(base, dict(base, hash="0000000000000002"))["kind"] != "numerical_mismatch":
++        return 1
++    if compare_record(base, dict(base, floats=[1.0]))["kind"] != "numerical_mismatch":
++        return 1
++    unavailable = dict(base, status="unavailable", reason="route_not_fused_or_i8", hash=None)
++    unavailable.pop("row", None)
++    unavailable.pop("sample_scope", None)
++    if compare_record(unavailable, dict(unavailable)) is not None:
++        return 1
++    if compare_record(unavailable, base)["kind"] != "availability_difference":
++        return 1
++    sequence = [dict(base, sequence=index, stage=stage) for index, stage in enumerate(CANONICAL_STAGES)]
++    if compare_records(sequence, [])["verdict"] != "incomplete":
++        return 1
++    if compare_records(sequence, sequence + [sequence[-1]])["verdict"] != "schema_order_mismatch":
++        return 1
++    if compare_records(sequence, [sequence[0], sequence[2], sequence[1], *sequence[3:]])["verdict"] != "schema_order_mismatch":
++        return 1
++    data, tail = split_complete_lines(b'{"ok":1}\n{"partial":')
++    if len(data) != 1 or tail != b'{"partial":':
++        return 1
++    sabotaged_candidate = [dict(item, route=0) for item in sequence]
++    sabotaged_candidate[2]["hash"] = "0000000000000002"
++    normal = compare_records(sequence, sabotaged_candidate)
++    sabotaged = compare_records(sequence, sabotaged_candidate, ignore_hash=True)
++    if normal["verdict"] == sabotaged["verdict"]:
++        return 1
++    child_file = Path(__file__).resolve().parent / ".q36-divergence-child-pid"
++    child_file.unlink(missing_ok=True)
++    code = ("import subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
++            "open(sys.argv[1],'w').write(str(p.pid)); time.sleep(60)")
++    process = subprocess.Popen([sys.executable, "-c", code, str(child_file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++                               **dummy_process_kwargs())
++    try:
++        deadline = time.monotonic() + 5
++        child_pid = 0
++        while time.monotonic() < deadline:
++            if child_file.exists():
++                child_pid = int(child_file.read_text(encoding="ascii").strip() or "0")
++                break
++            time.sleep(0.05)
++        if not child_pid:
++            return 1
++        if stop_process_tree(process):
++            return 1
++        if pid_alive(child_pid):
++            return 1
++    finally:
++        try:
++            if process.poll() is None:
++                stop_process_tree(process)
++        finally:
++            if process.poll() is None:
++                process.kill()
++                process.wait(timeout=5)
++            child_file.unlink(missing_ok=True)
++    return 0
++
++
++def main(argv=None) -> int:
++    parser = argparse.ArgumentParser(description="Run one default/fused divergence trace AB pair through serve.server")
++    parser.add_argument("--baseline-exe", type=Path)
++    parser.add_argument("--candidate-exe", type=Path)
++    parser.add_argument("--model", type=Path)
++    parser.add_argument("--tokenizer", type=Path)
++    parser.add_argument("--prompt")
++    parser.add_argument("--out", type=Path)
++    parser.add_argument("--max-tokens", type=int, default=1)
++    parser.add_argument("--max-context", type=int, default=32768)
++    parser.add_argument("--chunk", type=int, default=512)
++    parser.add_argument("--timeout", type=float, default=600.0)
++    parser.add_argument("--floats", action="store_true")
++    parser.add_argument("--engine-arg", action="append", default=[])
++    parser.add_argument("--self-test", action="store_true")
++    args = parser.parse_args(argv)
++    if args.self_test:
++        return self_test()
++    required = [args.baseline_exe, args.candidate_exe, args.model, args.tokenizer, args.prompt, args.out]
++    if any(item is None for item in required):
++        parser.error("--baseline-exe, --candidate-exe, --model, --tokenizer, --prompt and --out are required")
++    out_dir = args.out.resolve()
++    out_dir.mkdir(parents=True, exist_ok=True)
++    prompt_sha = hashlib.sha256(args.prompt.encode("utf-8")).hexdigest()
++    summary = {
++        "prompt_sha256": prompt_sha,
++        "prompt": args.prompt,
++        "model": {"path": str(args.model.resolve()), "sha256": sha256_file(args.model)},
++        "tokenizer": str(args.tokenizer.resolve()),
++        "baseline_exe": {"path": str(args.baseline_exe.resolve()), "sha256": sha256_file(args.baseline_exe)},
++        "candidate_exe": {"path": str(args.candidate_exe.resolve()), "sha256": sha256_file(args.candidate_exe)},
++        "max_tokens": args.max_tokens,
++        "max_context": args.max_context,
++        "chunk": args.chunk,
++        "extra_args": args.engine_arg,
++    }
++    try:
++        baseline = run_baseline(args.baseline_exe, args.model, args.tokenizer, args.prompt, args.max_tokens,
++                                args.max_context, args.chunk, args.engine_arg, args.floats, args.timeout, out_dir)
++        summary["baseline"] = {key: value for key, value in baseline.items() if key != "records"}
++        if baseline_incomplete(baseline):
++            summary["verdict"] = "error"
++            summary["reason"] = "baseline_incomplete"
++            write_json(out_dir / "summary.json", summary)
++            return 2
++        candidate = run_candidate(args.candidate_exe, args.model, args.tokenizer, args.prompt, args.max_tokens,
++                                  args.max_context, args.chunk, args.engine_arg, args.floats, args.timeout, out_dir,
++                                  baseline["records"])
++        summary["candidate"] = {key: value for key, value in candidate.items() if key != "request_result"}
++        summary["verdict"] = candidate["compare"]["verdict"]
++        summary["compare"] = candidate["compare"]
++        if summary["verdict"] != "pass":
++            summary["reason"] = candidate["compare"].get("reason") or candidate["compare"].get("mismatch", {}).get("kind")
++    except Exception as exc:
++        summary["verdict"] = "error"
++        summary["reason"] = f"{type(exc).__name__}: {exc}"
++    write_json(out_dir / "summary.json", summary)
++    print(json.dumps({"verdict": summary["verdict"], "reason": summary.get("reason"), "out": str(out_dir)}, ensure_ascii=False))
++    return 0 if summary["verdict"] == "pass" else 2
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/test_q36_divergence_trace.py b/tools/test_q36_divergence_trace.py
+new file mode 100644
+index 000000000..03d83964d
+--- /dev/null
++++ b/tools/test_q36_divergence_trace.py
+@@ -0,0 +1,217 @@
++from __future__ import annotations
++
++import importlib.util
++import subprocess
++import sys
++import time
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest import mock
++
++ROOT = Path(__file__).resolve().parents[1]
++SPEC = importlib.util.spec_from_file_location("q36_divergence_trace", ROOT / "tools" / "q36_divergence_trace.py")
++trace = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(trace)
++
++
++def record(sequence=0, stage="input", **changes):
++    value = {
++        "schema": 1,
++        "sequence": sequence,
++        "layer": 0,
++        "stage": stage,
++        "status": "ok",
++        "reason": "",
++        "p0": 0,
++        "T": 8,
++        "route": 2,
++        "hash": "0000000000000001",
++        "row": 7,
++        "sample_scope": "last64",
++    }
++    value.update(changes)
++    return value
++
++
++def canonical(route=2):
++    return [record(index, stage, route=route) for index, stage in enumerate(trace.CANONICAL_STAGES)]
++
++
++class ComparatorTests(unittest.TestCase):
++    def test_parity_ignores_route_metadata(self):
++        self.assertEqual(trace.compare_records(canonical(2), canonical(0))["verdict"], "pass")
++
++    def test_parity_ignores_layout_metadata(self):
++        baseline = canonical(2)
++        candidate = canonical(0)
++        for record in baseline:
++            record["layout"] = "i8"
++        for record in candidate:
++            record["layout"] = "fused"
++        self.assertEqual(trace.compare_records(baseline, candidate)["verdict"], "pass")
++
++    def test_hash_mismatch_is_fatal(self):
++        candidate = canonical(0)
++        candidate[2]["hash"] = "0000000000000002"
++        self.assertEqual(trace.compare_records(canonical(2), candidate)["verdict"], "numerical_mismatch")
++
++    def test_float_mismatch_is_fatal(self):
++        baseline = canonical(2)
++        candidate = canonical(0)
++        baseline[0]["floats"] = [1.0, 2.0]
++        candidate[0]["floats"] = [1.0, 3.0]
++        self.assertEqual(trace.compare_records(baseline, candidate)["verdict"], "numerical_mismatch")
++
++    def test_unavailable_transition_is_diagnostic(self):
++        available = record()
++        unavailable = record(status="unavailable", reason="route_not_fused_or_i8", hash=None)
++        unavailable.pop("row")
++        unavailable.pop("sample_scope")
++        self.assertEqual(trace.compare_record(unavailable, available)["kind"], "availability_difference")
++        self.assertEqual(trace.compare_record(available, unavailable)["kind"], "availability_difference")
++        self.assertIsNone(trace.compare_record(unavailable, dict(unavailable)))
++
++    def test_missing_extra_and_out_of_order(self):
++        baseline = canonical(2)
++        self.assertEqual(trace.compare_records(baseline, baseline[:-1])["verdict"], "incomplete")
++        self.assertEqual(trace.compare_records(baseline, baseline + [baseline[-1]])["verdict"], "schema_order_mismatch")
++        swapped = list(baseline)
++        swapped[1], swapped[2] = swapped[2], swapped[1]
++        self.assertEqual(trace.compare_records(baseline, swapped)["verdict"], "schema_order_mismatch")
++
++    def test_partial_line_is_not_a_record(self):
++        complete = (trace.JSON_PREFIX + '{"schema":1}\n').encode()
++        data = complete + (trace.JSON_PREFIX + '{"schema":').encode()
++        records, tail, errors = trace.decode_records(data)
++        self.assertEqual(len(records), 1)
++        self.assertTrue(tail)
++        self.assertEqual(errors, [])
++
++    def test_partial_tail_blocks_pass(self):
++        self.assertTrue(trace.baseline_incomplete({"partial_tail": '{"schema":'}))
++        self.assertEqual(trace.apply_partial_tail({"verdict": "pass"}, '{"schema":')["verdict"], "incomplete")
++        self.assertEqual(trace.apply_partial_tail({"verdict": "pass"}, "")["verdict"], "pass")
++
++    def test_clean_exit_without_canonical_sequence_is_incomplete(self):
++        self.assertEqual(trace.compare_records(canonical(2), [record()])["verdict"], "incomplete")
++
++    def test_sabotage_control(self):
++        baseline = canonical(2)
++        candidate = canonical(0)
++        candidate[0]["hash"] = "0000000000000002"
++        normal = trace.compare_records(baseline, candidate)
++        sabotaged = trace.compare_records(baseline, candidate, ignore_hash=True)
++        self.assertEqual(normal["verdict"], "numerical_mismatch")
++        self.assertEqual(sabotaged["verdict"], "pass")
++        self.assertNotEqual(normal["verdict"], sabotaged["verdict"])
++
++
++class ProcessTests(unittest.TestCase):
++    def test_early_stop_kills_dummy_tree_without_orphan(self):
++        child_file = ROOT / "tools" / ".q36-divergence-test-child.pid"
++        child_file.unlink(missing_ok=True)
++        code = ("import subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
++                "open(sys.argv[1],'w').write(str(p.pid)); time.sleep(60)")
++        process = subprocess.Popen([sys.executable, "-c", code, str(child_file)],
++                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++                                   **trace.dummy_process_kwargs())
++        try:
++            deadline = time.monotonic() + 5
++            child_pid = 0
++            while time.monotonic() < deadline:
++                if child_file.exists():
++                    child_pid = int(child_file.read_text(encoding="ascii").strip() or "0")
++                    break
++                time.sleep(0.05)
++            self.assertGreater(child_pid, 0)
++            self.assertEqual(trace.stop_process_tree(process), [])
++            self.assertFalse(trace.pid_alive(child_pid))
++        finally:
++            try:
++                if process.poll() is None:
++                    trace.stop_process_tree(process)
++            finally:
++                if process.poll() is None:
++                    process.kill()
++                    process.wait(timeout=5)
++                child_file.unlink(missing_ok=True)
++
++    def test_self_test(self):
++        self.assertEqual(trace.self_test(), 0)
++
++    def test_descendant_malformed_output_fails_closed(self):
++        with mock.patch.object(trace.os, "name", "nt"), mock.patch.object(
++            trace, "run_process_inventory", return_value="warning\n"
++        ):
++            with self.assertRaises(RuntimeError):
++                trace.descendant_pids(123)
++
++    def test_descendant_missing_root_fails_closed(self):
++        with mock.patch.object(trace.os, "name", "nt"), mock.patch.object(
++            trace, "run_process_inventory", return_value="456 123\n"
++        ):
++            with self.assertRaises(RuntimeError):
++                trace.descendant_pids(999)
++
++    def test_posix_dummy_uses_new_session(self):
++        with mock.patch.object(trace.os, "name", "posix"):
++            self.assertEqual(trace.dummy_process_kwargs(), {"start_new_session": True})
++
++    def test_posix_nonleader_does_not_kill_group(self):
++        process = SimpleNamespace(pid=123, poll=lambda: None, terminate=mock.Mock(), wait=mock.Mock())
++        with mock.patch.object(trace.os, "name", "posix"), mock.patch.object(
++            trace, "descendant_pids", return_value=[456]
++        ), mock.patch.object(trace.os, "getpgid", return_value=999, create=True), mock.patch.object(
++            trace.os, "killpg", create=True
++        ) as killpg, mock.patch.object(trace.os, "kill"), mock.patch.object(trace, "pid_alive", return_value=False):
++            self.assertEqual(trace.stop_process_tree(process), [])
++            killpg.assert_not_called()
++            process.terminate.assert_called_once()
++
++    def test_config_uses_trace_and_expected_routes(self):
++        baseline = trace.make_config(ROOT / "a.exe", ROOT / "m.gguf", ROOT / "tok", ROOT / "base.log",
++                                     "default", 4096, 512, [], False, cli_flag=False)
++        candidate = trace.make_config(ROOT / "b.exe", ROOT / "m.gguf", ROOT / "tok", ROOT / "cand.log",
++                                      "fused", 4096, 512, [], True)
++        self.assertEqual(baseline["env"]["STRATA_Q36_ROUTE_SELECTOR"], "default")
++        self.assertEqual(candidate["env"]["STRATA_Q36_ROUTE_SELECTOR"], "fused")
++        self.assertNotIn("--trace-divergence", baseline["args"])
++        self.assertIn("--trace-divergence", candidate["args"])
++        self.assertEqual(baseline["env"]["STRATA_Q36_DIVERGENCE_TRACE"], "1")
++        self.assertEqual(baseline["env"]["STRATA_PF_FUSED_I8_PARITY"], "1")
++        self.assertEqual(candidate["env"]["STRATA_PF_FUSED_I8_PARITY"], "1")
++        self.assertEqual(baseline["env"]["STRATA_PF_FUSED_I8_DP4A"], "0")
++        self.assertEqual(candidate["env"]["STRATA_PF_FUSED_I8_DP4A"], "0")
++
++    def test_tasklist_none_stdout_fails_closed(self):
++        with mock.patch.object(trace.os, "name", "nt"), mock.patch.object(
++            trace.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=None)
++        ):
++            with self.assertRaises(RuntimeError):
++                trace.pid_alive(123)
++
++    def test_tasklist_empty_stdout_fails_closed(self):
++        with mock.patch.object(trace.os, "name", "nt"), mock.patch.object(
++            trace.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")
++        ):
++            with self.assertRaises(RuntimeError):
++                trace.pid_alive(123)
++
++    def test_tasklist_nonzero_returncode_fails_closed(self):
++        with mock.patch.object(trace.os, "name", "nt"), mock.patch.object(
++            trace.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="")
++        ):
++            with self.assertRaises(RuntimeError):
++                trace.pid_alive(123)
++
++    def test_descendant_inventory_decode_error_fails_closed(self):
++        with mock.patch.object(trace.os, "name", "nt"), mock.patch.object(
++            trace.subprocess, "run", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")
++        ):
++            with self.assertRaises(RuntimeError):
++                trace.descendant_pids(123)
++
++
++if __name__ == "__main__":
++    unittest.main()

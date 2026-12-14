@@ -1,0 +1,21 @@
+{
+  "taskId": "IMG-VIGGLE4",
+  "title": "Алгоритм 4-шагового прогона",
+  "nodes": [
+    {"id": "start", "label": "strata-image --steps 4", "shape": "start"},
+    {"id": "sig", "label": "sigmas: --sigmas или uniform 1-i/N (FlowMatch)", "shape": "process"},
+    {"id": "open", "label": "открыть Viggle GGUF (297/265), TE4, VAE", "shape": "process"},
+    {"id": "loop", "label": "4 итерации qi21_dit_step + euler", "shape": "process"},
+    {"id": "dec", "label": "VAE decode + PNG", "shape": "process"},
+    {"id": "gate", "label": "PASS и время шагов ~2x меньше", "shape": "decision"},
+    {"id": "finish", "label": "report steps/sigmas mode", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "sig"},
+    {"from": "sig", "to": "open"},
+    {"from": "open", "to": "loop"},
+    {"from": "loop", "to": "dec"},
+    {"from": "dec", "to": "gate"},
+    {"from": "gate", "to": "finish", "label": "да"}
+  ]
+}

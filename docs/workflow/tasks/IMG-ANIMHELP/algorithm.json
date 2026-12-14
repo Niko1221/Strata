@@ -1,0 +1,17 @@
+{
+ "taskId": "IMG-ANIMHELP",
+ "steps": [
+  {
+   "n": 1,
+   "do": "static help block with data-i18n keys"
+  },
+  {
+   "n": 2,
+   "do": "write 9 keys into 9 catalogs; regenerate en.json"
+  },
+  {
+   "n": 3,
+   "do": "check tools/web_i18n.py and unittest"
+  }
+ ]
+}

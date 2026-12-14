@@ -1,0 +1,17 @@
+{
+ "taskId": "IMG-WARM",
+ "steps": [
+  {
+   "n": 1,
+   "do": "--warm: read TE/DIT/VAE in 8 MiB chunks, print totals, exit 0"
+  },
+  {
+   "n": 2,
+   "do": "fork_setup images_on -> Popen detached strata-image --warm"
+  },
+  {
+   "n": 3,
+   "do": "check: bytes=files, warm 27.3 s, next run warm"
+  }
+ ]
+}

@@ -1,0 +1,19 @@
+{
+ "taskId": "U6-q36-conv-cache",
+ "title": "Кэш префикса q36: снимок KV/hist/ssm в RAM",
+ "nodes": [
+  {"id": "start", "label": "Старт: q36 агент 189 с, 0 reused", "shape": "start"},
+  {"id": "fact", "label": "Проверка: опций кэша нет в движке", "shape": "decision"},
+  {"id": "snap", "label": "Снимок состояния запроса в pinned RAM", "shape": "process"},
+  {"id": "hit", "label": "Поиск общего префикса и загрузка", "shape": "process"},
+  {"id": "gate", "label": "reused>0 и сценарий ≤100 с?", "shape": "decision"},
+  {"id": "end", "label": "FAST/FULL, N-ревью", "shape": "end"}
+ ],
+ "edges": [
+  {"from": "start", "to": "fact"},
+  {"from": "fact", "to": "snap", "label": "функции нет"},
+  {"from": "snap", "to": "hit"},
+  {"from": "hit", "to": "gate"},
+  {"from": "gate", "to": "end", "label": "да"}
+ ]
+}

@@ -1,0 +1,137 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index d310eb507..7fd188ca0 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -252,6 +252,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
+     vision_log_tail,
+     vision_start_error,
+ )
++from serve.server_parts.draft_conf_learn import chosen_conf as _df2_chosen_conf  # K2: "draft_conf": "auto"
+ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file split)
+     BadBody,
+     CARD_PENALTIES,
+@@ -4019,7 +4020,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) ->
+     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
+     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+     if qwen4_kind.is_strata_build(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):        # a .strata build runs on the standalone strata-q4-lite: its own, short flag list (an unknown flag is exit 2)
+-        return qwen4_kind.strata_engine_args(cfg, exe, announce=announce)
++        return draft_conf_learn_args(cfg, qwen4_kind.strata_engine_args(cfg, exe, announce=announce))   # K2
+     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
+         return qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce), exe, announce=announce)
+     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
+@@ -4124,6 +4125,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) ->
+             print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
+     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+     args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
++    args = draft_conf_learn_args(cfg, args)   # K2: "draft_conf": "auto"
+     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+ 
+ 
+@@ -4161,6 +4163,27 @@ def conversation_cache_budget_args(args: list[str], exe: str | None, announce: b
+ DRAFT_COSTS_DEFAULT = draft_costs_default()    # "draft_costs": true / false in a config overrides it
+ 
+ 
++def draft_conf_learn_args(cfg: dict, args: list[str]) -> list[str]:
++    """K2 (opt-in "draft_conf": "auto"): the DFlash2 confidence from the measured accept (server_parts/draft_conf_learn.py)."""
++    conf = _df2_chosen_conf(cfg)
++    if conf is None:
++        return args
++    out: list[str] = []
++    i, done = 0, False
++    while i < len(args):
++        if args[i] == "--draft-conf" and i + 1 < len(args):
++            out += ["--draft-conf", str(conf)]
++            i += 2
++            done = True
++            continue
++        out.append(args[i])
++        i += 1
++    if not done:
++        out += ["--draft-conf", str(conf)]
++    print("[strata] K2: draft confidence from the measured accept: %s" % conf, flush=True)
++    return out
++
++
+ def draft_costs_args(cfg: dict, args: list[str], exe: str | None = None) -> list[str]:
+     """Repeatable output: the engine (0.1.60+ with --draft-costs) fixes its draft window costs to a table it learned once on this computer, so
+     the same request gives the same answer on every start; until the table exists it learns it in the background with today's policy.
+diff --git a/terminal/serve/server_parts/draft_conf_learn.py b/terminal/serve/server_parts/draft_conf_learn.py
+new file mode 100644
+index 000000000..160f985df
+--- /dev/null
++++ b/terminal/serve/server_parts/draft_conf_learn.py
+@@ -0,0 +1,74 @@
++"""server_parts/draft_conf_learn.py - K2: the DFlash2 confidence from measured accept (opt-in "draft_conf": "auto").
++
++The server records the accept of every DFlash2 run (engine line "drafts accepted X of Y") in a small JSON beside the
++run configs; at the next start with `"draft_conf": "auto"` the confidence is chosen from the rolling accept:
++
++  accept >= 70 %  -> 0.35 (a wide window pays: the drafts land)
++  50..70 %        -> 0.5
++  < 50 %          -> 0.8 (a narrow window: the drafts mostly miss)
++
++Only the start-time choice changes; a hand-written --draft-conf or "draft_conf": <number> stays the person's own.
++Nothing here changes the engine: the same flags are written, with the learned number.
++"""
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++
++SETS = ("dflash2",)
++DEFAULT_STATS = "draft-accept.json"
++
++
++def stats_path(cfg: dict) -> Path:
++    raw = cfg.get("draft_accept_stats") or DEFAULT_STATS
++    p = Path(raw)
++    if p.is_absolute():
++        return p
++    return Path(cfg.get("cwd") or ".") / p
++
++
++def rolling_accept(cfg: dict) -> float | None:
++    """The mean accept of the last runs (0..1), or None when nothing was measured yet."""
++    try:
++        data = json.loads(stats_path(cfg).read_text(encoding="utf-8"))
++        vals = [float(x) for x in data.get("accept", []) if isinstance(x, (int, float))]
++    except (OSError, ValueError, TypeError):
++        return None
++    vals = vals[-8:]
++    return sum(vals) / len(vals) if vals else None
++
++
++def conf_for(accept: float | None) -> float | None:
++    if accept is None:
++        return None
++    if accept >= 0.70:
++        return 0.35
++    if accept >= 0.50:
++        return 0.5
++    return 0.8
++
++
++def chosen_conf(cfg: dict) -> float | None:
++    """The learned confidence for this start, or None (not asked / nothing measured)."""
++    if str(cfg.get("draft_conf", "")).lower() != "auto":
++        return None
++    return conf_for(rolling_accept(cfg))
++
++
++def record_accept(cfg: dict, accepted: int, tried: int) -> None:
++    """Append one run's accept (called by the server when a DFlash2 request finishes)."""
++    if tried <= 0:
++        return
++    p = stats_path(cfg)
++    try:
++        data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
++    except (OSError, ValueError):
++        data = {}
++    vals = [float(x) for x in data.get("accept", []) if isinstance(x, (int, float))]
++    vals.append(round(accepted / tried, 4))
++    data["accept"] = vals[-32:]
++    try:
++        p.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
++    except OSError:
++        pass

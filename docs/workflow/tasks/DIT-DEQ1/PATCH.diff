@@ -1,0 +1,302 @@
+diff --git a/engine/include/strata/image/qi21_dit_stream.hpp b/engine/include/strata/image/qi21_dit_stream.hpp
+index e8f8647f1..756a592b6 100644
+--- a/engine/include/strata/image/qi21_dit_stream.hpp
++++ b/engine/include/strata/image/qi21_dit_stream.hpp
+@@ -6,9 +6,10 @@
+ //
+ // resident mode (cards with room): every weight in one device buffer, as before.
+ // streamed mode (8 GiB cards): the non-block weights stay resident (small: img_in, txt_in, the time embedder, the
+-// modulation and the head); the per-block weights live in `slots` slot buffers, each the largest block, refilled by
+-// issue() one block ahead of the compute.  Streamed keeps (slots x slot_bytes + resident) on the device instead of the
+-// whole file.
++// modulation and the head); the per-block weights live in `slots` f16 slot buffers, each the largest block, refilled
++// by issue() one block ahead of the compute: the raw bytes go through one staging buffer and are decoded to f16 once
++// per slot load (te_dequant_f16), so a step's GEMMs read f16 directly.  Streamed keeps
++// (staging + slots x slot_bytes16 + resident) on the device instead of the whole file.
+ #pragma once
+ 
+ #include <cstddef>
+@@ -23,7 +24,10 @@ namespace strata::image {
+ struct DitStreamItem {
+     const void* src = nullptr;
+     size_t bytes = 0;
+-    size_t off = 0;
++    size_t off = 0;             // absolute, in the plan's raw layout
++    uint32_t type = 0;          // the GGUF block type (te_dequant.hpp): decoded to f16 once per slot load
++    int64_t K = 0, N = 0;       // the tensor's shape: K values per row, N rows
++    size_t f16_off = 0;         // where its f16 copy goes inside the slot
+ };
+ 
+ struct DitStreamer;
+@@ -35,7 +39,8 @@ struct DitStreamer;
+ // keeps the non-block weights there).
+ DitStreamer* dit_streamer_open(const std::vector<std::vector<DitStreamItem>>& blocks,
+                                const std::vector<DitStreamItem>& resident, size_t resident_bytes, size_t slot_bytes,
+-                               int device, void* compute_stream, const char* mode, double budget_gib, std::string* err);
++                               size_t slot_bytes16, int device, void* compute_stream, const char* mode,
++                               double budget_gib, std::string* err);
+ 
+ bool dit_streamer_streamed(const DitStreamer* s);
+ size_t dit_streamer_slots(const DitStreamer* s);
+diff --git a/engine/src/image/dit/qi21_dit.cu b/engine/src/image/dit/qi21_dit.cu
+index 990f33d3b..82d7867a4 100644
+--- a/engine/src/image/dit/qi21_dit.cu
++++ b/engine/src/image/dit/qi21_dit.cu
+@@ -66,6 +66,7 @@ struct W2 {                     // a 2-D weight on the device: rows of K values,
+     size_t off = 0;
+     int64_t K = 0, N = 0;
+     int block = -1;             // the transformer block it belongs to; -1: a non-block weight (streamed: resident)
++    size_t soff = 0;            // streamed: its f16 offset inside the block's slot
+ };
+ 
+ struct Block {
+@@ -319,10 +320,8 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags
+         auto reg = [&](W2& w) { by_off[w.off] = &w; };
+         for (Block& B : d->blocks) {
+             reg(B.qkv);
+-            if (!B.fused) {
+-                reg(B.k);
+-                reg(B.v);
+-            }
++            reg(B.k);                              // in the plan in both layouts (fused qkv is q|k|v rows)
++            reg(B.v);
+             reg(B.out);
+             if (B.mlp_fused) reg(B.gate_up);
+             else {
+@@ -334,22 +333,32 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags
+         for (W2* w : {&d->img_in, &d->txt_in1, &d->txt_in2, &d->lin1, &d->lin2, &d->modw, &d->norm_out, &d->proj_out})
+             reg(*w);
+         std::vector<std::vector<DitStreamItem>> bitems((size_t) d->n_layer);
+-        size_t slot_bytes = 0;
++        size_t slot_bytes = 0, slot_bytes16 = 0;
+         for (int i = 0; i < d->n_layer; ++i) {
+-            size_t base = SIZE_MAX, end = 0;
++            size_t base = SIZE_MAX, end = 0, f16pos = 0;
+             for (size_t k = d->plan_begin[(size_t) i]; k < d->plan_end[(size_t) i]; ++k) {
+                 const auto& [t, o] = plan[k];
+                 base = std::min(base, o);
+                 end = std::max(end, o + te_row_bytes(t->type, (int64_t) t->shape[0]) * (size_t) t->shape[1]);
+             }
+             if (base == SIZE_MAX) return "qi21_dit: a block has no weights";
++            const Block& Blk = d->blocks[(size_t) i];
+             for (size_t k = d->plan_begin[(size_t) i]; k < d->plan_end[(size_t) i]; ++k) {
+                 const auto& [t, o] = plan[k];
++                auto it = by_off.find(o);
++                if (it == by_off.end()) return "qi21_dit: an off-plan block weight";
++                const int64_t K = (int64_t) t->shape[0], N = (int64_t) t->shape[1];
++                // a fused q|k|v is one weight in the slot too: no padding between its three tensors
++                const bool packed = Blk.fused && (k == d->plan_begin[(size_t) i] + 1 || k == d->plan_begin[(size_t) i] + 2);
++                if (k != d->plan_begin[(size_t) i] && !packed) f16pos = (f16pos + 255) / 256 * 256;
++                it->second->soff = f16pos;              // the f16 copy's place in the slot
+                 bitems[(size_t) i].push_back({d->file->tensor_data(*t),
+                                               te_row_bytes(t->type, (int64_t) t->shape[0]) * (size_t) t->shape[1],
+-                                              o});   // absolute (the streamer subtracts the block's base)
++                                              o, t->type, K, N, f16pos});   // o absolute: the streamer subtracts base
++                f16pos += (size_t) K * (size_t) N * sizeof(uint16_t);
+             }
+             slot_bytes = std::max(slot_bytes, end - base);
++            slot_bytes16 = std::max(slot_bytes16, f16pos);
+         }
+         std::vector<DitStreamItem> ritems;
+         size_t rbytes = 0;
+@@ -367,7 +376,8 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags
+                            : (flags & QI21_DIT_RESIDENT) ? "resident" : std::getenv("QI21_DIT_MODE");
+         double budget = 0;
+         if (const char* b = std::getenv("QI21_DIT_VRAM_GIB")) budget = std::atof(b);
+-        d->streamer = dit_streamer_open(bitems, ritems, rbytes, slot_bytes, d->device, d->stream, mode, budget, &err);
++        d->streamer = dit_streamer_open(bitems, ritems, rbytes, slot_bytes, slot_bytes16, d->device, d->stream, mode,
++                                        budget, &err);
+         if (d->streamer)
+             d->weight_bytes = rbytes + dit_streamer_slot_bytes_total(d->streamer);
+     }
+@@ -436,13 +446,23 @@ const uint8_t* wp(Qi21Dit* d, const W2& w) {
+     return dit_streamer_block(d->streamer, w.block) + (w.off - dit_streamer_block_base(d->streamer, w.block));
+ }
+ 
++// streamed blocks keep f16 in their slots (decoded once per load): the GEMM reads them without decoding
++bool slot_f16(const Qi21Dit* d, const W2& w) {
++    return d->streamer && w.block >= 0 && dit_streamer_streamed(d->streamer);
++}
++
+ // y[n][N] (stride ldy) = x[n][K] (stride ldx) . W^T
+ std::string mm(Qi21Dit* d, const W2& w, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy) {
++    if (slot_f16(d, w))
++        return dit_gemm(d->stream, TE_F16, dit_streamer_block(d->streamer, w.block) + w.soff, w.K, w.N, x, ldx, n, y, ldy);
+     return dit_gemm(d->stream, w.type, wp(d, w), w.K, w.N, x, ldx, n, y, ldy);
+ }
+ 
+ // the same with f16 rows (row stride ldx elements) written by the kernel before the GEMM
+ std::string mm16(Qi21Dit* d, const W2& w, const uint16_t* x16, int64_t ldx, int64_t n, float* y, int64_t ldy) {
++    if (slot_f16(d, w))
++        return dit_gemm_x16(d->stream, TE_F16, dit_streamer_block(d->streamer, w.block) + w.soff, w.K, w.N, x16, ldx, n,
++                            y, ldy);
+     return dit_gemm_x16(d->stream, w.type, wp(d, w), w.K, w.N, x16, ldx, n, y, ldy);
+ }
+ 
+@@ -476,7 +496,8 @@ std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int
+         const Block& B = d->blocks[i];
+         const float *qs = d->gu, *ks = d->gu + C, *vs = d->gu + 2 * C;
+         int64_t ld = 3 * C;
+-        if (B.fused) {
++        const bool fused = B.fused;
++        if (fused) {
+             DIT_TRY(mm16(d, B.qkv, d->h16, C, n, d->gu, 3 * C));
+         } else {
+             W2 q = B.qkv;
+diff --git a/engine/src/image/dit/qi21_dit_stream.cu b/engine/src/image/dit/qi21_dit_stream.cu
+index 027b77e3a..8daf05c6e 100644
+--- a/engine/src/image/dit/qi21_dit_stream.cu
++++ b/engine/src/image/dit/qi21_dit_stream.cu
+@@ -36,7 +36,9 @@ constexpr double RESIDENT_MIN_GIB = 14.0;   // cards with at least this much TOT
+ struct DitStreamer {
+     bool streamed = false;
+     int slots = 0;
+-    size_t slot_bytes = 0, resident_bytes = 0, res_bytes = 0;   // res_bytes: the non-block (compact) part
++    size_t slot_bytes = 0, slot_bytes16 = 0, resident_bytes = 0, res_bytes = 0;   // res_bytes: the non-block part
++    uint8_t* d_raw = nullptr;                                    // per-slot raw blocks, the f16 decode's source
++    cudaStream_t deq = nullptr;                                  // the decode stream (between copy and compute)
+     std::vector<std::vector<DitStreamItem>> blocks;
+     std::vector<DitStreamItem> resident;
+     std::vector<size_t> block_base;
+@@ -46,6 +48,7 @@ struct DitStreamer {
+     uint8_t* d_slots = nullptr;
+     uint8_t* pinned[2] = {nullptr, nullptr};
+     cudaEvent_t pin_ev[2] = {nullptr, nullptr}, up_ev[4] = {nullptr, nullptr, nullptr, nullptr},
++                raw_ev[4] = {nullptr, nullptr, nullptr, nullptr},
+                 done_ev[4] = {nullptr, nullptr, nullptr, nullptr};
+     int pin_next = 0;
+     size_t blocks_copied = 0, bytes_copied = 0;
+@@ -79,8 +82,8 @@ std::string upload(DitStreamer* s, uint8_t* dst, const uint8_t* src, size_t n) {
+ 
+ DitStreamer* dit_streamer_open(const std::vector<std::vector<DitStreamItem>>& blocks,
+                                const std::vector<DitStreamItem>& resident, size_t resident_bytes, size_t slot_bytes,
+-                               int device, void* compute_stream, const char* mode, double budget_gib,
+-                               std::string* err) {
++                               size_t slot_bytes16, int device, void* compute_stream, const char* mode,
++                               double budget_gib, std::string* err) {
+     auto* s = new DitStreamer();
+     s->blocks = blocks;
+     s->resident = resident;
+@@ -94,14 +97,16 @@ DitStreamer* dit_streamer_open(const std::vector<std::vector<DitStreamItem>>& bl
+     else if (m == "resident") s->streamed = false;
+     else s->streamed = total_b / 1073741824.0 < RESIDENT_MIN_GIB;   // never free memory, as the encoder decides it
+     s->slot_bytes = slot_bytes;
++    s->slot_bytes16 = slot_bytes16;
+     s->res_bytes = (resident_bytes + 255) / 256 * 256;
+     // resident mode lays the blocks out compactly after the non-block weights (the plan's own offsets include padding)
+     s->resident_bytes = s->streamed ? s->res_bytes : s->res_bytes + (size_t) blocks.size() * slot_bytes;
+     if (s->streamed) {
+-        // the most slots the budget allows (the budget is the streamed buffers' own, not the whole card)
++        // the most f16 slots the budget allows (the budget is the streamed buffers' own, not the whole card);
++        // 3 at least when it fits: issue(i+2) must not hit the slot compute is still reading
+         const double budget = budget_gib > 0 ? budget_gib * 1073741824.0 : 6.0 * 1073741824.0;
+-        const size_t room = budget > (double) resident_bytes ? (size_t) (budget - (double) resident_bytes) : 0;
+-        int n = slot_bytes ? (int) (room / slot_bytes) : 0;
++        const double room = budget > (double) (resident_bytes + slot_bytes) ? budget - (double) (resident_bytes + slot_bytes) : 0.0;
++        int n = slot_bytes16 ? (int) (room / (double) slot_bytes16) : 0;
+         n = std::max(2, std::min(4, n));
+         s->slots = n;
+     }
+@@ -123,12 +128,19 @@ DitStreamer* dit_streamer_open(const std::vector<std::vector<DitStreamItem>>& bl
+     }
+     for (int b = 0; b < 4; ++b) {
+         if (cudaEventCreateWithFlags(&s->up_ev[b], cudaEventDisableTiming) != cudaSuccess ||
++            cudaEventCreateWithFlags(&s->raw_ev[b], cudaEventDisableTiming) != cudaSuccess ||
+             cudaEventCreateWithFlags(&s->done_ev[b], cudaEventDisableTiming) != cudaSuccess)
+             return fail("qi21_dit_stream: event");
+     }
++    if (s->streamed) {
++        if (cudaStreamCreateWithFlags(&s->deq, cudaStreamNonBlocking) != cudaSuccess)
++            return fail("qi21_dit_stream: cudaStreamCreate(deq)");
++    }
+     if (cudaMalloc((void**) &s->d_res, s->resident_bytes) != cudaSuccess) return fail("qi21_dit_stream: cudaMalloc(resident)");
+-    if (s->streamed && cudaMalloc((void**) &s->d_slots, (size_t) s->slots * s->slot_bytes) != cudaSuccess)
++    if (s->streamed && cudaMalloc((void**) &s->d_slots, (size_t) s->slots * s->slot_bytes16) != cudaSuccess)
+         return fail("qi21_dit_stream: cudaMalloc(slots)");
++    if (s->streamed && cudaMalloc((void**) &s->d_raw, (size_t) s->slots * s->slot_bytes) != cudaSuccess)
++        return fail("qi21_dit_stream: cudaMalloc(raw slots)");
+     // each block's first tensor offset (absolute); a block's copy lands at (offset - base) in its slot
+     s->block_base.assign(s->blocks.size(), 0);
+     for (size_t i = 0; i < s->blocks.size(); ++i) {
+@@ -157,7 +169,7 @@ DitStreamer* dit_streamer_open(const std::vector<std::vector<DitStreamItem>>& bl
+ bool dit_streamer_streamed(const DitStreamer* s) { return s && s->streamed; }
+ size_t dit_streamer_slots(const DitStreamer* s) { return s ? (size_t) s->slots : 0; }
+ size_t dit_streamer_slot_bytes_total(const DitStreamer* s) {
+-    return s && s->streamed ? (size_t) s->slots * s->slot_bytes : 0;
++    return s && s->streamed ? (size_t) s->slots * (s->slot_bytes16 + s->slot_bytes) : 0;
+ }
+ uint8_t* dit_streamer_resident(DitStreamer* s) { return s ? s->d_res : nullptr; }
+ size_t dit_streamer_block_base(const DitStreamer* s, int block) {
+@@ -167,25 +179,50 @@ size_t dit_streamer_block_base(const DitStreamer* s, int block) {
+ uint8_t* dit_streamer_block(DitStreamer* s, int block) {
+     if (!s || block < 0 || block >= (int) s->blocks.size()) return nullptr;
+     if (!s->streamed) return s->d_res + s->res_bytes + (size_t) block * s->slot_bytes;
+-    return s->d_slots + (size_t) (block % s->slots) * s->slot_bytes;
++    return s->d_slots + (size_t) (block % s->slots) * s->slot_bytes16;
+ }
+ 
+ void dit_streamer_issue(DitStreamer* s, int block) {
+     if (!s || !s->streamed || block < 0 || block >= (int) s->blocks.size()) return;
+     const int slot = block % s->slots;
++    const size_t base = s->block_base[(size_t) block];
+     cudaStreamWaitEvent(s->copy, s->done_ev[slot], 0);
+-    uint8_t* dst = s->d_slots + (size_t) slot * s->slot_bytes;
++    // the raw block into this slot's raw buffer (copy), then the decode stream turns it into the f16 slot
++    uint8_t* raw = s->d_raw + (size_t) slot * s->slot_bytes;
+     for (const auto& it : s->blocks[(size_t) block]) {
+-        const std::string e = upload(s, dst + (it.off - s->block_base[(size_t) block]),
+-                                     static_cast<const uint8_t*>(it.src), it.bytes);
++        const std::string e = upload(s, raw + (it.off - base), static_cast<const uint8_t*>(it.src), it.bytes);
+         if (!e.empty()) {
+             std::fprintf(stderr, "%s\n", e.c_str());
+-            continue;                              // the compute stream then hits the broken slot
++            cudaEventRecord(s->raw_ev[slot], s->copy);
++            cudaStreamWaitEvent(s->deq, s->raw_ev[slot], 0);
++            cudaEventRecord(s->up_ev[slot], s->deq);
++            return;                                // the compute stream then hits the broken slot
+         }
+         ++s->blocks_copied;
+         s->bytes_copied += it.bytes;
+     }
+-    cudaEventRecord(s->up_ev[slot], s->copy);
++    cudaEventRecord(s->raw_ev[slot], s->copy);
++    cudaStreamWaitEvent(s->deq, s->raw_ev[slot], 0);   // the decode follows this slot's copy
++    uint8_t* dst = s->d_slots + (size_t) slot * s->slot_bytes16;
++    for (const auto& it : s->blocks[(size_t) block]) {
++        if (it.type == TE_F16) {                   // already f16 in the file: copy, do not decode
++            if (cudaMemcpyAsync(dst + it.f16_off, raw + (it.off - base), it.bytes, cudaMemcpyDeviceToDevice,
++                                s->deq) != cudaSuccess) {
++                std::fprintf(stderr, "qi21_dit_stream: the f16 slot copy failed\n");
++                cudaEventRecord(s->up_ev[slot], s->deq);
++                return;
++            }
++        } else {
++            const std::string e = te_dequant_f16(it.type, raw + (it.off - base), it.K, it.N,
++                                                 reinterpret_cast<uint16_t*>(dst + it.f16_off), s->deq);
++            if (!e.empty()) {
++                std::fprintf(stderr, "%s\n", e.c_str());
++                cudaEventRecord(s->up_ev[slot], s->deq);
++                return;
++            }
++        }
++    }
++    cudaEventRecord(s->up_ev[slot], s->deq);
+ }
+ 
+ void dit_streamer_wait(DitStreamer* s, int block) {
+@@ -203,6 +240,7 @@ size_t dit_streamer_bytes_copied(const DitStreamer* s) { return s ? s->bytes_cop
+ 
+ void dit_streamer_close(DitStreamer* s) {
+     if (!s) return;
++    if (s->d_raw) cudaFree(s->d_raw);
+     if (s->d_slots) cudaFree(s->d_slots);
+     if (s->d_res) cudaFree(s->d_res);
+     for (int b = 0; b < 2; ++b) {
+@@ -214,6 +252,7 @@ void dit_streamer_close(DitStreamer* s) {
+         if (s->done_ev[b]) cudaEventDestroy(s->done_ev[b]);
+     }
+     if (s->streamed && s->copy) cudaStreamDestroy(s->copy);
++    if (s->streamed && s->deq) cudaStreamDestroy(s->deq);
+     delete s;
+ }
+ 

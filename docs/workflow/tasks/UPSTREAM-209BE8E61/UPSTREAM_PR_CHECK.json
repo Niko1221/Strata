@@ -1,0 +1,11 @@
+{
+ "taskId": "UPSTREAM-209BE8E61",
+ "status": "pass",
+ "note": "PR в upstream не создавался; проверка = локальный merge-гейт (fast+full progress, N-роль по разрешению).",
+ "metrics": {
+  "200k": {
+   "base_pp": 628.2,
+   "cand_pp": 801.8
+  }
+ }
+}

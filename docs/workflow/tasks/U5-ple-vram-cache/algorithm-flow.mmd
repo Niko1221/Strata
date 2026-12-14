@@ -1,0 +1,17 @@
+flowchart TD
+  start(["Старт: gather N юнитов"])
+  on{"STRATA_PLE_VRAM_MIB&gt;0?"}
+  def["Прежний путь: host gather + H2D"]
+  hit{"Юнит в VRAM-кэше?"}
+  fast["D2D в ple_emb"]
+  miss["gather промахов, H2D, вставка"]
+  end(["ple_emb готов"])
+
+  start --> on
+  on -- "да" --> hit
+  on -- "нет" --> def
+  hit -- "да" --> fast
+  hit -- "нет" --> miss
+  fast --> end
+  miss --> end
+  def --> end

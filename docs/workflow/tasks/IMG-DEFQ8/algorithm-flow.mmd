@@ -1,0 +1,6 @@
+flowchart TD
+ a[sakura.py PROFILES] --> b[help/docs/animate]
+ b --> c[runs Q8+TE8]
+ c --> d{rc=0 & PNG PASS & <=8GiB}
+ d -->|yes| e[commit -> main]
+ d -->|no| x[revert]

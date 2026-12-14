@@ -1,0 +1,6 @@
+ours sym: union case 10/11/16..23,29,42,12,13,7,8
+upstream sym: subset: 10/11 added near 42
+--- diff 3c..7db (upstream changes in file) ---
+
+--- our anchors in candidate ---
+

@@ -1,0 +1,33 @@
+{
+  "taskId": "IMG-SLOTS",
+  "metrics": {
+    "sk768": {
+      "s4a2_s": [
+        13.14,
+        13.16
+      ],
+      "s6a2_s": [
+        12.32,
+        12.33
+      ],
+      "default6_s": 12.41,
+      "gain_pct": 5.5,
+      "steps_gain_pct": 7.6
+    },
+    "vg512": {
+      "s4a2_s": 9.74,
+      "s6a3_s": 9.63,
+      "delta_pct": -1.1
+    },
+    "chatr512_4steps_cfg": {
+      "s4_s": 68.92,
+      "s6_s": 32.75,
+      "gain_pct": 51.6
+    },
+    "png_bit_identical": true,
+    "env": {
+      "STRATA_DIT_SLOTS": "2..8",
+      "STRATA_DIT_AHEAD": "1..4, default 2"
+    }
+  }
+}

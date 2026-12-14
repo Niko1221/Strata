@@ -1,0 +1,21 @@
+flowchart TD
+  start(["шаги 0..7, sigmas"])
+  first["шаг 0: полный DiT, запомнить x и vel"]
+  rel["rel-L1(x_k, x_{k-1})"]
+  dec{"rel &lt; tau?"}
+  skip["skip: vel = prev_vel, euler без DiT"]
+  full["run: DiT шаг, запомнить x/vel"]
+  euler["euler(x, vel, sigma_k, sigma_{k+1})"]
+  last{"последний шаг?"}
+  finish(["отчёт run/skipped"])
+
+  start --> first
+  first --> rel
+  rel --> dec
+  dec -- "да" --> skip
+  dec -- "нет" --> full
+  skip --> euler
+  full --> euler
+  euler --> last
+  last -- "нет" --> rel
+  last -- "да" --> finish

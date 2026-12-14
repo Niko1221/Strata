@@ -1,0 +1,30 @@
+{
+  "taskId": "IMG-Q4FAST",
+  "status": "PENDING",
+  "before": {
+    "branches": [],
+    "worktrees": []
+  },
+  "after": {
+    "branches": [],
+    "worktrees": []
+  },
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "keptBranches": [
+    "main",
+    "task/IMG-Q4FAST"
+  ],
+  "toolsDocsOnly": [],
+  "bundleVerify": "PENDING",
+  "zipCrc": "PENDING",
+  "dirtyWorktrees": [],
+  "remoteMutated": false,
+  "postState": {
+    "branches": [
+      "main",
+      "task/IMG-Q4FAST"
+    ],
+    "worktrees": []
+  }
+}

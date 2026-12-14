@@ -1,0 +1,2 @@
+209be8e61:engine/src/kernels/cuda/i8_expert.cuh:63:__host__ __device__ constexpr bool i8_d_type(int t) { return t == 12 || t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14; }
+209be8e61:engine/src/kernels/cuda/i8_expert.cuh:65:__host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 || t == 6 || t == 8 || t == 7 || t == 13 || t == 14; }

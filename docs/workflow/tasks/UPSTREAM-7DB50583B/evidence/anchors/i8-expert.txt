@@ -1,0 +1,6 @@
+ours sym: R1 fix type lists
+upstream sym: same file hash
+--- diff 3c..7db (upstream changes in file) ---
+
+--- our anchors in candidate ---
+

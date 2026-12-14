@@ -1,0 +1,74 @@
+{
+ "taskId": "K2b-df2-agent-profile",
+ "metrics": {
+  "32k": {
+   "window": "32k",
+   "profile": "qwen4-abiray IQ4_XS; ctx 32768; kv q4_0; prefill 4096; cache 4096 + prompt-cache 512/tail; selq4; conf auto; agent 5 turns, gen 256",
+   "baseline": {
+    "window": "32k",
+    "profile": "тот же сценарий на старом ядре: S2-профиль без DF2",
+    "total_s": 61.7
+   },
+   "runs": [
+    {
+     "window": "32k",
+     "total_s": 76.3,
+     "note": "выброс: туры 1/3 pp 5,5/4,7 (подвисание restore)"
+    },
+    {
+     "window": "32k",
+     "total_s": 55.5
+    },
+    {
+     "window": "32k",
+     "total_s": 56.0
+    }
+   ],
+   "decision": "pass",
+   "decisionNote": "медиана правила 56,0 с против цели 61,7; контроль с живым DF2 = 55,8 с -> правило не даёт выигрыша (no_change по смыслу), DF2 в агенте стал нейтрален (selq4 + conf auto)"
+  },
+  "160k": {
+   "profile": "ориентир merge-028 (DF2 Q8 conf 0.8) -> K2b: ctx 163840; kv q4_0; chunk 4096; DF2 selq4 conf auto; 26k/256",
+   "baseline": {
+    "window": "160k",
+    "profile": "ориентир merge-028 (DF2 Q8 conf 0.8) -> K2b: ctx 163840; kv q4_0; chunk 4096; DF2 selq4 conf auto; 26k/256",
+    "pp_tok_s": 1196.8,
+    "tg_tok_s": 62.4,
+    "profileNote": "числа baseline сняты на merge-028; профиль K2b новее (selq4+conf auto), сверка ориентировочная"
+   },
+   "runs": [
+    {
+     "window": "160k",
+     "pp_tok_s": 1198.7,
+     "tg_tok_s": 58.7,
+     "drafts": "21/26",
+     "slots": 1309
+    }
+   ],
+   "decision": "no_change",
+   "decisionNote": "pp +0,16 %; tg −5,9 % — в разбросе серии tg (60–96 на прошлых прогонах), одиночный замер"
+  },
+  "200k": {
+   "profile": "ориентир merge-028 (DF2 Q8 conf 0.8) -> K2b: ctx 204800; kv q4_0; chunk 4096; DF2 selq4 conf auto; 26k/256",
+   "baseline": {
+    "window": "200k",
+    "profile": "ориентир merge-028 (DF2 Q8 conf 0.8) -> K2b: ctx 204800; kv q4_0; chunk 4096; DF2 selq4 conf auto; 26k/256",
+    "pp_tok_s": 1200.8,
+    "tg_tok_s": 50.1,
+    "profileNote": "числа baseline сняты на merge-028; профиль K2b новее (selq4+conf auto), сверка ориентировочная"
+   },
+   "runs": [
+    {
+     "window": "200k",
+     "pp_tok_s": 1195.4,
+     "tg_tok_s": 51.8,
+     "drafts": "24/34",
+     "slots": 1131,
+     "cache_hit_pct": 71.2
+    }
+   ],
+   "decision": "no_change",
+   "decisionNote": "pp −0,45 %; tg +3,4 % — шум одного прогона"
+  }
+ }
+}

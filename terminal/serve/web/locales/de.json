@@ -14,6 +14,9 @@
   "chat.deleted": "Chat gelöscht",
   "chat.empty": "Fragen Sie, was Sie möchten",
   "chat.emptyModel": "{model} läuft auf diesem PC. Nichts verlässt ihn.",
+  "chat.finishFromThinking": "Aus diesen Überlegungen antworten",
+  "chat.finishFromThinkingTitle": "Schreibt eine Antwort aus dem, was das Modell erarbeitet hatte, bevor Sie es gestoppt haben. Es denkt nicht weiter.",
+  "chat.fromStoppedThinking": "Antwort aus den gestoppten Überlegungen",
   "chat.image": "Bild",
   "chat.interrupted": "Unterbrochen",
   "chat.interruptedLower": "unterbrochen",
@@ -24,8 +27,14 @@
   "chat.projectionOn": "Projektion an",
   "chat.stopped": "Gestoppt",
   "chat.stoppedLower": "gestoppt",
-  "chat.tokens": {"one": "{n} Token", "other": "{n} Tokens"},
-  "chat.toolCalls": {"one": "{n} Werkzeugaufruf", "other": "{n} Werkzeugaufrufe"},
+  "chat.tokens": {
+    "one": "{n} Token",
+    "other": "{n} Tokens"
+  },
+  "chat.toolCalls": {
+    "one": "{n} Werkzeugaufruf",
+    "other": "{n} Werkzeugaufrufe"
+  },
   "chat.toolLimit": "bei der Grenze von {n} Werkzeugrunden gestoppt (mcp.max_rounds)",
   "chat.untitled": "Neuer Chat",
   "chat.you": "Sie",
@@ -116,15 +125,24 @@
   "hist.editAnswerTitle": "Den Text der Antwort korrigieren. Es wird keine Anfrage gesendet.",
   "hist.editLabel": "Antwort bearbeiten",
   "hist.editNote": "Das bisherige Denken und die Werkzeugaufrufe der Antwort werden entfernt. Es wird keine Anfrage gesendet.",
-  "hist.editRemoves": {"one": "Speichern blendet die {n} Nachricht danach aus. ", "other": "Speichern blendet die {n} Nachrichten danach aus. "},
+  "hist.editRemoves": {
+    "one": "Speichern blendet die {n} Nachricht danach aus. ",
+    "other": "Speichern blendet die {n} Nachrichten danach aus. "
+  },
   "hist.edited": "Bearbeitet",
-  "hist.editedHidden": {"one": "Antwort bearbeitet, {n} Nachricht ausgeblendet", "other": "Antwort bearbeitet, {n} Nachrichten ausgeblendet"},
+  "hist.editedHidden": {
+    "one": "Antwort bearbeitet, {n} Nachricht ausgeblendet",
+    "other": "Antwort bearbeitet, {n} Nachrichten ausgeblendet"
+  },
   "hist.editedOnly": "Antwort bearbeitet",
   "hist.empty": "Die Antwort ist leer",
   "hist.emptyText": "Schreiben Sie etwas, bevor Sie speichern.",
   "hist.finishFirst": "Schließen Sie zuerst ab, was offen ist",
   "hist.finishFirstText": "Speichern Sie es oder drücken Sie Abbrechen.",
-  "hist.hidden": {"one": "{n} Nachricht ausgeblendet", "other": "{n} Nachrichten ausgeblendet"},
+  "hist.hidden": {
+    "one": "{n} Nachricht ausgeblendet",
+    "other": "{n} Nachrichten ausgeblendet"
+  },
   "hist.lostText": "Dieser Browser hat nur die Namen behalten, nicht den Inhalt. Starten Sie einen neuen Chat und hängen Sie sie erneut an.",
   "hist.lostText2": "Dieser Browser hat nur die Namen behalten, nicht den Inhalt. Hängen Sie sie erneut an.",
   "hist.lostTitle": "Anhänge müssen erneut hinzugefügt werden",
@@ -137,6 +155,15 @@
   "hist.rewind": "Bis hier zurückgehen",
   "hist.rewindTitle": "Zu diesem Punkt im Chat zurückgehen",
   "hist.save": "Speichern",
+  "images.animate": "Animieren",
+  "images.help.format": "Datei: APNG behält volle Qualität und ist größer; GIF ist kleiner (256 Farben) und läuft überall.",
+  "images.help.fps": "FPS: Flüssigkeit; 8–12 für Gesten, 24 für Kino-Look.",
+  "images.help.frames": "Frames: Anzahl der Bilder; Dauer = Frames / FPS Sekunden. Mehr Frames dauern länger.",
+  "images.help.motion": "Motion: vary erzeugt N verschiedene Bilder (am langsamsten); blend ist ein weicher Übergang zwischen zwei Standbildern; zoompan ist ein Standbild mit langsamem Zoom (am schnellsten).",
+  "images.help.profile": "Modell und Schritte kommen aus dem Serverprofil: viggle4 = 4 Schritte (schnell), quality = Sakura mit 8 Schritten (beste), chatr_bf16 = 35 Schritte (am langsamsten).",
+  "images.help.seed": "Seed: gleicher Seed wiederholt das Bild; leer = zufällig.",
+  "images.help.size": "Größe: größer = mehr Detail und langsamer. 512x512 ist am schnellsten, 768x768 der Allrounder.",
+  "images.help.title": "Welche Einstellungen schneller oder besser sind",
   "math.source": "Formelquelltext ({reason})",
   "model.alreadyUnloaded": "Bereits entladen",
   "model.busy": "Das Modell ist beschäftigt",
@@ -209,7 +236,14 @@
   "sidebar.delete": "Diesen Chat löschen",
   "sidebar.deleteShort": "Löschen",
   "sidebar.expand": "Die Chatliste öffnen",
-  "sidebar.foot": {"one": "{n} Chat · in diesem Browser gespeichert", "other": "{n} Chats · in diesem Browser gespeichert"},
+  "sidebar.foot": {
+    "one": "{n} Chat · in diesem Browser gespeichert",
+    "other": "{n} Chats · in diesem Browser gespeichert"
+  },
+  "sidebar.import": "Gespeicherten Chat zurückholen",
+  "sidebar.importFailed": "Nichts zurückzuholen",
+  "sidebar.importFailedText": "Diese Datei enthält keine Chat-Beiträge. Wählen Sie eine Datei, die mit „Diesen Chat als Markdown speichern“ gespeichert wurde.",
+  "sidebar.imported": "Chat zurückgeholt",
   "sidebar.nameFor": "Name für diesen Chat",
   "sidebar.noMatch": "Kein Chat passt",
   "sidebar.none": "Noch keine Chats",
@@ -238,8 +272,8 @@
   "toast.keyAbout2": "API-Schlüssel nötig: Tragen Sie ihn unter Info > Einstellungen ein.",
   "toast.keyFrom": "Das ist der Schlüssel, mit dem der Server gestartet wurde: --api-key, STRATA_API_KEY, api_key in der Startkonfiguration oder der Schlüssel mit sk-strata-, den strata launch beim Teilen über diesen Computer hinaus erstellt hat.",
   "toast.keyNeeded": "Dieser Server braucht einen API-Schlüssel: Tragen Sie ihn unter Info > Einstellungen ein.",
-  "toast.requestFailed": "Die Anfrage ist fehlgeschlagen",
   "toast.pictureDraft": "Entfernen Sie das unlesbare Bild aus dem Nachrichtenfeld und senden Sie erneut.",
+  "toast.requestFailed": "Die Anfrage ist fehlgeschlagen",
   "tool.arguments": "Argumente",
   "tool.beingWritten": "(wird geschrieben)",
   "tool.chars": "{n} Zeichen",
@@ -250,12 +284,5 @@
   "tool.running": "Läuft",
   "tool.skipped": "Nicht ausgeführt",
   "tool.writing": "Schreibt",
-  "undo": "Rückgängig",
-  "sidebar.import": "Gespeicherten Chat zurückholen",
-  "sidebar.imported": "Chat zurückgeholt",
-  "sidebar.importFailed": "Nichts zurückzuholen",
-  "sidebar.importFailedText": "Diese Datei enthält keine Chat-Beiträge. Wählen Sie eine Datei, die mit „Diesen Chat als Markdown speichern“ gespeichert wurde.",
-  "chat.finishFromThinking": "Aus diesen Überlegungen antworten",
-  "chat.finishFromThinkingTitle": "Schreibt eine Antwort aus dem, was das Modell erarbeitet hatte, bevor Sie es gestoppt haben. Es denkt nicht weiter.",
-  "chat.fromStoppedThinking": "Antwort aus den gestoppten Überlegungen"
+  "undo": "Rückgängig"
 }

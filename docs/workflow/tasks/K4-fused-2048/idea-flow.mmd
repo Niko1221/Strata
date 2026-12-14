@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Старт: fused prompt-ядра на 2048 (если остался staged)"])
+  impl["H: реализация отдельным файлом/адаптером"]
+  fast["FAST 32k x3 на сборке нового ядра"]
+  full["FULL 160k/200k при необходимости"]
+  review{"N-ревью, C1-C10"}
+  finish(["Приёмка: pp +5% на 32k"])
+
+  start --> impl
+  impl --> fast
+  fast --> full
+  full --> review
+  review --> finish

@@ -1,0 +1,131 @@
+diff --git a/engine/src/image/qi21_image_main.cpp b/engine/src/image/qi21_image_main.cpp
+index 58a8f2677..e1ae2e0e7 100644
+--- a/engine/src/image/qi21_image_main.cpp
++++ b/engine/src/image/qi21_image_main.cpp
+@@ -45,6 +45,7 @@
+ #include "strata/image/qi21_noise.hpp"
+ #include "strata/image/qi21_pixels.hpp"
+ #include "strata/image/qi21_sampler.hpp"
++#include "strata/image/qi21_step_cache.hpp"
+ #include "strata/image/qwen2_tok.hpp"
+ #include "strata/image/qwen3vl_te.hpp"
+ #include "strata/image/wan_vae.hpp"
+@@ -193,6 +194,7 @@ int usage() {
+ int main(int argc, char** argv) {
+     std::string te_path, dit_path, vae_path, prompt, out_png, dump_dir, report_path, plan_arg = "auto";
+     int width = 1024, height = 1024, steps = 8, threads = 8, te_mode = 0, dit_mode = 0;
++    double fcache_tau = 0.0;
+     uint64_t seed = 42;
+     bool have_prompt = false;
+     for (int i = 1; i < argc; ++i) {
+@@ -224,6 +226,8 @@ int main(int argc, char** argv) {
+             te_mode = !std::strcmp(v, "resident") ? 1 : !std::strcmp(v, "streamed") ? 2 : !std::strcmp(v, "auto") ? 0 : -1;
+         else if (a == "--dit-mode" && (v = next()))
+             dit_mode = !std::strcmp(v, "resident") ? 1 : !std::strcmp(v, "streamed") ? 2 : !std::strcmp(v, "auto") ? 0 : -1;
++        else if (a == "--fcache" && (v = next()))
++            fcache_tau = std::strcmp(v, "off") == 0 ? 0.0 : std::atof(v);
+         else return usage();
+     }
+     if (te_path.empty() || dit_path.empty() || vae_path.empty() || !have_prompt || out_png.empty()) return usage();
+@@ -349,17 +353,27 @@ int main(int argc, char** argv) {
+     std::vector<float> x = qi21_initial_latent(noise, sigmas[0]), vel(nl);
+     double dit_gpu_ms = 0;
+     std::string step_ms;
++    Qi21StepCache fcache;
++    fcache.tau = fcache_tau;
++    std::string skip_ms;
+     for (int k = 0; k < steps; ++k) {
+         const float t = qi21_timestep(sigmas[(size_t) k]);
+         dump_f32(dump, "dit_x_" + std::to_string(k), x, lshape);
+         dump_f32(dump, "dit_t_" + std::to_string(k), std::vector<float>{t}, "1");
+-        Qi21DitStats st;
+-        err = qi21_dit_step(dit, x.data(), lw, lh, cond.data(), L, t, vel.data(), &st);
+-        if (!err.empty()) return fail("step " + std::to_string(k) + ": " + err);
+-        dit_st.peak_bytes = std::max(dit_st.peak_bytes, st.peak_bytes);
+-        dit_st.weight_bytes = st.weight_bytes;
+-        dit_gpu_ms += st.step_ms;
+-        step_ms += (k ? " " : "") + std::to_string((int) (st.step_ms + 0.5));
++        if (fcache.skip(x.data(), (size_t) nl)) {          // the latent moved little: reuse the previous velocity
++            ++fcache.skips;
++            skip_ms += (skip_ms.empty() ? "" : " ") + std::to_string(k);
++        } else {
++            Qi21DitStats st;
++            err = qi21_dit_step(dit, x.data(), lw, lh, cond.data(), L, t, vel.data(), &st);
++            if (!err.empty()) return fail("step " + std::to_string(k) + ": " + err);
++            dit_st.peak_bytes = std::max(dit_st.peak_bytes, st.peak_bytes);
++            dit_st.weight_bytes = st.weight_bytes;
++            dit_gpu_ms += st.step_ms;
++            step_ms += (k ? " " : "") + std::to_string((int) (st.step_ms + 0.5));
++            fcache.remember(x.data(), vel.data(), (size_t) nl);
++            ++fcache.runs;
++        }
+         dump_f32(dump, "vel_" + std::to_string(k), vel, lshape);
+         qi21_euler_step(x.data(), vel.data(), nl, sigmas[(size_t) k], sigmas[(size_t) k + 1]);
+     }
+@@ -368,7 +382,7 @@ int main(int argc, char** argv) {
+                       "per step ms: " + step_ms +
+                           (dit_st.streamed ? ", dit streamed (" + std::to_string(dit_st.slots) + " slots, " +
+                                                 std::to_string(dit_st.bytes_copied >> 20) + " MB copied)"
+-                                          : ", dit resident")});
++                                          : ", dit resident") + (fcache.enabled() ? ", fcache tau " + std::to_string(fcache.tau) + " run " + std::to_string(fcache.runs) + " skip " + std::to_string(fcache.skips) + (skip_ms.empty() ? "" : " (at " + skip_ms + ")") : "")});
+ 
+     // ---- decode
+     auto t_dec = clk::now();
+@@ -410,7 +424,9 @@ int main(int argc, char** argv) {
+           << ", \"vae_weight_gb\": " << vae_st.weight_bytes / 1e9
+           << ", \"dit_streamed\": " << (dit_st.streamed ? "true" : "false") << ", \"dit_slots\": " << dit_st.slots
+           << ", \"dit_blocks_copied\": " << dit_st.blocks_copied << ", \"dit_bytes_copied\": " << dit_st.bytes_copied
+-          << ", \"dit_full_weight_gb\": " << dit_st.full_weight_bytes / 1e9 << ", \"stages\": [";
++          << ", \"dit_full_weight_gb\": " << dit_st.full_weight_bytes / 1e9
++          << ", \"fcache_tau\": " << fcache.tau << ", \"fcache_runs\": " << fcache.runs
++          << ", \"fcache_skips\": " << fcache.skips << ", \"stages\": [";
+         for (size_t i = 0; i < stages.size(); ++i) {
+             const Stage& s = stages[i];
+             r << (i ? ", " : "") << "{\"name\": \"" << s.name << "\", \"wall_ms\": " << s.wall_ms << ", \"gpu_ms\": "
+diff --git a/engine/include/strata/image/qi21_step_cache.hpp b/engine/include/strata/image/qi21_step_cache.hpp
+new file mode 100644
+index 000000000..f3adfb0b1
+--- /dev/null
++++ b/engine/include/strata/image/qi21_step_cache.hpp
+@@ -0,0 +1,41 @@
++// include/strata/image/qi21_step_cache.hpp - the DiT's step cache (TeaCache-like): when the latent changes little
++// between two sampling steps, the previous step's velocity is used for the next sigma interval instead of a full
++// DiT pass.  A test-program policy (strata-image), opt-in by threshold; the DiT itself is untouched.
++#pragma once
++
++#include <cmath>
++#include <cstddef>
++#include <vector>
++
++namespace strata::image {
++
++// relative L1 distance of two latents: sum|a-b| / (sum|b| + eps)
++inline double qi21_rel_l1(const float* a, const float* b, size_t n) {
++    double d = 0.0, s = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        d += std::fabs((double) a[i] - (double) b[i]);
++        s += std::fabs((double) b[i]);
++    }
++    return d / (s + 1e-12);
++}
++
++struct Qi21StepCache {
++    double tau = 0.0;                  // 0: off
++    std::vector<float> prev_x, prev_vel;
++    int runs = 0, skips = 0;
++
++    bool enabled() const { return tau > 0.0; }
++    bool armed() const { return enabled() && !prev_vel.empty(); }
++
++    // true when the step whose input is x may reuse the previous velocity
++    bool skip(const float* x, size_t n) const {
++        return armed() && prev_x.size() == n && qi21_rel_l1(x, prev_x.data(), n) < tau;
++    }
++
++    void remember(const float* x, const float* vel, size_t n) {
++        prev_x.assign(x, x + n);
++        prev_vel.assign(vel, vel + n);
++    }
++};
++
++}  // namespace strata::image

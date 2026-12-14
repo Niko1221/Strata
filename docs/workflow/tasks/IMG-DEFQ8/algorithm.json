@@ -1,0 +1,21 @@
+{
+ "taskId": "IMG-DEFQ8",
+ "steps": [
+  {
+   "n": 1,
+   "do": "sakura.PROFILES: quality TE4->TE8; viggle4 Q5->VIGGLE4_Q8; viggle4_q8 TE8; chatr TE4->TE8"
+  },
+  {
+   "n": 2,
+   "do": "fork_setup --images-profile help, animate docstring, docs/IMAGES.md"
+  },
+  {
+   "n": 3,
+   "do": "strata-image: Sakura Q8+TE8 512/768/1024; ChatR BF16+TE8 512 (35 steps, CFG 5)"
+  },
+  {
+   "n": 4,
+   "do": "gates: rc=0, PNG PASS, driver <= 8 GiB; commit by ritual"
+  }
+ ]
+}

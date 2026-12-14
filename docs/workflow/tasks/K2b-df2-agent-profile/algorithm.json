@@ -1,0 +1,21 @@
+{
+ "taskId": "K2b-df2-agent-profile",
+ "title": "K2b: cache-heavy профиль выключает драфтер",
+ "nodes": [
+  {"id": "start", "label": "Старт: cfg + args движка", "shape": "start"},
+  {"id": "opt", "label": "draft_off_when_cached == true?", "shape": "decision"},
+  {"id": "def", "label": "Обычный путь: K2 conf / штатные флаги", "shape": "process"},
+  {"id": "heavy", "label": "conversation-cache-mib > 0 и prompt-cache-every <= 1024?", "shape": "decision"},
+  {"id": "off", "label": "Снять --draft*, поставить --spec 2", "shape": "process"},
+  {"id": "end", "label": "Запуск движка", "shape": "end"}
+ ],
+ "edges": [
+  {"from": "start", "to": "opt"},
+  {"from": "opt", "to": "heavy", "label": "да"},
+  {"from": "opt", "to": "def", "label": "нет"},
+  {"from": "heavy", "to": "off", "label": "да"},
+  {"from": "heavy", "to": "def", "label": "нет"},
+  {"from": "off", "to": "end"},
+  {"from": "def", "to": "end"}
+ ]
+}

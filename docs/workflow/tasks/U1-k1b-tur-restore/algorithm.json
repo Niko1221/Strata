@@ -1,0 +1,21 @@
+{
+ "taskId": "U1-k1b-tur-restore",
+ "title": "K1b: профиль стадий serve и выбор рычага",
+ "nodes": [
+  {"id": "start", "label": "Старт: serve request", "shape": "start"},
+  {"id": "env", "label": "STRATA_Q4_PROFILE=1?", "shape": "decision"},
+  {"id": "quiet", "label": "Обычный путь (без печати)", "shape": "process"},
+  {"id": "pref", "label": "prefill чанками + profile_report", "shape": "process"},
+  {"id": "print", "label": "Печать стадий в stderr", "shape": "process"},
+  {"id": "decide", "label": "restore vs prefill по данным", "shape": "decision"},
+  {"id": "end", "label": "Рычаг: CKPT_POOL_READY или U2", "shape": "end"}
+ ],
+ "edges": [
+  {"from": "start", "to": "env"},
+  {"from": "env", "to": "pref", "label": "да"},
+  {"from": "env", "to": "quiet", "label": "нет"},
+  {"from": "pref", "to": "print"},
+  {"from": "print", "to": "decide"},
+  {"from": "decide", "to": "end"}
+ ]
+}

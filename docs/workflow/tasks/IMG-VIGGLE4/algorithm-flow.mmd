@@ -1,0 +1,15 @@
+flowchart TD
+  start(["strata-image --steps 4"])
+  sig["sigmas: --sigmas или uniform 1-i/N (FlowMatch)"]
+  open["открыть Viggle GGUF (297/265), TE4, VAE"]
+  loop["4 итерации qi21_dit_step + euler"]
+  dec["VAE decode + PNG"]
+  gate{"PASS и время шагов ~2x меньше"}
+  finish(["report steps/sigmas mode"])
+
+  start --> sig
+  sig --> open
+  open --> loop
+  loop --> dec
+  dec --> gate
+  gate -- "да" --> finish

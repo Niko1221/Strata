@@ -22,7 +22,7 @@ import re
 EXPERT_GATE_UP = frozenset({16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145, 147, 148, 149})   # STRATA_GU_FMTS (Q6K build)
 EXPERT_DOWN = frozenset({16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 7, 6, 10, 11, 12, 2, 3, 8, 13, 14, 40, 144, 146, 147, 148, 149})                  # STRATA_D_FMTS (Q6K build)
 MATRIX = frozenset({2, 6, 7, 8, 11, 12, 13, 14, 20, 23, 42, 16, 17, 18, 21, 22, 29})                             # native_mmvq_supported
-VECTOR = frozenset({0, 1, 30, 8, 11, 12, 13, 14, 23})                                                                              # upload_f32: F32 F16 BF16 Q8_0, Q3_K-Q6_K, IQ4_XS
+VECTOR = frozenset({0, 1, 30, 8, 11, 12, 13, 14, 20, 23})                                                                              # upload_f32: F32 F16 BF16 Q8_0, Q3_K-Q6_K, IQ4_NL, IQ4_XS
 
 _VECTOR_NAMES = re.compile(r"(attn_norm|post_attention_norm|ssm_alpha|ssm_beta|ssm_dt|ssm_a|ssm_conv1d|ssm_norm|attn_q_norm|attn_k_norm|"
                            r"ffn_gate_inp|ffn_gate_inp_shexp|nextn\.enorm|nextn\.hnorm|nextn\.shared_head_norm)(\.weight|\.bias)?$")
@@ -73,9 +73,10 @@ def problems(types: dict[str, int], known_types=None) -> list[str]:
     return out
 
 
-#: setup.py OWN_PATH_FAMILIES["qwen36"]["models"] and its file name pattern (tests/terminal/test_q36_types.py keeps them the same)
+#: setup.py OWN_PATH_FAMILIES["qwen36"]["models"]; FILE_SIZES are the three files using the common pattern (the fork catalogs have their own names).
 FAMILY = "qwen36"
-SIZES = ("UD-Q4_K_XL", "UD-Q6_K_XL", "Q8_0")
+SIZES = ("UD-Q4_K_XL", "IQ4_XS-KAT", "IQ4_XS-Huihui", "UD-Q6_K_XL", "Q8_0")
+FILE_SIZES = ("UD-Q4_K_XL", "UD-Q6_K_XL", "Q8_0")
 FILE = "Qwen3.6-35B-A3B-{q}.gguf"
 
 
@@ -83,7 +84,7 @@ def size_for(file_name: str, types: dict[str, int]) -> tuple[str, bool]:
     """(the catalog size setup installs this file as, whether that is the published file's own name). A file under another name is
     taken as the size whose routed experts it is closest to: Q8_0 gate/up -> Q8_0, Q6_K -> UD-Q6_K_XL, anything else -> UD-Q4_K_XL (setup
     uses the size only for its RAM and context advice; the file is read as it is)."""
-    for q in SIZES:
+    for q in FILE_SIZES:
         if file_name == FILE.format(q=q):
             return q, True
     gate = {t for n, t in types.items() if n.endswith("ffn_gate_exps.weight")}

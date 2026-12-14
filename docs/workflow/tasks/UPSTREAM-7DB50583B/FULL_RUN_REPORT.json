@@ -1,0 +1,139 @@
+{
+ "taskId": "UPSTREAM-7DB50583B",
+ "report": "FULL_RUN_REPORT",
+ "profile": "q4lite abiray / q36 KAT, 160k/200k",
+ "windows": {
+  "160k": {
+   "q4": {
+    "candidate": {
+     "tag": "cand-q4-160k",
+     "runs": [
+      {
+       "window": "160k",
+       "pp_tok_s": 1288.5,
+       "tg_tok_s": 62.0,
+       "wall_s": 112.1
+      }
+     ],
+     "pp_median": 1288.5,
+     "tg_median": 62.0
+    },
+    "baseline": {
+     "tag": "base-q4-160k",
+     "runs": [
+      {
+       "window": "160k",
+       "pp_tok_s": 1299.0,
+       "tg_tok_s": 62.3,
+       "wall_s": 111.2
+      }
+     ],
+     "pp_median": 1299.0,
+     "tg_median": 62.3
+    },
+    "delta_pct": {
+     "pp": -0.808,
+     "tg": -0.482
+    }
+   },
+   "q36": {
+    "candidate": {
+     "tag": "cand-q36-160k",
+     "runs": [
+      {
+       "window": "160k",
+       "pp_tok_s": 416.5,
+       "tg_tok_s": 13.6,
+       "wall_s": 337.0
+      }
+     ],
+     "pp_median": 416.5,
+     "tg_median": 13.6
+    },
+    "baseline": {
+     "tag": "base-q36-160k",
+     "runs": [
+      {
+       "window": "160k",
+       "pp_tok_s": 415.6,
+       "tg_tok_s": 14.1,
+       "wall_s": 337.6
+      }
+     ],
+     "pp_median": 415.6,
+     "tg_median": 14.1
+    },
+    "delta_pct": {
+     "pp": 0.217,
+     "tg": -3.546
+    }
+   }
+  },
+  "200k": {
+   "q4": {
+    "candidate": {
+     "tag": "cand-q4-200k",
+     "runs": [
+      {
+       "window": "200k",
+       "pp_tok_s": 1232.9,
+       "tg_tok_s": 54.4,
+       "wall_s": 136.3
+      }
+     ],
+     "pp_median": 1232.9,
+     "tg_median": 54.4
+    },
+    "baseline": {
+     "tag": "base-q4-200k",
+     "runs": [
+      {
+       "window": "200k",
+       "pp_tok_s": 1239.1,
+       "tg_tok_s": 56.7,
+       "wall_s": 137.6
+      }
+     ],
+     "pp_median": 1239.1,
+     "tg_median": 56.7
+    },
+    "delta_pct": {
+     "pp": -0.5,
+     "tg": -4.056
+    }
+   },
+   "q36": {
+    "candidate": {
+     "tag": "cand-q36-200k",
+     "runs": [
+      {
+       "window": "200k",
+       "pp_tok_s": 369.0,
+       "tg_tok_s": 14.2,
+       "wall_s": 453.3
+      }
+     ],
+     "pp_median": 369.0,
+     "tg_median": 14.2
+    },
+    "baseline": {
+     "tag": "base-q36-200k",
+     "runs": [
+      {
+       "window": "200k",
+       "pp_tok_s": 366.3,
+       "tg_tok_s": 13.6,
+       "wall_s": 457.0
+      }
+     ],
+     "pp_median": 366.3,
+     "tg_median": 13.6
+    },
+    "delta_pct": {
+     "pp": 0.737,
+     "tg": 4.412
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,17 @@
+{
+  "taskId": "IMG-FRAMES",
+  "metrics": {
+    "single_s": [
+      11.11,
+      11.07
+    ],
+    "series6_s": 45.32,
+    "six_singles_s": 66.6,
+    "gain_pct": 32.0,
+    "animate6_s": 44.3,
+    "old_animate6_s": 74.0,
+    "gain_vs_old_pct": 40.0,
+    "frames_bit_identical": true,
+    "gif_bytes": 701440
+  }
+}

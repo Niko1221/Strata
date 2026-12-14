@@ -1,0 +1,26 @@
+{
+ "taskId": "K2-df2-adaptive",
+ "window": "32k",
+ "profile": "qwen4-abiray IQ4_XS; ctx 32768; kv fp16 (auto); spec 6 (auto->6); DFlash2 conf 0.35 (auto); agent 5 turns, gen 256",
+ "baseline": {
+  "window": "32k",
+  "profile": "qwen4-abiray IQ4_XS; ctx 32768; kv fp16 (auto); spec 6 (auto->6); DFlash2 conf 0.35 (auto); agent 5 turns, gen 256",
+  "total_s": 99.7
+ },
+ "runs": [
+  {
+   "window": "32k",
+   "total_s": 93.5
+  },
+  {
+   "window": "32k",
+   "total_s": 90.3
+  },
+  {
+   "window": "32k",
+   "total_s": 90.3
+  }
+ ],
+ "decision": "pass",
+ "decisionNote": "медиана 90,3 с против 99,7 (conf 0.8), -9,4 %"
+}

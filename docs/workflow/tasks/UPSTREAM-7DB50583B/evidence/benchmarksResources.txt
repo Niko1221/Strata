@@ -1,0 +1,1 @@
+Benchmarks/Resources: accept-7db 32k/160k/200k; VRAM/RAM в логах serve.

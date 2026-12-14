@@ -1,0 +1,21 @@
+{
+ "taskId": "IMG-SLOTS",
+ "steps": [
+  {
+   "n": 1,
+   "do": "slots = clamp(room/slot_bytes, 2, 6) by default; STRATA_DIT_SLOTS overrides within budget"
+  },
+  {
+   "n": 2,
+   "do": "events up/done: one pair per slot (8 max), loop to min(8, slots)"
+  },
+  {
+   "n": 3,
+   "do": "ahead = STRATA_DIT_AHEAD (1..4, default 2); issue(i+ahead) after done(i)"
+  },
+  {
+   "n": 4,
+   "do": "runs Viggle512/Sakura768/ChatR512; AB BA controls; PNG cmp"
+  }
+ ]
+}

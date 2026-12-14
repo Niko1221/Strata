@@ -1,0 +1,25 @@
+{
+ "taskId": "IMG-TE-CACHE",
+ "steps": [
+  {
+   "n": 1,
+   "do": "parse --cond-cache/env"
+  },
+  {
+   "n": 2,
+   "do": "key=fnv1a(TE abs path|size|mtime|te-mode|cfg|prompt|negative)"
+  },
+  {
+   "n": 3,
+   "do": "load STRCOND1 -> C,L,L0,cond,cond0; on hit skip TE open/encode"
+  },
+  {
+   "n": 4,
+   "do": "miss: encode, save atomically (.tmp -> rename)"
+  },
+  {
+   "n": 5,
+   "do": "gates: PNG/APNG identical, speed gain"
+  }
+ ]
+}

@@ -1,0 +1,14 @@
+{
+  "taskId": "IMG-OVERLAP",
+  "metrics": {
+    "runs_s": [
+      12.11,
+      11.86,
+      11.91
+    ],
+    "baseline_s": 11.11,
+    "delta_pct": 6.8,
+    "png_same": true,
+    "decision": "ARCHIVED"
+  }
+}

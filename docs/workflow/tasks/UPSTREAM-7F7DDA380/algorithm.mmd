@@ -1,0 +1,17 @@
+flowchart TD
+  start(["Кандидат 50ef0ecca (G2, merge-plan)"])
+  build_q4["сборка q4lite (build_strata_nommq -Mode all)"]
+  build_q36["сборка q36 (flash_next)"]
+  parity["parity-тесты: native_grouped, iq_multi, down_ref, gemm_w16"]
+  smoke["smoke ответов: Abiray=merge028, KAT=build-r2"]
+  speed{"speed-контроль same-window: baseline 8dd9e4f1f, регресс &gt;4 % — стоп"}
+  patch["PATCH.diff = git diff 7f7dda380..candidate"]
+  finish(["G4 FAST_RUN_REPORT и решение"])
+
+  start --> build_q4
+  build_q4 --> build_q36
+  build_q36 --> parity
+  parity --> smoke
+  smoke --> speed
+  speed --> patch
+  patch --> finish

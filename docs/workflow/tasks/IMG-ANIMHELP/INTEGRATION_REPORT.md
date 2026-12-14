@@ -1,0 +1,4 @@
+# INTEGRATION_REPORT IMG-ANIMHELP
+
+- ветка task/IMG-ANIMHELP, база 599c02ec3; ff-мерж в main.
+- verdict: INTEGRATION_APPROVED.

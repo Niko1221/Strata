@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-DF2-ON",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-DF2-ON"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

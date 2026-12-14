@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Кандидат 26dd17143"])
+  b["build q4lite+q36"]
+  t["tests ON: 4 parity"]
+  s["smoke ответов"]
+  sp["FAST/FULL"]
+  f(["решение"])
+
+  start --> b
+  b --> t
+  t --> s
+  s --> sp
+  sp --> f

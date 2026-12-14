@@ -1,0 +1,785 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index a3e64d015..fb8affa26 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -570,0 +571,8 @@ if(STRATA_BUILD_TESTS)
++  add_executable(q36_rebalance_policy_test tests/prefill/q36_rebalance_policy_test.cpp)
++  target_include_directories(q36_rebalance_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35")
++  target_compile_features(q36_rebalance_policy_test PRIVATE cxx_std_17)
++  add_test(NAME q36_rebalance_policy_test COMMAND q36_rebalance_policy_test)
++  add_executable(q36_rebalance_schedule_test tests/prefill/q36_rebalance_schedule_test.cpp)
++  target_include_directories(q36_rebalance_schedule_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35")
++  target_compile_features(q36_rebalance_schedule_test PRIVATE cxx_std_17)
++  add_test(NAME q36_rebalance_schedule_test COMMAND q36_rebalance_schedule_test)
+diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
+index 0569ca454..0cb27812b 100644
+--- a/engine/src/qwen35/q36_engine.cu
++++ b/engine/src/qwen35/q36_engine.cu
+@@ -44,0 +45,2 @@
++#include "q36_rebalance_policy.cuh"
++#include "q36_rebalance_adapter.cuh"
+@@ -1993,0 +1996,6 @@ struct Engine {
++    uint64_t hy_rebalance_h2d_bytes = 0;
++    q36rebalance::State rebalance_policy{
++        divergence_env_is_one("STRATA_Q36_ADAPTIVE_REBALANCE"),
++        divergence_env_is_one("STRATA_Q36_REBALANCE_SHADOW"),
++        std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr
++    };
+@@ -2012 +2020,2 @@ struct Engine {
+-        if (pos % rebalance_every() == 0) {
++        if (q36rebalance::active(rebalance_policy)) q36rebalance::after_single(*this);
++        else if (pos % rebalance_every() == 0) {
+@@ -2101,0 +2111 @@ struct Engine {
++        q36rebalance::print_mode(*this);
+@@ -3990,0 +4001 @@ struct Engine {
++                    hy_rebalance_h2d_bytes += (uint64_t) L.L.bytes;
+@@ -3996 +4007 @@ struct Engine {
+-            if (changed)
++            if (changed) {
+@@ -3997,0 +4009,2 @@ struct Engine {
++                hy_rebalance_h2d_bytes += (uint64_t) ne * 4;
++            }
+@@ -4172 +4185,4 @@ struct Engine {
+-                    if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
++                    if (m->hybrid) {
++                        if (q36rebalance::active(rebalance_policy)) q36rebalance::after_prompt(*this);
++                        else rebalance(hybrid_swaps_after_prompt);
++                    }
+@@ -4176 +4192,4 @@ struct Engine {
+-            if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
++            if (m->hybrid) {
++                if (q36rebalance::active(rebalance_policy)) q36rebalance::after_prompt(*this);
++                else rebalance(hybrid_swaps_after_prompt);
++            }
+@@ -4202 +4221,4 @@ struct Engine {
+-                if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
++                if (m->hybrid) {
++                    if (q36rebalance::active(rebalance_policy)) q36rebalance::after_prompt(*this);
++                    else rebalance(hybrid_swaps_after_prompt);
++                }
+@@ -4206 +4228,4 @@ struct Engine {
+-        if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
++        if (m->hybrid) {
++            if (q36rebalance::active(rebalance_policy)) q36rebalance::after_prompt(*this);
++            else rebalance(hybrid_swaps_after_prompt);
++        }
+@@ -4271 +4296,3 @@ struct Engine {
+-            if (++win_count % rebalance_every() == 0) rebalance(rebalance_swaps());
++            ++win_count;
++            if (q36rebalance::active(rebalance_policy)) q36rebalance::after_window(*this);
++            else if (win_count % rebalance_every() == 0) rebalance(rebalance_swaps());
+@@ -4420 +4447 @@ struct Engine {
+-        if (main_hybrid) D = std::min<int>(D, (int) (rebalance_every() - pos % rebalance_every()) - 1);
++        if (main_hybrid) D = q36rebalance::spec_draft_limit(*this, D);
+@@ -4508,0 +4536,2 @@ struct Engine {
++        hy_rebalance_h2d_bytes = 0;
++        q36rebalance::reset_counters(rebalance_policy);
+@@ -5781,0 +5811 @@ int strata::qwen35::run(int argc, char** argv) {
++            q36rebalance::stats_print(E);
+diff --git a/engine/src/qwen35/q36_rebalance_policy.cuh b/engine/src/qwen35/q36_rebalance_policy.cuh
+new file mode 100644
+index 000000000..b8a75eb51
+--- /dev/null
++++ b/engine/src/qwen35/q36_rebalance_policy.cuh
+@@ -0,0 +1,127 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace q36rebalance {
++
++constexpr int kFixedEvery = 32;
++constexpr int kFixedSwaps = 8;
++constexpr int kMinCadence = 4;
++constexpr int kMaxCadence = 256;
++constexpr int kMinSwaps = 1;
++constexpr int kMaxSwaps = 32;
++constexpr uint64_t kDefaultH2DBudgetBytes = uint64_t(64) << 20;
++
++enum class Fallback : int {
++    None = 0,
++    InvalidStats = 1,
++    Warming = 2,
++    FixedSlots = 3,
++    GraphMode = 4,
++    H2DBudget = 5,
++};
++
++inline const char* fallback_name(Fallback reason) {
++    switch (reason) {
++        case Fallback::InvalidStats: return "invalid-stats";
++        case Fallback::Warming: return "warming";
++        case Fallback::FixedSlots: return "fixed-slots";
++        case Fallback::GraphMode: return "graph-mode";
++        case Fallback::H2DBudget: return "h2d-budget";
++        case Fallback::None:
++        default: return "none";
++    }
++}
++
++struct WindowStats {
++    double routing = 0.0;
++    double top_s_routing = 0.0;
++    double unique_ratio = 0.0;
++    double unique_ratio_limit = 1.0;
++    int top_s_misses = 0;
++    int layers = 0;
++    int ctx = 0;
++    uint64_t max_expert_bytes = 0;
++    uint64_t slot_table_bytes = 0;
++    uint64_t h2d_budget_bytes = kDefaultH2DBudgetBytes;
++    bool valid = false;
++};
++
++struct Decision {
++    bool adaptive = true;
++    bool shadow = false;
++    bool fallback = false;
++    bool apply = false;
++    int cadence = kFixedEvery;
++    int max_swaps = kFixedSwaps;
++    int planned_swaps = kFixedSwaps;
++    uint64_t estimated_h2d_bytes = 0;
++    Fallback reason = Fallback::None;
++    double coverage = 0.0;
++    double pressure = 0.0;
++};
++
++inline int clamp_int(int value, int low, int high) {
++    return std::max(low, std::min(high, value));
++}
++
++inline Decision fallback_decision(bool shadow, Fallback reason) {
++    Decision decision;
++    decision.shadow = shadow;
++    decision.fallback = true;
++    decision.apply = !shadow;
++    decision.cadence = kFixedEvery;
++    decision.max_swaps = kFixedSwaps;
++    decision.planned_swaps = kFixedSwaps;
++    decision.reason = reason;
++    return decision;
++}
++
++inline Decision choose_policy(const WindowStats& stats, bool warming, bool fixed_slots, bool graph_mode, bool shadow) {
++    if (warming) return fallback_decision(shadow, Fallback::Warming);
++    if (fixed_slots) return fallback_decision(shadow, Fallback::FixedSlots);
++    if (graph_mode) return fallback_decision(shadow, Fallback::GraphMode);
++    if (!stats.valid || stats.layers <= 0 || stats.ctx <= 0 || stats.top_s_misses < 0 ||
++        !std::isfinite(stats.routing) || stats.routing <= 0.0 ||
++        !std::isfinite(stats.top_s_routing) || stats.top_s_routing < 0.0 ||
++        stats.top_s_routing > stats.routing + 1e-9 ||
++        !std::isfinite(stats.unique_ratio) || stats.unique_ratio <= 0.0 ||
++        !std::isfinite(stats.unique_ratio_limit) || stats.unique_ratio_limit <= 1.0 ||
++        stats.max_expert_bytes == 0 || stats.slot_table_bytes == 0 || stats.h2d_budget_bytes == 0)
++        return fallback_decision(shadow, Fallback::InvalidStats);
++
++    Decision decision;
++    decision.shadow = shadow;
++    decision.coverage = std::max(0.0, std::min(1.0, stats.top_s_routing / stats.routing));
++    const double unique_pressure = std::max(0.0, std::min(1.0,
++        (stats.unique_ratio - 1.0) / (stats.unique_ratio_limit - 1.0)));
++    decision.pressure = std::max(0.0, std::min(1.0, 0.75 * (1.0 - decision.coverage) + 0.25 * unique_pressure));
++
++    int band = 0;
++    if (decision.pressure >= 0.20) band = 1;
++    if (decision.pressure >= 0.40) band = 2;
++    if (decision.pressure >= 0.60) band = 3;
++    if (decision.pressure >= 0.80) band = 4;
++    const int context_class = stats.ctx <= 32768 ? 0 : (stats.ctx <= 131072 ? 1 : 2);
++    static constexpr int cadence_table[3][5] = {
++        {64, 32, 16, 8, 4},
++        {128, 64, 32, 16, 8},
++        {256, 128, 64, 32, 16},
++    };
++    static constexpr int swap_table[5] = {2, 4, 8, 16, 32};
++    decision.cadence = clamp_int(cadence_table[context_class][band], kMinCadence, kMaxCadence);
++
++    const uint64_t per_swap = stats.max_expert_bytes + stats.slot_table_bytes;
++    const uint64_t budget_swaps = per_swap == 0 ? 0 : stats.h2d_budget_bytes / per_swap;
++    if (budget_swaps == 0) return fallback_decision(shadow, Fallback::H2DBudget);
++    decision.max_swaps = clamp_int(std::min(swap_table[band], static_cast<int>(std::min<uint64_t>(budget_swaps, kMaxSwaps))),
++                                   kMinSwaps, kMaxSwaps);
++    decision.planned_swaps = std::min(decision.max_swaps, stats.top_s_misses);
++    decision.estimated_h2d_bytes = uint64_t(decision.planned_swaps) * per_swap;
++    decision.apply = !shadow;
++    return decision;
++}
++
++}  // namespace q36rebalance
+diff --git a/engine/src/qwen35/q36_rebalance_schedule.cuh b/engine/src/qwen35/q36_rebalance_schedule.cuh
+new file mode 100644
+index 000000000..df10af1b5
+--- /dev/null
++++ b/engine/src/qwen35/q36_rebalance_schedule.cuh
+@@ -0,0 +1,65 @@
++#pragma once
++
++#include "q36_rebalance_policy.cuh"
++
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++
++namespace q36rebalance {
++
++constexpr uint64_t kScheduleCheckStride = 4;
++
++struct ScheduleLane {
++    int cadence = 0;
++    uint64_t next_boundary = 0;
++};
++
++struct ScheduleState {
++    ScheduleLane single;
++    ScheduleLane window;
++};
++
++inline uint64_t align_schedule_boundary(uint64_t value) {
++    return ((value + kScheduleCheckStride - 1) / kScheduleCheckStride) * kScheduleCheckStride;
++}
++
++inline bool schedule_due(const ScheduleLane& lane, uint64_t ordinal) {
++    return lane.cadence == 0 || ordinal >= lane.next_boundary;
++}
++
++inline void schedule_commit(ScheduleLane& lane, uint64_t ordinal, int cadence) {
++    lane.cadence = cadence;
++    lane.next_boundary = align_schedule_boundary(ordinal + (uint64_t) cadence);
++}
++
++inline int active_cadence(const ScheduleLane& lane, int fixed_cadence) {
++    return lane.cadence > 0 ? lane.cadence : fixed_cadence;
++}
++
++inline int spec_draft_limit(const ScheduleLane& lane, uint64_t pos, int fixed_cadence, int requested) {
++    if (lane.cadence <= 0) {
++        const uint64_t cadence = (uint64_t) fixed_cadence;
++        const uint64_t remaining = cadence - pos % cadence;
++        return (int) std::min<uint64_t>((uint64_t) std::max(0, requested), remaining - 1);
++    }
++    const uint64_t remaining = pos < lane.next_boundary ? lane.next_boundary - pos : 0;
++    const uint64_t allowed = remaining > 0 ? remaining - 1 : 0;
++    return (int) std::min<uint64_t>((uint64_t) std::max(0, requested), allowed);
++}
++
++template <class EngineT>
++int selected_cap(const EngineT& engine, bool prompt, const Decision& decision) {
++    return prompt ? engine.hybrid_swaps_after_prompt : decision.max_swaps;
++}
++
++template <class EngineT>
++bool apply_scheduled(EngineT& engine, ScheduleLane& lane, uint64_t ordinal,
++                     const Decision& decision, bool shadow, bool prompt = false) {
++    if (ordinal % kScheduleCheckStride != 0 || !schedule_due(lane, ordinal) || shadow) return false;
++    engine.rebalance(selected_cap(engine, prompt, decision));
++    schedule_commit(lane, ordinal, decision.cadence);
++    return true;
++}
++
++}  // namespace q36rebalance
+diff --git a/engine/src/qwen35/q36_rebalance_adapter.cuh b/engine/src/qwen35/q36_rebalance_adapter.cuh
+new file mode 100644
+index 000000000..6db30ed0c
+--- /dev/null
++++ b/engine/src/qwen35/q36_rebalance_adapter.cuh
+@@ -0,0 +1,276 @@
++#pragma once
++
++#include "q36_rebalance_policy.cuh"
++#include "q36_rebalance_schedule.cuh"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <numeric>
++#include <vector>
++
++namespace q36rebalance {
++
++struct State {
++    bool enabled = false;
++    bool shadow = false;
++    bool fixed_slots = false;
++    uint64_t h2d_budget_bytes = kDefaultH2DBudgetBytes;
++    uint64_t candidates = 0;
++    uint64_t executed = 0;
++    uint64_t fallbacks = 0;
++    uint64_t shadow_decisions = 0;
++    uint64_t swaps = 0;
++    uint64_t h2d_bytes = 0;
++    uint64_t shadow_swaps = 0;
++    uint64_t shadow_h2d_bytes = 0;
++    uint64_t logged_decisions = 0;
++    bool log_truncated = false;
++    ScheduleState schedule;
++    int last_cadence = 0;
++    int last_cap = 0;
++    Fallback last_fallback = Fallback::None;
++    double last_routing = 0.0;
++    double last_unique_ratio = 0.0;
++    double last_coverage = 0.0;
++};
++
++inline bool active(const State& state) {
++    return state.enabled || state.shadow;
++}
++
++inline const char* mode_name(const State& state) {
++    return state.shadow ? "shadow" : (state.enabled ? "apply" : "off");
++}
++
++template <class EngineT>
++void print_mode(EngineT& engine) {
++    if (active(engine.rebalance_policy))
++        std::fprintf(stderr, "strata-q36: adaptive rebalance=%s\n", mode_name(engine.rebalance_policy));
++}
++
++inline void reset_counters(State& state) {
++    state.candidates = 0;
++    state.executed = 0;
++    state.fallbacks = 0;
++    state.shadow_decisions = 0;
++    state.swaps = 0;
++    state.h2d_bytes = 0;
++    state.shadow_swaps = 0;
++    state.shadow_h2d_bytes = 0;
++    state.logged_decisions = 0;
++    state.log_truncated = false;
++    state.schedule = {};
++    state.last_cadence = 0;
++    state.last_cap = 0;
++    state.last_fallback = Fallback::None;
++    state.last_routing = 0.0;
++    state.last_unique_ratio = 0.0;
++    state.last_coverage = 0.0;
++}
++
++enum class Boundary : int { Prompt = 0, SingleDecode = 1, DecodeWindow = 2 };
++
++inline const char* boundary_name(Boundary boundary) {
++    switch (boundary) {
++        case Boundary::Prompt: return "prompt";
++        case Boundary::SingleDecode: return "single-decode";
++        case Boundary::DecodeWindow: return "decode-window";
++        default: return "unknown";
++    }
++}
++
++template <class EngineT>
++WindowStats collect_stats(EngineT& engine) {
++    WindowStats stats;
++    stats.ctx = engine.ctx;
++    stats.h2d_budget_bytes = engine.rebalance_policy.h2d_budget_bytes;
++    const int ne = (int) engine.m->g.n_expert;
++    double unique_ratio_sum = 0.0;
++    bool valid = true;
++    for (size_t li = 0; li < engine.hy.size(); ++li) {
++        const auto& hybrid = engine.hy[li];
++        const auto& layer = engine.layer_at((int) li);
++        const int slots = layer.n_slots;
++        if (slots >= ne) continue;
++        if (slots <= 0 || hybrid.score.size() != (size_t) ne || hybrid.slot_of.size() != (size_t) ne) {
++            valid = false;
++            continue;
++        }
++        std::vector<int> order((size_t) ne);
++        std::iota(order.begin(), order.end(), 0);
++        double routing = 0.0;
++        int unique = 0;
++        bool layer_valid = true;
++        for (int x = 0; x < ne; ++x) {
++            const double value = hybrid.score[(size_t) x];
++            if (!std::isfinite(value) || value < 0.0) {
++                valid = false;
++                layer_valid = false;
++                break;
++            }
++            routing += value;
++            if (value > 0.0) ++unique;
++        }
++        if (!layer_valid || routing <= 0.0 || unique <= 0) continue;
++        std::nth_element(order.begin(), order.begin() + slots, order.end(), [&](int a, int b) {
++            const double sa = hybrid.score[(size_t) a], sb = hybrid.score[(size_t) b];
++            return sa != sb ? sa > sb : a < b;
++        });
++        double top_s = 0.0;
++        int misses = 0;
++        for (int i = 0; i < slots; ++i) {
++            const int expert = order[(size_t) i];
++            top_s += hybrid.score[(size_t) expert];
++            if (hybrid.slot_of[(size_t) expert] < 0) ++misses;
++        }
++        stats.routing += routing;
++        stats.top_s_routing += top_s;
++        stats.top_s_misses += misses;
++        unique_ratio_sum += (double) unique / (double) slots;
++        stats.unique_ratio_limit = std::max(stats.unique_ratio_limit, (double) ne / (double) slots);
++        stats.max_expert_bytes = std::max<uint64_t>(stats.max_expert_bytes, layer.L.bytes);
++        stats.slot_table_bytes = std::max<uint64_t>(stats.slot_table_bytes, (uint64_t) ne * sizeof(int32_t));
++        ++stats.layers;
++    }
++    if (stats.layers > 0) stats.unique_ratio = unique_ratio_sum / (double) stats.layers;
++    stats.valid = valid && stats.layers > 0 && stats.routing > 0.0;
++    return stats;
++}
++
++template <class EngineT>
++void log_decision(EngineT& engine, Boundary boundary, const WindowStats& stats,
++                  const Decision& decision, int apply_cap, bool applied, uint64_t swaps, uint64_t h2d_bytes) {
++    std::fprintf(stderr,
++                 "strata-q36: adaptive rebalance: boundary=%s L=%.0f U/S=%.3f coverage=%.3f ctx=%d "
++                 "cadence=%d cap=%d apply_cap=%d planned=%d estimated_h2d=%llu swaps=%llu h2d_bytes=%llu budget=%llu "
++                 "fallback=%s shadow=%d applied=%d cpu=%lld gpu=%lld\n",
++                 boundary_name(boundary), stats.routing, stats.unique_ratio, decision.coverage, stats.ctx,
++                 decision.cadence, decision.max_swaps, apply_cap, decision.planned_swaps,
++                 (unsigned long long) decision.estimated_h2d_bytes, (unsigned long long) swaps,
++                 (unsigned long long) h2d_bytes, (unsigned long long) stats.h2d_budget_bytes,
++                 fallback_name(decision.reason), decision.shadow ? 1 : 0, applied ? 1 : 0,
++                 (long long) engine.hy_cpu, (long long) engine.hy_gpu);
++}
++
++template <class EngineT>
++void log_decision_limited(EngineT& engine, Boundary boundary, const WindowStats& stats,
++                          const Decision& decision, int apply_cap, bool applied, uint64_t swaps, uint64_t h2d_bytes) {
++    if (engine.rebalance_policy.logged_decisions >= 16) {
++        if (!engine.rebalance_policy.log_truncated) {
++            std::fprintf(stderr, "strata-q36: adaptive rebalance decisions truncated after 16 lines\n");
++            engine.rebalance_policy.log_truncated = true;
++        }
++        return;
++    }
++    ++engine.rebalance_policy.logged_decisions;
++    log_decision(engine, boundary, stats, decision, apply_cap, applied, swaps, h2d_bytes);
++}
++
++template <class EngineT>
++void maybe_rebalance(EngineT& engine, Boundary boundary, uint64_t ordinal) {
++    State& state = engine.rebalance_policy;
++    if (boundary != Boundary::Prompt && ordinal % kScheduleCheckStride != 0) return;
++    const WindowStats stats = collect_stats(engine);
++    // Adapter вызывается только на safe boundaries вне capture/replay; глобальный use_graph не является capture-признаком.
++    const Decision decision = choose_policy(stats, engine.warming, state.fixed_slots, false, state.shadow);
++    const int apply_cap = selected_cap(engine, boundary == Boundary::Prompt, decision);
++    state.last_cadence = decision.cadence;
++    state.last_cap = decision.max_swaps;
++    state.last_fallback = decision.reason;
++    state.last_routing = stats.routing;
++    state.last_unique_ratio = stats.unique_ratio;
++    state.last_coverage = decision.coverage;
++
++    ScheduleLane* lane = nullptr;
++    if (boundary == Boundary::SingleDecode) lane = &state.schedule.single;
++    if (boundary == Boundary::DecodeWindow) lane = &state.schedule.window;
++    if (lane != nullptr && !schedule_due(*lane, ordinal)) return;
++
++    ++state.candidates;
++    if (decision.fallback) ++state.fallbacks;
++    if (decision.shadow) {
++        ++state.shadow_decisions;
++        state.shadow_swaps += (uint64_t) decision.planned_swaps;
++        state.shadow_h2d_bytes += decision.estimated_h2d_bytes;
++        log_decision_limited(engine, boundary, stats, decision, apply_cap, false, 0, 0);
++        return;
++    }
++
++    ++state.executed;
++    if (boundary == Boundary::SingleDecode) {
++        const cudaError_t sync_error = cudaStreamSynchronize(engine.st);
++        if (sync_error != cudaSuccess) {
++            std::fprintf(stderr, "strata-q36: adaptive rebalance stream sync failed: %s\n",
++                         cudaGetErrorString(sync_error));
++            std::exit(1);
++        }
++    }
++    const long long swaps_before = engine.hy_swaps;
++    const uint64_t bytes_before = engine.hy_rebalance_h2d_bytes;
++    engine.rebalance(apply_cap);
++    const uint64_t actual_swaps = (uint64_t) std::max<long long>(0, engine.hy_swaps - swaps_before);
++    const uint64_t actual_h2d = engine.hy_rebalance_h2d_bytes - bytes_before;
++    state.swaps += actual_swaps;
++    state.h2d_bytes += actual_h2d;
++    if (boundary == Boundary::Prompt) {
++        schedule_commit(state.schedule.single, (uint64_t) engine.pos, decision.cadence);
++        schedule_commit(state.schedule.window, (uint64_t) engine.win_count, decision.cadence);
++    } else {
++        schedule_commit(*lane, ordinal, decision.cadence);
++    }
++    log_decision_limited(engine, boundary, stats, decision, apply_cap, true, actual_swaps, actual_h2d);
++}
++
++template <class EngineT>
++void after_prompt(EngineT& engine) {
++    maybe_rebalance(engine, Boundary::Prompt, 0);
++}
++
++template <class EngineT>
++void after_single(EngineT& engine) {
++    maybe_rebalance(engine, Boundary::SingleDecode, (uint64_t) engine.pos);
++}
++
++template <class EngineT>
++void after_window(EngineT& engine) {
++    maybe_rebalance(engine, Boundary::DecodeWindow, (uint64_t) engine.win_count);
++}
++
++template <class EngineT>
++int cadence(EngineT& engine) {
++    return active_cadence(engine.rebalance_policy.schedule.single, engine.rebalance_every());
++}
++
++template <class EngineT>
++int spec_draft_limit(EngineT& engine, int requested) {
++    return q36rebalance::spec_draft_limit(engine.rebalance_policy.schedule.single,
++                                          (uint64_t) engine.pos, engine.rebalance_every(), requested);
++}
++
++template <class EngineT>
++void stats_print(EngineT& engine) {
++    const State& state = engine.rebalance_policy;
++    if (!active(state)) return;
++    std::fprintf(stderr,
++                 "strata-q36: adaptive rebalance stats: candidate_rebalances=%llu executed_rebalances=%llu fallbacks=%llu "
++                 "shadow_decisions=%llu swaps=%llu h2d_bytes=%llu shadow_swaps=%llu shadow_h2d_bytes=%llu "
++                 "last_cadence=%d last_cap=%d active_cadence=%d next_single=%llu next_window=%llu "
++                 "last_fallback=%s hy_cpu=%lld hy_gpu=%lld\n",
++                 (unsigned long long) state.candidates, (unsigned long long) state.executed,
++                 (unsigned long long) state.fallbacks, (unsigned long long) state.shadow_decisions,
++                 (unsigned long long) state.swaps, (unsigned long long) state.h2d_bytes,
++                 (unsigned long long) state.shadow_swaps, (unsigned long long) state.shadow_h2d_bytes,
++                 state.last_cadence, state.last_cap,
++                 active_cadence(state.schedule.single, engine.rebalance_every()),
++                 (unsigned long long) state.schedule.single.next_boundary,
++                 (unsigned long long) state.schedule.window.next_boundary,
++                 fallback_name(state.last_fallback),
++                 (long long) engine.hy_cpu, (long long) engine.hy_gpu);
++}
++
++}  // namespace q36rebalance
+diff --git a/engine/tests/prefill/q36_rebalance_policy_test.cpp b/engine/tests/prefill/q36_rebalance_policy_test.cpp
+new file mode 100644
+index 000000000..bcba9319f
+--- /dev/null
++++ b/engine/tests/prefill/q36_rebalance_policy_test.cpp
+@@ -0,0 +1,113 @@
++#include "q36_rebalance_policy.cuh"
++
++#include <cstddef>
++#include <cstdio>
++#include <initializer_list>
++
++using q36rebalance::Decision;
++using q36rebalance::Fallback;
++using q36rebalance::WindowStats;
++using q36rebalance::choose_policy;
++
++#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
++
++static WindowStats valid_stats() {
++    WindowStats stats;
++    stats.routing = 1000.0;
++    stats.top_s_routing = 250.0;
++    stats.unique_ratio = 8.0;
++    stats.unique_ratio_limit = 16.0;
++    stats.top_s_misses = 5;
++    stats.layers = 41;
++    stats.ctx = 32768;
++    stats.max_expert_bytes = size_t(2) << 20;
++    stats.slot_table_bytes = size_t(256) * sizeof(int32_t);
++    stats.h2d_budget_bytes = uint64_t(64) << 20;
++    stats.valid = true;
++    return stats;
++}
++
++static bool same_decision(const Decision& a, const Decision& b) {
++    return a.cadence == b.cadence && a.max_swaps == b.max_swaps && a.planned_swaps == b.planned_swaps &&
++           a.fallback == b.fallback && a.apply == b.apply && a.reason == b.reason &&
++           a.estimated_h2d_bytes == b.estimated_h2d_bytes;
++}
++
++int main() {
++    const WindowStats stats = valid_stats();
++    const Decision decision = choose_policy(stats, false, false, false, false);
++    CHECK(decision.adaptive && !decision.shadow && !decision.fallback && decision.apply);
++    CHECK(decision.cadence >= q36rebalance::kMinCadence && decision.cadence <= q36rebalance::kMaxCadence);
++    CHECK(decision.max_swaps >= q36rebalance::kMinSwaps && decision.max_swaps <= q36rebalance::kMaxSwaps);
++    CHECK(decision.planned_swaps >= 0 && decision.planned_swaps <= decision.max_swaps);
++    CHECK(decision.estimated_h2d_bytes <= stats.h2d_budget_bytes);
++    CHECK(same_decision(decision, choose_policy(stats, false, false, false, false)));
++
++    {
++        WindowStats high = stats;
++        high.top_s_routing = 950.0;
++        high.unique_ratio = 1.1;
++        const Decision d = choose_policy(high, false, false, false, false);
++        CHECK(d.cadence == 64 && d.max_swaps == 2);
++    }
++    {
++        WindowStats low = stats;
++        low.top_s_routing = 100.0;
++        low.unique_ratio = 15.0;
++        low.h2d_budget_bytes = uint64_t(1) << 30;
++        const Decision d = choose_policy(low, false, false, false, false);
++        CHECK(d.cadence == 4 && d.max_swaps == 32);
++    }
++    {
++        WindowStats long_context = stats;
++        long_context.ctx = 65536;
++        const Decision short_ctx = choose_policy(stats, false, false, false, false);
++        const Decision long_ctx = choose_policy(long_context, false, false, false, false);
++        CHECK(long_ctx.cadence == short_ctx.cadence * 2);
++    }
++    {
++        WindowStats tight = stats;
++        tight.h2d_budget_bytes = tight.max_expert_bytes + tight.slot_table_bytes;
++        tight.h2d_budget_bytes *= 3;
++        const Decision d = choose_policy(tight, false, false, false, false);
++        CHECK(d.max_swaps <= 3 && d.estimated_h2d_bytes <= tight.h2d_budget_bytes);
++    }
++
++    CHECK(choose_policy(stats, true, false, false, false).reason == Fallback::Warming);
++    CHECK(choose_policy(stats, false, true, false, false).reason == Fallback::FixedSlots);
++    CHECK(choose_policy(stats, false, false, true, false).reason == Fallback::GraphMode);
++    {
++        WindowStats invalid = stats;
++        invalid.routing = 0.0;
++        CHECK(choose_policy(invalid, false, false, false, false).reason == Fallback::InvalidStats);
++    }
++    {
++        WindowStats invalid = stats;
++        invalid.unique_ratio_limit = 1.0;
++        CHECK(choose_policy(invalid, false, false, false, false).reason == Fallback::InvalidStats);
++    }
++    {
++        WindowStats tight = stats;
++        tight.h2d_budget_bytes = 1;
++        CHECK(choose_policy(tight, false, false, false, false).reason == Fallback::H2DBudget);
++    }
++
++    const Decision shadow = choose_policy(stats, false, false, false, true);
++    CHECK(shadow.shadow && !shadow.apply && !shadow.fallback);
++    const Decision shadow_fallback = choose_policy(stats, false, false, true, true);
++    CHECK(shadow_fallback.shadow && shadow_fallback.fallback && !shadow_fallback.apply);
++    CHECK(shadow_fallback.reason == Fallback::GraphMode);
++
++    for (int coverage = 0; coverage <= 100; ++coverage) {
++        for (int ctx : {8192, 32768, 131072, 200000}) {
++            WindowStats sample = stats;
++            sample.top_s_routing = sample.routing * (double) coverage / 100.0;
++            sample.ctx = ctx;
++            const Decision d = choose_policy(sample, false, false, false, false);
++            CHECK(d.cadence >= q36rebalance::kMinCadence && d.cadence <= q36rebalance::kMaxCadence);
++            CHECK(d.max_swaps >= q36rebalance::kMinSwaps && d.max_swaps <= q36rebalance::kMaxSwaps);
++        }
++    }
++    std::puts("q36_rebalance_policy_test: all ok");
++    return 0;
++}
+diff --git a/engine/tests/prefill/q36_rebalance_schedule_test.cpp b/engine/tests/prefill/q36_rebalance_schedule_test.cpp
+new file mode 100644
+index 000000000..7cec307c0
+--- /dev/null
++++ b/engine/tests/prefill/q36_rebalance_schedule_test.cpp
+@@ -0,0 +1,96 @@
++#include "q36_rebalance_schedule.cuh"
++
++#include <cstdio>
++
++using q36rebalance::Decision;
++using q36rebalance::ScheduleLane;
++using q36rebalance::ScheduleState;
++using q36rebalance::active_cadence;
++using q36rebalance::apply_scheduled;
++using q36rebalance::schedule_commit;
++using q36rebalance::schedule_due;
++using q36rebalance::spec_draft_limit;
++
++#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
++
++struct FakeEngine {
++    int calls = 0;
++    int last_cap = 0;
++    int hybrid_swaps_after_prompt = 2048;
++    void rebalance(int cap) {
++        ++calls;
++        last_cap = cap;
++    }
++};
++
++int main() {
++    Decision candidate;
++    candidate.cadence = 8;
++    candidate.max_swaps = 4;
++    candidate.planned_swaps = 3;
++
++    {
++        FakeEngine engine;
++        ScheduleLane lane;
++        schedule_commit(lane, 0, 32);
++        CHECK(!apply_scheduled(engine, lane, 4, candidate, false));
++        CHECK(engine.calls == 0);
++        CHECK(lane.cadence == 32 && lane.next_boundary == 32);
++        CHECK(active_cadence(lane, 32) == 32);
++    }
++    {
++        FakeEngine engine;
++        ScheduleLane lane;
++        schedule_commit(lane, 0, 32);
++        CHECK(apply_scheduled(engine, lane, 32, candidate, false));
++        CHECK(engine.calls == 1 && engine.last_cap == 4);
++        CHECK(lane.cadence == 8 && lane.next_boundary == 40);
++        CHECK(!apply_scheduled(engine, lane, 32, candidate, false));
++        CHECK(engine.calls == 1);
++        CHECK(spec_draft_limit(lane, 37, 32, 8) == 2);
++        CHECK(spec_draft_limit(lane, 38, 32, 8) == 1);
++        CHECK(spec_draft_limit(lane, 39, 32, 8) == 0);
++    }
++    {
++        FakeEngine engine;
++        ScheduleLane lane;
++        CHECK(apply_scheduled(engine, lane, 0, candidate, false, true));
++        CHECK(engine.calls == 1 && engine.last_cap == engine.hybrid_swaps_after_prompt);
++        CHECK(lane.cadence == 8 && lane.next_boundary == 8);
++    }
++    {
++        FakeEngine engine;
++        ScheduleLane lane;
++        Decision fallback;
++        fallback.cadence = 32;
++        fallback.max_swaps = 8;
++        fallback.fallback = true;
++        CHECK(apply_scheduled(engine, lane, 0, fallback, false));
++        CHECK(engine.calls == 1 && engine.last_cap == 8);
++        CHECK(lane.cadence == 32 && lane.next_boundary == 32);
++        CHECK(!schedule_due(lane, 31));
++        CHECK(schedule_due(lane, 32));
++    }
++    {
++        FakeEngine engine;
++        ScheduleLane lane;
++        CHECK(!apply_scheduled(engine, lane, 0, candidate, true));
++        CHECK(engine.calls == 0);
++        CHECK(lane.cadence == 0 && lane.next_boundary == 0);
++    }
++    {
++        ScheduleLane fixed;
++        CHECK(spec_draft_limit(fixed, 30, 32, 8) == 1);
++        CHECK(spec_draft_limit(fixed, 31, 32, 8) == 0);
++    }
++    {
++        ScheduleState state;
++        schedule_commit(state.single, 0, 8);
++        CHECK(!schedule_due(state.single, 4));
++        CHECK(schedule_due(state.window, 0));
++        CHECK(state.single.next_boundary == 8);
++        CHECK(state.window.cadence == 0);
++    }
++    std::puts("q36_rebalance_schedule_test: all ok");
++    return 0;
++}

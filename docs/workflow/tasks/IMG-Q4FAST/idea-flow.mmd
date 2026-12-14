@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Q8 streamed: 1470 мс/шаг (512²)"])
+  obs["Q4 3.77 ГиБ + TE 0.24 + VAE 0.79 влезают в VRAM"]
+  idea["профиль fast: Q4 resident, без слотов/PCIe"]
+  gate{"PASS и VRAM &lt;= 8 ГиБ на 512/768"}
+  finish(["sakura.py profiles + fork_setup --images-fast"])
+  arch(["иначе ARCHIVED"])
+
+  start --> obs
+  obs --> idea
+  idea --> gate
+  gate -- "да" --> finish
+  gate -- "нет" --> arch

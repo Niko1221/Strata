@@ -1,0 +1,39 @@
+{
+ "taskId": "IMG-WARM",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "cold first run reads 17 GB from SSD",
+   "shape": "start"
+  },
+  {
+   "id": "w",
+   "label": "--warm reads files, fork_setup spawns it",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "first run warm; --check intact",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "main",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "w"
+  },
+  {
+   "from": "w",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "f"
+  }
+ ]
+}

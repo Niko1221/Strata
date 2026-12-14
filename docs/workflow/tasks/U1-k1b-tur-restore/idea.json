@@ -1,0 +1,22 @@
+{
+ "taskId": "U1-k1b-tur-restore",
+ "title": "K1b: тур-восстановление ≤10 с через профиль и готовый чекпойнт",
+ "nodes": [
+  {"id": "start", "label": "Старт: агентный тур 8–11 с", "shape": "start"},
+  {"id": "prof", "label": "Профиль стадий serve (STRATA_Q4_PROFILE)", "shape": "process"},
+  {"id": "why", "label": "Где время: prefill дельты / restore / PLE?", "shape": "decision"},
+  {"id": "pool", "label": "Готовый тур-чекпойнт в RAM (CKPT_POOL_READY)", "shape": "process"},
+  {"id": "ovl", "label": "Перекрыть restore с prefill дельты", "shape": "process"},
+  {"id": "gate", "label": "Тур 1–4 ≤10 с и ответы равны?", "shape": "decision"},
+  {"id": "end", "label": "FAST/FULL → N-ревью", "shape": "end"}
+ ],
+ "edges": [
+  {"from": "start", "to": "prof"},
+  {"from": "prof", "to": "why"},
+  {"from": "why", "to": "pool", "label": "restore"},
+  {"from": "why", "to": "ovl", "label": "prefill"},
+  {"from": "pool", "to": "gate"},
+  {"from": "ovl", "to": "gate"},
+  {"from": "gate", "to": "end", "label": "да"}
+ ]
+}

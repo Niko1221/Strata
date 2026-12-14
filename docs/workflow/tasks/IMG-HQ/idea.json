@@ -1,0 +1,20 @@
+{
+  "taskId": "IMG-HQ",
+  "title": "Рабочие кванты viggle4 и TE8",
+  "nodes": [
+    {"id": "start", "label": "Q4 был тестовым; нужен максимум качества", "shape": "start"},
+    {"id": "q5", "label": "Q5_K_M 5.01 ГБ resident (TE4) — быстрый", "shape": "process"},
+    {"id": "q8", "label": "Q8_0 7.59 ГБ streamed (TE8) — near-lossless", "shape": "process"},
+    {"id": "gate", "label": "PASS, PSNR(Q8 vs Q4) > 25 дБ, время", "shape": "decision"},
+    {"id": "finish", "label": "профили viggle4_q5 / viggle4_q8", "shape": "end"},
+    {"id": "arch", "label": "иначе ARCHIVED", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "q5"},
+    {"from": "start", "to": "q8"},
+    {"from": "q5", "to": "gate"},
+    {"from": "q8", "to": "gate"},
+    {"from": "gate", "to": "finish", "label": "да"},
+    {"from": "gate", "to": "arch", "label": "нет"}
+  ]
+}

@@ -1,0 +1,1 @@
+Backends: CUDA (sm_86) собран и прогнан. HIP/SYCL/Metal не запускались.

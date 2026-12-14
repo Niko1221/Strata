@@ -1,0 +1,19 @@
+flowchart TD
+  start(["parse: prompt, frames N, fps, size, seed, profile"])
+  vary["vary: seed+i для кадров 0..N-1"]
+  blend["blend: 2 кадра (seed, seed+1), альфа i/N"]
+  zoom["zoompan: 1 кадр, кроп 1 -&gt; 1/1.3"]
+  run["strata-image --steps 4 --sigmas dynamic --dit-mode resident"]
+  apng["Pillow APNG: save_all, duration=1000/fps, loop"]
+  gif["Pillow GIF из тех же кадров"]
+  finish(["отчёт: кадры, fps, секунды, пути"])
+
+  start --> vary
+  start --> blend
+  start --> zoom
+  vary --> run
+  blend --> run
+  zoom --> run
+  run --> apng
+  apng --> gif
+  gif --> finish

@@ -1,0 +1,14 @@
+flowchart TD
+  start(["Старт: PLE gather host→H2D"])
+  hit{"Строка в VRAM-кэше?"}
+  fast["Попадание: сразу в эмбеддинг"]
+  miss["Промах: host/SSD → H2D"]
+  gate{"pp дельты +5 % и ответы равны?"}
+  end(["FAST/FULL, N-ревью"])
+
+  start --> hit
+  hit -- "да" --> fast
+  hit -- "нет" --> miss
+  fast --> gate
+  miss --> gate
+  gate -- "да" --> end

@@ -1,0 +1,188 @@
+{
+ "version": 1,
+ "oursRef": "949d82231",
+ "upstreamRef": "3c18849d1",
+ "candidateRef": "sync/upstream-3c18849d1",
+ "decision": "upstream",
+ "rationale": "v0.2.29 -> upstream +62 (Intel Arc/SYCL, Control 0.1.78, release tools); 1 конфликт: settings-register = upstream + пересборка.",
+ "matrix": [
+  {
+   "id": "settings-register",
+   "oursAnchor": "generated register (форк)",
+   "upstreamAnchor": "generated register (v0.2.29)",
+   "anchorLocations": {
+    "ours": {
+     "ref": "949d82231",
+     "path": "engine/terminal/data/settings-register.json",
+     "symbol": "settings"
+    },
+    "upstream": {
+     "ref": "3c18849d1",
+     "path": "engine/terminal/data/settings-register.json",
+     "symbol": "settings"
+    }
+   },
+   "anchorStatus": "resolved",
+   "anchorMethod": {
+    "method": "file-content",
+    "command": [
+     "git",
+     "show",
+     "3f72fa282:engine/terminal/data/settings-register.json"
+    ],
+    "checkedRefs": [
+     "949d82231",
+     "3f72fa282",
+     "sync/upstream-3f72fa282"
+    ],
+    "notes": "Файл генерируется tools/settings_register.py; сравнение — размер/ключи, финальная сверка --check после сборки."
+   },
+   "anchorEvidence": [
+    "evidence/anchors/register-upstream.txt"
+   ],
+   "upstreamStatus": "resolved",
+   "oursAlgorithm": "реестр форка (после 7f7dda380)",
+   "upstreamAlgorithm": "реестр v0.2.29",
+   "contract": {
+    "ours": "allow_sub8",
+    "upstream": "STRATA_GU_NT512",
+    "equivalence": "compatible-with-conditions",
+    "numericalTolerance": null,
+    "determinism": "preserved",
+    "boundaryBehavior": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "errorBehavior": "Ошибки ловит сборка candidate и тесты; runtime — GPU-приёмка.",
+    "sessionSemantics": "KV/session/MTP не затрагиваются этими решениями."
+   },
+   "route": {
+    "ours": "oursRef → allow_sub8",
+    "upstream": "upstreamRef → STRATA_GU_NT512",
+    "candidate": "sync/upstream-209be8e61 @ f0343f3d2",
+    "target": "Strata fork; RTX 3060 Ti; CUDA 13.3 / MSVC 14.51",
+    "dispatch": "Отдельная строка; соседние строки файла не заменяются.",
+    "defaultFlags": "Дефолты не меняются.",
+    "fallback": "Штатный fallback сохраняется.",
+    "gate": "Условие: default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "verified": false,
+    "evidence": []
+   },
+   "invariants": [
+    {
+     "id": "iq_kernels-invariant",
+     "statement": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+     "ours": "preserved",
+     "upstream": "not-applicable",
+     "candidate": "unknown",
+     "changed": false,
+     "evidence": [
+      "evidence/anchors/iq_kernels-allow_sub8.txt",
+      "evidence/anchors/iq_kernels-STRATA_GU_NT512.txt"
+     ]
+    }
+   ],
+   "resources": {
+    "ours": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "upstream": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "candidate": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "comparison": "Замеры не подставляются; build/GPU — отдельным прогоном.",
+    "measurementStatus": "not-measured",
+    "evidence": []
+   },
+   "coverage": {
+    "ours": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "upstream": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "candidate": {
+     "backends": [],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [],
+     "models": []
+    },
+    "status": "declared",
+    "gaps": [
+     "Candidate build/tests — отдельный прогон; GPU-приёмка после."
+    ],
+    "evidence": []
+   },
+   "compatibility": {
+    "assessment": "compatible-with-conditions",
+    "conditions": [
+     "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют"
+    ],
+    "ours": [
+     "allow_sub8"
+    ],
+    "upstream": [
+     "STRATA_GU_NT512"
+    ],
+    "candidate": [],
+    "evidence": []
+   },
+   "adaptationCost": {
+    "changedFiles": 1,
+    "changedLines": 0,
+    "conflictZones": 1,
+    "adapterLines": 0,
+    "effort": "low",
+    "nextMergeRisk": "medium",
+    "reversible": true,
+    "rationale": "Решение по фактическим конфликт-маркерам merge 209be8e61."
+   },
+   "reworkEffect": "same",
+   "decision": "upstream",
+   "reason": "Генерируемый файл: берём upstream и пересобираем генератором; --check после сборки.",
+   "evidence": [],
+   "commitRef": "26dd17143"
+  }
+ ],
+ "invariantsChanged": false,
+ "evidence": {},
+ "checks": {},
+ "warningAcknowledgments": [],
+ "thresholds": {},
+ "architectureReview": {},
+ "acceptance": {}
+}

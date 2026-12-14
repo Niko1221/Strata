@@ -1,0 +1,294 @@
+diff --git a/docs/FORK-GUIDE.en.md b/docs/FORK-GUIDE.en.md
+index c19dbb64d..8f358e849 100644
+--- a/docs/FORK-GUIDE.en.md
++++ b/docs/FORK-GUIDE.en.md
+@@ -111,6 +111,9 @@ Animations: `python terminal/tools/image/animate.py --prompt "..." --frames 8 --
+ --profile viggle4 --cond-cache D:/Strata/cache/cond -o out.apng` (`--gif` builds a GIF instead of APNG).
+ `--cond-cache` caches the prompt's text embeddings: repeated frames skip the TE (-20% on a series).
+ 
++The web UI's Images tab has an **Animate** block (Frames, FPS, Motion, APNG/GIF): the same
++`animate.py` through `POST /v1/images/animations`, one GPU job at a time.
++
+ ## 8. Chat q36/q4
+ 
+ - `--model abiray` — Qwen4 q4_lite: prefill 4096, KV fp16 up to 32k and q4_0 above, reserve 512 MiB,
+diff --git a/docs/FORK-GUIDE.ru.md b/docs/FORK-GUIDE.ru.md
+index ec690a242..db32a4526 100644
+--- a/docs/FORK-GUIDE.ru.md
++++ b/docs/FORK-GUIDE.ru.md
+@@ -112,6 +112,9 @@ API: `POST /v1/images/generations` с телом `{"prompt": "...", "size": "768
+ --profile viggle4 --cond-cache D:/Strata/cache/cond -o out.apng` (`--gif` — вместо APNG собрать GIF).
+ `--cond-cache` кэширует текстовые эмбеддинги промпта: повторные кадры не кодируют TE (−20 % на серии).
+ 
++В веб-морде на вкладке Images есть блок **Animate** (Frames, FPS, Motion, APNG/GIF): это тот же
++`animate.py` через `POST /v1/images/animations`, одна GPU-задача за раз.
++
+ ## 8. Чат q36/q4
+ 
+ - `--model abiray` — Qwen4 q4_lite: prefill 4096, KV fp16 до 32k и q4_0 выше, reserve 512 МиБ,
+diff --git a/terminal/serve/images.py b/terminal/serve/images.py
+index 0a5050e5e..4557b801a 100644
+--- a/terminal/serve/images.py
++++ b/terminal/serve/images.py
+@@ -71,7 +71,7 @@ VAE_BACKEND = ("Image generation is set to use Strata's own picture decoder (\"v
+                "for {backend}. Set \"vae_decoder\" to \"sdcpp\" in the images settings.")   # {backend}: as setup prints it
+ SIZE_STEP = 32                     # sd.cpp's Qwen-Image-2.1 docs: dimensions divisible by 32
+ MIN_SIDE = 256
+-FILE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
++FILE_NAME = re.compile(r"^[0-9a-f]{32}\.(png|gif)$")
+ STEP_LINE = re.compile(r"\|\s*(\d+)/(\d+)\s*-")      # sd.cpp's progress bar: "|====    | 3/8 - 14.1s/it"
+ 
+ 
+@@ -139,6 +139,33 @@ def parse_request(req: dict, cfg: dict) -> dict:
+             "background": background}
+ 
+ 
++ANIM_MOTIONS = ("vary", "blend", "zoompan")
++
++
++def parse_animation(req: dict, cfg: dict) -> dict:
++    """The fields of one /v1/images/animations request (the Images tab's Animate button), checked."""
++    prompt = req.get("prompt")
++    if not isinstance(prompt, str) or not prompt.strip():
++        raise ImageRequestError("prompt: a non-empty string")
++    if len(prompt) > 16000 or "\0" in prompt:
++        raise ImageRequestError("prompt: at most 16000 characters, no NUL")
++    w, h = parse_size(req.get("size"), int(cfg.get("max_side") or 2048))
++    frames = _int_field(req, "frames", 2, 64, 8)
++    fps = _int_field(req, "fps", 1, 30, 4)
++    motion = req.get("motion") or "vary"
++    if motion not in ANIM_MOTIONS:
++        raise ImageRequestError("motion: vary, blend or zoompan")
++    fmt = req.get("format") or "apng"
++    if fmt not in ("apng", "gif"):
++        raise ImageRequestError("format: apng or gif")
++    seed = _int_field(req, "seed", 0, 2**62, None)
++    if seed is None:
++        seed = random.SystemRandom().randrange(0, 2**31)
++    return {"prompt": prompt, "width": w, "height": h, "n": 1, "steps": int(cfg.get("steps") or TURBO_STEPS),
++            "seed": seed, "frames": frames, "fps": fps, "motion": motion, "format": fmt,
++            "response_format": "url", "background": "auto"}
++
++
+ def write_prompt(work: Path, prompt: str) -> Path:
+     """The job's prompt as a file for sd-cli's --prompt-file, readable by this user only (#4202).  Not on the command line:
+     every local account can read a process's arguments (ps, /proc/<pid>/cmdline).  Written as UTF-8 without newline
+@@ -458,7 +485,8 @@ class ImageGen:
+ 
+     def _prune(self) -> None:
+         """Keep the newest keep_files PNGs of response_format url (the oldest go)."""
+-        files = sorted((p for p in self.dir.glob("*.png") if FILE_NAME.match(p.name)), key=lambda p: p.stat().st_mtime)
++        files = sorted((p for p in list(self.dir.glob("*.png")) + list(self.dir.glob("*.gif"))
++                        if FILE_NAME.match(p.name)), key=lambda p: p.stat().st_mtime)
+         for p in files[:max(0, len(files) - self.keep_files)]:
+             with contextlib.suppress(OSError):
+                 p.unlink()
+@@ -584,9 +612,9 @@ class ImageGen:
+             self._say(f"image: the picture keeps its transparency (it could not be put on white: {e})")
+             return png, png_has_alpha(png)
+ 
+-    def store(self, data: bytes) -> str:
+-        """Keep one PNG for response_format url -> its file name (32 random hex digits: the name is the access)."""
+-        name = secrets.token_hex(16) + ".png"
++    def store(self, data: bytes, ext: str = ".png") -> str:
++        """Keep one file (PNG, APNG or GIF) for response_format url -> its name (32 random hex digits: the access)."""
++        name = secrets.token_hex(16) + ext
+         (self.dir / name).write_bytes(data)
+         self._prune()
+         return name
+@@ -605,6 +633,63 @@ class ImageGen:
+                 "background": "transparent" if job.get("background") == "transparent" or job.get("alpha_kept")
+                 else "opaque"}
+ 
++    def run_animation(self, job: dict, cancel: threading.Event | None = None) -> tuple[bytes, str, dict]:
++        """Run tools/image/animate.py for the request -> (the APNG/GIF bytes, the extension, figures).  The caller
++        holds the GPU turn; ImageJobFailed when animate fails, times out or is cancelled."""
++        import shutil
++        import sys
++        script = Path(__file__).resolve().parents[1] / "tools" / "image" / "animate.py"
++        if not script.is_file():
++            raise ImageJobFailed(f"the animator is not installed ({script})")
++        token = secrets.token_hex(8)
++        ext = ".gif" if job["format"] == "gif" else ".apng"
++        out = self.dir / f"anim_{token}{ext}"
++        gif = self.dir / f"anim_{token}.gif"          # animate's --gif takes the output path, not a flag
++        work = self.dir / f"animwork_{token}"
++        cmd = [sys.executable, str(script), "--prompt", job["prompt"], "--frames", str(job["frames"]),
++               "--fps", str(job["fps"]), "--size", f"{job['width']}x{job['height']}", "--motion", job["motion"],
++               "--seed", str(job["seed"]), "--profile", str(self.cfg.get("profile") or "quality"),
++               "--work", str(work), "-o", str(out)]
++        if job["format"] == "gif":
++            cmd += ["--gif", str(gif)]
++        env = dict(os.environ)
++        libs = [str(x) for x in (self.cfg.get("lib_dirs") or [])]
++        if libs:
++            env["PATH"] = os.pathsep.join(libs + ([env["PATH"]] if env.get("PATH") else []))
++        t0 = time.monotonic()
++        try:
++            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                                    text=True, encoding="utf-8", errors="replace")
++            while True:
++                if cancel is not None and cancel.is_set():
++                    proc.kill()
++                    raise ImageJobFailed("animation cancelled")
++                try:
++                    proc.wait(timeout=0.5)
++                    break
++                except subprocess.TimeoutExpired:
++                    if time.monotonic() - t0 > float(self.cfg.get("timeout_s") or 3600):
++                        proc.kill()
++                        raise ImageJobFailed("animation timed out")
++            out_text = (proc.stdout.read() if proc.stdout else "") or ""
++            produced = gif if job["format"] == "gif" else out
++            if proc.returncode != 0 or not produced.is_file():
++                lines = out_text.strip().splitlines()[-4:]
++                raise ImageJobFailed("the animator failed (rc=%d)%s" % (proc.returncode,
++                                                                        (": " + " | ".join(lines)) if lines else ""))
++            data = produced.read_bytes()
++        finally:
++            with contextlib.suppress(OSError):
++                shutil.rmtree(work, ignore_errors=True)
++            for p in (out, gif):
++                with contextlib.suppress(OSError):
++                    p.unlink(missing_ok=True)        # store() keeps the returned bytes under a random name
++        secs = time.monotonic() - t0
++        self.totals["jobs"] += 1
++        self.totals["seconds"] += secs
++        return data, ext, {"seconds": round(secs, 2), "frames": job["frames"], "fps": job["fps"],
++                           "motion": job["motion"], "size": f"{job['width']}x{job['height']}"}
++
+     def status(self) -> dict:
+         out = {"enabled": True, "model": self.model, "backend": self.cfg.get("backend"),
+                "quant": self.cfg.get("quant"), "gpu_policy": self.policy, **self.totals}
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 74a9c4e13..12934421e 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -8274,7 +8274,7 @@ def make_handler(svc: Service):
+                     return
+                 body = f.read_bytes()
+                 self.send_response(200)
+-                self.send_header("Content-Type", "image/png")
++                self.send_header("Content-Type", "image/gif" if f.suffix.lower() == ".gif" else "image/png")
+                 self.send_header("Cache-Control", "private, max-age=86400")
+                 self.send_header("Content-Length", str(len(body)))
+                 self.end_headers()
+@@ -8513,6 +8513,8 @@ def make_handler(svc: Service):
+                     self._count_tokens(req)
+                 elif path == "/v1/images/generations":
+                     self._images(req)
++                elif path == "/v1/images/animations":
++                    self._images_animations(req)
+                 else:
+                     self._json(404, {"error": {"message": "not found"}})
+             except EngineNonFinite as e:                    # #879, twice: not the request's fault
+@@ -8616,6 +8618,36 @@ def make_handler(svc: Service):
+             scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else "http"
+             self._json(200, gen.response(images, job, figures, f"{scheme}://{host}"))
+ 
++        def _images_animations(self, req):
++            """POST /v1/images/animations: a frame series through tools/image/animate.py in the GPU's turn."""
++            gen = svc.images
++            if gen is None:
++                self._json(404, {"error": {"type": "invalid_request_error", "code": "images_not_set_up",
++                                           "message": "image generation is not set up on this server (run setup "
++                                                      "with --images qwen-image)"}})
++                return
++            job = images_api.parse_animation(req, gen.cfg)       # ImageRequestError (a ValueError): 400
++            svc.last_request_at = time.time()
++            cancel = threading.Event()
++            self._watch_client(cancel)
++            print(f"[strata] animation: {job['width']}x{job['height']}, {job['frames']} frames, {job['fps']} fps, "
++                  f"{job['motion']}, seed {job['seed']}", flush=True)
++            try:
++                with images_api.gpu_turn(svc, gen, job, cancel) as policy:
++                    data, ext, figures = gen.run_animation(job, cancel)
++            except images_api.ImageJobFailed as e:
++                self._json(500, {"error": {"type": "server_error", "code": "animation_failed", "message": str(e)}})
++                return
++            name = gen.store(data, ext)
++            host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
++            scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else "http"
++            print(f"[strata] animation done in {figures['seconds']:.1f} s ({policy})", flush=True)
++            self._json(200, {"created": int(time.time()), "model": gen.model, "gpu_policy": policy,
++                             "data": [{"url": f"{scheme}://{host}/v1/images/files/{name}",
++                                       "type": "gif" if ext == ".gif" else "apng",
++                                       "frames": job["frames"], "fps": job["fps"], "seed": job["seed"]}],
++                             "size": f"{job['width']}x{job['height']}", "strata": figures})
++
+         def _props(self):
+             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]
+             if model not in svc.model_names():
+diff --git a/terminal/serve/web/app.js b/terminal/serve/web/app.js
+index 11a262698..4e0cd7b53 100644
+--- a/terminal/serve/web/app.js
++++ b/terminal/serve/web/app.js
+@@ -1924,3 +1924,44 @@ $("img-form").onsubmit = async (ev) => {
+     paintLive();
+   }
+ };
++
++// POST /v1/images/animations: a frame series through tools/image/animate.py
++$("img-anim").onclick = async () => {
++  const prompt = $("img-prompt").value.trim();
++  if (!prompt) { $("img-prompt").focus(); return; }
++  const body = {prompt, size: $("img-size").value, motion: $("img-motion").value,
++                format: $("img-anim-format").value,
++                frames: Number($("img-frames").value || 8), fps: Number($("img-fps").value || 4)};
++  if ($("img-seed").value !== "") body.seed = Number($("img-seed").value);
++  imageBusy = true;
++  $("img-go").disabled = true;
++  $("img-anim").disabled = true;
++  paintLive();
++  const t0 = performance.now();
++  $("img-hint").textContent = "Animating\u2026 (" + body.frames + " frames; a few minutes on a small GPU)";
++  try {
++    const r = await fetch("v1/images/animations", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
++    const j = await r.json();
++    if (!r.ok) throw new Error((j.error && j.error.message) || r.statusText);
++    for (const d of j.data) {
++      const fig = document.createElement("figure");
++      const img = document.createElement("img");
++      img.src = d.url;
++      img.alt = prompt;
++      const cap = document.createElement("figcaption");
++      cap.textContent = `${j.size}, ${d.frames} frames @ ${d.fps} fps (${d.type}), seed ${d.seed}, ` +
++                        `${((performance.now() - t0) / 1000).toFixed(0)} s: ${prompt}`;
++      fig.append(img, cap);
++      $("img-results").prepend(fig);
++    }
++    $("img-hint").textContent = "Done. Right-click the animation to save it.";
++  } catch (e) {
++    $("img-hint").textContent = "";
++    toast("error", "No animation", String(e.message || e), 8000);
++  } finally {
++    imageBusy = false;
++    $("img-go").disabled = false;
++    $("img-anim").disabled = false;
++    paintLive();
++  }
++};
+diff --git a/terminal/serve/web/index.html b/terminal/serve/web/index.html
+index eacf9f7cb..5bcec84ad 100644
+--- a/terminal/serve/web/index.html
++++ b/terminal/serve/web/index.html
+@@ -112,7 +112,18 @@
+             <input class="st-input" id="img-seed" type="number" min="0" placeholder="random"></label>
+           <button type="submit" class="st-btn st-btn--primary" id="img-go">Generate</button>
+         </div>
+-        <span class="composer-hint" id="img-hint">One image at a time; a chat request waits for it (and the other way round).</span>
++        <div class="img-row">
++          <label class="st-field">Frames
++            <input class="st-input" id="img-frames" type="number" min="2" max="64" value="8"></label>
++          <label class="st-field">FPS
++            <input class="st-input" id="img-fps" type="number" min="1" max="30" value="4"></label>
++          <label class="st-field">Motion
++            <select class="st-input" id="img-motion"><option value="vary">vary</option><option value="blend">blend</option><option value="zoompan">zoompan</option></select></label>
++          <label class="st-field">Animation file
++            <select class="st-input" id="img-anim-format"><option value="apng">APNG</option><option value="gif">GIF</option></select></label>
++          <button type="button" class="st-btn" id="img-anim">Animate</button>
++        </div>
++        <span class="composer-hint" id="img-hint">One job at a time; a chat request waits for it (and the other way round).</span>
+       </form>
+       <div class="img-results" id="img-results"></div>
+     </div>

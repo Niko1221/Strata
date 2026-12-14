@@ -14,6 +14,9 @@
   "chat.deleted": "채팅을 삭제했습니다",
   "chat.empty": "무엇이든 물어보세요",
   "chat.emptyModel": "{model}은(는) 이 PC에서 실행됩니다. 밖으로 나가는 것은 없습니다.",
+  "chat.finishFromThinking": "이 생각으로 답하기",
+  "chat.finishFromThinkingTitle": "멈추기 전까지 모델이 생각해 낸 내용으로 답을 씁니다. 더 생각하지 않습니다.",
+  "chat.fromStoppedThinking": "멈춘 생각에서 나온 답변",
   "chat.image": "이미지",
   "chat.interrupted": "중단됨",
   "chat.interruptedLower": "중단됨",
@@ -24,8 +27,12 @@
   "chat.projectionOn": "프로젝션 켜짐",
   "chat.stopped": "중지됨",
   "chat.stoppedLower": "중지됨",
-  "chat.tokens": {"other": "토큰 {n}개"},
-  "chat.toolCalls": {"other": "도구 호출 {n}회"},
+  "chat.tokens": {
+    "other": "토큰 {n}개"
+  },
+  "chat.toolCalls": {
+    "other": "도구 호출 {n}회"
+  },
   "chat.toolLimit": "도구 라운드 한도 {n}회에서 중지됨 (mcp.max_rounds)",
   "chat.untitled": "새 채팅",
   "chat.you": "나",
@@ -116,15 +123,21 @@
   "hist.editAnswerTitle": "답변의 텍스트를 고칩니다. 요청은 전송되지 않습니다.",
   "hist.editLabel": "답변 편집",
   "hist.editNote": "답변의 이전 추론과 도구 호출이 제거됩니다. 요청은 전송되지 않습니다.",
-  "hist.editRemoves": {"other": "저장하면 이후 메시지 {n}개가 숨겨집니다. "},
+  "hist.editRemoves": {
+    "other": "저장하면 이후 메시지 {n}개가 숨겨집니다. "
+  },
   "hist.edited": "편집됨",
-  "hist.editedHidden": {"other": "답변을 편집했습니다. 메시지 {n}개 숨김"},
+  "hist.editedHidden": {
+    "other": "답변을 편집했습니다. 메시지 {n}개 숨김"
+  },
   "hist.editedOnly": "답변을 편집했습니다",
   "hist.empty": "답변이 비어 있습니다",
   "hist.emptyText": "저장하기 전에 내용을 입력하세요.",
   "hist.finishFirst": "먼저 열려 있는 것을 마무리하세요",
   "hist.finishFirstText": "저장하거나 취소를 누르세요.",
-  "hist.hidden": {"other": "메시지 {n}개 숨김"},
+  "hist.hidden": {
+    "other": "메시지 {n}개 숨김"
+  },
   "hist.lostText": "이 브라우저에는 이름만 남아 있고 내용은 없습니다. 새 채팅을 시작해 다시 첨부하세요.",
   "hist.lostText2": "이 브라우저에는 이름만 남아 있고 내용은 없습니다. 다시 첨부하세요.",
   "hist.lostTitle": "첨부 파일을 다시 추가해야 합니다",
@@ -137,6 +150,15 @@
   "hist.rewind": "여기로 되감기",
   "hist.rewindTitle": "채팅의 이 지점으로 돌아갑니다",
   "hist.save": "저장",
+  "images.animate": "애니메이션 만들기",
+  "images.help.format": "파일: APNG는 최고 품질로 더 크고, GIF는 더 작고(256색) 어디서나 재생됩니다.",
+  "images.help.fps": "FPS: 부드러움. 8–12는 제스처, 24는 영화 느낌.",
+  "images.help.frames": "프레임: 이미지 수. 재생 시간 = 프레임 / FPS 초. 많을수록 오래 걸립니다.",
+  "images.help.motion": "Motion: vary는 서로 다른 N장(가장 느림), blend는 두 정지 이미지의 부드러운 전환, zoompan은 한 장을 천천히 확대(가장 빠름).",
+  "images.help.profile": "모델과 단계 수는 서버 프로필에서 옵니다: viggle4는 4단계(빠름), quality는 Sakura 8단계(최고), chatr_bf16은 35단계(가장 느림).",
+  "images.help.seed": "Seed: 같은 seed는 같은 그림을 재현합니다. 비우면 무작위.",
+  "images.help.size": "크기: 클수록 더 자세하고 느립니다. 512x512가 가장 빠르고, 768x768이 만능입니다.",
+  "images.help.title": "어떤 설정이 더 빠르고 더 좋은지",
   "math.source": "수식 원문 ({reason})",
   "model.alreadyUnloaded": "이미 해제되어 있습니다",
   "model.busy": "모델이 사용 중입니다",
@@ -209,7 +231,13 @@
   "sidebar.delete": "이 채팅 삭제",
   "sidebar.deleteShort": "삭제",
   "sidebar.expand": "채팅 목록 열기",
-  "sidebar.foot": {"other": "채팅 {n}개 · 이 브라우저에 저장됨"},
+  "sidebar.foot": {
+    "other": "채팅 {n}개 · 이 브라우저에 저장됨"
+  },
+  "sidebar.import": "저장한 채팅 가져오기",
+  "sidebar.importFailed": "가져올 내용이 없습니다",
+  "sidebar.importFailedText": "이 파일에는 채팅 내용이 없습니다. '이 채팅을 Markdown으로 저장'으로 저장한 파일을 고르세요.",
+  "sidebar.imported": "채팅을 가져왔습니다",
   "sidebar.nameFor": "이 채팅의 이름",
   "sidebar.noMatch": "일치하는 채팅이 없습니다",
   "sidebar.none": "아직 채팅이 없습니다",
@@ -238,8 +266,8 @@
   "toast.keyAbout2": "API 키가 필요합니다. 정보 > 설정에 입력하세요.",
   "toast.keyFrom": "서버를 시작할 때 사용한 키입니다. --api-key, STRATA_API_KEY, 실행 설정의 api_key, 또는 이 컴퓨터 밖으로 공유할 때 strata launch가 만든 sk-strata- 키입니다.",
   "toast.keyNeeded": "이 서버에는 API 키가 필요합니다. 정보 > 설정에 입력하세요.",
-  "toast.requestFailed": "요청이 실패했습니다",
   "toast.pictureDraft": "읽을 수 없는 사진을 메시지 입력란에서 제거한 다음 다시 보내세요.",
+  "toast.requestFailed": "요청이 실패했습니다",
   "tool.arguments": "인수",
   "tool.beingWritten": "(작성 중)",
   "tool.chars": "{n}자",
@@ -250,12 +278,5 @@
   "tool.running": "실행 중",
   "tool.skipped": "실행 안 됨",
   "tool.writing": "작성 중",
-  "undo": "실행 취소",
-  "sidebar.import": "저장한 채팅 가져오기",
-  "sidebar.imported": "채팅을 가져왔습니다",
-  "sidebar.importFailed": "가져올 내용이 없습니다",
-  "sidebar.importFailedText": "이 파일에는 채팅 내용이 없습니다. '이 채팅을 Markdown으로 저장'으로 저장한 파일을 고르세요.",
-  "chat.finishFromThinking": "이 생각으로 답하기",
-  "chat.finishFromThinkingTitle": "멈추기 전까지 모델이 생각해 낸 내용으로 답을 씁니다. 더 생각하지 않습니다.",
-  "chat.fromStoppedThinking": "멈춘 생각에서 나온 답변"
+  "undo": "실행 취소"
 }

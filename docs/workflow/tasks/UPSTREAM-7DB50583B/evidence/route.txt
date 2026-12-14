@@ -1,0 +1,1 @@
+Route: дефолтный q4lite/q36-путь; новые модули opt-in (STRATA_Q4_MONOMOE/SPECMOEOFF); route baseline — accept-7db.

@@ -1,0 +1,25 @@
+{
+  "taskId": "IMG-ANIM",
+  "title": "Алгоритм аниматора",
+  "nodes": [
+    {"id": "start", "label": "parse: prompt, frames N, fps, size, seed, profile", "shape": "start"},
+    {"id": "vary", "label": "vary: seed+i для кадров 0..N-1", "shape": "process"},
+    {"id": "blend", "label": "blend: 2 кадра (seed, seed+1), альфа i/N", "shape": "process"},
+    {"id": "zoom", "label": "zoompan: 1 кадр, кроп 1 -> 1/1.3", "shape": "process"},
+    {"id": "run", "label": "strata-image --steps 4 --sigmas dynamic --dit-mode resident", "shape": "process"},
+    {"id": "apng", "label": "Pillow APNG: save_all, duration=1000/fps, loop", "shape": "process"},
+    {"id": "gif", "label": "Pillow GIF из тех же кадров", "shape": "process"},
+    {"id": "finish", "label": "отчёт: кадры, fps, секунды, пути", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "vary"},
+    {"from": "start", "to": "blend"},
+    {"from": "start", "to": "zoom"},
+    {"from": "vary", "to": "run"},
+    {"from": "blend", "to": "run"},
+    {"from": "zoom", "to": "run"},
+    {"from": "run", "to": "apng"},
+    {"from": "apng", "to": "gif"},
+    {"from": "gif", "to": "finish"}
+  ]
+}

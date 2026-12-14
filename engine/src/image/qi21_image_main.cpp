@@ -4,7 +4,8 @@
 //
 //   strata-image --te <Qwen3-VL text encoder .gguf> --dit <qwen-image-2.1 DiT .gguf> --vae <VAE .safetensors>
 //                --prompt TEXT -o OUT.png [--width 1024] [--height 1024] [--seed 42] [--steps 8]
-//                [--dump DIR] [--report FILE.json] [--threads N] [--plan auto|resident|te-released] [--te-mode auto|resident|streamed]
+//                [--dump DIR] [--report FILE.json] [--threads N] [--plan auto|resident|te-released]
+//                [--te-mode auto|resident|streamed] [--dit-mode auto|resident|streamed]
 //
 // The pipeline, part by part (each a tested piece of its own):
 //   tokens      Qwen2Tok + qwen_image_tokens (src/image/te/qwen2_tok.cpp; ids identical to sd.cpp's)
@@ -54,7 +55,15 @@
 #include <cuda_runtime.h>
 #endif
 
+#if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
+#else
 #include <sys/resource.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -64,6 +73,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -79,10 +89,93 @@ using clk = std::chrono::steady_clock;
 
 double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
 
+// ---- condition cache: prompt + TE file -> the condition rows, so a repeated prompt skips the text encoder.
+// Key = TE absolute path + size + mtime + te-mode + cfg flag + prompt + negative; a hit short-circuits TE open.
+struct CondCache {
+    int C = 0, L = 0, L0 = 0;
+    std::vector<float> cond, cond0;
+};
+
+uint64_t fnv1a64(const std::string& s) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+std::string cond_cache_key(const std::string& te_path, const std::string& prompt, const std::string& negative, int te_mode,
+                           bool cfg) {
+    std::error_code ec;
+    const auto size = (long long) fs::file_size(te_path, ec);
+    const auto mt = (long long) fs::last_write_time(te_path, ec).time_since_epoch().count();
+    std::string s = "strata-cond-v1|";
+    s += fs::absolute(te_path, ec).lexically_normal().string();
+    s += "|" + std::to_string(size) + "|" + std::to_string(mt) + "|te" + std::to_string(te_mode) + "|" +
+         (cfg ? "cfg" : "nocfg");
+    s += "|" + prompt + "\x1f" + negative;
+    char b[17];
+    std::snprintf(b, sizeof b, "%016llx", (unsigned long long) fnv1a64(s));
+    return b;
+}
+
+bool cond_cache_load(const fs::path& p, CondCache* c) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return false;
+    char magic[8];
+    uint32_t ver = 0, C = 0, L = 0, L0 = 0, rsv = 0;
+    in.read(magic, 8);
+    if (!in || std::memcmp(magic, "STRCOND1", 8) != 0) return false;
+    in.read(reinterpret_cast<char*>(&ver), 4);
+    in.read(reinterpret_cast<char*>(&C), 4);
+    in.read(reinterpret_cast<char*>(&L), 4);
+    in.read(reinterpret_cast<char*>(&L0), 4);
+    in.read(reinterpret_cast<char*>(&rsv), 4);
+    if (!in || ver != 1 || C == 0 || L == 0 || L > 100000 || L0 > 100000) return false;
+    c->C = (int) C;
+    c->L = (int) L;
+    c->L0 = (int) L0;
+    c->cond.assign((size_t) C * L, 0.0f);
+    c->cond0.assign((size_t) C * L0, 0.0f);
+    in.read(reinterpret_cast<char*>(c->cond.data()), (std::streamsize) c->cond.size() * 4);
+    in.read(reinterpret_cast<char*>(c->cond0.data()), (std::streamsize) c->cond0.size() * 4);
+    return (bool) in && in.peek() == std::char_traits<char>::eof();
+}
+
+bool cond_cache_save(const fs::path& p, const CondCache& c) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    const fs::path tmp = fs::path(p.string() + ".tmp");
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        const uint32_t ver = 1, C = (uint32_t) c.C, L = (uint32_t) c.L, L0 = (uint32_t) c.L0, rsv = 0;
+        out.write("STRCOND1", 8);
+        out.write(reinterpret_cast<const char*>(&ver), 4);
+        out.write(reinterpret_cast<const char*>(&C), 4);
+        out.write(reinterpret_cast<const char*>(&L), 4);
+        out.write(reinterpret_cast<const char*>(&L0), 4);
+        out.write(reinterpret_cast<const char*>(&rsv), 4);
+        out.write(reinterpret_cast<const char*>(c.cond.data()), (std::streamsize) c.cond.size() * 4);
+        out.write(reinterpret_cast<const char*>(c.cond0.data()), (std::streamsize) c.cond0.size() * 4);
+        if (!out) return false;
+    }
+    fs::remove(p, ec);
+    fs::rename(tmp, p, ec);
+    return !ec;
+}
+
 double host_peak_gb() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX c{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), sizeof c)) return 0.0;
+    return (double) c.PeakWorkingSetSize / 1e9;
+#else
     struct rusage ru {};
     getrusage(RUSAGE_SELF, &ru);
     return ru.ru_maxrss * 1024.0 / 1e9;   // Linux: KiB
+#endif
 }
 
 // The driver's view of device memory in use (total - free), sampled on a thread; reset() starts a new stage.
@@ -167,7 +260,10 @@ int usage() {
     std::fprintf(stderr,
                  "usage: strata-image --te TE.gguf --dit DIT.gguf --vae VAE.safetensors --prompt TEXT -o OUT.png\n"
                  "                    [--width 1024] [--height 1024] [--seed 42] [--steps 8] [--dump DIR] [--report FILE]\n"
-                 "                    [--threads N] [--plan auto|resident|te-released] [--te-mode auto|resident|streamed]\n");
+                 "                    [--threads N] [--plan auto|resident|te-released] [--te-mode auto|resident|streamed]\n"
+                 "                    [--dit-mode auto|resident|streamed] [--prompt-file FILE (instead of --prompt)]\n"
+                 "                    [--cond-cache DIR (skip the text encoder on a repeated prompt+TE)]\n"
+                 "                    [--warm (read the TE/DiT/VAE files into the page cache and exit)]\n");
     return 2;
 }
 
@@ -175,9 +271,12 @@ int usage() {
 
 int main(int argc, char** argv) {
     std::string te_path, dit_path, vae_path, prompt, out_png, dump_dir, report_path, plan_arg = "auto";
-    int width = 1024, height = 1024, steps = 8, threads = 8, te_mode = 0;
+    int width = 1024, height = 1024, steps = 8, threads = 8, te_mode = 0, dit_mode = 0, frames = 1;
+    std::string sigmas_arg, cond_cache_arg;
+    double cfg_scale = 1.0;
+    std::string negative;
     uint64_t seed = 42;
-    bool have_prompt = false;
+    bool have_prompt = false, warm_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -186,32 +285,90 @@ int main(int argc, char** argv) {
         else if (a == "--dit" && (v = next())) dit_path = v;
         else if (a == "--vae" && (v = next())) vae_path = v;
         else if (a == "--prompt" && (v = next())) prompt = v, have_prompt = true;
+        else if (a == "--prompt-file" && (v = next())) {              // not on the command line: ps can read argv
+            std::ifstream in(v, std::ios::binary);
+            if (!in) return usage();
+            std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (!s.empty() && s.back() == '\n') s.pop_back();
+            prompt = s;
+            have_prompt = true;
+        }
         else if ((a == "-o" || a == "--output") && (v = next())) out_png = v;
         else if (a == "--width" && (v = next())) width = std::atoi(v);
         else if (a == "--height" && (v = next())) height = std::atoi(v);
         else if (a == "--seed" && (v = next())) seed = std::strtoull(v, nullptr, 10);
         else if (a == "--steps" && (v = next())) steps = std::atoi(v);
+        else if (a == "--frames" && (v = next())) frames = std::atoi(v);
         else if (a == "--dump" && (v = next())) dump_dir = v;
         else if (a == "--report" && (v = next())) report_path = v;
         else if (a == "--threads" && (v = next())) threads = std::max(1, std::atoi(v));
         else if (a == "--plan" && (v = next())) plan_arg = v;
         else if (a == "--te-mode" && (v = next()))
             te_mode = !std::strcmp(v, "resident") ? 1 : !std::strcmp(v, "streamed") ? 2 : !std::strcmp(v, "auto") ? 0 : -1;
+        else if (a == "--dit-mode" && (v = next()))
+            dit_mode = !std::strcmp(v, "resident") ? 1 : !std::strcmp(v, "streamed") ? 2 : !std::strcmp(v, "auto") ? 0 : -1;
+        else if (a == "--sigmas" && (v = next())) sigmas_arg = v;
+        else if (a == "--cfg-scale" && (v = next())) cfg_scale = std::atof(v);
+        else if (a == "--negative" && (v = next())) negative = v;
+        else if (a == "--cond-cache" && (v = next())) cond_cache_arg = v;
+        else if (a == "--warm") warm_only = true;
         else return usage();
     }
+    if (warm_only) {                                  // IMG-WARM: page the weights in before the first request
+        std::vector<char> buf(8u << 20);
+        for (const std::string* pth : {&te_path, &dit_path, &vae_path}) {
+            if (pth->empty()) continue;
+            std::ifstream in(*pth, std::ios::binary);
+            if (!in) {
+                std::fprintf(stderr, "strata-image: warm: cannot open %s\n", pth->c_str());
+                return 1;
+            }
+            size_t total = 0;
+            while (in.read(buf.data(), (std::streamsize) buf.size()) || in.gcount() > 0) total += (size_t) in.gcount();
+            std::printf("warm %s: %zu bytes\n", pth->c_str(), total);
+        }
+        std::printf("STRATA-IMAGE WARM OK\n");
+        return 0;
+    }
+    if (frames < 1) return usage();
     if (te_path.empty() || dit_path.empty() || vae_path.empty() || !have_prompt || out_png.empty()) return usage();
-    if (steps != 8) {
-        std::fprintf(stderr, "strata-image: --steps %d is not supported; this test program runs Turbo's 8-step "
-                             "schedule only\n", steps);
+    if (steps < 1 || steps > 100) {
+        std::fprintf(stderr, "strata-image: --steps must be 1..100\n");
         return 2;
     }
     if (width < 16 || height < 16 || width % 16 || height % 16) {
         std::fprintf(stderr, "strata-image: width and height must be multiples of 16 (got %dx%d)\n", width, height);
         return 2;
     }
-    const std::vector<float> sigmas = qi21_parse_sigmas(QI21_TURBO_SIGMAS);
+    // sigmas: the caller's, else Turbo's own for its 8 steps, else uniform flow-match 1 - i/steps
+    std::vector<float> sigmas;
+    std::string sigmas_mode;
+    if (sigmas_arg == "dynamic") {
+        // FlowMatchEulerDiscreteScheduler, use_dynamic_shifting (Viggle/Qwen-Image-2.1): mu from the latent's
+        // token count (base 256 -> 8192, shift 0.5 -> 0.9), sigma' = shift*s / (1 + (shift-1)*s)
+        for (int i = 0; i <= steps; ++i) sigmas.push_back(1.0f - (float) i / (float) steps);
+        const double seq = (double) (width / 16) * (double) (height / 16);
+        const double mu = (0.9 - 0.5) * (seq - 256.0) / (8192.0 - 256.0) + 0.5;
+        const double shift = std::exp(mu);
+        for (float& sg : sigmas) sg = (float) (shift * sg / (1.0 + (shift - 1.0) * sg));
+        sigmas_mode = "dynamic";
+        std::fprintf(stderr, "strata-image: %d steps, dynamic-shift sigmas (shift %.3f for %dx%d)\n", steps, shift,
+                     width, height);
+    } else if (!sigmas_arg.empty()) {
+        sigmas = qi21_parse_sigmas(sigmas_arg);
+        sigmas_mode = "custom";
+    } else if (steps == 8) {
+        sigmas = qi21_parse_sigmas(QI21_TURBO_SIGMAS);
+        sigmas_mode = "turbo";
+    } else {
+        for (int i = 0; i <= steps; ++i) sigmas.push_back(1.0f - (float) i / (float) steps);
+        sigmas_mode = "uniform";
+        std::fprintf(stderr, "strata-image: %d steps, uniform flow-match sigmas (give --sigmas for another schedule)\n",
+                     steps);
+    }
     if ((int) sigmas.size() != steps + 1) {
-        std::fprintf(stderr, "strata-image: the Turbo schedule did not parse\n");
+        std::fprintf(stderr, "strata-image: the schedule has %zu sigmas for %d steps (need %d)\n", sigmas.size(), steps,
+                     steps + 1);
         return 2;
     }
     const fs::path dump(dump_dir);
@@ -219,9 +376,23 @@ int main(int argc, char** argv) {
     const int lw = width / 16, lh = height / 16;   // the latent: [64][lh][lw]
 
     std::vector<Stage> stages;
+    std::string cache_dir = cond_cache_arg;
+    if (cache_dir.empty()) {
+        if (const char* e = std::getenv("STRATA_IMAGE_COND_CACHE")) cache_dir = e;
+    }
+    std::string cache_key;
+    bool cache_hit = false;
+    CondCache cc;
+    if (!cache_dir.empty()) {
+        cache_key = cond_cache_key(te_path, prompt, negative, te_mode, cfg_scale != 1.0);
+        cache_hit = cond_cache_load(fs::path(cache_dir) / (cache_key + ".cond"), &cc);
+    }
+
     MemSampler mem;
     const size_t total = mem.total();
-    if ((plan_arg != "auto" && plan_arg != "resident" && plan_arg != "te-released") || te_mode < 0) return usage();
+    if ((plan_arg != "auto" && plan_arg != "resident" && plan_arg != "te-released") || te_mode < 0 || dit_mode < 0)
+        return usage();
+    const int dit_flags = dit_mode == 1 ? QI21_DIT_RESIDENT : dit_mode == 2 ? QI21_DIT_STREAMED : 0;
     const bool resident = plan_arg == "auto" ? total >= (size_t) 24 * 1000 * 1000 * 1000 : plan_arg == "resident";
     const char* plan = resident ? "resident" : "te-released";
     std::printf("strata-image: %dx%d, seed %llu, %d steps; device memory %.1f GB total -> plan %s%s\n", width, height,
@@ -254,7 +425,7 @@ int main(int argc, char** argv) {
     std::string open_note;
     auto open_dit_vae = [&]() -> bool {
         auto t0 = clk::now();
-        dit = qi21_dit_open(dit_path, -1, &err);
+        dit = qi21_dit_open(dit_path, -1, &err, dit_flags);
         if (!dit) return false;
         dit_live = true;
         vae = wan_vae_open(vae_path, -1, &err, threads);
@@ -268,33 +439,64 @@ int main(int argc, char** argv) {
 
     // ---- open
     auto t_open = clk::now();
-    std::unique_ptr<Qwen2Tok> tok = Qwen2Tok::from_gguf(te_path, &err);
-    if (!tok) return fail("tokenizer: " + err);
-    te = qwen3vl_te_open(te_path, -1, &err, te_mode, threads);
-    if (!te) return fail("text encoder: " + err);
-    te_live = true;
-    open_ms += ms_since(t_open);
-    open_note += "te: " + qwen3vl_te_open_report(te) + "; ";
+    std::unique_ptr<Qwen2Tok> tok;
+    QwenImageTokens toks;
+    int C = cc.C, L = cc.L, L0 = cc.L0;
+    std::vector<float> cond = std::move(cc.cond), cond0 = std::move(cc.cond0);
+    if (!cache_hit) {
+        tok = Qwen2Tok::from_gguf(te_path, &err);
+        if (!tok) return fail("tokenizer: " + err);
+        te = qwen3vl_te_open(te_path, -1, &err, te_mode, threads);
+        if (!te) return fail("text encoder: " + err);
+        te_live = true;
+        open_ms += ms_since(t_open);
+        open_note += "te: " + qwen3vl_te_open_report(te) + "; ";
+    } else {
+        open_note += "te: condition cache hit, " + cache_key + "; ";
+    }
     if (resident && !open_dit_vae()) return fail("open: " + err);
     stages.push_back({"open", open_ms, -1, 0, mem.take_stage_gb(), host_peak_gb(), open_note});
 
     // ---- encode
     auto t_enc = clk::now();
-    QwenImageTokens toks;
-    err = qwen_image_tokens(*tok, prompt, &toks);
-    if (!err.empty()) return fail("tokens: " + err);
-    const int n = (int) toks.ids.size(), C = qwen3vl_te_hidden(te);
-    std::vector<float> hidden((size_t) n * C);
-    err = qwen3vl_te_encode(te, toks.ids.data(), n, hidden.data(), &te_st);
-    if (!err.empty()) return fail("encode: " + err);
-    const std::vector<float> cond = qi21_condition(std::move(hidden), n, C, toks.weights, toks.n_system);
-    const int L = n - toks.n_system;
-    stages.push_back({"encode", ms_since(t_enc), te_st.encode_ms, ours_gb(), mem.take_stage_gb(), host_peak_gb(),
-                      std::to_string(n) + " tokens, " + std::to_string(L) + " condition rows" +
-                          (te_st.streamed ? ", streamed" : ", resident")});
+    if (!cache_hit) {
+        err = qwen_image_tokens(*tok, prompt, &toks);
+        if (!err.empty()) return fail("tokens: " + err);
+        const int n = (int) toks.ids.size();
+        C = qwen3vl_te_hidden(te);
+        std::vector<float> hidden((size_t) n * C);
+        err = qwen3vl_te_encode(te, toks.ids.data(), n, hidden.data(), &te_st);
+        if (!err.empty()) return fail("encode: " + err);
+        cond = qi21_condition(std::move(hidden), n, C, toks.weights, toks.n_system);
+        L = n - toks.n_system;
+        // CFG: the empty negative's condition rows, encoded while the text encoder is still open
+        if (cfg_scale != 1.0) {
+            QwenImageTokens t0;
+            err = qwen_image_tokens(*tok, negative, &t0);
+            if (!err.empty()) return fail("negative: " + err);
+            std::vector<float> h0((size_t) t0.ids.size() * C);
+            err = qwen3vl_te_encode(te, t0.ids.data(), (int) t0.ids.size(), h0.data());
+            if (!err.empty()) return fail("negative encode: " + err);
+            cond0 = qi21_condition(std::move(h0), (int) t0.ids.size(), C, t0.weights, t0.n_system);
+            L0 = (int) t0.ids.size() - t0.n_system;
+            if (L0 <= 0) return fail("the empty negative has no condition rows for CFG");
+        }
+        if (!cache_dir.empty()) {
+            CondCache out{C, L, L0, cond, cond0};
+            if (!cond_cache_save(fs::path(cache_dir) / (cache_key + ".cond"), out))
+                std::fprintf(stderr, "strata-image: condition cache: cannot write %s\n", cache_dir.c_str());
+        }
+    }
+    stages.push_back({"encode", ms_since(t_enc), cache_hit ? -1 : te_st.encode_ms, ours_gb(), mem.take_stage_gb(),
+                      host_peak_gb(),
+                      cache_hit ? "cond cache hit, " + std::to_string(L) + " condition rows"
+                                : std::to_string((int) toks.ids.size()) + " tokens, " + std::to_string(L) +
+                                      " condition rows" + (te_st.streamed ? ", streamed" : ", resident")});
     if (!dump.empty()) {
-        write_bin(dump / "tokens.bin", toks.ids.data(), toks.ids.size() * 4);
-        std::ofstream(dump / "tokens.start") << toks.n_system << "\n";
+        if (!cache_hit) {
+            write_bin(dump / "tokens.bin", toks.ids.data(), toks.ids.size() * 4);
+            std::ofstream(dump / "tokens.start") << toks.n_system << "\n";
+        }
         dump_f32(dump, "cond", cond, std::to_string(C) + " " + std::to_string(L));
     }
     if (!resident) {
@@ -309,55 +511,87 @@ int main(int argc, char** argv) {
         stages[0].note += open_note;
     }
 
-    // ---- 8 steps
-    auto t_steps = clk::now();
+    // ---- frames: one open/encode, then N seeds (--frames N; -o is a directory then)
+    const int nframes = std::max(1, std::min(1024, frames));
+    fs::path out_path(out_png);
+    if (nframes > 1) {
+        std::error_code ec;
+        fs::create_directories(out_path, ec);
+        if (ec) return fail("frames: cannot create " + out_png);
+    }
     const size_t nl = (size_t) 64 * lh * lw;
     if (qi21_dit_in_channels(dit) != 64 || qi21_dit_out_channels(dit) != 64 || qi21_dit_context_dim(dit) != C)
         return fail("the DiT's channels do not match a 64-channel latent and the text encoder's width");
-    const std::vector<float> noise = qi21_noise(seed, (uint32_t) nl);
     const std::string lshape = std::to_string(lw) + " " + std::to_string(lh) + " 64 1";
-    dump_f32(dump, "noise", noise, lshape);
-    std::vector<float> x = qi21_initial_latent(noise, sigmas[0]), vel(nl);
-    double dit_gpu_ms = 0;
-    std::string step_ms;
-    for (int k = 0; k < steps; ++k) {
-        const float t = qi21_timestep(sigmas[(size_t) k]);
-        dump_f32(dump, "dit_x_" + std::to_string(k), x, lshape);
-        dump_f32(dump, "dit_t_" + std::to_string(k), std::vector<float>{t}, "1");
-        Qi21DitStats st;
-        err = qi21_dit_step(dit, x.data(), lw, lh, cond.data(), L, t, vel.data(), &st);
-        if (!err.empty()) return fail("step " + std::to_string(k) + ": " + err);
-        dit_st.peak_bytes = std::max(dit_st.peak_bytes, st.peak_bytes);
-        dit_st.weight_bytes = st.weight_bytes;
-        dit_gpu_ms += st.step_ms;
-        step_ms += (k ? " " : "") + std::to_string((int) (st.step_ms + 0.5));
-        dump_f32(dump, "vel_" + std::to_string(k), vel, lshape);
-        qi21_euler_step(x.data(), vel.data(), nl, sigmas[(size_t) k], sigmas[(size_t) k + 1]);
-    }
-    dump_f32(dump, "latent", x, lshape);
-    stages.push_back({"steps", ms_since(t_steps), dit_gpu_ms, ours_gb(), mem.take_stage_gb(), host_peak_gb(),
-                      "per step ms: " + step_ms});
-
-    // ---- decode
-    auto t_dec = clk::now();
-    wan_vae_denormalize(x.data(), lh, lw);
-    dump_f32(dump, "vae_in", x, lshape);
     const int W = 16 * lw, H = 16 * lh, PC = 4;
-    std::vector<float> pic((size_t) PC * W * H);
-    err = wan_vae_decode(vae, x.data(), lh, lw, pic.data(), &vae_st);
-    if (!err.empty()) return fail("decode: " + err);
-    qi21_picture_to_unit(pic.data(), pic.size());
-    dump_f32(dump, "vae_out", pic, std::to_string(W) + " " + std::to_string(H) + " " + std::to_string(PC) + " 1");
-    stages.push_back({"decode", ms_since(t_dec), vae_st.decode_ms, ours_gb(), mem.take_stage_gb(), host_peak_gb(), ""});
+    for (int f = 0; f < nframes; ++f) {
+        const uint64_t fseed = seed + (uint64_t) f;
+        // ---- steps
+        auto t_steps = clk::now();
+        const std::vector<float> noise = qi21_noise(fseed, (uint32_t) nl);
+        if (f == 0) dump_f32(dump, "noise", noise, lshape);
+        std::vector<float> x = qi21_initial_latent(noise, sigmas[0]), vel(nl), vel_u;
+        if (cfg_scale != 1.0) vel_u.assign(nl, 0.0f);
+        double dit_gpu_ms = 0;
+        std::string step_ms;
+        for (int k = 0; k < steps; ++k) {
+            const float t = qi21_timestep(sigmas[(size_t) k]);
+            if (f == 0) {
+                dump_f32(dump, "dit_x_" + std::to_string(k), x, lshape);
+                dump_f32(dump, "dit_t_" + std::to_string(k), std::vector<float>{t}, "1");
+            }
+            Qi21DitStats st;
+            if (cfg_scale != 1.0) {                        // CFG: the empty negative, its own prefix slot
+                err = qi21_dit_step_slot(dit, x.data(), lw, lh, cond0.data(), L0, t, vel_u.data(), &st, 1);
+                if (!err.empty()) return fail("uncond step " + std::to_string(k) + ": " + err);
+            }
+            err = qi21_dit_step_slot(dit, x.data(), lw, lh, cond.data(), L, t, vel.data(), &st, 0);
+            if (!err.empty()) return fail("step " + std::to_string(k) + ": " + err);
+            if (cfg_scale != 1.0)
+                for (size_t i = 0; i < nl; ++i) vel[i] = vel_u[i] + (float) cfg_scale * (vel[i] - vel_u[i]);
+            dit_st.peak_bytes = std::max(dit_st.peak_bytes, st.peak_bytes);
+            dit_st.weight_bytes = st.weight_bytes;
+            dit_st.streamed = st.streamed;
+            dit_st.slots = st.slots;
+            dit_st.blocks_copied = st.blocks_copied;
+            dit_st.bytes_copied = st.bytes_copied;
+            dit_st.full_weight_bytes = st.full_weight_bytes;
+            dit_gpu_ms += st.step_ms;
+            step_ms += (k ? " " : "") + std::to_string((int) (st.step_ms + 0.5));
+            if (f == 0) dump_f32(dump, "vel_" + std::to_string(k), vel, lshape);
+            qi21_euler_step(x.data(), vel.data(), nl, sigmas[(size_t) k], sigmas[(size_t) k + 1]);
+        }
+        if (f == 0) dump_f32(dump, "latent", x, lshape);
+        stages.push_back({"steps", ms_since(t_steps), dit_gpu_ms, ours_gb(), mem.take_stage_gb(), host_peak_gb(),
+                          "per step ms: " + step_ms +
+                              (dit_st.streamed ? ", dit streamed (" + std::to_string(dit_st.slots) + " slots, " +
+                                                    std::to_string(dit_st.bytes_copied >> 20) + " MB copied)"
+                                              : ", dit resident") +
+                              (nframes > 1 ? ", frame " + std::to_string(f) + " seed " + std::to_string(fseed) : "")});
 
-    // ---- PNG
-    auto t_png = clk::now();
-    std::vector<uint8_t> px((size_t) W * H * PC);
-    qi21_picture_to_u8(pic.data(), W, H, PC, px.data());
-    err = png_write_file(out_png, px.data(), W, H, PC,
-                         qi21_parameters_text(prompt, steps, seed, width, height, fs::path(dit_path).filename().string()));
-    if (!err.empty()) return fail("png: " + err);
-    stages.push_back({"png", ms_since(t_png), -1, ours_gb(), mem.take_stage_gb(), host_peak_gb(), out_png});
+        // ---- decode
+        auto t_dec = clk::now();
+        wan_vae_denormalize(x.data(), lh, lw);
+        if (f == 0) dump_f32(dump, "vae_in", x, lshape);
+        std::vector<float> pic((size_t) PC * W * H);
+        err = wan_vae_decode(vae, x.data(), lh, lw, pic.data(), &vae_st);
+        if (!err.empty()) return fail("decode: " + err);
+        qi21_picture_to_unit(pic.data(), pic.size());
+        if (f == 0) dump_f32(dump, "vae_out", pic, std::to_string(W) + " " + std::to_string(H) + " " + std::to_string(PC) + " 1");
+        stages.push_back({"decode", ms_since(t_dec), vae_st.decode_ms, ours_gb(), mem.take_stage_gb(), host_peak_gb(), ""});
+
+        // ---- PNG
+        auto t_png = clk::now();
+        std::vector<uint8_t> px((size_t) W * H * PC);
+        qi21_picture_to_u8(pic.data(), W, H, PC, px.data());
+        char fname[32];
+        std::snprintf(fname, sizeof fname, "frame_%03d.png", f);
+        const fs::path png_path = nframes > 1 ? out_path / fname : out_path;
+        err = png_write_file(png_path.string(), px.data(), W, H, PC,
+                             qi21_parameters_text(prompt, steps, fseed, width, height, fs::path(dit_path).filename().string()));
+        if (!err.empty()) return fail("png: " + err);
+        stages.push_back({"png", ms_since(t_png), -1, ours_gb(), mem.take_stage_gb(), host_peak_gb(), png_path.string()});
+    }
 
     double total_ms = 0;
     for (const Stage& s : stages) {
@@ -367,14 +601,22 @@ int main(int argc, char** argv) {
         std::printf(" | parts' own device memory %.3f GB | driver in use %.3f GB | host peak %.3f GB | %s\n",
                     s.ours_gb, s.driver_gb, s.host_gb, s.note.c_str());
     }
-    std::printf("total %.1f ms; text encoder weights %.3f GB, DiT weights %.3f GB, VAE weights %.3f GB\n", total_ms,
-                te_st.weight_bytes / 1e9, dit_st.weight_bytes / 1e9, vae_st.weight_bytes / 1e9);
+    std::printf("total %.1f ms; text encoder weights %.3f GB%s, DiT weights %.3f GB (%s), VAE weights %.3f GB\n", total_ms,
+                te_st.weight_bytes / 1e9, cache_hit ? " (cond cache hit)" : "", dit_st.weight_bytes / 1e9,
+                dit_st.streamed ? "streamed" : "resident", vae_st.weight_bytes / 1e9);
     if (!report_path.empty()) {
         std::ofstream r(report_path);
         r << "{\"width\": " << width << ", \"height\": " << height << ", \"seed\": " << seed << ", \"steps\": " << steps
           << ", \"plan\": \"" << plan << "\", \"device_total_gb\": " << total / 1e9 << ", \"total_ms\": " << total_ms
+          << ", \"cond_cache_hit\": " << (cache_hit ? "true" : "false") << ", \"cond_cache_key\": \""
+          << (cache_hit ? json_escape(cache_key) : std::string()) << "\""
           << ", \"te_weight_gb\": " << te_st.weight_bytes / 1e9 << ", \"dit_weight_gb\": " << dit_st.weight_bytes / 1e9
-          << ", \"vae_weight_gb\": " << vae_st.weight_bytes / 1e9 << ", \"stages\": [";
+          << ", \"vae_weight_gb\": " << vae_st.weight_bytes / 1e9
+          << ", \"dit_streamed\": " << (dit_st.streamed ? "true" : "false") << ", \"dit_slots\": " << dit_st.slots
+          << ", \"dit_blocks_copied\": " << dit_st.blocks_copied << ", \"dit_bytes_copied\": " << dit_st.bytes_copied
+          << ", \"dit_full_weight_gb\": " << dit_st.full_weight_bytes / 1e9
+          << ", \"steps\": " << steps << ", \"frames\": " << nframes << ", \"sigmas_mode\": \"" << sigmas_mode << "\", \"cfg_scale\": " << cfg_scale
+          << ", \"stages\": [";
         for (size_t i = 0; i < stages.size(); ++i) {
             const Stage& s = stages[i];
             r << (i ? ", " : "") << "{\"name\": \"" << s.name << "\", \"wall_ms\": " << s.wall_ms << ", \"gpu_ms\": "

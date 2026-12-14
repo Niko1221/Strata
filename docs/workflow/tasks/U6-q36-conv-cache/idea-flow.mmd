@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Старт: q36 агент 189 с, 0 reused"])
+  fact{"Проверка: опций кэша нет в движке"}
+  snap["Снимок состояния запроса в pinned RAM"]
+  hit["Поиск общего префикса и загрузка"]
+  gate{"reused&gt;0 и сценарий ≤100 с?"}
+  end(["FAST/FULL, N-ревью"])
+
+  start --> fact
+  fact -- "функции нет" --> snap
+  snap --> hit
+  hit --> gate
+  gate -- "да" --> end

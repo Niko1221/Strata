@@ -1,0 +1,22 @@
+{
+  "taskId": "UPSTREAM-7DB50583B",
+  "title": "Идея задачи",
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Старт",
+      "shape": "start"
+    },
+    {
+      "id": "finish",
+      "label": "Завершение",
+      "shape": "end"
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "finish"
+    }
+  ]
+}

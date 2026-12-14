@@ -1,0 +1,1 @@
+Rollback: reset main на cf0445722 + tag pre-7db; ветка sync сохраняется.

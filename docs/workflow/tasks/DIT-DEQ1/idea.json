@@ -1,0 +1,20 @@
+{
+  "taskId": "DIT-DEQ1",
+  "title": "Деквант блока один раз при загрузке слота",
+  "nodes": [
+    {"id": "start", "label": "streamed: 1036 мс/шаг (Q5) vs 192 resident", "shape": "start"},
+    {"id": "why", "label": "каждый GEMM деквантует Q5/Q8 -> f16 заново", "shape": "process"},
+    {"id": "idea", "label": "декант один раз при issue: raw -> staging -> f16-слот", "shape": "process"},
+    {"id": "compute", "label": "GEMM читает f16-слот (TE_F16, без деканта)", "shape": "process"},
+    {"id": "eq", "label": "те же байты f16 и GEMM: streamed == resident", "shape": "decision"},
+    {"id": "finish", "label": "шаг streamed ближе к resident, память +~0.6 ГБ", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "why"},
+    {"from": "why", "to": "idea"},
+    {"from": "idea", "to": "compute"},
+    {"from": "compute", "to": "eq"},
+    {"from": "eq", "to": "finish", "label": "да"},
+    {"from": "eq", "to": "idea", "label": "нет"}
+  ]
+}

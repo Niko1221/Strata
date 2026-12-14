@@ -1,0 +1,18 @@
+ours sym: GU256 + STRATA_PF_FUSED_I8_PARITY/DP4A + Q6K
+upstream sym: older variant
+--- diff 3c..7db (upstream changes in file) ---
+
+--- our anchors in candidate ---
+HEAD:engine/src/prefill/moe_fused_iq.cu:255:// the gate/up formats whose block spans 256 values (the kernel's GU256: one block per four stages)
+HEAD:engine/src/prefill/moe_fused_iq.cu:1169:        constexpr bool GU256 = (GU || ((WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
+HEAD:engine/src/prefill/moe_fused_iq.cu:1173:            if (GU256) return wrow + (s >> 2) * BS;
+HEAD:engine/src/prefill/moe_fused_iq.cu:1176:        auto sub = [&](int s) { return B128 ? 2 * (s & 1) + uj : GU256 ? 2 * (s & 3) + uj : uj; };
+HEAD:engine/src/prefill/moe_fused_iq.cu:1217:            static_assert(!SWT || GU256 || sw_b32(WT), "staging: the gate/up i-quants' 256-value blocks and the 32-value-block formats (IQ4_NL, Q5_0, Q8_0) only");
+HEAD:engine/src/prefill/moe_fused_iq.cu:1220:            if constexpr (GU256) return p0;
+HEAD:engine/src/prefill/moe_fused_iq.cu:1921:    constexpr bool GU256 = GU ? WT != T_Q2_0 : (WT == T_IQ4_XS && D_ROWS_K % 256 == 0);
+HEAD:engine/src/prefill/moe_fused_iq.cu:1989:                if (GU256) return wrow + (s >> 2) * BS;
+HEAD:engine/src/prefill/moe_fused_iq.cu:1992:            auto sub = [&](int s, int uj) { return GU256 ? 2 * (s & 3) + uj : uj; };
+HEAD:engine/src/prefill/moe_fused_iq.cu:2352:        // of 256, as the CUDA kernel's GU256 (D_ROWS_K % 256 == 0).  False for every other instance: GU instances keep their value, and the downs that exist (Q2_0, Q5_0, Q5_1, Q8_0, IQ4_NL,
+HEAD:engine/src/prefill/moe_fused_iq.cu:2355:        constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0) || KQD256;
+HEAD:engine/src/prefill/moe_fused_iq.cu:2358:            if (GU256) return wrow + (s >> 2) * BS;   // (Q2_0 gate/up: 64-value blocks, one a stage, like its down)
+HEAD:engine/src/prefill/moe_fused_iq.cu:2361:        auto sub = [

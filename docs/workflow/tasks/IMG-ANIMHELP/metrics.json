@@ -1,0 +1,11 @@
+{
+  "taskId": "IMG-ANIMHELP",
+  "metrics": {
+    "keys_added": 9,
+    "languages": 9,
+    "catalog_keys": 268,
+    "web_i18n_rc": 0,
+    "unittests": "6 OK (1 skip node)",
+    "live_help_hits": 8
+  }
+}

@@ -53,6 +53,8 @@ T* dalloc(size_t n) {
 
 const char* name_of(int t) {
     switch (t) {
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 16: return "IQ2_XXS";
         case 17: return "IQ2_XS";
         case 18: return "IQ3_XXS";
@@ -63,8 +65,6 @@ const char* name_of(int t) {
         case 19: return "IQ1_S";
         case 29: return "IQ1_M";
         case 42: return "Q2_0";
-        case 10: return "Q2_K";
-        case 11: return "Q3_K";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
         case 7: return "Q5_1";
@@ -81,7 +81,15 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
     std::uniform_int_distribution<int> byte(0, 255), ex(2, 8), man(0, 1023), sgn(0, 3);
     for (auto& b : w) b = (uint8_t) byte(rng);
     for (size_t o = 0; o < w.size(); o += bs) {
-        if (t == 29) {
+        if (t == 10) {   // Q2_K: d/dmin follow the qs and scale fields
+            const uint16_t d = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+            const uint16_t dmin = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+            std::memcpy(&w[o + 80], &d, 2);
+            std::memcpy(&w[o + 82], &dmin, 2);
+        } else if (t == 11) {   // Q3_K: d follows the hessian scales
+            const uint16_t d = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+            std::memcpy(&w[o + 108], &d, 2);
+        } else if (t == 29) {
             // IQ1_M: the fp16 scale is the top nibbles of the four scale words (bytes 48..55); nibble 3 carries the
             // sign and the exponent's top bits: 0x1 / 0x2 (or 0x9 / 0xA) keeps it in 2^-11 .. 2^-3
             const uint8_t nib = (uint8_t) ((sgn(rng) == 0 ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
@@ -468,7 +476,7 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
-    for (int t : {16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 12, 13, 7, 8}) {
+    for (int t : {10, 11, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 12, 13, 7, 8}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);
     }
@@ -496,6 +504,8 @@ int main(int argc, char** argv) {
     // Q8_0 gate/up (UD-Q6_K_XL's layer 2, the rt-q8 drafter's experts): 320 calls a row at 2560, the full-warp rows - with
     // STRATA_KQ_SPLIT=1 a 16-row grid left the up rows unwritten (native_expert_grouped's gu_sub16_rows)
     check_grouped(8, 8, 2560, 640, s, rng);
+    for (int gu : {10, 11, 18, 21})
+        for (int dt : {10, 11, 18, 21}) check_grouped(gu, dt, 2048, 512, s, rng);
     check_q8_1_finite(s, rng);
     // ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs (n_embd 2048, expert FF 512): every gate/up type with every IQ down type
     // they use, and the single-matrix kernels at n_in 2048 for those types (IQ1_S: the IQ2_S file's

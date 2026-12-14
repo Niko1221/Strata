@@ -1,0 +1,14 @@
+flowchart TD
+  start(["streamed: 1036 мс/шаг (Q5) vs 192 resident"])
+  why["каждый GEMM деквантует Q5/Q8 -&gt; f16 заново"]
+  idea["декант один раз при issue: raw -&gt; staging -&gt; f16-слот"]
+  compute["GEMM читает f16-слот (TE_F16, без деканта)"]
+  eq{"те же байты f16 и GEMM: streamed == resident"}
+  finish(["шаг streamed ближе к resident, память +~0.6 ГБ"])
+
+  start --> why
+  why --> idea
+  idea --> compute
+  compute --> eq
+  eq -- "да" --> finish
+  eq -- "нет" --> idea

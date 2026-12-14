@@ -1,0 +1,2205 @@
+{
+  "candidateRef": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+  "draftOnly": false,
+  "rows": [
+    {
+      "candidate": {
+        "anchor": "## Workflow v3",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "## Workflow v3",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/agents-workflow.txt",
+        "location": {
+          "line": 80,
+          "path": "AGENTS.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "## Workflow v3"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "agents-workflow",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "## Workflow v3",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/agents-workflow.txt",
+        "location": {
+          "line": 80,
+          "path": "AGENTS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "## Workflow v3"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "AGENTS.md",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/agents-workflow.txt",
+        "location": {
+          "line": 1,
+          "path": "AGENTS.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "AGENTS.md"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "Version 0.2.23",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "Version 0.2.23",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/agents-version.txt",
+        "location": {
+          "line": 3,
+          "path": "AGENTS.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "Version 0.2.23"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "agents-version",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "Version 0.2.21",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/agents-version.txt",
+        "location": {
+          "line": 3,
+          "path": "AGENTS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "Version 0.2.21"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "Version 0.2.23",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/agents-version.txt",
+        "location": {
+          "line": 3,
+          "path": "AGENTS.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "Version 0.2.23"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "## Fork measurement charts",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "## Fork measurement charts",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/readme-fork-notes.txt",
+        "location": {
+          "line": 256,
+          "path": "README.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "## Fork measurement charts"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "readme-fork-notes",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "## Fork measurement charts",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/readme-fork-notes.txt",
+        "location": {
+          "line": 247,
+          "path": "README.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "## Fork measurement charts"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "README.md",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/readme-fork-notes.txt",
+        "location": {
+          "line": 1,
+          "path": "README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "README.md"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "Ornith-1.5-35B-A3B",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "Ornith-1.5-35B-A3B",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/readme-upstream-catalog.txt",
+        "location": {
+          "line": 89,
+          "path": "README.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "Ornith-1.5-35B-A3B"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "readme-upstream-catalog",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "Model guide and compatibility",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/readme-upstream-catalog.txt",
+        "location": {
+          "line": 84,
+          "path": "README.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "Model guide and compatibility"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "Ornith-1.5-35B-A3B",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/readme-upstream-catalog.txt",
+        "location": {
+          "line": 71,
+          "path": "README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "Ornith-1.5-35B-A3B"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_FDEC",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_Q36_FDEC",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/settings-fork-knobs.txt",
+        "location": {
+          "line": 48,
+          "path": "docs/reports/2026-11-23-fdec-q4.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_FDEC"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "settings-fork-knobs",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_Q36_FDEC",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/settings-fork-knobs.txt",
+        "location": {
+          "line": 281,
+          "path": "docs/SETTINGS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_Q36_FDEC"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_PF_SYNC_DEBUG",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/settings-fork-knobs.txt",
+        "location": {
+          "line": 76,
+          "path": "engine/src/prefill/moe_fused_iq.cu",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "STRATA_PF_SYNC_DEBUG"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_PF_SYNC_DEBUG",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_PF_SYNC_DEBUG",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/settings-upstream-register.txt",
+        "location": {
+          "line": 10,
+          "path": "docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_PF_SYNC_DEBUG"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "settings-upstream-register",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_ACT_DUMP",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/settings-upstream-register.txt",
+        "location": {
+          "line": 54,
+          "path": "engine/include/strata/kernels/cpu/native_expert.hpp",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_ACT_DUMP"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_PF_SYNC_DEBUG",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/settings-upstream-register.txt",
+        "location": {
+          "line": 76,
+          "path": "engine/src/prefill/moe_fused_iq.cu",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "STRATA_PF_SYNC_DEBUG"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "q2_K/iq4_xs",
+        "command": [
+          "git",
+          "ls-tree",
+          "-z",
+          "--full-tree",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--",
+          "q2_K/iq4_xs"
+        ],
+        "evidence": "evidence/anchors/cmake-expert-parity.txt",
+        "location": {
+          "line": 841,
+          "path": "engine/CMakeLists.txt",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "q2_K/iq4_xs"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "cmake-expert-parity",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q2_K/iq4_xs",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/cmake-expert-parity.txt",
+        "location": {
+          "line": 1346,
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "q2_K/iq4_xs"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_NATIVE_EXPERTS",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/cmake-expert-parity.txt",
+        "location": {
+          "line": 14,
+          "path": "docs/ORCA_Q4_K_S.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "STRATA_NATIVE_EXPERTS"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "project(strata VERSION 0.1.70",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "project(strata VERSION 0.1.70",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/cmake-upstream-build.txt",
+        "location": {
+          "line": 13,
+          "path": "engine/CMakeLists.txt",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "project(strata VERSION 0.1.70"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "cmake-upstream-build",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "project(strata VERSION 0.1.68",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/cmake-upstream-build.txt",
+        "location": {
+          "line": 147,
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "project(strata VERSION 0.1.68"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "project(strata VERSION 0.1.70",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/cmake-upstream-build.txt",
+        "location": {
+          "line": 13,
+          "path": "engine/CMakeLists.txt",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "project(strata VERSION 0.1.70"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_PF_FUSED_Q4NL",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_PF_FUSED_Q4NL",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/fused-format-support.txt",
+        "location": {
+          "line": 2715,
+          "path": "engine/src/prefill/moe_fused_iq.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_PF_FUSED_Q4NL"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "fused-format-support",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_PF_FUSED_Q4NL",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/fused-format-support.txt",
+        "location": {
+          "line": 217,
+          "path": "docs/SETTINGS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_PF_FUSED_Q4NL"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "experts_native",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/fused-format-support.txt",
+        "location": {
+          "line": 220,
+          "path": "engine/cmake/backends/cuda.cmake",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "experts_native"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_PF_SYNC_DEBUG",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_PF_SYNC_DEBUG",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/fused-sync-debug.txt",
+        "location": {
+          "line": 76,
+          "path": "engine/src/prefill/moe_fused_iq.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_PF_SYNC_DEBUG"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "fused-sync-debug",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "void ck(cudaError_t",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/fused-sync-debug.txt",
+        "location": {
+          "line": 39,
+          "path": "engine/bench/micro/fusions_parity.cu",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "void ck(cudaError_t"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_PF_SYNC_DEBUG",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/fused-sync-debug.txt",
+        "location": {
+          "line": 76,
+          "path": "engine/src/prefill/moe_fused_iq.cu",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "STRATA_PF_SYNC_DEBUG"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "IQ4_XS-KAT",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "IQ4_XS-KAT",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/setup-kat-huihui.txt",
+        "location": {
+          "line": 815,
+          "path": "terminal/setup.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "IQ4_XS-KAT"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "setup-kat-huihui",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "IQ4_XS-KAT",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/setup-kat-huihui.txt",
+        "location": {
+          "line": 54,
+          "path": "docs/reports/expert-types-2026-11-24.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "IQ4_XS-KAT"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "def install_own_path",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/setup-kat-huihui.txt",
+        "location": {
+          "line": 10046,
+          "path": "terminal/setup.py",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "def install_own_path"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "def run_tag",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "def run_tag",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/setup-upstream-features.txt",
+        "location": {
+          "line": 7865,
+          "path": "terminal/setup.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "def run_tag"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "setup-upstream-features",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "def install_own_path",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/setup-upstream-features.txt",
+        "location": {
+          "line": 1462,
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "def install_own_path"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "def run_tag",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/setup-upstream-features.txt",
+        "location": {
+          "line": 7841,
+          "path": "terminal/setup.py",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "def run_tag"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "DFLASH2_GB",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "DFLASH2_GB",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/inkling-upstream-lineup.txt",
+        "location": {
+          "line": 46,
+          "path": "terminal/strata_control/inkling_fit.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "DFLASH2_GB"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "inkling-upstream-lineup",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "def launch_parallel",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/inkling-upstream-lineup.txt",
+        "location": {
+          "line": 1625,
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "def launch_parallel"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "DFLASH2_GB",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/inkling-upstream-lineup.txt",
+        "location": {
+          "line": 46,
+          "path": "terminal/strata_control/inkling_fit.py",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "DFLASH2_GB"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "self.setup_module().own_size(d, model)",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "self.setup_module().own_size(d, model)",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/mcp-own-size.txt",
+        "location": {
+          "line": 771,
+          "path": "terminal/tools/strata_mcp.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "self.setup_module().own_size(d, model)"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "mcp-own-size",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "self.setup_module().own_size(d, model)",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/mcp-own-size.txt",
+        "location": {
+          "line": 754,
+          "path": "terminal/tools/strata_mcp.py",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "self.setup_module().own_size(d, model)"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "def own_size",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/mcp-own-size.txt",
+        "location": {
+          "line": 669,
+          "path": "terminal/tools/strata_mcp.py",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "def own_size"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "def _refresh_hardware_later",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "def _refresh_hardware_later",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/mcp-upstream-features.txt",
+        "location": {
+          "line": 1157,
+          "path": "terminal/tools/strata_mcp.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "def _refresh_hardware_later"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "mcp-upstream-features",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "def hardware",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/mcp-upstream-features.txt",
+        "location": {
+          "line": 8214,
+          "path": "terminal/setup.py",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "def hardware"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "def _refresh_hardware_later",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/mcp-upstream-features.txt",
+        "location": {
+          "line": 1157,
+          "path": "terminal/tools/strata_mcp.py",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "def _refresh_hardware_later"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "This fork keeps only the kit workflows",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "This fork keeps only the kit workflows",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/packaging-fork-notes.txt",
+        "location": {
+          "line": 137,
+          "path": "tools/packaging/README.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "This fork keeps only the kit workflows"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "packaging-fork-notes",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "This fork keeps only the kit workflows",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/packaging-fork-notes.txt",
+        "location": {
+          "line": 1647,
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "This fork keeps only the kit workflows"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "# Strata packaging",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/packaging-fork-notes.txt",
+        "location": {
+          "line": 1,
+          "path": "tools/packaging/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "# Strata packaging"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "current release (app and Terminal 0.2.23",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "current release (app and Terminal 0.2.23",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/packaging-upstream-version.txt",
+        "location": {
+          "line": 4,
+          "path": "tools/packaging/README.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "current release (app and Terminal 0.2.23"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "packaging-upstream-version",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "current release (app and Terminal 0.2.21",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/packaging-upstream-version.txt",
+        "location": {
+          "line": 1638,
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "current release (app and Terminal 0.2.21"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "current release (app and Terminal 0.2.23",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/packaging-upstream-version.txt",
+        "location": {
+          "line": 4,
+          "path": "tools/packaging/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "current release (app and Terminal 0.2.23"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "q36_engine",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "q36_engine",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/qwen35-no-delta.txt",
+        "location": {
+          "line": 3,
+          "path": "engine/include/strata/qwen35/engine.hpp",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "q36_engine"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "qwen35-no-delta",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/qwen35-no-delta.txt",
+        "location": {
+          "line": 7,
+          "path": "docs/architecture/qwen35-core/architecture-understanding.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/qwen35-no-delta.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_FA_TILE",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_Q36_FA_TILE",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-fa-v2.txt",
+        "location": {
+          "line": 1737,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_FA_TILE"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "q36-fa-v2",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_Q36_FA_TILE",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-fa-v2.txt",
+        "location": {
+          "line": 280,
+          "path": "docs/SETTINGS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_Q36_FA_TILE"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-fa-v2.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_FDEC",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_Q36_FDEC",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-fdec.txt",
+        "location": {
+          "line": 1739,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_FDEC"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "q36-fdec",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_Q36_FDEC",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-fdec.txt",
+        "location": {
+          "line": 281,
+          "path": "docs/SETTINGS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_Q36_FDEC"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-fdec.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_EXPERT_CACHE_MB",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_Q36_EXPERT_CACHE_MB",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-expert-cache.txt",
+        "location": {
+          "line": 1703,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_EXPERT_CACHE_MB"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "q36-expert-cache",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_Q36_EXPERT_CACHE_MB",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-expert-cache.txt",
+        "location": {
+          "line": 88,
+          "path": "docs/QUICKSTART.ru.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_Q36_EXPERT_CACHE_MB"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-expert-cache.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_P4",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_Q36_P4",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-p4.txt",
+        "location": {
+          "line": 3086,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_P4"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "q36-p4",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_Q36_P4",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-p4.txt",
+        "location": {
+          "line": 284,
+          "path": "docs/SETTINGS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_Q36_P4"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-p4.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_STAGING_ONE",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_Q36_STAGING_ONE",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-memory-staging.txt",
+        "location": {
+          "line": 3324,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_STAGING_ONE"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "q36-memory-staging",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_Q36_STAGING_ONE",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-memory-staging.txt",
+        "location": {
+          "line": 292,
+          "path": "docs/SETTINGS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_Q36_STAGING_ONE"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-memory-staging.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_SUPER_CHUNK",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_Q36_SUPER_CHUNK",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-super-chunk.txt",
+        "location": {
+          "line": 2077,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_SUPER_CHUNK"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "q36-super-chunk",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_Q36_SUPER_CHUNK",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-super-chunk.txt",
+        "location": {
+          "line": 293,
+          "path": "docs/SETTINGS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_Q36_SUPER_CHUNK"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-super-chunk.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_ATT_MB",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_Q36_ATT_MB",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-knobs.txt",
+        "location": {
+          "line": 1795,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_ATT_MB"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "q36-knobs",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_Q36_ATT_MB",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-knobs.txt",
+        "location": {
+          "line": 25,
+          "path": "LOCAL.en.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_Q36_ATT_MB"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/q36-knobs.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_DOWN_SUB8",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "STRATA_DOWN_SUB8",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/down-sub8.txt",
+        "location": {
+          "line": 6214,
+          "path": "engine/src/kernels/cuda/iq_kernels.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_DOWN_SUB8"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "id": "down-sub8",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "STRATA_DOWN_SUB8",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/down-sub8.txt",
+        "location": {
+          "line": 387,
+          "path": "docs/SETTINGS.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "STRATA_DOWN_SUB8"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "native_expert",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/down-sub8.txt",
+        "location": {
+          "line": 11,
+          "path": ".gitattributes",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "native_expert"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "native_expert_i8_set_mmq_free",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "native_expert_i8_set_mmq_free",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/int8-prompt-experts.txt",
+        "location": {
+          "line": 2147,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "native_expert_i8_set_mmq_free"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "int8-prompt-experts",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "native_expert_i8_set_mmq_free",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/int8-prompt-experts.txt",
+        "location": {
+          "line": 108,
+          "path": "engine/include/strata/kernels/iq_kernels.hpp",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "native_expert_i8_set_mmq_free"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/int8-prompt-experts.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "a.kq[l] && a.pos > 0",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "a.kq[l] && a.pos > 0",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/copy-session-quantized-kv.txt",
+        "location": {
+          "line": 3919,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "a.kq[l] && a.pos > 0"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "copy-session-quantized-kv",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "a.kq[l] && a.pos > 0",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/copy-session-quantized-kv.txt",
+        "location": {
+          "line": 3919,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "a.kq[l] && a.pos > 0"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "copy_session",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/copy-session-quantized-kv.txt",
+        "location": {
+          "line": 144,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "copy_session"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "exceeds the context",
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "-m",
+          "1",
+          "exceeds the context",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--"
+        ],
+        "evidence": "evidence/anchors/qwen35-cli-context-guard.txt",
+        "location": {
+          "line": 4829,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "exceeds the context"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "qwen35-cli-context-guard",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "exceeds the context",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/qwen35-cli-context-guard.txt",
+        "location": {
+          "line": 161,
+          "path": "app/host/server/agent/context-budget.mjs",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "exceeds the context"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "q36_engine",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/qwen35-cli-context-guard.txt",
+        "location": {
+          "line": 43,
+          "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "q36_engine"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "terminal/tools/check_qwen36_200k_launch.py",
+        "command": [
+          "git",
+          "ls-tree",
+          "-z",
+          "--full-tree",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--",
+          "terminal/tools/check_qwen36_200k_launch.py"
+        ],
+        "evidence": "evidence/anchors/qwen36-200k-launch.txt",
+        "location": {
+          "line": 1,
+          "path": "terminal/tools/check_qwen36_200k_launch.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "terminal/tools/check_qwen36_200k_launch.py"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "qwen36-200k-launch",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "terminal/tools/check_qwen36_200k_launch.py",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/qwen36-200k-launch.txt",
+        "location": {
+          "line": 1,
+          "path": "terminal/tools/check_qwen36_200k_launch.py",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "terminal/tools/check_qwen36_200k_launch.py"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "terminal/serve/server.py",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/qwen36-200k-launch.txt",
+        "location": {
+          "line": 1,
+          "path": "terminal/serve/server.py",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "terminal/serve/server.py"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "tools/workflow/workflow.py",
+        "command": [
+          "git",
+          "ls-tree",
+          "-z",
+          "--full-tree",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--",
+          "tools/workflow/workflow.py"
+        ],
+        "evidence": "evidence/anchors/workflow-tooling.txt",
+        "location": {
+          "line": 1,
+          "path": "tools/workflow/workflow.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "tools/workflow/workflow.py"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "workflow-tooling",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "tools/workflow/workflow.py",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/workflow-tooling.txt",
+        "location": {
+          "line": 1,
+          "path": "tools/workflow/workflow.py",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "tools/workflow/workflow.py"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "docs",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/workflow-tooling.txt",
+        "location": {
+          "line": 1,
+          "path": "docs",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "docs"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "tools/upstream_merge/upstream_merge.py",
+        "command": [
+          "git",
+          "ls-tree",
+          "-z",
+          "--full-tree",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--",
+          "tools/upstream_merge/upstream_merge.py"
+        ],
+        "evidence": "evidence/anchors/upstream-merge-tooling.txt",
+        "location": {
+          "line": 1,
+          "path": "tools/upstream_merge/upstream_merge.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "tools/upstream_merge/upstream_merge.py"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "upstream-merge-tooling",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "tools/upstream_merge/upstream_merge.py",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/upstream-merge-tooling.txt",
+        "location": {
+          "line": 1,
+          "path": "tools/upstream_merge/upstream_merge.py",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "tools/upstream_merge/upstream_merge.py"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "tools",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/upstream-merge-tooling.txt",
+        "location": {
+          "line": 1,
+          "path": "tools",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "tools"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": ".github/workflows/kit-build.yml",
+        "command": [
+          "git",
+          "ls-tree",
+          "-z",
+          "--full-tree",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--",
+          ".github/workflows/kit-build.yml"
+        ],
+        "evidence": "evidence/anchors/packaging-kit.txt",
+        "location": {
+          "line": 1,
+          "path": ".github/workflows/kit-build.yml",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": ".github/workflows/kit-build.yml"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "packaging-kit",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          ".github/workflows/kit-build.yml",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/packaging-kit.txt",
+        "location": {
+          "line": 1,
+          "path": ".github/workflows/kit-build.yml",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": ".github/workflows/kit-build.yml"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          ".github/workflows",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/packaging-kit.txt",
+        "location": {
+          "line": 1,
+          "path": ".github/workflows",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": ".github/workflows"
+        },
+        "status": "preserved"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "docs/research/full-measurement-report.md",
+        "command": [
+          "git",
+          "ls-tree",
+          "-z",
+          "--full-tree",
+          "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "--",
+          "docs/research/full-measurement-report.md"
+        ],
+        "evidence": "evidence/anchors/fork-docs-evidence.txt",
+        "location": {
+          "line": 1,
+          "path": "docs/research/full-measurement-report.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "docs/research/full-measurement-report.md"
+        },
+        "note": "Candidate anchor подтверждён read-only.",
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "id": "fork-docs-evidence",
+      "ours": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "docs/research/full-measurement-report.md",
+          "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "--"
+        ],
+        "evidence": "evidence/anchors/fork-docs-evidence.txt",
+        "location": {
+          "line": 1,
+          "path": "docs/research/full-measurement-report.md",
+          "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+          "symbol": "docs/research/full-measurement-report.md"
+        },
+        "status": "preserved"
+      },
+      "upstream": {
+        "command": [
+          "git",
+          "grep",
+          "-n",
+          "-F",
+          "docs",
+          "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "--"
+        ],
+        "evidence": "evidence/anchors/fork-docs-evidence.txt",
+        "location": {
+          "line": 1,
+          "path": "docs",
+          "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+          "symbol": "docs"
+        },
+        "status": "preserved"
+      }
+    }
+  ],
+  "taskId": "UPSTREAM-4560D0379"
+}

@@ -1,0 +1,39 @@
+{
+ "taskId": "IMG-PROFILE",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "профиль только в конфиге; 64 кадра",
+   "shape": "start"
+  },
+  {
+   "id": "p",
+   "label": "profile per-request + frames до 512",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "валидация и cfg_for",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "main",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "p"
+  },
+  {
+   "from": "p",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "f"
+  }
+ ]
+}

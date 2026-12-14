@@ -104,6 +104,10 @@
         <span class="card-title" id="img-title">Make an image</span>
         <textarea class="st-input img-prompt" id="img-prompt" rows="3" placeholder="Describe the image&hellip;" aria-label="Prompt"></textarea>
         <div class="img-row">
+          <label class="st-field">Profile
+            <select class="st-input" id="img-profile">
+              <option value="quality">quality — Sakura 8 steps</option><option value="viggle4">viggle4 — 4 steps</option>
+              <option value="chatr_bf16">chatr_bf16 — 35 steps</option></select></label>
           <label class="st-field">Size
             <select class="st-input" id="img-size">
               <option>1024x1024</option><option>1536x1024</option><option>1024x1536</option>
@@ -112,7 +116,30 @@
             <input class="st-input" id="img-seed" type="number" min="0" placeholder="random"></label>
           <button type="submit" class="st-btn st-btn--primary" id="img-go">Generate</button>
         </div>
-        <span class="composer-hint" id="img-hint">One image at a time; a chat request waits for it (and the other way round).</span>
+        <div class="img-row">
+          <label class="st-field">Frames
+            <input class="st-input" id="img-frames" type="number" min="2" max="512" value="8"></label>
+          <label class="st-field">FPS
+            <input class="st-input" id="img-fps" type="number" min="1" max="30" value="4"></label>
+          <label class="st-field">Motion
+            <select class="st-input" id="img-motion"><option value="vary">vary</option><option value="blend">blend</option><option value="zoompan">zoompan</option></select></label>
+          <label class="st-field">Animation file
+            <select class="st-input" id="img-anim-format"><option value="apng">APNG</option><option value="gif">GIF</option></select></label>
+          <button type="button" class="st-btn" id="img-anim" data-i18n="images.animate">Animate</button>
+        </div>
+        <details class="img-help">
+          <summary data-i18n="images.help.title">Which settings: faster or better</summary>
+          <ul>
+            <li data-i18n="images.help.size">Size: bigger means more detail and slower. 512x512 is the fastest, 768x768 the all-rounder.</li>
+            <li data-i18n="images.help.seed">Seed: the same seed repeats the picture; empty picks a random one.</li>
+            <li data-i18n="images.help.motion">Motion: vary makes N different frames (slowest); blend is one smooth transition between two stills; zoompan is one still with a slow zoom (fastest).</li>
+            <li data-i18n="images.help.frames">Frames: how many pictures; the duration is Frames / FPS seconds. More frames take longer.</li>
+            <li data-i18n="images.help.fps">FPS: playback smoothness; 8-12 for gestures, 24 for cinema-like motion.</li>
+            <li data-i18n="images.help.format">Animation file: APNG keeps full quality and is larger; GIF is smaller (256 colours) and plays anywhere.</li>
+            <li data-i18n="images.help.profile">The image model and steps come from the server profile: viggle4 is 4 steps (fast), quality is Sakura at 8 steps (best), chatr_bf16 is 35 steps (slowest).</li>
+          </ul>
+        </details>
+        <span class="composer-hint" id="img-hint">One job at a time; a chat request waits for it (and the other way round).</span>
       </form>
       <div class="img-results" id="img-results"></div>
     </div>

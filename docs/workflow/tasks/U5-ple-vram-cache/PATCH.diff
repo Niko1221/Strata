@@ -1,0 +1,306 @@
+diff --git a/engine/include/strata/core/ple_vram_cache.hpp b/engine/include/strata/core/ple_vram_cache.hpp
+new file mode 100644
+index 000000000..dfc1ddc64
+--- /dev/null
++++ b/engine/include/strata/core/ple_vram_cache.hpp
+@@ -0,0 +1,53 @@
++// include/strata/core/ple_vram_cache.hpp - a VRAM hot cache of decoded PLE rows over the reader's host row cache.
++//
++// The PLE gather path reads rows from the SSD into a host cache, decodes them to float rows and uploads them to the
++// GPU for the embedding.  In a conversation the newest tokens' rows repeat every turn, so the same rows are decoded
++// and uploaded again.  This cache keeps up to `budget_mib` of decoded rows in VRAM (LRU): a hit is one device-to-device
++// copy into the request's staging row; a miss goes through the caller's fetch (the reader's gather) once and lands in
++// both the staging row and a cache slot.
++//
++// Default off: the caller enables it with a byte budget (STRATA_PLE_VRAM_MIB).  Zero size, zero code changes elsewhere.
++#pragma once
++
++#include <cuda_runtime.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <string>
++
++namespace strata::core {
++
++class PleVramCache {
++public:
++    PleVramCache();
++    ~PleVramCache();
++    PleVramCache(const PleVramCache&) = delete;
++    PleVramCache& operator=(const PleVramCache&) = delete;
++
++    /// budget_mib: 0 disables (init returns true and enabled() stays false).  A unit is one token's PLE block:
++    /// `key_len` row ids and `row_floats` decoded floats.  The slab is allocated on `device` now; a failed
++    /// allocation leaves the cache disabled with `err` set.
++    bool init(int device, size_t budget_mib, int key_len, int row_floats, std::string& err);
++    bool enabled() const;
++    void close();
++
++    /// Fill `out_dev` (units * row_floats floats, device, contiguous) with the units `keys[0..units * key_len)`.
++    /// fetch(miss_keys, n, host_out, err) provides the missing units' decoded floats (host, n * row_floats each,
++    /// in miss order) - the caller's PleTable gather.  The copies are queued on `stream`; the caller synchronizes
++    /// as it already does for the upload.
++    bool resolve(const uint32_t* keys, size_t units, float* out_dev, cudaStream_t stream,
++                 const std::function<bool(const uint32_t* miss_keys, size_t n, float* host_out, std::string& err)>& fetch,
++                 std::string& err);
++
++    size_t hits() const;
++    size_t misses() const;
++    size_t rows() const;      ///< rows currently cached
++    size_t capacity() const;  ///< rows the budget holds
++
++private:
++    struct Impl;
++    Impl* impl_ = nullptr;
++};
++
++}  // namespace strata::core
+diff --git a/engine/src/core/ple_vram_cache.cu b/engine/src/core/ple_vram_cache.cu
+new file mode 100644
+index 000000000..dae896357
+--- /dev/null
++++ b/engine/src/core/ple_vram_cache.cu
+@@ -0,0 +1,157 @@
++// src/core/ple_vram_cache.cu - the VRAM hot cache of decoded PLE rows (see include/strata/core/ple_vram_cache.hpp).
++#include "strata/core/ple_vram_cache.hpp"
++
++#include <cuda_runtime.h>
++
++#include <cstdio>
++#include <list>
++#include <unordered_map>
++#include <vector>
++
++namespace strata::core {
++
++struct PleVramCache::Impl {
++    int device = 0;
++    bool on = false;
++    float* slab = nullptr;
++    size_t cap = 0;          // slots
++    int key_len = 0;
++    int row_floats = 0;
++    size_t row_bytes = 0;
++    std::unordered_map<uint64_t, std::list<uint64_t>::iterator> pos;   // key hash -> its LRU node
++    std::list<uint64_t> lru;                           // front = MRU
++    std::unordered_map<uint64_t, size_t> slot_of_key;  // key hash -> slot
++    size_t hit = 0, miss = 0, used = 0;
++
++    static uint64_t hash_key(const uint32_t* k, int n) {
++        uint64_t h = 1469598103934665603ull;   // FNV-1a over the key's words
++        for (int i = 0; i < n; ++i) { h ^= k[i]; h *= 1099511628211ull; }
++        return h;
++    }
++
++    float* slot_ptr(size_t slot) const { return slab + slot * (size_t) row_floats; }
++
++    void touch(uint64_t key) {
++        auto it = pos.find(key);
++        if (it == pos.end()) return;
++        lru.splice(lru.begin(), lru, it->second);
++    }
++
++    void insert(uint64_t key, const float* host_unit, cudaStream_t s) {
++        size_t slot;
++        if (used < cap) {
++            slot = used++;
++        } else {
++            const uint64_t victim = lru.back();
++            lru.pop_back();
++            slot = slot_of_key[victim];
++            pos.erase(victim);
++            slot_of_key.erase(victim);
++        }
++        slot_of_key[key] = slot;
++        lru.push_front(key);
++        pos[key] = lru.begin();
++        if (cudaMemcpyAsync(slot_ptr(slot), host_unit, row_bytes, cudaMemcpyHostToDevice, s) != cudaSuccess)
++            std::fprintf(stderr, "ple-vram: slot upload failed: %s
++", cudaGetErrorString(cudaGetLastError()));
++    }
++};
++
++PleVramCache::PleVramCache() : impl_(new Impl()) {}
++PleVramCache::~PleVramCache() { close(); delete impl_; impl_ = nullptr; }
++
++bool PleVramCache::init(int device, size_t budget_mib, int key_len, int row_floats, std::string& err) {
++    close();
++    Impl& I = *impl_;
++    I.device = device;
++    I.key_len = key_len > 0 ? key_len : 0;
++    I.row_floats = row_floats > 0 ? row_floats : 0;
++    I.row_bytes = (size_t) I.row_floats * sizeof(float);
++    if (budget_mib == 0 || I.row_floats == 0 || I.key_len == 0) return true;   // off, not an error
++    if (I.row_bytes == 0) { err = "ple-vram: empty row"; return false; }
++    I.cap = budget_mib * 1024ull * 1024ull / I.row_bytes;
++    if (I.cap < 16) { err = "ple-vram: the budget holds less than 16 rows"; return false; }
++    if (cudaSetDevice(device) != cudaSuccess) { err = "ple-vram: device"; return false; }
++    if (cudaMalloc((void**) &I.slab, I.cap * I.row_bytes) != cudaSuccess) {
++        (void) cudaGetLastError();
++        err = "ple-vram: cudaMalloc " + std::to_string(I.cap * I.row_bytes) + " bytes failed";
++        I.slab = nullptr;
++        I.cap = 0;
++        return false;
++    }
++    I.on = true;
++    return true;
++}
++
++bool PleVramCache::enabled() const { return impl_ != nullptr && impl_->on; }
++
++void PleVramCache::close() {
++    Impl& I = *impl_;
++    if (I.slab != nullptr) {
++        (void) cudaSetDevice(I.device);
++        cudaFree(I.slab);
++        I.slab = nullptr;
++    }
++    I.on = false;
++    I.cap = I.used = 0;
++    I.hit = I.miss = 0;
++    I.lru.clear();
++    I.pos.clear();
++    I.slot_of_key.clear();
++}
++
++size_t PleVramCache::hits() const { return impl_->hit; }
++size_t PleVramCache::misses() const { return impl_->miss; }
++size_t PleVramCache::rows() const { return impl_->used; }
++size_t PleVramCache::capacity() const { return impl_->cap; }
++
++bool PleVramCache::resolve(const uint32_t* keys, size_t units, float* out_dev, cudaStream_t stream,
++                           const std::function<bool(const uint32_t* miss_keys, size_t n, float* host_out, std::string& err)>& fetch,
++                           std::string& err) {
++    Impl& I = *impl_;
++    if (!I.on) { err = "ple-vram: resolve on a disabled cache"; return false; }
++    std::vector<uint64_t> hashes(units);
++    std::vector<uint32_t> miss_keys;          // key words of the unique misses, in fetch order
++    std::unordered_map<uint64_t, size_t> miss_at;   // hash -> unit index in the fetched block
++    for (size_t u = 0; u < units; ++u) {
++        const uint64_t h = Impl::hash_key(keys + u * (size_t) I.key_len, I.key_len);
++        hashes[u] = h;
++        if (I.pos.find(h) == I.pos.end() && miss_at.find(h) == miss_at.end()) {
++            miss_at[h] = miss_at.size();
++            for (int k = 0; k < I.key_len; ++k) miss_keys.push_back(keys[u * (size_t) I.key_len + (size_t) k]);
++        }
++    }
++    std::vector<float> fetched;
++    if (!miss_keys.empty()) {
++        fetched.resize(miss_at.size() * (size_t) I.row_floats);
++        if (!fetch(miss_keys.data(), miss_at.size(), fetched.data(), err)) return false;
++        I.miss += miss_at.size();
++    }
++    const size_t rb = I.row_bytes;
++    for (size_t u = 0; u < units; ++u) {
++        float* dst = out_dev + u * (size_t) I.row_floats;
++        auto it = I.pos.find(hashes[u]);
++        if (it != I.pos.end()) {
++            const size_t slot = I.slot_of_key.at(hashes[u]);
++            if (cudaMemcpyAsync(dst, I.slot_ptr(slot), rb, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
++                err = std::string("ple-vram: hit copy: ") + cudaGetErrorString(cudaGetLastError());
++                return false;
++            }
++            I.touch(hashes[u]);
++            ++I.hit;
++        } else {
++            const float* host_unit = fetched.data() + miss_at.at(hashes[u]) * (size_t) I.row_floats;
++            if (cudaMemcpyAsync(dst, host_unit, rb, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
++                err = std::string("ple-vram: miss upload: ") + cudaGetErrorString(cudaGetLastError());
++                return false;
++            }
++        }
++    }
++    for (const auto& kv : miss_at) {
++        const float* host_unit = fetched.data() + kv.second * (size_t) I.row_floats;
++        I.insert(kv.first, host_unit, stream);
++    }
++    return true;
++}
++
++}  // namespace strata::core
+diff --git a/engine/src/q4lite/CMakeLists.txt b/engine/src/q4lite/CMakeLists.txt
+index e957e7ffb..cad55c262 100644
+--- a/engine/src/q4lite/CMakeLists.txt
++++ b/engine/src/q4lite/CMakeLists.txt
+@@ -111,7 +111,7 @@ add_library(q4lite_gpu STATIC
+   # Qwen4
+   q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu
+   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
+-  q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp)
++  q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/ple_vram_cache.cu ${engine_root}/src/core/vmm.cpp)
+ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
+   # the token mixers: Flash-Next kernels at the q4_lite geometry + q4_gdn / q4_attn (q4_mixer_sources.cmake)
+   include(${CMAKE_CURRENT_SOURCE_DIR}/q4_mixer_sources.cmake)
+diff --git a/engine/src/q4lite/q4_engine.cu b/engine/src/q4lite/q4_engine.cu
+index 41f16ab5c..8b45d8f8b 100644
+--- a/engine/src/q4lite/q4_engine.cu
++++ b/engine/src/q4lite/q4_engine.cu
+@@ -8,6 +8,7 @@
+ #include "q4_hc.hpp"
+ #include "q4_moe.hpp"
+ #include "q4_router.hpp"
++#include "strata/core/ple_vram_cache.hpp"
+ #include "q4_spec.hpp"
+ #include "ling32_kernels.hpp"
+ #include "strata/kernels/ngram.hpp"
+@@ -86,6 +87,7 @@ struct Q4Engine::Impl {
+     bool loop_bypass = false;            // set_loop_bypass: the stock single pass
+     float *loop_anchor = nullptr, *loop_mprev = nullptr;   // [max_tokens, hc*D]: the core's input state, the previous pass's exit state
+     strata::kernels::PleTable* ple = nullptr;
++    strata::core::PleVramCache ple_vram;   // U5: the decoded PLE rows' VRAM hot cache (STRATA_PLE_VRAM_MIB)
+     PleHash hash;
+     int32_t ple_ctx[2];
+     std::vector<int32_t> ids_hist;     // all tokens fed so far (PLE needs only the last two; kept for debugging)
+@@ -226,6 +228,15 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
+     Impl& I = *p_;
+     I.V = c.V;
+     I.ple = ple;
++    {
++        const char* vm = std::getenv("STRATA_PLE_VRAM_MIB");
++        const size_t mib = vm != nullptr ? (size_t) std::max(0, std::atoi(vm)) : 0;
++        std::string ve;
++        if (mib > 0 && ple != nullptr &&
++            !I.ple_vram.init(0, mib, strata::ngram::PLE_N_HEADS, (int) c.ple_dim, ve))
++            std::fprintf(stderr, "strata ple-vram: %s (cache off)
++", ve.c_str());
++    }
+     if (!cu_ok(cudaStreamCreateWithFlags(&I.s, cudaStreamNonBlocking), "stream", err)) return false;
+     if (!cu_ok(cudaStreamCreateWithFlags(&I.s2, cudaStreamNonBlocking), "stream 2", err) || !cu_ok(cudaEventCreateWithFlags(&I.ev_fork, cudaEventDisableTiming), "event", err) ||
+         !cu_ok(cudaEventCreateWithFlags(&I.ev_join, cudaEventDisableTiming), "event", err))
+@@ -600,8 +611,33 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>*
+     };
+     // PLE: host hash + SSD gather + upload (eager), then kernels
+     auto e_ple_gather = [&](bool& ok) {
++        if (I.ple_vram.enabled()) {   // U5: hits copy inside VRAM, misses go through one gather; ple_emb is filled here
++            if (I.seg) {
++                const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
++                for (size_t j = 0; j < I.sg_slot.size(); ++j) {
++                    const int k = I.sg_slot[j];
++                    const int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
++                    I.hash.rows(ids + I.sg_row0[j], I.sg_n[j], cx, I.ple_rows.data() + static_cast<size_t>(I.sg_row0[j]) * stride);
++                }
++            } else if (I.batch) {
++                const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
++                for (int i = 0; i < N; ++i) {
++                    const int k = I.bslot[i];
++                    const int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
++                    I.hash.rows(ids + i, 1, cx, I.ple_rows.data() + i * stride);
++                }
++            } else {
++                I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
++            }
++            I.pre_valid = false;
++            if (!I.ple_vram.resolve(I.ple_rows.data(), (size_t) N, I.ple_emb, s,
++                    [&](const uint32_t* mk, size_t n, float* ho, std::string& e) { return I.ple->gather_batch(mk, n, ho, e); }, err)) {
++                ok = false;
++                return;
++            }
++            return;
++        }
+         if (I.pre_valid && static_cast<int>(I.pre_ids.size()) == N && std::equal(I.pre_ids.begin(), I.pre_ids.end(), ids) && I.pre_ctx[0] == I.ple_ctx[0] && I.pre_ctx[1] == I.ple_ctx[1]) {
+-            I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
+         } else {
+             if (I.seg) {   // consecutive tokens of several sequences: each segment hashes with the context of its slot
+                 const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);

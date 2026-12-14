@@ -1,0 +1,81 @@
+{
+  "taskId": "DIVERGENCE-TRACE",
+  "status": "PASS",
+  "before": {
+    "branches": [
+      "main",
+      "task/ADAPTER-ROUTE",
+      "task/DIVERGENCE-TRACE",
+      "task/WORKFLOW-V3-RENDER-PERF"
+    ],
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine",
+      "E:/tmp/workflow-divergence-baseline-src",
+      "E:/tmp/workflow-divergence-trace",
+      "E:/tmp/workflow-v3-render-perf"
+    ]
+  },
+  "after": {
+    "branches": [
+      "main",
+      "task/ADAPTER-ROUTE",
+      "task/DIVERGENCE-TRACE",
+      "task/WORKFLOW-V3-RENDER-PERF"
+    ],
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine",
+      "E:/tmp/workflow-v3-render-perf"
+    ]
+  },
+  "deletedBranches": [],
+  "removedWorktrees": [
+    "E:/tmp/workflow-divergence-baseline-src",
+    "E:/tmp/workflow-divergence-trace"
+  ],
+  "keptBranches": [
+    "main",
+    "task/ADAPTER-ROUTE",
+    "task/DIVERGENCE-TRACE",
+    "task/WORKFLOW-V3-RENDER-PERF"
+  ],
+  "toolsDocsOnly": [
+    "docs/workflow/state.json",
+    "docs/workflow/events.jsonl",
+    "docs/workflow/tasks/DIVERGENCE-TRACE/CLEANUP_REPORT.json"
+  ],
+  "dirtyWorktrees": [
+    "E:/tmp/workflow-divergence-baseline-src"
+  ],
+  "bundleVerify": "PASS",
+  "zipCrc": "PASS",
+  "remoteMutated": false,
+  "bundle": {
+    "path": "glm/2026-11-29_session/divergence-trace/divergence-trace-2026-11-29.bundle",
+    "sha256": "8d612c57e92a3c9b6aac78eee0ec20fb3aeeaf2753a5e0bd372929bced539961",
+    "base": "ffac21ce7a61a9df02cc91687620c19d3b9936c6",
+    "head": "42d2ce6003ec02312c7b35ef0d5e7bb779008056"
+  },
+  "baselineArchive": {
+    "path": "glm/2026-11-29_session/divergence-trace/baseline-emitter-only-2026-11-29.zip",
+    "sha256": "8deb301b7071ba361a140060ccf15a2c88e6ac402ce3fd350df1117aee868956",
+    "crc": "PASS",
+    "manifest": "glm/2026-11-29_session/divergence-trace/baseline-emitter-only-2026-11-29.manifest.json"
+  },
+  "merge": {
+    "mode": "ff-only",
+    "backupTag": "pre-divergence-trace-2026-11-29",
+    "mainRef": "42d2ce6003ec02312c7b35ef0d5e7bb779008056"
+  },
+  "postState": {
+    "branches": [
+      "main",
+      "task/ADAPTER-ROUTE",
+      "task/DIVERGENCE-TRACE",
+      "task/WORKFLOW-V3-RENDER-PERF"
+    ],
+    "worktrees": [
+      "C:/Projects/Strata-3060Ti/engine",
+      "E:/tmp/workflow-v3-render-perf"
+    ]
+  }
+}

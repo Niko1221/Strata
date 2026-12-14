@@ -14,6 +14,9 @@
   "chat.deleted": "Conversation supprimée",
   "chat.empty": "Posez n’importe quelle question",
   "chat.emptyModel": "{model} tourne sur ce PC. Rien n’en sort.",
+  "chat.finishFromThinking": "Répondre à partir de cette réflexion",
+  "chat.finishFromThinkingTitle": "Rédige une réponse à partir de ce que le modèle avait trouvé avant que vous ne l’arrêtiez. Il ne réfléchit pas davantage.",
+  "chat.fromStoppedThinking": "réponse tirée de la réflexion arrêtée",
   "chat.image": "image",
   "chat.interrupted": "Interrompue",
   "chat.interruptedLower": "interrompue",
@@ -24,7 +27,10 @@
   "chat.projectionOn": "projection activée",
   "chat.stopped": "Arrêtée",
   "chat.stoppedLower": "arrêtée",
-  "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},
+  "chat.tokens": {
+    "one": "{n} token",
+    "other": "{n} tokens"
+  },
   "chat.toolCalls": {
     "one": "{n} appel d’outil",
     "other": "{n} appels d’outils"
@@ -149,6 +155,15 @@
   "hist.rewind": "Revenir ici",
   "hist.rewindTitle": "Revenir à ce point de la conversation",
   "hist.save": "Enregistrer",
+  "images.animate": "Animer",
+  "images.help.format": "Fichier : APNG garde la pleine qualité et est plus gros ; GIF est plus petit (256 couleurs) et se lit partout.",
+  "images.help.fps": "FPS : fluidité ; 8–12 pour les gestes, 24 pour un rendu cinéma.",
+  "images.help.frames": "Images : nombre d'images ; la durée = images / FPS secondes. Plus d'images, plus long.",
+  "images.help.motion": "Motion : vary produit N images différentes (le plus lent) ; blend est une transition douce entre deux images fixes ; zoompan est une image fixe avec un zoom lent (le plus rapide).",
+  "images.help.profile": "Le modèle et les étapes viennent du profil serveur : viggle4 = 4 étapes (rapide), quality = Sakura à 8 étapes (meilleur), chatr_bf16 = 35 étapes (le plus lent).",
+  "images.help.seed": "Seed : le même seed répète l'image ; vide = aléatoire.",
+  "images.help.size": "Taille : plus grand = plus de détail et plus lent. 512x512 est le plus rapide, 768x768 le polyvalent.",
+  "images.help.title": "Quels réglages sont plus rapides ou de meilleure qualité",
   "math.source": "Source mathématique ({reason})",
   "model.alreadyUnloaded": "Déjà déchargé",
   "model.busy": "Le modèle est occupé",
@@ -225,6 +240,10 @@
     "one": "{n} conversation · gardée dans ce navigateur",
     "other": "{n} conversations · gardées dans ce navigateur"
   },
+  "sidebar.import": "Récupérer une conversation enregistrée",
+  "sidebar.importFailed": "Rien à récupérer",
+  "sidebar.importFailedText": "Ce fichier ne contient aucun échange de conversation. Choisissez un fichier enregistré avec « Enregistrer cette conversation en Markdown ».",
+  "sidebar.imported": "Conversation récupérée",
   "sidebar.nameFor": "Nom de cette conversation",
   "sidebar.noMatch": "Aucune conversation ne correspond",
   "sidebar.none": "Aucune conversation pour l’instant",
@@ -253,8 +272,8 @@
   "toast.keyAbout2": "Clé API requise : ajoutez-la dans À propos > Paramètres.",
   "toast.keyFrom": "C’est la clé avec laquelle le serveur a été démarré : --api-key, STRATA_API_KEY, api_key de la configuration d’exécution, ou la clé sk-strata- créée par strata launch lors d’un partage au-delà de cet ordinateur.",
   "toast.keyNeeded": "Ce serveur a besoin d’une clé API : ajoutez-la dans À propos > Paramètres.",
-  "toast.requestFailed": "La requête a échoué",
   "toast.pictureDraft": "Retirez l'image illisible du champ de message, puis envoyez à nouveau.",
+  "toast.requestFailed": "La requête a échoué",
   "tool.arguments": "Arguments",
   "tool.beingWritten": "(en cours d’écriture)",
   "tool.chars": "{n} caractères",
@@ -265,12 +284,5 @@
   "tool.running": "En cours",
   "tool.skipped": "Non exécuté",
   "tool.writing": "Écriture",
-  "undo": "Annuler",
-  "sidebar.import": "Récupérer une conversation enregistrée",
-  "sidebar.imported": "Conversation récupérée",
-  "sidebar.importFailed": "Rien à récupérer",
-  "sidebar.importFailedText": "Ce fichier ne contient aucun échange de conversation. Choisissez un fichier enregistré avec « Enregistrer cette conversation en Markdown ».",
-  "chat.finishFromThinking": "Répondre à partir de cette réflexion",
-  "chat.finishFromThinkingTitle": "Rédige une réponse à partir de ce que le modèle avait trouvé avant que vous ne l’arrêtiez. Il ne réfléchit pas davantage.",
-  "chat.fromStoppedThinking": "réponse tirée de la réflexion arrêtée"
+  "undo": "Annuler"
 }

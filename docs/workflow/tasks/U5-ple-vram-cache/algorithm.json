@@ -1,0 +1,23 @@
+{
+ "taskId": "U5-ple-vram-cache",
+ "title": "U5: VRAM-кэш PLE-юнитов (no_change)",
+ "nodes": [
+  {"id": "start", "label": "Старт: gather N юнитов", "shape": "start"},
+  {"id": "on", "label": "STRATA_PLE_VRAM_MIB>0?", "shape": "decision"},
+  {"id": "def", "label": "Прежний путь: host gather + H2D", "shape": "process"},
+  {"id": "hit", "label": "Юнит в VRAM-кэше?", "shape": "decision"},
+  {"id": "fast", "label": "D2D в ple_emb", "shape": "process"},
+  {"id": "miss", "label": "gather промахов, H2D, вставка", "shape": "process"},
+  {"id": "end", "label": "ple_emb готов", "shape": "end"}
+ ],
+ "edges": [
+  {"from": "start", "to": "on"},
+  {"from": "on", "to": "hit", "label": "да"},
+  {"from": "on", "to": "def", "label": "нет"},
+  {"from": "hit", "to": "fast", "label": "да"},
+  {"from": "hit", "to": "miss", "label": "нет"},
+  {"from": "fast", "to": "end"},
+  {"from": "miss", "to": "end"},
+  {"from": "def", "to": "end"}
+ ]
+}

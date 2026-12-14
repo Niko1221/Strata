@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-FRAMELIMIT",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-FRAMELIMIT"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

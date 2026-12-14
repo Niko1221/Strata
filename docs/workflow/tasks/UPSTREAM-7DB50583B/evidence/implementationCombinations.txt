@@ -1,0 +1,5 @@
+Implementation combinations:
+upstream-only: rc=1 settings=6
+ours-only: rc=1 settings=6
+hybrid: rc=0 settings=6
+hybrid-final rc=0

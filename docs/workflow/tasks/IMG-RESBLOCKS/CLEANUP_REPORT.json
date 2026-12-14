@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-RESBLOCKS",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-RESBLOCKS"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

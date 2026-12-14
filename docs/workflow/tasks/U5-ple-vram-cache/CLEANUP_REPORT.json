@@ -1,0 +1,67 @@
+{
+ "taskId": "U5-ple-vram-cache",
+ "status": "PASS",
+ "before": {
+  "branches": [
+   "feat/u5-ple-vram-cache"
+  ],
+  "worktrees": [
+   "C:/Projects/Strata-3060Ti/tmp/wt-u5"
+  ]
+ },
+ "after": {
+  "branches": [
+   "feat/u5-ple-vram-cache"
+  ],
+  "worktrees": []
+ },
+ "deletedBranches": [],
+ "removedWorktrees": [
+  "C:/Projects/Strata-3060Ti/tmp/wt-u5"
+ ],
+ "keptBranches": [
+  "main",
+  "feat/u5-ple-vram-cache"
+ ],
+ "note": "код также сохранён в archive/u5-ple-vram-cache (remote форка) и в bundle",
+ "toolsDocsOnly": [
+  "docs/workflow/tasks/U5-ple-vram-cache"
+ ],
+ "bundleVerify": "PASS",
+ "bundle": "E:/eXample/Documents/Source/Github/_work_with_llm/glm/2026-12-07_session/u5/u5-ple-vram-cache.bundle",
+ "dirtyWorktrees": [],
+ "remoteMutated": false,
+ "postState": {
+  "branches": [
+   "docs/ADAPTIVE-EXPERT-REBALANCE-archive",
+   "docs/STREAM-DEPTH-3-4-ARCHIVE",
+   "docs/STREAM-DEPTH-3-4-CLEANUP-FINAL",
+   "feat/df2-port-qwen4",
+   "feat/k1b-tur-restore",
+   "feat/k2-df2-conf",
+   "feat/k2b-df2-agent-profile",
+   "feat/k5-spec-auto",
+   "feat/k7-kv-auto",
+   "feat/u5-ple-vram-cache",
+   "main",
+   "sync/upstream-209be8e61",
+   "sync/upstream-f73230dbd",
+   "task/ADAPTER-ROUTE",
+   "task/ADAPTIVE-EXPERT-REBALANCE",
+   "task/DIVERGENCE-TRACE",
+   "task/STREAM-DEPTH-3-4",
+   "task/UPSTREAM-F73230DBD",
+   "task/WORKFLOW-V3-RENDER-PERF",
+   "u5-arch"
+  ],
+  "worktrees": [
+   "C:/Projects/Strata-3060Ti/tmp/wt-df2-fix",
+   "C:/Projects/Strata-3060Ti/tmp/wt-f73230dbd",
+   "C:/Projects/Strata-3060Ti/tmp/wt-k1b",
+   "C:/Projects/Strata-3060Ti/tmp/wt-k2-run",
+   "C:/Projects/Strata-3060Ti/tmp/wt-merge-028",
+   "C:/Projects/Strata-3060Ti/tmp/wt-ours-control",
+   "C:/Projects/Strata-3060Ti/tmp/wt-upstream-check"
+  ]
+ }
+}

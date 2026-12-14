@@ -1,0 +1,1 @@
+Fallback: cuBLAS fallback и MTP не менялись; q36 R2 не тронут (diff 3c..7db=0).

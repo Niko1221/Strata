@@ -1,0 +1,11 @@
+taskId=UPSTREAM-4560D0379
+id=settings-upstream-register
+oursRef=34bd46b86641d4fe34b3ab523e31b816718347e1
+upstreamRef=4560d03793482ef367294cfbd86a4df8d5679e72
+candidateRef=2195f9b0f412d7e1f5447dad82a657e4db6904cc
+ours command: git grep -n -F -m 1 STRATA_ACT_DUMP 34bd46b86641d4fe34b3ab523e31b816718347e1 --
+34bd46b86641d4fe34b3ab523e31b816718347e1:engine/include/strata/kernels/cpu/native_expert.hpp:54:    int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
+upstream command: git grep -n -F -m 1 STRATA_PF_SYNC_DEBUG 4560d03793482ef367294cfbd86a4df8d5679e72 --
+4560d03793482ef367294cfbd86a4df8d5679e72:engine/src/prefill/moe_fused_iq.cu:76:// STRATA_PF_SYNC_DEBUG=1 (a diagnostic, #7115): the launch check ck() after a launch reports the first error the process has pending, which can come from
+candidate command: git grep -n -F -m 1 STRATA_PF_SYNC_DEBUG 2195f9b0f412d7e1f5447dad82a657e4db6904cc --
+candidate: 2195f9b0f412d7e1f5447dad82a657e4db6904cc:docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md:10

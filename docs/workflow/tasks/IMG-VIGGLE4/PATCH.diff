@@ -1,0 +1,324 @@
+diff --git a/engine/src/image/dit/qi21_dit.cu b/engine/src/image/dit/qi21_dit.cu
+index 990f33d3b..85c2712a0 100644
+--- a/engine/src/image/dit/qi21_dit.cu
++++ b/engine/src/image/dit/qi21_dit.cu
+@@ -43,7 +43,7 @@ namespace {
+ 
+ constexpr int HD = 128;
+ constexpr float EPS = 1e-6f;
+-const std::string PFX = "model.diffusion_model.";
++const std::string PFX = "model.diffusion_model.";   // the default namespace; some GGUFs (Viggle) drop it
+ 
+ #define DIT_CUDA(x)                                                                                        \
+     do {                                                                                                   \
+@@ -82,6 +82,7 @@ struct Block {
+ 
+ struct Qi21Dit {
+     std::unique_ptr<strata::GgufFile> file;
++    std::string pfx = PFX;        // this file's tensor namespace: PFX, or "" when the file has no prefix
+     int device = 0;
+     int C = 0, F = 0, H = 0, in_ch = 0, out_ch = 0, ctx_dim = 0, t_dim = 0, n_layer = 0;
+     bool fast_attn = false;
+@@ -118,7 +119,7 @@ namespace {
+ 
+ std::string find2(Qi21Dit* d, const std::string& name, int64_t K, int64_t N, W2& w, size_t& off, bool align,
+                   std::vector<std::pair<const strata::TensorInfo*, size_t>>& plan, std::set<std::string>& used) {
+-    const strata::TensorInfo* t = d->file->find(PFX + name);
++    const strata::TensorInfo* t = d->file->find(d->pfx + name);
+     if (!t) return "qi21_dit: tensor " + name + " missing";
+     if (t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != N)
+         return "qi21_dit: tensor " + name + " has an unexpected shape";
+@@ -127,7 +128,7 @@ std::string find2(Qi21Dit* d, const std::string& name, int64_t K, int64_t N, W2&
+         return "qi21_dit: tensor " + name + " has type " + t->type_name() + ", which the DiT does not read";
+     w = {t->type, off, K, N};
+     plan.emplace_back(t, off);
+-    used.insert(PFX + name);
++    used.insert(d->pfx + name);
+     off += rb * (size_t) N;
+     if (align) off = (off + 255) / 256 * 256;
+     return std::string();
+@@ -135,17 +136,17 @@ std::string find2(Qi21Dit* d, const std::string& name, int64_t K, int64_t N, W2&
+ 
+ std::string find1(Qi21Dit* d, const std::string& name, int64_t n, size_t& at, std::vector<float>& host,
+                   std::set<std::string>& used) {
+-    const strata::TensorInfo* t = d->file->find(PFX + name);
++    const strata::TensorInfo* t = d->file->find(d->pfx + name);
+     if (!t) return "qi21_dit: tensor " + name + " missing";
+     if ((int64_t) t->elements() != n) return "qi21_dit: tensor " + name + " has an unexpected size";
+     at = host.size();
+     host.resize(at + (size_t) n);
+-    used.insert(PFX + name);
++    used.insert(d->pfx + name);
+     return te_dequant_f32_host(t->type, d->file->tensor_data(*t), n, 1, host.data() + at);
+ }
+ 
+ std::string shape_of(Qi21Dit* d, const std::string& name, int64_t& ne0, int64_t& ne1) {
+-    const strata::TensorInfo* t = d->file->find(PFX + name);
++    const strata::TensorInfo* t = d->file->find(d->pfx + name);
+     if (!t || t->shape.size() != 2) return "qi21_dit: tensor " + name + " missing or not 2-D";
+     ne0 = (int64_t) t->shape[0];
+     ne1 = (int64_t) t->shape[1];
+@@ -217,6 +218,7 @@ std::string to_f16_resident(Qi21Dit* d) {
+ std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags) {
+     const auto t0 = std::chrono::steady_clock::now();
+     d->file = std::make_unique<strata::GgufFile>(path);
++    d->pfx = d->file->find(d->pfx + "img_in.weight") ? PFX : (d->file->find("img_in.weight") ? "" : PFX);
+     std::set<std::string> used;
+     int64_t a = 0, b = 0;
+     DIT_TRY(shape_of(d, "img_in.weight", a, b));
+@@ -228,7 +230,7 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags
+     d->ctx_dim = (int) a;
+     DIT_TRY(shape_of(d, "time_text_embed.timestep_embedder.linear_1.weight", a, b));
+     d->t_dim = (int) a;
+-    if (d->file->find(PFX + "transformer_blocks.0.img_mlp.gate_up.weight")) {
++    if (d->file->find(d->pfx + "transformer_blocks.0.img_mlp.gate_up.weight")) {
+         DIT_TRY(shape_of(d, "transformer_blocks.0.img_mlp.gate_up.weight", a, b));
+         d->F = (int) (b / 2);
+     } else {                                          // the 297 layout: gate_layer + proj, out is [F, C]
+@@ -238,7 +240,7 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags
+     const int C = d->C, F = d->F;
+     if (C % HD != 0 || (C / HD) % 8 != 0 || C > 8192) return "qi21_dit: unexpected model width";
+     d->H = C / HD;
+-    while (d->file->find(PFX + "transformer_blocks." + std::to_string(d->n_layer) + ".attn.to_out.0.weight")) ++d->n_layer;
++    while (d->file->find(d->pfx + "transformer_blocks." + std::to_string(d->n_layer) + ".attn.to_out.0.weight")) ++d->n_layer;
+     if (d->n_layer == 0) return "qi21_dit: no transformer blocks";
+ 
+     std::vector<std::pair<const strata::TensorInfo*, size_t>> plan;
+@@ -251,18 +253,18 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags
+         Block& B = d->blocks[i];
+         d->plan_begin[(size_t) i] = plan.size();
+         const std::string p = "transformer_blocks." + std::to_string(i) + ".";
+-        const strata::TensorInfo* tq = d->file->find(PFX + p + "attn.to_q.weight");
+-        const strata::TensorInfo* tk = d->file->find(PFX + p + "attn.to_k.weight");
+-        const strata::TensorInfo* tv = d->file->find(PFX + p + "attn.to_v.weight");
++        const strata::TensorInfo* tq = d->file->find(d->pfx + p + "attn.to_q.weight");
++        const strata::TensorInfo* tk = d->file->find(d->pfx + p + "attn.to_k.weight");
++        const strata::TensorInfo* tv = d->file->find(d->pfx + p + "attn.to_v.weight");
+         B.fused = tq && tk && tv && tq->type == tk->type && tq->type == tv->type;
+         DIT_TRY(find2(d, p + "attn.to_q.weight", C, C, B.qkv, off, !B.fused, plan, used));
+         DIT_TRY(find2(d, p + "attn.to_k.weight", C, C, B.k, off, !B.fused, plan, used));
+         DIT_TRY(find2(d, p + "attn.to_v.weight", C, C, B.v, off, true, plan, used));
+         if (B.fused) B.qkv.N = 3 * C;   // the three tensors' rows one after the other: one weight of 3C rows
+         DIT_TRY(find2(d, p + "attn.to_out.0.weight", C, C, B.out, off, true, plan, used));
+-        if (d->file->find(PFX + p + "img_mlp.gate_up.weight")) {
++        if (d->file->find(d->pfx + p + "img_mlp.gate_up.weight")) {
+             DIT_TRY(find2(d, p + "img_mlp.gate_up.weight", C, 2 * F, B.gate_up, off, true, plan, used));
+-        } else if (d->file->find(PFX + p + "img_mlp.gate_layer.weight")) {
++        } else if (d->file->find(d->pfx + p + "img_mlp.gate_layer.weight")) {
+             B.mlp_fused = false;
+             DIT_TRY(find2(d, p + "img_mlp.gate_layer.weight", C, F, B.gate, off, true, plan, used));
+             DIT_TRY(find2(d, p + "img_mlp.proj.weight", C, F, B.up, off, true, plan, used));
+@@ -286,7 +288,7 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags
+     DIT_TRY(find2(d, "proj_out.weight", C, d->out_ch, d->proj_out, off, true, plan, used));
+     DIT_TRY(find1(d, "txt_in.text_norm.weight", d->ctx_dim, d->text_norm, norms, used));
+     for (const auto& t : d->file->tensors())
+-        if (t.name.compare(0, PFX.size(), PFX) == 0 && !used.count(t.name)) d->unused.push_back(t.name);
++        if (t.name.compare(0, d->pfx.size(), d->pfx) == 0 && !used.count(t.name)) d->unused.push_back(t.name);
+     d->full_weight_bytes = off;
+     d->weight_bytes = off;
+     d->norm_bytes = norms.size() * sizeof(float);
+diff --git a/engine/src/image/qi21_image_main.cpp b/engine/src/image/qi21_image_main.cpp
+index 58a8f2677..8d8191c33 100644
+--- a/engine/src/image/qi21_image_main.cpp
++++ b/engine/src/image/qi21_image_main.cpp
+@@ -193,6 +193,7 @@ int usage() {
+ int main(int argc, char** argv) {
+     std::string te_path, dit_path, vae_path, prompt, out_png, dump_dir, report_path, plan_arg = "auto";
+     int width = 1024, height = 1024, steps = 8, threads = 8, te_mode = 0, dit_mode = 0;
++    std::string sigmas_arg;
+     uint64_t seed = 42;
+     bool have_prompt = false;
+     for (int i = 1; i < argc; ++i) {
+@@ -224,21 +225,47 @@ int main(int argc, char** argv) {
+             te_mode = !std::strcmp(v, "resident") ? 1 : !std::strcmp(v, "streamed") ? 2 : !std::strcmp(v, "auto") ? 0 : -1;
+         else if (a == "--dit-mode" && (v = next()))
+             dit_mode = !std::strcmp(v, "resident") ? 1 : !std::strcmp(v, "streamed") ? 2 : !std::strcmp(v, "auto") ? 0 : -1;
++        else if (a == "--sigmas" && (v = next())) sigmas_arg = v;
+         else return usage();
+     }
+     if (te_path.empty() || dit_path.empty() || vae_path.empty() || !have_prompt || out_png.empty()) return usage();
+-    if (steps != 8) {
+-        std::fprintf(stderr, "strata-image: --steps %d is not supported; this test program runs Turbo's 8-step "
+-                             "schedule only\n", steps);
++    if (steps < 1 || steps > 100) {
++        std::fprintf(stderr, "strata-image: --steps must be 1..100\n");
+         return 2;
+     }
+     if (width < 16 || height < 16 || width % 16 || height % 16) {
+         std::fprintf(stderr, "strata-image: width and height must be multiples of 16 (got %dx%d)\n", width, height);
+         return 2;
+     }
+-    const std::vector<float> sigmas = qi21_parse_sigmas(QI21_TURBO_SIGMAS);
++    // sigmas: the caller's, else Turbo's own for its 8 steps, else uniform flow-match 1 - i/steps
++    std::vector<float> sigmas;
++    std::string sigmas_mode;
++    if (sigmas_arg == "dynamic") {
++        // FlowMatchEulerDiscreteScheduler, use_dynamic_shifting (Viggle/Qwen-Image-2.1): mu from the latent's
++        // token count (base 256 -> 8192, shift 0.5 -> 0.9), sigma' = shift*s / (1 + (shift-1)*s)
++        for (int i = 0; i <= steps; ++i) sigmas.push_back(1.0f - (float) i / (float) steps);
++        const double seq = (double) (width / 16) * (double) (height / 16);
++        const double mu = (0.9 - 0.5) * (seq - 256.0) / (8192.0 - 256.0) + 0.5;
++        const double shift = std::exp(mu);
++        for (float& sg : sigmas) sg = (float) (shift * sg / (1.0 + (shift - 1.0) * sg));
++        sigmas_mode = "dynamic";
++        std::fprintf(stderr, "strata-image: %d steps, dynamic-shift sigmas (shift %.3f for %dx%d)\n", steps, shift,
++                     width, height);
++    } else if (!sigmas_arg.empty()) {
++        sigmas = qi21_parse_sigmas(sigmas_arg);
++        sigmas_mode = "custom";
++    } else if (steps == 8) {
++        sigmas = qi21_parse_sigmas(QI21_TURBO_SIGMAS);
++        sigmas_mode = "turbo";
++    } else {
++        for (int i = 0; i <= steps; ++i) sigmas.push_back(1.0f - (float) i / (float) steps);
++        sigmas_mode = "uniform";
++        std::fprintf(stderr, "strata-image: %d steps, uniform flow-match sigmas (give --sigmas for another schedule)\n",
++                     steps);
++    }
+     if ((int) sigmas.size() != steps + 1) {
+-        std::fprintf(stderr, "strata-image: the Turbo schedule did not parse\n");
++        std::fprintf(stderr, "strata-image: the schedule has %zu sigmas for %d steps (need %d)\n", sigmas.size(), steps,
++                     steps + 1);
+         return 2;
+     }
+     const fs::path dump(dump_dir);
+@@ -410,7 +437,8 @@ int main(int argc, char** argv) {
+           << ", \"vae_weight_gb\": " << vae_st.weight_bytes / 1e9
+           << ", \"dit_streamed\": " << (dit_st.streamed ? "true" : "false") << ", \"dit_slots\": " << dit_st.slots
+           << ", \"dit_blocks_copied\": " << dit_st.blocks_copied << ", \"dit_bytes_copied\": " << dit_st.bytes_copied
+-          << ", \"dit_full_weight_gb\": " << dit_st.full_weight_bytes / 1e9 << ", \"stages\": [";
++          << ", \"dit_full_weight_gb\": " << dit_st.full_weight_bytes / 1e9
++          << ", \"steps\": " << steps << ", \"sigmas_mode\": \"" << sigmas_mode << "\", \"stages\": [";
+         for (size_t i = 0; i < stages.size(); ++i) {
+             const Stage& s = stages[i];
+             r << (i ? ", " : "") << "{\"name\": \"" << s.name << "\", \"wall_ms\": " << s.wall_ms << ", \"gpu_ms\": "
+diff --git a/terminal/fork_setup.py b/terminal/fork_setup.py
+index f8046d95e..905f52492 100644
+--- a/terminal/fork_setup.py
++++ b/terminal/fork_setup.py
+@@ -136,7 +136,7 @@ def show_list() -> int:
+         state = "ready" if ok else "MISSING " + ", ".join(missing)
+         print(f"  {name:7s} {m['title']}\n          {state}")
+         print(f"          engine: {m['exe']}")
+-    iok, imiss = images_ready()
++    iok, imiss = images_ready(a.images_profile)
+     print(f"  images  {sakura.MODEL_NAME} ({'ready' if iok else 'off: ' + ', '.join(imiss)})")
+     if not ok_any:
+         print("\n  nothing local is ready: the normal setup (setup.py) would download the upstream engine and a model")
+@@ -144,16 +144,18 @@ def show_list() -> int:
+     return 0
+ 
+ 
+-def images_ready() -> tuple[bool, list[str]]:
++def images_ready(profile: str = "quality") -> tuple[bool, list[str]]:
+     missing = [] if IMAGE_EXE.exists() else [str(IMAGE_EXE)]
+-    for name in ("Q8_0", "TE4", "vae"):
++    dit = sakura.PROFILES[profile][0]
++    for name in (dit, "TE4", "vae"):
+         p = sakura.path(sakura.MODELS_DIR, name)
+         if not p.exists() or p.stat().st_size != sakura.FILES[name][1]:
+             missing.append(str(p))
+     return (not missing), missing
+ 
+ 
+-def serve_cfg(model: str, ctx: int, port: int, ssd: bool = False, images: bool = False):
++def serve_cfg(model: str, ctx: int, port: int, ssd: bool = False, images: bool = False,
++              images_profile: str = "quality"):
+     m = MODELS[model]
+     if m["engine"] == "qwen4":
+         args = ["--pack", r"D:/Strata/packs/qwen4-abiray-iq4",
+@@ -183,7 +185,7 @@ def serve_cfg(model: str, ctx: int, port: int, ssd: bool = False, images: bool =
+            "port": port, "lazy_load": False, "min_free_vram_mib": 0}
+     if images:
+         # the image job shares the GPU through gpu_policy (auto -> unload the text engine on an 8 GiB card)
+-        cfg["images"] = sakura.section(sakura.MODELS_DIR, IMAGE_EXE)
++        cfg["images"] = sakura.section(sakura.MODELS_DIR, IMAGE_EXE, profile=images_profile)
+     return cfg
+ 
+ 
+@@ -195,6 +197,8 @@ def main() -> int:
+     ap.add_argument("--list", action="store_true")
+     ap.add_argument("--check", action="store_true")
+     ap.add_argument("--ssd", action="store_true", help="experts stream from the SSD (--ssd-experts) instead of staying in RAM")
++    ap.add_argument("--images-profile", choices=sorted(sakura.PROFILES), default="quality",
++                    help="image profile: quality (Sakura Q8 8-step streamed) or viggle4 (4-step DMD, Q4 resident)")
+     ap.add_argument("--images", choices=["auto", "on", "off"], default="auto",
+                     help="image generation through strata-image (auto: on when the program and the model files are there)")
+     a = ap.parse_args()
+@@ -208,7 +212,7 @@ def main() -> int:
+         print(f"  fork model {a.model}: missing {', '.join(missing)}")
+         print("  falling back to the normal setup")
+         return 3
+-    iok, imiss = images_ready()
++    iok, imiss = images_ready(a.images_profile)
+     if a.check:
+         print(f"  {a.model}: ready ({MODELS[a.model]['exe']})")
+         print(f"  images: {'ready' if iok else 'off (' + ', '.join(imiss) + ')'}")
+@@ -219,7 +223,8 @@ def main() -> int:
+         return 1
+     if not ensure_deps():
+         return 1
+-    cfg = serve_cfg(a.model, a.context, a.port, ssd=a.ssd, images=images_on)
++    cfg = serve_cfg(a.model, a.context, a.port, ssd=a.ssd, images=images_on,
++                    images_profile=a.images_profile)
+     cfgp = pathlib.Path(tempfile.gettempdir()) / f"strata-fork-{a.model}-{a.port}.json"
+     cfgp.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+     env = {**os.environ, "PATH": CUDA + os.pathsep + os.environ.get("PATH", "")}
+diff --git a/terminal/serve/images.py b/terminal/serve/images.py
+index cb6e50adc..e0ab8e7ed 100644
+--- a/terminal/serve/images.py
++++ b/terminal/serve/images.py
+@@ -185,6 +185,7 @@ def strata_cli_args(cfg: dict, job: dict, out_png: str, prompt_file: str, report
+            "--prompt-file", prompt_file,
+            "--width", str(job["width"]), "--height", str(job["height"]), "--seed", str(job["seed"]),
+            "--steps", str(job["steps"]),
++           *(["--sigmas", str(cfg["sigmas"])] if cfg.get("sigmas") else []),
+            "--plan", str(cfg.get("plan") or "te-released"),
+            "--te-mode", str(cfg.get("te_mode") or "streamed"),
+            "--dit-mode", str(cfg.get("dit_mode") or "streamed"),
+diff --git a/terminal/tools/image/sakura.py b/terminal/tools/image/sakura.py
+index 4f3e2ea48..43c8cf5c6 100644
+--- a/terminal/tools/image/sakura.py
++++ b/terminal/tools/image/sakura.py
+@@ -34,6 +34,15 @@ FILES = {
+     # the Wan-layout VAE our wan_vae reads (Unsloth's copy; the Comfy-Org file is diffusers-named)
+     "vae": ("unsloth_vae/qwen_image_2.1_vae_bf16.safetensors", 675_508_656,
+             "71879ffd5321e6d10c3c87513e2b474b1252efa7f3dec2969214a9bf06a6dd5c"),
++    # Viggle/Qwen-Image-2.1-viggle-turbo, 4-step DMD (Abiray's Q4 GGUF): 4 passes instead of 8
++    "VIGGLE4": ("viggle4/qwen_image_2.1_turbo_Q4_K_M.gguf", 4_189_346_592,
++                "b44de26eb38b5a62d8efc0f97e842a17c00c0cd70552e1b22ca110beb89d2196"),
++}
++
++# profile -> (DiT file key, dit-mode, max_side, steps, sigmas)
++PROFILES = {
++    "quality": ("Q8_0", "streamed", 2048, 8, None),      # Sakura Turbo 8-step, Q8 streamed
++    "viggle4": ("VIGGLE4", "resident", 1152, 4, "dynamic"),  # Viggle 4-step DMD, Q4 resident
+ }
+ 
+ 
+@@ -41,12 +50,17 @@ def path(models_dir: str | Path, name: str) -> Path:
+     return Path(models_dir) / FILES[name][0]
+ 
+ 
+-def section(models_dir: str | Path = MODELS_DIR, exe: str | Path = "",
+-            quant: str = "Q8_0", te: str = "TE4", backend: str = "cuda") -> dict:
++def section(models_dir: str | Path = MODELS_DIR, exe: str | Path = "", profile: str = "quality",
++            te: str = "TE4", backend: str = "cuda") -> dict:
+     """The run config's "images" section for serve/images.py's strata runner."""
+-    return {"runner": "strata", "model_name": MODEL_NAME, "exe": str(exe), "backend": backend, "quant": quant,
+-            "dit": str(path(models_dir, quant)), "te": str(path(models_dir, te)),
+-            "vae": str(path(models_dir, "vae")),
+-            "plan": "te-released", "te_mode": "streamed", "dit_mode": "streamed",
+-            "gpu_policy": "auto", "reload": "lazy", "max_n": 1, "max_side": 2048, "timeout_s": 3600,
+-            "keep_files": 64}
++    dit_key, dit_mode, max_side, steps, sigmas = PROFILES[profile]
++    cfg = {"runner": "strata", "model_name": MODEL_NAME + ("-viggle4" if profile == "viggle4" else ""),
++           "exe": str(exe), "backend": backend, "profile": profile, "quant": dit_key,
++           "dit": str(path(models_dir, dit_key)), "te": str(path(models_dir, te)),
++           "vae": str(path(models_dir, "vae")),
++           "plan": "te-released", "te_mode": "streamed", "dit_mode": dit_mode, "steps": steps,
++           "gpu_policy": "auto", "reload": "lazy", "max_n": 1, "max_side": max_side, "timeout_s": 3600,
++           "keep_files": 64}
++    if sigmas:
++        cfg["sigmas"] = sigmas
++    return cfg

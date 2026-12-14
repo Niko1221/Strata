@@ -1,0 +1,21 @@
+{
+ "taskId": "IMG-GUIDE",
+ "steps": [
+  {
+   "n": 1,
+   "do": "facts: fork_setup MODELS/paths, sakura FILES/PROFILES, START-HERE behaviour"
+  },
+  {
+   "n": 2,
+   "do": "HF cards: Sakura/Uncensored, Abiray viggle, botp ChatR, Unsloth VAE; SHA compare"
+  },
+  {
+   "n": 3,
+   "do": "write RU+EN guides with identical numbers"
+  },
+  {
+   "n": 4,
+   "do": "gates: --check/--list, curl 200 x4, no invented claims"
+  }
+ ]
+}

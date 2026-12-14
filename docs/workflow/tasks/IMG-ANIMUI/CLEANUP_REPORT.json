@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-ANIMUI",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-ANIMUI"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

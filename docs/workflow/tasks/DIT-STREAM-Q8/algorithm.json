@@ -1,0 +1,33 @@
+{
+  "taskId": "DIT-STREAM-Q8",
+  "title": "Алгоритм: стриминг блоков DiT",
+  "nodes": [
+    {"id": "start", "label": "qi21_dit_open: план тензоров", "shape": "start"},
+    {"id": "split", "label": "Разделить план: блоки 0..31 и non-block (img_in/txt_in/time/mod/head)", "shape": "process"},
+    {"id": "mode", "label": "mode: streamed, если total VRAM < 14 ГиБ (или флаг)", "shape": "decision"},
+    {"id": "res", "label": "resident: один буфер, все веса, как раньше", "shape": "process"},
+    {"id": "slots", "label": "streamed: resident non-block + N слотов (по бюджету, 2..4)", "shape": "process"},
+    {"id": "prologue", "label": "issue(0), issue(1) на copy-stream", "shape": "process"},
+    {"id": "wait", "label": "compute ждёт up_ev[slot i]", "shape": "process"},
+    {"id": "compute", "label": "GEMM блока i из слота (те же байты/офсеты)", "shape": "process"},
+    {"id": "done", "label": "done_ev[slot i]; issue(i+2) на copy-stream", "shape": "process"},
+    {"id": "last", "label": "блоки кончились?", "shape": "decision"},
+    {"id": "decode", "label": "VAE decode + PNG", "shape": "process"},
+    {"id": "finish", "label": "report: streamed, slots, bytes copied", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "split"},
+    {"from": "split", "to": "mode"},
+    {"from": "mode", "to": "res", "label": "resident"},
+    {"from": "mode", "to": "slots", "label": "streamed"},
+    {"from": "slots", "to": "prologue"},
+    {"from": "prologue", "to": "wait"},
+    {"from": "res", "to": "compute"},
+    {"from": "wait", "to": "compute"},
+    {"from": "compute", "to": "done"},
+    {"from": "done", "to": "last"},
+    {"from": "last", "to": "wait", "label": "нет"},
+    {"from": "last", "to": "decode", "label": "да"},
+    {"from": "decode", "to": "finish"}
+  ]
+}

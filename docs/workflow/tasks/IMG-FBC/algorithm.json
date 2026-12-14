@@ -1,0 +1,27 @@
+{
+  "taskId": "IMG-FBC",
+  "title": "Алгоритм шагового кэша",
+  "nodes": [
+    {"id": "start", "label": "шаги 0..7, sigmas", "shape": "start"},
+    {"id": "first", "label": "шаг 0: полный DiT, запомнить x и vel", "shape": "process"},
+    {"id": "rel", "label": "rel-L1(x_k, x_{k-1})", "shape": "process"},
+    {"id": "dec", "label": "rel < tau?", "shape": "decision"},
+    {"id": "skip", "label": "skip: vel = prev_vel, euler без DiT", "shape": "process"},
+    {"id": "full", "label": "run: DiT шаг, запомнить x/vel", "shape": "process"},
+    {"id": "euler", "label": "euler(x, vel, sigma_k, sigma_{k+1})", "shape": "process"},
+    {"id": "last", "label": "последний шаг?", "shape": "decision"},
+    {"id": "finish", "label": "отчёт run/skipped", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "first"},
+    {"from": "first", "to": "rel"},
+    {"from": "rel", "to": "dec"},
+    {"from": "dec", "to": "skip", "label": "да"},
+    {"from": "dec", "to": "full", "label": "нет"},
+    {"from": "skip", "to": "euler"},
+    {"from": "full", "to": "euler"},
+    {"from": "euler", "to": "last"},
+    {"from": "last", "to": "rel", "label": "нет"},
+    {"from": "last", "to": "finish", "label": "да"}
+  ]
+}

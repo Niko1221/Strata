@@ -1,0 +1,80 @@
+diff --git a/docs/IMAGES.md b/docs/IMAGES.md
+index c59615eaf..f6f0734f0 100644
+--- a/docs/IMAGES.md
++++ b/docs/IMAGES.md
+@@ -121,14 +121,13 @@ and the three files are in `D:/Strata/models/webmp3/`), then the usual
+ the job (`gpu_policy: auto` -> unload on 8 GiB) and comes back on the next chat request. The model is under the
+ Qwen Research License (non-commercial).
+ 
+-Profiles: `quality` (Sakura Q8, 8 steps, streamed — the default), `viggle4_q5` (Viggle
+-Qwen-Image-2.1-viggle-turbo, 4-step DMD, Q5_K_M resident + the 4-bit TE — the fast mode; 512² 6.7 s,
+-768×1152 12.5 s, driver 6.9 GB; `viggle4` is an alias), `viggle4_q8` (the same 4-step model at Q8_0 streamed
+-+ the 8-bit TE — the maximum-quality fast mode; 512² 30.2 s cold and 768×1152 14.5 s warm, driver 2.8 GB) and
+-`chatr_bf16` (ChatR base BF16 14.2 GB, streamed, 35 steps, CFG 5 — 512² in ~3.7 min at driver 3.9 GB; the slow
+-maximum-quality mode). Q4 was a test probe and is no longer shipped: Q5/Q8 against it give PSNR 20.2/19.0 dB
+-and SSIM 0.85/0.83 at 512² — composition and details match, the per-pixel gap is edge micro-drift of a 4-step
+-DMD model; judge the look yourself.
++Profiles (the Q8+/BF16 defaults): `quality` (Sakura Q8 + the 8-bit uncensored TE, 8 steps, streamed — the
++default), `viggle4` / `viggle4_q8` (Viggle Qwen-Image-2.1-viggle-turbo 4-step DMD at Q8_0 streamed + the 8-bit
++TE — 512² 11.0 s warm, 768×1152 14.5 s, driver 2.8 GB) and `chatr_bf16` (ChatR base BF16 14.2 GB, streamed,
++35 steps, CFG 5 + the 8-bit TE — 512² in ~3.5 min at driver ~3.9 GB). The Q5/TE4 entries stay in the code for
++broad quant support, but are opt-in probes: Q5/Q8 against the old Q4 probe gave PSNR 20.2/19.0 dB and SSIM
++0.85/0.83 at 512² (composition and details match; the per-pixel gap is edge micro-drift of a 4-step DMD model),
++and lower quants are not shipped because of that quality loss.
+ 
+ ## Animations (frame-level, no video model)
+ 
+diff --git a/terminal/fork_setup.py b/terminal/fork_setup.py
+index d78de46d0..9573a611d 100644
+--- a/terminal/fork_setup.py
++++ b/terminal/fork_setup.py
+@@ -198,7 +198,7 @@ def main() -> int:
+     ap.add_argument("--check", action="store_true")
+     ap.add_argument("--ssd", action="store_true", help="experts stream from the SSD (--ssd-experts) instead of staying in RAM")
+     ap.add_argument("--images-profile", choices=sorted(sakura.PROFILES), default="quality",
+-                    help="image profile: quality (Sakura Q8 8-step streamed), viggle4_q5 (Q5 resident), viggle4_q8 (Q8 streamed) or chatr_bf16")
++                    help="image profile: quality (Sakura Q8+TE8, 8 steps), viggle4/viggle4_q8 (Viggle Q8+TE8, 4 steps) or chatr_bf16 (BF16+TE8); viggle4_q5 is an optional low-quant probe")
+     ap.add_argument("--images", choices=["auto", "on", "off"], default="auto",
+                     help="image generation through strata-image (auto: on when the program and the model files are there)")
+     a = ap.parse_args()
+diff --git a/terminal/tools/image/animate.py b/terminal/tools/image/animate.py
+index 877605e04..302ea2fd9 100644
+--- a/terminal/tools/image/animate.py
++++ b/terminal/tools/image/animate.py
+@@ -1,4 +1,4 @@
+-"""tools/image/animate.py - the fork's animator: N frames from strata-image (the viggle4/quality/chatr_bf16
++"""tools/image/animate.py - the fork's animator: N frames from strata-image (the viggle4_q8/quality/chatr_bf16
+ profile) packed into an APNG and a GIF.
+ 
+ There is no video model in the fork; these are frame animations:
+@@ -9,7 +9,7 @@ There is no video model in the fork; these are frame animations:
+     python animate.py --prompt "..." --frames 8 --fps 4 -o out.apng
+     python animate.py --prompt "..." --frames 16 --fps 8 --motion blend --size 768x1152 --profile viggle4
+ 
+-Each frame is a full strata-image run (about 6 s per 512x512 frame on the viggle4 profile); the tool prints the
++Each frame is a full strata-image run (about 11 s per 512x512 frame on the viggle4 profile = Viggle Q8+TE8); the tool prints the
+ per-frame time.  Needs Pillow for the APNG/GIF packing (terminal/requirements.txt has it).
+ """
+ from __future__ import annotations
+diff --git a/terminal/tools/image/sakura.py b/terminal/tools/image/sakura.py
+index f079c35e1..721569db2 100644
+--- a/terminal/tools/image/sakura.py
++++ b/terminal/tools/image/sakura.py
+@@ -46,11 +46,12 @@ FILES = {
+ 
+ # profile -> (DiT file key, dit-mode, max_side, steps, sigmas, encoder)
+ PROFILES = {
+-    "quality": ("Q8_0", "streamed", 2048, 8, None, "TE4"),        # Sakura Turbo 8-step
+-    "viggle4": ("VIGGLE4_Q5", "resident", 1152, 4, "dynamic", "TE4"),   # alias of viggle4_q5
+-    "viggle4_q5": ("VIGGLE4_Q5", "resident", 1152, 4, "dynamic", "TE4"),   # working: fast resident
+-    "viggle4_q8": ("VIGGLE4_Q8", "streamed", 2048, 4, "dynamic", "TE8"),   # working: near-lossless
+-    "chatr_bf16": ("CHATR_BF16", "streamed", 1152, 35, "dynamic", "TE4"),  # ChatR base BF16, CFG 5.0
++    # the Q8+/BF16 defaults; lower quants stay supported below but are not shipped (quality loss)
++    "quality": ("Q8_0", "streamed", 2048, 8, None, "TE8"),        # Sakura Turbo 8-step, 8-bit TE
++    "viggle4": ("VIGGLE4_Q8", "streamed", 2048, 4, "dynamic", "TE8"),   # alias of viggle4_q8
++    "viggle4_q5": ("VIGGLE4_Q5", "resident", 1152, 4, "dynamic", "TE4"),   # optional low-quant probe
++    "viggle4_q8": ("VIGGLE4_Q8", "streamed", 2048, 4, "dynamic", "TE8"),   # 4-step DMD, near-lossless
++    "chatr_bf16": ("CHATR_BF16", "streamed", 1152, 35, "dynamic", "TE8"),  # ChatR base BF16, CFG 5.0
+ }
+ 
+ 

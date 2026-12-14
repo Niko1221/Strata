@@ -1,0 +1,83 @@
+diff --git a/engine/src/image/qi21_image_main.cpp b/engine/src/image/qi21_image_main.cpp
+index 1dc1741c2..ce5568687 100644
+--- a/engine/src/image/qi21_image_main.cpp
++++ b/engine/src/image/qi21_image_main.cpp
+@@ -262,7 +262,8 @@ int usage() {
+                  "                    [--width 1024] [--height 1024] [--seed 42] [--steps 8] [--dump DIR] [--report FILE]\n"
+                  "                    [--threads N] [--plan auto|resident|te-released] [--te-mode auto|resident|streamed]\n"
+                  "                    [--dit-mode auto|resident|streamed] [--prompt-file FILE (instead of --prompt)]\n"
+-                 "                    [--cond-cache DIR (skip the text encoder on a repeated prompt+TE)]\n");
++                 "                    [--cond-cache DIR (skip the text encoder on a repeated prompt+TE)]\n"
++                 "                    [--warm (read the TE/DiT/VAE files into the page cache and exit)]\n");
+     return 2;
+ }
+ 
+@@ -275,7 +276,7 @@ int main(int argc, char** argv) {
+     double cfg_scale = 1.0;
+     std::string negative;
+     uint64_t seed = 42;
+-    bool have_prompt = false;
++    bool have_prompt = false, warm_only = false;
+     for (int i = 1; i < argc; ++i) {
+         const std::string a = argv[i];
+         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+@@ -309,8 +310,25 @@ int main(int argc, char** argv) {
+         else if (a == "--cfg-scale" && (v = next())) cfg_scale = std::atof(v);
+         else if (a == "--negative" && (v = next())) negative = v;
+         else if (a == "--cond-cache" && (v = next())) cond_cache_arg = v;
++        else if (a == "--warm") warm_only = true;
+         else return usage();
+     }
++    if (warm_only) {                                  // IMG-WARM: page the weights in before the first request
++        std::vector<char> buf(8u << 20);
++        for (const std::string* pth : {&te_path, &dit_path, &vae_path}) {
++            if (pth->empty()) continue;
++            std::ifstream in(*pth, std::ios::binary);
++            if (!in) {
++                std::fprintf(stderr, "strata-image: warm: cannot open %s\n", pth->c_str());
++                return 1;
++            }
++            size_t total = 0;
++            while (in.read(buf.data(), (std::streamsize) buf.size()) || in.gcount() > 0) total += (size_t) in.gcount();
++            std::printf("warm %s: %zu bytes\n", pth->c_str(), total);
++        }
++        std::printf("STRATA-IMAGE WARM OK\n");
++        return 0;
++    }
+     if (te_path.empty() || dit_path.empty() || vae_path.empty() || !have_prompt || out_png.empty()) return usage();
+     if (steps < 1 || steps > 100) {
+         std::fprintf(stderr, "strata-image: --steps must be 1..100\n");
+diff --git a/terminal/fork_setup.py b/terminal/fork_setup.py
+index 9573a611d..a6032ea4f 100644
+--- a/terminal/fork_setup.py
++++ b/terminal/fork_setup.py
+@@ -154,6 +154,20 @@ def images_ready(profile: str = "quality") -> tuple[bool, list[str]]:
+     return (not missing), missing
+ 
+ 
++def warm_images(profile: str) -> None:
++    """IMG-WARM: page the image profile's weights in, in the background, so the first request is warm."""
++    if not IMAGE_EXE.is_file():
++        return
++    try:
++        sec = sakura.section(sakura.MODELS_DIR, IMAGE_EXE, profile=profile)
++        cmd = [str(IMAGE_EXE), "--warm", "--te", sec["te"], "--dit", sec["dit"], "--vae", sec["vae"]]
++        env = {**os.environ, "PATH": CUDA + os.pathsep + os.environ.get("PATH", "")}
++        subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
++                         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
++    except Exception:
++        pass
++
++
+ def serve_cfg(model: str, ctx: int, port: int, ssd: bool = False, images: bool = False,
+               images_profile: str = "quality"):
+     m = MODELS[model]
+@@ -228,6 +242,8 @@ def main() -> int:
+     cfgp = pathlib.Path(tempfile.gettempdir()) / f"strata-fork-{a.model}-{a.port}.json"
+     cfgp.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+     env = {**os.environ, "PATH": CUDA + os.pathsep + os.environ.get("PATH", "")}
++    if images_on:
++        warm_images(a.images_profile)                  # the first picture then reads no weights from the SSD
+     print(f"  starting {MODELS[a.model]['title']}")
+     print(f"  OpenAI base URL: http://127.0.0.1:{a.port}/v1")
+     return subprocess.call([sys.executable, "-m", "serve.server", "--engine", "strata",

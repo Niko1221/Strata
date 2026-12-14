@@ -1,0 +1,263 @@
+diff --git a/engine/include/strata/image/qi21_dit.hpp b/engine/include/strata/image/qi21_dit.hpp
+index be4a092a2..6e6929e9c 100644
+--- a/engine/include/strata/image/qi21_dit.hpp
++++ b/engine/include/strata/image/qi21_dit.hpp
+@@ -52,6 +52,10 @@ int qi21_dit_context_dim(const Qi21Dit* dit);
+ std::string qi21_dit_step(Qi21Dit* dit, const float* latent, int W, int H, const float* cond, int L, float t,
+                           float* velocity, Qi21DitStats* stats = nullptr);
+ 
++// CFG: prefix_slot 0/1 keeps the text prefix pass of two conditions (cond and the empty negative) apart
++std::string qi21_dit_step_slot(Qi21Dit* dit, const float* latent, int W, int H, const float* cond, int L, float t,
++                               float* velocity, Qi21DitStats* stats, int prefix_slot);
++
+ std::string qi21_dit_open_report(const Qi21Dit* dit);
+ 
+ void qi21_dit_close(Qi21Dit* dit);
+diff --git a/engine/src/image/dit/qi21_dit.cu b/engine/src/image/dit/qi21_dit.cu
+index 85c2712a0..7d2c78935 100644
+--- a/engine/src/image/dit/qi21_dit.cu
++++ b/engine/src/image/dit/qi21_dit.cu
+@@ -110,9 +110,9 @@ struct Qi21Dit {
+     float *tin = nullptr, *emb = nullptr, *te1 = nullptr, *te2 = nullptr, *mod = nullptr, *scale = nullptr;
+     size_t work_bytes = 0, peak_bytes = 0;
+     std::vector<void*> work;
+-    // the prefix cache
+-    uint64_t prefix_key = 0;
+-    int64_t prefix_len = -1;
++    // the prefix cache: two slots (CFG runs cond and uncond in turn without re-reading either text)
++    uint64_t prefix_key[2] = {0, 0};
++    int64_t prefix_len[2] = {-1, -1};
+ };
+ 
+ namespace {
+@@ -393,7 +393,7 @@ std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
+     d->work_bytes = 0;
+     d->t_cap = std::max(T, d->t_cap);
+     d->l_cap = std::max(L, d->l_cap);
+-    d->prefix_len = -1;                               // the cache lived in the old buffers
++    d->prefix_len[0] = d->prefix_len[1] = -1;         // the cache lived in the old buffers
+     const int64_t R = std::max(d->t_cap, d->l_cap), Lc = std::max<int64_t>(d->l_cap, 1);
+     const int64_t C = d->C, F = d->F, H = d->H;
+     auto get = [&](auto*& p, size_t bytes) -> std::string {
+@@ -415,8 +415,8 @@ std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
+     DIT_TRY(get(d->q16, H * R * HD * f4));
+     DIT_TRY(get(d->kw, H * (d->l_cap + d->t_cap) * HD * h2));
+     DIT_TRY(get(d->vw, H * (d->l_cap + d->t_cap) * HD * h2));
+-    DIT_TRY(get(d->pk, (size_t) d->n_layer * H * Lc * HD * h2));
+-    DIT_TRY(get(d->pv, (size_t) d->n_layer * H * Lc * HD * h2));
++    DIT_TRY(get(d->pk, 2 * (size_t) d->n_layer * H * Lc * HD * h2));
++    DIT_TRY(get(d->pv, 2 * (size_t) d->n_layer * H * Lc * HD * h2));
+     DIT_TRY(get(d->pe_img, d->t_cap * (HD / 2) * 4 * f4));
+     DIT_TRY(get(d->pe_txt, Lc * (HD / 2) * 4 * f4));
+     DIT_TRY(get(d->latent, d->t_cap * d->in_ch * f4));
+@@ -450,7 +450,7 @@ std::string mm16(Qi21Dit* d, const W2& w, const uint16_t* x16, int64_t ldx, int6
+ 
+ // the 32 blocks over rows [0, n) of x; prefix: the text (mod row 1, causal, K / V into the prefix cache); otherwise the
+ // image tokens (mod row 0) attending [cached text K / V of the block (L rows); their own].
+-std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int64_t L) {
++std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int64_t L, int slot) {
+     void* s = d->stream;
+     const int64_t C = d->C, F = d->F, H = d->H, D = HD;
+     const float* m = d->mod + (prefix ? 4 * C : 0);
+@@ -491,8 +491,9 @@ std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int
+         DIT_K(qi21::qkv_post(s, qs, ks, vs, (int) ld, d->d_norm + B.nq, d->d_norm + B.nk, pe, d->q16, fast ? 1 : 0,
+                              (int) n, d->kw, d->vw, (int) kvt, (int) (prefix ? 0 : L), (int) n, (int) H, EPS));
+         const size_t pbytes = (size_t) L * D * hb;                    // one head's prefix rows
+-        uint16_t* pkl = d->pk + (size_t) i * H * std::max<int64_t>(d->l_cap, 1) * D;
+-        uint16_t* pvl = d->pv + (size_t) i * H * std::max<int64_t>(d->l_cap, 1) * D;
++        const size_t cache_off = ((size_t) slot * (size_t) d->n_layer + (size_t) i) * H * std::max<int64_t>(d->l_cap, 1) * D;
++        uint16_t* pkl = d->pk + cache_off;
++        uint16_t* pvl = d->pv + cache_off;
+         if (prefix) {
+             for (int64_t hh = 0; hh < H; ++hh) {
+                 DIT_CUDA(cudaMemcpyAsync(pkl + hh * n * D, d->kw + hh * kvt * D, n * D * hb, cudaMemcpyDeviceToDevice,
+@@ -546,7 +547,7 @@ std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int
+ }
+ 
+ std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const float* cond, int L, float t, float* vel,
+-                      Qi21DitStats* st) {
++                      Qi21DitStats* st, int prefix_slot) {
+     const int64_t T = (int64_t) W * Hd, C = d->C;
+     DIT_CUDA(cudaSetDevice(d->device));
+     DIT_TRY(alloc(d, T, L));
+@@ -585,7 +586,8 @@ std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const floa
+         const size_t nb = (size_t) L * d->ctx_dim * sizeof(float);
+         for (size_t i = 0; i < nb; ++i) key = (key ^ p[i]) * 1099511628211ull;
+     }
+-    const bool run_prefix = key != d->prefix_key || d->prefix_len != L;
++    const int ps = prefix_slot == 1 ? 1 : 0;
++    const bool run_prefix = key != d->prefix_key[ps] || d->prefix_len[ps] != L;
+     if (run_prefix) {
+         DIT_CUDA(cudaMemcpyAsync(d->pe_txt, pe.data(), (size_t) L * per_tok * sizeof(float), cudaMemcpyHostToDevice,
+                                  d->stream));
+@@ -599,9 +601,9 @@ std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const floa
+         DIT_TRY(stage("p-gelu"));
+         DIT_TRY(mm(d, d->txt_in2, d->h, C, L, d->x, C));
+         DIT_TRY(stage("p-in2"));
+-        DIT_TRY(blocks_pass(d, L, true, d->pe_txt, 0));
+-        d->prefix_key = key;
+-        d->prefix_len = L;
++        DIT_TRY(blocks_pass(d, L, true, d->pe_txt, 0, ps));
++        d->prefix_key[ps] = key;
++        d->prefix_len[ps] = L;
+         DIT_TRY(stage("prefix"));
+     }
+     DIT_CUDA(cudaEventRecord(d->ev[1], d->stream));
+@@ -615,7 +617,7 @@ std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const floa
+         DIT_CUDA(cudaStreamSynchronize(d->stream));   // tok leaves scope
+     }
+     DIT_TRY(stage("img_in"));
+-    DIT_TRY(blocks_pass(d, T, false, d->pe_img, L));
++    DIT_TRY(blocks_pass(d, T, false, d->pe_img, L, ps));
+     DIT_TRY(stage("image-blocks"));
+     // head: LN(x) (1 + scale) -> proj_out
+     DIT_K(qi21::res_ln_mod_f16(s, d->x, nullptr, nullptr, d->h16, d->scale, (int) T, (int) C, EPS));
+@@ -673,8 +675,13 @@ int qi21_dit_context_dim(const Qi21Dit* d) { return d->ctx_dim; }
+ 
+ std::string qi21_dit_step(Qi21Dit* d, const float* latent, int W, int H, const float* cond, int L, float t, float* velocity,
+                           Qi21DitStats* stats) {
++    return qi21_dit_step_slot(d, latent, W, H, cond, L, t, velocity, stats, 0);
++}
++
++std::string qi21_dit_step_slot(Qi21Dit* d, const float* latent, int W, int H, const float* cond, int L, float t,
++                               float* velocity, Qi21DitStats* stats, int prefix_slot) {
+     if (!d || W <= 0 || H <= 0 || L <= 0) return "qi21_dit: bad arguments";
+-    return step_impl(d, latent, W, H, cond, L, t, velocity, stats);
++    return step_impl(d, latent, W, H, cond, L, t, velocity, stats, prefix_slot);
+ }
+ 
+ std::string qi21_dit_open_report(const Qi21Dit* d) {
+diff --git a/engine/src/image/qi21_image_main.cpp b/engine/src/image/qi21_image_main.cpp
+index 8d8191c33..ca6325406 100644
+--- a/engine/src/image/qi21_image_main.cpp
++++ b/engine/src/image/qi21_image_main.cpp
+@@ -194,6 +194,8 @@ int main(int argc, char** argv) {
+     std::string te_path, dit_path, vae_path, prompt, out_png, dump_dir, report_path, plan_arg = "auto";
+     int width = 1024, height = 1024, steps = 8, threads = 8, te_mode = 0, dit_mode = 0;
+     std::string sigmas_arg;
++    double cfg_scale = 1.0;
++    std::string negative;
+     uint64_t seed = 42;
+     bool have_prompt = false;
+     for (int i = 1; i < argc; ++i) {
+@@ -226,6 +228,8 @@ int main(int argc, char** argv) {
+         else if (a == "--dit-mode" && (v = next()))
+             dit_mode = !std::strcmp(v, "resident") ? 1 : !std::strcmp(v, "streamed") ? 2 : !std::strcmp(v, "auto") ? 0 : -1;
+         else if (a == "--sigmas" && (v = next())) sigmas_arg = v;
++        else if (a == "--cfg-scale" && (v = next())) cfg_scale = std::atof(v);
++        else if (a == "--negative" && (v = next())) negative = v;
+         else return usage();
+     }
+     if (te_path.empty() || dit_path.empty() || vae_path.empty() || !have_prompt || out_png.empty()) return usage();
+@@ -345,6 +349,20 @@ int main(int argc, char** argv) {
+     if (!err.empty()) return fail("encode: " + err);
+     const std::vector<float> cond = qi21_condition(std::move(hidden), n, C, toks.weights, toks.n_system);
+     const int L = n - toks.n_system;
++    // CFG: the empty negative's condition rows, encoded while the text encoder is still open
++    std::vector<float> cond0;
++    int L0 = 0;
++    if (cfg_scale != 1.0) {
++        QwenImageTokens t0;
++        err = qwen_image_tokens(*tok, negative, &t0);
++        if (!err.empty()) return fail("negative: " + err);
++        std::vector<float> h0((size_t) t0.ids.size() * C);
++        err = qwen3vl_te_encode(te, t0.ids.data(), (int) t0.ids.size(), h0.data());
++        if (!err.empty()) return fail("negative encode: " + err);
++        cond0 = qi21_condition(std::move(h0), (int) t0.ids.size(), C, t0.weights, t0.n_system);
++        L0 = (int) t0.ids.size() - t0.n_system;
++        if (L0 <= 0) return fail("the empty negative has no condition rows for CFG");
++    }
+     stages.push_back({"encode", ms_since(t_enc), te_st.encode_ms, ours_gb(), mem.take_stage_gb(), host_peak_gb(),
+                       std::to_string(n) + " tokens, " + std::to_string(L) + " condition rows" +
+                           (te_st.streamed ? ", streamed" : ", resident")});
+@@ -373,7 +391,8 @@ int main(int argc, char** argv) {
+     const std::vector<float> noise = qi21_noise(seed, (uint32_t) nl);
+     const std::string lshape = std::to_string(lw) + " " + std::to_string(lh) + " 64 1";
+     dump_f32(dump, "noise", noise, lshape);
+-    std::vector<float> x = qi21_initial_latent(noise, sigmas[0]), vel(nl);
++    std::vector<float> x = qi21_initial_latent(noise, sigmas[0]), vel(nl), vel_u;
++    if (cfg_scale != 1.0) vel_u.assign(nl, 0.0f);
+     double dit_gpu_ms = 0;
+     std::string step_ms;
+     for (int k = 0; k < steps; ++k) {
+@@ -381,10 +400,21 @@ int main(int argc, char** argv) {
+         dump_f32(dump, "dit_x_" + std::to_string(k), x, lshape);
+         dump_f32(dump, "dit_t_" + std::to_string(k), std::vector<float>{t}, "1");
+         Qi21DitStats st;
+-        err = qi21_dit_step(dit, x.data(), lw, lh, cond.data(), L, t, vel.data(), &st);
++        if (cfg_scale != 1.0) {                            // CFG: the empty negative, its own prefix slot
++            err = qi21_dit_step_slot(dit, x.data(), lw, lh, cond0.data(), L0, t, vel_u.data(), &st, 1);
++            if (!err.empty()) return fail("uncond step " + std::to_string(k) + ": " + err);
++        }
++        err = qi21_dit_step_slot(dit, x.data(), lw, lh, cond.data(), L, t, vel.data(), &st, 0);
+         if (!err.empty()) return fail("step " + std::to_string(k) + ": " + err);
++        if (cfg_scale != 1.0)
++            for (size_t i = 0; i < nl; ++i) vel[i] = vel_u[i] + (float) cfg_scale * (vel[i] - vel_u[i]);
+         dit_st.peak_bytes = std::max(dit_st.peak_bytes, st.peak_bytes);
+         dit_st.weight_bytes = st.weight_bytes;
++        dit_st.streamed = st.streamed;
++        dit_st.slots = st.slots;
++        dit_st.blocks_copied = st.blocks_copied;
++        dit_st.bytes_copied = st.bytes_copied;
++        dit_st.full_weight_bytes = st.full_weight_bytes;
+         dit_gpu_ms += st.step_ms;
+         step_ms += (k ? " " : "") + std::to_string((int) (st.step_ms + 0.5));
+         dump_f32(dump, "vel_" + std::to_string(k), vel, lshape);
+@@ -438,7 +468,8 @@ int main(int argc, char** argv) {
+           << ", \"dit_streamed\": " << (dit_st.streamed ? "true" : "false") << ", \"dit_slots\": " << dit_st.slots
+           << ", \"dit_blocks_copied\": " << dit_st.blocks_copied << ", \"dit_bytes_copied\": " << dit_st.bytes_copied
+           << ", \"dit_full_weight_gb\": " << dit_st.full_weight_bytes / 1e9
+-          << ", \"steps\": " << steps << ", \"sigmas_mode\": \"" << sigmas_mode << "\", \"stages\": [";
++          << ", \"steps\": " << steps << ", \"sigmas_mode\": \"" << sigmas_mode << "\", \"cfg_scale\": " << cfg_scale
++          << ", \"stages\": [";
+         for (size_t i = 0; i < stages.size(); ++i) {
+             const Stage& s = stages[i];
+             r << (i ? ", " : "") << "{\"name\": \"" << s.name << "\", \"wall_ms\": " << s.wall_ms << ", \"gpu_ms\": "
+diff --git a/terminal/serve/images.py b/terminal/serve/images.py
+index e0ab8e7ed..0a5050e5e 100644
+--- a/terminal/serve/images.py
++++ b/terminal/serve/images.py
+@@ -186,6 +186,8 @@ def strata_cli_args(cfg: dict, job: dict, out_png: str, prompt_file: str, report
+            "--width", str(job["width"]), "--height", str(job["height"]), "--seed", str(job["seed"]),
+            "--steps", str(job["steps"]),
+            *(["--sigmas", str(cfg["sigmas"])] if cfg.get("sigmas") else []),
++           *(["--cfg-scale", str(cfg["cfg_scale"])] if cfg.get("cfg_scale") else []),
++           *(["--negative", str(cfg.get("negative") or "")] if cfg.get("cfg_scale") else []),
+            "--plan", str(cfg.get("plan") or "te-released"),
+            "--te-mode", str(cfg.get("te_mode") or "streamed"),
+            "--dit-mode", str(cfg.get("dit_mode") or "streamed"),
+diff --git a/terminal/tools/image/sakura.py b/terminal/tools/image/sakura.py
+index 43c8cf5c6..d544d1e2d 100644
+--- a/terminal/tools/image/sakura.py
++++ b/terminal/tools/image/sakura.py
+@@ -37,12 +37,16 @@ FILES = {
+     # Viggle/Qwen-Image-2.1-viggle-turbo, 4-step DMD (Abiray's Q4 GGUF): 4 passes instead of 8
+     "VIGGLE4": ("viggle4/qwen_image_2.1_turbo_Q4_K_M.gguf", 4_189_346_592,
+                 "b44de26eb38b5a62d8efc0f97e842a17c00c0cd70552e1b22ca110beb89d2196"),
++    # ChatR Qwen-Image-2.1 Uncensored, base at step 90000: 14.23 GB BF16, 35 steps, CFG 5.0
++    "CHATR_BF16": ("chatr/qwen-image-2.1-step90000-BF16.gguf", 14_230_297_376,
++                   "027501fd6abb571a2415e9728c128e96acdf3271222ea4fbf69f9efad4f136d3"),
+ }
+ 
+ # profile -> (DiT file key, dit-mode, max_side, steps, sigmas)
+ PROFILES = {
+     "quality": ("Q8_0", "streamed", 2048, 8, None),      # Sakura Turbo 8-step, Q8 streamed
+     "viggle4": ("VIGGLE4", "resident", 1152, 4, "dynamic"),  # Viggle 4-step DMD, Q4 resident
++    "chatr_bf16": ("CHATR_BF16", "streamed", 1152, 35, "dynamic"),  # ChatR base BF16, CFG 5.0
+ }
+ 
+ 
+@@ -54,11 +58,13 @@ def section(models_dir: str | Path = MODELS_DIR, exe: str | Path = "", profile:
+             te: str = "TE4", backend: str = "cuda") -> dict:
+     """The run config's "images" section for serve/images.py's strata runner."""
+     dit_key, dit_mode, max_side, steps, sigmas = PROFILES[profile]
++    cfg_scale = 5.0 if profile == "chatr_bf16" else 1.0
+     cfg = {"runner": "strata", "model_name": MODEL_NAME + ("-viggle4" if profile == "viggle4" else ""),
+            "exe": str(exe), "backend": backend, "profile": profile, "quant": dit_key,
+            "dit": str(path(models_dir, dit_key)), "te": str(path(models_dir, te)),
+            "vae": str(path(models_dir, "vae")),
+            "plan": "te-released", "te_mode": "streamed", "dit_mode": dit_mode, "steps": steps,
++           "cfg_scale": cfg_scale, "negative": " " if cfg_scale != 1.0 else "",
+            "gpu_policy": "auto", "reload": "lazy", "max_n": 1, "max_side": max_side, "timeout_s": 3600,
+            "keep_files": 64}
+     if sigmas:

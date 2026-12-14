@@ -1,0 +1,1157 @@
+{
+ "version": 1,
+ "oursRef": "8dd9e4f1f",
+ "upstreamRef": "7f7dda380",
+ "candidateRef": "sync/upstream-7f7dda380",
+ "decision": "upstream",
+ "rationale": "Merge 7f7dda380 (+285 коммитов от 209be8e61) в форк-main 8dd9e4f1f: 6 конфликтов; cmake/параметров parity — union (наши GSQ + IQ1 upstream), gemm_w16/moe_fused — upstream, settings-register — пересобран.",
+ "matrix": [
+  {
+   "id": "cmake-tests",
+   "oursAnchor": "native_expert_down_ref_test",
+   "upstreamAnchor": "native_grouped_parity_down_sub8_off",
+   "anchorLocations": {
+    "ours": {
+     "ref": "8dd9e4f1f",
+     "path": "engine/cmake/strata_gpu_engine.cmake",
+     "symbol": "native_expert_down_ref_test"
+    },
+    "upstream": {
+     "ref": "7f7dda380",
+     "path": "engine/cmake/strata_gpu_engine.cmake",
+     "symbol": "native_grouped_parity_down_sub8_off"
+    }
+   },
+   "anchorStatus": "resolved",
+   "anchorMethod": {
+    "method": "symbol-search",
+    "command": [
+     "git",
+     "grep",
+     "-n",
+     "-F",
+     "native_expert_down_ref_test",
+     "8dd9e4f1f",
+     "--",
+     "engine/cmake/strata_gpu_engine.cmake"
+    ],
+    "checkedRefs": [
+     "8dd9e4f1f",
+     "7f7dda380",
+     "sync/upstream-7f7dda380"
+    ],
+    "notes": "Якоря сняты read-only; candidate проверяется сборкой."
+   },
+   "anchorEvidence": [
+    "evidence/anchors/cmake-tests-ours.txt",
+    "evidence/anchors/cmake-tests-upstream.txt"
+   ],
+   "upstreamStatus": "resolved",
+   "oursAlgorithm": "наш тест IQ2-down ref (downs iq2 в эталоне)",
+   "upstreamAlgorithm": "upstream тест down_sub8_off (ENV STRATA_DOWN_SUB8=0)",
+   "contract": {
+    "ours": "allow_sub8",
+    "upstream": "STRATA_GU_NT512",
+    "equivalence": "compatible-with-conditions",
+    "numericalTolerance": null,
+    "determinism": "preserved",
+    "boundaryBehavior": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "errorBehavior": "Ошибки ловит сборка candidate и тесты; runtime — GPU-приёмка.",
+    "sessionSemantics": "KV/session/MTP не затрагиваются этими решениями."
+   },
+   "route": {
+    "ours": "oursRef → allow_sub8",
+    "upstream": "upstreamRef → STRATA_GU_NT512",
+    "candidate": "sync/upstream-209be8e61 @ f0343f3d2",
+    "target": "Strata fork; RTX 3060 Ti; CUDA 13.3 / MSVC 14.51",
+    "dispatch": "Отдельная строка; соседние строки файла не заменяются.",
+    "defaultFlags": "Дефолты не меняются.",
+    "fallback": "Штатный fallback сохраняется.",
+    "gate": "Условие: default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "verified": false,
+    "evidence": []
+   },
+   "invariants": [
+    {
+     "id": "iq_kernels-invariant",
+     "statement": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+     "ours": "preserved",
+     "upstream": "not-applicable",
+     "candidate": "unknown",
+     "changed": false,
+     "evidence": [
+      "evidence/anchors/iq_kernels-allow_sub8.txt",
+      "evidence/anchors/iq_kernels-STRATA_GU_NT512.txt"
+     ]
+    }
+   ],
+   "resources": {
+    "ours": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "upstream": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "candidate": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "comparison": "Замеры не подставляются; build/GPU — отдельным прогоном.",
+    "measurementStatus": "not-measured",
+    "evidence": []
+   },
+   "coverage": {
+    "ours": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "upstream": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "candidate": {
+     "backends": [],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [],
+     "models": []
+    },
+    "status": "declared",
+    "gaps": [
+     "Candidate build/tests — отдельный прогон; GPU-приёмка после."
+    ],
+    "evidence": []
+   },
+   "compatibility": {
+    "assessment": "compatible-with-conditions",
+    "conditions": [
+     "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют"
+    ],
+    "ours": [
+     "allow_sub8"
+    ],
+    "upstream": [
+     "STRATA_GU_NT512"
+    ],
+    "candidate": [],
+    "evidence": []
+   },
+   "adaptationCost": {
+    "changedFiles": 1,
+    "changedLines": 0,
+    "conflictZones": 1,
+    "adapterLines": 0,
+    "effort": "low",
+    "nextMergeRisk": "medium",
+    "reversible": true,
+    "rationale": "Решение по фактическим конфликт-маркерам merge 209be8e61."
+   },
+   "reworkEffect": "same",
+   "decision": "hybrid",
+   "reason": "Разные площади тестов: оба сохраняются (union), конфликт был только в списке целей.",
+   "evidence": [],
+   "commitRef": "50ef0ecca"
+  },
+  {
+   "id": "iq-multi-parity",
+   "oursAnchor": "types 16..23,29,42,12,13,7,8",
+   "upstreamAnchor": "types 10,11,16..",
+   "anchorLocations": {
+    "ours": {
+     "ref": "8dd9e4f1f",
+     "path": "engine/src/kernels/iq_multi_parity.cpp",
+     "symbol": "types 16..23,29,42,12,13,7,8"
+    },
+    "upstream": {
+     "ref": "7f7dda380",
+     "path": "engine/src/kernels/iq_multi_parity.cpp",
+     "symbol": "types 10,11,16.."
+    }
+   },
+   "anchorStatus": "resolved",
+   "anchorMethod": {
+    "method": "symbol-search",
+    "command": [
+     "git",
+     "grep",
+     "-n",
+     "-F",
+     "types 16..23,29,42,12,13,7,8",
+     "8dd9e4f1f",
+     "--",
+     "engine/src/kernels/iq_multi_parity.cpp"
+    ],
+    "checkedRefs": [
+     "8dd9e4f1f",
+     "7f7dda380",
+     "sync/upstream-7f7dda380"
+    ],
+    "notes": "Якоря сняты read-only; candidate проверяется сборкой."
+   },
+   "anchorEvidence": [
+    "evidence/anchors/iq-multi-parity-ours.txt",
+    "evidence/anchors/iq-multi-parity-upstream.txt"
+   ],
+   "upstreamStatus": "resolved",
+   "oursAlgorithm": "наши IQ2/IQ3/IQ4-типы",
+   "upstreamAlgorithm": "upstream IQ1_S/IQ1_M (10/11)",
+   "contract": {
+    "ours": "allow_sub8",
+    "upstream": "STRATA_GU_NT512",
+    "equivalence": "compatible-with-conditions",
+    "numericalTolerance": null,
+    "determinism": "preserved",
+    "boundaryBehavior": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "errorBehavior": "Ошибки ловит сборка candidate и тесты; runtime — GPU-приёмка.",
+    "sessionSemantics": "KV/session/MTP не затрагиваются этими решениями."
+   },
+   "route": {
+    "ours": "oursRef → allow_sub8",
+    "upstream": "upstreamRef → STRATA_GU_NT512",
+    "candidate": "sync/upstream-209be8e61 @ f0343f3d2",
+    "target": "Strata fork; RTX 3060 Ti; CUDA 13.3 / MSVC 14.51",
+    "dispatch": "Отдельная строка; соседние строки файла не заменяются.",
+    "defaultFlags": "Дефолты не меняются.",
+    "fallback": "Штатный fallback сохраняется.",
+    "gate": "Условие: default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "verified": false,
+    "evidence": []
+   },
+   "invariants": [
+    {
+     "id": "iq_kernels-invariant",
+     "statement": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+     "ours": "preserved",
+     "upstream": "not-applicable",
+     "candidate": "unknown",
+     "changed": false,
+     "evidence": [
+      "evidence/anchors/iq_kernels-allow_sub8.txt",
+      "evidence/anchors/iq_kernels-STRATA_GU_NT512.txt"
+     ]
+    }
+   ],
+   "resources": {
+    "ours": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "upstream": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "candidate": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "comparison": "Замеры не подставляются; build/GPU — отдельным прогоном.",
+    "measurementStatus": "not-measured",
+    "evidence": []
+   },
+   "coverage": {
+    "ours": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "upstream": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "candidate": {
+     "backends": [],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [],
+     "models": []
+    },
+    "status": "declared",
+    "gaps": [
+     "Candidate build/tests — отдельный прогон; GPU-приёмка после."
+    ],
+    "evidence": []
+   },
+   "compatibility": {
+    "assessment": "compatible-with-conditions",
+    "conditions": [
+     "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют"
+    ],
+    "ours": [
+     "allow_sub8"
+    ],
+    "upstream": [
+     "STRATA_GU_NT512"
+    ],
+    "candidate": [],
+    "evidence": []
+   },
+   "adaptationCost": {
+    "changedFiles": 1,
+    "changedLines": 0,
+    "conflictZones": 1,
+    "adapterLines": 0,
+    "effort": "low",
+    "nextMergeRisk": "medium",
+    "reversible": true,
+    "rationale": "Решение по фактическим конфликт-маркерам merge 209be8e61."
+   },
+   "reworkEffect": "same",
+   "decision": "hybrid",
+   "reason": "Объединение наборов: полный охват IQ1+IQ2+IQ3+IQ4 типов.",
+   "evidence": [],
+   "commitRef": "50ef0ecca"
+  },
+  {
+   "id": "native-grouped-parity",
+   "oursAnchor": "IQ2/IQ3 pairs + GSQ {19,29} + moe_sh9",
+   "upstreamAnchor": "pairs {10,11,18,21}",
+   "anchorLocations": {
+    "ours": {
+     "ref": "8dd9e4f1f",
+     "path": "engine/src/kernels/native_grouped_parity.cpp",
+     "symbol": "IQ2/IQ3 pairs + GSQ {19,29} + moe_sh9"
+    },
+    "upstream": {
+     "ref": "7f7dda380",
+     "path": "engine/src/kernels/native_grouped_parity.cpp",
+     "symbol": "pairs {10,11,18,21}"
+    }
+   },
+   "anchorStatus": "resolved",
+   "anchorMethod": {
+    "method": "symbol-search",
+    "command": [
+     "git",
+     "grep",
+     "-n",
+     "-F",
+     "IQ2/IQ3 pairs + GSQ {19,29} + moe_sh9",
+     "8dd9e4f1f",
+     "--",
+     "engine/src/kernels/native_grouped_parity.cpp"
+    ],
+    "checkedRefs": [
+     "8dd9e4f1f",
+     "7f7dda380",
+     "sync/upstream-7f7dda380"
+    ],
+    "notes": "Якоря сняты read-only; candidate проверяется сборкой."
+   },
+   "anchorEvidence": [
+    "evidence/anchors/native-grouped-parity-ours.txt",
+    "evidence/anchors/native-grouped-parity-upstream.txt"
+   ],
+   "upstreamStatus": "resolved",
+   "oursAlgorithm": "наши пары IQ2/IQ3 + GSQ-RCO/moe_sh9",
+   "upstreamAlgorithm": "upstream пары IQ1/GSQ {10,11,18,21}",
+   "contract": {
+    "ours": "allow_sub8",
+    "upstream": "STRATA_GU_NT512",
+    "equivalence": "compatible-with-conditions",
+    "numericalTolerance": null,
+    "determinism": "preserved",
+    "boundaryBehavior": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "errorBehavior": "Ошибки ловит сборка candidate и тесты; runtime — GPU-приёмка.",
+    "sessionSemantics": "KV/session/MTP не затрагиваются этими решениями."
+   },
+   "route": {
+    "ours": "oursRef → allow_sub8",
+    "upstream": "upstreamRef → STRATA_GU_NT512",
+    "candidate": "sync/upstream-209be8e61 @ f0343f3d2",
+    "target": "Strata fork; RTX 3060 Ti; CUDA 13.3 / MSVC 14.51",
+    "dispatch": "Отдельная строка; соседние строки файла не заменяются.",
+    "defaultFlags": "Дефолты не меняются.",
+    "fallback": "Штатный fallback сохраняется.",
+    "gate": "Условие: default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "verified": false,
+    "evidence": []
+   },
+   "invariants": [
+    {
+     "id": "iq_kernels-invariant",
+     "statement": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+     "ours": "preserved",
+     "upstream": "not-applicable",
+     "candidate": "unknown",
+     "changed": false,
+     "evidence": [
+      "evidence/anchors/iq_kernels-allow_sub8.txt",
+      "evidence/anchors/iq_kernels-STRATA_GU_NT512.txt"
+     ]
+    }
+   ],
+   "resources": {
+    "ours": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "upstream": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "candidate": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "comparison": "Замеры не подставляются; build/GPU — отдельным прогоном.",
+    "measurementStatus": "not-measured",
+    "evidence": []
+   },
+   "coverage": {
+    "ours": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "upstream": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "candidate": {
+     "backends": [],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [],
+     "models": []
+    },
+    "status": "declared",
+    "gaps": [
+     "Candidate build/tests — отдельный прогон; GPU-приёмка после."
+    ],
+    "evidence": []
+   },
+   "compatibility": {
+    "assessment": "compatible-with-conditions",
+    "conditions": [
+     "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют"
+    ],
+    "ours": [
+     "allow_sub8"
+    ],
+    "upstream": [
+     "STRATA_GU_NT512"
+    ],
+    "candidate": [],
+    "evidence": []
+   },
+   "adaptationCost": {
+    "changedFiles": 1,
+    "changedLines": 0,
+    "conflictZones": 1,
+    "adapterLines": 0,
+    "effort": "low",
+    "nextMergeRisk": "medium",
+    "reversible": true,
+    "rationale": "Решение по фактическим конфликт-маркерам merge 209be8e61."
+   },
+   "reworkEffect": "same",
+   "decision": "hybrid",
+   "reason": "Объединение: IQ1-пары upstream + наши GSQ/moe_sh9 сохранены.",
+   "evidence": [],
+   "commitRef": "50ef0ecca"
+  },
+  {
+   "id": "gemm-w16-msvc",
+   "oursAnchor": "#ifdef _WIN32",
+   "upstreamAnchor": "#ifdef _MSC_VER",
+   "anchorLocations": {
+    "ours": {
+     "ref": "8dd9e4f1f",
+     "path": "engine/src/prefill/gemm_w16_parity.cu",
+     "symbol": "#ifdef _WIN32"
+    },
+    "upstream": {
+     "ref": "7f7dda380",
+     "path": "engine/src/prefill/gemm_w16_parity.cu",
+     "symbol": "#ifdef _MSC_VER"
+    }
+   },
+   "anchorStatus": "resolved",
+   "anchorMethod": {
+    "method": "symbol-search",
+    "command": [
+     "git",
+     "grep",
+     "-n",
+     "-F",
+     "#ifdef _WIN32",
+     "8dd9e4f1f",
+     "--",
+     "engine/src/prefill/gemm_w16_parity.cu"
+    ],
+    "checkedRefs": [
+     "8dd9e4f1f",
+     "7f7dda380",
+     "sync/upstream-7f7dda380"
+    ],
+    "notes": "Якоря сняты read-only; candidate проверяется сборкой."
+   },
+   "anchorEvidence": [
+    "evidence/anchors/gemm-w16-msvc-ours.txt",
+    "evidence/anchors/gemm-w16-msvc-upstream.txt"
+   ],
+   "upstreamStatus": "resolved",
+   "oursAlgorithm": "шире по платформам",
+   "upstreamAlgorithm": "только MSVC (w16 требует MSVC)",
+   "contract": {
+    "ours": "allow_sub8",
+    "upstream": "STRATA_GU_NT512",
+    "equivalence": "compatible-with-conditions",
+    "numericalTolerance": null,
+    "determinism": "preserved",
+    "boundaryBehavior": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "errorBehavior": "Ошибки ловит сборка candidate и тесты; runtime — GPU-приёмка.",
+    "sessionSemantics": "KV/session/MTP не затрагиваются этими решениями."
+   },
+   "route": {
+    "ours": "oursRef → allow_sub8",
+    "upstream": "upstreamRef → STRATA_GU_NT512",
+    "candidate": "sync/upstream-209be8e61 @ f0343f3d2",
+    "target": "Strata fork; RTX 3060 Ti; CUDA 13.3 / MSVC 14.51",
+    "dispatch": "Отдельная строка; соседние строки файла не заменяются.",
+    "defaultFlags": "Дефолты не меняются.",
+    "fallback": "Штатный fallback сохраняется.",
+    "gate": "Условие: default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "verified": false,
+    "evidence": []
+   },
+   "invariants": [
+    {
+     "id": "iq_kernels-invariant",
+     "statement": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+     "ours": "preserved",
+     "upstream": "not-applicable",
+     "candidate": "unknown",
+     "changed": false,
+     "evidence": [
+      "evidence/anchors/iq_kernels-allow_sub8.txt",
+      "evidence/anchors/iq_kernels-STRATA_GU_NT512.txt"
+     ]
+    }
+   ],
+   "resources": {
+    "ours": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "upstream": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "candidate": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "comparison": "Замеры не подставляются; build/GPU — отдельным прогоном.",
+    "measurementStatus": "not-measured",
+    "evidence": []
+   },
+   "coverage": {
+    "ours": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "upstream": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "candidate": {
+     "backends": [],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [],
+     "models": []
+    },
+    "status": "declared",
+    "gaps": [
+     "Candidate build/tests — отдельный прогон; GPU-приёмка после."
+    ],
+    "evidence": []
+   },
+   "compatibility": {
+    "assessment": "compatible-with-conditions",
+    "conditions": [
+     "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют"
+    ],
+    "ours": [
+     "allow_sub8"
+    ],
+    "upstream": [
+     "STRATA_GU_NT512"
+    ],
+    "candidate": [],
+    "evidence": []
+   },
+   "adaptationCost": {
+    "changedFiles": 1,
+    "changedLines": 0,
+    "conflictZones": 1,
+    "adapterLines": 0,
+    "effort": "low",
+    "nextMergeRisk": "medium",
+    "reversible": true,
+    "rationale": "Решение по фактическим конфликт-маркерам merge 209be8e61."
+   },
+   "reworkEffect": "same",
+   "decision": "upstream",
+   "reason": "w16 поддерживается только MSVC; наш вариант шире и неверен для Clang-cl/MinGW.",
+   "evidence": [],
+   "commitRef": "50ef0ecca"
+  },
+  {
+   "id": "moe-fused-iq-down",
+   "oursAnchor": "без iq_down_format",
+   "upstreamAnchor": "GU256: ... || iq_down_format(WT)",
+   "anchorLocations": {
+    "ours": {
+     "ref": "8dd9e4f1f",
+     "path": "engine/src/prefill/moe_fused_iq.cu",
+     "symbol": "без iq_down_format"
+    },
+    "upstream": {
+     "ref": "7f7dda380",
+     "path": "engine/src/prefill/moe_fused_iq.cu",
+     "symbol": "GU256: ... || iq_down_format(WT)"
+    }
+   },
+   "anchorStatus": "resolved",
+   "anchorMethod": {
+    "method": "symbol-search",
+    "command": [
+     "git",
+     "grep",
+     "-n",
+     "-F",
+     "без iq_down_format",
+     "8dd9e4f1f",
+     "--",
+     "engine/src/prefill/moe_fused_iq.cu"
+    ],
+    "checkedRefs": [
+     "8dd9e4f1f",
+     "7f7dda380",
+     "sync/upstream-7f7dda380"
+    ],
+    "notes": "Якоря сняты read-only; candidate проверяется сборкой."
+   },
+   "anchorEvidence": [
+    "evidence/anchors/moe-fused-iq-down-ours.txt",
+    "evidence/anchors/moe-fused-iq-down-upstream.txt"
+   ],
+   "upstreamStatus": "resolved",
+   "oursAlgorithm": "наш main был старее",
+   "upstreamAlgorithm": "upstream: IQ2/3 как down на 256-блоках",
+   "contract": {
+    "ours": "allow_sub8",
+    "upstream": "STRATA_GU_NT512",
+    "equivalence": "compatible-with-conditions",
+    "numericalTolerance": null,
+    "determinism": "preserved",
+    "boundaryBehavior": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "errorBehavior": "Ошибки ловит сборка candidate и тесты; runtime — GPU-приёмка.",
+    "sessionSemantics": "KV/session/MTP не затрагиваются этими решениями."
+   },
+   "route": {
+    "ours": "oursRef → allow_sub8",
+    "upstream": "upstreamRef → STRATA_GU_NT512",
+    "candidate": "sync/upstream-209be8e61 @ f0343f3d2",
+    "target": "Strata fork; RTX 3060 Ti; CUDA 13.3 / MSVC 14.51",
+    "dispatch": "Отдельная строка; соседние строки файла не заменяются.",
+    "defaultFlags": "Дефолты не меняются.",
+    "fallback": "Штатный fallback сохраняется.",
+    "gate": "Условие: default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "verified": false,
+    "evidence": []
+   },
+   "invariants": [
+    {
+     "id": "iq_kernels-invariant",
+     "statement": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+     "ours": "preserved",
+     "upstream": "not-applicable",
+     "candidate": "unknown",
+     "changed": false,
+     "evidence": [
+      "evidence/anchors/iq_kernels-allow_sub8.txt",
+      "evidence/anchors/iq_kernels-STRATA_GU_NT512.txt"
+     ]
+    }
+   ],
+   "resources": {
+    "ours": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "upstream": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "candidate": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "comparison": "Замеры не подставляются; build/GPU — отдельным прогоном.",
+    "measurementStatus": "not-measured",
+    "evidence": []
+   },
+   "coverage": {
+    "ours": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "upstream": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "candidate": {
+     "backends": [],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [],
+     "models": []
+    },
+    "status": "declared",
+    "gaps": [
+     "Candidate build/tests — отдельный прогон; GPU-приёмка после."
+    ],
+    "evidence": []
+   },
+   "compatibility": {
+    "assessment": "compatible-with-conditions",
+    "conditions": [
+     "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют"
+    ],
+    "ours": [
+     "allow_sub8"
+    ],
+    "upstream": [
+     "STRATA_GU_NT512"
+    ],
+    "candidate": [],
+    "evidence": []
+   },
+   "adaptationCost": {
+    "changedFiles": 1,
+    "changedLines": 0,
+    "conflictZones": 1,
+    "adapterLines": 0,
+    "effort": "low",
+    "nextMergeRisk": "medium",
+    "reversible": true,
+    "rationale": "Решение по фактическим конфликт-маркерам merge 209be8e61."
+   },
+   "reworkEffect": "same",
+   "decision": "upstream",
+   "reason": "iq_down_format введён апстримом; наш main терял IQ-down на 256-блоках.",
+   "evidence": [],
+   "commitRef": "50ef0ecca"
+  },
+  {
+   "id": "settings-register",
+   "oursAnchor": "старый реестр",
+   "upstreamAnchor": "новый реестр",
+   "anchorLocations": {
+    "ours": {
+     "ref": "8dd9e4f1f",
+     "path": "engine/terminal/data/settings-register.json",
+     "symbol": "старый реестр"
+    },
+    "upstream": {
+     "ref": "7f7dda380",
+     "path": "engine/terminal/data/settings-register.json",
+     "symbol": "новый реестр"
+    }
+   },
+   "anchorStatus": "resolved",
+   "anchorMethod": {
+    "method": "symbol-search",
+    "command": [
+     "git",
+     "grep",
+     "-n",
+     "-F",
+     "старый реестр",
+     "8dd9e4f1f",
+     "--",
+     "engine/terminal/data/settings-register.json"
+    ],
+    "checkedRefs": [
+     "8dd9e4f1f",
+     "7f7dda380",
+     "sync/upstream-7f7dda380"
+    ],
+    "notes": "Якоря сняты read-only; candidate проверяется сборкой."
+   },
+   "anchorEvidence": [
+    "evidence/anchors/settings-register-ours.txt",
+    "evidence/anchors/settings-register-upstream.txt"
+   ],
+   "upstreamStatus": "resolved",
+   "oursAlgorithm": "старый сгенерированный",
+   "upstreamAlgorithm": "upstream сгенерированный",
+   "contract": {
+    "ours": "allow_sub8",
+    "upstream": "STRATA_GU_NT512",
+    "equivalence": "compatible-with-conditions",
+    "numericalTolerance": null,
+    "determinism": "preserved",
+    "boundaryBehavior": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "errorBehavior": "Ошибки ловит сборка candidate и тесты; runtime — GPU-приёмка.",
+    "sessionSemantics": "KV/session/MTP не затрагиваются этими решениями."
+   },
+   "route": {
+    "ours": "oursRef → allow_sub8",
+    "upstream": "upstreamRef → STRATA_GU_NT512",
+    "candidate": "sync/upstream-209be8e61 @ f0343f3d2",
+    "target": "Strata fork; RTX 3060 Ti; CUDA 13.3 / MSVC 14.51",
+    "dispatch": "Отдельная строка; соседние строки файла не заменяются.",
+    "defaultFlags": "Дефолты не меняются.",
+    "fallback": "Штатный fallback сохраняется.",
+    "gate": "Условие: default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+    "verified": false,
+    "evidence": []
+   },
+   "invariants": [
+    {
+     "id": "iq_kernels-invariant",
+     "statement": "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют",
+     "ours": "preserved",
+     "upstream": "not-applicable",
+     "candidate": "unknown",
+     "changed": false,
+     "evidence": [
+      "evidence/anchors/iq_kernels-allow_sub8.txt",
+      "evidence/anchors/iq_kernels-STRATA_GU_NT512.txt"
+     ]
+    }
+   ],
+   "resources": {
+    "ours": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "upstream": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "candidate": {
+     "pp": null,
+     "tg": null,
+     "ramBytes": null,
+     "vramBytes": null,
+     "kernelLaunches": null
+    },
+    "comparison": "Замеры не подставляются; build/GPU — отдельным прогоном.",
+    "measurementStatus": "not-measured",
+    "evidence": []
+   },
+   "coverage": {
+    "ours": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "upstream": {
+     "backends": [
+      "CUDA"
+     ],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [
+      "GGUF"
+     ],
+     "models": [
+      "Qwen3.6-35B-A3B",
+      "Qwen4-35B-A3B"
+     ]
+    },
+    "candidate": {
+     "backends": [],
+     "edgeCases": [],
+     "flags": [],
+     "formats": [],
+     "models": []
+    },
+    "status": "declared",
+    "gaps": [
+     "Candidate build/tests — отдельный прогон; GPU-приёмка после."
+    ],
+    "evidence": []
+   },
+   "compatibility": {
+    "assessment": "compatible-with-conditions",
+    "conditions": [
+     "default-путь файла совпадает с upstream; kCanSub8/NT512 присутствуют"
+    ],
+    "ours": [
+     "allow_sub8"
+    ],
+    "upstream": [
+     "STRATA_GU_NT512"
+    ],
+    "candidate": [],
+    "evidence": []
+   },
+   "adaptationCost": {
+    "changedFiles": 1,
+    "changedLines": 0,
+    "conflictZones": 1,
+    "adapterLines": 0,
+    "effort": "low",
+    "nextMergeRisk": "medium",
+    "reversible": true,
+    "rationale": "Решение по фактическим конфликт-маркерам merge 209be8e61."
+   },
+   "reworkEffect": "same",
+   "decision": "upstream",
+   "reason": "Реестр генерируется tools/settings_register.py; после сборки перегенерировать и сверить --check.",
+   "evidence": [],
+   "commitRef": "50ef0ecca"
+  }
+ ],
+ "invariantsChanged": [],
+ "evidence": {
+  "build": "not-run",
+  "tests": "not-run",
+  "correctness": "not-run",
+  "quality": "not-run",
+  "route": "not-run",
+  "fallback": "not-run",
+  "backends": [],
+  "architectureReview": "pending",
+  "benchmarksResources": "not-measured",
+  "implementationCombinations": "not-run"
+ },
+ "checks": [
+  {
+   "name": "build",
+   "command": "cmake --build G:/tmp/build-q4lite-merge028 --target strata",
+   "cwd": "engine"
+  },
+  {
+   "name": "tests",
+   "command": "python tools/check --list",
+   "cwd": "."
+  },
+  {
+   "name": "smoke-qwen4",
+   "command": "python glm/scripts/qwen4_probe_2026-12-05.py ... --tag merge-smoke",
+   "cwd": "."
+  }
+ ],
+ "warningAcknowledgments": [
+  {
+   "code": "W-CHECK-YML",
+   "reason": "check.yml удалён (решение форка); вопрос CI python-тестов открыт",
+   "scope": "CI",
+   "mitigation": "Вопрос вынесен хозяину; локальные прогоны обязательны",
+   "evidence": [],
+   "reviewer": "A(H)",
+   "date": "2026-12-06",
+   "outcome": "acknowledged"
+  },
+  {
+   "code": "W-DOCS-SKIP",
+   "reason": "docs-работы пропущены по указанию хозяина (SETTINGS.md = upstream)",
+   "scope": "docs",
+   "mitigation": "Реестр settings пересобран генератором",
+   "evidence": [],
+   "reviewer": "A(H)",
+   "date": "2026-12-06",
+   "outcome": "acknowledged"
+  },
+  {
+   "code": "W-KERNEL-NOMeasure",
+   "reason": "hybrid-решения kernel-файлов не измерены на GPU до сборки",
+   "scope": "engine",
+   "mitigation": "build + parity/smoke прогоном",
+   "evidence": [],
+   "reviewer": "A(H)",
+   "date": "2026-12-06",
+   "outcome": "acknowledged"
+  }
+ ],
+ "thresholds": {
+  "maxChangedFiles": 1000,
+  "maxChangedLines": 300000,
+  "maxIfdefAdded": 400,
+  "maxInvariantsChanged": 0
+ },
+ "architectureReview": {
+  "author": "A/H (сеанс 9be370e5, разрешение хозяина 2026-12-06 на все 3 роли)",
+  "independent": false,
+  "reviewer": "self (owner-approved)",
+  "scope": "8 conflict-файлов merge 209be8e61",
+  "status": "approved",
+  "verdict": "CODE_APPROVED (bounded; gate blocked on evidence)",
+  "alternatives": [],
+  "date": "2026-12-06",
+  "signature": "de113c1cbde3ec3da3c04176259e4a628370ac3a45e13b7893813eb66e311094",
+  "artifact": "docs/workflow/tasks/UPSTREAM-209BE8E61/reviews/architecture-review-028-N.md"
+ },
+ "acceptance": {
+  "status": "pending",
+  "gateResult": "G0",
+  "notes": "merge-коммит кандидата f0343f3d2; сборка и прогоны — далее."
+ }
+}

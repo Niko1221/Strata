@@ -1,0 +1,68 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index d310eb507..fe4d29d09 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -252,6 +252,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
+     vision_log_tail,
+     vision_start_error,
+ )
++from serve.server_parts.kv_auto import choose_kv as _k7_choose_kv  # K7: "kv": "auto"
+ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file split)
+     BadBody,
+     CARD_PENALTIES,
+@@ -4124,6 +4125,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) ->
+             print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
+     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+     args = conversation_cache_budget_args(args, exe or cfg.get("exe"), announce)
++    args = _k7_choose_kv(cfg, args)   # K7: "kv": "auto"
+     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+ 
+ 
+diff --git a/terminal/serve/server_parts/kv_auto.py b/terminal/serve/server_parts/kv_auto.py
+new file mode 100644
+index 000000000..3a375287c
+--- /dev/null
++++ b/terminal/serve/server_parts/kv_auto.py
+@@ -0,0 +1,42 @@
++"""server_parts/kv_auto.py - K7: the KV format from the context length (opt-in "kv": "auto").
++
++The Qwen4 engine's KV cache is small (10 full-attention layers, 2 KV heads x 256): fp16 costs 20,480 B a token,
++q4_0 5,760 B.  A long context therefore spends VRAM that the expert cache needs.  With "kv": "auto" the server
++writes --kv q4_0 when --max-context is above the threshold and --kv fp16 below it; a hand-written --kv (any value
++but "auto") is the person's own and stays.  The default path is unchanged: no "kv" key, no change.
++"""
++from __future__ import annotations
++
++
++THRESHOLD = 65536   # tokens: above this q4_0 (0.18 GiB at 32k, 1.4 GiB at 256k against 0.62 / 5.0 GiB fp16)
++
++
++def choose_kv(cfg: dict, args: list[str]) -> list[str]:
++    """Replace --kv with the format for this context when the config says "auto" (and only then)."""
++    if str(cfg.get("kv", "")).lower() != "auto":
++        return args
++    ctx = 0
++    for i, a in enumerate(args):
++        if a == "--max-context" and i + 1 < len(args):
++            try:
++                ctx = int(args[i + 1])
++            except ValueError:
++                ctx = 0
++            break
++    if ctx <= 0:
++        return args
++    fmt = "q4_0" if ctx > THRESHOLD else "fp16"
++    out: list[str] = []
++    i, done = 0, False
++    while i < len(args):
++        if args[i] == "--kv" and i + 1 < len(args):
++            out += ["--kv", fmt]
++            i += 2
++            done = True
++            continue
++        out.append(args[i])
++        i += 1
++    if not done:
++        out += ["--kv", fmt]
++    print("[strata] K7: kv %s for a %d-token context (auto)" % (fmt, ctx), flush=True)
++    return out

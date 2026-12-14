@@ -1,0 +1,48 @@
+{
+ "taskId": "IMG-GUIDE",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "человек склонировал форк",
+   "shape": "start"
+  },
+  {
+   "id": "i",
+   "label": "инвентарь CLI/путей/моделей",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "гайд RU+EN + ссылки",
+   "shape": "process"
+  },
+  {
+   "id": "c",
+   "label": "проверки: --check, curl 200, SHA",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "main",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "i"
+  },
+  {
+   "from": "i",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "c"
+  },
+  {
+   "from": "c",
+   "to": "f"
+  }
+ ]
+}

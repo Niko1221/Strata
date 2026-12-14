@@ -1,0 +1,15 @@
+flowchart TD
+  start(["Старт: serve request"])
+  env{"STRATA_Q4_PROFILE=1?"}
+  quiet["Обычный путь (без печати)"]
+  pref["prefill чанками + profile_report"]
+  print["Печать стадий в stderr"]
+  decide{"restore vs prefill по данным"}
+  end(["Рычаг: CKPT_POOL_READY или U2"])
+
+  start --> env
+  env -- "да" --> pref
+  env -- "нет" --> quiet
+  pref --> print
+  print --> decide
+  decide --> end

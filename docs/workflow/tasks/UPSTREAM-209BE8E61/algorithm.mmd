@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Кандидат f0343f3d2 на G2"])
+  build["cmake q4_lite geom: сборка strata.exe"]
+  parity["parity/smoke: Qwen3.6 KAT и Qwen4 Abiray"]
+  fast["fast 32k повтор x3 через агентный сценарий"]
+  patch["PATCH.diff = git diff upstream..candidate"]
+  finish(["G4 FAST_RUN_REPORT готов"])
+
+  start --> build
+  build --> parity
+  parity --> fast
+  fast --> patch
+  patch --> finish

@@ -1,0 +1,82 @@
+diff --git a/engine/src/image/qi21_image_main.cpp b/engine/src/image/qi21_image_main.cpp
+index 8cfbadc54..67a6846e3 100644
+--- a/engine/src/image/qi21_image_main.cpp
++++ b/engine/src/image/qi21_image_main.cpp
+@@ -78,6 +78,7 @@
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <thread>
+ #include <vector>
+ 
+ namespace fs = std::filesystem;
+@@ -423,12 +424,12 @@ int main(int argc, char** argv) {
+     };
+     double open_ms = 0;
+     std::string open_note;
+-    auto open_dit_vae = [&]() -> bool {
++    auto open_dit_vae = [&](std::string& e) -> bool {
+         auto t0 = clk::now();
+-        dit = qi21_dit_open(dit_path, -1, &err, dit_flags);
++        dit = qi21_dit_open(dit_path, -1, &e, dit_flags);
+         if (!dit) return false;
+         dit_live = true;
+-        vae = wan_vae_open(vae_path, -1, &err, threads);
++        vae = wan_vae_open(vae_path, -1, &e, threads);
+         if (!vae) return false;
+         vae_live = true;
+         wan_vae_set_streaming(vae, true);
+@@ -454,7 +455,18 @@ int main(int argc, char** argv) {
+     } else {
+         open_note += "te: condition cache hit, " + cache_key + "; ";
+     }
+-    if (resident && !open_dit_vae()) return fail("open: " + err);
++    if (resident && !open_dit_vae(err)) return fail("open: " + err);
++    // IMG-OVERLAP: on a te-released cache miss the DiT/VAE open runs while the text encoder encodes the prompt
++    bool early_open = false, early_ok = false;
++    std::string early_err;
++    std::thread opener;
++    auto t_early = clk::now();
++    if (!resident && !cache_hit) {
++        open_ms = 0;
++        open_note.clear();
++        early_open = true;
++        opener = std::thread([&] { early_ok = open_dit_vae(early_err); });
++    }
+     stages.push_back({"open", open_ms, -1, 0, mem.take_stage_gb(), host_peak_gb(), open_note});
+ 
+     // ---- encode
+@@ -501,14 +513,25 @@ int main(int argc, char** argv) {
+     }
+     if (!resident) {
+         auto t0 = clk::now();
+-        qwen3vl_te_close(te);
+-        te = nullptr;
+-        te_live = false;
+-        open_ms = 0;
+-        open_note.clear();
+-        if (!open_dit_vae()) return fail("open: " + err);
+-        stages[0].wall_ms += ms_since(t0);
+-        stages[0].note += open_note;
++        const double enc_ms = ms_since(t_enc);
++        if (early_open) {
++            opener.join();
++            if (!early_ok) return fail("open: " + early_err);
++            qwen3vl_te_close(te);
++            te = nullptr;
++            te_live = false;
++            stages[0].wall_ms += std::max(0.0, ms_since(t_early) - enc_ms);
++            stages[0].note += open_note;
++        } else {
++            qwen3vl_te_close(te);
++            te = nullptr;
++            te_live = false;
++            open_ms = 0;
++            open_note.clear();
++            if (!open_dit_vae(err)) return fail("open: " + err);
++            stages[0].wall_ms += ms_since(t0);
++            stages[0].note += open_note;
++        }
+     }
+ 
+     // ---- frames: one open/encode, then N seeds (--frames N; -o is a directory then)

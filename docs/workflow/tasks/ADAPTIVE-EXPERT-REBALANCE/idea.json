@@ -1,0 +1,112 @@
+{
+  "taskId": "ADAPTIVE-EXPERT-REBALANCE",
+  "title": "Adaptive expert-slot rebalance policy",
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Старт",
+      "shape": "start"
+    },
+    {
+      "id": "collect",
+      "label": "Сбор L/U и scores на safe boundary",
+      "shape": "process"
+    },
+    {
+      "id": "valid",
+      "label": "Stats валидны и не graph/warming/fixed?",
+      "shape": "decision"
+    },
+    {
+      "id": "fallback",
+      "label": "Fixed every32/max8",
+      "shape": "process"
+    },
+    {
+      "id": "policy",
+      "label": "Выбор cadence/cap по bounded table",
+      "shape": "process"
+    },
+    {
+      "id": "budget",
+      "label": "H2D budget и bounds соблюдены?",
+      "shape": "decision"
+    },
+    {
+      "id": "shadow",
+      "label": "Shadow mode без применения?",
+      "shape": "decision"
+    },
+    {
+      "id": "apply",
+      "label": "Применение rebalance на safe boundary",
+      "shape": "process"
+    },
+    {
+      "id": "measure",
+      "label": "Метрики hit/miss/swaps/H2D/pp/tg",
+      "shape": "process"
+    },
+    {
+      "id": "finish",
+      "label": "Завершение",
+      "shape": "end"
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "collect"
+    },
+    {
+      "from": "collect",
+      "to": "valid"
+    },
+    {
+      "from": "valid",
+      "to": "fallback",
+      "label": "нет"
+    },
+    {
+      "from": "valid",
+      "to": "policy",
+      "label": "да"
+    },
+    {
+      "from": "policy",
+      "to": "budget"
+    },
+    {
+      "from": "budget",
+      "to": "fallback",
+      "label": "нет"
+    },
+    {
+      "from": "budget",
+      "to": "shadow",
+      "label": "да"
+    },
+    {
+      "from": "shadow",
+      "to": "measure",
+      "label": "да"
+    },
+    {
+      "from": "shadow",
+      "to": "apply",
+      "label": "нет"
+    },
+    {
+      "from": "apply",
+      "to": "measure"
+    },
+    {
+      "from": "fallback",
+      "to": "measure"
+    },
+    {
+      "from": "measure",
+      "to": "finish"
+    }
+  ]
+}

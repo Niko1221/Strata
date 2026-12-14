@@ -1,0 +1,17 @@
+{
+  "taskId": "ADAPTER-ROUTE",
+  "title": "Stage B: настройки маршрута в отдельный файл",
+  "nodes": [
+    {"id": "start", "label": "Stage A в main", "shape": "start"},
+    {"id": "extract", "label": "Вынести env/mask/mode policy", "shape": "process"},
+    {"id": "callback", "label": "Передать готовый support result", "shape": "process"},
+    {"id": "proof", "label": "Доказать behavior parity", "shape": "decision"},
+    {"id": "finish", "label": "Stage B готов к review", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "extract"},
+    {"from": "extract", "to": "callback"},
+    {"from": "callback", "to": "proof"},
+    {"from": "proof", "to": "finish", "label": "PASS"}
+  ]
+}

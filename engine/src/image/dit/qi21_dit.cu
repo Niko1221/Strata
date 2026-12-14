@@ -14,6 +14,7 @@
 
 #include "qi21_kernels.hpp"
 #include "strata/image/dit_gemm.hpp"
+#include "strata/image/qi21_dit_stream.hpp"
 #include "strata/image/qi21_rope.hpp"
 #include "strata/image/te_dequant.hpp"
 
@@ -42,7 +43,7 @@ namespace {
 
 constexpr int HD = 128;
 constexpr float EPS = 1e-6f;
-const std::string PFX = "model.diffusion_model.";
+const std::string PFX = "model.diffusion_model.";   // the default namespace; some GGUFs (Viggle) drop it
 
 #define DIT_CUDA(x)                                                                                        \
     do {                                                                                                   \
@@ -64,6 +65,7 @@ struct W2 {                     // a 2-D weight on the device: rows of K values,
     uint32_t type = 0;
     size_t off = 0;
     int64_t K = 0, N = 0;
+    int block = -1;             // the transformer block it belongs to; -1: a non-block weight (streamed: resident)
 };
 
 struct Block {
@@ -71,6 +73,8 @@ struct Block {
     W2 k, v;                    // used when not fused
     bool fused = false;
     W2 out, gate_up, down;
+    W2 gate, up;                // the 297 layout keeps the two MLP inputs apart (gate_layer / proj)
+    bool mlp_fused = true;      // gate_up (the 265 layout) when true, gate + up otherwise
     size_t nq = 0, nk = 0;      // float offsets of norm_q / norm_k in the norm buffer
 };
 
@@ -78,6 +82,7 @@ struct Block {
 
 struct Qi21Dit {
     std::unique_ptr<strata::GgufFile> file;
+    std::string pfx = PFX;        // this file's tensor namespace: PFX, or "" when the file has no prefix
     int device = 0;
     int C = 0, F = 0, H = 0, in_ch = 0, out_ch = 0, ctx_dim = 0, t_dim = 0, n_layer = 0;
     bool fast_attn = false;
@@ -89,6 +94,9 @@ struct Qi21Dit {
     uint8_t* d_w = nullptr;
     float* d_norm = nullptr;
     size_t weight_bytes = 0, norm_bytes = 0;
+    DitStreamer* streamer = nullptr;          // the weights' residence / streaming (qi21_dit_stream)
+    std::vector<size_t> plan_begin, plan_end; // per block: its entries in the plan (built in open_impl)
+    size_t full_weight_bytes = 0;             // the file's layout (what resident mode would hold)
     double open_ms = 0;
     std::vector<std::string> unused;
     // work, sized for t_cap image tokens and l_cap text tokens
@@ -102,16 +110,16 @@ struct Qi21Dit {
     float *tin = nullptr, *emb = nullptr, *te1 = nullptr, *te2 = nullptr, *mod = nullptr, *scale = nullptr;
     size_t work_bytes = 0, peak_bytes = 0;
     std::vector<void*> work;
-    // the prefix cache
-    uint64_t prefix_key = 0;
-    int64_t prefix_len = -1;
+    // the prefix cache: two slots (CFG runs cond and uncond in turn without re-reading either text)
+    uint64_t prefix_key[2] = {0, 0};
+    int64_t prefix_len[2] = {-1, -1};
 };
 
 namespace {
 
 std::string find2(Qi21Dit* d, const std::string& name, int64_t K, int64_t N, W2& w, size_t& off, bool align,
                   std::vector<std::pair<const strata::TensorInfo*, size_t>>& plan, std::set<std::string>& used) {
-    const strata::TensorInfo* t = d->file->find(PFX + name);
+    const strata::TensorInfo* t = d->file->find(d->pfx + name);
     if (!t) return "qi21_dit: tensor " + name + " missing";
     if (t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != N)
         return "qi21_dit: tensor " + name + " has an unexpected shape";
@@ -120,7 +128,7 @@ std::string find2(Qi21Dit* d, const std::string& name, int64_t K, int64_t N, W2&
         return "qi21_dit: tensor " + name + " has type " + t->type_name() + ", which the DiT does not read";
     w = {t->type, off, K, N};
     plan.emplace_back(t, off);
-    used.insert(PFX + name);
+    used.insert(d->pfx + name);
     off += rb * (size_t) N;
     if (align) off = (off + 255) / 256 * 256;
     return std::string();
@@ -128,17 +136,17 @@ std::string find2(Qi21Dit* d, const std::string& name, int64_t K, int64_t N, W2&
 
 std::string find1(Qi21Dit* d, const std::string& name, int64_t n, size_t& at, std::vector<float>& host,
                   std::set<std::string>& used) {
-    const strata::TensorInfo* t = d->file->find(PFX + name);
+    const strata::TensorInfo* t = d->file->find(d->pfx + name);
     if (!t) return "qi21_dit: tensor " + name + " missing";
     if ((int64_t) t->elements() != n) return "qi21_dit: tensor " + name + " has an unexpected size";
     at = host.size();
     host.resize(at + (size_t) n);
-    used.insert(PFX + name);
+    used.insert(d->pfx + name);
     return te_dequant_f32_host(t->type, d->file->tensor_data(*t), n, 1, host.data() + at);
 }
 
 std::string shape_of(Qi21Dit* d, const std::string& name, int64_t& ne0, int64_t& ne1) {
-    const strata::TensorInfo* t = d->file->find(PFX + name);
+    const strata::TensorInfo* t = d->file->find(d->pfx + name);
     if (!t || t->shape.size() != 2) return "qi21_dit: tensor " + name + " missing or not 2-D";
     ne0 = (int64_t) t->shape[0];
     ne1 = (int64_t) t->shape[1];
@@ -174,7 +182,11 @@ std::string to_f16_resident(Qi21Dit* d) {
             ws.push_back(&B.v);
         }
         ws.push_back(&B.out);
-        ws.push_back(&B.gate_up);
+        if (B.mlp_fused) ws.push_back(&B.gate_up);
+        else {
+            ws.push_back(&B.gate);
+            ws.push_back(&B.up);
+        }
         ws.push_back(&B.down);
     }
     for (W2* w : {&d->img_in, &d->txt_in1, &d->txt_in2, &d->lin1, &d->lin2, &d->modw, &d->norm_out, &d->proj_out})
@@ -203,9 +215,10 @@ std::string to_f16_resident(Qi21Dit* d) {
     return std::string();
 }
 
-std::string open_impl(Qi21Dit* d, const std::string& path, int device) {
+std::string open_impl(Qi21Dit* d, const std::string& path, int device, int flags) {
     const auto t0 = std::chrono::steady_clock::now();
     d->file = std::make_unique<strata::GgufFile>(path);
+    d->pfx = d->file->find(d->pfx + "img_in.weight") ? PFX : (d->file->find("img_in.weight") ? "" : PFX);
     std::set<std::string> used;
     int64_t a = 0, b = 0;
     DIT_TRY(shape_of(d, "img_in.weight", a, b));
@@ -217,34 +230,53 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device) {
     d->ctx_dim = (int) a;
     DIT_TRY(shape_of(d, "time_text_embed.timestep_embedder.linear_1.weight", a, b));
     d->t_dim = (int) a;
-    DIT_TRY(shape_of(d, "transformer_blocks.0.img_mlp.gate_up.weight", a, b));
-    d->F = (int) (b / 2);
+    if (d->file->find(d->pfx + "transformer_blocks.0.img_mlp.gate_up.weight")) {
+        DIT_TRY(shape_of(d, "transformer_blocks.0.img_mlp.gate_up.weight", a, b));
+        d->F = (int) (b / 2);
+    } else {                                          // the 297 layout: gate_layer + proj, out is [F, C]
+        DIT_TRY(shape_of(d, "transformer_blocks.0.img_mlp.out.weight", a, b));
+        d->F = (int) a;
+    }
     const int C = d->C, F = d->F;
     if (C % HD != 0 || (C / HD) % 8 != 0 || C > 8192) return "qi21_dit: unexpected model width";
     d->H = C / HD;
-    while (d->file->find(PFX + "transformer_blocks." + std::to_string(d->n_layer) + ".attn.to_out.0.weight")) ++d->n_layer;
+    while (d->file->find(d->pfx + "transformer_blocks." + std::to_string(d->n_layer) + ".attn.to_out.0.weight")) ++d->n_layer;
     if (d->n_layer == 0) return "qi21_dit: no transformer blocks";
 
     std::vector<std::pair<const strata::TensorInfo*, size_t>> plan;
     std::vector<float> norms;
     size_t off = 0;
     d->blocks.resize(d->n_layer);
+    d->plan_begin.resize(d->n_layer);
+    d->plan_end.resize(d->n_layer);
     for (int i = 0; i < d->n_layer; ++i) {
         Block& B = d->blocks[i];
+        d->plan_begin[(size_t) i] = plan.size();
         const std::string p = "transformer_blocks." + std::to_string(i) + ".";
-        const strata::TensorInfo* tq = d->file->find(PFX + p + "attn.to_q.weight");
-        const strata::TensorInfo* tk = d->file->find(PFX + p + "attn.to_k.weight");
-        const strata::TensorInfo* tv = d->file->find(PFX + p + "attn.to_v.weight");
+        const strata::TensorInfo* tq = d->file->find(d->pfx + p + "attn.to_q.weight");
+        const strata::TensorInfo* tk = d->file->find(d->pfx + p + "attn.to_k.weight");
+        const strata::TensorInfo* tv = d->file->find(d->pfx + p + "attn.to_v.weight");
         B.fused = tq && tk && tv && tq->type == tk->type && tq->type == tv->type;
         DIT_TRY(find2(d, p + "attn.to_q.weight", C, C, B.qkv, off, !B.fused, plan, used));
         DIT_TRY(find2(d, p + "attn.to_k.weight", C, C, B.k, off, !B.fused, plan, used));
         DIT_TRY(find2(d, p + "attn.to_v.weight", C, C, B.v, off, true, plan, used));
         if (B.fused) B.qkv.N = 3 * C;   // the three tensors' rows one after the other: one weight of 3C rows
         DIT_TRY(find2(d, p + "attn.to_out.0.weight", C, C, B.out, off, true, plan, used));
-        DIT_TRY(find2(d, p + "img_mlp.gate_up.weight", C, 2 * F, B.gate_up, off, true, plan, used));
+        if (d->file->find(d->pfx + p + "img_mlp.gate_up.weight")) {
+            DIT_TRY(find2(d, p + "img_mlp.gate_up.weight", C, 2 * F, B.gate_up, off, true, plan, used));
+        } else if (d->file->find(d->pfx + p + "img_mlp.gate_layer.weight")) {
+            B.mlp_fused = false;
+            DIT_TRY(find2(d, p + "img_mlp.gate_layer.weight", C, F, B.gate, off, true, plan, used));
+            DIT_TRY(find2(d, p + "img_mlp.proj.weight", C, F, B.up, off, true, plan, used));
+        } else {
+            return "qi21_dit: block " + std::to_string(i) + " has no img_mlp weights (gate_up or gate_layer/proj)";
+        }
         DIT_TRY(find2(d, p + "img_mlp.out.weight", F, C, B.down, off, true, plan, used));
         DIT_TRY(find1(d, p + "attn.norm_q.weight", HD, B.nq, norms, used));
         DIT_TRY(find1(d, p + "attn.norm_k.weight", HD, B.nk, norms, used));
+        d->plan_end[(size_t) i] = plan.size();
+        B.qkv.block = B.k.block = B.v.block = B.out.block = B.gate_up.block = B.down.block = B.gate.block =
+            B.up.block = i;
     }
     DIT_TRY(find2(d, "img_in.weight", d->in_ch, C, d->img_in, off, true, plan, used));
     DIT_TRY(find2(d, "txt_in.in_layer.weight", d->ctx_dim, C, d->txt_in1, off, true, plan, used));
@@ -256,7 +288,8 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device) {
     DIT_TRY(find2(d, "proj_out.weight", C, d->out_ch, d->proj_out, off, true, plan, used));
     DIT_TRY(find1(d, "txt_in.text_norm.weight", d->ctx_dim, d->text_norm, norms, used));
     for (const auto& t : d->file->tensors())
-        if (t.name.compare(0, PFX.size(), PFX) == 0 && !used.count(t.name)) d->unused.push_back(t.name);
+        if (t.name.compare(0, d->pfx.size(), d->pfx) == 0 && !used.count(t.name)) d->unused.push_back(t.name);
+    d->full_weight_bytes = off;
     d->weight_bytes = off;
     d->norm_bytes = norms.size() * sizeof(float);
 
@@ -265,7 +298,6 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device) {
     d->fast_attn = qi21::has_fast_attn(d->device) != 0;
     DIT_CUDA(cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking));
     for (auto& e : d->ev) DIT_CUDA(cudaEventCreate(&e));
-    DIT_CUDA(cudaMalloc((void**) &d->d_w, d->weight_bytes));
     DIT_CUDA(cudaMalloc((void**) &d->d_norm, d->norm_bytes));
     constexpr size_t CHUNK = 32u << 20;
     uint8_t* pinned[2] = {nullptr, nullptr};
@@ -276,10 +308,70 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device) {
         else if (cudaEventCreateWithFlags(&pin_ev[i], cudaEventDisableTiming) != cudaSuccess) err = "qi21_dit: event";
     }
     int next = 0;
-    for (const auto& [t, o] : plan) {
-        if (!err.empty()) break;
-        err = upload(d, d->d_w + o, d->file->tensor_data(*t), te_row_bytes(t->type, (int64_t) t->shape[0]) * t->shape[1],
-                     pinned, pin_ev, CHUNK, next);
+    if (d->f16_resident) {                            // the measurement path: every weight resident, decoded once
+        DIT_CUDA(cudaMalloc((void**) &d->d_w, d->weight_bytes));
+        for (const auto& [t, o] : plan) {
+            if (!err.empty()) break;
+            err = upload(d, d->d_w + o, d->file->tensor_data(*t),
+                         te_row_bytes(t->type, (int64_t) t->shape[0]) * t->shape[1], pinned, pin_ev, CHUNK, next);
+        }
+    } else {
+        // the device weights through the streamer: resident on a card with room, block slots on a small one
+        std::map<size_t, W2*> by_off;
+        auto reg = [&](W2& w) { by_off[w.off] = &w; };
+        for (Block& B : d->blocks) {
+            reg(B.qkv);
+            if (!B.fused) {
+                reg(B.k);
+                reg(B.v);
+            }
+            reg(B.out);
+            if (B.mlp_fused) reg(B.gate_up);
+            else {
+                reg(B.gate);
+                reg(B.up);
+            }
+            reg(B.down);
+        }
+        for (W2* w : {&d->img_in, &d->txt_in1, &d->txt_in2, &d->lin1, &d->lin2, &d->modw, &d->norm_out, &d->proj_out})
+            reg(*w);
+        std::vector<std::vector<DitStreamItem>> bitems((size_t) d->n_layer);
+        size_t slot_bytes = 0;
+        for (int i = 0; i < d->n_layer; ++i) {
+            size_t base = SIZE_MAX, end = 0;
+            for (size_t k = d->plan_begin[(size_t) i]; k < d->plan_end[(size_t) i]; ++k) {
+                const auto& [t, o] = plan[k];
+                base = std::min(base, o);
+                end = std::max(end, o + te_row_bytes(t->type, (int64_t) t->shape[0]) * (size_t) t->shape[1]);
+            }
+            if (base == SIZE_MAX) return "qi21_dit: a block has no weights";
+            for (size_t k = d->plan_begin[(size_t) i]; k < d->plan_end[(size_t) i]; ++k) {
+                const auto& [t, o] = plan[k];
+                bitems[(size_t) i].push_back({d->file->tensor_data(*t),
+                                              te_row_bytes(t->type, (int64_t) t->shape[0]) * (size_t) t->shape[1],
+                                              o});   // absolute (the streamer subtracts the block's base)
+            }
+            slot_bytes = std::max(slot_bytes, end - base);
+        }
+        std::vector<DitStreamItem> ritems;
+        size_t rbytes = 0;
+        for (size_t k = d->plan_end[(size_t) d->n_layer - 1]; k < plan.size(); ++k) {
+            const auto& [t, o] = plan[k];
+            auto it = by_off.find(o);
+            if (it == by_off.end()) return "qi21_dit: an off-plan weight";
+            const size_t bytes = te_row_bytes(t->type, (int64_t) t->shape[0]) * (size_t) t->shape[1];
+            const size_t noff = (rbytes + 255) / 256 * 256;
+            it->second->off = noff;
+            ritems.push_back({d->file->tensor_data(*t), bytes, noff});
+            rbytes = noff + bytes;
+        }
+        const char* mode = (flags & QI21_DIT_STREAMED) ? "streamed"
+                           : (flags & QI21_DIT_RESIDENT) ? "resident" : std::getenv("QI21_DIT_MODE");
+        double budget = 0;
+        if (const char* b = std::getenv("QI21_DIT_VRAM_GIB")) budget = std::atof(b);
+        d->streamer = dit_streamer_open(bitems, ritems, rbytes, slot_bytes, d->device, d->stream, mode, budget, &err);
+        if (d->streamer)
+            d->weight_bytes = rbytes + dit_streamer_slot_bytes_total(d->streamer);
     }
     if (err.empty())
         err = upload(d, reinterpret_cast<uint8_t*>(d->d_norm), reinterpret_cast<const uint8_t*>(norms.data()),
@@ -301,7 +393,7 @@ std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
     d->work_bytes = 0;
     d->t_cap = std::max(T, d->t_cap);
     d->l_cap = std::max(L, d->l_cap);
-    d->prefix_len = -1;                               // the cache lived in the old buffers
+    d->prefix_len[0] = d->prefix_len[1] = -1;         // the cache lived in the old buffers
     const int64_t R = std::max(d->t_cap, d->l_cap), Lc = std::max<int64_t>(d->l_cap, 1);
     const int64_t C = d->C, F = d->F, H = d->H;
     auto get = [&](auto*& p, size_t bytes) -> std::string {
@@ -323,8 +415,8 @@ std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
     DIT_TRY(get(d->q16, H * R * HD * f4));
     DIT_TRY(get(d->kw, H * (d->l_cap + d->t_cap) * HD * h2));
     DIT_TRY(get(d->vw, H * (d->l_cap + d->t_cap) * HD * h2));
-    DIT_TRY(get(d->pk, (size_t) d->n_layer * H * Lc * HD * h2));
-    DIT_TRY(get(d->pv, (size_t) d->n_layer * H * Lc * HD * h2));
+    DIT_TRY(get(d->pk, 2 * (size_t) d->n_layer * H * Lc * HD * h2));
+    DIT_TRY(get(d->pv, 2 * (size_t) d->n_layer * H * Lc * HD * h2));
     DIT_TRY(get(d->pe_img, d->t_cap * (HD / 2) * 4 * f4));
     DIT_TRY(get(d->pe_txt, Lc * (HD / 2) * 4 * f4));
     DIT_TRY(get(d->latent, d->t_cap * d->in_ch * f4));
@@ -339,7 +431,12 @@ std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
     return std::string();
 }
 
-const uint8_t* wp(const Qi21Dit* d, const W2& w) { return d->d_w + w.off; }
+// where the weight's bytes are on the device now: the streamer's resident buffer, or the slot of its block
+const uint8_t* wp(Qi21Dit* d, const W2& w) {
+    if (!d->streamer) return d->d_w + w.off;
+    if (w.block < 0) return dit_streamer_resident(d->streamer) + w.off;
+    return dit_streamer_block(d->streamer, w.block) + (w.off - dit_streamer_block_base(d->streamer, w.block));
+}
 
 // y[n][N] (stride ldy) = x[n][K] (stride ldx) . W^T
 std::string mm(Qi21Dit* d, const W2& w, const float* x, int64_t ldx, int64_t n, float* y, int64_t ldy) {
@@ -353,7 +450,7 @@ std::string mm16(Qi21Dit* d, const W2& w, const uint16_t* x16, int64_t ldx, int6
 
 // the 32 blocks over rows [0, n) of x; prefix: the text (mod row 1, causal, K / V into the prefix cache); otherwise the
 // image tokens (mod row 0) attending [cached text K / V of the block (L rows); their own].
-std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int64_t L) {
+std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int64_t L, int slot) {
     void* s = d->stream;
     const int64_t C = d->C, F = d->F, H = d->H, D = HD;
     const float* m = d->mod + (prefix ? 4 * C : 0);
@@ -364,7 +461,24 @@ std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int
     float* Hh = d->h;
     const size_t hb = sizeof(uint16_t);
     DIT_K(qi21::res_ln_mod_f16(s, X, nullptr, nullptr, d->h16, m0, (int) n, (int) C, EPS));
+    static const int ahead = [] {                       // IMG-SLOTS: how far the copies run ahead (default 2)
+        const char* v = std::getenv("STRATA_DIT_AHEAD");
+        const int a = v ? std::atoi(v) : 2;
+        return a < 1 ? 1 : (a > 4 ? 4 : a);
+    }();
+    if (d->streamer) {                                  // the first blocks' copies start before the loop
+        for (int k = 0; k < ahead && k < d->n_layer; ++k) dit_streamer_issue(d->streamer, k);
+    }
+    static const int dbg_block = [] { const char* v = std::getenv("QI21_DEBUG_BLOCK"); return v ? std::atoi(v) : -1; }();
+    auto mark = [&](int i, const char* tag) -> std::string {
+        if (i != dbg_block) return std::string();
+        const cudaError_t e = cudaStreamSynchronize(d->stream);
+        std::printf("b%d %-6s %s\n", i, tag, e == cudaSuccess ? "ok" : cudaGetErrorString(e));
+        std::fflush(stdout);
+        return e == cudaSuccess ? std::string() : std::string("qi21_dit: block ") + std::to_string(i) + " " + tag;
+    };
     for (int i = 0; i < d->n_layer; ++i) {
+        if (d->streamer) dit_streamer_wait(d->streamer, i);
         const Block& B = d->blocks[i];
         const float *qs = d->gu, *ks = d->gu + C, *vs = d->gu + 2 * C;
         int64_t ld = 3 * C;
@@ -377,11 +491,13 @@ std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int
             DIT_TRY(mm16(d, B.k, d->h16, C, n, d->gu + C, 3 * C));
             DIT_TRY(mm16(d, B.v, d->h16, C, n, d->gu + 2 * C, 3 * C));
         }
+        DIT_TRY(mark(i, "qkv"));
         DIT_K(qi21::qkv_post(s, qs, ks, vs, (int) ld, d->d_norm + B.nq, d->d_norm + B.nk, pe, d->q16, fast ? 1 : 0,
                              (int) n, d->kw, d->vw, (int) kvt, (int) (prefix ? 0 : L), (int) n, (int) H, EPS));
         const size_t pbytes = (size_t) L * D * hb;                    // one head's prefix rows
-        uint16_t* pkl = d->pk + (size_t) i * H * std::max<int64_t>(d->l_cap, 1) * D;
-        uint16_t* pvl = d->pv + (size_t) i * H * std::max<int64_t>(d->l_cap, 1) * D;
+        const size_t cache_off = ((size_t) slot * (size_t) d->n_layer + (size_t) i) * H * std::max<int64_t>(d->l_cap, 1) * D;
+        uint16_t* pkl = d->pk + cache_off;
+        uint16_t* pvl = d->pv + cache_off;
         if (prefix) {
             for (int64_t hh = 0; hh < H; ++hh) {
                 DIT_CUDA(cudaMemcpyAsync(pkl + hh * n * D, d->kw + hh * kvt * D, n * D * hb, cudaMemcpyDeviceToDevice,
@@ -403,24 +519,53 @@ std::string blocks_pass(Qi21Dit* d, int64_t n, bool prefix, const float* pe, int
                 DIT_K(qi21::attn_exact_f16(s, d->q16, (int) n, d->kw, d->vw, (int) kvt, d->a16, (int) H, (int) n, (int) kvt,
                                        0));
         }
+        DIT_TRY(mark(i, "attn"));
         DIT_TRY(mm16(d, B.out, d->a16, C, n, Hh, C));
         DIT_K(qi21::res_ln_mod_f16(s, X, Hh, m1, d->h16, m2, (int) n, (int) C, EPS));
-        DIT_TRY(mm16(d, B.gate_up, d->h16, C, n, d->gu, 2 * F));
+        DIT_TRY(mark(i, "out"));
+        if (B.mlp_fused) {
+            DIT_TRY(mm16(d, B.gate_up, d->h16, C, n, d->gu, 2 * F));
+        } else {                                        // gate_layer and proj write the two halves of gu
+            DIT_TRY(mm16(d, B.gate, d->h16, C, n, d->gu, 2 * F));
+            DIT_TRY(mm16(d, B.up, d->h16, C, n, d->gu + F, 2 * F));
+        }
+        DIT_TRY(mark(i, "mlp-in"));
         DIT_K(qi21::swiglu_f16(s, d->gu, d->m16, (int) n, (int) F));
         DIT_TRY(mm16(d, B.down, d->m16, F, n, Hh, C));
+        DIT_TRY(mark(i, "mlp-out"));
         const bool last = i + 1 == d->n_layer;
         DIT_K(qi21::res_ln_mod_f16(s, X, Hh, m3, last ? nullptr : d->h16, m0, (int) n, (int) C, EPS));
+        if (d->streamer) {                              // the slot is free for the block two ahead
+            dit_streamer_done(d->streamer, i);
+            dit_streamer_issue(d->streamer, i + ahead);
+        }
+        static const bool dbg_blocks = std::getenv("QI21_DEBUG_BLOCKS") != nullptr;
+        if (dbg_blocks) {
+            const cudaError_t e = cudaStreamSynchronize(d->stream);
+            std::printf("blk %d %s\n", i, e == cudaSuccess ? "ok" : cudaGetErrorString(e));
+            std::fflush(stdout);
+            if (e != cudaSuccess) return std::string("qi21_dit: block ") + std::to_string(i);
+        }
     }
     return std::string();
 }
 
 std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const float* cond, int L, float t, float* vel,
-                      Qi21DitStats* st) {
+                      Qi21DitStats* st, int prefix_slot) {
     const int64_t T = (int64_t) W * Hd, C = d->C;
     DIT_CUDA(cudaSetDevice(d->device));
     DIT_TRY(alloc(d, T, L));
     void* s = d->stream;
     DIT_CUDA(cudaEventRecord(d->ev[0], d->stream));
+    // QI21_DEBUG_STAGES: a sync and a line after each stage, to find the first failing kernel on a new layout
+    static const bool dbg_stages = std::getenv("QI21_DEBUG_STAGES") != nullptr;
+    auto stage = [&](const char* what) -> std::string {
+        if (!dbg_stages) return std::string();
+        const cudaError_t e = cudaStreamSynchronize(d->stream);
+        std::printf("stage %-14s %s\n", what, e == cudaSuccess ? "ok" : cudaGetErrorString(e));
+        std::fflush(stdout);
+        return e == cudaSuccess ? std::string() : std::string("qi21_dit: stage ") + what;
+    };
     // rope tables (sd.cpp's layout and embedding, src/image/dit/qi21_rope.cpp: byte-identical to sd.cpp's)
     const std::vector<float> pe = qi21_rope_table(qi21_positions(L, Hd, W));
     const size_t per_tok = (HD / 2) * 4;
@@ -437,6 +582,7 @@ std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const floa
     DIT_K(qi21::silu(s, d->te2, 2 * C));
     DIT_TRY(mm(d, d->modw, d->te2, C, 2, d->mod, 4 * C));
     DIT_TRY(mm(d, d->norm_out, d->te2, C, 1, d->scale, C));
+    DIT_TRY(stage("prelude"));
     // the text prefix, once per condition
     uint64_t key = 1469598103934665603ull;
     {
@@ -444,19 +590,25 @@ std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const floa
         const size_t nb = (size_t) L * d->ctx_dim * sizeof(float);
         for (size_t i = 0; i < nb; ++i) key = (key ^ p[i]) * 1099511628211ull;
     }
-    const bool run_prefix = key != d->prefix_key || d->prefix_len != L;
+    const int ps = prefix_slot == 1 ? 1 : 0;
+    const bool run_prefix = key != d->prefix_key[ps] || d->prefix_len[ps] != L;
     if (run_prefix) {
         DIT_CUDA(cudaMemcpyAsync(d->pe_txt, pe.data(), (size_t) L * per_tok * sizeof(float), cudaMemcpyHostToDevice,
                                  d->stream));
         DIT_CUDA(cudaMemcpyAsync(d->ctx_in, cond, (size_t) L * d->ctx_dim * sizeof(float), cudaMemcpyHostToDevice,
                                  d->stream));
         DIT_K(qi21::rms_norm_w1(s, d->ctx_in, d->d_norm + d->text_norm, d->gu, L, d->ctx_dim, EPS));
+        DIT_TRY(stage("p-norm"));
         DIT_TRY(mm(d, d->txt_in1, d->gu, d->ctx_dim, L, d->h, C));
+        DIT_TRY(stage("p-in1"));
         DIT_K(qi21::gelu_tanh(s, d->h, (int64_t) L * C));
+        DIT_TRY(stage("p-gelu"));
         DIT_TRY(mm(d, d->txt_in2, d->h, C, L, d->x, C));
-        DIT_TRY(blocks_pass(d, L, true, d->pe_txt, 0));
-        d->prefix_key = key;
-        d->prefix_len = L;
+        DIT_TRY(stage("p-in2"));
+        DIT_TRY(blocks_pass(d, L, true, d->pe_txt, 0, ps));
+        d->prefix_key[ps] = key;
+        d->prefix_len[ps] = L;
+        DIT_TRY(stage("prefix"));
     }
     DIT_CUDA(cudaEventRecord(d->ev[1], d->stream));
     // the image tokens: patch 1, token h * W + w, channels
@@ -468,10 +620,13 @@ std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const floa
         DIT_TRY(mm(d, d->img_in, d->latent, d->in_ch, T, d->x, C));
         DIT_CUDA(cudaStreamSynchronize(d->stream));   // tok leaves scope
     }
-    DIT_TRY(blocks_pass(d, T, false, d->pe_img, L));
+    DIT_TRY(stage("img_in"));
+    DIT_TRY(blocks_pass(d, T, false, d->pe_img, L, ps));
+    DIT_TRY(stage("image-blocks"));
     // head: LN(x) (1 + scale) -> proj_out
     DIT_K(qi21::res_ln_mod_f16(s, d->x, nullptr, nullptr, d->h16, d->scale, (int) T, (int) C, EPS));
     DIT_TRY(mm16(d, d->proj_out, d->h16, C, T, d->outp, d->out_ch));
+    DIT_TRY(stage("head"));
     DIT_CUDA(cudaEventRecord(d->ev[2], d->stream));
     std::vector<float> o((size_t) T * d->out_ch);
     DIT_CUDA(cudaMemcpyAsync(o.data(), d->outp, o.size() * sizeof(float), cudaMemcpyDeviceToHost, d->stream));
@@ -490,6 +645,11 @@ std::string step_impl(Qi21Dit* d, const float* latent, int W, int Hd, const floa
         st->weight_bytes = d->weight_bytes + d->norm_bytes;
         st->work_bytes = d->work_bytes + dit_gemm_buffer_bytes();
         st->peak_bytes = d->peak_bytes;
+        st->streamed = d->streamer != nullptr && dit_streamer_streamed(d->streamer);
+        st->slots = dit_streamer_slots(d->streamer);
+        st->blocks_copied = dit_streamer_blocks_copied(d->streamer);
+        st->bytes_copied = dit_streamer_bytes_copied(d->streamer);
+        st->full_weight_bytes = d->full_weight_bytes;
     }
     return std::string();
 }
@@ -501,7 +661,7 @@ Qi21Dit* qi21_dit_open(const std::string& gguf_path, int device, std::string* er
     d->f16_resident = (flags & QI21_DIT_F16_RESIDENT) != 0;
     std::string e;
     try {
-        e = open_impl(d, gguf_path, device);
+        e = open_impl(d, gguf_path, device, flags);
     } catch (const std::exception& x) {
         e = std::string("qi21_dit: ") + x.what();
     }
@@ -519,8 +679,13 @@ int qi21_dit_context_dim(const Qi21Dit* d) { return d->ctx_dim; }
 
 std::string qi21_dit_step(Qi21Dit* d, const float* latent, int W, int H, const float* cond, int L, float t, float* velocity,
                           Qi21DitStats* stats) {
+    return qi21_dit_step_slot(d, latent, W, H, cond, L, t, velocity, stats, 0);
+}
+
+std::string qi21_dit_step_slot(Qi21Dit* d, const float* latent, int W, int H, const float* cond, int L, float t,
+                               float* velocity, Qi21DitStats* stats, int prefix_slot) {
     if (!d || W <= 0 || H <= 0 || L <= 0) return "qi21_dit: bad arguments";
-    return step_impl(d, latent, W, H, cond, L, t, velocity, stats);
+    return step_impl(d, latent, W, H, cond, L, t, velocity, stats, prefix_slot);
 }
 
 std::string qi21_dit_open_report(const Qi21Dit* d) {
@@ -538,6 +703,16 @@ std::string qi21_dit_open_report(const Qi21Dit* d) {
     if (d->f16_resident) {
         std::snprintf(b, sizeof b, "; weights f16-resident (decoded once at open, %.0f ms)", d->decode_ms);
         r += b;
+    } else if (d->streamer) {
+        if (dit_streamer_streamed(d->streamer))
+            std::snprintf(b, sizeof b, "; weights streamed: %.1f MB resident + %zu slots x %.1f MB on the device (file %.3f GB)",
+                          (double) (d->weight_bytes - dit_streamer_slot_bytes_total(d->streamer)) / 1e6,
+                          dit_streamer_slots(d->streamer), (double) (dit_streamer_slot_bytes_total(d->streamer) /
+                                                                     std::max<size_t>(1, dit_streamer_slots(d->streamer))) / 1e6,
+                          d->full_weight_bytes / 1e9);
+        else
+            std::snprintf(b, sizeof b, "; weights resident on the device (%.3f GB)", d->weight_bytes / 1e9);
+        r += b;
     }
     return r;
 }
@@ -545,6 +720,7 @@ std::string qi21_dit_open_report(const Qi21Dit* d) {
 void qi21_dit_close(Qi21Dit* d) {
     if (!d) return;
     for (void* p : d->work) cudaFree(p);
+    if (d->streamer) dit_streamer_close(d->streamer);
     if (d->d_w) cudaFree(d->d_w);
     if (d->d_norm) cudaFree(d->d_norm);
     for (auto& e : d->ev)

@@ -1,0 +1,38 @@
+{
+ "taskId": "UPSTREAM-7F7DDA380",
+ "title": "Merge upstream 7f7dda380 в форк",
+ "nodes": [
+  {"id": "start", "label": "Старт: upstream ушёл на 285 коммитов (7f7dda380)", "shape": "start"},
+  {"id": "upstream", "label": "upstream/main 7f7dda380", "shape": "process"},
+  {"id": "merge", "label": "merge форк-main 8dd9e4f1f в sync/upstream-7f7dda380 (wt-sync7f)", "shape": "process"},
+  {"id": "r_cmake", "label": "cmake: оба теста (sub8-off upstream + IQ2-down ref наш)", "shape": "process"},
+  {"id": "r_iqm", "label": "iq_multi_parity: объединение наборов типов IQ1+IQ2+IQ3+IQ4", "shape": "process"},
+  {"id": "r_ngp", "label": "native_grouped_parity: IQ1 пары + наши GSQ/moe_sh9", "shape": "process"},
+  {"id": "r_gw16", "label": "gemm_w16_parity: upstream _MSC_VER", "shape": "process"},
+  {"id": "r_moe", "label": "moe_fused_iq: upstream (iq_down_format)", "shape": "process"},
+  {"id": "r_reg", "label": "settings-register: upstream + пересборка --check", "shape": "process"},
+  {"id": "cand", "label": "кандидат 50ef0ecca", "shape": "process"},
+  {"id": "build", "label": "сборка q4lite+q36; parity-тесты; smoke ответов", "shape": "process"},
+  {"id": "speed", "label": "speed-контроль same-window (baseline 8dd9e4f1f)", "shape": "decision"},
+  {"id": "finish", "label": "G5: N-ревью, ff-merge, push/PR по слову", "shape": "end"}
+ ],
+ "edges": [
+  {"from": "start", "to": "upstream"},
+  {"from": "upstream", "to": "merge"},
+  {"from": "merge", "to": "r_cmake"},
+  {"from": "merge", "to": "r_iqm"},
+  {"from": "merge", "to": "r_ngp"},
+  {"from": "merge", "to": "r_gw16"},
+  {"from": "merge", "to": "r_moe"},
+  {"from": "merge", "to": "r_reg"},
+  {"from": "r_cmake", "to": "cand"},
+  {"from": "r_iqm", "to": "cand"},
+  {"from": "r_ngp", "to": "cand"},
+  {"from": "r_gw16", "to": "cand"},
+  {"from": "r_moe", "to": "cand"},
+  {"from": "r_reg", "to": "cand"},
+  {"from": "cand", "to": "build"},
+  {"from": "build", "to": "speed"},
+  {"from": "speed", "to": "finish"}
+ ]
+}

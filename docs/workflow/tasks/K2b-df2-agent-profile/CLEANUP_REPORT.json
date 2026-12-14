@@ -1,0 +1,61 @@
+{
+ "taskId": "K2b-df2-agent-profile",
+ "status": "PASS",
+ "before": {
+  "branches": [
+   "feat/k2b-df2-agent-profile"
+  ],
+  "worktrees": [
+   "C:\\Projects\\Strata-3060Ti\tmp\\wt-k2b-df2"
+  ]
+ },
+ "after": {
+  "branches": [
+   "feat/k2b-df2-agent-profile"
+  ],
+  "worktrees": []
+ },
+ "deletedBranches": [],
+ "removedWorktrees": [
+  "C:\\Projects\\Strata-3060Ti\tmp\\wt-k2b-df2"
+ ],
+ "keptBranches": [
+  "main",
+  "feat/k2b-df2-agent-profile"
+ ],
+ "toolsDocsOnly": [
+  "docs/workflow/tasks/K2b-df2-agent-profile"
+ ],
+ "bundleVerify": "PASS",
+ "bundle": "E:/eXample/Documents/Source/Github/_work_with_llm/glm/2026-12-06_session/k2b/feat-k2b-df2-agent-profile.bundle",
+ "dirtyWorktrees": [],
+ "remoteMutated": false,
+ "postState": {
+  "branches": [
+   "docs/ADAPTIVE-EXPERT-REBALANCE-archive",
+   "docs/STREAM-DEPTH-3-4-ARCHIVE",
+   "docs/STREAM-DEPTH-3-4-CLEANUP-FINAL",
+   "feat/df2-port-qwen4",
+   "feat/k2-df2-conf",
+   "feat/k2b-df2-agent-profile",
+   "feat/k5-spec-auto",
+   "feat/k7-kv-auto",
+   "main",
+   "sync/upstream-209be8e61",
+   "sync/upstream-f73230dbd",
+   "task/ADAPTER-ROUTE",
+   "task/ADAPTIVE-EXPERT-REBALANCE",
+   "task/DIVERGENCE-TRACE",
+   "task/STREAM-DEPTH-3-4",
+   "task/UPSTREAM-F73230DBD",
+   "task/WORKFLOW-V3-RENDER-PERF"
+  ],
+  "worktrees": [
+   "3de243538 [sync/upstream-f73230dbd]",
+   "34c4c4e7c [feat/k2-df2-conf]",
+   "b91b0ef32 [sync/upstream-209be8e61]",
+   "5cf895ea9 (detached HEAD)",
+   "f73230dbd (detached HEAD)"
+  ]
+ }
+}

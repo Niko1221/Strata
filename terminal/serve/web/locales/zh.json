@@ -14,6 +14,9 @@
   "chat.deleted": "聊天已删除",
   "chat.empty": "想问什么都可以",
   "chat.emptyModel": "{model} 运行在这台电脑上，不会向外发送任何内容。",
+  "chat.finishFromThinking": "根据这段思考作答",
+  "chat.finishFromThinkingTitle": "根据你停止前模型已想出的内容写出回答。它不会继续思考。",
+  "chat.fromStoppedThinking": "根据已停止的思考作答",
   "chat.image": "图片",
   "chat.interrupted": "已打断",
   "chat.interruptedLower": "已打断",
@@ -24,8 +27,12 @@
   "chat.projectionOn": "投影开启",
   "chat.stopped": "已停止",
   "chat.stoppedLower": "已停止",
-  "chat.tokens": {"other": "{n} 个 token"},
-  "chat.toolCalls": {"other": "{n} 次工具调用"},
+  "chat.tokens": {
+    "other": "{n} 个 token"
+  },
+  "chat.toolCalls": {
+    "other": "{n} 次工具调用"
+  },
   "chat.toolLimit": "已在 {n} 轮工具调用的上限处停止 (mcp.max_rounds)",
   "chat.untitled": "新聊天",
   "chat.you": "你",
@@ -116,15 +123,21 @@
   "hist.editAnswerTitle": "修改回答的文字。不会发送请求。",
   "hist.editLabel": "编辑回答",
   "hist.editNote": "该回答之前的思考过程和工具调用会被移除。不会发送请求。",
-  "hist.editRemoves": {"other": "保存会隐藏其后的 {n} 条消息。"},
+  "hist.editRemoves": {
+    "other": "保存会隐藏其后的 {n} 条消息。"
+  },
   "hist.edited": "已编辑",
-  "hist.editedHidden": {"other": "回答已编辑，隐藏了 {n} 条消息"},
+  "hist.editedHidden": {
+    "other": "回答已编辑，隐藏了 {n} 条消息"
+  },
   "hist.editedOnly": "回答已编辑",
   "hist.empty": "回答是空的",
   "hist.emptyText": "保存前请先写点内容。",
   "hist.finishFirst": "请先完成打开着的内容",
   "hist.finishFirstText": "保存它，或点击取消。",
-  "hist.hidden": {"other": "已隐藏 {n} 条消息"},
+  "hist.hidden": {
+    "other": "已隐藏 {n} 条消息"
+  },
   "hist.lostText": "此浏览器只保留了名称，没有保留内容。请开始新聊天并重新附加。",
   "hist.lostText2": "此浏览器只保留了名称，没有保留内容。请重新附加。",
   "hist.lostTitle": "需要重新添加附件",
@@ -137,6 +150,15 @@
   "hist.rewind": "回退到此处",
   "hist.rewindTitle": "回到聊天中的这个位置",
   "hist.save": "保存",
+  "images.animate": "生成动画",
+  "images.help.format": "文件：APNG 保持完整质量、体积更大；GIF 更小（256 色），处处可播放。",
+  "images.help.fps": "FPS：流畅度；8–12 适合手势，24 接近电影感。",
+  "images.help.frames": "帧数：图片数量；时长 = 帧数 / FPS 秒。帧越多越久。",
+  "images.help.motion": "Motion：vary 生成 N 张不同画面（最慢）；blend 在两张静图间平滑过渡；zoompan 对一张图缓慢缩放（最快）。",
+  "images.help.profile": "模型和步数来自服务器配置：viggle4 为 4 步（快），quality 为 Sakura 8 步（最佳），chatr_bf16 为 35 步（最慢）。",
+  "images.help.seed": "Seed：相同的 seed 会重复同一张图；留空则随机。",
+  "images.help.size": "尺寸：越大越精细、越慢。512x512 最快，768x768 最通用。",
+  "images.help.title": "哪些设置更快，哪些质量更高",
   "math.source": "公式源码 ({reason})",
   "model.alreadyUnloaded": "已经卸载",
   "model.busy": "模型正忙",
@@ -209,7 +231,13 @@
   "sidebar.delete": "删除此聊天",
   "sidebar.deleteShort": "删除",
   "sidebar.expand": "展开聊天列表",
-  "sidebar.foot": {"other": "{n} 个聊天 · 保存在此浏览器中"},
+  "sidebar.foot": {
+    "other": "{n} 个聊天 · 保存在此浏览器中"
+  },
+  "sidebar.import": "恢复已保存的对话",
+  "sidebar.importFailed": "没有可恢复的内容",
+  "sidebar.importFailedText": "此文件中没有聊天内容。请选择用“将此聊天保存为 Markdown”保存的文件。",
+  "sidebar.imported": "对话已恢复",
   "sidebar.nameFor": "此聊天的名称",
   "sidebar.noMatch": "没有匹配的聊天",
   "sidebar.none": "还没有聊天",
@@ -238,8 +266,8 @@
   "toast.keyAbout2": "需要 API 密钥: 请在“关于”>“设置”中填写。",
   "toast.keyFrom": "它是启动服务器时使用的密钥: --api-key、STRATA_API_KEY、运行配置中的 api_key，或向本机以外共享时 strata launch 生成的 sk-strata- 密钥。",
   "toast.keyNeeded": "此服务器需要 API 密钥: 请在“关于”>“设置”中填写。",
-  "toast.requestFailed": "请求失败",
   "toast.pictureDraft": "请从消息框中移除无法读取的图片，然后重新发送。",
+  "toast.requestFailed": "请求失败",
   "tool.arguments": "参数",
   "tool.beingWritten": "(正在写入)",
   "tool.chars": "{n} 个字符",
@@ -250,12 +278,5 @@
   "tool.running": "运行中",
   "tool.skipped": "未运行",
   "tool.writing": "正在写入",
-  "undo": "撤销",
-  "sidebar.import": "恢复已保存的对话",
-  "sidebar.imported": "对话已恢复",
-  "sidebar.importFailed": "没有可恢复的内容",
-  "sidebar.importFailedText": "此文件中没有聊天内容。请选择用“将此聊天保存为 Markdown”保存的文件。",
-  "chat.finishFromThinking": "根据这段思考作答",
-  "chat.finishFromThinkingTitle": "根据你停止前模型已想出的内容写出回答。它不会继续思考。",
-  "chat.fromStoppedThinking": "根据已停止的思考作答"
+  "undo": "撤销"
 }

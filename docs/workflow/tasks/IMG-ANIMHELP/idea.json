@@ -1,0 +1,39 @@
+{
+ "taskId": "IMG-ANIMHELP",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "непонятно, что быстрее/качественнее",
+   "shape": "start"
+  },
+  {
+   "id": "p",
+   "label": "справка + data-i18n + словари",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "каталоги полные, тесты зелёные",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "main",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "p"
+  },
+  {
+   "from": "p",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "f"
+  }
+ ]
+}

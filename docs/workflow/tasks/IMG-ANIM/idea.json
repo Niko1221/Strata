@@ -1,0 +1,19 @@
+{
+  "taskId": "IMG-ANIM",
+  "title": "Аниматор: кадры viggle4 -> APNG/GIF",
+  "nodes": [
+    {"id": "start", "label": "animate.py --frames N --fps F", "shape": "start"},
+    {"id": "mode", "label": "motion: vary | blend | zoompan", "shape": "process"},
+    {"id": "gen", "label": "strata-image (профиль viggle4) -> PNG-кадры", "shape": "process"},
+    {"id": "pack", "label": "Pillow: APNG save_all + GIF", "shape": "process"},
+    {"id": "gate", "label": "APNG/GIF читаются, N кадров, fps", "shape": "decision"},
+    {"id": "finish", "label": "инструмент в tools/image", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "mode"},
+    {"from": "mode", "to": "gen"},
+    {"from": "gen", "to": "pack"},
+    {"from": "pack", "to": "gate"},
+    {"from": "gate", "to": "finish", "label": "да"}
+  ]
+}

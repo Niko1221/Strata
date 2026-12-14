@@ -1,0 +1,6 @@
+{
+ "taskId": "UPSTREAM-7DB50583B",
+ "status": "pass",
+ "notes": "Внутренний sync-мерж форка с upstream (Niko1221/Strata) без апстрим-PR; PR-ветка не создаётся. Ветка sync/upstream-7db50583b сохраняется после ff.",
+ "date": "2026-12-10T12:53:42+03:00"
+}

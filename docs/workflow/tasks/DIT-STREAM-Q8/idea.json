@@ -1,0 +1,24 @@
+{
+  "taskId": "DIT-STREAM-Q8",
+  "title": "Q8 DiT на 8 ГиБ: блочный стриминг GPU<-RAM/SSD",
+  "nodes": [
+    {"id": "start", "label": "Q8 DiT 7.07 ГиБ > 8 ГиБ VRAM", "shape": "start"},
+    {"id": "gap", "label": "DiT держит все веса резидентно (один cudaMalloc)", "shape": "process"},
+    {"id": "ref", "label": "TE уже стримит слои: 2 слота, prefetch li+2, mmap RAM/SSD", "shape": "process"},
+    {"id": "idea", "label": "Перенести схему TE в DiT: slots блоков + prefetch i+2 + бюджет VRAM", "shape": "process"},
+    {"id": "bytes", "label": "Байты из mmap: RAM page cache; холодные - SSD", "shape": "process"},
+    {"id": "equiv", "label": "Те же байты и GEMM: streamed == resident", "shape": "decision"},
+    {"id": "server", "label": "strata-image + runner strata в сервере (PNG по API)", "shape": "process"},
+    {"id": "finish", "label": "Картинка Q8 на 8 ГиБ, замеры VRAM/RAM/SSD", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "gap"},
+    {"from": "gap", "to": "ref"},
+    {"from": "ref", "to": "idea"},
+    {"from": "idea", "to": "bytes"},
+    {"from": "bytes", "to": "equiv"},
+    {"from": "equiv", "to": "server", "label": "да"},
+    {"from": "server", "to": "finish"},
+    {"from": "equiv", "to": "gap", "label": "нет: другой порядок"}
+  ]
+}

@@ -1,0 +1,1 @@
+Target coverage: q4lite abiray IQ4_XS, q36 KAT IQ4_XS; CUDA sm_86; 8 ГиБ.

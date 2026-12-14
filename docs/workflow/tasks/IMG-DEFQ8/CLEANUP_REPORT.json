@@ -1,0 +1,27 @@
+{
+  "taskId": "IMG-DEFQ8",
+  "status": "DONE",
+  "before": {
+    "branches": [
+      "main",
+      "task/IMG-DEFQ8"
+    ],
+    "worktrees": []
+  },
+  "after": {
+    "branches": [
+      "main",
+      "task/IMG-DEFQ8"
+    ],
+    "worktrees": []
+  },
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "keptBranches": [
+    "main",
+    "task/IMG-DEFQ8"
+  ],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

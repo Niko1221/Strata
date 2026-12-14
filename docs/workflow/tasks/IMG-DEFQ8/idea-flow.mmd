@@ -1,0 +1,5 @@
+flowchart LR
+ s[Q8+ on disk] --> p[PROFILES -> TE8/Q8]
+ p --> r[runs 512/768/1024 + chatr]
+ r --> g{PNG PASS, <=8 GiB}
+ g --> f[commit/merge]

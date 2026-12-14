@@ -1,0 +1,14 @@
+flowchart TD
+  start(["Q4 был тестовым; нужен максимум качества"])
+  q5["Q5_K_M 5.01 ГБ resident (TE4) — быстрый"]
+  q8["Q8_0 7.59 ГБ streamed (TE8) — near-lossless"]
+  gate{"PASS, PSNR(Q8 vs Q4) &gt; 25 дБ, время"}
+  finish(["профили viggle4_q5 / viggle4_q8"])
+  arch(["иначе ARCHIVED"])
+
+  start --> q5
+  start --> q8
+  q5 --> gate
+  q8 --> gate
+  gate -- "да" --> finish
+  gate -- "нет" --> arch

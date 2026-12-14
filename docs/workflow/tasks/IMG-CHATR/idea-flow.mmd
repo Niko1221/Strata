@@ -1,0 +1,15 @@
+flowchart TD
+  start(["BF16 14.23 ГБ &gt; 8 ГиБ; base 35 шагов, CFG 5"])
+  stream["слоты блоков из RAM/SSD (DIT-STREAM)"]
+  cfg["два прохода: uncond и cond, два prefix-кэша"]
+  comb["vel = uncond + 5*(cond-uncond)"]
+  gate{"PASS на 8 ГиБ; время/VRAM измерены"}
+  finish(["профиль chatr_bf16 (опция)"])
+  arch(["иначе ARCHIVED"])
+
+  start --> stream
+  stream --> cfg
+  cfg --> comb
+  comb --> gate
+  gate -- "да" --> finish
+  gate -- "нет" --> arch

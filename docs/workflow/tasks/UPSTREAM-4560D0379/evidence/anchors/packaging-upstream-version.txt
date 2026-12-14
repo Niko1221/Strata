@@ -1,0 +1,11 @@
+taskId=UPSTREAM-4560D0379
+id=packaging-upstream-version
+oursRef=34bd46b86641d4fe34b3ab523e31b816718347e1
+upstreamRef=4560d03793482ef367294cfbd86a4df8d5679e72
+candidateRef=2195f9b0f412d7e1f5447dad82a657e4db6904cc
+ours command: git grep -n -F -m 1 current release (app and Terminal 0.2.21 34bd46b86641d4fe34b3ab523e31b816718347e1 --
+34bd46b86641d4fe34b3ab523e31b816718347e1:docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff:1638:+-[docs/INSTALL.md](../../docs/INSTALL.md). It describes the current release (app and Terminal 0.2.21, Control 0.1.67, engines 0.1.67).
+upstream command: git grep -n -F -m 1 current release (app and Terminal 0.2.23 4560d03793482ef367294cfbd86a4df8d5679e72 --
+4560d03793482ef367294cfbd86a4df8d5679e72:tools/packaging/README.md:4:[docs/INSTALL.md](../../docs/INSTALL.md). It describes the current release (app and Terminal 0.2.23, Control 0.1.70, engines 0.1.70).
+candidate command: git grep -n -F -m 1 current release (app and Terminal 0.2.23 2195f9b0f412d7e1f5447dad82a657e4db6904cc --
+candidate: 2195f9b0f412d7e1f5447dad82a657e4db6904cc:tools/packaging/README.md:4

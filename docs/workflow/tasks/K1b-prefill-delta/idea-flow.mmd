@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Старт: prefill дельты тура и restore чекпойнта"])
+  impl["H: реализация"]
+  fast["FAST 32k x3"]
+  full["FULL 160k/200k"]
+  review{"N-ревью"}
+  finish(["Приёмка: тур 1-4 &lt;= 10 с (сейчас 11-17); ответы побайтово равны"])
+
+  start --> impl
+  impl --> fast
+  fast --> full
+  full --> review
+  review --> finish

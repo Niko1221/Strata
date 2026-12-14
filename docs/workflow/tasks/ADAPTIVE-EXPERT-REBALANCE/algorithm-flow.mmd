@@ -1,0 +1,33 @@
+flowchart TD
+  start(["Существующий safe boundary"])
+  active{"Adaptive или shadow включён?"}
+  fixed["Прежний fixed rebalance"]
+  collect["Собрать L, U, top-S coverage и misses"]
+  valid{"Stats и условия валидны?"}
+  fallback["Fixed 32/8 с fallback reason"]
+  policy["Bounded table: cadence и swap cap"]
+  due{"Активная next boundary достигнута?"}
+  shadow{"Shadow mode?"}
+  shadow_count["Посчитать planned swaps/H2D без apply"]
+  apply["rebalance: prompt cap 2048 или decode policy cap"]
+  commit_schedule["Зафиксировать active cadence/next boundary"]
+  counters["Обновить candidates/executed/swaps/H2D"]
+  finish(["Вернуться на следующий safe boundary"])
+
+  start --> active
+  active -- "нет" --> fixed
+  active -- "да" --> collect
+  fixed --> finish
+  collect --> valid
+  valid -- "нет" --> fallback
+  valid -- "да" --> policy
+  fallback --> due
+  policy --> due
+  due -- "нет" --> finish
+  due -- "да" --> shadow
+  shadow -- "да" --> shadow_count
+  shadow -- "нет" --> apply
+  shadow_count --> counters
+  apply --> commit_schedule
+  commit_schedule --> counters
+  counters --> finish

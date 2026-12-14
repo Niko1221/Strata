@@ -1,0 +1,6 @@
+flowchart TD
+ a[args/env] --> b[key] --> c{load ok?}
+ c -->|yes| d[skip TE]
+ c -->|no| e[TE encode] --> f[save]
+ d --> g[DiT steps]
+ e --> g

@@ -1,0 +1,26 @@
+{
+  "taskId": "IMG-HQ",
+  "metrics": {
+    "512": {
+      "profile": "viggle4_q5 / viggle4_q8",
+      "runs": [
+        {"tag": "q5_512", "profile": "viggle4_q5", "total_s": 6.66, "steps_s": 2.43, "driver_steps_gb": 6.19, "driver_decode_gb": 6.87, "png": "PASS"},
+        {"tag": "q8_512_cold", "profile": "viggle4_q8", "total_s": 30.21, "steps_s": 7.56, "tee8_encode_s": 20.52, "driver_steps_gb": 2.29, "png": "PASS", "note": "cold SSD read"},
+        {"tag": "q8_512", "profile": "viggle4_q8", "total_s": 11.01, "steps_s": 7.51, "driver_steps_gb": 2.29, "png": "PASS", "note": "warm"}
+      ],
+      "psnr_vs_q4_db": {"q8": 19.03, "q5": 20.20},
+      "ssim_vs_q4": {"q8": 0.832, "q5": 0.855},
+      "decision": "accept-with-deviation"
+    },
+    "768": {
+      "profile": "viggle4_q5 / viggle4_q8",
+      "runs": [
+        {"tag": "q5_768", "profile": "viggle4_q5", "total_s": 12.48, "steps_s": 7.59, "driver_steps_gb": 6.70, "png": "PASS"},
+        {"tag": "q8_768", "profile": "viggle4_q8", "total_s": 14.51, "steps_s": 10.39, "driver_steps_gb": 2.79, "slots": 4, "copied_mb": 35360, "png": "PASS"}
+      ],
+      "psnr_vs_q4_db": {"q8": 16.87, "q5": 16.66},
+      "ssim_vs_q4": {"q8": 0.827, "q5": 0.830},
+      "decision": "accept-with-deviation"
+    }
+  }
+}

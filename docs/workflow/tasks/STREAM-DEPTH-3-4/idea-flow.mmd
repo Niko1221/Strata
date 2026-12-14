@@ -1,0 +1,19 @@
+flowchart TD
+  start(["Текущий depth=2"])
+  candidates["Кандидаты depth=3 и depth=4"]
+  guards{"Ring tickets, copy/used events, fallback"}
+  fast["Fast 32k: exact parity и ресурсы"]
+  full["Full 160k/200k AB/BA"]
+  gate{"≥5% pp без severe regression?"}
+  accept(["N review и решение о merge"])
+  archive(["no_change: архивировать"])
+
+  start --> candidates
+  candidates --> guards
+  guards -- "guards PASS" --> fast
+  guards -- "fallback не работает" --> archive
+  fast -- "parity PASS" --> full
+  fast -- "parity FAIL" --> archive
+  full --> gate
+  gate -- "да" --> accept
+  gate -- "нет" --> archive

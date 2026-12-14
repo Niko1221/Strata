@@ -1,0 +1,15 @@
+flowchart TD
+  start(["sakura.FILES: VIGGLE4_Q5, VIGGLE4_Q8"])
+  prof["PROFILES: viggle4_q5 (resident,TE4), viggle4_q8 (streamed,TE8)"]
+  run["strata-image: 4 шага, dynamic sigmas"]
+  vram["driver VRAM: Q5 resident / Q8 streamed"]
+  psnr["PSNR Q8 vs Q4 (512, seed 42)"]
+  gate{"PASS и PSNR &gt; 25 дБ"}
+  finish(["профили в main, Q4 удалить"])
+
+  start --> prof
+  prof --> run
+  run --> vram
+  vram --> psnr
+  psnr --> gate
+  gate -- "да" --> finish

@@ -1,0 +1,5 @@
+{
+ "taskId": "UPSTREAM-3C18849D1",
+ "status": "pass",
+ "note": "локальный гейт: parity+smoke+FAST/FULL; PR в апстрим не требуется (синхронизация форка)."
+}

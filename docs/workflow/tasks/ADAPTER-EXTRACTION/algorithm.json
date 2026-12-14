@@ -1,0 +1,115 @@
+{
+  "taskId": "ADAPTER-EXTRACTION",
+  "title": "Stage A: текстовый перенос parity helpers",
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Pinned base 2b74ad1c7",
+      "shape": "start"
+    },
+    {
+      "id": "extract",
+      "label": "Выбрать полные определения parity helpers",
+      "shape": "process"
+    },
+    {
+      "id": "header",
+      "label": "Создать moe_fused_iq_parity.cuh с #pragma once",
+      "shape": "process"
+    },
+    {
+      "id": "copy",
+      "label": "Перенести текст дословно, сохранив 8 STRATA_DP4A",
+      "shape": "process"
+    },
+    {
+      "id": "include",
+      "label": "Подключить header один раз внутри anonymous namespace",
+      "shape": "process"
+    },
+    {
+      "id": "keep_init",
+      "label": "Оставить i8_parity_init и вызовы в .cu",
+      "shape": "process"
+    },
+    {
+      "id": "text_ok",
+      "label": "Текст и порядок совпадают с HEAD?",
+      "shape": "decision"
+    },
+    {
+      "id": "fix",
+      "label": "Исправить перенос без изменения арифметики",
+      "shape": "process"
+    },
+    {
+      "id": "scope_ok",
+      "label": "Изменены только два разрешённых файла?",
+      "shape": "decision"
+    },
+    {
+      "id": "package",
+      "label": "Зафиксировать SHA, numstat и READY_FOR_A",
+      "shape": "process"
+    },
+    {
+      "id": "finish",
+      "label": "Stage A готов к review",
+      "shape": "end"
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "extract"
+    },
+    {
+      "from": "extract",
+      "to": "header"
+    },
+    {
+      "from": "header",
+      "to": "copy"
+    },
+    {
+      "from": "copy",
+      "to": "include"
+    },
+    {
+      "from": "include",
+      "to": "keep_init"
+    },
+    {
+      "from": "keep_init",
+      "to": "text_ok"
+    },
+    {
+      "from": "text_ok",
+      "to": "fix",
+      "label": "нет"
+    },
+    {
+      "from": "fix",
+      "to": "copy"
+    },
+    {
+      "from": "text_ok",
+      "to": "scope_ok",
+      "label": "да"
+    },
+    {
+      "from": "scope_ok",
+      "to": "package",
+      "label": "да"
+    },
+    {
+      "from": "scope_ok",
+      "to": "fix",
+      "label": "нет"
+    },
+    {
+      "from": "package",
+      "to": "finish"
+    }
+  ]
+}

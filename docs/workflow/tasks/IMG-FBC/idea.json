@@ -1,0 +1,21 @@
+{
+  "taskId": "IMG-FBC",
+  "title": "Пропуск шага DiT при слабом изменении латента",
+  "nodes": [
+    {"id": "start", "label": "8 шагов Turbo; шаг DiT 1.5-2.6 с", "shape": "start"},
+    {"id": "obs", "label": "на близких sigma латент меняется слабо", "shape": "process"},
+    {"id": "idea", "label": "rel-L1(x_k, x_{k-1}) < tau -> пропустить шаг", "shape": "process"},
+    {"id": "vel", "label": "velocity прошлого шага на текущем интервале", "shape": "process"},
+    {"id": "check", "label": "ускорение >=10% и PSNR >= 30 дБ", "shape": "decision"},
+    {"id": "finish", "label": "opt-in флаг --fcache tau", "shape": "end"},
+    {"id": "arch", "label": "иначе ARCHIVED", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "obs"},
+    {"from": "obs", "to": "idea"},
+    {"from": "idea", "to": "vel"},
+    {"from": "vel", "to": "check"},
+    {"from": "check", "to": "finish", "label": "да"},
+    {"from": "check", "to": "arch", "label": "нет"}
+  ]
+}

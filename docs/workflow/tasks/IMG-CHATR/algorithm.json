@@ -1,0 +1,24 @@
+{
+  "taskId": "IMG-CHATR",
+  "title": "Алгоритм CFG на двух prefix-кэшах",
+  "nodes": [
+    {"id": "start", "label": "open: TE, cond и cond0 (\"\") до закрытия TE", "shape": "start"},
+    {"id": "dit", "label": "DiT streaming: resident non-block + f16 слоты", "shape": "process"},
+    {"id": "slot0", "label": "step(cond, prefix_slot=0) -> vel_c", "shape": "process"},
+    {"id": "slot1", "label": "step(cond0, prefix_slot=1) -> vel_u", "shape": "process"},
+    {"id": "mix", "label": "vel = vel_u + cfg*(vel_c - vel_u)", "shape": "process"},
+    {"id": "euler", "label": "euler(x, vel, sigma_k, sigma_{k+1})", "shape": "process"},
+    {"id": "loop", "label": "35 шагов", "shape": "process"},
+    {"id": "finish", "label": "VAE + PNG; отчёт cfg/steps", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "dit"},
+    {"from": "dit", "to": "slot0"},
+    {"from": "slot0", "to": "slot1"},
+    {"from": "slot1", "to": "mix"},
+    {"from": "mix", "to": "euler"},
+    {"from": "euler", "to": "loop"},
+    {"from": "loop", "to": "slot0"},
+    {"from": "loop", "to": "finish"}
+  ]
+}

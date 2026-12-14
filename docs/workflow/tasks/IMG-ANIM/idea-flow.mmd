@@ -1,0 +1,13 @@
+flowchart TD
+  start(["animate.py --frames N --fps F"])
+  mode["motion: vary | blend | zoompan"]
+  gen["strata-image (профиль viggle4) -&gt; PNG-кадры"]
+  pack["Pillow: APNG save_all + GIF"]
+  gate{"APNG/GIF читаются, N кадров, fps"}
+  finish(["инструмент в tools/image"])
+
+  start --> mode
+  mode --> gen
+  gen --> pack
+  pack --> gate
+  gate -- "да" --> finish

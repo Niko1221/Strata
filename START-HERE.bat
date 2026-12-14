@@ -52,6 +52,11 @@ set "PYTHONHOME="
 set "PYTHONPATH="
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
+  if exist fork_setup.py (
+    "python\python.exe" fork_setup.py %*
+    if not errorlevel 3 ( if errorlevel 1 pause & exit /b )
+    echo   no local fork build is ready: the normal setup starts
+  )
   "python\python.exe" setup.py %*
   if errorlevel 1 pause
   exit /b
@@ -60,6 +65,11 @@ rem one block, read before it runs: setup.py --update pulls the newest code, whi
 :run
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
+  if exist fork_setup.py (
+    ".venv\Scripts\python.exe" fork_setup.py %*
+    if not errorlevel 3 ( if errorlevel 1 pause & exit /b )
+    echo   no local fork build is ready: the normal setup starts
+  )
   ".venv\Scripts\python.exe" setup.py %*
   if errorlevel 1 pause
   exit /b

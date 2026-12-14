@@ -1,0 +1,183 @@
+{
+ "taskId": "UPSTREAM-3C18849D1",
+ "report": "FAST_RUN_REPORT",
+ "profile": "q4lite abiray / q36 KAT, ctx 32768, промпт ~31.5k, ген 256; барьер 25 с; warm-up отброшен",
+ "q4": {
+  "candidate": {
+   "runs": [
+    {
+     "tag": "cand-q4-32k-1",
+     "window": "32k",
+     "pp_tok_s": 1188.2,
+     "tg_tok_s": 73.7,
+     "wall_s": 29.7
+    },
+    {
+     "tag": "cand-q4-32k-2",
+     "window": "32k",
+     "pp_tok_s": 1183.6,
+     "tg_tok_s": 69.7,
+     "wall_s": 30.5
+    },
+    {
+     "tag": "cand-q4-32k-3",
+     "window": "32k",
+     "pp_tok_s": 1205.2,
+     "tg_tok_s": 74.2,
+     "wall_s": 29.3
+    }
+   ],
+   "pp_median": 1188.2,
+   "tg_median": 73.7
+  },
+  "baseline": {
+   "runs": [
+    {
+     "tag": "base-q4-32k-1",
+     "window": "32k",
+     "pp_tok_s": 1068.8,
+     "tg_tok_s": 68.5,
+     "wall_s": 33.2
+    },
+    {
+     "tag": "base-q4-32k-2",
+     "window": "32k",
+     "pp_tok_s": 1201.7,
+     "tg_tok_s": 69.8,
+     "wall_s": 29.3
+    },
+    {
+     "tag": "base-q4-32k-3",
+     "window": "32k",
+     "pp_tok_s": 1202.9,
+     "tg_tok_s": 74.4,
+     "wall_s": 29.4
+    }
+   ],
+   "pp_median": 1201.7,
+   "tg_median": 69.8
+  }
+ },
+ "q36": {
+  "candidate": {
+   "runs": [
+    {
+     "tag": "cand-q36-32k-1",
+     "window": "32k",
+     "pp_tok_s": 648.3,
+     "tg_tok_s": 17.8,
+     "wall_s": 53.1
+    },
+    {
+     "tag": "cand-q36-32k-2",
+     "window": "32k",
+     "pp_tok_s": 645.6,
+     "tg_tok_s": 16.7,
+     "wall_s": 53.6
+    },
+    {
+     "tag": "cand-q36-32k-3",
+     "window": "32k",
+     "pp_tok_s": 686.0,
+     "tg_tok_s": 19.5,
+     "wall_s": 50.1
+    },
+    {
+     "tag": "r2-cand",
+     "window": "32k",
+     "pp_tok_s": 637.0,
+     "tg_tok_s": 15.4,
+     "wall_s": 54.6
+    },
+    {
+     "tag": "r2-cand2",
+     "window": "32k",
+     "pp_tok_s": 690.1,
+     "tg_tok_s": 19.3,
+     "wall_s": 49.8
+    },
+    {
+     "tag": "q3-cand",
+     "window": "32k",
+     "pp_tok_s": 649.5,
+     "tg_tok_s": 17.9,
+     "wall_s": 53.0
+    },
+    {
+     "tag": "q3-cand2",
+     "window": "32k",
+     "pp_tok_s": 690.7,
+     "tg_tok_s": 22.3,
+     "wall_s": 49.2
+    }
+   ],
+   "pp_median": 649.5,
+   "tg_median": 17.9
+  },
+  "baseline": {
+   "runs": [
+    {
+     "tag": "base-q36-32k-1",
+     "window": "32k",
+     "pp_tok_s": 693.6,
+     "tg_tok_s": 21.7,
+     "wall_s": 49.1
+    },
+    {
+     "tag": "base-q36-32k-2",
+     "window": "32k",
+     "pp_tok_s": 688.1,
+     "tg_tok_s": 17.8,
+     "wall_s": 50.3
+    },
+    {
+     "tag": "base-q36-32k-3",
+     "window": "32k",
+     "pp_tok_s": 691.5,
+     "tg_tok_s": 21.2,
+     "wall_s": 49.3
+    },
+    {
+     "tag": "r2-base",
+     "window": "32k",
+     "pp_tok_s": 687.8,
+     "tg_tok_s": 19.8,
+     "wall_s": 49.9
+    },
+    {
+     "tag": "r2-base2",
+     "window": "32k",
+     "pp_tok_s": 689.2,
+     "tg_tok_s": 19.6,
+     "wall_s": 49.8
+    },
+    {
+     "tag": "q3-base",
+     "window": "32k",
+     "pp_tok_s": 651.6,
+     "tg_tok_s": 18.9,
+     "wall_s": 52.6
+    }
+   ],
+   "pp_median": 689.2,
+   "tg_median": 19.8
+  }
+ },
+ "note": "q36 32k: разброс обеих сторон ±5 % (CPU-путь экспертов чувствителен к фоновой нагрузке); в тишине паритет (649,5 vs 651,6)",
+ "q36_decisive": {
+  "note": "3 пары в полной тишине (без фоновых процессов)",
+  "candidate_runs": [
+   694.8,
+   690.6,
+   691.3
+  ],
+  "baseline_runs": [
+   690.0,
+   692.9,
+   694.7
+  ],
+  "candidate_median": 691.3,
+  "baseline_median": 692.9,
+  "delta_pct": -0.23
+ }
+}

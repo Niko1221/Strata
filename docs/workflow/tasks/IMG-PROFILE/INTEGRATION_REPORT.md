@@ -1,0 +1,4 @@
+# INTEGRATION_REPORT IMG-PROFILE
+
+- ветка task/IMG-PROFILE, база 241008ad0; ff-мерж в main.
+- verdict: INTEGRATION_APPROVED.

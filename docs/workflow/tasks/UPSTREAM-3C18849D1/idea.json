@@ -1,0 +1,67 @@
+{
+ "taskId": "UPSTREAM-3C18849D1",
+ "title": "Merge upstream 3c18849d1",
+ "nodes": [
+  {
+   "id": "start",
+   "label": "upstream 3c18849d1 +62",
+   "shape": "start"
+  },
+  {
+   "id": "merge",
+   "label": "merge main 949d82231 в sync/upstream-3c18849d1",
+   "shape": "process"
+  },
+  {
+   "id": "reg",
+   "label": "settings-register: upstream + пересборка",
+   "shape": "process"
+  },
+  {
+   "id": "cand",
+   "label": "кандидат 26dd17143",
+   "shape": "process"
+  },
+  {
+   "id": "build",
+   "label": "сборка q4lite+q36; parity 4/4",
+   "shape": "process"
+  },
+  {
+   "id": "speed",
+   "label": "FAST 32k x3 пары; FULL 160k/200k",
+   "shape": "process"
+  },
+  {
+   "id": "finish",
+   "label": "N-ревью, ff, push",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "start",
+   "to": "merge"
+  },
+  {
+   "from": "merge",
+   "to": "reg"
+  },
+  {
+   "from": "reg",
+   "to": "cand"
+  },
+  {
+   "from": "cand",
+   "to": "build"
+  },
+  {
+   "from": "build",
+   "to": "speed"
+  },
+  {
+   "from": "speed",
+   "to": "finish"
+  }
+ ]
+}

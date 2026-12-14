@@ -1,0 +1,160 @@
+{
+ "taskId": "UPSTREAM-7F7DDA380",
+ "report": "FAST_RUN_REPORT",
+ "profile": "q4lite abiray (ctx 32768, kv fp16, spec 2, prefill 4096) и q36 KAT (super-chunk, kv q4_0); промпт ~26.4k, ген 256",
+ "q4": {
+  "candidate": {
+   "runs": [
+    {
+     "tag": "cand-q4-32k-1",
+     "pp_tok_s": 239.7,
+     "tg_tok_s": 41.7,
+     "wall_s": 130.7,
+     "hits": 0
+    },
+    {
+     "tag": "cand-q4-32k-2",
+     "pp_tok_s": 1146.7,
+     "tg_tok_s": 60.3,
+     "wall_s": 30.3,
+     "hits": 0
+    },
+    {
+     "tag": "cand-q4-32k-3",
+     "pp_tok_s": 1159.7,
+     "tg_tok_s": 61.0,
+     "wall_s": 30.0,
+     "hits": 0
+    }
+   ],
+   "pp_median": 1146.7,
+   "tg_median": 60.3
+  },
+  "baseline": {
+   "runs": [
+    {
+     "tag": "base-q4-32k-1",
+     "pp_tok_s": 1110.6,
+     "tg_tok_s": 58.9,
+     "wall_s": 31.3,
+     "hits": 0
+    },
+    {
+     "tag": "base-q4-32k-2",
+     "pp_tok_s": 1116.2,
+     "tg_tok_s": 63.5,
+     "wall_s": 30.8,
+     "hits": 0
+    },
+    {
+     "tag": "base-q4-32k-3",
+     "pp_tok_s": 1118.2,
+     "tg_tok_s": 67.2,
+     "wall_s": 30.6,
+     "hits": 0
+    }
+   ],
+   "pp_median": 1116.2,
+   "tg_median": 63.5
+  }
+ },
+ "q36": {
+  "candidate": {
+   "runs": [
+    {
+     "tag": "cand-q36-32k-1",
+     "pp_tok_s": 692.0,
+     "tg_tok_s": 23.3,
+     "wall_s": 47.1,
+     "hits": 1
+    },
+    {
+     "tag": "cand-q36-32k-2",
+     "pp_tok_s": 691.4,
+     "tg_tok_s": 22.1,
+     "wall_s": 47.4,
+     "hits": 1
+    },
+    {
+     "tag": "cand-q36-32k-3",
+     "pp_tok_s": 694.6,
+     "tg_tok_s": 22.3,
+     "wall_s": 47.2,
+     "hits": 1
+    }
+   ],
+   "pp_median": 692.0,
+   "tg_median": 22.3
+  },
+  "baseline": {
+   "runs": [
+    {
+     "tag": "base-q36-32k-1",
+     "pp_tok_s": 691.4,
+     "tg_tok_s": 23.3,
+     "wall_s": 47.2,
+     "hits": 1
+    },
+    {
+     "tag": "base-q36-32k-2",
+     "pp_tok_s": 694.3,
+     "tg_tok_s": 23.2,
+     "wall_s": 47.0,
+     "hits": 1
+    },
+    {
+     "tag": "base-q36-32k-3",
+     "pp_tok_s": 689.8,
+     "tg_tok_s": 23.5,
+     "wall_s": 47.2,
+     "hits": 1
+    }
+   ],
+   "pp_median": 691.4,
+   "tg_median": 23.3
+  }
+ },
+ "q36_tg512": {
+  "candidate": {
+   "runs": [
+    {
+     "tag": "cand-q36-tg-1",
+     "pp_tok_s": 691.8,
+     "tg_tok_s": 22.8,
+     "wall_s": 46.9,
+     "hits": 1
+    },
+    {
+     "tag": "cand-q36-tg-2",
+     "pp_tok_s": 690.5,
+     "tg_tok_s": 22.5,
+     "wall_s": 47.1,
+     "hits": 1
+    }
+   ],
+   "pp_median": 691.8,
+   "tg_median": 22.8
+  },
+  "baseline": {
+   "runs": [
+    {
+     "tag": "base-q36-tg-1",
+     "pp_tok_s": 691.5,
+     "tg_tok_s": 23.3,
+     "wall_s": 46.9,
+     "hits": 1
+    },
+    {
+     "tag": "base-q36-tg-2",
+     "pp_tok_s": 691.7,
+     "tg_tok_s": 22.9,
+     "wall_s": 46.9,
+     "hits": 1
+    }
+   ],
+   "pp_median": 691.7,
+   "tg_median": 23.3
+  }
+ },
+ "note": "первый прогон кандидата q4 (239.7 pp) — холодный старт (прогрев 9.4 с), выброс; медианы по повторам"
+}

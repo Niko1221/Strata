@@ -1,0 +1,4 @@
+main: _MSC_VER
+7db/3c: _WIN32
+-#ifdef _MSC_VER
++#ifdef _WIN32

@@ -1,0 +1,11 @@
+{
+ "taskId": "UPSTREAM-7F7DDA380",
+ "verdict": "INTEGRATION_APPROVED",
+ "summary": "Merge 7f7dda380 (+285): 6 конфликтов (cmake/parity union, gemm_w16/moe_fused/register upstream); parity 4/4 зелёные; pp q4 +1,16/+4,48 %, q36 паритет; tg q36 −1,3…−2,2 % warning; needle q36 1/1.",
+ "artifacts": {
+  "metrics": "metrics.template.json",
+  "fast": "FAST_RUN_REPORT.json",
+  "full": "FULL_RUN_REPORT.json",
+  "review": "REVIEW_REPORT.md"
+ }
+}

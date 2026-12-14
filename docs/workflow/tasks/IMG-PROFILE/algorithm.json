@@ -1,0 +1,17 @@
+{
+ "taskId": "IMG-PROFILE",
+ "steps": [
+  {
+   "n": 1,
+   "do": "cfg_for: profiles[name] merged over cfg for strata runner"
+  },
+  {
+   "n": 2,
+   "do": "parse_*: profile validated, frames 2..512"
+  },
+  {
+   "n": 3,
+   "do": "exe --frames clamp 1024; UI select + max 512"
+  }
+ ]
+}

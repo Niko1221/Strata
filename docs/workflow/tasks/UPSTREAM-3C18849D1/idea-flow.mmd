@@ -1,0 +1,15 @@
+flowchart TD
+  start(["upstream 3c18849d1 +62"])
+  merge["merge main 949d82231 в sync/upstream-3c18849d1"]
+  reg["settings-register: upstream + пересборка"]
+  cand["кандидат 26dd17143"]
+  build["сборка q4lite+q36; parity 4/4"]
+  speed["FAST 32k x3 пары; FULL 160k/200k"]
+  finish(["N-ревью, ff, push"])
+
+  start --> merge
+  merge --> reg
+  reg --> cand
+  cand --> build
+  build --> speed
+  speed --> finish

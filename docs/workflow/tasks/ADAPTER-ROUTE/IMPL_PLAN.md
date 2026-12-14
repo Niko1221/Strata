@@ -1,0 +1,14 @@
+# IMPL_PLAN ADAPTER-ROUTE — Stage B
+
+- implementation_algorithm: создать host-only inline `engine/src/qwen35/q36_route_adapter.cuh` в namespace `q36route`; перенести туда `Mode`, разбор `STRATA_Q36_ROUTE_SELECTOR`, `STRATA_Q36_ROUTE_FUSED_MASK`, `STRATA_Q36_ROUTE_TRACE`, fallback policy после готового `bool supported` и `mode_name`. В `q36_engine.cu` подключить header рядом с `q36_fa.cuh`/`q36_fdec_decode.cuh`, заменить enum на alias, mask/selector/trace/fallback/mode-name блоки только approved вызовами adapter.
+- algorithm_spec: algorithm.json
+- algorithm_diagram: algorithm-flow.mmd
+- code_parts: только `engine/src/qwen35/q36_route_adapter.cuh` и `engine/src/qwen35/q36_engine.cu`; CMake и другие production-файлы не меняются.
+- call_order: при конструировании `Engine` вызывается `fused_mask_from_env()`; в `init` `route_env` читается ровно один раз, затем последовательно `requested_mode_from_env(route_env)`, `trace_enabled()`, создание route events, support checks в core для non-default requested mode, `select_mode(requested, use_mmq, supported)`, `i8_few`, logging через `mode_name()`.
+- support_boundary: support checks остаются в core дословно и получают готовый bool; adapter не знает `Model`/`Layer`/`Geometry`/`MMQ`/`fused_q36`/`K`, не использует callback, lambda или template parameter.
+- env_contract: selector env читается в core ровно один раз и передаётся в `requested_mode_from_env(const char* value)`; nullptr/default без warning; fused/int8/grouped по точным строкам; пустая/иная selector строка даёт Default и прежний warning. Mask использует только `strtoull(..., 16)` и прежние условия ошибки; без errno/range/space checks. Trace включает строки с первым символом `1`, включая `10`/`1x`.
+- invariants: defaults, route stats/events, `i8_few`, `route_env` logging, support checks, `Engine::layer`, divergence trace/FNV, ownership, KV/layout, stream/graph lifecycle и launch geometry не меняются.
+- delegation: H выполняет Stage B и workflow artifacts; A проверяет package и запускает build/CTest/runtime parity отдельно; N выполняет независимый read-only review. Commits/tests/build/GPU/push H не выполняет.
+- risks: изменение порядка env-чтения или event creation; случайный вынос support logic; ослабление mask/selector edge semantics; повторное определение header функций. Эти риски закрываются inline definitions, `#pragma once` и точным text-only transform.
+- verification: сравнить `q36_engine.cu` с ожидаемым transform HEAD из ровно шести approved replacements; проверить include один раз, support block и `Engine::layer` без изменений, пять inline функций, отсутствие callback/template/static caches, точные warning strings, selector `getenv` count base=1/core=1/header=0 и SHA workflow artifacts; выполнить `git diff --check`.
+- acceptance: behavior-pure Stage B принимается по static review, build, CTest и runtime exact parity; improvement speed gate не применяется.

@@ -1,0 +1,39 @@
+{
+ "taskId": "IMG-RESBLOCKS",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "PCIe-трафик на каждый шаг",
+   "shape": "start"
+  },
+  {
+   "id": "p",
+   "label": "первые N блоков резидентно",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "PNG бит-в-бит и >=5% на серии",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "opt-in env",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "p"
+  },
+  {
+   "from": "p",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "f"
+  }
+ ]
+}

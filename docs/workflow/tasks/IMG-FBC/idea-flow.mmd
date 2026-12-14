@@ -1,0 +1,15 @@
+flowchart TD
+  start(["8 шагов Turbo; шаг DiT 1.5-2.6 с"])
+  obs["на близких sigma латент меняется слабо"]
+  idea["rel-L1(x_k, x_{k-1}) &lt; tau -&gt; пропустить шаг"]
+  vel["velocity прошлого шага на текущем интервале"]
+  check{"ускорение &gt;=10% и PSNR &gt;= 30 дБ"}
+  finish(["opt-in флаг --fcache tau"])
+  arch(["иначе ARCHIVED"])
+
+  start --> obs
+  obs --> idea
+  idea --> vel
+  vel --> check
+  check -- "да" --> finish
+  check -- "нет" --> arch

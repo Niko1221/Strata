@@ -1,0 +1,11 @@
+flowchart TD
+  start(["Inventory утверждён N"])
+  extract["Перенести 32 строки parity helpers"]
+  include["Подключить header в прежнем namespace"]
+  proof{"Доказать textual/behavior parity"}
+  finish(["Stage A готов к review"])
+
+  start --> extract
+  extract --> include
+  include --> proof
+  proof -- "PASS" --> finish

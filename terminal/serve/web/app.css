@@ -271,6 +271,9 @@ a.st-header__brand:hover { color: var(--st-accent-text); text-decoration: none; 
 .img-results figure{margin:0}
 .img-results img{max-width:100%;border-radius:var(--st-r-lg);display:block}
 .img-results figcaption{font-size:var(--st-fs-sm, 13px);color:var(--st-ink-2, inherit);margin-top:4px}
+.img-help{font-size:var(--st-fs-sm, 13px);color:var(--st-ink-2, inherit)}
+.img-help summary{cursor:pointer;color:var(--st-ink-1, inherit)}
+.img-help ul{margin:8px 0 0 18px;padding:0;display:flex;flex-direction:column;gap:6px}
 
 /* Raster MCP results remain visible outside the collapsed tool details. */
 .tool-image { margin: 16px 0; max-width: 100%; }

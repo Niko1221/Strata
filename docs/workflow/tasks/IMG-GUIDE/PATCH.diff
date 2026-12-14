@@ -1,0 +1,369 @@
+diff --git a/LOCAL.en.md b/LOCAL.en.md
+index 07af6d9c0..76c93a971 100644
+--- a/LOCAL.en.md
++++ b/LOCAL.en.md
+@@ -1,5 +1,8 @@
+ # Local changes of this fork
+ 
++Full setup and run guide: [`docs/FORK-GUIDE.en.md`](docs/FORK-GUIDE.en.md)
++(Russian: [`docs/FORK-GUIDE.ru.md`](docs/FORK-GUIDE.ru.md)).
++
+ Upstream: `https://github.com/Niko1221/Strata` (version 0.2.10, base `ffa80d73`).
+ The fork's branch is `main`. Local commits on top of upstream:
+ 
+diff --git a/LOCAL.ru.md b/LOCAL.ru.md
+index b1f11a0c2..6d27e3b28 100644
+--- a/LOCAL.ru.md
++++ b/LOCAL.ru.md
+@@ -1,5 +1,8 @@
+ # Локальные изменения этого форка
+ 
++Полное руководство по установке и запуску: [`docs/FORK-GUIDE.ru.md`](docs/FORK-GUIDE.ru.md)
++(English: [`docs/FORK-GUIDE.en.md`](docs/FORK-GUIDE.en.md)).
++
+ Upstream: `https://github.com/Niko1221/Strata` (версия 0.2.10, база `ffa80d73`).
+ Ветка форка — `main`. Локальные коммиты поверх апстрима:
+ 
+diff --git a/README.md b/README.md
+index 9c1f57609..99f2eb369 100644
+--- a/README.md
++++ b/README.md
+@@ -5,6 +5,9 @@
+   </picture>
+ </p>
+ 
++> **Настройка форка по шагам:** установка, модели, image-профили и API —
++> [`docs/FORK-GUIDE.ru.md`](docs/FORK-GUIDE.ru.md) (по-английски — [`docs/FORK-GUIDE.en.md`](docs/FORK-GUIDE.en.md)).
++>
+ > **Локальные заметки этого форка:** ветка `q8-kv`, коммиты, сборка с `STRATA_GGML_DIR`,
+ > KV-типы и MTP — [`LOCAL.ru.md`](LOCAL.ru.md). По-английски — [`LOCAL.en.md`](LOCAL.en.md).
+ >
+diff --git a/docs/FORK-GUIDE.en.md b/docs/FORK-GUIDE.en.md
+new file mode 100644
+index 000000000..c19dbb64d
+--- /dev/null
++++ b/docs/FORK-GUIDE.en.md
+@@ -0,0 +1,158 @@
++# Strata-3060Ti fork setup guide
++
++This fork is a working copy of [Strata](https://github.com/Niko1221/Strata) for an 8 GiB VRAM machine
++(RTX 3060 Ti): its own qwen4/q36 engines, its own Qwen-Image-2.1 runner and model profiles. It installs
++and runs on Windows 10/11 x64; below is everything a person needs right after cloning the repository.
++Русская версия: [FORK-GUIDE.ru.md](FORK-GUIDE.ru.md).
++
++## 1. What this fork is
++
++On top of upstream it adds:
++
++- `terminal/fork_setup.py` — the front door: checks the model files, writes the serve config and starts
++  the local engines (Abiray Qwen4 q4_lite and KAT/Qwen3.6 q36).
++- `engine-image/strata-image.exe` — our own Qwen-Image-2.1 runner on CUDA (no ggml, no
++  stable-diffusion.cpp): DiT Q8_0/BF16 with block streaming through slots, TE Qwen3VL 8-bit layer by
++  layer, Wan-layout VAE, FlowMatch dynamic sigmas, CFG, a frame animator.
++- Image profiles (`quality`, `viggle4`/`viggle4_q8`, `chatr_bf16`, opt-in `viggle4_q5`) and the server
++  bridge `terminal/serve/images.py`.
++- q36/q4_lite speed-ups and helper scripts (KV types, prefill, SSD tiers) — see `LOCAL.en.md`.
++
++## 2. Requirements
++
++- Windows 10/11 x64.
++- NVIDIA: a CUDA 13.x driver; builds target sm_86. Building needs MSVC 2022 and CUDA Toolkit 13.3
++  (the fork's bat files use `F:/CUDA/cuda-13.3`, `F:/Program Files/Microsoft Visual Studio/18/...`).
++- Python 3.10+ — `START-HERE.bat` installs 3.12 into the user profile when missing.
++- Memory: 32 GiB RAM and 8 GiB VRAM — the profiles are built for this configuration (DiT/TE streaming).
++  Disk: ~17 GB for the Q8+ image models and ~50 GB for the chat models.
++- AMD/HIP: supported upstream, not tested by this fork.
++
++## 3. Quick start
++
++1. Clone the fork and open the repository root.
++2. Run `START-HERE.bat`. The first run creates `terminal/.venv`, installs `requirements.txt`, finds the
++   local engines/models, writes the serve config into the temp directory and starts the server.
++3. Check without starting: `START-HERE.bat --check` (model and image profile), `--list` — what is installed.
++4. Chat model: `--model abiray` (Qwen4 q4_lite, default) or `--model kat` (KAT q36). Window:
++   `--context 204800` (auto for the machine), port `--port 8080`, expert SSD tier `--ssd`.
++5. Image generation: `--images auto|on|off` (auto enables when the exe and the files are there) and the
++   `--images-profile quality|viggle4|viggle4_q8|chatr_bf16` profile.
++6. Open `http://127.0.0.1:8080` (web UI) — the API is OpenAI-compatible: `http://127.0.0.1:8080/v1`.
++
++## 4. Where the models live
++
++The paths are hard-coded in `terminal/fork_setup.py` (`MODELS`, `QWEN4_TOKENIZER`, `Q36_TOKENIZER`) and in
++`terminal/tools/image/sakura.py` (`MODELS_DIR = D:/Strata/models/webmp3`); the engine executables go
++through `STRATA_FORK_STRATA_EXE`, `STRATA_FORK_Q36_EXE`, `engine-image/strata-image.exe`.
++
++```
++D:/Strata/
++  models/
++    Abiray/Qwen4-35B-A3B-Uncensored-i1-IQ4_XS.gguf        # qwen4exp, q4_lite (31 GB)
++    katcoder/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-IQ4_XS.gguf   # qwen35moe/q36 (~18 GB)
++    webmp3/
++      Sakura-Image-2.1-Turbo-Q8_0-7.07GiB.gguf            # DiT Q8_0
++      Sakura-TextEncoder-Qwen3VL-8B-Uncensored-8bit-8.11GiB.gguf  # TE 8-bit
++      viggle4/qwen_image_2.1_turbo_Q8_0.gguf              # Viggle 4-step DMD Q8_0
++      chatr/qwen-image-2.1-step90000-BF16.gguf            # ChatR base BF16
++      unsloth_vae/qwen_image_2.1_vae_bf16.safetensors     # Wan-layout VAE (Unsloth)
++  packs/qwen4-abiray-iq4/tokenizer, packs/qwen36-iq4xs/tokenizer
++```
++
++To move the models, edit `MODELS_DIR`/the paths in those two files; the file names and sizes must match
++the `FILES` entries in `sakura.py` (which also carry SHA-256), otherwise `--check`/`images_ready` will
++report what is missing.
++
++## 5. Supported types and quants
++
++- Chat: GGUF of the `qwen4exp` architecture (q4_lite engine) and `qwen35moe`/q36 (q36 engine). Quants —
++  whatever the engine accepts (in use: IQ4_XS; KAT/Huihui/Abiray files). Tokenizers live in `packs/`.
++- Image DiT: Qwen-Image-2.1 GGUF — Q4_K_M, Q5_K_M, Q8_0, BF16. Support is broad, but this bench ships
++  and recommends **only Q8_0/BF16**: the lower quants lose quality (Q5/Q8 against a Q4 probe gave
++  PSNR 20.2/19.0 dB, SSIM 0.85/0.83 at the same composition; lower is worse). The `viggle4_q5` profile
++  stays opt-in for users who have the files.
++- Text encoder: Qwen3VL GGUF, 4-bit and 8-bit. The 8-bit one is recommended (8.11 GB, streams layer by
++  layer, 0.635 GB VRAM) and it is the uncensored one.
++- VAE: **Wan-layout** safetensors (`qwen_image_2.1_vae_bf16`, the Unsloth copy). The Comfy-Org file with
++  diffusers names does not fit.
++
++## 6. The models we run
++
++| File | Size | SHA-256 (first 8) | Where from | Uncensored |
++| --- | --- | --- | --- | --- |
++| `Sakura-Image-2.1-Turbo-Q8_0-7.07GiB.gguf` | 7 591 580 704 | `58983d62` | [webmp3/Sakura-Qwen-Image-2.1-Turbo-GGUF](https://huggingface.co/webmp3/Sakura-Qwen-Image-2.1-Turbo-GGUF) and the [Uncensored repo](https://huggingface.co/webmp3/Sakura-Qwen-Image-2.1-Turbo-Uncensored-GGUF) — the same file | the DiT is neutral; the TE makes it uncensored |
++| `Sakura-TextEncoder-…-Uncensored-8bit-8.11GiB.gguf` | 8 709 519 552 | `1522b6e7` | [webmp3/Sakura-Qwen-Image-2.1-Turbo-Uncensored-GGUF](https://huggingface.co/webmp3/Sakura-Qwen-Image-2.1-Turbo-Uncensored-GGUF) | **yes** |
++| `viggle4/qwen_image_2.1_turbo_Q8_0.gguf` | 7 591 582 496 | `1261d1bf` | [Abiray/Qwen-Image-2.1-viggle-4-steps-turbo-GGUF](https://huggingface.co/Abiray/Qwen-Image-2.1-viggle-4-steps-turbo-GGUF) | not stated |
++| `chatr/qwen-image-2.1-step90000-BF16.gguf` | 14 230 297 376 | `027501fd` | [botp/Qwen-Image-2.1-Uncensored-Omni-Quantized](https://huggingface.co/botp/Qwen-Image-2.1-Uncensored-Omni-Quantized) | **yes** (uncensored fine-tune) |
++| `unsloth_vae/qwen_image_2.1_vae_bf16.safetensors` | 675 508 656 | `71879ffd` | Unsloth, Qwen-Image-2.1 (VAE) | not about censorship |
++| `Abiray/Qwen4-35B-A3B-Uncensored-i1-IQ4_XS.gguf` | ~31 GB | — | HF Abiray (Qwen4-35B-A3B Uncensored, i1) | yes (in the name) |
++| `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-IQ4_XS.gguf` | ~18 GB | — | HF, the KAT-Coder provider (i1) | not stated |
++
++See each repository card for the license (Qwen Research License for Qwen-Image-2.1 derivatives; every
++file has its own LICENSE/NOTICE). Full SHA-256 values live in `terminal/tools/image/sakura.py` (`FILES`).
++
++## 7. Image: profiles, numbers, API
++
++Profiles (Q8+/BF16 by default):
++
++| Profile | DiT | TE | Steps | 512² | 768×1152 | VRAM (driver) |
++| --- | --- | --- | --- | --- | --- | --- |
++| `quality` | Sakura Q8 (streamed) | 8-bit | 8 | 8.65 s (hit) / ~11 s (miss) | 23.1 s | 2.3–4.8 GB |
++| `viggle4` = `viggle4_q8` | Viggle Q8 (streamed, 4-step DMD) | 8-bit | 4, dynamic | 8.65 s (hit) / ~11 s (miss) | 12.3–12.4 s | 2.3–2.8 GB |
++| `chatr_bf16` | ChatR BF16 (streamed) | 8-bit | 35, dynamic, CFG 5 | ~4 min (237 s) | — | 3.2–3.9 GB |
++| `viggle4_q5` (opt-in) | Viggle Q5_K_M (resident) | 4-bit | 4 | ~6.7 s | 12.5 s | 6.2–6.9 GB |
++
++API: `POST /v1/images/generations` with `{"prompt": "...", "size": "768x1152"}` (one picture per request,
++`size` up to 2048). On 8 GiB the text engine unloads during generation (`gpu_policy: auto`) and comes
++back on the next chat request.
++
++Animations: `python terminal/tools/image/animate.py --prompt "..." --frames 8 --fps 4 --motion vary
++--profile viggle4 --cond-cache D:/Strata/cache/cond -o out.apng` (`--gif` builds a GIF instead of APNG).
++`--cond-cache` caches the prompt's text embeddings: repeated frames skip the TE (-20% on a series).
++
++## 8. Chat q36/q4
++
++- `--model abiray` — Qwen4 q4_lite: prefill 4096, KV fp16 up to 32k and q4_0 above, reserve 512 MiB,
++  speculation `--spec 2`.
++- `--model kat` — q36: chunk 128, prefill 2048, KV q4_0, `--mtp 0`, `--att-mb 256`, reserve 512 MiB,
++  no CUDA Graph on the wide windows.
++- Windows: with 32 GiB RAM and 8 GiB VRAM the practical q36 limit is 200k (verified); 160k/200k run with
++  `--no-graph` and the SSD tier when RAM is short (`--ssd`).
++- API: OpenAI-compatible (`/v1/chat/completions`), the web UI on the same port.
++
++## 9. Settings
++
++The switch registry is `terminal/data/settings-register.json`, the description is `docs/SETTINGS.md`.
++The fork flags/env used most:
++
++- `STRATA_DIT_SLOTS` (2..8) and `STRATA_DIT_AHEAD` (1..4) — streamed DiT slots/prefetch depth (default
++  6/2; 6 slots: +5.5% at 768×1152).
++- `STRATA_IMAGE_COND_CACHE` — the TE cond cache directory (same as `--cond-cache`).
++- `STRATA_Q36_SUPER_CHUNK`, `STRATA_Q36_NO_MMQ`, `--fa`, `--kv-type`, `--att-mb`, `--vram-reserve-mib` —
++  q36 speed-ups (see `LOCAL.en.md` and `docs/research/`).
++
++## 10. Diagnostics
++
++- Memory: `nvidia-smi --query-gpu=memory.used,memory.total --format=csv` under load (idle PCIe/clocks are
++  low — not a defect).
++- "Does not fit" on 8 GiB: run `--check`, confirm streaming (the profile picks streamed for Q8), close
++  other processes; for chat — `--mtp 0`, `STRATA_MMQ_KQ=0`, `--vram-reserve-mib 512`.
++- The first image run is slow: it reads 17 GB of weights from the SSD; `strata-image --warm` (or a server
++  start with `--images on`) warms the page cache (~27 s once).
++- A repeated prompt is slow: enable `--cond-cache` (0.3 MB per prompt).
++- Building the image runner: `glm/scripts/build_strata_image_2026-12-11.bat` (nvcc, CUDA 13.3, sm_86);
++  the main engine: `terminal/build-strata.bat`.
++
++## 11. Appendix: smoke checks
++
++```
++START-HERE.bat --check            # the model and the image profile are ready
++START-HERE.bat --list             # what is installed and where
++strata-image --warm --te ... --dit ... --vae ...        # warm-up (rc=0, WARM OK)
++strata-image ... --cond-cache DIR -o a.png              # the first run writes the cache, a repeat reads it
++```
++
++Expected Q8+TE8 numbers on this machine: 512² 8.65 s (hit) / ~11 s (miss), 768×1152 12.3–12.4 s
++(Viggle) and 23.1 s (Sakura, 8 steps), 1024² 27.9 s; ChatR 512² ~4 min. Measured on an RTX 3060 Ti
++8 GiB, 32 GiB RAM, Windows 11 22631, CUDA 13.3.
+diff --git a/docs/FORK-GUIDE.ru.md b/docs/FORK-GUIDE.ru.md
+new file mode 100644
+index 000000000..ec690a242
+--- /dev/null
++++ b/docs/FORK-GUIDE.ru.md
+@@ -0,0 +1,159 @@
++# Руководство по настройке форка Strata-3060Ti
++
++Этот форк — рабочая копия [Strata](https://github.com/Niko1221/Strata) для машины с 8 ГиБ VRAM
++(RTX 3060 Ti): свои движки qwen4/q36, свой image-раннер Qwen-Image-2.1 и профили моделей. Ставится и
++запускается на Windows 10/11 x64; ниже — всё, что нужно человеку, который только что склонировал
++репозиторий. English version: [FORK-GUIDE.en.md](FORK-GUIDE.en.md).
++
++## 1. Что такое этот форк
++
++Форк добавляет к upstream:
++
++- `terminal/fork_setup.py` — «передняя дверь»: проверяет файлы моделей, пишет конфиг serve и запускает
++  локальные движки (Abiray Qwen4 q4_lite и KAT/Qwen3.6 q36).
++- `engine-image/strata-image.exe` — собственный image-раннер Qwen-Image-2.1 на CUDA (без ggml и
++  stable-diffusion.cpp): DiT Q8_0/BF16 со стримингом блоков через слоты, TE Qwen3VL 8-bit по слоям,
++  VAE Wan-layout, FlowMatch dynamic sigmas, CFG, аниматор кадров.
++- Профили image (`quality`, `viggle4`/`viggle4_q8`, `chatr_bf16`, opt-in `viggle4_q5`) и серверный
++  мост `terminal/serve/images.py`.
++- Ускорения q36/q4_lite и служебные скрипты (KV-типы, prefill, SSD-тиры) — см. `LOCAL.ru.md`.
++
++## 2. Требования
++
++- Windows 10/11 x64.
++- NVIDIA: драйвер с CUDA 13.x; сборка под sm_86. Для сборки — MSVC 2022 и CUDA Toolkit 13.3
++  (пути в bat-файлах форка: `F:/CUDA/cuda-13.3`, `F:/Program Files/Microsoft Visual Studio/18/...`).
++- Python 3.10+ — `START-HERE.bat` сам поставит 3.12 в профиль пользователя, если его нет.
++- Память: 32 ГиБ RAM и 8 ГиБ VRAM — профили рассчитаны на эту конфигурацию (стриминг DiT/TE).
++  Диск: ~17 ГБ на image-модели Q8+ и ~50 ГБ на чат-модели.
++- AMD/HIP: upstream поддерживает, этот форк на AMD не проверялся.
++
++## 3. Быстрый старт
++
++1. Склонируйте форк и откройте корень репозитория.
++2. Запустите `START-HERE.bat`. Первый запуск создаёт `terminal/.venv`, ставит `requirements.txt`,
++   находит локальные движки/модели, пишет конфиг serve во временный каталог и стартует сервер.
++3. Проверка без запуска: `START-HERE.bat --check` (модель и image-профиль), `--list` — что установлено.
++4. Выбор чат-модели: `--model abiray` (Qwen4 q4_lite, по умолчанию) или `--model kat` (KAT q36).
++   Окно: `--context 204800` (авто по машине), порт `--port 8080`, SSD-тир экспертов `--ssd`.
++5. Image-генерация: `--images auto|on|off` (auto включает, когда exe и файлы на месте) и профиль
++   `--images-profile quality|viggle4|viggle4_q8|chatr_bf16`.
++6. Откройте `http://127.0.0.1:8080` (веб-морда) — API OpenAI-совместимый: `http://127.0.0.1:8080/v1`.
++
++## 4. Где лежат модели
++
++Пути жёстко прописаны в `terminal/fork_setup.py` (константы `MODELS`, `QWEN4_TOKENIZER`,
++`Q36_TOKENIZER`) и в `terminal/tools/image/sakura.py` (`MODELS_DIR = D:/Strata/models/webmp3`);
++исполняемые файлы движков — через `STRATA_FORK_STRATA_EXE`, `STRATA_FORK_Q36_EXE`,
++`engine-image/strata-image.exe`.
++
++```
++D:/Strata/
++  models/
++    Abiray/Qwen4-35B-A3B-Uncensored-i1-IQ4_XS.gguf        # qwen4exp, q4_lite (31 ГБ)
++    katcoder/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-IQ4_XS.gguf   # qwen35moe/q36 (~18 ГБ)
++    webmp3/
++      Sakura-Image-2.1-Turbo-Q8_0-7.07GiB.gguf            # DiT Q8_0
++      Sakura-TextEncoder-Qwen3VL-8B-Uncensored-8bit-8.11GiB.gguf  # TE 8-bit
++      viggle4/qwen_image_2.1_turbo_Q8_0.gguf              # Viggle 4-step DMD Q8_0
++      chatr/qwen-image-2.1-step90000-BF16.gguf            # ChatR base BF16
++      unsloth_vae/qwen_image_2.1_vae_bf16.safetensors     # VAE Wan-layout (Unsloth)
++  packs/qwen4-abiray-iq4/tokenizer, packs/qwen36-iq4xs/tokenizer
++```
++
++Чтобы перенести модели — поправьте `MODELS_DIR`/пути в этих двух файлах; имя и размер файлов должны
++совпадать с записями `FILES` в `sakura.py` (там же SHA-256), иначе `--check`/`images_ready` скажут, чего
++не хватает.
++
++## 5. Поддерживаемые типы и кванты
++
++- Чат: GGUF архитектур `qwen4exp` (движок q4_lite) и `qwen35moe`/q36 (движок q36). Кванты — любые,
++  которые принимает движок (в работе: IQ4_XS; файлы KAT/Huihui/Abiray). Токенизаторы — в `packs/`.
++- Image DiT: GGUF Qwen-Image-2.1 — Q4_K_M, Q5_K_M, Q8_0, BF16. Поддержка широкая, но на этом стенде
++  **поставляются и рекомендуются только Q8_0/BF16**: низшие кванты заметно теряют качество
++  (Q5/Q8 против Q4-пробы — PSNR 20.2/19.0 дБ, SSIM 0.85/0.83 при визуально той же композиции;
++  ниже — хуже). Профиль `viggle4_q5` оставлен opt-in для тех, у кого файлы есть.
++- Text encoder: Qwen3VL GGUF, 4-bit и 8-bit. Рекомендуется 8-bit (8.11 ГБ, стримится по слоям,
++  0.635 ГБ VRAM) — он же uncensored.
++- VAE: safetensors **Wan-layout** (`qwen_image_2.1_vae_bf16`, копия Unsloth). Файл Comfy-Org с
++  diffusers-именами не подходит.
++
++## 6. Модели, на которых мы работаем
++
++| Файл | Размер | SHA-256 (первые 8) | Где взять | Uncensored |
++| --- | --- | --- | --- | --- |
++| `Sakura-Image-2.1-Turbo-Q8_0-7.07GiB.gguf` | 7 591 580 704 | `58983d62` | [webmp3/Sakura-Qwen-Image-2.1-Turbo-GGUF](https://huggingface.co/webmp3/Sakura-Qwen-Image-2.1-Turbo-GGUF) и [Uncensored-репо](https://huggingface.co/webmp3/Sakura-Qwen-Image-2.1-Turbo-Uncensored-GGUF) — один и тот же файл | DiT нейтрален; uncensored даёт TE |
++| `Sakura-TextEncoder-…-Uncensored-8bit-8.11GiB.gguf` | 8 709 519 552 | `1522b6e7` | [webmp3/Sakura-Qwen-Image-2.1-Turbo-Uncensored-GGUF](https://huggingface.co/webmp3/Sakura-Qwen-Image-2.1-Turbo-Uncensored-GGUF) | **да** |
++| `viggle4/qwen_image_2.1_turbo_Q8_0.gguf` | 7 591 582 496 | `1261d1bf` | [Abiray/Qwen-Image-2.1-viggle-4-steps-turbo-GGUF](https://huggingface.co/Abiray/Qwen-Image-2.1-viggle-4-steps-turbo-GGUF) | не заявлен |
++| `chatr/qwen-image-2.1-step90000-BF16.gguf` | 14 230 297 376 | `027501fd` | [botp/Qwen-Image-2.1-Uncensored-Omni-Quantized](https://huggingface.co/botp/Qwen-Image-2.1-Uncensored-Omni-Quantized) | **да** (uncensored-файнтюн) |
++| `unsloth_vae/qwen_image_2.1_vae_bf16.safetensors` | 675 508 656 | `71879ffd` | Unsloth, Qwen-Image-2.1 (VAE) | к цензуре не относится |
++| `Abiray/Qwen4-35B-A3B-Uncensored-i1-IQ4_XS.gguf` | ~31 ГБ | — | HF Abiray (Qwen4-35B-A3B Uncensored, i1) | да (в имени) |
++| `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-IQ4_XS.gguf` | ~18 ГБ | — | HF провайдера KAT-Coder (i1) | нет пометки |
++
++Лицензии смотрите в карточках репозиториев (Qwen Research License у Qwen-Image-2.1-производных; у
++каждого файла — свой LICENSE/NOTICE). SHA-256 целиком — в `terminal/tools/image/sakura.py` (`FILES`).
++
++## 7. Image: профили, цифры, API
++
++Профили (по умолчанию — Q8+/BF16):
++
++| Профиль | DiT | TE | Шаги | 512² | 768×1152 | VRAM (driver) |
++| --- | --- | --- | --- | --- | --- | --- |
++| `quality` | Sakura Q8 (streamed) | 8-bit | 8 | 8.65 с (hit) / ~11 с (miss) | 23.1 с | 2.3–4.8 ГБ |
++| `viggle4` = `viggle4_q8` | Viggle Q8 (streamed, 4 шага DMD) | 8-bit | 4, dynamic | 8.65 с (hit) / ~11 с (miss) | 12.3–12.4 с | 2.3–2.8 ГБ |
++| `chatr_bf16` | ChatR BF16 (streamed) | 8-bit | 35, dynamic, CFG 5 | ~4 мин (237 с) | — | 3.2–3.9 ГБ |
++| `viggle4_q5` (opt-in) | Viggle Q5_K_M (resident) | 4-bit | 4 | ~6.7 с | 12.5 с | 6.2–6.9 ГБ |
++
++API: `POST /v1/images/generations` с телом `{"prompt": "...", "size": "768x1152"}` (одна картинка на
++запрос, `size` до 2048). Текстовый движок на 8 ГиБ выгружается на время генерации (`gpu_policy: auto`)
++и возвращается на следующем чат-запросе.
++
++Анимации: `python terminal/tools/image/animate.py --prompt "..." --frames 8 --fps 4 --motion vary
++--profile viggle4 --cond-cache D:/Strata/cache/cond -o out.apng` (`--gif` — вместо APNG собрать GIF).
++`--cond-cache` кэширует текстовые эмбеддинги промпта: повторные кадры не кодируют TE (−20 % на серии).
++
++## 8. Чат q36/q4
++
++- `--model abiray` — Qwen4 q4_lite: prefill 4096, KV fp16 до 32k и q4_0 выше, reserve 512 МиБ,
++  MTP/спекуляция `--spec 2`.
++- `--model kat` — q36: chunk 128, prefill 2048, KV q4_0, `--mtp 0`, `--att-mb 256`, reserve 512 МиБ,
++  без CUDA Graph на больших окнах.
++- Окна: на 32 ГиБ RAM и 8 ГиБ VRAM практический предел q36 — 200k (проверено); 160k/200k идут с
++  `--no-graph` и SSD-тиром при нехватке RAM (`--ssd`).
++- API: OpenAI-совместимый (`/v1/chat/completions`), веб-морда на том же порту.
++
++## 9. Настройки
++
++Реестр переключателей — `terminal/data/settings-register.json`, описание — `docs/SETTINGS.md`.
++Часто нужные env/флаги форка:
++
++- `STRATA_DIT_SLOTS` (2..8) и `STRATA_DIT_AHEAD` (1..4) — слоты/глубина префетча streamed DiT
++  (по умолчанию 6/2; 6 слотов: +5.5 % на 768×1152).
++- `STRATA_IMAGE_COND_CACHE` — каталог кэша cond-строк TE (то же, что `--cond-cache`).
++- `STRATA_Q36_SUPER_CHUNK`, `STRATA_Q36_NO_MMQ`, `--fa`, `--kv-type`, `--att-mb`, `--vram-reserve-mib` —
++  ускорения q36 (см. `LOCAL.ru.md` и `docs/research/`).
++
++## 10. Диагностика
++
++- Память: `nvidia-smi --query-gpu=memory.used,memory.total --format=csv` под нагрузкой (в простое
++  PCIe/частоты занижены — это не дефект).
++- «Не влезает» на 8 ГиБ: проверьте `--check`, включён ли стриминг (profile сам выбирает streamed для Q8),
++  закройте лишние процессы; для чата — `--mtp 0`, `STRATA_MMQ_KQ=0`, `--vram-reserve-mib 512`.
++- Первый image-прогон медленный: чтение 17 ГБ весов с SSD; `strata-image --warm` (или старт сервера с
++  `--images on`) прогревает page cache (~27 с один раз).
++- Медленный повтор того же промпта: включите `--cond-cache` (кэш 0.3 МБ на промпт).
++- Сборка image-раннера: `glm/scripts/build_strata_image_2026-12-11.bat` (nvcc, CUDA 13.3, sm_86);
++  основного движка — `terminal/build-strata.bat`.
++
++## 11. Приложение: смоук-проверки
++
++```
++START-HERE.bat --check            # модель и image-профиль готовы
++START-HERE.bat --list             # что установлено и где
++strata-image --warm --te ... --dit ... --vae ...        # прогрев (rc=0, WARM OK)
++strata-image ... --cond-cache DIR -o a.png              # первый прогон пишет кэш, повтор читает
++```
++
++Ожидаемые цифры Q8+TE8 на этой машине: 512² 8.65 с (hit) / ~11 с (miss), 768×1152 12.3–12.4 с
++(Viggle) и 23.1 с (Sakura, 8 шагов), 1024² 27.9 с; ChatR 512² ~4 мин. Проверялось на RTX 3060 Ti
++8 ГиБ, 32 ГиБ RAM, Windows 11 22631, CUDA 13.3.

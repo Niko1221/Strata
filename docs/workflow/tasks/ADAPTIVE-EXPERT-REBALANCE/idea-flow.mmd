@@ -1,0 +1,24 @@
+flowchart TD
+  start(["Старт"])
+  collect["Сбор L/U и scores на safe boundary"]
+  valid{"Stats валидны и не graph/warming/fixed?"}
+  fallback["Fixed every32/max8"]
+  policy["Выбор cadence/cap по bounded table"]
+  budget{"H2D budget и bounds соблюдены?"}
+  shadow{"Shadow mode без применения?"}
+  apply["Применение rebalance на safe boundary"]
+  measure["Метрики hit/miss/swaps/H2D/pp/tg"]
+  finish(["Завершение"])
+
+  start --> collect
+  collect --> valid
+  valid -- "нет" --> fallback
+  valid -- "да" --> policy
+  policy --> budget
+  budget -- "нет" --> fallback
+  budget -- "да" --> shadow
+  shadow -- "да" --> measure
+  shadow -- "нет" --> apply
+  apply --> measure
+  fallback --> measure
+  measure --> finish

@@ -1,0 +1,75 @@
+{
+ "taskId": "UPSTREAM-7F7DDA380",
+ "metrics": {
+  "32k": {
+   "profile": "q4lite abiray / q36 KAT; промпт ~26.4k, ген 256 (q36 доп. gen 512)",
+   "baseline": {
+    "window": "32k",
+    "pp_tok_s": 1116.2,
+    "tg_tok_s": 63.5,
+    "wall_s": 30.8,
+    "profile": "q4lite abiray / q36 KAT; промпт ~26.4k, ген 256 (q36 доп. gen 512)"
+   },
+   "runs": [
+    {
+     "window": "32k",
+     "pp_tok_s": 239.7,
+     "tg_tok_s": 41.7,
+     "wall_s": 130.7,
+     "note": "холодный старт: прогрев 9.4 с, выброс 239.7 pp"
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 1146.7,
+     "tg_tok_s": 60.3,
+     "wall_s": 30.3
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 1159.7,
+     "tg_tok_s": 61.0,
+     "wall_s": 30.0
+    }
+   ],
+   "decision": "flag"
+  },
+  "160k": {
+   "profile": "q4lite kv q4_0 prefill 4096; q36 kv q4_0 no-graph",
+   "baseline": {
+    "window": "160k",
+    "pp_tok_s": 1267.9,
+    "tg_tok_s": 68.3,
+    "wall_s": 122.5,
+    "profile": "q4lite kv q4_0 prefill 4096; q36 kv q4_0 no-graph"
+   },
+   "runs": [
+    {
+     "window": "160k",
+     "pp_tok_s": 1282.6,
+     "tg_tok_s": 67.8,
+     "wall_s": 121.2
+    }
+   ],
+   "decision": "progress"
+  },
+  "200k": {
+   "profile": "q4lite kv q4_0 prefill 4096; q36 kv q4_0 no-graph",
+   "baseline": {
+    "window": "200k",
+    "pp_tok_s": 1236.2,
+    "tg_tok_s": 56.4,
+    "wall_s": 156.0,
+    "profile": "q4lite kv q4_0 prefill 4096; q36 kv q4_0 no-graph"
+   },
+   "runs": [
+    {
+     "window": "200k",
+     "pp_tok_s": 1291.6,
+     "tg_tok_s": 56.4,
+     "wall_s": 149.5
+    }
+   ],
+   "decision": "progress"
+  }
+ }
+}

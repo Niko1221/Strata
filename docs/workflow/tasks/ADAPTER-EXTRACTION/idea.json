@@ -1,0 +1,17 @@
+{
+  "taskId": "ADAPTER-EXTRACTION",
+  "title": "Stage A: parity helpers в отдельный header",
+  "nodes": [
+    {"id": "start", "label": "Inventory утверждён N", "shape": "start"},
+    {"id": "extract", "label": "Перенести 32 строки parity helpers", "shape": "process"},
+    {"id": "include", "label": "Подключить header в прежнем namespace", "shape": "process"},
+    {"id": "proof", "label": "Доказать textual/behavior parity", "shape": "decision"},
+    {"id": "finish", "label": "Stage A готов к review", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "extract"},
+    {"from": "extract", "to": "include"},
+    {"from": "include", "to": "proof"},
+    {"from": "proof", "to": "finish", "label": "PASS"}
+  ]
+}

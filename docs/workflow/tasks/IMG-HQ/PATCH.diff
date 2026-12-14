@@ -1,0 +1,95 @@
+diff --git a/docs/IMAGES.md b/docs/IMAGES.md
+index 7cbf45e36..c59615eaf 100644
+--- a/docs/IMAGES.md
++++ b/docs/IMAGES.md
+@@ -121,10 +121,14 @@ and the three files are in `D:/Strata/models/webmp3/`), then the usual
+ the job (`gpu_policy: auto` -> unload on 8 GiB) and comes back on the next chat request. The model is under the
+ Qwen Research License (non-commercial).
+ 
+-Two profiles: `quality` (Sakura Q8, 8 steps, streamed — the default) and `viggle4` (Viggle
+-Qwen-Image-2.1-viggle-turbo, 4-step DMD, Q4 resident, dynamic-shift sigmas; 512² 6.2 s vs 16.6 s, 768×1152 11.8 s
+-vs 22.0 s; details differ — PSNR 4 vs 8 step 19 dB, judge the look yourself), and `chatr_bf16` (ChatR base BF16
+-14.2 GB, streamed, 35 steps, CFG 5 — 512² in ~3.7 min at driver 3.9 GB; the slow maximum-quality mode).
++Profiles: `quality` (Sakura Q8, 8 steps, streamed — the default), `viggle4_q5` (Viggle
++Qwen-Image-2.1-viggle-turbo, 4-step DMD, Q5_K_M resident + the 4-bit TE — the fast mode; 512² 6.7 s,
++768×1152 12.5 s, driver 6.9 GB; `viggle4` is an alias), `viggle4_q8` (the same 4-step model at Q8_0 streamed
+++ the 8-bit TE — the maximum-quality fast mode; 512² 30.2 s cold and 768×1152 14.5 s warm, driver 2.8 GB) and
++`chatr_bf16` (ChatR base BF16 14.2 GB, streamed, 35 steps, CFG 5 — 512² in ~3.7 min at driver 3.9 GB; the slow
++maximum-quality mode). Q4 was a test probe and is no longer shipped: Q5/Q8 against it give PSNR 20.2/19.0 dB
++and SSIM 0.85/0.83 at 512² — composition and details match, the per-pixel gap is edge micro-drift of a 4-step
++DMD model; judge the look yourself.
+ 
+ ## Animations (frame-level, no video model)
+ 
+diff --git a/terminal/fork_setup.py b/terminal/fork_setup.py
+index 905f52492..d78de46d0 100644
+--- a/terminal/fork_setup.py
++++ b/terminal/fork_setup.py
+@@ -146,8 +146,8 @@ def show_list() -> int:
+ 
+ def images_ready(profile: str = "quality") -> tuple[bool, list[str]]:
+     missing = [] if IMAGE_EXE.exists() else [str(IMAGE_EXE)]
+-    dit = sakura.PROFILES[profile][0]
+-    for name in (dit, "TE4", "vae"):
++    dit, te = sakura.PROFILES[profile][0], sakura.PROFILES[profile][5]
++    for name in (dit, te, "vae"):
+         p = sakura.path(sakura.MODELS_DIR, name)
+         if not p.exists() or p.stat().st_size != sakura.FILES[name][1]:
+             missing.append(str(p))
+@@ -198,7 +198,7 @@ def main() -> int:
+     ap.add_argument("--check", action="store_true")
+     ap.add_argument("--ssd", action="store_true", help="experts stream from the SSD (--ssd-experts) instead of staying in RAM")
+     ap.add_argument("--images-profile", choices=sorted(sakura.PROFILES), default="quality",
+-                    help="image profile: quality (Sakura Q8 8-step streamed) or viggle4 (4-step DMD, Q4 resident)")
++                    help="image profile: quality (Sakura Q8 8-step streamed), viggle4_q5 (Q5 resident), viggle4_q8 (Q8 streamed) or chatr_bf16")
+     ap.add_argument("--images", choices=["auto", "on", "off"], default="auto",
+                     help="image generation through strata-image (auto: on when the program and the model files are there)")
+     a = ap.parse_args()
+diff --git a/terminal/tools/image/sakura.py b/terminal/tools/image/sakura.py
+index d544d1e2d..f079c35e1 100644
+--- a/terminal/tools/image/sakura.py
++++ b/terminal/tools/image/sakura.py
+@@ -34,19 +34,23 @@ FILES = {
+     # the Wan-layout VAE our wan_vae reads (Unsloth's copy; the Comfy-Org file is diffusers-named)
+     "vae": ("unsloth_vae/qwen_image_2.1_vae_bf16.safetensors", 675_508_656,
+             "71879ffd5321e6d10c3c87513e2b474b1252efa7f3dec2969214a9bf06a6dd5c"),
+-    # Viggle/Qwen-Image-2.1-viggle-turbo, 4-step DMD (Abiray's Q4 GGUF): 4 passes instead of 8
+-    "VIGGLE4": ("viggle4/qwen_image_2.1_turbo_Q4_K_M.gguf", 4_189_346_592,
+-                "b44de26eb38b5a62d8efc0f97e842a17c00c0cd70552e1b22ca110beb89d2196"),
++    # Viggle/Qwen-Image-2.1-viggle-turbo, 4-step DMD (Abiray GGUFs): 4 passes instead of 8; Q4 was a test probe
++    "VIGGLE4_Q5": ("viggle4/qwen_image_2.1_turbo_Q5_K_M.gguf", 5_007_399_712,
++                  "92521fe8d6e25cd8e23dae57f077cac29d07d23ee128c50e79d9b1e60343888a"),
++    "VIGGLE4_Q8": ("viggle4/qwen_image_2.1_turbo_Q8_0.gguf", 7_591_582_496,
++                  "1261d1bf9bc52e1c3f6c9b4bf6f673f4cb43fdefc1259d2b6c2b51394c593572"),
+     # ChatR Qwen-Image-2.1 Uncensored, base at step 90000: 14.23 GB BF16, 35 steps, CFG 5.0
+     "CHATR_BF16": ("chatr/qwen-image-2.1-step90000-BF16.gguf", 14_230_297_376,
+                    "027501fd6abb571a2415e9728c128e96acdf3271222ea4fbf69f9efad4f136d3"),
+ }
+ 
+-# profile -> (DiT file key, dit-mode, max_side, steps, sigmas)
++# profile -> (DiT file key, dit-mode, max_side, steps, sigmas, encoder)
+ PROFILES = {
+-    "quality": ("Q8_0", "streamed", 2048, 8, None),      # Sakura Turbo 8-step, Q8 streamed
+-    "viggle4": ("VIGGLE4", "resident", 1152, 4, "dynamic"),  # Viggle 4-step DMD, Q4 resident
+-    "chatr_bf16": ("CHATR_BF16", "streamed", 1152, 35, "dynamic"),  # ChatR base BF16, CFG 5.0
++    "quality": ("Q8_0", "streamed", 2048, 8, None, "TE4"),        # Sakura Turbo 8-step
++    "viggle4": ("VIGGLE4_Q5", "resident", 1152, 4, "dynamic", "TE4"),   # alias of viggle4_q5
++    "viggle4_q5": ("VIGGLE4_Q5", "resident", 1152, 4, "dynamic", "TE4"),   # working: fast resident
++    "viggle4_q8": ("VIGGLE4_Q8", "streamed", 2048, 4, "dynamic", "TE8"),   # working: near-lossless
++    "chatr_bf16": ("CHATR_BF16", "streamed", 1152, 35, "dynamic", "TE4"),  # ChatR base BF16, CFG 5.0
+ }
+ 
+ 
+@@ -55,9 +59,10 @@ def path(models_dir: str | Path, name: str) -> Path:
+ 
+ 
+ def section(models_dir: str | Path = MODELS_DIR, exe: str | Path = "", profile: str = "quality",
+-            te: str = "TE4", backend: str = "cuda") -> dict:
++            te: str | None = None, backend: str = "cuda") -> dict:
+     """The run config's "images" section for serve/images.py's strata runner."""
+-    dit_key, dit_mode, max_side, steps, sigmas = PROFILES[profile]
++    dit_key, dit_mode, max_side, steps, sigmas, prof_te = PROFILES[profile]
++    te = te or prof_te
+     cfg_scale = 5.0 if profile == "chatr_bf16" else 1.0
+     cfg = {"runner": "strata", "model_name": MODEL_NAME + ("-viggle4" if profile == "viggle4" else ""),
+            "exe": str(exe), "backend": backend, "profile": profile, "quant": dit_key,

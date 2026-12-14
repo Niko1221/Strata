@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Старт: KV-формат авто по ctx (q4_0 на больших)"])
+  impl["H: реализация отдельным файлом/адаптером"]
+  fast["FAST 32k x3 на сборке нового ядра"]
+  full["FULL 160k/200k при необходимости"]
+  review{"N-ревью, C1-C10"}
+  finish(["Приёмка: tg 32k +2%; quality не хуже"])
+
+  start --> impl
+  impl --> fast
+  fast --> full
+  full --> review
+  review --> finish

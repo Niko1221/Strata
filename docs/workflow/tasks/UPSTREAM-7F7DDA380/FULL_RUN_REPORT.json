@@ -1,0 +1,74 @@
+{
+ "taskId": "UPSTREAM-7F7DDA380",
+ "report": "FULL_RUN_REPORT",
+ "160k": {
+  "q4": {
+   "baseline": {
+    "tag": "base-q4-160k",
+    "pp_tok_s": 1267.9,
+    "tg_tok_s": 68.3,
+    "wall_s": 122.5,
+    "hits": 0
+   },
+   "candidate": {
+    "tag": "cand-q4-160k",
+    "pp_tok_s": 1282.6,
+    "tg_tok_s": 67.8,
+    "wall_s": 121.2,
+    "hits": 0
+   }
+  },
+  "q36": {
+   "baseline": {
+    "tag": "base-q36-160k",
+    "pp_tok_s": 396.2,
+    "tg_tok_s": 15.3,
+    "wall_s": 385.9,
+    "hits": 1
+   },
+   "candidate": {
+    "tag": "cand-q36-160k",
+    "pp_tok_s": 396.7,
+    "tg_tok_s": 15.1,
+    "wall_s": 385.5,
+    "hits": 1
+   }
+  }
+ },
+ "200k": {
+  "q4": {
+   "baseline": {
+    "tag": "base-q4-200k",
+    "pp_tok_s": 1236.2,
+    "tg_tok_s": 56.4,
+    "wall_s": 156.0,
+    "hits": 0
+   },
+   "candidate": {
+    "tag": "cand-q4-200k",
+    "pp_tok_s": 1291.6,
+    "tg_tok_s": 56.4,
+    "wall_s": 149.5,
+    "hits": 0
+   }
+  },
+  "q36": {
+   "baseline": {
+    "tag": "base-q36-200k",
+    "pp_tok_s": 331.9,
+    "tg_tok_s": 13.8,
+    "wall_s": 571.4,
+    "hits": 1
+   },
+   "candidate": {
+    "tag": "cand-q36-200k",
+    "pp_tok_s": 332.1,
+    "tg_tok_s": 13.5,
+    "wall_s": 571.1,
+    "hits": 1
+   }
+  }
+ },
+ "profile": "q4lite kv fp16(32k)/q4_0(160k/200k), prefill 4096; q36 kv q4_0, super-chunk, no-graph на длинных",
+ "note": "needle: q36 160k/200k hit у обеих сторон; q4 hits 0 у обеих (не регресс — обе стороны равны)"
+}

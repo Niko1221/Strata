@@ -1,0 +1,21 @@
+{
+  "taskId": "IMG-CHATR",
+  "title": "ChatR BF16 на 8 ГиБ через стриминг + CFG",
+  "nodes": [
+    {"id": "start", "label": "BF16 14.23 ГБ > 8 ГиБ; base 35 шагов, CFG 5", "shape": "start"},
+    {"id": "stream", "label": "слоты блоков из RAM/SSD (DIT-STREAM)", "shape": "process"},
+    {"id": "cfg", "label": "два прохода: uncond и cond, два prefix-кэша", "shape": "process"},
+    {"id": "comb", "label": "vel = uncond + 5*(cond-uncond)", "shape": "process"},
+    {"id": "gate", "label": "PASS на 8 ГиБ; время/VRAM измерены", "shape": "decision"},
+    {"id": "finish", "label": "профиль chatr_bf16 (опция)", "shape": "end"},
+    {"id": "arch", "label": "иначе ARCHIVED", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "stream"},
+    {"from": "stream", "to": "cfg"},
+    {"from": "cfg", "to": "comb"},
+    {"from": "comb", "to": "gate"},
+    {"from": "gate", "to": "finish", "label": "да"},
+    {"from": "gate", "to": "arch", "label": "нет"}
+  ]
+}

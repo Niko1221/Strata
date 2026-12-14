@@ -1,0 +1,58 @@
+{
+ "taskId": "K1b-prefill-delta",
+ "title": "prefill дельты тура и restore чекпойнта",
+ "nodes": [
+  {
+   "id": "start",
+   "label": "Старт: prefill дельты тура и restore чекпойнта",
+   "shape": "start"
+  },
+  {
+   "id": "impl",
+   "label": "H: реализация",
+   "shape": "process"
+  },
+  {
+   "id": "fast",
+   "label": "FAST 32k x3",
+   "shape": "process"
+  },
+  {
+   "id": "full",
+   "label": "FULL 160k/200k",
+   "shape": "process"
+  },
+  {
+   "id": "review",
+   "label": "N-ревью",
+   "shape": "decision"
+  },
+  {
+   "id": "finish",
+   "label": "Приёмка: тур 1-4 <= 10 с (сейчас 11-17); ответы побайтово равны",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "start",
+   "to": "impl"
+  },
+  {
+   "from": "impl",
+   "to": "fast"
+  },
+  {
+   "from": "fast",
+   "to": "full"
+  },
+  {
+   "from": "full",
+   "to": "review"
+  },
+  {
+   "from": "review",
+   "to": "finish"
+  }
+ ]
+}

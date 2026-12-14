@@ -1,0 +1,117 @@
+{
+ "taskId": "UPSTREAM-7DB50583B",
+ "report": "FAST_RUN_REPORT",
+ "profile": "q4lite abiray / q36 KAT, ctx 32768, промпт ~31.5k, ген 256; пары в тишине",
+ "q4": {
+  "candidate": {
+   "tag": "cand-q4-32k",
+   "runs": [
+    {
+     "window": "32k",
+     "pp_tok_s": 1206.7,
+     "tg_tok_s": 69.2,
+     "wall_s": 29.3
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 1173.9,
+     "tg_tok_s": 61.5,
+     "wall_s": 29.5
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 1196.4,
+     "tg_tok_s": 70.5,
+     "wall_s": 29.0
+    }
+   ],
+   "pp_median": 1196.4,
+   "tg_median": 69.2
+  },
+  "baseline": {
+   "tag": "base-q4-32k",
+   "runs": [
+    {
+     "window": "32k",
+     "pp_tok_s": 1078.4,
+     "tg_tok_s": 70.8,
+     "wall_s": 31.9
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 1196.5,
+     "tg_tok_s": 66.5,
+     "wall_s": 28.6
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 1200.7,
+     "tg_tok_s": 73.6,
+     "wall_s": 30.0
+    }
+   ],
+   "pp_median": 1196.5,
+   "tg_median": 70.8
+  },
+  "delta_pct": {
+   "pp": -0.008,
+   "tg": -2.26
+  }
+ },
+ "q36": {
+  "candidate": {
+   "tag": "cand-q36-32k",
+   "runs": [
+    {
+     "window": "32k",
+     "pp_tok_s": 686.1,
+     "tg_tok_s": 20.5,
+     "wall_s": 49.8
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 646.9,
+     "tg_tok_s": 18.0,
+     "wall_s": 53.2
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 691.5,
+     "tg_tok_s": 21.8,
+     "wall_s": 49.3
+    }
+   ],
+   "pp_median": 686.1,
+   "tg_median": 20.5
+  },
+  "baseline": {
+   "tag": "base-q36-32k",
+   "runs": [
+    {
+     "window": "32k",
+     "pp_tok_s": 691.4,
+     "tg_tok_s": 21.2,
+     "wall_s": 49.4
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 694.1,
+     "tg_tok_s": 21.3,
+     "wall_s": 49.2
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 692.0,
+     "tg_tok_s": 22.0,
+     "wall_s": 49.2
+    }
+   ],
+   "pp_median": 692.0,
+   "tg_median": 21.3
+  },
+  "delta_pct": {
+   "pp": -0.853,
+   "tg": -3.756
+  }
+ }
+}

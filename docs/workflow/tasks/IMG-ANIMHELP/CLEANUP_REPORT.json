@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-ANIMHELP",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-ANIMHELP"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

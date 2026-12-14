@@ -1,0 +1,15 @@
+flowchart TD
+  start(["fork_setup: --images / --images-fast"])
+  prof["sakura.section(profile): quality -&gt; Q8/streamed, fast -&gt; Q4/resident"]
+  files["images_ready: размеры Q8 или Q4 + TE4 + VAE"]
+  cap["fast: max_side 768 (активации)"]
+  run["strata-image --dit-mode resident, --dit Q4"]
+  gate{"PASS, driver VRAM &lt;= 8 ГиБ, время шага"}
+  finish(["профиль в main"])
+
+  start --> prof
+  prof --> files
+  files --> cap
+  cap --> run
+  run --> gate
+  gate -- "да" --> finish

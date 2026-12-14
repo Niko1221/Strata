@@ -1,0 +1,15 @@
+{
+  "taskId": "IMG-ANIMUI",
+  "metrics": {
+    "apng_bytes": 407228,
+    "gif_bytes": 244201,
+    "frames": 2,
+    "size": "512x512",
+    "profile": "viggle4",
+    "static_served": {
+      "img_anim": 2,
+      "app_js_animations": 2
+    },
+    "http_smoke": "pending server restart"
+  }
+}

@@ -1,0 +1,27 @@
+flowchart TD
+  start(["qi21_dit_open: план тензоров"])
+  split["Разделить план: блоки 0..31 и non-block (img_in/txt_in/time/mod/head)"]
+  mode{"mode: streamed, если total VRAM &lt; 14 ГиБ (или флаг)"}
+  res["resident: один буфер, все веса, как раньше"]
+  slots["streamed: resident non-block + N слотов (по бюджету, 2..4)"]
+  prologue["issue(0), issue(1) на copy-stream"]
+  wait["compute ждёт up_ev[slot i]"]
+  compute["GEMM блока i из слота (те же байты/офсеты)"]
+  done["done_ev[slot i]; issue(i+2) на copy-stream"]
+  last{"блоки кончились?"}
+  decode["VAE decode + PNG"]
+  finish(["report: streamed, slots, bytes copied"])
+
+  start --> split
+  split --> mode
+  mode -- "resident" --> res
+  mode -- "streamed" --> slots
+  slots --> prologue
+  prologue --> wait
+  res --> compute
+  wait --> compute
+  compute --> done
+  done --> last
+  last -- "нет" --> wait
+  last -- "да" --> decode
+  decode --> finish

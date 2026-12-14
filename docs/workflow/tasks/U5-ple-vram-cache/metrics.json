@@ -1,0 +1,69 @@
+{
+ "taskId": "U5-ple-vram-cache",
+ "metrics": {
+  "200k": {
+   "profile": "qwen4-abiray; ctx 204800; kv q4_0; chunk 8192; prompt 26000 / 256 gen; A/B только STRATA_PLE_VRAM_MIB",
+   "baseline": {
+    "window": "200k",
+    "profile": "qwen4-abiray; ctx 204800; kv q4_0; chunk 8192; prompt 26000 / 256 gen; A/B только STRATA_PLE_VRAM_MIB",
+    "pp_tok_s": 1561.7,
+    "tg_tok_s": 70.2
+   },
+   "runs": [
+    {
+     "window": "200k",
+     "pp_tok_s": 1558.2,
+     "tg_tok_s": 54.1,
+     "note": "кэш 64 МиБ: pp −0,2 %; tg-разница — разброс драфтов (138 vs 220 попыток)"
+    }
+   ],
+   "decision": "no_change"
+  },
+  "32k": {
+   "window": "32k",
+   "profile": "qwen4-abiray; ctx 32768; kv q4_0; chunk 8192; prompt 18000 / 256 gen; A/B только STRATA_PLE_VRAM_MIB",
+   "baseline": {
+    "window": "32k",
+    "profile": "qwen4-abiray; ctx 32768; kv q4_0; chunk 8192; prompt 18000 / 256 gen; A/B только STRATA_PLE_VRAM_MIB",
+    "pp_tok_s": 1529.6,
+    "tg_tok_s": 64.3
+   },
+   "runs": [
+    {
+     "window": "32k",
+     "pp_tok_s": 1524.9,
+     "tg_tok_s": 64.0
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 1512.9,
+     "tg_tok_s": 66.7
+    },
+    {
+     "window": "32k",
+     "pp_tok_s": 1521.9,
+     "tg_tok_s": 65.6
+    }
+   ],
+   "decision": "flag",
+   "decisionNote": "кэш 64 МиБ: pp −0,4…−1,0 % — эффекта нет (host row cache достаточно)"
+  },
+  "160k": {
+   "profile": "qwen4-abiray; ctx 163840; kv q4_0; chunk 8192; prompt 26000 / 256 gen; A/B только STRATA_PLE_VRAM_MIB",
+   "baseline": {
+    "window": "160k",
+    "profile": "qwen4-abiray; ctx 163840; kv q4_0; chunk 8192; prompt 26000 / 256 gen; A/B только STRATA_PLE_VRAM_MIB",
+    "pp_tok_s": 1578.1,
+    "tg_tok_s": 67.4
+   },
+   "runs": [
+    {
+     "window": "160k",
+     "pp_tok_s": 1572.4,
+     "tg_tok_s": 70.3
+    }
+   ],
+   "decision": "no_change"
+  }
+ }
+}

@@ -1,0 +1,18 @@
+flowchart TD
+  start(["Q8 DiT 7.07 ГиБ &gt; 8 ГиБ VRAM"])
+  gap["DiT держит все веса резидентно (один cudaMalloc)"]
+  ref["TE уже стримит слои: 2 слота, prefetch li+2, mmap RAM/SSD"]
+  idea["Перенести схему TE в DiT: slots блоков + prefetch i+2 + бюджет VRAM"]
+  bytes["Байты из mmap: RAM page cache; холодные - SSD"]
+  equiv{"Те же байты и GEMM: streamed == resident"}
+  server["strata-image + runner strata в сервере (PNG по API)"]
+  finish(["Картинка Q8 на 8 ГиБ, замеры VRAM/RAM/SSD"])
+
+  start --> gap
+  gap --> ref
+  ref --> idea
+  idea --> bytes
+  bytes --> equiv
+  equiv -- "да" --> server
+  server --> finish
+  equiv -- "нет: другой порядок" --> gap

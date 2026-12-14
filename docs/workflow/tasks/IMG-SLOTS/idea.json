@@ -1,0 +1,39 @@
+{
+ "taskId": "IMG-SLOTS",
+ "nodes": [
+  {
+   "id": "s",
+   "label": "streamed DiT упирается в PCIe",
+   "shape": "start"
+  },
+  {
+   "id": "p",
+   "label": "слоты 2/4/6 x ahead 2/3",
+   "shape": "process"
+  },
+  {
+   "id": "g",
+   "label": "PNG бит-в-бит и >=5%",
+   "shape": "decision"
+  },
+  {
+   "id": "f",
+   "label": "main: default 6, env override",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "s",
+   "to": "p"
+  },
+  {
+   "from": "p",
+   "to": "g"
+  },
+  {
+   "from": "g",
+   "to": "f"
+  }
+ ]
+}

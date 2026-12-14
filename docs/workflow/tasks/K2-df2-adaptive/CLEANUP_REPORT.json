@@ -1,0 +1,61 @@
+{
+ "taskId": "K2-df2-adaptive",
+ "before": {
+  "branches": [
+   "feat/k2-df2-conf"
+  ],
+  "worktrees": [
+   "C:\\Projects\\Strata-3060Ti\\tmp\\wt-k2-pr"
+  ]
+ },
+ "after": {
+  "branches": [],
+  "worktrees": []
+ },
+ "deletedBranches": [],
+ "removedWorktrees": [
+  "C:\\Projects\\Strata-3060Ti\\tmp\\wt-k2-pr"
+ ],
+ "keptBranches": [
+  "main",
+  "feat/k2-df2-conf"
+ ],
+ "toolsDocsOnly": [
+  "docs/workflow/tasks/K2-df2-adaptive"
+ ],
+ "bundleVerify": "PASS",
+ "dirtyWorktrees": [],
+ "remoteMutated": false,
+ "postState": {
+  "branches": [
+   "docs/ADAPTIVE-EXPERT-REBALANCE-archive",
+   "docs/STREAM-DEPTH-3-4-ARCHIVE",
+   "docs/STREAM-DEPTH-3-4-CLEANUP-FINAL",
+   "feat/df2-newcore",
+   "feat/dflash2-qwen4",
+   "feat/k2-df2-conf",
+   "feat/k5-spec-auto",
+   "feat/k7-kv-auto",
+   "main",
+   "sync/upstream-209be8e61",
+   "sync/upstream-f73230dbd",
+   "task/ADAPTER-ROUTE",
+   "task/ADAPTIVE-EXPERT-REBALANCE",
+   "task/DIVERGENCE-TRACE",
+   "task/STREAM-DEPTH-3-4",
+   "task/UPSTREAM-F73230DBD",
+   "task/WORKFLOW-V3-RENDER-PERF"
+  ],
+  "worktrees": [
+   "C:/Projects/Strata-3060Ti/engine",
+   "C:/Projects/Strata-3060Ti/tmp/wt-df2-newcore",
+   "C:/Projects/Strata-3060Ti/tmp/wt-dflash2-q4",
+   "C:/Projects/Strata-3060Ti/tmp/wt-f73230dbd",
+   "C:/Projects/Strata-3060Ti/tmp/wt-merge-028",
+   "C:/Projects/Strata-3060Ti/tmp/wt-ours-control",
+   "C:/Projects/Strata-3060Ti/tmp/wt-upstream-check"
+  ]
+ },
+ "bundle": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-12-06_session\\merge-028\\bundles\\feat_k2-df2-conf.bundle",
+ "status": "PASS"
+}

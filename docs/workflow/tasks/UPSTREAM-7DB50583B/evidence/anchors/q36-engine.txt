@@ -1,0 +1,6 @@
+ours sym: R2 GDN-ring/route/fdec/super-chunk
+upstream sym: unchanged (diff 3c..7db = 0)
+--- diff 3c..7db (upstream changes in file) ---
+
+--- our anchors in candidate ---
+

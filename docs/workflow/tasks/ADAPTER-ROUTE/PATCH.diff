@@ -1,0 +1,134 @@
+diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
+index 3b224f64f..632775267 100644
+--- a/engine/src/qwen35/q36_engine.cu
++++ b/engine/src/qwen35/q36_engine.cu
+@@ -40,6 +40,7 @@
+ #include "q36_kernels.cuh"
+ #include "q36_fa.cuh"
+ #include "q36_fdec_decode.cuh"   // the code unpackers, also checked by tests/cuda/fdec_decode_golden.cu
++#include "q36_route_adapter.cuh"
+ #if defined(STRATA_Q36_CPU_POOL)
+ #include "strata/kernels/cpu/native_expert.hpp"
+ #include "strata/kernels/cpu/pool.hpp"
+@@ -1776,21 +1777,11 @@ struct Engine {
+     void *i8xq = nullptr, *i8scr = nullptr;   // 0216-accel P1: int8 expert path (activations, scratch)
+     void *fxa = nullptr, *fha = nullptr, *fscr = nullptr;   // 0216-accel P4: fused kernels' activations, H, group tables
+     int32_t *fslot = nullptr, *fsrc = nullptr;
+-    enum class RouteMode { Default, Fused, Int8, Grouped };
++    using RouteMode = q36route::Mode;
+     RouteMode route_mode = RouteMode::Default;
+     int i8_few = 0;
+     bool route_trace = false;
+-    uint64_t fused_route_mask = [] {
+-        const char* value = std::getenv("STRATA_Q36_ROUTE_FUSED_MASK");
+-        if (value == nullptr || value[0] == '\0') return ~uint64_t(0);
+-        char* end = nullptr;
+-        const uint64_t mask = std::strtoull(value, &end, 16);
+-        if (end == value || *end != '\0' || value[0] == '-') {
+-            std::fprintf(stderr, "strata-q36: некорректный STRATA_Q36_ROUTE_FUSED_MASK=%s; включены все слои\n", value);
+-            return ~uint64_t(0);
+-        }
+-        return mask;
+-    }();
++    uint64_t fused_route_mask = q36route::fused_mask_from_env();
+     bool divergence_trace = divergence_env_is_one("STRATA_Q36_DIVERGENCE_TRACE");
+     bool divergence_trace_floats = divergence_env_is_one("STRATA_Q36_DIVERGENCE_TRACE_FLOATS");
+     int divergence_trace_layer = [] {
+@@ -2207,16 +2198,8 @@ struct Engine {
+         // 0216-accel: no MMQ to give way to, so the int8 prompt kernels are the default (i8_expert_rule.hpp; the env still wins)
+         if (!use_mmq) K::native_expert_i8_set_mmq_free();
+         const char* route_env = std::getenv("STRATA_Q36_ROUTE_SELECTOR");
+-        RouteMode requested_mode = RouteMode::Default;
+-        if (route_env) {
+-            if (std::strcmp(route_env, "fused") == 0) requested_mode = RouteMode::Fused;
+-            else if (std::strcmp(route_env, "int8") == 0) requested_mode = RouteMode::Int8;
+-            else if (std::strcmp(route_env, "grouped") == 0) requested_mode = RouteMode::Grouped;
+-            else if (std::strcmp(route_env, "default") != 0)
+-                std::fprintf(stderr, "strata-q36: route selector %s is not a Stage 1 mode; default kept\n", route_env);
+-        }
+-        const char* trace_env = std::getenv("STRATA_Q36_ROUTE_TRACE");
+-        route_trace = trace_env && trace_env[0] == '1';
++        RouteMode requested_mode = q36route::requested_mode_from_env(route_env);
++        route_trace = q36route::trace_enabled();
+         if (route_trace) {
+             CK(cudaEventCreate(&route_ev0));
+             CK(cudaEventCreate(&route_ev1));
+@@ -2235,14 +2218,11 @@ struct Engine {
+                 else
+                     supported = K::native_expert_supported(Li.L.gu_type, Li.L.d_type, (int) g.n_embd, (int) g.n_ff);
+             }
+-            if (supported) route_mode = requested_mode;
+-            else
+-                std::fprintf(stderr, "strata-q36: route selector fallback: one or more states do not support the requested mode; default kept\n");
++            route_mode = q36route::select_mode(requested_mode, use_mmq, supported);
+         }
+         i8_few = K::native_expert_i8_few_rows_limit();
+         if (route_env || route_trace) {
+-            const char* mode = route_mode == RouteMode::Fused ? "fused" : route_mode == RouteMode::Int8 ? "int8"
+-                               : route_mode == RouteMode::Grouped ? "grouped" : "default";
++            const char* mode = q36route::mode_name(route_mode);
+             std::fprintf(stderr, "strata-q36: prompt route selector: mode=%s trace=%d states=%zu\n", mode, route_trace ? 1 : 0,
+                          m->layers.size() + (m->has_mtp ? 1 : 0));
+             if (route_env && std::strcmp(route_env, "fused") == 0)
+diff --git a/engine/src/qwen35/q36_route_adapter.cuh b/engine/src/qwen35/q36_route_adapter.cuh
+new file mode 100644
+index 000000000..2207b7a58
+--- /dev/null
++++ b/engine/src/qwen35/q36_route_adapter.cuh
+@@ -0,0 +1,56 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace q36route {
++
++enum class Mode { Default, Fused, Int8, Grouped };
++
++inline Mode requested_mode_from_env(const char* value) {
++    if (value == nullptr) return Mode::Default;
++    if (std::strcmp(value, "fused") == 0) return Mode::Fused;
++    if (std::strcmp(value, "int8") == 0) return Mode::Int8;
++    if (std::strcmp(value, "grouped") == 0) return Mode::Grouped;
++    if (std::strcmp(value, "default") == 0) return Mode::Default;
++    std::fprintf(stderr, "strata-q36: route selector %s is not a Stage 1 mode; default kept\n", value);
++    return Mode::Default;
++}
++
++inline uint64_t fused_mask_from_env() {
++    const char* value = std::getenv("STRATA_Q36_ROUTE_FUSED_MASK");
++    if (value == nullptr || value[0] == '\0') return ~uint64_t(0);
++    char* end = nullptr;
++    const uint64_t mask = std::strtoull(value, &end, 16);
++    if (end == value || *end != '\0' || value[0] == '-') {
++        std::fprintf(stderr, "strata-q36: некорректный STRATA_Q36_ROUTE_FUSED_MASK=%s; включены все слои\n", value);
++        return ~uint64_t(0);
++    }
++    return mask;
++}
++
++inline bool trace_enabled() {
++    const char* value = std::getenv("STRATA_Q36_ROUTE_TRACE");
++    return value && value[0] == '1';
++}
++
++inline Mode select_mode(Mode requested, bool use_mmq, bool supported) {
++    if (requested == Mode::Default) return Mode::Default;
++    if (!use_mmq && supported) return requested;
++    std::fprintf(stderr, "strata-q36: route selector fallback: one or more states do not support the requested mode; default kept\n");
++    return Mode::Default;
++}
++
++inline const char* mode_name(Mode mode) {
++    switch (mode) {
++        case Mode::Fused: return "fused";
++        case Mode::Int8: return "int8";
++        case Mode::Grouped: return "grouped";
++        case Mode::Default:
++        default: return "default";
++    }
++}
++
++}  // namespace q36route

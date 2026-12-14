@@ -1,0 +1,11 @@
+taskId=UPSTREAM-4560D0379
+id=upstream-merge-tooling
+oursRef=34bd46b86641d4fe34b3ab523e31b816718347e1
+upstreamRef=4560d03793482ef367294cfbd86a4df8d5679e72
+candidateRef=2195f9b0f412d7e1f5447dad82a657e4db6904cc
+ours command: git ls-tree -z --full-tree 34bd46b86641d4fe34b3ab523e31b816718347e1 -- tools/upstream_merge/upstream_merge.py
+100644 blob 4da0a60627db74b1d236faad58749c5530978564	tools/upstream_merge/upstream_merge.py
+upstream command: git ls-tree -z --full-tree 4560d03793482ef367294cfbd86a4df8d5679e72 -- tools
+040000 tree b209afa95201c6845b31c87de5d2a4bb15d7f887	tools
+candidate command: git ls-tree -z --full-tree 2195f9b0f412d7e1f5447dad82a657e4db6904cc -- tools/upstream_merge/upstream_merge.py
+candidate: 2195f9b0f412d7e1f5447dad82a657e4db6904cc:tools/upstream_merge/upstream_merge.py:1

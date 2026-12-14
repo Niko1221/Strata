@@ -1,0 +1,25 @@
+{
+  "taskId": "IMG-TE-CACHE",
+  "metrics": {
+    "single_512": {
+      "warm_miss_s": 11.01,
+      "hit_s": 8.65,
+      "gain_pct": 21.4,
+      "encode_ms": {
+        "miss": 1692,
+        "hit": 0
+      }
+    },
+    "series_6": {
+      "base_s": 74.0,
+      "cached_s": 58.9,
+      "gain_pct": 20.4,
+      "apng_identical": true
+    },
+    "cache_file_bytes": 294940,
+    "invalidation": {
+      "other_prompt_miss": true,
+      "repeat_hit": true
+    }
+  }
+}

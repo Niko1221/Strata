@@ -1,0 +1,34 @@
+diff --git a/terminal/tools/image/animate.py b/terminal/tools/image/animate.py
+index 2631720b3..e91a39878 100644
+--- a/terminal/tools/image/animate.py
++++ b/terminal/tools/image/animate.py
+@@ -44,11 +44,19 @@ def image_env() -> dict:
+     return env
+ 
+ 
++def write_prompt_file(folder: Path, prompt: str) -> str:
++    """The prompt as a UTF-8 file: argv through a Windows console is CP1251 and the tokenizer reads UTF-8."""
++    folder.mkdir(parents=True, exist_ok=True)
++    p = folder / "prompt.txt"
++    p.write_text(prompt, encoding="utf-8", newline="")
++    return str(p)
++
++
+ def series(profile: str, prompt: str, w: int, h: int, seed: int, n: int, outdir: Path) -> float:
+     """IMG-FRAMES: one strata-image run with --frames n (one open/encode, seeds seed..seed+n-1)."""
+     sec = sakura.section(sakura.MODELS_DIR, EXE, profile=profile)
+     cmd = [str(EXE), "--te", sec["te"], "--dit", sec["dit"], "--vae", sec["vae"],
+-           "--prompt", prompt, "--negative", str(sec.get("negative") or ""),
++           "--prompt-file", write_prompt_file(outdir, prompt), "--negative", str(sec.get("negative") or ""),
+            "--width", str(w), "--height", str(h), "--seed", str(seed), "--frames", str(n),
+            "--steps", str(sec.get("steps") or 8), "--plan", sec["plan"], "--te-mode", sec["te_mode"],
+            "--dit-mode", sec["dit_mode"], "-o", str(outdir)]
+@@ -69,7 +77,7 @@ def series(profile: str, prompt: str, w: int, h: int, seed: int, n: int, outdir:
+ def frame(profile: str, prompt: str, w: int, h: int, seed: int, out: Path) -> float:
+     sec = sakura.section(sakura.MODELS_DIR, EXE, profile=profile)
+     cmd = [str(EXE), "--te", sec["te"], "--dit", sec["dit"], "--vae", sec["vae"],
+-           "--prompt", prompt, "--negative", str(sec.get("negative") or ""),
++           "--prompt-file", write_prompt_file(out.parent, prompt), "--negative", str(sec.get("negative") or ""),
+            "--width", str(w), "--height", str(h), "--seed", str(seed),
+            "--steps", str(sec.get("steps") or 8), "--plan", sec["plan"], "--te-mode", sec["te_mode"],
+            "--dit-mode", sec["dit_mode"], "-o", str(out)]

@@ -1,0 +1,21 @@
+{
+  "taskId": "IMG-Q4FAST",
+  "title": "Алгоритм выбора профиля",
+  "nodes": [
+    {"id": "start", "label": "fork_setup: --images / --images-fast", "shape": "start"},
+    {"id": "prof", "label": "sakura.section(profile): quality -> Q8/streamed, fast -> Q4/resident", "shape": "process"},
+    {"id": "files", "label": "images_ready: размеры Q8 или Q4 + TE4 + VAE", "shape": "process"},
+    {"id": "cap", "label": "fast: max_side 768 (активации)", "shape": "process"},
+    {"id": "run", "label": "strata-image --dit-mode resident, --dit Q4", "shape": "process"},
+    {"id": "gate", "label": "PASS, driver VRAM <= 8 ГиБ, время шага", "shape": "decision"},
+    {"id": "finish", "label": "профиль в main", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "prof"},
+    {"from": "prof", "to": "files"},
+    {"from": "files", "to": "cap"},
+    {"from": "cap", "to": "run"},
+    {"from": "run", "to": "gate"},
+    {"from": "gate", "to": "finish", "label": "да"}
+  ]
+}

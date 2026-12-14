@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-FRAMES",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-FRAMES"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

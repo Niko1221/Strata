@@ -1,0 +1,17 @@
+{
+ "taskId": "IMG-FRAMES",
+ "steps": [
+  {
+   "n": 1,
+   "do": "open TE, encode prompt once; close TE; open DiT/VAE once"
+  },
+  {
+   "n": 2,
+   "do": "for f in 0..N-1: seed+f -> noise/steps/decode/png frame_f"
+  },
+  {
+   "n": 3,
+   "do": "animate vary -> single --frames call; APNG/GIF from frames"
+  }
+ ]
+}

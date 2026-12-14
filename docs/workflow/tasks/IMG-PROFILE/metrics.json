@@ -1,0 +1,21 @@
+{
+  "taskId": "IMG-PROFILE",
+  "metrics": {
+    "frames_max_api": 512,
+    "frames_max_exe": 1024,
+    "fps_max": 30,
+    "profiles": [
+      "quality",
+      "viggle4",
+      "viggle4_q8",
+      "chatr_bf16"
+    ],
+    "frames120_accepted": true,
+    "exe_build": "RC=0",
+    "ui_static": {
+      "img_profile": 1,
+      "app_js_profile_refs": 2,
+      "max_512": true
+    }
+  }
+}

@@ -1,0 +1,1 @@
+Quality: general/MMLU/HE+ — без изменений модели; см. KAT MMLU/HE+ перегон.

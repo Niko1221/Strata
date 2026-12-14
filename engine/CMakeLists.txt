@@ -607,6 +607,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(q36_prompt_route_test tests/prefill/q36_prompt_route_test.cpp)
   target_include_directories(q36_prompt_route_test PRIVATE include)
   add_test(NAME q36_prompt_route_test COMMAND q36_prompt_route_test)
+  add_executable(q36_divergence_trace_test tests/prefill/q36_divergence_trace_test.cpp)
+  target_include_directories(q36_divergence_trace_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35")
+  target_compile_features(q36_divergence_trace_test PRIVATE cxx_std_17)
+  add_test(NAME q36_divergence_trace_test COMMAND q36_divergence_trace_test)
   # from which chunk size a prompt chunk takes the long-prompt path: 1,024, or the lower floor of a layer set that is fused-only on every layer on Windows gfx1151 (header-only, no GPU)
   add_executable(stream_floor_rule_test tests/prefill/stream_floor_rule_test.cpp)
   target_include_directories(stream_floor_rule_test PRIVATE include)
@@ -908,6 +912,24 @@ if(STRATA_NATIVE_EXPERTS)
         string(REPLACE "/" "_" _name "${_pair}")
         add_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic ${_pair})
         set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
+      endforeach()
+      # q2_K/q4_K and q2_K/iq4_xs: Unsloth's UD-IQ3_S mixes one Q2_K gate/up layer with Q4_K/Q6_K/IQ4_XS down.
+      # is_iq() promised type 10 while dq_dispatch had no case for it, so the dequantizer left the destination
+      # unwritten and the launch still reported success; these pairs pin the dequantizer against ggml's to_float.
+      # Q2_K's 256-weight superblock needs whole blocks: the UD-IQ3_S geometry H=2048 FF=512, not the default
+      # Flash-Next 2560/640 (FF=640 is not a multiple of 256, the pair is refused as "not whole blocks").
+      foreach(_pair q2_K/q4_K q2_K/iq4_xs)
+        string(REPLACE "/" "_" _name "${_pair}")
+        add_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic ${_pair})
+        set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120
+                             ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
+      endforeach()
+      # Full routed Q2_K/Q3_K/IQ3 pairs at the whole-block 2048 x 512 geometry.
+      foreach(_pair q3_K/q3_K q2_K/q2_K iq3_xxs/q2_K iq3_s/q2_K)
+        string(REPLACE "/" "_" _name "${_pair}")
+        add_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic ${_pair})
+        set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 180
+                             ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
       endforeach()
       add_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
       # Unsloth v3.1 Qwen3.8-Flash-Next sets (UD-IQ1_M .. UD-IQ4_XS, round 0214): every gate/up x down pair their layers use,

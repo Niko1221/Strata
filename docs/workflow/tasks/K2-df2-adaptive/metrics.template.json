@@ -1,0 +1,64 @@
+{
+ "taskId": "K2-df2-adaptive",
+ "metrics": {
+  "32k": {
+   "window": "32k",
+   "profile": "qwen4-abiray IQ4_XS; ctx 32768; kv fp16 (auto); spec 6 (auto->6); DFlash2 conf 0.35 (auto); agent 5 turns, gen 256",
+   "baseline": {
+    "window": "32k",
+    "profile": "qwen4-abiray IQ4_XS; ctx 32768; kv fp16 (auto); spec 6 (auto->6); DFlash2 conf 0.35 (auto); agent 5 turns, gen 256",
+    "total_s": 99.7
+   },
+   "runs": [
+    {
+     "window": "32k",
+     "total_s": 93.5
+    },
+    {
+     "window": "32k",
+     "total_s": 90.3
+    },
+    {
+     "window": "32k",
+     "total_s": 90.3
+    }
+   ],
+   "decision": "pass",
+   "decisionNote": "медиана 90,3 с против 99,7 (conf 0.8), -9,4 %"
+  },
+  "160k": {
+   "profile": "qwen4-abiray IQ4_XS; ctx 163840; kv q4_0; chunk 4096; spec 6; DFlash2; 17956 промпт / 256 ген",
+   "baseline": {
+    "window": "160k",
+    "profile": "qwen4-abiray IQ4_XS; ctx 163840; kv q4_0; chunk 4096; spec 6; DFlash2; 17956 промпт / 256 ген",
+    "pp_tok_s": 1196.8,
+    "tg_tok_s": 62.4
+   },
+   "runs": [
+    {
+     "window": "160k",
+     "pp_tok_s": 1199.9,
+     "tg_tok_s": 59.6
+    }
+   ],
+   "decision": "no_change"
+  },
+  "200k": {
+   "profile": "qwen4-abiray IQ4_XS; ctx 204800; kv q4_0; chunk 4096; spec 6; DFlash2; 17956 промпт / 256 ген",
+   "baseline": {
+    "window": "200k",
+    "profile": "qwen4-abiray IQ4_XS; ctx 204800; kv q4_0; chunk 4096; spec 6; DFlash2; 17956 промпт / 256 ген",
+    "pp_tok_s": 1200.8,
+    "tg_tok_s": 50.1
+   },
+   "runs": [
+    {
+     "window": "200k",
+     "pp_tok_s": 1202.3,
+     "tg_tok_s": 58.8
+    }
+   ],
+   "decision": "progress"
+  }
+ }
+}

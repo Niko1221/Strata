@@ -1,0 +1,32 @@
+flowchart TD
+  start(["Старт: upstream ушёл на 285 коммитов (7f7dda380)"])
+  upstream["upstream/main 7f7dda380"]
+  merge["merge форк-main 8dd9e4f1f в sync/upstream-7f7dda380 (wt-sync7f)"]
+  r_cmake["cmake: оба теста (sub8-off upstream + IQ2-down ref наш)"]
+  r_iqm["iq_multi_parity: объединение наборов типов IQ1+IQ2+IQ3+IQ4"]
+  r_ngp["native_grouped_parity: IQ1 пары + наши GSQ/moe_sh9"]
+  r_gw16["gemm_w16_parity: upstream _MSC_VER"]
+  r_moe["moe_fused_iq: upstream (iq_down_format)"]
+  r_reg["settings-register: upstream + пересборка --check"]
+  cand["кандидат 50ef0ecca"]
+  build["сборка q4lite+q36; parity-тесты; smoke ответов"]
+  speed{"speed-контроль same-window (baseline 8dd9e4f1f)"}
+  finish(["G5: N-ревью, ff-merge, push/PR по слову"])
+
+  start --> upstream
+  upstream --> merge
+  merge --> r_cmake
+  merge --> r_iqm
+  merge --> r_ngp
+  merge --> r_gw16
+  merge --> r_moe
+  merge --> r_reg
+  r_cmake --> cand
+  r_iqm --> cand
+  r_ngp --> cand
+  r_gw16 --> cand
+  r_moe --> cand
+  r_reg --> cand
+  cand --> build
+  build --> speed
+  speed --> finish

@@ -1,0 +1,16 @@
+flowchart TD
+  start(["Старт: агентный тур 8–11 с"])
+  prof["Профиль стадий serve (STRATA_Q4_PROFILE)"]
+  why{"Где время: prefill дельты / restore / PLE?"}
+  pool["Готовый тур-чекпойнт в RAM (CKPT_POOL_READY)"]
+  ovl["Перекрыть restore с prefill дельты"]
+  gate{"Тур 1–4 ≤10 с и ответы равны?"}
+  end(["FAST/FULL → N-ревью"])
+
+  start --> prof
+  prof --> why
+  why -- "restore" --> pool
+  why -- "prefill" --> ovl
+  pool --> gate
+  ovl --> gate
+  gate -- "да" --> end

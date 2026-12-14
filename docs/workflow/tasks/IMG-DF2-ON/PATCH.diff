@@ -1,0 +1,69 @@
+diff --git a/terminal/fork_setup.py b/terminal/fork_setup.py
+index 0f2523b13..fef1bbbb6 100644
+--- a/terminal/fork_setup.py
++++ b/terminal/fork_setup.py
+@@ -169,20 +169,26 @@ def warm_images(profile: str) -> None:
+ 
+ 
+ def serve_cfg(model: str, ctx: int, port: int, ssd: bool = False, images: bool = False,
+-              images_profile: str = "quality"):
++              images_profile: str = "quality", draft_mode: str = "auto"):
+     m = MODELS[model]
+     if m["engine"] == "qwen4":
++        q4_pack = pathlib.Path(r"D:/Strata/dflash2/qwen4-35b-a3b-dflash2.q4_0.pack")
++        draft_on = draft_mode == "dflash2" or (draft_mode == "auto" and q4_pack.is_file())
+         args = ["--pack", r"D:/Strata/packs/qwen4-abiray-iq4",
+                 "--native", r"D:/Strata/qwen4/trunk-abiray-iq4.gguf",
+                 "--native-dense-gguf", r"D:/Strata/qwen4/trunk-abiray-iq4.gguf",
+                 "--ple-gguf", r"D:/Strata/models/Abiray/Qwen4-35B-A3B-Uncensored-i1-IQ4_XS.gguf",
+-                "--expert-profile", r"C:/Projects/Strata-3060Ti/tmp/qwen4-profile.bin", "--expert-cache", "auto", "--spec", "2", "--prefill", "4096",
++                "--expert-profile", r"C:/Projects/Strata-3060Ti/tmp/qwen4-profile.bin", "--expert-cache", "auto", "--prefill", "4096",
+                 "--ple-io", "direct", "--max-context", str(ctx),
+                 "--kv", "fp16" if ctx <= 32768 else "q4_0"]
+         if ctx > 32768:
+             args += ["--vram-reserve-mib", "512"]
+         if ssd:
+             args += ["--ssd-experts"]   # colibri-style cold tier, already in generate.cpp (GPU+SSD / CPU+SSD mode)
++        if draft_on:
++            args += ["--draft-model", str(q4_pack)]          # DFlash2 for Qwen4: serve/drafting.apply adds --draft dflash2, --spec 6, --draft-conf
++        else:
++            args += ["--spec", "2"]                          # the MTP sidecar
+         tokenizer = QWEN4_TOKENIZER
+     else:
+         args = ["--native", r"D:/Strata/models/katcoder/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-IQ4_XS.gguf",
+@@ -197,6 +203,8 @@ def serve_cfg(model: str, ctx: int, port: int, ssd: bool = False, images: bool =
+            "lib_dirs": [str(pathlib.Path(m["exe"]).parent), CUDA],
+            "log": str(pathlib.Path(tempfile.gettempdir()) / f"strata-fork-{model}-{port}.log"),
+            "port": port, "lazy_load": False, "min_free_vram_mib": 0}
++    if m["engine"] == "qwen4" and draft_on:
++        cfg["drafting"] = "dflash2"                     # drafting.apply: --draft dflash2, the pack, --spec 6, --draft-conf
+     if images:
+         # the image job shares the GPU through gpu_policy (auto -> unload the text engine on an 8 GiB card);
+         # "profiles" lets one request pick another model/steps (viggle4 / quality / chatr_bf16) from the UI
+@@ -215,6 +223,8 @@ def main() -> int:
+     ap.add_argument("--list", action="store_true")
+     ap.add_argument("--check", action="store_true")
+     ap.add_argument("--ssd", action="store_true", help="experts stream from the SSD (--ssd-experts) instead of staying in RAM")
++    ap.add_argument("--draft", choices=["auto", "mtp", "dflash2"], default="auto",
++                    help="qwen4 drafter: auto = DFlash2 when its Qwen4 pack is in D:/Strata/dflash2, else MTP")
+     ap.add_argument("--images-profile", choices=sorted(sakura.PROFILES), default="quality",
+                     help="image profile: quality (Sakura Q8+TE8, 8 steps), viggle4/viggle4_q8 (Viggle Q8+TE8, 4 steps) or chatr_bf16 (BF16+TE8); viggle4_q5 is an optional low-quant probe")
+     ap.add_argument("--images", choices=["auto", "on", "off"], default="auto",
+@@ -242,12 +252,16 @@ def main() -> int:
+     if not ensure_deps():
+         return 1
+     cfg = serve_cfg(a.model, a.context, a.port, ssd=a.ssd, images=images_on,
+-                    images_profile=a.images_profile)
++                    images_profile=a.images_profile, draft_mode=a.draft)
+     cfgp = pathlib.Path(tempfile.gettempdir()) / f"strata-fork-{a.model}-{a.port}.json"
+     cfgp.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+     env = {**os.environ, "PATH": CUDA + os.pathsep + os.environ.get("PATH", "")}
+     if images_on:
+         warm_images(a.images_profile)                  # the first picture then reads no weights from the SSD
++    if a.model == "abiray":
++        q4_pack = pathlib.Path(r"D:/Strata/dflash2/qwen4-35b-a3b-dflash2.q4_0.pack")
++        draft_on = a.draft == "dflash2" or (a.draft == "auto" and q4_pack.is_file())
++        print(f"  qwen4 drafter: {'DFlash2 (--draft dflash2)' if draft_on else 'MTP (--spec 2)'}")
+     print(f"  starting {MODELS[a.model]['title']}")
+     print(f"  OpenAI base URL: http://127.0.0.1:{a.port}/v1")
+     return subprocess.call([sys.executable, "-m", "serve.server", "--engine", "strata",

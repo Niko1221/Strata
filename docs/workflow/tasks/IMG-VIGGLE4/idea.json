@@ -1,0 +1,21 @@
+{
+  "taskId": "IMG-VIGGLE4",
+  "title": "4-step DMD модель на раннере",
+  "nodes": [
+    {"id": "start", "label": "Sakura Turbo: 8 шагов, 1.5-2.6 с/шаг", "shape": "start"},
+    {"id": "model", "label": "Viggle 4-step DMD GGUF (официальный студент)", "shape": "process"},
+    {"id": "code", "label": "--steps N + --sigmas; 4 шага — равномерные flow-match", "shape": "process"},
+    {"id": "te", "label": "uncensored TE Sakura + официальный VAE", "shape": "process"},
+    {"id": "gate", "label": "PASS, шаги ~2x быстрее 8-шаговых", "shape": "decision"},
+    {"id": "finish", "label": "4-step профиль", "shape": "end"},
+    {"id": "arch", "label": "иначе ARCHIVED", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "model"},
+    {"from": "model", "to": "code"},
+    {"from": "code", "to": "te"},
+    {"from": "te", "to": "gate"},
+    {"from": "gate", "to": "finish", "label": "да"},
+    {"from": "gate", "to": "arch", "label": "нет"}
+  ]
+}

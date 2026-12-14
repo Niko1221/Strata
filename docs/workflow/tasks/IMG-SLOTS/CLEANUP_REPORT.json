@@ -1,0 +1,13 @@
+{
+  "taskId": "IMG-SLOTS",
+  "status": "DONE",
+  "keptBranches": [
+    "main",
+    "task/IMG-SLOTS"
+  ],
+  "deletedBranches": [],
+  "removedWorktrees": [],
+  "bundleVerify": "n/a",
+  "zipCrc": "n/a",
+  "remoteMutated": true
+}

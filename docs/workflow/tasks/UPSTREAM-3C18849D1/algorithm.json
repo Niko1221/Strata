@@ -1,0 +1,58 @@
+{
+ "taskId": "UPSTREAM-3C18849D1",
+ "title": "Проверка кандидата 3c",
+ "nodes": [
+  {
+   "id": "start",
+   "label": "Кандидат 26dd17143",
+   "shape": "start"
+  },
+  {
+   "id": "b",
+   "label": "build q4lite+q36",
+   "shape": "process"
+  },
+  {
+   "id": "t",
+   "label": "tests ON: 4 parity",
+   "shape": "process"
+  },
+  {
+   "id": "s",
+   "label": "smoke ответов",
+   "shape": "process"
+  },
+  {
+   "id": "sp",
+   "label": "FAST/FULL",
+   "shape": "process"
+  },
+  {
+   "id": "f",
+   "label": "решение",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "start",
+   "to": "b"
+  },
+  {
+   "from": "b",
+   "to": "t"
+  },
+  {
+   "from": "t",
+   "to": "s"
+  },
+  {
+   "from": "s",
+   "to": "sp"
+  },
+  {
+   "from": "sp",
+   "to": "f"
+  }
+ ]
+}

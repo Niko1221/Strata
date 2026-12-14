@@ -1,0 +1,14 @@
+{
+  "taskId": "IMG-WARM",
+  "metrics": {
+    "warm_bytes": 16976608912,
+    "warm_s": 27.344,
+    "warm_ms_per_gb": 1611,
+    "first_run_after_warm_768_8steps": {
+      "total_s": 18.99,
+      "steps_s": 17.26
+    },
+    "observed_cold_first_run_768_s": 26.09,
+    "warm_768_s": 12.41
+  }
+}

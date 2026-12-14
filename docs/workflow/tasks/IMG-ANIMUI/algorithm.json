@@ -1,0 +1,17 @@
+{
+ "taskId": "IMG-ANIMUI",
+ "steps": [
+  {
+   "n": 1,
+   "do": "parse_animation -> job; gpu_turn"
+  },
+  {
+   "n": 2,
+   "do": "run_animation -> animate.py (--frames/--fps/--motion/--gif path); bytes"
+  },
+  {
+   "n": 3,
+   "do": "store(token.ext); url /v1/images/files/<name>"
+  }
+ ]
+}

@@ -1,0 +1,14 @@
+{
+  "taskId": "IMG-FRAMELIMIT",
+  "metrics": {
+    "frames_max": 512,
+    "validator_120": "ok",
+    "test_series": {
+      "frames": 33,
+      "size": "256x256",
+      "seconds": 244.3,
+      "apng_bytes": 2122513,
+      "gif_bytes": 1309591
+    }
+  }
+}

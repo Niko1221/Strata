@@ -1,0 +1,127 @@
+{
+  "taskId": "ADAPTER-LAYER-ROUTE",
+  "title": "Stage C: pure prompt route selection в Engine::layer",
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Pinned base 78de93b76",
+      "shape": "start"
+    },
+    {
+      "id": "preamble",
+      "label": "Сохранить wbase/group_entries/quant/p4_on",
+      "shape": "process"
+    },
+    {
+      "id": "selected",
+      "label": "fused_layer_selected с guard li < 64",
+      "shape": "process"
+    },
+    {
+      "id": "fused_support",
+      "label": "Fused support по baseline short-circuit",
+      "shape": "process"
+    },
+    {
+      "id": "i8_support",
+      "label": "Int8 support/prompt по baseline short-circuit",
+      "shape": "process"
+    },
+    {
+      "id": "default_i8",
+      "label": "Default: int8 считается даже при fused_ok=true",
+      "shape": "process"
+    },
+    {
+      "id": "context",
+      "label": "Заполнить PromptRouteContext/Support",
+      "shape": "process"
+    },
+    {
+      "id": "select",
+      "label": "select_prompt_route: Fused → Int8 → Grouped",
+      "shape": "process"
+    },
+    {
+      "id": "dispatch",
+      "label": "Switch dispatch с прежними телами и route_id",
+      "shape": "process"
+    },
+    {
+      "id": "verify",
+      "label": "Truth table и call order совпадают?",
+      "shape": "decision"
+    },
+    {
+      "id": "fix",
+      "label": "Исправить только selection/dispatch регион",
+      "shape": "process"
+    },
+    {
+      "id": "package",
+      "label": "PATCH/DOC_IMPL/SHA и READY_FOR_A",
+      "shape": "process"
+    },
+    {
+      "id": "finish",
+      "label": "Stage C готов к review",
+      "shape": "end"
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "preamble"
+    },
+    {
+      "from": "preamble",
+      "to": "selected"
+    },
+    {
+      "from": "selected",
+      "to": "fused_support"
+    },
+    {
+      "from": "fused_support",
+      "to": "i8_support"
+    },
+    {
+      "from": "i8_support",
+      "to": "default_i8"
+    },
+    {
+      "from": "default_i8",
+      "to": "context"
+    },
+    {
+      "from": "context",
+      "to": "select"
+    },
+    {
+      "from": "select",
+      "to": "dispatch"
+    },
+    {
+      "from": "dispatch",
+      "to": "verify"
+    },
+    {
+      "from": "verify",
+      "to": "fix",
+      "label": "нет"
+    },
+    {
+      "from": "fix",
+      "to": "selected"
+    },
+    {
+      "from": "verify",
+      "to": "package",
+      "label": "да"
+    },
+    {
+      "from": "package",
+      "to": "finish"
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+Architecture review (N=self, independent=false, разрешение хозяина): наше ядро — надмножество; q36 не тронут; upstream новые файлы opt-in; hybrid — узкая граница settings_register.

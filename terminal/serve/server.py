@@ -8274,7 +8274,7 @@ def make_handler(svc: Service):
                     return
                 body = f.read_bytes()
                 self.send_response(200)
-                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Type", "image/gif" if f.suffix.lower() == ".gif" else "image/png")
                 self.send_header("Cache-Control", "private, max-age=86400")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -8513,6 +8513,8 @@ def make_handler(svc: Service):
                     self._count_tokens(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
+                elif path == "/v1/images/animations":
+                    self._images_animations(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
@@ -8615,6 +8617,36 @@ def make_handler(svc: Service):
             host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
             scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else "http"
             self._json(200, gen.response(images, job, figures, f"{scheme}://{host}"))
+
+        def _images_animations(self, req):
+            """POST /v1/images/animations: a frame series through tools/image/animate.py in the GPU's turn."""
+            gen = svc.images
+            if gen is None:
+                self._json(404, {"error": {"type": "invalid_request_error", "code": "images_not_set_up",
+                                           "message": "image generation is not set up on this server (run setup "
+                                                      "with --images qwen-image)"}})
+                return
+            job = images_api.parse_animation(req, gen.cfg)       # ImageRequestError (a ValueError): 400
+            svc.last_request_at = time.time()
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            print(f"[strata] animation: {job['width']}x{job['height']}, {job['frames']} frames, {job['fps']} fps, "
+                  f"{job['motion']}, seed {job['seed']}", flush=True)
+            try:
+                with images_api.gpu_turn(svc, gen, job, cancel) as policy:
+                    data, ext, figures = gen.run_animation(job, cancel)
+            except images_api.ImageJobFailed as e:
+                self._json(500, {"error": {"type": "server_error", "code": "animation_failed", "message": str(e)}})
+                return
+            name = gen.store(data, ext)
+            host = self.headers.get("Host") or f"{self.server.server_address[0]}:{self.server.server_address[1]}"
+            scheme = "https" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else "http"
+            print(f"[strata] animation done in {figures['seconds']:.1f} s ({policy})", flush=True)
+            self._json(200, {"created": int(time.time()), "model": gen.model, "gpu_policy": policy,
+                             "data": [{"url": f"{scheme}://{host}/v1/images/files/{name}",
+                                       "type": "gif" if ext == ".gif" else "apng",
+                                       "frames": job["frames"], "fps": job["fps"], "seed": job["seed"]}],
+                             "size": f"{job['width']}x{job['height']}", "strata": figures})
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]

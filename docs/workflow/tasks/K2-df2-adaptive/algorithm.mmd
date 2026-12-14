@@ -1,0 +1,13 @@
+flowchart TD
+  start(["Старт: K2-df2-adaptive"])
+  impl["H: файл-политика + подключение в server.py"]
+  unit["Юнит: engine_args выдаёт выбранные значения"]
+  run["Прогоны: агент x3 / 200k"]
+  review{"N-ревью C1-C10"}
+  finish(["Приёмка и merge"])
+
+  start --> impl
+  impl --> unit
+  unit --> run
+  run --> review
+  review --> finish

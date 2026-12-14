@@ -1,0 +1,76 @@
+diff --git a/engine/src/image/dit/qi21_dit_stream.cu b/engine/src/image/dit/qi21_dit_stream.cu
+index 53150420f..bb0f53e8a 100644
+--- a/engine/src/image/dit/qi21_dit_stream.cu
++++ b/engine/src/image/dit/qi21_dit_stream.cu
+@@ -35,7 +35,7 @@ constexpr double RESIDENT_MIN_GIB = 14.0;   // cards with at least this much TOT
+ 
+ struct DitStreamer {
+     bool streamed = false;
+-    int slots = 0;
++    int slots = 0, res_blocks = 0;   // res_blocks: the first blocks live in d_res (IMG-RESBLOCKS)
+     size_t slot_bytes = 0, resident_bytes = 0, res_bytes = 0;   // res_bytes: the non-block (compact) part
+     std::vector<std::vector<DitStreamItem>> blocks;
+     std::vector<DitStreamItem> resident;
+@@ -94,8 +94,15 @@ DitStreamer* dit_streamer_open(const std::vector<std::vector<DitStreamItem>>& bl
+     else s->streamed = total_b / 1073741824.0 < RESIDENT_MIN_GIB;   // never free memory, as the encoder decides it
+     s->slot_bytes = slot_bytes;
+     s->res_bytes = (resident_bytes + 255) / 256 * 256;
+-    // resident mode lays the blocks out compactly after the non-block weights (the plan's own offsets include padding)
+-    s->resident_bytes = s->streamed ? s->res_bytes : s->res_bytes + (size_t) blocks.size() * slot_bytes;
++    if (s->streamed) {
++        if (const char* v = std::getenv("STRATA_DIT_RESIDENT_BLOCKS")) {
++            int rb = std::atoi(v);
++            s->res_blocks = std::max(0, std::min(rb, (int) blocks.size()));
++        }
++    }
++    // resident mode lays the blocks out compactly after the non-block weights; streamed may pin the first blocks
++    s->resident_bytes = s->streamed ? s->res_bytes + (size_t) s->res_blocks * slot_bytes
++                                    : s->res_bytes + (size_t) blocks.size() * slot_bytes;
+     if (s->streamed) {
+         // the most slots the budget allows (the budget is the streamed buffers' own, not the whole card)
+         const double budget = budget_gib > 0 ? budget_gib * 1073741824.0 : 6.0 * 1073741824.0;
+@@ -145,6 +152,14 @@ DitStreamer* dit_streamer_open(const std::vector<std::vector<DitStreamItem>>& bl
+         if (!e.empty()) break;
+         e = upload(s, s->d_res + it.off, static_cast<const uint8_t*>(it.src), it.bytes);
+     }
++    if (s->streamed && s->res_blocks > 0)
++        for (int i = 0; i < s->res_blocks && e.empty(); ++i) {
++            uint8_t* dst = s->d_res + s->res_bytes + (size_t) i * s->slot_bytes;
++            for (const auto& it : s->blocks[(size_t) i]) {
++                if (!e.empty()) break;
++                e = upload(s, dst + (it.off - s->block_base[(size_t) i]), static_cast<const uint8_t*>(it.src), it.bytes);
++            }
++        }
+     if (!s->streamed)
+         for (int i = 0; i < (int) s->blocks.size() && e.empty(); ++i) {
+             uint8_t* dst = s->d_res + s->res_bytes + (size_t) i * s->slot_bytes;   // compact, block-local offsets
+@@ -170,12 +185,12 @@ size_t dit_streamer_block_base(const DitStreamer* s, int block) {
+ 
+ uint8_t* dit_streamer_block(DitStreamer* s, int block) {
+     if (!s || block < 0 || block >= (int) s->blocks.size()) return nullptr;
+-    if (!s->streamed) return s->d_res + s->res_bytes + (size_t) block * s->slot_bytes;
++    if (!s->streamed || block < s->res_blocks) return s->d_res + s->res_bytes + (size_t) block * s->slot_bytes;
+     return s->d_slots + (size_t) (block % s->slots) * s->slot_bytes;
+ }
+ 
+ void dit_streamer_issue(DitStreamer* s, int block) {
+-    if (!s || !s->streamed || block < 0 || block >= (int) s->blocks.size()) return;
++    if (!s || !s->streamed || block < 0 || block >= (int) s->blocks.size() || block < s->res_blocks) return;
+     const int slot = block % s->slots;
+     cudaStreamWaitEvent(s->copy, s->done_ev[slot], 0);
+     uint8_t* dst = s->d_slots + (size_t) slot * s->slot_bytes;
+@@ -193,12 +208,12 @@ void dit_streamer_issue(DitStreamer* s, int block) {
+ }
+ 
+ void dit_streamer_wait(DitStreamer* s, int block) {
+-    if (!s || !s->streamed || block < 0 || block >= (int) s->blocks.size()) return;
++    if (!s || !s->streamed || block < 0 || block >= (int) s->blocks.size() || block < s->res_blocks) return;
+     cudaStreamWaitEvent(s->compute, s->up_ev[block % s->slots], 0);
+ }
+ 
+ void dit_streamer_done(DitStreamer* s, int block) {
+-    if (!s || !s->streamed || block < 0 || block >= (int) s->blocks.size()) return;
++    if (!s || !s->streamed || block < 0 || block >= (int) s->blocks.size() || block < s->res_blocks) return;
+     cudaEventRecord(s->done_ev[block % s->slots], s->compute);
+ }
+ 

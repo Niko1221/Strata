@@ -1,0 +1,10 @@
+{
+  "taskId": "IMG-GUIDE",
+  "metrics": {
+    "links_200": 4,
+    "links_total": 4,
+    "sha_checked": 5,
+    "ru_en_numbers_identical": true,
+    "start_here_check": "ready"
+  }
+}
