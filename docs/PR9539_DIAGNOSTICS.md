@@ -30,3 +30,24 @@ existing gfx12 auto policy and environment override.
 The CUDA opt-in is experimental. Validate output parity and inspect the route counters
 on the target GPU before treating it as production-ready. Keep `STRATA_FUSE_HITS`
 unset or set to `0` for the unchanged default behavior.
+
+## Bounded file-backed DMA pinning
+
+On Linux CUDA builds, `STRATA_ADAPT_FILE_PIN=1` opts into a bounded
+`experts.bin` mmap path for `STRATA_ADAPT_FETCH=1` / `STRATA_ADAPT_FETCH_DMA=1`.
+It registers one contiguous layer range at a time; the default budget is 512 MiB
+and `STRATA_ADAPT_FILE_PIN_MB` can lower or raise it (capped at 4096 MiB).
+The feature is OFF by default and does not apply to GGUF role mappings, staged
+buffers, unbuffered sources, HIP, or Windows.
+
+The range is kept registered until a CUDA event recorded after the DMA submissions
+reports completion. If the event is not complete at the next layer boundary, the
+old range remains registered and the new layer is not admitted; the implementation
+does not unregister memory that may still be read by the copy engine. At source
+shutdown it waits for the recorded event before unregistering the range.
+
+The diagnostic line adds `adaptive_file_pin_layers`, `adaptive_file_pin_bytes`,
+`adaptive_file_pin_dma_blobs`, and `adaptive_file_unpins`. These report host
+registration and submission activity, not performance or successful model output.
+A nonzero pin count alone does not prove that the planner admitted a blob; require
+both `adaptive_dst2_blobs_submitted` and an end-to-end inference validation.
