@@ -51495,6 +51495,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_BK64_SMALL_TILES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/wmma_gemm.cu",
+     "line": 78,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "gfx11 prompt f16 GEMM: N>=128 accepted (upstream N>=512), a 128-wide BK64 tile for 1024<=N<4096 and a 64x64 BK64 tile for 128<=N<1024; other HIP devices forward N 128..511 to the gfx12 WMMA GEMM. Off unless set to a value other than empty or 0. LOSSY (another accumulation order). Prints one startup line.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_DENSE_FP4",
    "backends": [
     "cuda-hip"
@@ -53118,6 +53146,34 @@
    "status": "research",
    "owner": "prefill",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_HCDOWN_64",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/wmma_gemm.cu",
+     "line": 88,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "gfx11 hyper-connection down projection: a 64x64 tile for T<=4096 and nd+ni<=384. Off unless set to a value other than empty or 0. LOSSY (another accumulation order, not proven bitwise). Prints one startup line.",
    "retire_after": "",
    "retired_in": ""
   },
