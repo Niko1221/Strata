@@ -4100,8 +4100,12 @@ int main(int argc, char** argv) {
         if (prev && prev[0] && std::string(prev) != argv[i + 1])
             std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
 #if defined(_WIN32)
+        // Update both the CRT and Win32 process environment blocks: nvcuda.dll / cudart
+        // reads via GetEnvironmentVariableA, which ignores _putenv_s alone on Windows.
         _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
         _putenv_s(envname, argv[i + 1]);
+        SetEnvironmentVariableA("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+        SetEnvironmentVariableA(envname, argv[i + 1]);
 #else
         setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
         setenv(envname, argv[i + 1], 1);
