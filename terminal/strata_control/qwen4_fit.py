@@ -433,23 +433,16 @@ def main_vram_need_gib(build: str, ctx: int | None = None, vision: bool = False,
 #: from the two measured runs of 2026-12-09 (RSS peak of the main route, v3 tiers on a card that spilled): Compact v3 on a 12 GB card 14.3 GB RSS = 13.3 GiB with 6.5 GiB spilled by this rule (about 6.8 GiB of its own), Balanced v3 on a 16 GB card
 #: 21.4 GB = 19.9 GiB with 10.6 GiB spilled (about 9.3 GiB of its own; the PLE table of that run was Q8_0).  Ultra is not measured: the Balanced figure.  Warn-only like every fit number.
 MAIN_ENGINE_RAM_GIB = {"Compact": 7.0, "Balanced": 9.5, "Ultra": 9.5}
-#: An engine without the page-locked tier (no `strata_q4s_tier` word: the shipped 0.1.79) reads every spilled expert from the RAM page cache, and Ultra needs more RAM than the rule above says before
-#: that beats strata-q4-lite (ONE-ENG chain 24, 2026-12-14, RTX 5090 with 11.5 GiB of VRAM left, the 0.1.79 Linux engines, Ultra v2, a RAM ballast; tok/s short / 4K, main vs q4-lite): 32 GB 25.7 / 30.5 vs
-#: 46.7 / 45.4, 36 GB 34.4 / 46.0 vs 46.1 / 44.6, 40 GB 95.4 / 151.4 vs 46.0 / 44.9, 48 GB 83.0 / 106.6 vs 46.2 / 45.0, 64 GB 109.0 / 127.4 vs 46.4 / 44.9.  The rule's 35.7 GiB on a 12 GB card let a 36 GB PC
-#: onto the main route; with this 38.2 GiB a 36 GB PC stays on strata-q4-lite and a 40 GB PC goes to main.  Balanced was even at 32 GB (Balanced v3 43.5 / 52.5 vs 44.5 / 45.2, v2 73.2 / 96.3 vs 52.2 / 50.4): no change.
-MAIN_ENGINE_RAM_NO_TIER_EXTRA_GIB = {"Ultra": 2.5}
 MAIN_RAM_TIGHT_GIB = 2.0           # a PC whose RAM exceeds the main route's need by less than this is "at the memory edge" (the B70 box: 1.8 GB free at the lowest)
 
 
-def main_ram_need_gib(build: str, vram_gib: float | None, ctx: int | None = None, *, vision: bool = False, mtp: bool = True, loop: bool = False, kv: str | None = None, model_bytes: int | None = None, q4s_tier: bool = True) -> float:
+def main_ram_need_gib(build: str, vram_gib: float | None, ctx: int | None = None, *, vision: bool = False, mtp: bool = True, loop: bool = False, kv: str | None = None, model_bytes: int | None = None) -> float:
     """The RAM (GiB) the main route needs on a card of `vram_gib`: the experts that spill (they stay in the RAM page cache), the engine's own working memory (MAIN_ENGINE_RAM_GIB) and the system's reserve.
-    `model_bytes`: which file is installed (v2 or v3).  The same terms as advise()'s `ram_need_gib` for `on_main`.  `q4s_tier` False: the engine has no page-locked tier
-    (MAIN_ENGINE_RAM_NO_TIER_EXTRA_GIB)."""
+    `model_bytes`: which file is installed (v2 or v3).  The same terms as advise()'s `ram_need_gib` for `on_main`."""
     n = (build_bytes(build, model_bytes) - STRATA_TRUNK_BYTES) + METAL_DENSE_BYTES[build] + (LOOP_BYTES if loop else 0) + (MTP_BYTES if mtp else 0)
     need = n / GIB + (VISION_GPU_GIB if vision else 0.0) + kv_gib(ctx, kv=kv or "int8") + WORK_GIB
     spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
-    extra = 0.0 if q4s_tier else MAIN_ENGINE_RAM_NO_TIER_EXTRA_GIB.get(build, 0.0)
-    return spill + MAIN_ENGINE_RAM_GIB.get(build, MAIN_ENGINE_RAM_GIB["Balanced"]) + OS_RESERVE_GIB + extra
+    return spill + MAIN_ENGINE_RAM_GIB.get(build, MAIN_ENGINE_RAM_GIB["Balanced"]) + OS_RESERVE_GIB
 
 
 def main_spilled_expert_gib(build: str, vram_gib: float | None, ctx: int | None = None, *, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:

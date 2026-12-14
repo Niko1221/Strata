@@ -154,8 +154,7 @@ def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, mod
     if not MAIN_ROUTE_PICTURES.get(be, True) and (DEFAULT_VISION if pictures is None else bool(pictures)):
         return False                                          # Intel Arc: the main route has no picture reader, so a tier that reads pictures (the default: `pictures` None) stays on strata-q4-lite
     v2 = bool(model_bytes) and generation_of(MODEL_FILES[build], model_bytes) == TIER_V2_NAME
-    tier = engine_declares_for(ENGINE_CAPABILITY_FLAGS["q4s_tier"], components, be)
-    v2_main = v2 and be in MAIN_ROUTE_FOR_LEGACY_BACKENDS and tier
+    v2_main = v2 and be in MAIN_ROUTE_FOR_LEGACY_BACKENDS and engine_declares_for(ENGINE_CAPABILITY_FLAGS["q4s_tier"], components, be)
     if v2 and not MAIN_ROUTE_FOR_LEGACY and not v2_main:
         return False                                          # an installed v2 file stays on strata-q4-lite until it is updated, or until an engine with the page-locked tier is in (MAIN_ROUTE_FOR_LEGACY_BACKENDS)
     vram = vram_gib if vram_gib is not None else route_vram_gib(be)
@@ -163,7 +162,7 @@ def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, mod
     if fit is None or (fit and not v2_main):
         return False                                          # a card that cannot be judged; a tier that fits (v2 with the tier engine: main, see MAIN_ROUTE_FOR_LEGACY_BACKENDS)
     ram = ram_gib if ram_gib is not None else route_ram_gib()
-    return ram is None or float(ram) >= qwen4_fit.main_ram_need_gib(build, vram, ctx, model_bytes=model_bytes, q4s_tier=tier)   # (an engine without the tier: Ultra needs more)
+    return ram is None or float(ram) >= qwen4_fit.main_ram_need_gib(build, vram, ctx, model_bytes=model_bytes)
 
 
 def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=None, backend=None, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
