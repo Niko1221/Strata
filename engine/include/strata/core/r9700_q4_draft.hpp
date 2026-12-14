@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/ubtree.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -210,7 +211,8 @@ struct R9700LinearDinkelbach {
     /// Globally Bayes-optimal prefix size T* in [2..cap] for a reach-sorted TreePlan16 maximizing E[C(T)] / ms[T].
     /// Calibrates raw DFlash2 product probabilities (exponent beta < 1) + blends with online empirical per-rank hit EMA
     /// so high-value chained/branching nodes are never prematurely pruned by conservative drafter entropy.
-    int choose_tree16_T(const strata::spec::TreePlan16& plan, int cap) const {
+    /// `draft_ms_saved` subtracts skipped draft latency (e.g. 1.25 ms on SAM fast-skip rounds) from ms[t].
+    int choose_tree16_T(const strata::spec::TreePlan16& plan, int cap, double draft_ms_saved = 0.0) const {
         const int lim = std::min({cap, plan.T, kMaxN});
         if (lim <= 1) return std::max(1, lim);
         static const double beta = [] {
@@ -222,7 +224,13 @@ struct R9700LinearDinkelbach {
             return (e && e[0]) ? std::clamp(std::atoi(e), 2, 32) : 0;
         }();
         if (min_tree_t >= lim) return lim;
-        double best_rate = 1.0 / std::max(est_ms(1), 0.5);
+        // For Tree32 widths (T > 16), restrict argmax to {20, 24, 28, 32} (or lim) so extra graph captures stay <= 4
+        // AND never snap upward to a T whose actual cost/yield loses to T <= 16 across the +6ms WMMA cliff.
+        static const bool ladder_hi = [] {
+            const char* e = std::getenv("STRATA_R9700_Q4_TREE_LADDER");
+            return !(e && e[0] == '0');
+        }();
+        double best_rate = 1.0 / std::max(est_ms(1) - draft_ms_saved, 0.5);
         int best_T = 1;
         double ec = 1.0;
         for (int t = 2; t <= lim; ++t) {
@@ -239,21 +247,12 @@ struct R9700LinearDinkelbach {
                 r_cal = 0.75 * r_cal + 0.25 * rank_hit[u];
             }
             ec += r_cal;
-            const double rate = ec / std::max(est_ms(t), 0.5);
+            if (ladder_hi && t > 16 && (t & 3) != 0 && t != lim) continue;
+            const double rate = ec / std::max(est_ms(t) - draft_ms_saved, 0.5);
             if (rate >= best_rate || t <= min_tree_t) {
                 best_rate = std::max(best_rate, rate);
                 best_T = t;
             }
-        }
-        // For Tree32 widths (T > 16), optionally snap to {20, 24, 28, 32} to cap extra graph captures to 4
-        static const bool ladder_hi = [] {
-            const char* e = std::getenv("STRATA_R9700_Q4_TREE_LADDER");
-            return !(e && e[0] == '0');
-        }();
-        if (ladder_hi && best_T > 16) {
-            int snapped = ((best_T + 3) / 4) * 4;
-            if (snapped > lim) snapped = lim;
-            best_T = snapped;
         }
         return best_T;
     }
@@ -509,6 +508,147 @@ inline bool r9700_graft_suffix_at_node(strata::spec::TreePlan16& plan,
                        : (match_len == 5) ? 0.82f
                        : (match_len == 4) ? 0.76f : 0.68f;
     return r9700_graft_chain_at_node(plan, attach_u, sbuf, nullptr, std::min(k, k_cap), p_step);
+}
+
+/// True iff a root 128K SAM match is high-certainty enough to trigger Zero-Draft Fast-Skip
+/// (skipping the ~1.30 ms DFlash2 GPU launch via solo_df2_defer and verifying an instant 12-28 tok Tree32).
+inline bool r9700_sam_should_fast_skip(const strata::spec::SamProposal& prop) {
+    if (prop.n_branches < 1) return false;
+    static const int min_l = [] {
+        const char* e = std::getenv("STRATA_R9700_Q4_SAM_SKIP_MIN_L");
+        return (e && e[0]) ? std::clamp(std::atoi(e), 3, 32) : 7;
+    }();
+    static const float min_p = [] {
+        const char* e = std::getenv("STRATA_R9700_Q4_SAM_SKIP_MIN_P");
+        return (e && e[0]) ? std::clamp((float) std::atof(e), 0.50f, 0.99f) : 0.85f;
+    }();
+    static const int min_k = [] {
+        const char* e = std::getenv("STRATA_R9700_Q4_SAM_SKIP_MIN_K");
+        return (e && e[0]) ? std::clamp(std::atoi(e), 4, 28) : 10;
+    }();
+    const auto& b0 = prop.branches[0];
+    if (b0.cont_len < min_k || b0.step_prob[0] < min_p) return false;
+    if (prop.match_len >= min_l) return true;
+    // Allow L == min_l - 1 (e.g. L=6) ONLY when strongly confirmed by repeated occurrence or very recent recency.
+    const uint32_t dist = (prop.hist_len > b0.last_pos + 1u) ? (prop.hist_len - 1u - b0.last_pos) : 0u;
+    return prop.match_len >= std::max(5, min_l - 1) && (b0.count >= 2 || dist <= 2048u) && b0.step_prob[0] >= 0.87f;
+}
+
+/// Graft a multi-branch 128K SAM proposal (up to 3 distinct branches, up to 28 tokens deep) onto
+/// node `attach_u` (0 for root, or any neural DFlash2 spine/fork node) in `plan` using Dirichlet-smoothed
+/// step-by-step survival probabilities and Bayesian agreement boosting.
+inline bool r9700_graft_sam_at_node(strata::spec::TreePlan16& plan,
+                                    int attach_u,
+                                    const strata::spec::SamProposal& prop,
+                                    bool dominant = false) {
+    if (plan.T < 1 || attach_u < 0 || attach_u >= plan.T || prop.n_branches < 1 || prop.match_len < 3) return false;
+    const float r_attach = plan.reach[attach_u];
+    if (r_attach <= 1e-4f) return false;
+
+    constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+    constexpr int kPoolMax = 128;
+    struct Cand {
+        int32_t tok;
+        int src_par;
+        int depth;
+        float reach;
+    };
+    Cand pool[kPoolMax];
+    int n_pool = 0;
+    for (int u = 0; u < plan.T && n_pool < kMaxT; ++u) {
+        pool[n_pool++] = {plan.tok[u], plan.parent[u], plan.depth[u], plan.reach[u]};
+    }
+
+    const int max_depth_cap = (dominant || prop.match_len >= 8)
+        ? (kMaxT - 1)
+        : ((prop.match_len >= 6) ? 14 : ((prop.match_len == 5) ? 10 : ((prop.match_len == 4) ? 5 : 3)));
+    const float min_reach = dominant ? 0.05f : 0.11f;
+
+    int added_or_boosted = 0;
+    const int nb = std::min(prop.n_branches, strata::spec::SamProposal::kMaxBranches);
+    for (int b = 0; b < nb; ++b) {
+        const strata::spec::SamBranch& br = prop.branches[b];
+        if (br.cont_len < 1) continue;
+        int cur = attach_u;
+        float r = r_attach;
+        const int lim = std::min({br.cont_len, max_depth_cap, strata::spec::SamBranch::kMaxCont});
+        for (int i = 0; i < lim && n_pool < kPoolMax; ++i) {
+            const float ps = std::clamp(br.step_prob[i], 0.01f, 0.992f);
+            r *= ps;
+            if (r < min_reach) break;
+            const int32_t tk = br.cont_toks[i];
+            int match = -1;
+            for (int j = 1; j < n_pool; ++j) {
+                if (pool[j].src_par == cur && pool[j].tok == tk) { match = j; break; }
+            }
+            if (match >= 0) {
+                const float ra = pool[match].reach;
+                const float boosted = std::min(0.992f, std::max(ra, r) + 0.15f * std::min(ra, r));
+                if (boosted > ra + 1e-4f) {
+                    pool[match].reach = boosted;
+                    ++added_or_boosted;
+                }
+                // Blend SAM's continuation survival toward agreed node without letting weak L=3 inherit 0.95!
+                r = std::min(pool[match].reach, 0.55f * r + 0.45f * pool[match].reach);
+                cur = match;
+            } else {
+                const int d = pool[cur].depth + 1;
+                if (d >= kMaxT) break;
+                const int idx = n_pool++;
+                pool[idx] = {tk, cur, d, r};
+                cur = idx;
+                ++added_or_boosted;
+            }
+        }
+    }
+    if (added_or_boosted == 0) return false;
+
+    int map_out[kPoolMax];
+    for (int i = 0; i < n_pool; ++i) map_out[i] = -1;
+    strata::spec::TreePlan16 out{};
+    out.tok[0] = pool[0].tok;
+    out.parent[0] = -1;
+    out.depth[0] = 0;
+    out.anc_mask[0] = 0u;
+    out.reach[0] = 1.0f;
+    map_out[0] = 0;
+    int cnt = 1;
+    while (cnt < kMaxT) {
+        int best = -1;
+        float best_r = 0.0f;
+        for (int i = 1; i < n_pool; ++i) {
+            if (map_out[i] >= 0) continue;
+            if (pool[i].src_par < 0 || map_out[pool[i].src_par] < 0) continue;
+            if (pool[i].reach > best_r) { best_r = pool[i].reach; best = i; }
+        }
+        if (best < 0 || best_r <= 1e-5f) break;
+        const int pout = map_out[pool[best].src_par];
+        out.tok[cnt] = pool[best].tok;
+        out.parent[cnt] = pout;
+        out.depth[cnt] = out.depth[pout] + 1;
+        out.anc_mask[cnt] = out.anc_mask[pout] | (1u << pout);
+        out.reach[cnt] = best_r;
+        map_out[best] = cnt;
+        ++cnt;
+    }
+    out.T = cnt;
+    plan = out;
+    return true;
+}
+
+/// Build an instant Zero-Draft Fast-Skip TreePlan16 (T <= 32) directly from a high-certainty
+/// multi-branch 128K SAM match (cost < 5 us, zero DFlash2 GPU launch).
+inline void r9700_build_sam_only_tree32(int32_t anchor_tok,
+                                        const strata::spec::SamProposal& prop,
+                                        strata::spec::TreePlan16& out) {
+    out = {};
+    out.T = 1;
+    out.tok[0] = anchor_tok;
+    out.parent[0] = -1;
+    out.depth[0] = 0;
+    out.anc_mask[0] = 0u;
+    out.reach[0] = 1.0f;
+    (void) r9700_graft_sam_at_node(out, 0, prop, /*dominant=*/true);
 }
 
 

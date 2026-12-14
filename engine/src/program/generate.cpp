@@ -121,6 +121,7 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/draft_cap.hpp"
+#include "strata/kernels/r9700_suffix_sam.hpp"
 #endif
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kva.hpp"
@@ -4827,6 +4828,7 @@ int main(int argc, char** argv) {
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
     strata::spec::SuffixDrafter::set_v2_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX", true));   // REVIEW-NV M3: released index unless R9700/NV #8211 active
+    strata::spec::SuffixDrafter::set_sam_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM", true));     // R9700 Addition 3: 128K Incremental SAM (off unless STRATA_R9700_Q4=1)
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
@@ -24032,9 +24034,38 @@ int main(int argc, char** argv) {
             int tr_k = 0, tr_match = 0;
             std::vector<int32_t> sbuf((size_t) S, 0);
             const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
+#if defined(STRATA_HAVE_DFLASH2)
+            static thread_local strata::kernels::R9700GpuSuffixSam srv_gpu_sam;
+            static thread_local cudaStream_t srv_gpu_sam_stream = nullptr;
+            static thread_local bool srv_gpu_sam_init_done = false;
+            const bool srv_gpu_sam_on = sfx_on && n_stages == 1 &&
+                strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_GPU_SAM", true);
+            if (srv_gpu_sam_on && !srv_gpu_sam_init_done) {
+                srv_gpu_sam_init_done = true;
+                if (cudaStreamCreateWithFlags(&srv_gpu_sam_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                    (void) srv_gpu_sam.init(strata::kernels::R9700GpuSuffixSam::kDefaultCap, srv_gpu_sam_stream);
+                } else {
+                    (void) cudaGetLastError();
+                    srv_gpu_sam_stream = nullptr;
+                }
+            }
+#endif
             if (sfx_on) {
                 sfx.reset();
-                for (int64_t t : ids) sfx.append((int32_t) t);
+                if (sfx.sam_mode() && !ids.empty()) {
+                    std::vector<int32_t> ids32(ids.size());
+                    for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (srv_gpu_sam_on && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
+                        srv_gpu_sam.reset(srv_gpu_sam_stream);
+                        srv_gpu_sam.ingest_host(ids32.data(), (int) ids32.size(), srv_gpu_sam_stream);
+                        (void) cudaStreamSynchronize(srv_gpu_sam_stream);
+                    }
+#endif
+                    sfx.append(ids32.data(), ids32.size());
+                } else {
+                    for (int64_t t : ids) sfx.append((int32_t) t);
+                }
                 sfx.set_prompt_len(ids.size());
             }
             if (o.lookup_chain > 0) {
@@ -24994,15 +25025,43 @@ int main(int argc, char** argv) {
 #endif
             const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
             bool df2_deferred = false;
+            bool dfr_sam_fast_skip = false;
+            strata::spec::SamProposal dfr_sam_prop{};
+            int sam_skip_fail_streak = 0;
+            int sam_skip_cooldown = 0;
+            const bool srv_sam_fast_skip_on = req_df2 && o.suffix_draft > 0 && sfx.sam_mode() &&
+                strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM_FAST_SKIP", true);
             int dfr_n = 0;
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
-            // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min): the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
+            // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
+            // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
-                if (o.suffix_draft <= 0 || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2 || (use_mtp && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", true))) return false;
+                if (o.suffix_draft <= 0 || !req_df2 || (use_mtp && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false))) return false;
+                if (srv_sam_fast_skip_on && serve_ubtree_ready && req_sp.greedy && req_sp.temperature <= 0.0f &&
+                    hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
+                    (p + (int64_t) (a_ + 1) + 4 <= o.max_context)) {
+                    if (sam_skip_cooldown > 0) {
+                        --sam_skip_cooldown;
+                    } else {
+                        strata::spec::SamProposal sp_skip{};
+                        const int skip_cap = std::min(strata::spec::SamBranch::kMaxCont, S_look - 1);
+                        if (sfx.propose_sam(skip_cap, sp_skip) && strata::core::r9700_sam_should_fast_skip(sp_skip)) {
+                            df2_deferred = true;
+                            dfr_sam_fast_skip = true;
+                            dfr_sam_prop = sp_skip;
+                            dfr_n = a_ + 1;
+                            dfr_pos = p;
+                            dfr_anchor = outv[(size_t) a_];
+                            return true;
+                        }
+                    }
+                }
+                if (df2_skip_min <= 0 && shadow_skip_min == 0) return false;
                 const int ks = sfx.propose(S_look - 1, sbuf.data());
+                if (srv_sam_fast_skip_on && sfx.last_source() == 1) return false;
                 if (!strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) return false;
-                df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
+                df2_deferred = true; dfr_sam_fast_skip = false; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
             static const bool solo_df2_defer = [] {
@@ -25037,6 +25096,7 @@ int main(int argc, char** argv) {
             const bool srv_dink_on = (req_df2 || srv_mtp_tree) && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
             static const bool r97_trace = [] { const char* e = std::getenv("STRATA_R9700_Q4_DRAFT_TRACE"); return e && e[0] == '1'; }();
             int64_t tr_chain1 = 0, tr_chain2 = 0, tr_b1_d7_hit = 0, tr_b2_tok_acc = 0, tr_sfx_root = 0, tr_sfx_spine = 0;
+            int64_t tr_sam_skip = 0, tr_sam_skip_acc = 0;
             int64_t tr_hist[33] = {};
             double tr_b1_ms = 0.0, tr_b2_ms = 0.0;
             auto copy_tree8_to_16 = [](const strata::spec::TreePlan& t8, strata::spec::TreePlan16& t16) {
@@ -25405,15 +25465,13 @@ int main(int argc, char** argv) {
                 int sfx_pad = 0;      // a learning stretch's lookup window longer than the proposal: the filler rows (DraftPolicy::Pick::pad)
                 int sfx_match = 0;
                 bool dfr_lookup = false;
+                bool sam_fast_skip_round = false;
                 int dfr_T = 0, dfr_match = 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (df2_deferred) {   // the draft skipped for a long lookup match: the lookup if the policy takes it, else the draft now (same taps and rows)
+                if (df2_deferred) {   // the draft skipped for a long lookup match or R9700 SAM fast-skip: build instant Tree32 or fall back to draft now
                     df2_deferred = false;
-                    const int kd = sfx.propose(S_look - 1, sbuf.data());
-                    const int md = sfx.last_match();
-                    const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
-                    if (kd > 0 && pk.lookup) {
-                        dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                    if (dfr_sam_fast_skip) {
+                        dfr_sam_fast_skip = false;
                         if (solo_df2_defer && n_stages == 1) {
                             if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             const int off0 = (int) (dfr_pos % 2048);
@@ -25429,17 +25487,49 @@ int main(int argc, char** argv) {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         }
+                        strata::core::r9700_build_sam_only_tree32(dfr_anchor, dfr_sam_prop, srv_tree16);
+                        srv_have_tree = (srv_tree16.T >= 2);
+                        sam_fast_skip_round = srv_have_tree;
+                        from_sfx = srv_have_tree;
+                        sfx_match = dfr_sam_prop.match_len;
+                        if (srv_have_tree) {
+                            ++tr_sam_skip;
+                            const int k0 = std::min<int>((int) sbuf.size(), dfr_sam_prop.branches[0].cont_len);
+                            for (int i = 0; i < k0; ++i) sbuf[(size_t) i] = dfr_sam_prop.branches[0].cont_toks[i];
+                        }
                     } else {
-                        if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
-                        float pp[strata::core::Dflash2Drafter::kDrafts];
-                        const Clock::time_point tb1_d0 = Clock::now();
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                        tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_d0).count();
-                        srv_have_tree = false;
-                        if (srv_ubtree_req && df2.tree16_mode()) { df2.last_tree16(srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
-                        else if (srv_ubtree_req && df2.tree_mode()) { strata::spec::TreePlan t8{}; df2.last_tree(t8); copy_tree8_to_16(t8, srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
-                        run_df2_chain(dfr_pos + dfr_n, dd, pp);
+                        const int kd = sfx.propose(S_look - 1, sbuf.data());
+                        const int md = sfx.last_match();
+                        const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
+                        if (kd > 0 && pk.lookup) {
+                            dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                            if (solo_df2_defer && n_stages == 1) {
+                                if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                const int off0 = (int) (dfr_pos % 2048);
+                                const int n1 = std::min(dfr_n, 2048 - off0);
+                                float* dst1 = df2.defer_rows(dfr_pos, n1, err);
+                                if (dst1 == nullptr || !ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (n1 < dfr_n) {
+                                    float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
+                                    if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                }
+                                solo_dfr_cnt += dfr_n;
+                            } else {
+                                if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            }
+                        } else {
+                            if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                            float pp[strata::core::Dflash2Drafter::kDrafts];
+                            const Clock::time_point tb1_d0 = Clock::now();
+                            if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_d0).count();
+                            srv_have_tree = false;
+                            if (srv_ubtree_req && df2.tree16_mode()) { df2.last_tree16(srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
+                            else if (srv_ubtree_req && df2.tree_mode()) { strata::spec::TreePlan t8{}; df2.last_tree(t8); copy_tree8_to_16(t8, srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
+                            run_df2_chain(dfr_pos + dfr_n, dd, pp);
+                        }
                     }
                 }
 #endif
@@ -25466,7 +25556,7 @@ int main(int argc, char** argv) {
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
-                    if (o.suffix_draft > 0 && !first_window) {
+                    if (o.suffix_draft > 0 && !first_window && !sam_fast_skip_round) {
                         const int k = sfx.propose(S_look - 1, sbuf.data());
                         sfx_match = sfx.last_match();
                         if (df2_trace != nullptr) {
@@ -25477,7 +25567,9 @@ int main(int argc, char** argv) {
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
                         const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
-                        if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                        const bool sam_tree_handles_raw = sfx.sam_mode() && srv_ubtree_req && !probabilistic && draft_on &&
+                            sfx.last_source() == 1 && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true);
+                        if (k > 0 && !sam_tree_handles_raw && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
@@ -25566,74 +25658,135 @@ int main(int argc, char** argv) {
                     const int64_t qsa_cap_srv = ub_all_ctx ? 0 : (int64_t) (g.idx_top_k + g.idx_block - 1);
                     const int tree_cap = strata::spec::ubtree_exact_qsa_cap(p, qsa_cap_srv, room_t);
                     if (tree_cap >= 2) {
-                        // Graft v2 SuffixDrafter matches (root + multi-node spine + 2-gram secondary branch) onto TreePlan16/32 at zero GPU cost
-                        if (o.suffix_draft > 0 && tree16_on && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true)) {
+                        // Graft 128K Incremental SAM (or v2 SuffixDrafter) matches onto TreePlan16/32 at zero GPU cost
+                        if (!sam_fast_skip_round && o.suffix_draft > 0 && tree16_on && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true)) {
                             const int sfx_cap = std::min(strata::spec::TreePlan16::kMaxT - 1, S_look - 1);
-                            const int ks_g = from_sfx ? std::min(sfx_cap, std::max(0, T - 1)) : sfx.propose(sfx_cap, sbuf.data());
-                            const int ml_g = from_sfx ? sfx_match : sfx.last_match();
-                            if (ks_g >= 2) {
-                                strata::core::r9700_graft_suffix_tree16(srv_tree16, sbuf.data(), ks_g, ml_g, from_sfx);
-                                ++tr_sfx_root;
-                            } else if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_BIGRAM_GRAFT", false)) {
-                                const auto& sh = sfx.history();
-                                srv_bigram.sync(sh);
-                                if (sh.size() >= 4) {
-                                    int32_t bi_out[8];
-                                    float p1 = 0.0f, pstep = 0.0f;
-                                    const int kbi = srv_bigram.propose(sh, sh[sh.size() - 2], sh[sh.size() - 1], 6, bi_out, p1, pstep);
-                                    if (kbi >= 1) {
-                                        float bip[8];
-                                        bip[0] = p1;
-                                        for (int i = 1; i < kbi; ++i) bip[i] = pstep;
-                                        if (strata::core::r9700_graft_chain_at_node(srv_tree16, 0, bi_out, bip, kbi, pstep)) ++tr_sfx_root;
-                                    }
-                                }
-                            }
-                            // Multi-node spine SuffixDrafter::propose_after() across up to 8 high-reach tree nodes (depth 1..8, < 0.008 ms CPU!)
-                            if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true)) {
-                                struct SpineProbe { int u; int32_t toks[16]; int len; };
-                                SpineProbe probes[12];
-                                int n_probes = 0;
-                                for (int u = 1; u < srv_tree16.T && n_probes < 12; ++u) {
-                                    if (srv_tree16.depth[u] < 1 || srv_tree16.depth[u] > 8) continue;
-                                    if (srv_tree16.reach[u] < 0.06f) break;
-                                    SpineProbe& pr = probes[n_probes];
-                                    pr.u = u;
-                                    pr.len = 0;
-                                    int cur_u = u;
-                                    while (cur_u > 0 && pr.len < 16) {
-                                        pr.toks[pr.len++] = srv_tree16.tok[cur_u];
-                                        cur_u = srv_tree16.parent[cur_u];
-                                    }
-                                    for (int i = 0; i < pr.len / 2; ++i) std::swap(pr.toks[i], pr.toks[pr.len - 1 - i]);
-                                    if (pr.len >= 1) ++n_probes;
-                                }
-                                int grafted_sp = 0;
-                                for (int p_i = n_probes - 1; p_i >= 0 && grafted_sp < 3; --p_i) {
-                                    const SpineProbe& pr = probes[p_i];
-                                    int cur_u = 0;
-                                    for (int d = 0; d < pr.len && cur_u >= 0; ++d) {
-                                        int nxt = -1;
-                                        for (int v = cur_u + 1; v < srv_tree16.T; ++v) {
-                                            if (srv_tree16.parent[v] == cur_u && srv_tree16.tok[v] == pr.toks[d]) { nxt = v; break; }
+                            if (sfx.sam_mode()) {
+                                strata::spec::SamProposal root_sam{};
+                                if (sfx.propose_sam(std::min(strata::spec::SamBranch::kMaxCont, sfx_cap), root_sam) &&
+                                    strata::core::r9700_graft_sam_at_node(srv_tree16, 0, root_sam, from_sfx && root_sam.match_len >= 8)) {
+                                    ++tr_sfx_root;
+                                } else if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_BIGRAM_GRAFT", false)) {
+                                    const auto& sh = sfx.history();
+                                    srv_bigram.sync(sh);
+                                    if (sh.size() >= 4) {
+                                        int32_t bi_out[8];
+                                        float p1 = 0.0f, pstep = 0.0f;
+                                        const int kbi = srv_bigram.propose(sh, sh[sh.size() - 2], sh[sh.size() - 1], 6, bi_out, p1, pstep);
+                                        if (kbi >= 1) {
+                                            float bip[8];
+                                            bip[0] = p1;
+                                            for (int i = 1; i < kbi; ++i) bip[i] = pstep;
+                                            if (strata::core::r9700_graft_chain_at_node(srv_tree16, 0, bi_out, bip, kbi, pstep)) ++tr_sfx_root;
                                         }
-                                        cur_u = nxt;
                                     }
-                                    if (cur_u <= 0) continue;
-                                    int32_t sp_out[32];
-                                    const int ks_sp = sfx.propose_after(pr.toks, pr.len, sfx_cap, sp_out);
-                                    const int ml_sp = sfx.last_match();
-                                    if (ks_sp >= 2 && ml_sp >= 3 &&
-                                        strata::core::r9700_graft_suffix_at_node(srv_tree16, cur_u, sp_out, ks_sp, ml_sp)) {
-                                        ++tr_sfx_spine;
-                                        ++grafted_sp;
+                                }
+                                // Multi-node neural spine & fork O(1) SAM propose_after_sam() across top-8 high-reach prefixes!
+                                if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true)) {
+                                    struct SpineProbe { int32_t toks[16]; int len; };
+                                    SpineProbe probes[8];
+                                    int n_probes = 0;
+                                    for (int u = 1; u < srv_tree16.T && n_probes < 8; ++u) {
+                                        if (srv_tree16.depth[u] < 1 || srv_tree16.depth[u] > 8) continue;
+                                        if (srv_tree16.reach[u] < 0.06f) break;
+                                        SpineProbe& pr = probes[n_probes];
+                                        pr.len = 0;
+                                        int cur_u = u;
+                                        while (cur_u > 0 && pr.len < 16) {
+                                            pr.toks[pr.len++] = srv_tree16.tok[cur_u];
+                                            cur_u = srv_tree16.parent[cur_u];
+                                        }
+                                        for (int i = 0; i < pr.len / 2; ++i) std::swap(pr.toks[i], pr.toks[pr.len - 1 - i]);
+                                        if (pr.len >= 1) ++n_probes;
+                                    }
+                                    int grafted_sp = 0;
+                                    for (int p_i = n_probes - 1; p_i >= 0 && grafted_sp < 4; --p_i) {
+                                        const SpineProbe& pr = probes[p_i];
+                                        int cur_u = 0;
+                                        for (int d = 0; d < pr.len && cur_u >= 0; ++d) {
+                                            int nxt = -1;
+                                            for (int v = cur_u + 1; v < srv_tree16.T; ++v) {
+                                                if (srv_tree16.parent[v] == cur_u && srv_tree16.tok[v] == pr.toks[d]) { nxt = v; break; }
+                                            }
+                                            cur_u = nxt;
+                                        }
+                                        if (cur_u <= 0) continue;
+                                        strata::spec::SamProposal sp_sam{};
+                                        if (sfx.propose_after_sam(pr.toks, pr.len, std::min(strata::spec::SamBranch::kMaxCont, sfx_cap), sp_sam) &&
+                                            (sp_sam.match_len >= 4 || (sp_sam.match_len >= 3 && sp_sam.branches[0].count >= 2)) &&
+                                            strata::core::r9700_graft_sam_at_node(srv_tree16, cur_u, sp_sam, false)) {
+                                            ++tr_sfx_spine;
+                                            ++grafted_sp;
+                                        }
+                                    }
+                                }
+                            } else {
+                                const int ks_g = from_sfx ? std::min(sfx_cap, std::max(0, T - 1)) : sfx.propose(sfx_cap, sbuf.data());
+                                const int ml_g = from_sfx ? sfx_match : sfx.last_match();
+                                if (ks_g >= 2) {
+                                    strata::core::r9700_graft_suffix_tree16(srv_tree16, sbuf.data(), ks_g, ml_g, from_sfx);
+                                    ++tr_sfx_root;
+                                } else if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_BIGRAM_GRAFT", false)) {
+                                    const auto& sh = sfx.history();
+                                    srv_bigram.sync(sh);
+                                    if (sh.size() >= 4) {
+                                        int32_t bi_out[8];
+                                        float p1 = 0.0f, pstep = 0.0f;
+                                        const int kbi = srv_bigram.propose(sh, sh[sh.size() - 2], sh[sh.size() - 1], 6, bi_out, p1, pstep);
+                                        if (kbi >= 1) {
+                                            float bip[8];
+                                            bip[0] = p1;
+                                            for (int i = 1; i < kbi; ++i) bip[i] = pstep;
+                                            if (strata::core::r9700_graft_chain_at_node(srv_tree16, 0, bi_out, bip, kbi, pstep)) ++tr_sfx_root;
+                                        }
+                                    }
+                                }
+                                // Multi-node spine SuffixDrafter::propose_after() across up to 8 high-reach tree nodes (depth 1..8, < 0.008 ms CPU!)
+                                if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SPINE_SUFFIX", true)) {
+                                    struct SpineProbe { int u; int32_t toks[16]; int len; };
+                                    SpineProbe probes[12];
+                                    int n_probes = 0;
+                                    for (int u = 1; u < srv_tree16.T && n_probes < 12; ++u) {
+                                        if (srv_tree16.depth[u] < 1 || srv_tree16.depth[u] > 8) continue;
+                                        if (srv_tree16.reach[u] < 0.06f) break;
+                                        SpineProbe& pr = probes[n_probes];
+                                        pr.u = u;
+                                        pr.len = 0;
+                                        int cur_u = u;
+                                        while (cur_u > 0 && pr.len < 16) {
+                                            pr.toks[pr.len++] = srv_tree16.tok[cur_u];
+                                            cur_u = srv_tree16.parent[cur_u];
+                                        }
+                                        for (int i = 0; i < pr.len / 2; ++i) std::swap(pr.toks[i], pr.toks[pr.len - 1 - i]);
+                                        if (pr.len >= 1) ++n_probes;
+                                    }
+                                    int grafted_sp = 0;
+                                    for (int p_i = n_probes - 1; p_i >= 0 && grafted_sp < 3; --p_i) {
+                                        const SpineProbe& pr = probes[p_i];
+                                        int cur_u = 0;
+                                        for (int d = 0; d < pr.len && cur_u >= 0; ++d) {
+                                            int nxt = -1;
+                                            for (int v = cur_u + 1; v < srv_tree16.T; ++v) {
+                                                if (srv_tree16.parent[v] == cur_u && srv_tree16.tok[v] == pr.toks[d]) { nxt = v; break; }
+                                            }
+                                            cur_u = nxt;
+                                        }
+                                        if (cur_u <= 0) continue;
+                                        int32_t sp_out[32];
+                                        const int ks_sp = sfx.propose_after(pr.toks, pr.len, sfx_cap, sp_out);
+                                        const int ml_sp = sfx.last_match();
+                                        if (ks_sp >= 2 && ml_sp >= 3 &&
+                                            strata::core::r9700_graft_suffix_at_node(srv_tree16, cur_u, sp_out, ks_sp, ml_sp)) {
+                                            ++tr_sfx_spine;
+                                            ++grafted_sp;
+                                        }
                                     }
                                 }
                             }
                         }
                         int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
                             ? std::min(tree_cap, srv_tree16.T)
-                            : srv_dink.choose_tree16_T(srv_tree16, tree_cap);
+                            : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? 1.25 : 0.0);
                         if (T_tree >= 2 && (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size())) {
                             T = T_tree;
                             srv_round_tree = true;
@@ -25642,6 +25795,7 @@ int main(int argc, char** argv) {
                             for (int i = 1; i < T_tree; ++i) {
                                 drafts[(size_t) (i - 1)] = srv_tree16.tok[i];
                                 dprob[(size_t) (i - 1)] = srv_tree16.reach[i];
+                                if (from_sfx && (size_t) (i - 1) < sbuf.size()) sbuf[(size_t) (i - 1)] = srv_tree16.tok[i];
                             }
                         }
                     }
@@ -26014,10 +26168,22 @@ int main(int argc, char** argv) {
                     if (a >= 0 && a <= 32) ++tr_hist[a];
                     if (a >= 7) { ++tr_b1_d7_hit; tr_b2_tok_acc += (a - 7); }
                     if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (sam_fast_skip_round) {
+                        tr_sam_skip_acc += a;
+                        if (a == 0) {
+                            if (++sam_skip_fail_streak >= 2) { sam_skip_cooldown = 4; sam_skip_fail_streak = 0; }
+                        } else {
+                            sam_skip_fail_streak = 0;
+                        }
+                    }
+#endif
                 }
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
                 bool eos = false;
+                int emit_n_gpu = 0;
+                int32_t emit_toks_gpu[64];
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
@@ -26025,10 +26191,18 @@ int main(int argc, char** argv) {
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;
-                    if (sfx_on) sfx.append(outv[(size_t) i]);
+                    if (sfx_on) {
+                        sfx.append(outv[(size_t) i]);
+                        if (emit_n_gpu < 64) emit_toks_gpu[emit_n_gpu++] = outv[(size_t) i];
+                    }
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
+#if defined(STRATA_HAVE_DFLASH2)
+                if (srv_gpu_sam_on && emit_n_gpu > 0 && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
+                    srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, srv_gpu_sam_stream);
+                }
+#endif
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
@@ -26181,7 +26355,7 @@ int main(int argc, char** argv) {
                     if (r_ms > 0.1) {
                         const double r_rate = (double) (a + 1) / r_ms;
                         srv_ub_ema_rate = (srv_ub_ema_rate <= 0.0) ? r_rate : (0.85 * srv_ub_ema_rate + 0.15 * r_rate);
-                        if (req_df2 && !merged) srv_dink.observe(T, r_ms);
+                        if (req_df2 && !merged) srv_dink.observe(T, sam_fast_skip_round ? (r_ms + 1.25) : r_ms);
                     }
                 }
                 x = outv[(size_t) a];
@@ -26204,7 +26378,7 @@ int main(int argc, char** argv) {
             if (r97_trace && req_df2 && produced_n >= 16) {
                 const int64_t tr_rds = std::max<int64_t>(1, rounds - rounds_at_start);
                 std::fprintf(stderr,
-                    "r97_trace: tok=%lld rds=%lld E[C]=%.2f T=%.2f dec_ms=%.1f b1_ms=%.1f(%.2f/rd) b2_ms=%.1f chain1=%lld chain2=%lld d7_hit=%lld b2_acc=%lld sfx_root=%lld sfx_spine=%lld d16_hit=%lld hist=[%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld|%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld]\n",
+                    "r97_trace: tok=%lld rds=%lld E[C]=%.2f T=%.2f dec_ms=%.1f b1_ms=%.1f(%.2f/rd) b2_ms=%.1f chain1=%lld chain2=%lld d7_hit=%lld b2_acc=%lld sfx_root=%lld sfx_spine=%lld sam_skip=%lld(acc=%lld) d16_hit=%lld hist=[%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld|%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld]\n",
                     (long long) produced_n, (long long) tr_rds,
                     (double) produced_n / (double) tr_rds,
                     1.0 + (double) draft_offered / (double) tr_rds,
@@ -26212,6 +26386,7 @@ int main(int argc, char** argv) {
                     (long long) tr_chain1, (long long) tr_chain2,
                     (long long) tr_b1_d7_hit, (long long) tr_b2_tok_acc,
                     (long long) tr_sfx_root, (long long) tr_sfx_spine,
+                    (long long) tr_sam_skip, (long long) tr_sam_skip_acc,
                     (long long) (tr_hist[16]+tr_hist[17]+tr_hist[18]+tr_hist[19]+tr_hist[20]+tr_hist[21]+tr_hist[22]+tr_hist[23]+tr_hist[24]+tr_hist[25]+tr_hist[26]+tr_hist[27]+tr_hist[28]+tr_hist[29]+tr_hist[30]+tr_hist[31]),
                     (long long) tr_hist[0], (long long) tr_hist[1], (long long) tr_hist[2], (long long) tr_hist[3],
                     (long long) tr_hist[4], (long long) tr_hist[5], (long long) tr_hist[6], (long long) tr_hist[7],
