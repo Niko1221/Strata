@@ -169,6 +169,10 @@ def select(src: Path, entrypoint: str, *, tree: bool, include: list[str]) -> lis
 MAIN_ROUTE_FEATURE = "strata_on_main"
 Q4_LITE_SHAPE = "q4_lite"
 MAIN_ROUTE_BACKENDS = ("cuda", "hip", "sycl")
+#: the capability word of a CUDA q4_lite package whose main route keeps the experts without a cache slot in a page-locked RAM tier (engine 0.1.80+, oneeng-0232): the Control moves an
+#: installed v2 .strata file to the main route only when the engine declares it (qwen4_family.MAIN_ROUTE_FOR_LEGACY_BACKENDS)
+Q4S_TIER_FEATURE = "strata_q4s_tier"
+Q4S_TIER_BACKENDS = ("cuda",)
 
 
 def capability_words(shape: str, backend: str, features: list[str] | None = None) -> list[str]:
@@ -177,6 +181,8 @@ def capability_words(shape: str, backend: str, features: list[str] | None = None
     words = list(features or [])
     if shape == Q4_LITE_SHAPE and backend in MAIN_ROUTE_BACKENDS and MAIN_ROUTE_FEATURE not in words:
         words.append(MAIN_ROUTE_FEATURE)               # the q4_lite package's `strata` runs the Qwen4 .strata tiers on the main route (Q4S): the Control reads this word (qwen4_family.ENGINE_CAPABILITY_FLAGS["strata_on_main"])
+    if shape == Q4_LITE_SHAPE and backend in Q4S_TIER_BACKENDS and Q4S_TIER_FEATURE not in words:
+        words.append(Q4S_TIER_FEATURE)                 # its strata has the page-locked tier (generate.cpp, Q4sExpertSource::pin_tier)
     return sorted(set(words))
 
 

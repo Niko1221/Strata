@@ -24,9 +24,12 @@ import package_engine  # noqa: E402
 
 class CapabilityWords(unittest.TestCase):
     def test_q4_lite_packages_of_cuda_hip_sycl_declare_the_main_route(self):
-        for backend in ("cuda", "hip", "sycl"):
+        for backend in ("hip", "sycl"):
             with self.subTest(backend=backend):
                 self.assertEqual(package_engine.capability_words("q4_lite", backend), ["strata_on_main"])
+        # CUDA's main route has the page-locked tier: the word that lets the Control move an installed v2 file to it
+        self.assertEqual(package_engine.capability_words("q4_lite", "cuda"), ["strata_on_main", "strata_q4s_tier"])
+        self.assertEqual(package_engine.capability_words("", "cuda"), [])
 
     def test_the_sycl_port_variant_is_not_left_out(self):
         # the packagers pass no features of their own to package_engine; the variant is not an input of the rule any more

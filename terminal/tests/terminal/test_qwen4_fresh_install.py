@@ -169,7 +169,7 @@ class FreshSandboxNoKeptFeed(unittest.TestCase):
         os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
         cuda = {"platform": "windows-x86_64", "backend": "cuda", "runtime": "0.1.79"}
         with self.fresh(cuda):
-            self.assertEqual(F.planned_features(None, "cuda"), {"strata_on_main"})
+            self.assertEqual(F.planned_features(None, "cuda"), {"strata_on_main", "strata_q4s_tier"})   # + the page-locked tier word (CUDA)
             self.assertEqual(F.planned_features(None, "hip"), {"strata_on_main"})
             self.assertTrue(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=12.0, ram_gib=64.0))        # a fresh 12 GB NVIDIA PC: main
             self.assertFalse(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=32.0, ram_gib=64.0))

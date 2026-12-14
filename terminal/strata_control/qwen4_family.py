@@ -66,6 +66,15 @@ MAIN_DEFAULT_BACKENDS = ("cuda", "sycl")
 #: goes to the main route).  Measured 2026-12-10 on the owner PC (RTX 5070 12 GB, Windows, the app's own 9.8K-token prompt, one run each): v2 Compact answers at 77.3 and 74.3 tok/s on strata-q4-lite and at 45.8 and 27.7 tok/s on the main route,
 #: because q4-lite streams the 15 % of v2 that does not fit well, while the Control's fit numbers call v2 Compact "not fitting" on every card under 16 GB.  True = judge a v2 file like any other (the rule of the brief, literally).
 MAIN_ROUTE_FOR_LEGACY = False
+#: ... on these backends an installed v2 file DOES go to the main route, whether it fits the card or not (RAM permitting), once the installed engine declares ENGINE_CAPABILITY_FLAGS["q4s_tier"]
+#: (the engine whose main route keeps the experts without a cache slot in page-locked RAM and DMAs them, and lends the prompt path no cache slot when every expert fits).  Owner, 2026-12-14:
+#: one engine; he accepts the short-decode loss on a 12 GB card for the prompt and long-context gains.  Measured (oneeng-0232 13c51e5d19 engine, tok/s, prompt 4K / 16K, decode short / 1K / 4K / 16K):
+#:   RTX 5070 12 GB, Windows, v2 Compact:  main 3311 / 3493, 117.7 / 127.2 / 161.3 / 175.6   q4-lite 1561 / 1521, 130.2 / 128.9 / 119.2 / 115.0
+#:   RTX 5090 whole card (fits), Linux:   v2 Compact main 11304 / 11033, 316.2 / 319.1 / 428.3 / 511.6   q4-lite 8365 / 7712, 318.2 / 299.7 / 308.8 / 314.7
+#:                                         v2 Balanced main 10783 / 10397, 319.7 / 320.2 / 383.3 / 360.8   q4-lite 7927 / 7316, 318.1 / 290.8 / 297.9 / 277.4
+#:   RTX 5090 held at 16 GB, v2 Compact (fits):  main 7855 / -, 340.0 / 328.2 / 443.1 / 504.2   q4-lite 8370 / 7685, 338.0 / 319.9 / 308.8 / 319.2
+#: Intel (sycl) v2 follows after the picture-budget check; AMD (hip) is the owner's.  An engine without the word keeps v2 on q4-lite (its main route lost: 46 / 28 against 77 / 74 tok/s above).
+MAIN_ROUTE_FOR_LEGACY_BACKENDS = ("cuda",)
 
 
 def qwen4_on_main_forced(env: dict | None = None) -> bool | None:
@@ -144,11 +153,14 @@ def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, mod
         return False
     if not MAIN_ROUTE_PICTURES.get(be, True) and (DEFAULT_VISION if pictures is None else bool(pictures)):
         return False                                          # Intel Arc: the main route has no picture reader, so a tier that reads pictures (the default: `pictures` None) stays on strata-q4-lite
-    if not MAIN_ROUTE_FOR_LEGACY and model_bytes and generation_of(MODEL_FILES[build], model_bytes) == TIER_V2_NAME:
-        return False                                          # an installed v2 file stays on strata-q4-lite until it is updated (MAIN_ROUTE_FOR_LEGACY)
+    v2 = bool(model_bytes) and generation_of(MODEL_FILES[build], model_bytes) == TIER_V2_NAME
+    v2_main = v2 and be in MAIN_ROUTE_FOR_LEGACY_BACKENDS and engine_declares_for(ENGINE_CAPABILITY_FLAGS["q4s_tier"], components, be)
+    if v2 and not MAIN_ROUTE_FOR_LEGACY and not v2_main:
+        return False                                          # an installed v2 file stays on strata-q4-lite until it is updated, or until an engine with the page-locked tier is in (MAIN_ROUTE_FOR_LEGACY_BACKENDS)
     vram = vram_gib if vram_gib is not None else route_vram_gib(be)
-    if qwen4_fit.fits_card(build, vram, ctx, model_bytes=model_bytes) is not False:
-        return False
+    fit = qwen4_fit.fits_card(build, vram, ctx, model_bytes=model_bytes)
+    if fit is None or (fit and not v2_main):
+        return False                                          # a card that cannot be judged; a tier that fits (v2 with the tier engine: main, see MAIN_ROUTE_FOR_LEGACY_BACKENDS)
     ram = ram_gib if ram_gib is not None else route_ram_gib()
     return ram is None or float(ram) >= qwen4_fit.main_ram_need_gib(build, vram, ctx, model_bytes=model_bytes)
 
@@ -444,7 +456,7 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 #: version cannot say; only the serving port will declare the flag.  The tier offer on Intel needs ALL of: the flag in the installed engine, the engine holding the strata-q4-lite program, and Windows this round
 #: (sycl_tiers_platform; Linux Intel keeps the UD-only offer).  The Control cannot see the feed before it installs an engine, so: an existing Intel user gets the tiers after the engine update that declares the flag
 #: has landed, a fresh Intel PC after its first engine install.  With any engine that does not declare it the offer is unchanged (UD builds only).
-ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main"}
+ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main", "q4s_tier": "strata_q4s_tier"}
 
 
 #: WHAT THE ENGINE OF THIS CONTROL DECLARES, for a decision taken BEFORE that engine is on the disk (a fresh install: the Pictures screen, the model list, the route preview; the install itself installs the engine first and then
@@ -453,7 +465,7 @@ ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "stra
 PLANNED_ENGINE_FEATURES = ("strata_on_main",)
 #: ... per backend, what THIS release's packages declare (package_engine.py writes strata_on_main into every q4_lite package of cuda / hip / sycl; the 0.1.79 SYCL port, the only SYCL package that serves the tiers, declares
 #: strata_tiers too).  Used when no feed is kept; strata_tiers is judged with the port's own card rule (feed.engine_fit_reasons: Windows B70 / B65 = bmg-g31 only) so an older Arc card still lists none.
-PLANNED_FEATURES_BY_BACKEND = {"cuda": ("strata_on_main",), "hip": ("strata_on_main",), "sycl": ("strata_on_main", "strata_tiers")}
+PLANNED_FEATURES_BY_BACKEND = {"cuda": ("strata_on_main", "strata_q4s_tier"), "hip": ("strata_on_main",), "sycl": ("strata_on_main", "strata_tiers")}
 #: the first q4_lite engine version that declares strata_on_main (the Control that has the route default ships engines of this generation); an older feed entry that carries no `features` is judged by it
 PLANNED_MAIN_ENGINE_MIN = "0.1.79"
 
