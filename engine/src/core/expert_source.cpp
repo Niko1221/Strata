@@ -5755,7 +5755,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
-    if (d.fetch_admit > 0 && d.plan != nullptr && d.plan->pcie_mode == 0)
+    if (d.fetch_can(d.layers) && d.plan->pcie_mode == 0)
         d.src->begin_pcie_layer(d.layers, ids, n_tok * k);
     pt("begun");
     if (!d.usage.empty())
