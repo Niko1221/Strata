@@ -1508,6 +1508,255 @@ __global__ void __launch_bounds__(THREADS, 3) attn_flash_split_r97_kernel(
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
+
+// Addition 2 Milestone 4: RDNA4 Matrix-Core WMMA Flash-Split-8 QSA Decode Attention!
+// - n_splits = 8 (T=8..32 -> 128..512 CTAs across 64 CUs, 4x less part_acc traffic -> 31 MB in Infinity Cache!)
+// - 256 threads (8 waves/CTA), 32-cell tiles, Q[12, 256] staged ONCE per split in s_q[16][264]
+// - 100% coalesced 256B/warp K & V loads, 8-wave D-parallel Q@K^T WMMA (2 WMMAs/wave/16 cells)
+//   + 1-wave 32-cell online softmax + 8-wave D-parallel P@V WMMA (o_acc[2] = 16 VGPRs!)
+// - 20.8 KB total LDS (s_vt[256][18]: 0-conflict WMMA loads!) -> 3 CTAs/CU = 24 waves/CU, PRIV=0!
+template <int KV_MODE>
+__global__ void __launch_bounds__(THREADS, 2) attn_flash_wmma_split8_r97_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+    float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+    int n_splits, int cap, long long scratch_stride) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
+    using f32x8_t = float    __attribute__((ext_vector_type(8)));
+
+    const int qi_b = (int) blockIdx.x;
+    const int kvh  = (int) blockIdx.y;
+    const int sp_i = (int) blockIdx.z;
+
+    q        += (size_t) qi_b * (size_t) (n_kv_heads * G) * HD;
+    ids      += (size_t) qi_b * (size_t) cap;
+    step     += (size_t) qi_b * kStepCount;
+    part_acc += (size_t) qi_b * (size_t) scratch_stride;
+    part_m   += (size_t) qi_b * (size_t) scratch_stride;
+    part_l   += (size_t) qi_b * (size_t) scratch_stride;
+
+    const int t    = (int) threadIdx.x;  // 0..255
+    const int wave = t >> 5;             // 0..7
+    const int lane = t & 31;             // 0..31
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int n_ids = __ldg(step + kStepWidth);
+    const int slot  = kvh * n_splits + sp_i;
+
+    constexpr int TILE = 32;
+    const int n_tiles_tot = (n_ids + TILE - 1) / TILE;
+    const int tiles_per   = (n_tiles_tot + n_splits - 1) / n_splits;
+    const int tile0       = sp_i * tiles_per;
+    const int tile1       = min(n_tiles_tot, tile0 + tiles_per);
+
+    if (tile0 >= tile1) {
+        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        return;
+    }
+
+    __shared__ __align__(16) _Float16 s_q[16][HD + 8];       // 8,448 B (kept across all tiles!)
+    __shared__ union {
+        __align__(16) _Float16 s_k[16][HD + 8];              // 8,448 B
+        __align__(4)  _Float16 s_vt[HD][18];                 // 9,216 B (stride 18 -> 9 banks, 0-conflict WMMA loads!)
+        float s_part[8][G][16];                              // 6,144 B
+    } u;
+    __shared__ float s_sp[G][TILE];                          // 1,536 B
+    __shared__ __align__(16) _Float16 s_p[16][TILE + 8];     // 1,280 B
+    __shared__ long long srow[TILE];                         //   256 B
+    __shared__ float sm_run[G];                              //    48 B
+    __shared__ float sl_run[G];                              //    48 B
+    __shared__ float s_alpha[G];                             //    48 B -> 20,880 B total LDS (3 CTAs/CU!)
+
+    // 1. Load Q[0..G-1][0..HD-1] ONCE into s_q (zero-pad rows G..15 and s_p rows G..15)
+    const float* qkvh = q + (size_t) (kvh * G) * HD;
+    for (int i = t; i < G * (HD / 4); i += 256) {
+        const int hr = i / (HD / 4);
+        const int d4 = (i % (HD / 4)) * 4;
+        const float4 qv = *reinterpret_cast<const float4*>(qkvh + (size_t) hr * HD + d4);
+        s_q[hr][d4 + 0] = (_Float16) qv.x;
+        s_q[hr][d4 + 1] = (_Float16) qv.y;
+        s_q[hr][d4 + 2] = (_Float16) qv.z;
+        s_q[hr][d4 + 3] = (_Float16) qv.w;
+    }
+    for (int i = t; i < (16 - G) * (HD / 8); i += 256) {
+        const int hr = G + i / (HD / 8);
+        const int d8 = (i % (HD / 8)) * 8;
+        *reinterpret_cast<uint4*>(&s_q[hr][d8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    for (int i = t; i < (16 - G) * (TILE / 8); i += 256) {
+        const int hr = G + i / (TILE / 8);
+        const int c8 = (i % (TILE / 8)) * 8;
+        *reinterpret_cast<uint4*>(&s_p[hr][c8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (t < G) { sm_run[t] = -FLT_MAX; sl_run[t] = 0.0f; }
+    __syncthreads();
+
+    // 8 waves cover D = 256 -> each wave owns 32 output dims (2 WMMA columns: dt = 0, 1) -> ONLY 16 VGPRs!
+    f32x8_t o_acc[2];
+    o_acc[0] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    o_acc[1] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll 1
+    for (int tile = tile0; tile < tile1; ++tile) {
+        const int c0 = tile * TILE;
+        const int n_here = min(TILE, n_ids - c0);
+        if (t < TILE) {
+            long long r = -1;
+            if (t < n_here) {
+                const int cell = ids[c0 + t];
+                const long long page = (long long) p.page_table[cell / page_size];
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            }
+            srow[t] = r;
+        }
+        __syncthreads();
+
+        // 2. Scores S[G, 32] = Q[G, 256] @ K[32, 256]^T in 2 x 16-cell halves via 8-wave D-parallel WMMA
+#pragma unroll 1
+        for (int h16 = 0; h16 < 2; ++h16) {
+            const int cb = h16 * 16;
+            if (cb >= n_here) {
+                for (int idx = t; idx < G * 16; idx += 256) s_sp[idx >> 4][cb + (idx & 15)] = -FLT_MAX;
+                continue;
+            }
+            // Coalesced 256B/warp K load: 8 waves x 2 passes = 16 cells, 32 lanes x 8 dims = 256 dims!
+            const int d8 = lane * 8;
+#pragma unroll
+            for (int p2 = 0; p2 < 2; ++p2) {
+                const int lc = p2 * 8 + wave;
+                const int c = cb + lc;
+                const long long r = (c < n_here) ? srow[c] : -1LL;
+                if (r >= 0) {
+                    float k8[8];
+                    load8<KV_MODE>(p, false, r, d8, k8);
+                    _Float16 kh[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) kh[j] = (_Float16) k8[j];
+                    *reinterpret_cast<uint4*>(&u.s_k[lc][d8]) = *reinterpret_cast<const uint4*>(kh);
+                } else {
+                    *reinterpret_cast<uint4*>(&u.s_k[lc][d8]) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            __syncthreads();
+
+            f32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int dt = 0; dt < 2; ++dt) {
+                const int d0 = wave * 32 + dt * 16;
+                const uint4 qa_u = *reinterpret_cast<const uint4*>(&s_q[l16][d0 + hi * 8]);
+                const uint4 kb_u = *reinterpret_cast<const uint4*>(&u.s_k[l16][d0 + hi * 8]);
+                const uint32_t qa_w[4] = {qa_u.x, qa_u.y, qa_u.z, qa_u.w};
+                const uint32_t kb_w[4] = {kb_u.x, kb_u.y, kb_u.z, kb_u.w};
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                    __builtin_bit_cast(f16x8_t, qa_w), __builtin_bit_cast(f16x8_t, kb_w), acc);
+            }
+            __syncthreads();  // u.s_k is dead -> reuse union for u.s_part!
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = hi * 8 + i;
+                if (h < G) u.s_part[wave][h][l16] = acc[i];
+            }
+            __syncthreads();
+            for (int idx = t; idx < G * 16; idx += 256) {
+                const int h  = idx >> 4;
+                const int lc = idx & 15;
+                const int c  = cb + lc;
+                const bool ok = (c < n_here && srow[c] >= 0);
+                const float sum = ((u.s_part[0][h][lc] + u.s_part[1][h][lc]) + (u.s_part[2][h][lc] + u.s_part[3][h][lc])) +
+                                  ((u.s_part[4][h][lc] + u.s_part[5][h][lc]) + (u.s_part[6][h][lc] + u.s_part[7][h][lc]));
+                s_sp[h][c] = ok ? (sum * scale) : -FLT_MAX;
+            }
+            __syncthreads();
+        }
+
+        // 3. Exact 1-wave-per-head online softmax over 32 cells -> s_p[G][32]
+        for (int h = wave; h < G; h += 8) {
+            const float a = s_sp[h][lane];
+            const float m_tile = warp_max_x<true>(a);
+            const float m_old  = sm_run[h];
+            const float m_new  = fmaxf(m_old, m_tile);
+            const float alpha  = (m_old == -FLT_MAX) ? 0.0f : __expf(m_old - m_new);
+            const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m_new) : 0.0f;
+            s_p[h][lane] = (_Float16) ea;
+            const float l_tile = warp_sum_x<true>(ea);
+            if (lane == 0) {
+                s_alpha[h] = alpha;
+                sm_run[h]  = m_new;
+                sl_run[h]  = sl_run[h] * alpha + l_tile;
+            }
+        }
+        __syncthreads();
+
+        // Rescale running o_acc[0..1]
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = hi * 8 + i;
+            if (h < G) {
+                const float al = s_alpha[h];
+                o_acc[0][i] *= al;
+                o_acc[1][i] *= al;
+            }
+        }
+
+        // 4. Value sum O[G, 256] += P[G, 32] @ V[32, 256] in 2 x 16-cell halves via 8-wave D-parallel WMMA
+#pragma unroll 1
+        for (int h16 = 0; h16 < 2; ++h16) {
+            const int cb = h16 * 16;
+            if (cb >= n_here) break;
+            const int d8 = lane * 8;
+#pragma unroll
+            for (int p2 = 0; p2 < 2; ++p2) {
+                const int lc = p2 * 8 + wave;
+                const int c = cb + lc;
+                const long long r = (c < n_here) ? srow[c] : -1LL;
+                if (r >= 0) {
+                    float v8[8];
+                    load8<KV_MODE>(p, true, r, d8, v8);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u.s_vt[d8 + j][lc] = (_Float16) v8[j];
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u.s_vt[d8 + j][lc] = (_Float16) 0;
+                }
+            }
+            __syncthreads();
+
+            const uint4 pa_u = *reinterpret_cast<const uint4*>(&s_p[l16][cb + hi * 8]);
+            const uint32_t pa_w[4] = {pa_u.x, pa_u.y, pa_u.z, pa_u.w};
+            const f16x8_t ap = __builtin_bit_cast(f16x8_t, pa_w);
+
+#pragma unroll
+            for (int dt = 0; dt < 2; ++dt) {
+                const int d_col = wave * 32 + dt * 16 + l16;
+                const uint32_t* vp = reinterpret_cast<const uint32_t*>(&u.s_vt[d_col][hi * 8]);
+                const uint32_t vb_w[4] = {vp[0], vp[1], vp[2], vp[3]};
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(ap, __builtin_bit_cast(f16x8_t, vb_w), o_acc[dt]);
+            }
+            __syncthreads();
+        }
+    }
+
+    // 5. Write split partials ONCE!
+    if (t < G) {
+        part_m[slot * G + t] = sm_run[t];
+        part_l[slot * G + t] = sl_run[t];
+    }
+#pragma unroll
+    for (int dt = 0; dt < 2; ++dt) {
+        const int d_col = wave * 32 + dt * 16 + l16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = hi * 8 + i;
+            if (h < G) part_acc[((size_t) slot * G + h) * HD + d_col] = o_acc[dt][i];
+        }
+    }
+#else
+    (void) q; (void) p; (void) ids; (void) step; (void) n_kv_heads; (void) page_size; (void) scale;
+    (void) part_acc; (void) part_m; (void) part_l; (void) n_splits; (void) cap; (void) scratch_stride;
+#endif
+}
+
 template <int U, int CHUNK_SZ = CHUNK>
 __global__ void __launch_bounds__(HD) attn_merge_v2_gate_q8_r97_kernel(
     const float* __restrict__ part_acc, const float* __restrict__ part_m, const float* __restrict__ part_l,
@@ -1880,9 +2129,34 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
     }
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && defined(STRATA_ATTN_PRE75_BUILT)
-    static const bool flash_on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_FLASH", true);
+    static const bool wmma_flash_on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_WMMA_FLASH", true);
+    static const bool flash_on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_FLASH", false);
     static const int flash_splits_env = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_ATTN_FLASH_SPLITS", 0);
-    if (flash_on && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+    if (wmma_flash_on && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+        n_q >= 8 && cap >= 256 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma()) {
+        const int kv_mode = attn_kv_mode(pools);
+        const int n_splits = (flash_splits_env > 0) ? flash_splits_env : 8;
+        const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+        float* part_acc = scratch;
+        float* part_m = scratch + (size_t) n_splits * s.n_head * HD;
+        float* part_l = part_m + (size_t) n_splits * s.n_head;
+        const float scale = 1.0f / sqrtf((float) HD);
+        const dim3 grid((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) n_splits);
+        if (kv_mode == 3)
+            attn_flash_wmma_split8_r97_kernel<3><<<grid, dim3(THREADS), 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
+        else if (kv_mode == 2)
+            attn_flash_wmma_split8_r97_kernel<2><<<grid, dim3(THREADS), 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
+        else if (kv_mode == 1)
+            attn_flash_wmma_split8_r97_kernel<1><<<grid, dim3(THREADS), 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
+        else
+            attn_flash_wmma_split8_r97_kernel<0><<<grid, dim3(THREADS), 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
+        attn_merge_v2_gate_q8_r97_kernel<kMergeU, 0><<<dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st>>>(
+            part_acc, part_m, part_l, n_splits, steps, q_full, static_cast<QsaQ81Block*>(x_q8_1), stride);
+    } else if (flash_on && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
         n_q >= 8 && cap >= 256 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma()) {
         const int kv_mode = attn_kv_mode(pools);
         const int n_splits = (flash_splits_env > 0) ? flash_splits_env : (n_q <= 16 ? 4 : 2);

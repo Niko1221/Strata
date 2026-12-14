@@ -7714,10 +7714,9 @@ __global__ void __launch_bounds__(512, 1) fused_gr_coop_r97_kernel(
     auto coop_bar = [&](int slot) {
         __syncthreads();
         if (tid == 0) {
-            __threadfence();
             __hip_atomic_fetch_add(bar + slot * 16, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            while ((int32_t)(__hip_atomic_load(bar + slot * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
-                __builtin_amdgcn_s_sleep(1);
+            while ((int32_t)(__hip_atomic_load(bar + slot * 16, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
+                __builtin_amdgcn_s_sleep(0);
             }
         }
         __syncthreads();
@@ -7766,7 +7765,6 @@ __global__ void __launch_bounds__(512, 1) fused_gr_coop_r97_kernel(
             const int b = wave * 4 + q;
             const int d = b * 32 + lane;
             const float v = rv[q] * inv * g.a0.w_norm[c * N + d];
-            xn_f32[(size_t) k * D + c * N + d] = v;
             float amax = fabsf(v), qsum = v;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -8085,11 +8083,13 @@ __global__ void __launch_bounds__(512, 1) fused_gr_coop_r97_kernel(
             for (int mt = 0; mt < MTILE; ++mt) {
                 const int tk = mt * 16 + l16;
                 if (tk < n_tok) {
-                    const float* xrow = xn_f32 + (size_t) tk * D + c * N + d0 + half_col + hi * 8;
+                    const float* rbase = (g.a0.apply ? g.a0.R_out : g.a0.R) + (size_t) tk * D + c * N + d0 + half_col + hi * 8;
+                    const float* wnbase = g.a0.w_norm + c * N + d0 + half_col + hi * 8;
+                    const float inv_rs = g.a0.rs[(size_t) tk * HC + c];
 #pragma unroll
                     for (int k = 0; k < 8; ++k) {
                         const float tot_up = u.gout[tk][c][half_col + hi * 8 + k] + acc[mt][k];
-                        u.gout[tk][c][half_col + hi * 8 + k] = xrow[k] * sigmoidf_(tot_up);
+                        u.gout[tk][c][half_col + hi * 8 + k] = (rbase[k] * inv_rs * wnbase[k]) * sigmoidf_(tot_up);
                     }
                 }
             }

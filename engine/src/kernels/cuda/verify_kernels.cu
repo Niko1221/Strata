@@ -4472,10 +4472,9 @@ __global__ void __launch_bounds__(256, 1) gdn_mixer_coop_r97_kernel(
     auto coop_bar = [&](int slot) {
         __syncthreads();
         if (tid == 0) {
-            __threadfence();
             __hip_atomic_fetch_add(bar + slot * 16, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            while ((int32_t)(__hip_atomic_load(bar + slot * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
-                __builtin_amdgcn_s_sleep(1);
+            while ((int32_t)(__hip_atomic_load(bar + slot * 16, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
+                __builtin_amdgcn_s_sleep(0);
             }
         }
         __syncthreads();

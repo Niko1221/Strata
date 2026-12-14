@@ -7481,12 +7481,12 @@ __global__ void __launch_bounds__(256, (TG == 22) ? 2 : 2) native_gu_iq_compact_
                         const int k_lo = t16 + (it << 5);
                         const int kbx_lo = k_lo >> 3;
                         const int iqs_lo = 2 * (k_lo & 7);
-                        const auto rw_lo = Split<TG>::template load<true>(w, kbx_lo, iqs_lo, sgrid);
-                        lo0 += Split<TG>::apply(rw_lo, sx + kbx_lo * 8, iqs_lo);
                         const int k_hi = k_lo + 16;
                         const int kbx_hi = k_hi >> 3;
                         const int iqs_hi = 2 * (k_hi & 7);
+                        const auto rw_lo = Split<TG>::template load<true>(w, kbx_lo, iqs_lo, sgrid);
                         const auto rw_hi = Split<TG>::template load<true>(w, kbx_hi, iqs_hi, sgrid);
+                        lo0 += Split<TG>::apply(rw_lo, sx + kbx_lo * 8, iqs_lo);
                         hi0 += Split<TG>::apply(rw_hi, sx + kbx_hi * 8, iqs_hi);
                     }
                     float v = __fadd_rn(lo0, hi0);
@@ -7508,13 +7508,13 @@ __global__ void __launch_bounds__(256, (TG == 22) ? 2 : 2) native_gu_iq_compact_
                         const int k_lo = t16 + (it << 5);
                         const int kbx_lo = k_lo >> 3;
                         const int iqs_lo = 2 * (k_lo & 7);
-                        const auto rw_lo = Split<TG>::template load<true>(w, kbx_lo, iqs_lo, sgrid);
-                        lo0 += Split<TG>::apply(rw_lo, sx + 0 * XB + kbx_lo * 8, iqs_lo);
-                        lo1 += Split<TG>::apply(rw_lo, sx + 1 * XB + kbx_lo * 8, iqs_lo);
                         const int k_hi = k_lo + 16;
                         const int kbx_hi = k_hi >> 3;
                         const int iqs_hi = 2 * (k_hi & 7);
+                        const auto rw_lo = Split<TG>::template load<true>(w, kbx_lo, iqs_lo, sgrid);
                         const auto rw_hi = Split<TG>::template load<true>(w, kbx_hi, iqs_hi, sgrid);
+                        lo0 += Split<TG>::apply(rw_lo, sx + 0 * XB + kbx_lo * 8, iqs_lo);
+                        lo1 += Split<TG>::apply(rw_lo, sx + 1 * XB + kbx_lo * 8, iqs_lo);
                         hi0 += Split<TG>::apply(rw_hi, sx + 0 * XB + kbx_hi * 8, iqs_hi);
                         hi1 += Split<TG>::apply(rw_hi, sx + 1 * XB + kbx_hi * 8, iqs_hi);
                     }
@@ -9179,8 +9179,8 @@ bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigne
     cudaStream_t s = (cudaStream_t) stream;
     const block_q8_1* X = (const block_q8_1*) x_q8_1;
     block_q8_1* hq = (block_q8_1*) scratch;
-    // Compact grid.y: cap at 64 (or cap_groups if smaller) -> 64 * 16 = 1024 CTAs (GU) / 64 * 32 = 2048 CTAs (DOWN)
-    const unsigned gy_c = (unsigned) (cap_groups < 64 ? cap_groups : 64);
+    // Launch full cap_groups in grid.y so VSORT=2 heavy experts (g=0,1,...) never pair statically with g=64!
+    const unsigned gy_c = (unsigned) cap_groups;
     const dim3 gl_gu((unsigned) (L.n_ff / 32), gy_c);
     const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), gy_c);
     const bool use_compact_gu = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_COMPACT_GU", true);

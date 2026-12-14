@@ -3114,51 +3114,56 @@ __global__ void __launch_bounds__(128) dense_i8_wmma_multi_r97_kernel(
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc[mt][k] = 0.0f;
 
-    for (int ch = 0; ch < nchunks; ++ch) {
-        const int kb0 = ch << 3;
-        const int nb_here = min(8, nb32 - kb0);
-        for (int idx = tid; idx < T * 8; idx += 128) {
-            const int tk = idx >> 3;
-            const int b  = idx & 7;
-            if (b < nb_here) {
-                const Q81Block& xb = xq[(size_t) tk * nb32 + (size_t) (kb0 + b)];
-                const float2 ds = __half22float2(xb.ds);
-                u.x.s_xd[tk][b] = ds.x;
-                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs);
-                const uint32_t q0 = s32[0], q1 = s32[1], q2 = s32[2], q3 = s32[3];
-                const uint32_t q4 = s32[4], q5 = s32[5], q6 = s32[6], q7 = s32[7];
-                uint2* d2 = reinterpret_cast<uint2*>(&u.x.s_xq[tk][b * 32]);
-                d2[0] = make_uint2(q0, q1); d2[1] = make_uint2(q2, q3);
-                d2[2] = make_uint2(q4, q5); d2[3] = make_uint2(q6, q7);
-                if (need_qsum) {
-                    int qsum = 0;
-                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q0, qsum, false);
-                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q1, qsum, false);
-                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q2, qsum, false);
-                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q3, qsum, false);
-                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q4, qsum, false);
-                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q5, qsum, false);
-                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q6, qsum, false);
-                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q7, qsum, false);
-                    u.x.s_xs[tk][b] = ds.x * (float) qsum;
+    auto run_loop = [&](auto gtype_tag) {
+        constexpr int GT = decltype(gtype_tag)::value;
+        for (int ch = 0; ch < nchunks; ++ch) {
+            const int kb0 = ch << 3;
+            const int nb_here = min(8, nb32 - kb0);
+            for (int idx = tid; idx < T * 8; idx += 128) {
+                const int tk = idx >> 3;
+                const int b  = idx & 7;
+                if (b < nb_here) {
+                    const Q81Block& xb = xq[(size_t) tk * nb32 + (size_t) (kb0 + b)];
+                    const float2 ds = __half22float2(xb.ds);
+                    u.x.s_xd[tk][b] = ds.x;
+                    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs);
+                    const uint32_t q0 = s32[0], q1 = s32[1], q2 = s32[2], q3 = s32[3];
+                    const uint32_t q4 = s32[4], q5 = s32[5], q6 = s32[6], q7 = s32[7];
+                    uint2* d2 = reinterpret_cast<uint2*>(&u.x.s_xq[tk][b * 32]);
+                    d2[0] = make_uint2(q0, q1); d2[1] = make_uint2(q2, q3);
+                    d2[2] = make_uint2(q4, q5); d2[3] = make_uint2(q6, q7);
+                    if constexpr (GT == kTypeQ4_K || GT == kTypeQ5_K) {
+                        int qsum = 0;
+                        qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q0, qsum, false);
+                        qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q1, qsum, false);
+                        qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q2, qsum, false);
+                        qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q3, qsum, false);
+                        qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q4, qsum, false);
+                        qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q5, qsum, false);
+                        qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q6, qsum, false);
+                        qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q7, qsum, false);
+                        u.x.s_xs[tk][b] = ds.x * (float) qsum;
+                    } else {
+                        u.x.s_xs[tk][b] = ds.y;
+                    }
                 } else {
-                    u.x.s_xs[tk][b] = ds.y;
+                    u.x.s_xd[tk][b] = 0.0f; u.x.s_xs[tk][b] = 0.0f;
+                    uint2* d2 = reinterpret_cast<uint2*>(&u.x.s_xq[tk][b * 32]);
+                    d2[0] = make_uint2(0u, 0u); d2[1] = make_uint2(0u, 0u);
+                    d2[2] = make_uint2(0u, 0u); d2[3] = make_uint2(0u, 0u);
                 }
-            } else {
-                u.x.s_xd[tk][b] = 0.0f; u.x.s_xs[tk][b] = 0.0f;
-                uint2* d2 = reinterpret_cast<uint2*>(&u.x.s_xq[tk][b * 32]);
-                d2[0] = make_uint2(0u, 0u); d2[1] = make_uint2(0u, 0u);
-                d2[2] = make_uint2(0u, 0u); d2[3] = make_uint2(0u, 0u);
             }
+            __syncthreads();
+            ks4_accum_chunk_r97<GT, MTILE>(w_my, r_ok, ch, kb0, nb_here, u.x.s_xq, u.x.s_xd, u.x.s_xs, wave, l16, hi, acc);
+            __syncthreads();
         }
-        __syncthreads();
-        if (gtype == kTypeQ8_0)       ks4_accum_chunk_r97<kTypeQ8_0, MTILE>(w_my, r_ok, ch, kb0, nb_here, u.x.s_xq, u.x.s_xd, u.x.s_xs, wave, l16, hi, acc);
-        else if (gtype == kTypeQ4_K)  ks4_accum_chunk_r97<kTypeQ4_K, MTILE>(w_my, r_ok, ch, kb0, nb_here, u.x.s_xq, u.x.s_xd, u.x.s_xs, wave, l16, hi, acc);
-        else if (gtype == kTypeQ5_K)  ks4_accum_chunk_r97<kTypeQ5_K, MTILE>(w_my, r_ok, ch, kb0, nb_here, u.x.s_xq, u.x.s_xd, u.x.s_xs, wave, l16, hi, acc);
-        else if (gtype == kTypeQ6_K)  ks4_accum_chunk_r97<kTypeQ6_K, MTILE>(w_my, r_ok, ch, kb0, nb_here, u.x.s_xq, u.x.s_xd, u.x.s_xs, wave, l16, hi, acc);
-        else                          ks4_accum_chunk_r97<kTypeIQ4_XS, MTILE>(w_my, r_ok, ch, kb0, nb_here, u.x.s_xq, u.x.s_xd, u.x.s_xs, wave, l16, hi, acc);
-        __syncthreads();
-    }
+    };
+    (void) need_qsum;
+    if (gtype == kTypeQ8_0)       run_loop(std::integral_constant<int, kTypeQ8_0>{});
+    else if (gtype == kTypeQ4_K)  run_loop(std::integral_constant<int, kTypeQ4_K>{});
+    else if (gtype == kTypeQ5_K)  run_loop(std::integral_constant<int, kTypeQ5_K>{});
+    else if (gtype == kTypeQ6_K)  run_loop(std::integral_constant<int, kTypeQ6_K>{});
+    else                          run_loop(std::integral_constant<int, kTypeIQ4_XS>{});
 
 #pragma unroll
     for (int mt = 0; mt < MTILE; ++mt) {

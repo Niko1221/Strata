@@ -1330,10 +1330,9 @@ __global__ void __launch_bounds__(256, 1) router_shared_coop_r97_kernel(
     auto coop_bar = [&](int slot) {
         __syncthreads();
         if (tid == 0) {
-            __threadfence();
             __hip_atomic_fetch_add(bar + slot * 16, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            while ((int32_t)(__hip_atomic_load(bar + slot * 16, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
-                __builtin_amdgcn_s_sleep(1);
+            while ((int32_t)(__hip_atomic_load(bar + slot * 16, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
+                __builtin_amdgcn_s_sleep(0);
             }
         }
         __syncthreads();
@@ -1349,16 +1348,13 @@ __global__ void __launch_bounds__(256, 1) router_shared_coop_r97_kernel(
         const int k_base   = ks * 512 + wave * 64;
         const uint16_t* w_row = a.w_router + (size_t) r_my * 2048u + k_base;
 
-        auto split3 = [](float v, uint32_t& h, uint32_t& m, uint32_t& l) {
+        auto split2 = [](float v, uint32_t& h, uint32_t& m) {
             uint32_t uv = __float_as_uint(v);
             uint32_t uh = (uv + 0x7fffu + ((uv >> 16) & 1u)) & 0xffff0000u;
             float r1 = v - __uint_as_float(uh);
             uint32_t u1 = __float_as_uint(r1);
-            uint32_t um = (u1 + 0x7fffu + ((u1 >> 16) & 1u)) & 0xffff0000u;
-            float r2 = r1 - __uint_as_float(um);
-            uint32_t u2 = __float_as_uint(r2);
-            uint32_t ul = (u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16;
-            h = uh >> 16; m = um >> 16; l = ul;
+            uint32_t um = (u1 + 0x7fffu + ((u1 >> 16) & 1u)) >> 16;
+            h = uh >> 16; m = um;
         };
 
         f32x8_t c_hi[MTILE], c_cor[MTILE];
@@ -1377,18 +1373,16 @@ __global__ void __launch_bounds__(256, 1) router_shared_coop_r97_kernel(
                 const int tk = mt * 16 + l16;
                 uint32_t xb_hi[4] = {0u, 0u, 0u, 0u};
                 uint32_t xb_md[4] = {0u, 0u, 0u, 0u};
-                uint32_t xb_lo[4] = {0u, 0u, 0u, 0u};
                 if (tk < n_tok) {
                     const float* xp = a.x + (size_t) tk * 2048u + k_base + k_step + hi * 8;
                     const float4 x0 = *reinterpret_cast<const float4*>(xp);
                     const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
-                    uint32_t h0, m0, l0, h1, m1, l1;
-                    split3(x0.x, h0, m0, l0); split3(x0.y, h1, m1, l1); xb_hi[0] = h0 | (h1 << 16); xb_md[0] = m0 | (m1 << 16); xb_lo[0] = l0 | (l1 << 16);
-                    split3(x0.z, h0, m0, l0); split3(x0.w, h1, m1, l1); xb_hi[1] = h0 | (h1 << 16); xb_md[1] = m0 | (m1 << 16); xb_lo[1] = l0 | (l1 << 16);
-                    split3(x1.x, h0, m0, l0); split3(x1.y, h1, m1, l1); xb_hi[2] = h0 | (h1 << 16); xb_md[2] = m0 | (m1 << 16); xb_lo[2] = l0 | (l1 << 16);
-                    split3(x1.z, h0, m0, l0); split3(x1.w, h1, m1, l1); xb_hi[3] = h0 | (h1 << 16); xb_md[3] = m0 | (m1 << 16); xb_lo[3] = l0 | (l1 << 16);
+                    uint32_t h0, m0, h1, m1;
+                    split2(x0.x, h0, m0); split2(x0.y, h1, m1); xb_hi[0] = h0 | (h1 << 16); xb_md[0] = m0 | (m1 << 16);
+                    split2(x0.z, h0, m0); split2(x0.w, h1, m1); xb_hi[1] = h0 | (h1 << 16); xb_md[1] = m0 | (m1 << 16);
+                    split2(x1.x, h0, m0); split2(x1.y, h1, m1); xb_hi[2] = h0 | (h1 << 16); xb_md[2] = m0 | (m1 << 16);
+                    split2(x1.z, h0, m0); split2(x1.w, h1, m1); xb_hi[3] = h0 | (h1 << 16); xb_md[3] = m0 | (m1 << 16);
                 }
-                c_cor[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, __builtin_bit_cast(bf16x8_t, xb_lo), c_cor[mt]);
                 c_cor[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, __builtin_bit_cast(bf16x8_t, xb_md), c_cor[mt]);
                 c_hi[mt]  = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, __builtin_bit_cast(bf16x8_t, xb_hi), c_hi[mt]);
             }
