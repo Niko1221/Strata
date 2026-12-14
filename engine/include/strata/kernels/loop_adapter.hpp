@@ -139,6 +139,9 @@ bool loop_adapter_replicate(std::string& err);
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
 
+/// Bind or clear a borrowed cuBLAS handle and its stream on the current device (e.g. Prefill::Gemm).
+void loop_adapter_set_blas(void* cublas_handle, void* stream);
+
 /// Advance thinking-span state by one token (vllm_looped_qwen38 `compute_thinking_token_mask` semantics with
 /// `default_thinking=False, include_end_token=False`): entering `<think>` turns gating on (inclusive of `<think>`),
 /// seeing `</think>` turns gating off immediately (exclusive of `</think>`).
