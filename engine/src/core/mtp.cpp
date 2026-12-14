@@ -1615,6 +1615,38 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
     else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
 }
 
+// The solo and batched forwards share weights and the same format-dependent
+// scratch allocation. Route both through the dispatcher that owns that layout.
+void MtpDrafter::record_experts(int T, cudaStream_t cs) {
+    using namespace strata::kernels;
+    const ModelGeometry& g = *g_;
+    const int64_t N = g.n_embd, K = ss_->k;
+#if defined(STRATA_HAVE_Q4S)
+    if (q4s_experts_) {
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_bytes_, grp_ptr_,
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        strata::kernels::q4s_fwht128(mixed_, q4s_xr_, T, (int) N, cs);
+        strata::kernels::q4s_expert_grouped(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+                                            (int64_t) T * K, (int64_t) T * K, q4s_xr_, hit_scratch_, parts_,
+                                            (int) N, (int) g.n_ff, cs);
+    } else if (native_experts_) {
+#else
+    if (native_experts_) {
+#endif
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+        native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+                              (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
+    } else {
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                       hit_xs_, hit_scratch_, parts_, cs);
+    }
+}
+
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
     if (!decode_ready(err)) return false;   // this is the 512 experts' only reader
@@ -1748,30 +1780,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
         g_mp.stamp(9, cs);
-#if defined(STRATA_HAVE_Q4S)
-        if (q4s_experts_) {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_bytes_, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            strata::kernels::q4s_fwht128(mixed_, q4s_xr_, T, (int) N, cs);
-            strata::kernels::q4s_expert_grouped(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
-                                                (int64_t) T * K, (int64_t) T * K, q4s_xr_, hit_scratch_, parts_,
-                                                (int) N, (int) g.n_ff, cs);
-        } else if (native_experts_) {
-#else
-        if (native_experts_) {
-#endif
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
-            native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
-                                  (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
-        } else {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                           hit_xs_, hit_scratch_, parts_, cs);
-        }
+        record_experts(T, cs);
         g_mp.stamp(10, cs);
         if (branch_on) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) { err = "mtp: the shared expert's join"; return false; }
@@ -2625,7 +2634,7 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     return draft(T, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts, result);
 }
 
-// ---- STRATA_BATCH_MTP_FUSED=1: multi-slot batched MTP drafting (opt-in, default off)
+// ---- Multi-slot batched MTP drafting
 
 bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const {
 #if defined(STRATA_GPU_METAL)
@@ -2634,10 +2643,9 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
 #else
     if (items == nullptr || n_items < 2 || g_ == nullptr || head_ == nullptr || wt_ == nullptr) return false;
 #if defined(STRATA_HAVE_Q4S)
-    if (native_experts_ || q4s_experts_ || experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
-#else
-    if (native_experts_ || experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
+    if (q4s_experts_) return false;
 #endif
+    if (experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
     if (rr_res_ != nullptr) return false;
     for (int i = 0; i < n_items; ++i) {
         const BatchSlotDraft& it = items[i];
@@ -2646,16 +2654,16 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
         if (it.keep < 1 || it.keep > 2 || it.pos0 < 0) return false;
         for (int j = 0; j < i; ++j)
             if (items[j].slot == sl) return false;
+        if (native_experts_ && sl->experts_ != experts_) return false;
         if (sl->device_ != device_ || sl->window_ != window_ || sl->cap_ != cap_ || sl->g_ != g_) return false;
         if (sl->max_t_ < 2 || std::min(sl->max_t_ - 1, sl->max_drafts_) != 1) return false;
         if (sl->coupled_active_ || sl->cell_floor_enabled() || sl->chain_live_ || sl->experts_lent_) return false;
         if (sl->rr_res_ != nullptr) return false;
         if (sl->hnorm_stream_ != hnorm_stream_ || sl->q4_ != q4_ || sl->q4_head_ != q4_head_) return false;
 #if defined(STRATA_HAVE_Q4S)
-        if (sl->native_experts_ || sl->q4s_experts_) return false;
-#else
-        if (sl->native_experts_) return false;
+        if (sl->q4s_experts_) return false;
 #endif
+        if (sl->native_experts_ != native_experts_) return false;
         if (sl->head_ != head_ || sl->dhead_ != dhead_ || sl->dhead_type_ != dhead_type_ ||
             sl->dvocab_ != dvocab_ || sl->n_dvocab_ != n_dvocab_) return false;
         if (sl->st_.kv_hybrid || st_.kv_hybrid) return false;
@@ -2738,7 +2746,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     vram_ += count.used;
     bm_max_t_ = cap_m;
     bm_ready_ = true;
-    std::fprintf(stderr, "strata mtp: STRATA_BATCH_MTP_FUSED=1 active (chunk_cap=%d, staging %.2f MiB, attn_slots=%s)\n",
+    std::fprintf(stderr, "strata mtp: fused slot draft active (chunk_cap=%d, staging %.2f MiB, attn_slots=%s)\n",
                  bm_max_t_, (double) count.used / 1048576.0, bm_attn_scratch_ != nullptr ? "on" : "per-row");
     return true;
 }
@@ -2975,11 +2983,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
-                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+        record_experts(T, cs);
         if (use_branch) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
                 err = "mtp batch: shared expert join wait failed";

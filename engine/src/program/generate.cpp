@@ -19301,13 +19301,14 @@ int main(int argc, char** argv) {
             ++bt_windows;
             ++co_windows;
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
-            // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
-            // multi-slot forward pass on solo `mtp` (1x MTP + draft-head weight read instead of A separate passes).
-            static const bool batch_mtp_fused = [] {
+            // Tensor slots share one MTP forward across accepted rows.
+            // Keep the independent chain for a lone slot and the opt-in elsewhere.
+            static const int batch_mtp_fused = [] {
                 const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
-                return v != nullptr && v[0] != '\0' && v[0] != '0';
+                return v ? int(v[0] != '\0' && v[0] != '0') : -1;
             }();
-            const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && stages.empty();
+            const bool try_fused_mtp = batch_mtp && !batch_df2 && stages.empty() &&
+                (batch_mtp_fused > 0 || (batch_mtp_fused < 0 && tensor_slots && A > 1 && mtp.native_experts()));
             struct PendingSlotMtp {
                 int b = -1;
                 int first = 0;
@@ -19446,6 +19447,7 @@ int main(int argc, char** argv) {
                         sl.draft_ready = false;
                         pending_mtp.push_back({b, first[t], keep[b]});
                     } else if (try_fused_mtp) {
+                        sl.draft_ready = false;
                         pending_mtp.push_back({b, first[t], keep[b]});
                     } else {
                         // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
@@ -19482,6 +19484,25 @@ int main(int argc, char** argv) {
             if (try_fused_mtp) {
                 // Flush BT/BDONE tokens immediately so clients receive them before MTP drafting finishes.
                 std::fflush(stdout);
+                // Fetch the next group's known PLE rows while this group
+                // drafts. The next group can differ when more than four slots
+                // are active. The normal gather checks each row key again.
+                if (tensor_slots && ss.ple.ready() && ss.ple.table) {
+                    int count = 0;
+                    for (size_t i = 0; i < bs.size() && count < win_cap / 2; ++i) {
+                        const size_t b = (next_slot + i) % bs.size();
+                        const auto& slot = bs[b];
+                        if (!slot.active) continue;
+                        ++count;
+                        const auto* prev = bslot_ss[0][b]->ple_prev;
+                        const int32_t input[2] = {slot.x, slot.draft_ready ? slot.draft[0] : 0};
+                        const int rows = slot.draft_ready && slot.p + 1 < o.max_context ? 2 : 1;
+                        uint32_t keys[2 * strata::kernels::PLE_N_HEADS];
+                        strata::kernels::ngram_rows(input, prev, rows, ss.ple.consts, keys);
+                        for (int t = 0; t < rows; ++t)
+                            ss.ple.table->prefetch_rows(keys + t * strata::kernels::PLE_N_HEADS);
+                    }
+                }
                 if (!pending_mtp.empty()) {
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     std::vector<strata::core::MtpDrafter::BatchSlotDraft> items(pending_mtp.size());
