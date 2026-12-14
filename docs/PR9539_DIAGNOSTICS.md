@@ -37,7 +37,7 @@ On Linux CUDA builds, `STRATA_ADAPT_FILE_PIN=1` opts into bounded `experts.bin` 
 (`STRATA_ADAPT_FETCH=1`); `STRATA_ADAPT_FETCH_DMA=1` additionally enables
 direct-to-slot DMA destinations when the remaining planner gates allow them.
 It registers only the routed experts' page ranges in the current layer, merging overlapping ranges before calling CUDA; the default aggregate budget is 512 MiB
-and `STRATA_ADAPT_FILE_PIN_MB` can lower or raise it (capped at 4096 MiB).
+and `STRATA_ADAPT_FILE_PIN_MB` can lower or raise it (capped at 4096 MiB). If CUDA cannot confirm DMA completion or unregister a range during source shutdown, the source deliberately retains the mmap until process exit rather than unmapping memory still registered with CUDA.
 The feature is OFF by default and does not apply to GGUF role mappings, staged
 buffers, unbuffered sources, HIP, or Windows.
 
