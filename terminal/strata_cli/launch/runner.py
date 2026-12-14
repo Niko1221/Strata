@@ -672,6 +672,7 @@ def take_server_options(a_changes: dict) -> dict:
             continue
         value = a_changes.pop(flag)
         if flag == "--lazy-load":
+            # as_argv_changes has already normalized the word aliases. "1" and "0" are still strings.
             if value is True or value == "1":
                 out[key] = True
             elif value is None or value is False or value == "0":

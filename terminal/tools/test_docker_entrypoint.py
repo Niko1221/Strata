@@ -110,15 +110,21 @@ class Entrypoint(unittest.TestCase):
         self.assertEqual(code, 0, err)
 
     def test_explicit_load_settings_override_the_advanced_table(self):
-        p = self.start(STUB_PRESET="1", STRATA_SET="lazy-load=true idle-unload=90",
-                       STRATA_LAZY_LOAD="false", STRATA_IDLE_UNLOAD_S="0")
-        try:
-            line = self.launch_line(self.wait_for("--show-key"))
-            self.assertLess(line.index("--set lazy-load=true"), line.index("--set lazy-load=false"))
-            self.assertLess(line.index("--set idle-unload=90"), line.index("--set idle-unload=0"))
-            self.assertIn("--save-preset docker", line)
-        finally:
-            self.stop(p)
+        for table_lazy, env_lazy in (
+            ("true", "false"), ("on", "off"), ("off", "on"), ("yes", "no"), ("no", "yes"),
+        ):
+            with self.subTest(table_lazy=table_lazy, env_lazy=env_lazy):
+                self.log.unlink(missing_ok=True)
+                p = self.start(STUB_PRESET="1", STRATA_SET=f"lazy-load={table_lazy} idle-unload=90",
+                               STRATA_LAZY_LOAD=env_lazy, STRATA_IDLE_UNLOAD_S="0")
+                try:
+                    line = self.launch_line(self.wait_for("--show-key"))
+                    self.assertLess(line.index(f"--set lazy-load={table_lazy}"),
+                                    line.index(f"--set lazy-load={env_lazy}"))
+                    self.assertLess(line.index("--set idle-unload=90"), line.index("--set idle-unload=0"))
+                    self.assertIn("--save-preset docker", line)
+                finally:
+                    self.stop(p)
 
     def test_omitted_load_settings_leave_the_preset_alone(self):
         p = self.start(STUB_PRESET="1")

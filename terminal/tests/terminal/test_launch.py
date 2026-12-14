@@ -400,10 +400,14 @@ class RunConfig(unittest.TestCase):
             derive_config(self.BASE, S.LaunchSettings(extra={"--idle-unload": "soon"}), bool_flags=frozenset())
 
     def test_lazy_load_and_zero_idle_time_are_server_settings(self):
-        prev = {**self.BASE, "lazy_load": True, "idle_unload_s": 90}
-        for value, expected in (("true", True), ("false", False)):
+        for value, expected in (
+            ("true", True), ("false", False), ("on", True), ("off", False),
+            ("yes", True), ("no", False), ("1", True), ("0", False),
+        ):
             with self.subTest(lazy_load=value):
-                settings = S.LaunchSettings(extra={"--lazy-load": value, "--idle-unload": "0"})
+                prev = {**self.BASE, "lazy_load": not expected, "idle_unload_s": 90}
+                extra = S.settings_from_pairs([f"lazy-load={value}", "idle-unload=0"])
+                settings = S.LaunchSettings(extra=extra)
                 cfg = derive_config(self.BASE, settings, bool_flags=frozenset(), prev=prev)
                 self.assertIs(cfg["lazy_load"], expected)
                 self.assertEqual(cfg["idle_unload_s"], 0)
