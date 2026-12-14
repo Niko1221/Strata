@@ -17,10 +17,13 @@
 // Only protocol lines go to stdout; everything else (the loader's reports, notes about ignored flags) goes to stderr.
 //
 // Prefix reuse (always on): the KV caches and the GDN / conv state stay between requests.  A prompt that extends the resident tokens (the previous prompt plus what it generated, minus the
-// last token that was never fed) continues from there; anything else resets (the recurrent state cannot be rewound).  RESUME n says how many prompt tokens were not read again.
+// last token that was never fed) continues from there; anything else resets (the recurrent state cannot be rewound).  RESUME n says how many prompt tokens were not read again.  When the
+// resident conversation is thrown away instead, a line on stderr says why (the reuse is all-or-nothing: a client whose re-sent text re-tokenises to one other id loses the whole prefix).
 #pragma once
 
 #include "q4_dflash2_bw.hpp"
+#include "q4_reuse_reason.hpp"
+#include "q4_spec_guard.hpp"
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
@@ -431,6 +434,13 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
         if (start > 0 && bypass != res_bypass) start = 0;
         if (start == 0) {
+            // #9193: say WHY the resident conversation was thrown away.  Reuse is all-or-nothing (the recurrent state cannot be
+            // rewound), so one token id the client's re-tokenised history spells differently resets the whole prompt and the
+            // request silently shows reused=0.  The prompt is read from the start either way; this line is the diagnosis only.
+            if (!mm_req && fed > 0) {
+                std::fprintf(stderr, "q4-lite: no prefix reuse: %s (common %d of %d resident, prompt %d tokens); the prompt is read from the start\n",
+                             q4_reuse_reset_why(E.pos() != fed, bypass != res_bypass, common, fed, T0), common, fed, T0);
+            }
             E.reset();
             if (df2_dev) df2_dev->reset(E.stream());
             if (df2_run) df2_run->reset_suffix(E.stream());
@@ -551,7 +561,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         return true;
                     };
                     const int s_n = std::max(2, std::min(8, cfg.df2_tree_n));
-                    if (!df2_run->decode_sampled(E, *df2_dev, tok, made, limit, sp, rng, s_n, cfg.draft_conf,
+                    if (!df2_run->decode_sampled(E, *df2_dev, tok, made, limit, sp, rng, s_n, cfg.draft_conf, cfg.eos,
                                                  on_tok_sampled, on_stop, df2_st, need_plain, err)) {
                         proto("ERR dflash2: %s", err.c_str());
                         return 1;
@@ -623,6 +633,21 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (df2_dev) df2_dev->reset(E.stream());
             if (df2_run) df2_run->reset_suffix(E.stream());
         }   // drop the cached state: the next request reads its prompt from the start
+        // #9193: a speculative window's device commit cannot be rewound.  When the state holds more positions than
+        // this request's tokens (q4_resident_run_ahead: a window that overran max_new, or tree drafts accepted after
+        // the stop token), the resident can never be reused -- every later request would reset with a misleading
+        // "ids differ" line.  Drop it here instead: the next request reads from the start, exactly as that failed
+        // reuse check would have, and this line says why.
+        if (q4_resident_run_ahead(fed, static_cast<int>(tok.size()))) {
+            std::fprintf(stderr, "q4-lite: dropping the resident state: the speculative decode committed %d position(s) past this request's %d token(s) (fed %d, text %d); the next request reads from the start\n",
+                         fed - static_cast<int>(tok.size()), static_cast<int>(tok.size()), fed, static_cast<int>(tok.size()));
+            tok.clear();
+            fed = 0;
+            E.reset();
+            if (spec) spec->reset();
+            if (df2_dev) df2_dev->reset(E.stream());
+            if (df2_run) df2_run->reset_suffix(E.stream());
+        }
         if (have_stats && sstats.rounds > 0)   // spec rounds of this request: tokens kept, window widths, tokens that came from host drafts ("forced"), per source rounds / drafted / accepted
             proto("SPEC rounds=%ld tokens=%ld width=%ld forced=%ld ext_rounds=%ld ext_drafted=%ld mtp_rounds=%ld mtp_drafted=%ld mtp_accepted=%ld lk_rounds=%ld lk_drafted=%ld lk_accepted=%ld num_rounds=%ld num_drafted=%ld num_accepted=%ld verify_ms=%.1f",
                   sstats.rounds, sstats.tokens, sstats.width_sum, sstats.ext_accepted, sstats.ext_rounds, sstats.ext_drafted, sstats.src_rounds[0], sstats.src_drafted[0], sstats.src_accepted[0],

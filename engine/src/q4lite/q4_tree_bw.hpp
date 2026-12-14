@@ -86,6 +86,8 @@ BwTreeVerifyOutcome bw_verify_tree16(const BwSpecTree16Window& win, const int32_
 // 100% GPU-Resident Tree16 State & Kernels (CUDA-Graph & Zero-Doorbell Conditional-Loop Safe!)
 // =====================================================================================================================
 static constexpr int kBwTreeMaxGdnSave = 6;   // max distinct branch parents in a 16-node tree (6 * 4 KiB = 24 KiB SMEM)
+//: how many stop ids a tree accept can know (#9193): the model's eos set is 1-2 ids in every family the engine serves, 4 is slack
+static constexpr int kBwTreeMaxStop = 4;
 
 struct BwTree16Dev {
     int32_t*  d_tokens        = nullptr;  // [16] token ids of tree nodes 0..N-1
@@ -101,6 +103,8 @@ struct BwTree16Dev {
     int32_t*  d_next_anchor   = nullptr;  // [1]  target_argmax[win_slots[keep-1]]
     int32_t*  d_is_linear     = nullptr;  // [1]  1 iff win_slots[i] == i for all i < keep
     int32_t*  d_next_n        = nullptr;  // [1]  chosen tree width for next round (in [2, N_max])
+    int32_t*  d_stop_ids      = nullptr;  // [kBwTreeMaxStop] stop token ids; an accepted stop token ends the round and is never fed
+    int32_t*  d_n_stop        = nullptr;  // [1]  how many entries of d_stop_ids are in use
     void*     arena           = nullptr;
 
     bool alloc();
@@ -139,6 +143,12 @@ void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,
 // Lossless greedy tree verification on GPU: finds exact longest path matching d_target_argmax[u].
 // Writes d_keep, d_win_slots, d_accepted_toks, d_next_anchor, d_is_linear (100% bit-identical to T=1!).
 void bw_tree16_accept_dev(const BwTree16Dev& tr, const int32_t* d_target_argmax, int N, cudaStream_t s);
+
+// Upload the stop ids the accept must stop BEFORE (#9193).  Each row whose target token is a stop id is accepted as the
+// LAST row of the round and the path ends there: the caller commits [anchor, accepted[0..keep-2]] and pushes
+// accepted[0..keep-1], so a reply-ending token is emitted but never fed and the resident stays equal to the text a
+// client re-sends.  n <= kBwTreeMaxStop; n = 0 restores the old behaviour (commit everything matched).
+void bw_tree16_set_stops_dev(const BwTree16Dev& tr, const int32_t* h_stops, int n, cudaStream_t s);
 
 // Compact winning rows' taps: taps_out[i][0..tap_width-1] = taps_in[win_slots[i]][0..tap_width-1] for i < *d_keep.
 void bw_tree16_gather_taps_dev(const float* taps_in, const int32_t* d_win_slots, const int32_t* d_keep,

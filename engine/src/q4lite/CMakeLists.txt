@@ -265,3 +265,8 @@ if(NOT Q4LITE_HIP)
   set_target_properties(test_pr24_prefill PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   add_test(NAME test_pr24_prefill COMMAND test_pr24_prefill)
 endif()
+
+# the phrases a start logs for a discarded resident conversation and the speculative guards that keep it reusable (#9193; headers only, no GPU)
+add_executable(q4_reuse_reason_test ${engine_root}/tests/q4lite/q4_reuse_reason_test.cpp)
+target_include_directories(q4_reuse_reason_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_reuse_reason_test COMMAND q4_reuse_reason_test)
