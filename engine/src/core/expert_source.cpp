@@ -3928,7 +3928,7 @@ static bool adaptive_file_pin_bounds(const uint8_t* blob, uint64_t bytes, uintpt
 }
 #endif
 
-void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
+void FileExpertSource::begin_pcie_layer(int64_t layer, const int32_t* ids, int64_t k) {
 #if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     const uint64_t pin_budget = adaptive_file_pin_budget_bytes();
     if (pin_budget != 0 && ids != nullptr && k > 0 && !complement_ready_ && !staged() && role_ptr_.empty() &&
@@ -4027,7 +4027,9 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
         }
     }
 #endif
+}
 
+void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
     (void) ids;
     (void) k;
     if (!staged()) return;
@@ -5753,6 +5755,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
+    if (d.fetch_admit > 0 && d.plan != nullptr && d.plan->pcie_mode == 0)
+        d.src->begin_pcie_layer(d.layers, ids, n_tok * k);
     pt("begun");
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
