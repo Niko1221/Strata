@@ -298,10 +298,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         mtp = None
         if df2_active:
             from strata_control import drafting
-            args = _without(drafting.strip_draft_flags(args), ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
+            args = _without(drafting.strip_draft_flags(args), ("--mtp", "--spec", "--spec-long-ctx", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
             df2_active = False
         elif any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
-            args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
+            args = _without(args, ("--mtp", "--spec", "--spec-long-ctx", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
     if df2_active:
         mtp = None
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
@@ -311,7 +311,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 print(f"[strata] Qwen4-35B-A3B: {MAC_NO_DRAFT_NOTE if be == 'metal' else MISSING_MTP_NOTE}", flush=True)
             mtp = None
             if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
-                args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
+                args = _without(args, ("--mtp", "--spec", "--spec-long-ctx", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
     if mtp and not main_conv and not qwen4_family.mtp_ready(build, be, **_route(renv)):                    # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
@@ -326,7 +326,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             df2_active = False
             if announce:
                 drafting.remember_note(drafting.NOT_HERE)
-        args = _without(args, ("--mtp", "--spec", "--spec-min-p")) + qwen4_family.GGUF_PLAIN_SPEC
+        args = _without(args, ("--mtp", "--spec", "--spec-long-ctx", "--spec-min-p")) + qwen4_family.GGUF_PLAIN_SPEC
         mtp = None
         if had and announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
@@ -337,10 +337,13 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         else:
             gguf = qwen4_family.is_gguf_build(build)
             if gguf or main_conv:                                       # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
-                args = _without(args, ("--spec", "--spec-min-p"))
+                args = _without(args, ("--spec", "--spec-long-ctx", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
+            if main_conv and spec_k == 2:
+                spec_k = None                                                       # setup writes 2 into every main-route config (the old default): the main route's own depth rule decides (MAIN_SPEC_DEEP)
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
-                                                 mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv)
+                                                 mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
+                                                 main_deep=qwen4_family.main_spec_deep_backend(be) if main_conv else None)
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
@@ -660,7 +663,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         from strata_control import drafting
         out = _without(out, ("--mtp",))
         if loop_on:
-            out = _without(out, (*qwen4_family.STRATA_DFLASH2_FLAGS, "--spec"))
+            out = _without(out, (*qwen4_family.STRATA_DFLASH2_FLAGS, "--spec", "--spec-long-ctx"))
             if announce:
                 drafting.remember_note(drafting.NOT_HERE)
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
@@ -703,11 +706,11 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if df2_on:
         pass
     elif loop_on and ("--mtp" in out or cfg.get(qwen4_family.MTP_CONFIG_KEY)):      # Loop on: the standalone host turns the draft layer off itself, so the start does not send both
-        out = _without(out, ("--mtp", "--spec"))
+        out = _without(out, ("--mtp", "--spec", "--spec-long-ctx"))
         if announce and not want_df2:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
     elif not qwen4_family.mtp_ready(build or qwen4_family.DEFAULT_BUILD, cfg.get("backend"), **_route(renv)):
-        out = _without(out, ("--mtp", "--spec"))                        # an engine that does not take the draft layer: the flags never reach it (exit 2)
+        out = _without(out, ("--mtp", "--spec", "--spec-long-ctx"))                        # an engine that does not take the draft layer: the flags never reach it (exit 2)
     elif not loop_on:
         mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)                      # setup / the launcher keep the sidecar in the config key (not in "args": Control would read --mtp <folder> as Flash-Next's draft layer)
         if mtp and "--mtp" not in out and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
@@ -716,7 +719,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
             elif announce:
                 print(f"[strata] Qwen4-35B-A3B: the draft layer file {mtp} is not there, so the model starts without it", flush=True)
     if draft_layer_off(cfg):                                            # the draft layer is OFF: authoritative over the sidecar key and any --mtp / --spec an earlier On left in the arguments
-        out = _without(out, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp", *qwen4_family.STRATA_DFLASH2_FLAGS))
+        out = _without(out, ("--mtp", "--spec", "--spec-long-ctx", "--spec-min-p", "--batch-mtp", *qwen4_family.STRATA_DFLASH2_FLAGS))
     if not cfg.get(qwen4_family.LOOP_CONFIG_KEY):                       # Loop is OFF (no key): no Loop flag of either spelling reaches the engine
         out = _without(out, qwen4_family.ALL_LOOP_FLAGS)
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays

@@ -173,6 +173,9 @@ MAIN_ROUTE_BACKENDS = ("cuda", "hip", "sycl")
 #: installed v2 .strata file to the main route only when the engine declares it (qwen4_family.MAIN_ROUTE_FOR_LEGACY_BACKENDS)
 Q4S_TIER_FEATURE = "strata_q4s_tier"
 Q4S_TIER_BACKENDS = ("cuda",)
+#: the capability word of a CUDA q4_lite package whose `strata` takes --spec-long-ctx N (oneeng-0232): the Control's main route then runs --spec 3 --spec-long-ctx 3072 (qwen4_family.MAIN_SPEC_DEEP)
+SPEC_LONG_FEATURE = "strata_spec_long_ctx"
+SPEC_LONG_BACKENDS = ("cuda",)
 
 
 def capability_words(shape: str, backend: str, features: list[str] | None = None) -> list[str]:
@@ -183,6 +186,8 @@ def capability_words(shape: str, backend: str, features: list[str] | None = None
         words.append(MAIN_ROUTE_FEATURE)               # the q4_lite package's `strata` runs the Qwen4 .strata tiers on the main route (Q4S): the Control reads this word (qwen4_family.ENGINE_CAPABILITY_FLAGS["strata_on_main"])
     if shape == Q4_LITE_SHAPE and backend in Q4S_TIER_BACKENDS and Q4S_TIER_FEATURE not in words:
         words.append(Q4S_TIER_FEATURE)                 # its strata has the page-locked tier (generate.cpp, Q4sExpertSource::pin_tier)
+    if shape == Q4_LITE_SHAPE and backend in SPEC_LONG_BACKENDS and SPEC_LONG_FEATURE not in words:
+        words.append(SPEC_LONG_FEATURE)                # its strata takes --spec-long-ctx (generate.cpp)
     return sorted(set(words))
 
 

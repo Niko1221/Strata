@@ -456,7 +456,7 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 #: version cannot say; only the serving port will declare the flag.  The tier offer on Intel needs ALL of: the flag in the installed engine, the engine holding the strata-q4-lite program, and Windows this round
 #: (sycl_tiers_platform; Linux Intel keeps the UD-only offer).  The Control cannot see the feed before it installs an engine, so: an existing Intel user gets the tiers after the engine update that declares the flag
 #: has landed, a fresh Intel PC after its first engine install.  With any engine that does not declare it the offer is unchanged (UD builds only).
-ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main", "q4s_tier": "strata_q4s_tier"}
+ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main", "q4s_tier": "strata_q4s_tier", "spec_long_ctx": "strata_spec_long_ctx"}
 
 
 #: WHAT THE ENGINE OF THIS CONTROL DECLARES, for a decision taken BEFORE that engine is on the disk (a fresh install: the Pictures screen, the model list, the route preview; the install itself installs the engine first and then
@@ -465,7 +465,7 @@ ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "stra
 PLANNED_ENGINE_FEATURES = ("strata_on_main",)
 #: ... per backend, what THIS release's packages declare (package_engine.py writes strata_on_main into every q4_lite package of cuda / hip / sycl; the 0.1.79 SYCL port, the only SYCL package that serves the tiers, declares
 #: strata_tiers too).  Used when no feed is kept; strata_tiers is judged with the port's own card rule (feed.engine_fit_reasons: Windows B70 / B65 = bmg-g31 only) so an older Arc card still lists none.
-PLANNED_FEATURES_BY_BACKEND = {"cuda": ("strata_on_main", "strata_q4s_tier"), "hip": ("strata_on_main",), "sycl": ("strata_on_main", "strata_tiers")}
+PLANNED_FEATURES_BY_BACKEND = {"cuda": ("strata_on_main", "strata_q4s_tier", "strata_spec_long_ctx"), "hip": ("strata_on_main",), "sycl": ("strata_on_main", "strata_tiers")}
 #: the first q4_lite engine version that declares strata_on_main (the Control that has the route default ships engines of this generation); an older feed entry that carries no `features` is judged by it
 PLANNED_MAIN_ENGINE_MIN = "0.1.79"
 
@@ -1484,6 +1484,11 @@ MAIN_TOOLS = {**METAL_TOOLS, "mtp_rt": "tools/qwen4_mtp_strata_rt.py"}
 MAIN_ENV = {"STRATA_PREFILL_CPU_SHARE": "auto"}
 MAIN_RUN_ARGS = ["--ple-io", "direct", "--expert-cache", "auto", "--kv-grow", "--prefill", "4096"]
 MAIN_SPEC_ARGS = ["--spec", "2"]
+#: ONE-ENG: the MTP depth of the main route on these backends when the engine declares ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]: --spec 3 (two drafts) below a prompt of
+#: N tokens, one draft from there (the engine's --spec-long-ctx N; the verified tokens are the same as with --spec 2, only the speed differs).  Measured (tok/s at d0 / 1K / 2K / 3K /
+#: 4K / 8K / 16K; --spec 2 against this): RTX 5070 v2 Compact 112.2 / 118.0 / 137.0 / 171.7 / 161.7 / 156.4 / 165.0 against 130.7 / 125.3 / 146.0 / 170.2 / 161.8 / 176.9 / 175.9;
+#: Tesla P100 v3 Compact 54.6 / 54.0 / 56.2 / 65.9 / 60.1 / 56.8 / 57.7 against 62.9 / 59.5 / 59.7 / 62.2 / 59.6 / 57.1 / 58.2.  A K the config names (qwen4_mtp_spec) wins.
+MAIN_SPEC_DEEP = {"cuda": ("3", "3072")}
 MAIN_DISK_HEADROOM_BYTES = 5_000_000_000      # 5 GB headroom required above conversion outputs
 MAIN_PACK_OVERHEAD_BYTES = 100_000_000        # pack/ + profile.bin (< 0.1 GB)
 MAIN_MTP_RT_BYTES = 120_000_000               # dense.bin (~70-100 MB; zero 240 MB experts.bin copy on disk)
@@ -2416,10 +2421,17 @@ METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted
 SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False) -> list[str]:
+def main_spec_deep_backend(backend, components=None) -> str | None:
+    """The backend name for mtp_engine_args(main_deep=...) when the main route's MTP depth follows the context (MAIN_SPEC_DEEP and an engine that declares strata_spec_long_ctx), else None."""
+    be = str(backend or "cuda").strip().lower()
+    return be if be in MAIN_SPEC_DEEP and engine_declares_for(ENGINE_CAPABILITY_FLAGS["spec_long_ctx"], components, be) else None
+
+
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False, main_deep: str | None = None) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements).
-    On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2)."""
+    On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2); with `main_deep` (a backend of MAIN_SPEC_DEEP whose engine
+    declares strata_spec_long_ctx) and no K of its own: `--mtp <rt> --spec 3 --spec-long-ctx N`."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
     if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p
@@ -2427,6 +2439,9 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
     if metal:
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
     if main:
+        deep = MAIN_SPEC_DEEP.get(str(main_deep or "").lower()) if not spec_k else None
+        if deep:
+            return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", deep[0], "--spec-long-ctx", deep[1]]
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else 2)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
         return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []

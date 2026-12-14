@@ -366,12 +366,15 @@ class TestServeMainDialectAndHealth(unittest.TestCase):
             self.assertFalse(K.is_strata_build(cfg))
             self.assertTrue(K.engine_serves(cfg))
 
-            with mock.patch.object(K, "probe", return_value=None):
+            with mock.patch.object(K, "probe", return_value=None), mock.patch.object(F, "main_spec_deep_backend", return_value=None):   # an engine without --spec-long-ctx
                 args = server.engine_args(cfg, "C:/eng/strata.exe", announce=False)
             self.assertIn("--vision", args)
             self.assertEqual(args[args.index("--mtp") + 1], str(mp["mtp_rt"]))
             self.assertEqual(args.count("--spec"), 1)
             self.assertEqual(args[args.index("--spec") + 1], "2")
+            with mock.patch.object(K, "probe", return_value=None), mock.patch.object(F, "main_spec_deep_backend", return_value="cuda"):  # ONE-ENG: an engine that takes it
+                args = server.engine_args(cfg, "C:/eng/strata.exe", announce=False)
+            self.assertEqual((args.count("--spec"), args[args.index("--spec") + 1], args[args.index("--spec-long-ctx") + 1]), (1, "3", "3072"))
 
             # Verify /health images=True when vision section creates svc.vision
             fake_svc = SimpleNamespace(vision=object(), hy4=False, inkling=False, ling32=False, engine=SimpleNamespace(info={}))
