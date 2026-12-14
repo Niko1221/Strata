@@ -9576,6 +9576,632 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EP2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 21,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "24a5cd7579",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "e4f7c1b9ba",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in two-card tensor + expert parallel decode for q4_lite (PR #9420); unset keeps the existing path",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 234,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c0adb8e4a1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "c0adb8e4a1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT_DECAY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 270,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c0adb8e4a1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "c0adb8e4a1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT_EVERY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 920,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 246,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c0adb8e4a1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "07613d4611",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT_MIN_GAIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 922,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 282,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c0adb8e4a1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "07613d4611",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT_SWAPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 921,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 258,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c0adb8e4a1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "07613d4611",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_CARD_COST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 909,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "818a33d8f7",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "818a33d8f7",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 53,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6fcca53e50",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "879f9c01bf",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_HC_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 209,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d265f201cd",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "743d3464d9",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_HC_SPLIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 201,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "cec683b4b3",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "743d3464d9",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_HOST_MBOX",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 282,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 1295,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "fed7ffe40e",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "fed7ffe40e",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_PROBE_FAIL",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 283,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 1469,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 debug: act as if the P2P allreduce probe failed (host mailbox, head not split over P2P); STRATA_EP2=1, PR #9420",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_KEEP_NATIVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 25,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c8deb01d71",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "c8deb01d71",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_MTP_SPLIT_REDUCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 217,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e0b9ef5262",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "e0b9ef5262",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_PROFILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 68,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b585925efe",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "65464cde46",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_PROFILE_EVERY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 68,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "b585925efe",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "b585925efe",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_STAMPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 89,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8783cafbe9",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "8783cafbe9",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_STAMPS_EVERY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 89,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8783cafbe9",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "8783cafbe9",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "EP2 two-card decode (STRATA_EP2=1, PR #9420): opt-in experiment, off unless STRATA_EP2=1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EP_MIRROR",
    "backends": [
     "sycl"
@@ -74222,6 +74848,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPLIT_COMMIT_ASYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14635,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "95477ccbd1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "95477ccbd1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in layer-split decode gate (PR #9420, first commit); off unless set",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPLIT_COVER_B",
    "backends": [
     "cuda-hip",
@@ -74315,6 +74974,45 @@
    "status": "default",
    "owner": "core",
    "note": "a layer split of exactly two CUDA cards arms the CPU prefill share by default, as one card does; =0 turns it off and the split streams every expert over PCIe as before (share_rules::default_share_layout; RESULTS-BW-F.md)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPLIT_DEVICE_HITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6059,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16533,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "95477ccbd1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "95477ccbd1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in layer-split decode gate (PR #9420, first commit); off unless set",
    "retire_after": "",
    "retired_in": ""
   },
