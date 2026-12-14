@@ -11989,6 +11989,138 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GB10_DOWN_AMD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7458,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "GB10 (sm_121) mode-2 IQ4_NL down kernel for cap_groups >= 30; 0 disables",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GB10_DOWN_PIPE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7473,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "GB10 (sm_121) double-buffered 16-byte cp.async.cg 16-row MoE down kernel for IQ4_NL/Q2_0 at n_ff=640; 0 disables",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GB10_GR_DOWN_W1",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 1465,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "GB10 (sm_121) 1-warp streaming-weight hyper-connection down kernel for ct in {1,2,3,5,6}; 0 disables",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GB10_GU_PIPE8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7364,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "GB10 (sm_121) double-buffered 16-byte cp.async.cg 8-row MoE gate/up kernel for IQ3_XXS/IQ3_S/IQ2_S; 0 disables",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_BV8",
    "backends": [
     "cuda-hip"
@@ -45885,6 +46017,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_IL_121",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4291,
+     "backend": "cuda-hip",
+     "fn": "il_env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "GB10 (sm_121) measured MMVQ-IL and prefetch tables (2-8 cols); 0 falls back to shared table",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_IL_89",
    "backends": [
     "cuda-hip"
@@ -61815,6 +61980,38 @@
    "status": "opt-in",
    "owner": "qwen35",
    "note": "[auto] documented for users (docs/QWEN36.md:117)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q45_PACKED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 3886,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "default",
+   "code_default": "1 on sm_121 unless STRATA_SM121_PERF=0 or STRATA_DEFAULTS=026",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "test_mentions": [],
+   "since": "v0.2.30",
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "Enable lane-coalesced planar packed Q4_K / Q5_K / IQ4_XS dense MMVQ layout (default ON on sm_121).",
    "retire_after": "",
    "retired_in": ""
   },

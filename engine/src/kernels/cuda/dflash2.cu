@@ -1002,6 +1002,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm_rows_kernel(Df2Segs segs, con
     df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
 }
 
+
 // ---- Q4_0 variant of the same GEMM (opt-in drafter pack, dtype "q4_0"; a weight is 4 bits, the activations stay int8)
 //
 // Same tiling as the Q8 plane: a group of 8 rows is a unit and a step is 512 values of the reduction axis.  A row's 512 values are 256 bytes in the
@@ -1119,6 +1120,100 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
     df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// GB10 (sm_121) column-specialized streaming Q4_0 GEMM (NC = 1..6): eliminates wasted columns c >= ncols (cutting
+// live acc registers and activation dp4a/loads by 25-87%) and uses ld.global.cs on weight loads to avoid evicting
+// xq/xd from L1/L2.  Exact same step loop, fmaf, and s26ts::tsum<R> reduction -> bitwise identical to gemm4_rows_kernel.
+__device__ __forceinline__ uint2 df2_ld_cs_u2(const void* p) {
+    uint2 v;
+    asm("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ uint16_t df2_ld_cs_u16(const void* p) {
+    uint16_t v;
+    asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+template <int WARPS, int R, int NC>
+__global__ void __launch_bounds__(WARPS * 32) gemm4_rows_nc_kernel(Df2Segs segs, const int8_t* xq_, const float* xd_, int n_in) {
+    const int8_t* DF2_PDL_RESTRICT xq = xq_;
+    const float* DF2_PDL_RESTRICT xd = xd_;
+    constexpr int SUBS = 8 / R;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wi = blockIdx.x * WARPS + warp;
+    const int row_g = (wi / SUBS) * 8, sub = wi % SUBS;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    const int nb = n_in / 32, steps = nb / 16;
+    const uint2* __restrict__ wq = reinterpret_cast<const uint2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane + sub * R * 32;
+    const __half* __restrict__ wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * R * 16;
+    const int4* DF2_PDL_RESTRICT xv = reinterpret_cast<const int4*>(xq) + lane;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+#pragma unroll 1
+    for (int st = 0; st < steps; ++st) {
+        int4 w[R];
+        float dw[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint2 raw = df2_ld_cs_u2(wq + (size_t) st * 256 + r * 32);
+            w[r] = make_int4((int) (raw.x & 0x0F0F0F0Fu), (int) ((raw.x >> 4) & 0x0F0F0F0Fu),
+                             (int) (raw.y & 0x0F0F0F0Fu), (int) ((raw.y >> 4) & 0x0F0F0F0Fu));
+            dw[r] = __half2float(__ushort_as_half(df2_ld_cs_u16(wd + (size_t) st * 128 + r * 16)));
+        }
+        if constexpr (kDf2PdlPrefetch) { if (st == 0) pdl_wait(); }
+        float xs[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) xs[c] = __ldg(xd + (size_t) c * nb + st * 16 + (lane >> 1));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int4 x = __ldg(xv + (size_t) c * (n_in / 16) + st * 32);
+            int xsum = STRATA_DP4A(0x01010101, x.x, 0);
+            xsum = STRATA_DP4A(0x01010101, x.y, xsum);
+            xsum = STRATA_DP4A(0x01010101, x.z, xsum);
+            xsum = STRATA_DP4A(0x01010101, x.w, xsum);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int isum = STRATA_DP4A(w[r].x, x.x, 0);
+                isum = STRATA_DP4A(w[r].y, x.y, isum);
+                isum = STRATA_DP4A(w[r].z, x.z, isum);
+                isum = STRATA_DP4A(w[r].w, x.w, isum);
+                acc[r][c] = fmaf(dw[r] * xs[c], (float) (isum - 8 * xsum), acc[r][c]);
+            }
+        }
+    }
+    pdl_trigger();
+    const int row_base = row0 + sub * R;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float vr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) vr[r] = acc[r][c];
+        const float sum = s26ts::tsum<R>(vr, lane);
+        const int r_out = s26ts::tsum_token<R>(lane);
+        if (lane == s26ts::tsum_lane<R>(r_out)) sg.y[(size_t) c * sg.n_out + row_base + r_out] = sum;
+    }
+}
+template <int W, int R>
+void launch_gemm4_rows_nc(int rows, int ncols, cudaStream_t st, Df2Segs segs, const int8_t* xqp, const float* xd, int n_in) {
+    const dim3 g((rows / 8) * (8 / R) / W), b(W * 32);
+    switch (ncols) {
+        case 1: launch_pdl(gemm4_rows_nc_kernel<W, R, 1>, g, b, 0, st, segs, xqp, xd, n_in); break;
+        case 2: launch_pdl(gemm4_rows_nc_kernel<W, R, 2>, g, b, 0, st, segs, xqp, xd, n_in); break;
+        case 3: launch_pdl(gemm4_rows_nc_kernel<W, R, 3>, g, b, 0, st, segs, xqp, xd, n_in); break;
+        case 4: launch_pdl(gemm4_rows_nc_kernel<W, R, 4>, g, b, 0, st, segs, xqp, xd, n_in); break;
+        case 5: launch_pdl(gemm4_rows_nc_kernel<W, R, 5>, g, b, 0, st, segs, xqp, xd, n_in); break;
+        case 6: launch_pdl(gemm4_rows_nc_kernel<W, R, 6>, g, b, 0, st, segs, xqp, xd, n_in); break;
+        case 7: launch_pdl(gemm4_rows_nc_kernel<W, R, 7>, g, b, 0, st, segs, xqp, xd, n_in); break;
+        case 8: launch_pdl(gemm4_rows_nc_kernel<W, R, 8>, g, b, 0, st, segs, xqp, xd, n_in); break;
+        default: break;
+    }
+}
+#endif
+
 // Clean-room MIT sm_80+ INT8 Tensor Core DFlash2 GEMM (Ampere RTX 3090 + Blackwell RTX 5090 / PRO 5000).
 // Uses PTX mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 matching DFlash2's exact ncols <= 8 shape:
 // each 128-thread CTA owns 16 output rows (two 8-row tiled groups), stages the 512-K activation step in smem (4.5 KB),
@@ -1146,9 +1241,12 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
     const int8_t* DF2_PDL_RESTRICT xq = xq_;
     const float* DF2_PDL_RESTRICT xd = xd_;
 #if STRATA_DF2_TC_SM80
+    constexpr int kWqU4 = Q4 ? 128 : 256;
     __shared__ alignas(16) int8_t s_xq[8][512];   // 4,096 B
     __shared__ float s_xd[8][16];                 //   512 B
-    __shared__ float s_out[4][16][8];             // 2,048 B (total 6,656 B -> max occupancy)
+    __shared__ float s_out[4][16][8];             // 2,048 B
+    __shared__ alignas(16) uint4 s_wq[2][kWqU4];  // 4,096 B (Q4) / 8,192 B (Q8)
+    __shared__ __half s_wd[2][128];               //   512 B (total 11.2 KB Q4 / 15.3 KB Q8 -> max occupancy)
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1173,6 +1271,13 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
     const int n_in_i4 = n_in >> 4;
     const int4* DF2_PDL_RESTRICT xq4 = reinterpret_cast<const int4*>(xq);
 
+    auto ld_cs_u4 = [](const uint4* p) -> uint4 {
+        uint4 v;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+        return v;
+    };
+
     pdl_wait();
     for (int st = 0; st < steps; ++st) {
         // Cooperatively stage 512 int8 activations + 16 scales for all ncols <= 8 columns (16-byte coalesced).
@@ -1187,6 +1292,21 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
             const int bi = tid & 15;
             s_xd[c][bi] = xd[(size_t) c * nb + st * 16 + bi];
         }
+        // Coalesced 16-byte streaming weight + scale stage (eliminates stride-256/512 uncoalesced global reads,
+        // bitwise identical arithmetic to direct reads and to gemm_batch_tc_kernel).
+        if constexpr (Q4) {
+            s_wq[0][tid] = ld_cs_u4(reinterpret_cast<const uint4*>(base_q0 + (size_t) st * 2048) + tid);
+            s_wq[1][tid] = ld_cs_u4(reinterpret_cast<const uint4*>(base_q1 + (size_t) st * 2048) + tid);
+        } else {
+            const uint4* q0 = reinterpret_cast<const uint4*>(base_q0 + (size_t) st * 4096);
+            const uint4* q1 = reinterpret_cast<const uint4*>(base_q1 + (size_t) st * 4096);
+            s_wq[0][tid] = ld_cs_u4(q0 + tid);
+            s_wq[0][tid + 128] = ld_cs_u4(q0 + tid + 128);
+            s_wq[1][tid] = ld_cs_u4(q1 + tid);
+            s_wq[1][tid + 128] = ld_cs_u4(q1 + tid + 128);
+        }
+        s_wd[0][tid] = base_d0[(size_t) st * 128 + tid];
+        s_wd[1][tid] = base_d1[(size_t) st * 128 + tid];
         __syncthreads();
 
 #pragma unroll
@@ -1194,8 +1314,8 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
             const int bi = warp + s * 4;
             uint32_t a0, a1, a2, a3;
             if constexpr (Q4) {
-                const uint4 r0 = *reinterpret_cast<const uint4*>(base_q0 + (size_t) st * 2048 + g * 256 + bi * 16);
-                const uint4 r1 = *reinterpret_cast<const uint4*>(base_q1 + (size_t) st * 2048 + g * 256 + bi * 16);
+                const uint4 r0 = s_wq[0][g * 16 + bi];
+                const uint4 r1 = s_wq[1][g * 16 + bi];
                 const uint32_t w0_lo = (tig < 2) ? r0.x : r0.y;
                 const uint32_t w0_hi = (tig < 2) ? r0.z : r0.w;
                 const uint32_t w1_lo = (tig < 2) ? r1.x : r1.y;
@@ -1206,15 +1326,15 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
                 a1 = df2_u4x4_to_s8x4((w1_lo >> sh) & 0x0F0F0F0Fu);
                 a3 = df2_u4x4_to_s8x4((w1_hi >> sh) & 0x0F0F0F0Fu);
             } else {
-                const uint8_t* p0 = base_q0 + (size_t) st * 4096 + g * 512 + bi * 32;
-                const uint8_t* p1 = base_q1 + (size_t) st * 4096 + g * 512 + bi * 32;
+                const uint8_t* p0 = reinterpret_cast<const uint8_t*>(s_wq[0]) + g * 512 + bi * 32;
+                const uint8_t* p1 = reinterpret_cast<const uint8_t*>(s_wq[1]) + g * 512 + bi * 32;
                 a0 = *reinterpret_cast<const uint32_t*>(p0 + tig * 4);
                 a2 = *reinterpret_cast<const uint32_t*>(p0 + 16 + tig * 4);
                 a1 = *reinterpret_cast<const uint32_t*>(p1 + tig * 4);
                 a3 = *reinterpret_cast<const uint32_t*>(p1 + 16 + tig * 4);
             }
-            const float dw0 = __half2float(base_d0[(size_t) st * 128 + g * 16 + bi]);
-            const float dw1 = __half2float(base_d1[(size_t) st * 128 + g * 16 + bi]);
+            const float dw0 = __half2float(s_wd[0][g * 16 + bi]);
+            const float dw1 = __half2float(s_wd[1][g * 16 + bi]);
             const uint32_t b0 = (g < ncols) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + tig * 4]) : 0u;
             const uint32_t b1 = (g < ncols) ? *reinterpret_cast<const uint32_t*>(&s_xq[g][bi * 32 + 16 + tig * 4]) : 0u;
             int32_t d[4] = {0, 0, 0, 0};
@@ -1987,6 +2107,20 @@ bool df2_dev_is_sm120(int dev) {
         return strata::is_sm120(maj, mnr) && strata::nv8211_device(d);   // a #8211 part: opt-in, strata/core/nv8211.hpp
     });
 }
+
+bool df2_dev_is_sm121(int dev) {
+    if (strata::qwen_defaults_026() || !strata::sm121_series()) return false;
+    static strata::core::PerDeviceFlag<> sm121_dev;
+    return sm121_dev.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::is_sm121(maj, mnr);
+    });
+}
 #endif
 
 }  // namespace
@@ -2163,6 +2297,11 @@ static int df2_q4_auto(int rows) {
         // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
         return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
     }
+    if (df2_current_dev(dev) && df2_dev_is_sm121(dev)) {
+        // Measured GB10 (DGX Spark, sm_121) bitwise winners (dflash2_gemm_bench 30 q4):
+        // <=640: v31 (sel -32%, akp -9%), <=2048: v40, <=3072: v43 (down -24%, fc -12%), >3072: v40 (qkv/gate+up).
+        return rows <= 640 ? 31 : rows <= 2048 ? 40 : rows <= 3072 ? 43 : 40;
+    }
 #endif
     (void) rows;
     return 17;
@@ -2182,6 +2321,11 @@ static int df2_q8_auto(int rows) {
         // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
         // <=3072: v24 (1w x 1r u2, 0 spill), >3072: v26 (1w x 1r u8, 0 spill; eliminates 12288-row cliff).
         return rows <= 3072 ? 24 : 26;
+    }
+    if (df2_current_dev(dev) && df2_dev_is_sm121(dev)) {
+        // Measured GB10 (DGX Spark, sm_121) bitwise winners (dflash2_gemm_bench q8):
+        // <=1024: v26 (sel -28%), <=3072: v24 (fc -17%, down -5%, o -2%), <=6144: v12 (qkv -14%), >6144: v25.
+        return rows <= 1024 ? 26 : rows <= 3072 ? 24 : rows <= 6144 ? 12 : 25;
     }
 #endif
     return rows <= 1024  ? 20
@@ -2254,6 +2398,20 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
         int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        {
+            int dev = 0;
+            if (g_gemm_variant == 0 && tune4 == 0 && ncols >= 1 && ncols <= 8 &&
+                df2_current_dev(dev) && df2_dev_is_sm121(dev) &&
+                (v4 == 31 || v4 == 40 || v4 == 43)) {
+                if (v4 == 31) launch_gemm4_rows_nc<1, 1>(rows, ncols, st, segs, xqp, xd, n_in);
+                else if (v4 == 40) launch_gemm4_rows_nc<1, 2>(rows, ncols, st, segs, xqp, xd, n_in);
+                else launch_gemm4_rows_nc<4, 4>(rows, ncols, st, segs, xqp, xd, n_in);
+                check("gemm4_nc");
+                return;
+            }
+        }
+#endif
 #define DF2_ROWS4_CASE(V, W, R, U) case V: launch_pdl(gemm4_rows_kernel<W, R, U>, dim3((rows / 8) * (8 / R) / W), dim3(W * 32), 0, st, segs, xqp, xd, n_in, ncols); break;
         switch (v4) {
             DF2_ROWS4_CASE(10, 4, 4, 2)

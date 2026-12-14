@@ -128,13 +128,26 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what);
 void native_q8_0_sm60_release(const void* weights);
 
-/// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
-/// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is
-/// owned here: native_q6_k_pack builds it from the device matrix (false: not eligible or failed; nothing changes),
-/// native_q6_k_unpack frees it. STRATA_Q6P_SELFTEST=1 checks it bitwise and times it at load.
+/// STRATA_Q6_PACKED=1 (default on GB10 sm_121; =0 disables): a packed copy of a Q6_K matrix (the output heads and
+/// dense Q6_K projections) - the same bytes as ql / qh / scales / d planes - that native_q6_k_mmvq / native_mmvq_il
+/// calls on `weights` read instead (bitwise equal outputs). The copy is owned here for native_q6_k_pack / unpack;
+/// native_q6_k_packed_register / unregister let a caller own the device buffer (as native_dense does for Q8_0).
 bool native_q6_k_packed_enabled();
+std::size_t native_q6_k_packed_bytes(int n_in, int n_out);
+void native_q6_k_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out);
+void native_q6_k_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out);
+void native_q6_k_packed_unregister(const void* gguf_weights);
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
 void native_q6_k_unpack(const void* weights);
+
+/// STRATA_Q45_PACKED=1 (default on GB10 sm_121; =0 disables): lossless load-time repack of Q4_K (12) / Q5_K (13)
+/// dense projections into lane-coalesced planar qs / (qh) / scales / dm planes for 1-warp streaming decode MMVQ
+/// (bitwise equal to native_q4_k_mmvq / native_q5_k_mmvq / native_mmvq_il). Caller owns the packed device buffer.
+bool native_q45_k_packed_enabled();
+std::size_t native_q45_k_packed_bytes(int ggml_type, int n_in, int n_out);
+void native_q45_k_pack_host(int ggml_type, const void* gguf_blocks, void* out, int n_in, int n_out);
+void native_q45_k_packed_register(int ggml_type, const void* gguf_weights, const void* packed, int n_in, int n_out);
+void native_q45_k_packed_unregister(const void* gguf_weights);
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
