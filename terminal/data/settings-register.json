@@ -74187,6 +74187,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPILL_STREAM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 536,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:877"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Conversation cache: stream a snapshot the RAM tier cannot take to the SSD tier instead of dropping it, and keep an SSD entry the RAM cannot take yet; off unless set. [docs/DETAILS.md:877]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPLIT_CHUNK16K",
    "backends": [
     "cuda-hip"
