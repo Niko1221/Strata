@@ -79,6 +79,7 @@ passed, failed, skipped and not run. Run the **whole** step set, or at least eve
 | `py-tools` | `pytest terminal/tools/test_*.py tools/test_*.py` |
 | `host-typecheck`, `host-test`, `host-build` | `npm run typecheck`, `npm test`, `npm run build` in `app/host` |
 | `cmake-cpu` | the CPU CMake preset (MSVC on Windows), build and CTest |
+| `cmake-metal`, `cuda-compile`, `hip-compile` | the engine without the Qwen4 shape for Metal (macOS), CUDA and AMD: compile and link only; "not run" (with the reason) where the toolkit is missing |
 | `snapshot`, `docs` | the config snapshot (needs Node 24) and the documentation checks |
 
 - Running only the test folder next to the code you changed is not enough. A switch, a default, a model table or a data file
