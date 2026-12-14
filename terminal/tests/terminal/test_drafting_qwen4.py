@@ -78,6 +78,28 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 model,
             )
 
+    def test_sycl_qwen4_gguf_explicit_pack_replaces_only_generated_width(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = _write_fake_gguf_exe(Path(tmp))
+            bmg = str(drafting.QWEN4_GGUF_WINDOW)
+            for arch, generated, explicit, expected in (
+                ("arc_b", None, None, bmg),
+                ("arc_b", "2", None, bmg),
+                ("arc_b", "3", None, bmg),
+                ("arc_b", "2", "4", "4"),
+            ):
+                args = ["--native", "qwen4.gguf", "--draft-model", "qwen4.pack", "--mtp-draft-vocab", "vocab.bin"]
+                if generated is not None:
+                    args += ["--spec", generated]
+                cfg = {
+                    "arch": qwen4_family.ARCH, "drafting": "dflash2", "args": args,
+                    "user_args": ["--spec", explicit] if explicit else [],
+                }
+                decision = drafting.apply(cfg, backend="sycl", archs=[arch], slots=1, engine=exe)
+                self.assertEqual(decision.drafter, "dflash2")
+                self.assertEqual(cfg["args"].count("--spec"), 1)
+                self.assertEqual(drafting._flag_value(cfg["args"], "--spec"), expected)
+
     def test_offered_only_on_nvidia_sm75_plus_with_capable_engine(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
