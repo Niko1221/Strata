@@ -627,7 +627,7 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
         if s.ple == "bf16":
             size = qwen4_fit.gguf_ple_bytes(build, "bf16") / 1e9
             note = qwen4_fit.ple_stream_note(build, "bf16", None if unified else vram_gb, ram_gb, unified=bool(unified), mac=v == "apple", ctx=s.context, kv=kv)
-            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}: +{size:.0f} GB download. {qwen4_family.PLE_BF16_LINE}", note or ""))
+            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}. {qwen4_family.PLE_BF16_LINE} +{size:.0f} GB download.", note or ""))
     elif s.ple in ("default", "bf16"):
         out.append(Notice("warn", f"--ple {s.ple} is not offered for {title}: it runs with its own PLE table.", ""))
     elif s.ple:

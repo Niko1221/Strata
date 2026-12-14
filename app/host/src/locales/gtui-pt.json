@@ -144,7 +144,7 @@
  "q485": "{0} · +{1} GB de download · lida do disco aqui",
  "q486": "Tabela de palavras padrão",
  "q487": "Tabela de palavras de precisão total",
- "q488": "Normalmente sem diferença visível; para quem quer até o último bit.",
- "q489": "Usa cerca de 41 GB a mais de disco; neste PC ela é lida do SSD e pode ser mais lenta.",
- "q490": "Usa cerca de 41 GB a mais de disco; neste Mac ela é lida do SSD e pode ser mais lenta."
+ "q488": "Um pouco mais próxima do modelo original nas versões maiores (cerca de 5% no Q4_K_S), sem mudança na menor.",
+ "q489": "Neste PC ela é lida do disco: as respostas começam um pouco mais tarde.",
+ "q490": "Neste Mac ela é lida do disco: as respostas começam um pouco mais tarde."
 }

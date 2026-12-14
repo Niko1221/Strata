@@ -352,10 +352,7 @@ def ple_stream_note(build: str | None, ple: str | None, vram_gib: float | None, 
         return None
     if gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, build=build, ple=ple)[2] != "drive":
         return None
-    extra = gguf_ple_bytes(build, ple) / 1e9
-    slower = qwen4_family.PLE_BF16_STREAM_SLOWER
-    tail = f" (about {slower:.0f}% slower here)" if slower else " and may be slower"
-    return f"Uses about {extra:.0f} GB more disk; on this {'Mac' if mac else 'PC'} it streams from the SSD{tail}."
+    return qwen4_family.PLE_BF16_STREAM_LINE.format(where="Mac" if mac else "PC")
 
 
 def gguf_mtp_bytes(build: str | None = None) -> int:

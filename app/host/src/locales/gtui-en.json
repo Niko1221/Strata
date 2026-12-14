@@ -141,10 +141,10 @@
  "q482": "The update first installs the newer Qwen4 engine, then downloads the new file. If the engine cannot be installed, nothing else changes.",
  "q483": "Word table",
  "q484": "{0} · +{1} GB download",
- "q485": "{0} · +{1} GB download · streams from the drive here",
+ "q485": "{0} · +{1} GB download · read from the disk here",
  "q486": "Standard word table",
  "q487": "Full-precision word table",
- "q488": "Usually no visible difference; for people who want every last bit.",
- "q489": "Uses about 41 GB more disk; on this PC it streams from the SSD and may be slower.",
- "q490": "Uses about 41 GB more disk; on this Mac it streams from the SSD and may be slower."
+ "q488": "Slightly closer to the original model on the larger builds (about 5% on Q4_K_S), no change on the smallest.",
+ "q489": "On this PC it is read from the disk: replies start a little slower.",
+ "q490": "On this Mac it is read from the disk: replies start a little slower."
 }

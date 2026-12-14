@@ -164,13 +164,12 @@ class PleChoice(unittest.TestCase):
     def test_one_plain_line_when_the_pc_cannot_hold_it_never_a_refusal(self):
         b = "GSQ-RCO-Q3_K_XXS"
         line = qwen4_fit.ple_stream_note(b, "bf16", 16.0, 32.0)
-        self.assertEqual(line, "Uses about 41 GB more disk; on this PC it streams from the SSD and may be slower.")
-        self.assertIn("on this Mac", qwen4_fit.ple_stream_note(b, "bf16", None, 32.0, unified=True, mac=True))
+        self.assertEqual(line, "On this PC it is read from the disk: replies start a little slower.")          # measured: decode unchanged, a 1K-4K prompt 21-23% slower from the SSD
+        self.assertEqual(qwen4_fit.ple_stream_note(b, "bf16", None, 32.0, unified=True, mac=True), "On this Mac it is read from the disk: replies start a little slower.")
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, 256.0))
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "default", 16.0, 32.0))
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, None))
-        with mock.patch.object(F, "PLE_BF16_STREAM_SLOWER", 12):
-            self.assertIn("about 12% slower", qwen4_fit.ple_stream_note(b, "bf16", 16.0, 32.0))
+        self.assertEqual(F.PLE_BF16_LINE, "Slightly closer to the original model on the larger builds (about 5% on Q4_K_S), no change on the smallest.")      # golden KL 0.02146 -> 0.02033 (Q4_K_S), 0.0982 / 0.0991 (Q3_K_XXS)
         adv = setup.qwen4_gguf_advise(16.0, 32.0, build=b, ple="bf16")
         self.assertEqual(adv["ple_choice"], "bf16")
         self.assertIn(line, adv["warnings"])

@@ -1414,13 +1414,13 @@ PLE_CHOICE_KEY = "qwen4_ple"
 PLE_CHOICES = ("default", "bf16")
 PLE_CHOICE_KIND = {"bf16": "BF16"}
 PLE_CHOICE_LABELS = {"default": "Standard word table", "bf16": "Full-precision word table"}
-#: THE one line of what the full-precision table buys (coordinator-approved wording, 2026-12-14).  Measured: GSQ-RCO-Q3_K_XXS golden KL with the Q8_0 table 0.0985, with BF16 0.0990 (noise); the same speed
-#: and RSS with direct reads.  One string: replace it with a number if a later build shows a measurable gain.
-PLE_BF16_LINE = "Usually no visible difference; for people who want every last bit."
+#: THE one line of what the full-precision table buys (coordinator-approved text, 2026-12-14).  Measured (golden KL against BF16, lane QUANTS): GSQ-RCO-Q4_K_S 0.02146 with the Q8_0 table, 0.02033 with BF16
+#: (about 5% closer); GSQ-RCO-Q3_K_XXS 0.0982 / 0.0991 (no change).  One string: change it here when new builds are measured.
+PLE_BF16_LINE = "Slightly closer to the original model on the larger builds (about 5% on Q4_K_S), no change on the smallest."
 PLE_CHOICE_HINT = PLE_BF16_LINE
-#: one plain line when this PC cannot keep the BF16 table in memory (the fit rule's "drive" with that table): it still runs, the table is read from the drive.  Recommend and warn, never hide or force.
-#: PLE_BF16_STREAM_SLOWER: the measured slowdown of decoding with the table streamed (a percentage, None until measured); when set, the line says it.
-PLE_BF16_STREAM_SLOWER = None
+#: one plain line when this PC cannot keep the BF16 table in memory (the fit rule's "drive" with that table): it still runs, the table is read from the disk.  Recommend and warn, never hide or force.
+#: Measured (lane QUANTS): read from the SSD, decoding is unchanged and reading a 1K-4K prompt is 21-23% slower; kept in RAM the table adds about 18 GB of RSS.  "{where}" is "PC" or "Mac".
+PLE_BF16_STREAM_LINE = "On this {where} it is read from the disk: replies start a little slower."
 
 
 def gguf_ple_options(build=None) -> tuple:
