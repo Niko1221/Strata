@@ -41606,6 +41606,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LOGIT_BIAS_FILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 4537,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LOGIT_BIAS.md:80"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Load a default logit bias table once at native server startup. The command line flag takes precedence.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LOGPOS",
    "backends": [
     "cuda-hip",

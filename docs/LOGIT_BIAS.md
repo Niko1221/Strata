@@ -72,5 +72,31 @@ being silently ignored. The engine advertises
 MTP target verification applies the bias; the draft model is not biased, so a
 restrictive list may reduce draft acceptance. Ordinary MTP was tested. The
 experimental coupled/rejection-sampling combinations and multi-GPU execution
-were not validated in this campaign. There is no startup bias-file option in
-this change: send the field with each request.
+were not validated in this campaign.
+
+## Optional defaults for the native server
+
+When starting the native `strata --serve` engine, add `--logit-bias-file PATH` to
+its usual model arguments, or set `STRATA_LOGIT_BIAS_FILE`. The flag takes
+precedence. The engine reads the file once, after it knows the output vocabulary
+and before it prints `READY`. An unreadable or invalid file stops startup.
+Restart the engine to pick up edits.
+
+* For a small list, use a text file with one line such as `42:2.5,9419:-100`.
+  Use the loaded model's token IDs. Each ID can occur once.
+* A filename ending in `.f32` or `.bin` (lowercase) selects a binary table of
+  little-endian float32 values, one per output token in ID order. Use zero for
+  tokens with no bias.
+
+Each input value must be finite and in `[-100, 100]`. A ban in either input
+always wins. Other values add without clipping. For example, two values of
+`-50` yield a finite penalty of `-100`. Only an input of `-100` bans a token.
+If the combination bans every token, the engine rejects that request. Omitting
+the request field restores the startup defaults. With no file the per-request
+behavior above is unchanged.
+
+The flag is unavailable for single-prompt generation, `.strata` packs and the
+standalone `strata-q4-lite` engine. A single-prompt run ignores the environment
+variable. To test the native protocol, run
+`python terminal/tools/logit_bias_file_test.py --exe PATH --config RUN.json --vocab N`
+with a batch-capable model and the output head's row count.

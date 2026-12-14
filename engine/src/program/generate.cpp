@@ -792,6 +792,7 @@ struct Options {
     int top_k = 20;
     float top_p = 0.95f;
     float temperature = 1.0f;
+    std::string logit_bias_file;
     std::string dump_logits;          // one line of logits per generated position
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
@@ -1338,6 +1339,8 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
+                 "  --logit-bias-file PATH  default token biases for --serve (.f32/.bin or id:value text)\n"
+                 "                       Overrides STRATA_LOGIT_BIAS_FILE. Unsupported for .strata packs.\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -4101,6 +4104,13 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+        else if (a == "--logit-bias-file") {
+            o.logit_bias_file = next("--logit-bias-file");
+            if (o.logit_bias_file.empty()) {
+                std::fprintf(stderr, "strata generate: --logit-bias-file needs a path\n");
+                return 2;
+            }
+        }
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
@@ -4518,6 +4528,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         }
+    }
+    if (!o.serve && !o.logit_bias_file.empty()) {
+        std::fprintf(stderr, "strata generate: --logit-bias-file requires --serve\n");
+        return 2;
+    }
+    if (o.serve && o.logit_bias_file.empty()) {
+        if (const char* path = std::getenv("STRATA_LOGIT_BIAS_FILE")) o.logit_bias_file = path;
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
@@ -9114,6 +9131,21 @@ int main(int argc, char** argv) {
     const strata::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+    std::vector<float> default_bias;
+    if (!o.logit_bias_file.empty()) {
+        std::string error;
+        if (n_vocab <= 0 || n_vocab > std::numeric_limits<int>::max())
+            error = "invalid logit_bias vocabulary size";
+#if defined(STRATA_HAVE_Q4S)
+        if (strata::kernels::cpu::expert_layout().sk)
+            error = "a startup bias file is not supported for .strata packs";
+#endif
+        if (!error.empty() || !strata::core::load_logit_bias_file(o.logit_bias_file, (int) n_vocab, default_bias, error)) {
+            std::fprintf(stderr, "strata serve: --logit-bias-file: %s\n", error.c_str());
+            std::printf("ERR logit_bias: %s\n", error.c_str());
+            return 1;
+        }
+    }
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -20847,7 +20879,9 @@ int main(int argc, char** argv) {
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;
-            if (req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) {
+            // Merge before either admission path tests whether the slot is bias-free.
+            if ((req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) ||
+                !strata::core::merge_logit_bias(default_bias, req_bias, bias_error)) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
             }
