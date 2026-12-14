@@ -1578,4 +1578,89 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     coupled_check("spec_draft merge");
 }
 
+#if !defined(__HIPCC__)
+__global__ void __launch_bounds__(32)
+sampler_shard_topk_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_rows, int row_offset,
+                                int n_vocab_full, int k, int2* __restrict__ out_topk) {
+    const int t = blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    const int2* src = cand + (size_t) t * n_blocks * k;
+    for (int e = lane; e < n_blocks * k; e += 32) lists[e] = src[e];
+    __syncwarp();
+    int2* dst = out_topk + (size_t) t * k;
+    warp_merge_lists(lists, n_blocks, k, k, n_rows, [&](int i, float v, int id) {
+        if (lane == 0) dst[i] = make_int2(id < n_rows ? (id + row_offset) : n_vocab_full, __float_as_int(v));
+    });
+}
+
+__global__ void __launch_bounds__(32)
+sampler_merge_two_topk_kernel(const int2* __restrict__ topk0, const int2* __restrict__ topk1,
+                              int n_vocab_full, const SamplerParams p, int k, int* __restrict__ out) {
+    const int t = blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    __shared__ int2 lists[2 * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    for (int e = lane; e < k; e += 32) {
+        lists[e] = topk0[(size_t) t * k + e];
+        lists[k + e] = topk1[(size_t) t * k + e];
+    }
+    __syncwarp();
+    warp_merge_lists(lists, 2, k, k, n_vocab_full, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < n_vocab_full ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
+}
+#endif
+
+bool sample_shard_topk(const float* logits, int n_tokens, int n_rows, int row_offset, int n_vocab_full,
+                       const SamplerParams& p, int32_t* out_topk_pairs, void* stream) {
+#if defined(__HIPCC__)
+    (void) logits; (void) n_tokens; (void) n_rows; (void) row_offset; (void) n_vocab_full; (void) p; (void) out_topk_pairs; (void) stream;
+    return false;
+#else
+    if (!logits || !out_topk_pairs || n_tokens < 1 || n_tokens > kSplitMaxRows || n_rows <= 0 ||
+        p.greedy || p.temperature <= 0.0f || p.logit_bias != nullptr || p.penalty_last_n > 0 ||
+        p.top_k < 1 || p.top_k > kSelMax || stream_capturing(stream)) return false;
+    const int k = sampled_k(p.top_k, n_vocab_full);
+    const int n_blocks = (n_rows + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (n_blocks > kSplitMaxBlocks) return false;
+    int2* scratch = split_scratch(stream, (size_t) n_tokens * n_blocks * k);
+    if (!scratch) return false;
+    const SamplerParams p_clean{};
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0, (cudaStream_t) stream>>>(
+        logits, n_rows, nullptr, 0, p_clean, k, n_blocks, scratch);
+    sampler_shard_topk_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+        scratch, n_blocks, n_rows, row_offset, n_vocab_full, k, reinterpret_cast<int2*>(out_topk_pairs));
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "sample_shard_topk launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+#endif
+}
+
+void sample_merge_two_topk(const int32_t* topk0_pairs, const int32_t* topk1_pairs, int n_tokens, int n_vocab_full,
+                           const SamplerParams& p_in, int* out, void* stream) {
+#if defined(__HIPCC__)
+    (void) topk0_pairs; (void) topk1_pairs; (void) n_tokens; (void) n_vocab_full; (void) p_in; (void) out; (void) stream;
+#else
+    SamplerParams p = p_in;
+    p.gumbel = p_in.gumbel || gumbel_env();
+    const int k = sampled_k(p.top_k, n_vocab_full);
+    sampler_merge_two_topk_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const int2*>(topk0_pairs), reinterpret_cast<const int2*>(topk1_pairs),
+        n_vocab_full, p, k, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "sample_merge_two_topk launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+#endif
+}
+
 }  // namespace strata::kernels

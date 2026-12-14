@@ -5832,8 +5832,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {
-        // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
-        const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
+        // #578 --remote-expert-opt / EP2 sparse miss: a token whose experts all run on a GPU needs no CPU activation
+        const bool ep = d.ep2_sparse_miss || (d.remote_count > 0 && d.remote[0]->optimized_decode());
         for (int64_t t = 0; t < n_tok; ++t) {
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
@@ -5916,9 +5916,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
-                // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
+                // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU;
+                // EP2 sparse miss: combine kernel only reads m_ymiss for union-miss slots (kind == -1).
                 if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
-                      (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                      (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1)) ||
+                      (d.ep2_sparse_miss && kind[i] == 0)))
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;
             }

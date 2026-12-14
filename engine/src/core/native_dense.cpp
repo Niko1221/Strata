@@ -210,6 +210,7 @@ bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
+    std::string name;
     WeightRef* ref;
     int type;
     uint64_t bytes;
@@ -340,8 +341,52 @@ void NativeDense::release() {
     scratch_ = nullptr;
     weights_.clear();
     packed_keys_.clear();
+    owned_matrices_.clear();
     layer_bytes_.clear();
     bytes_ = 0;
+    allocated_ = 0;
+}
+
+uint64_t NativeDense::release_matrices(const std::set<std::string>& names, WeightTable& table, uint64_t* alloc_freed) {
+    if (alloc_freed) *alloc_freed = 0;
+    if (names.empty() || owned_matrices_.empty()) return 0;
+    uint64_t freed_payload = 0;
+    uint64_t freed_alloc = 0;
+    auto free_ptr = [&](void* p) {
+        if (!p) return;
+        auto pk = std::find(packed_keys_.begin(), packed_keys_.end(), p);
+        if (pk != packed_keys_.end()) {
+            strata::kernels::native_q8_0_packed_unregister(p);
+            packed_keys_.erase(pk);
+        }
+        auto it = std::find(weights_.begin(), weights_.end(), p);
+        if (it != weights_.end()) weights_.erase(it);
+        cudaFree(p);
+    };
+    std::vector<OwnedMatrix> kept;
+    kept.reserve(owned_matrices_.size());
+    for (auto& m : owned_matrices_) {
+        if (!names.count(m.name)) {
+            kept.push_back(std::move(m));
+            continue;
+        }
+        if (m.ref != nullptr && m.ref->native_data == m.data) {
+            m.ref->native_data = nullptr;
+            m.ref->native_bytes = 0;
+        } else if (WeightRef* r = table.find_mut(m.name); r != nullptr && r->native_data == m.data) {
+            r->native_data = nullptr;
+            r->native_bytes = 0;
+        }
+        free_ptr(m.packed);
+        free_ptr(m.data);
+        freed_payload += m.bytes;
+        freed_alloc += m.alloc_b;
+        bytes_ = bytes_ > m.bytes ? (bytes_ - m.bytes) : 0;
+        allocated_ = allocated_ > m.alloc_b ? (allocated_ - m.alloc_b) : 0;
+    }
+    owned_matrices_ = std::move(kept);
+    if (alloc_freed) *alloc_freed = freed_alloc;
+    return freed_payload;
 }
 
 uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
@@ -462,7 +507,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     allocated += alloc_bytes(q8.size());
                     std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
                                  tensor.name.c_str());
-                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
+                    pending.push_back(Pending{tensor.name, &ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
@@ -527,7 +572,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
+                pending.push_back(Pending{tensor.name, &ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -634,28 +679,33 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         DevicePtr scratch(allocation);
         if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }        // All checks and allocations finish before publishing any reference.
         weights_.reserve(pending.size());
+        owned_matrices_.reserve(pending.size());
         uint64_t packed_bytes = 0, inplace_bytes = 0;
         size_t packed_count = 0, inplace_count = 0;
         for (auto& item : pending) {
-            item.ref->native_data = item.data.get();
+            void* raw_data = item.data.get();
+            void* raw_packed = item.packed.get();
+            item.ref->native_data = raw_data;
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;
             item.ref->native_q8_1 = scratch.get();
             if (item.inplace_packed) {
-                strata::kernels::native_q8_0_packed_register(item.data.get(), item.data.get(), (int) item.ref->ne0,
+                strata::kernels::native_q8_0_packed_register(raw_data, raw_data, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
-                packed_keys_.push_back(item.data.get());
+                packed_keys_.push_back(raw_data);
                 inplace_bytes += item.bytes;
                 ++inplace_count;
             } else if (item.packed) {
-                strata::kernels::native_q8_0_packed_register(item.data.get(), item.packed.get(), (int) item.ref->ne0,
+                strata::kernels::native_q8_0_packed_register(raw_data, raw_packed, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
-                packed_keys_.push_back(item.data.get());
+                packed_keys_.push_back(raw_data);
                 packed_bytes += item.bytes;
                 ++packed_count;
                 weights_.push_back(item.packed.release());
             }
             weights_.push_back(item.data.release());
+            const uint64_t ab = alloc_bytes(item.bytes) + (raw_packed ? alloc_bytes(item.bytes) : 0ull);
+            owned_matrices_.push_back(OwnedMatrix{item.name, item.ref, raw_data, raw_packed, item.bytes, ab});
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
