@@ -6,6 +6,7 @@
 #include "q4_bw.hpp"
 #include "q4_elastic.hpp"
 #include "q4_lru_bw.hpp"
+#include "q4_prefill.hpp"
 #include "q4_prefill_bw.hpp"
 #include "q4_tree_bw.hpp"
 #include "q4_verify_bw.hpp"
@@ -16,6 +17,7 @@
 #include "q4_loop.hpp"
 #include "q4_hc.hpp"
 #include "q4_moe.hpp"
+#include "q4_multirow_graphs.hpp"
 #include "q4_router.hpp"
 #include "q4_spec.hpp"
 #include "q4_rdna23.hpp"
@@ -241,7 +243,7 @@ __global__ void k_halo_ple_seed_dequant(const uint8_t* __restrict__ q8_rows, int
 
 }  // namespace
 
-struct Q4Engine::Impl {
+struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     cudaStream_t s = nullptr, s2 = nullptr;   // s2: the shared expert runs beside the router and the routed experts
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     std::unique_ptr<Mixers> mix;
@@ -275,14 +277,10 @@ struct Q4Engine::Impl {
     int* d_p0 = nullptr;               // device: the position of the window's first token
     int h_p0 = 0;
     bool win_req = false, win_mode = false;
-    int win_state[65] = {0};           // per n: 0 fresh, 1 warmed up (one eager window), 2 graphs captured
-    cudaGraphExec_t gwin[65] = {nullptr}, gcom[65] = {nullptr}, gwin_fused[65] = {nullptr};
     int win_start_ctx[2] = {0, 0};
     // sampling windows (host accept): the verify graph without the accept kernel, the commit launched later with the host's keep
     bool win_sample = false;
     int win_n = 0;
-    int win_stateS[65] = {0}, win_stateCS[65] = {0};
-    cudaGraphExec_t gwinS[65] = {nullptr}, gcomS[65] = {nullptr};
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
@@ -328,8 +326,6 @@ struct Q4Engine::Impl {
     std::vector<int> bslot, bpos;
     int32_t* d_bslot = nullptr;
     float** d_ple_hist_tab = nullptr;
-    std::map<uint64_t, cudaGraphExec_t> gbatch;
-    std::map<uint64_t, int> gbatch_state;
     // Blackwell Stage 9: DFlash2 block-input taps + Tree16 single-graph verify+commit + Zero-Doorbell Conditional WHILE Graph
     std::vector<int> tap_layers;
     int tap_slot[64] = {};
@@ -346,9 +342,6 @@ struct Q4Engine::Impl {
     const int32_t* active_tree_parent = nullptr;
     int tree_tag = 0;
     std::function<bool(cudaStream_t, std::string&)> tree_post;
-    std::map<uint64_t, cudaGraphExec_t> gtree;
-    std::map<uint64_t, int> gtree_state;
-    std::map<uint64_t, cudaGraphExec_t> gcond;
     int32_t* d_cond_out = nullptr;
     int32_t* d_cond_stops = nullptr;
     int32_t* d_cond_params = nullptr;
@@ -397,8 +390,6 @@ struct Q4Engine::Impl {
     // Phase 2 PR 2.3: SpecMoEOff++ & MoRE hybrid offload engine (inactive when STRATA_Q4_ARCH & sub-switches are OFF)
     specmoeoff::SpecMoEOffEngine spec_off;
     bool spec_off_inited = false;
-    cudaGraphExec_t gwin_pre[65] = {nullptr}, gwin_post[65] = {nullptr};
-    int win_state_ple[65] = {0};
 };
 
 Q4Engine::Q4Engine() : p_(new Impl) {}
@@ -763,24 +754,7 @@ void Q4Engine::destroy() {
     I.slots.clear();
     I.nslots = 1;
     I.cur = 0;
-    for (int n = 0; n < 65; ++n) {
-        if (I.gwin[n]) { cudaGraphExecDestroy(I.gwin[n]); I.gwin[n] = nullptr; }
-        if (I.gcom[n]) { cudaGraphExecDestroy(I.gcom[n]); I.gcom[n] = nullptr; }
-        if (I.gwin_fused[n]) { cudaGraphExecDestroy(I.gwin_fused[n]); I.gwin_fused[n] = nullptr; }
-        if (I.gwinS[n]) { cudaGraphExecDestroy(I.gwinS[n]); I.gwinS[n] = nullptr; }
-        if (I.gcomS[n]) { cudaGraphExecDestroy(I.gcomS[n]); I.gcomS[n] = nullptr; }
-        if (I.gwin_pre[n]) { cudaGraphExecDestroy(I.gwin_pre[n]); I.gwin_pre[n] = nullptr; }
-        if (I.gwin_post[n]) { cudaGraphExecDestroy(I.gwin_post[n]); I.gwin_post[n] = nullptr; }
-        I.win_state[n] = I.win_stateS[n] = I.win_stateCS[n] = I.win_state_ple[n] = 0;
-    }
-    for (auto& kv : I.gbatch) if (kv.second) cudaGraphExecDestroy(kv.second);
-    I.gbatch.clear();
-    I.gbatch_state.clear();
-    for (auto& kv : I.gtree) if (kv.second) cudaGraphExecDestroy(kv.second);
-    I.gtree.clear();
-    I.gtree_state.clear();
-    for (auto& kv : I.gcond) if (kv.second) cudaGraphExecDestroy(kv.second);
-    I.gcond.clear();
+    I.clear_multirow_graphs(cudaGraphExecDestroy);
     if (I.d_taps) { cudaFree(I.d_taps); I.d_taps = nullptr; }
     if (I.d_taps_win) { cudaFree(I.d_taps_win); I.d_taps_win = nullptr; }
     I.tap_layers.clear();
@@ -962,6 +936,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.spec_off.sync_slabs(*m_);
         I.spec_off.begin_forward();
     }
+    // #8955: after scratch growth or release, warm up eagerly before recapturing.
+    I.sync_epoch(gpu::scratch_epoch(), cudaGraphExecDestroy);
 #if !defined(STRATA_USE_HIP)
     // Only lazily initialize decode LRU during decode (N <= 4) so it NEVER steals VRAM from prefill DMA staging on 16 GB cards!
     if (!I.lru_tried && N <= 4 && m_->experts_host >= 128 && bw::lru_on(opt.device) && !m_->stager) {

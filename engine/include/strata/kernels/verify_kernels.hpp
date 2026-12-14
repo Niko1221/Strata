@@ -190,6 +190,16 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// Opt-in single-launch 65-CTA fused BF16 router GEMV (+ optional shared-expert gate aux CTA) + top-8 (+ optional
+/// all-resident deterministic plan) for N=2048, NE=256, K=8, n_tok in {1, 5, 6, 7, 8} (STRATA_ROUTER_FUSED=1).
+/// `ctr` is a zero-initialized device word (reset to 0 by the last CTA on every launch). CUDA sm_70+ only.
+bool router_gemv_and_plan_256x8_enabled();
+bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
+                                const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                int32_t* ids, float* weights, int n_tok, bool do_plan,
+                                const int32_t* res_layer, const uint8_t* cache_base,
+                                const unsigned long long* slot_off, long long blob, int32_t* plan,
+                                long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream);
 /// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,

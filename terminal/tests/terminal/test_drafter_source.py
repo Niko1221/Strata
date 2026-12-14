@@ -169,5 +169,43 @@ class PreparedFilesUntouched(unittest.TestCase):
         self.assertEqual(prepared_files.REQUIRED["qwen4_mtp_rt"], 0)
 
 
+class ExplicitSidecarProtectedFromRefresh(unittest.TestCase):
+    def test_refresh_needed_is_false_when_explicit_sidecar_is_configured(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            # 1. GGUF build whose mtp-rt otherwise looks "old" (built by setup without current source stamp)
+            rt = make_rt(d, "mtp-rt", "mtp_rt")
+            gguf_cfg = {
+                "model_name": F.model_key("UD-Q4_K_XL"),
+                F.MTP_CONFIG_KEY: str(rt),
+                F.MTP_MODE_KEY: "on",
+                "backend": "cuda",
+            }
+            with mock.patch.object(DS.sys, "platform", "linux"):
+                self.assertTrue(DS.refresh_needed(gguf_cfg))
+                self.assertFalse(DS.refresh_needed({**gguf_cfg, F.MTP_SIDECAR_CONFIG_KEY: str(d / "custom.gguf")}))
+            # 2. GGUF build using packed mtp-rt-sidecar folder (even without qwen4_mtp_sidecar key)
+            rt_sc = make_rt(d, F.GGUF_MTP_RT_SIDECAR, "qwen4_mtp_rt")
+            with mock.patch.object(DS.sys, "platform", "linux"):
+                self.assertFalse(DS.refresh_needed({**gguf_cfg, F.MTP_CONFIG_KEY: str(rt_sc)}))
+            # 3. .strata build whose sidecar file otherwise looks "old" (matches FILES_EARLIER .done stamp)
+            side = d / F.MTP_FILE
+            side_bytes = b"old-sidecar"
+            side.write_bytes(side_bytes)
+            side.with_name(F.MTP_FILE + ".done").write_text("sha256 " + F.FILES_EARLIER[F.MTP_FILE][0], encoding="utf-8")
+            strata_cfg = {
+                "model_name": F.model_key("Balanced"),
+                "args": ["--model", str(d / "Qwen4-35B-A3B-Balanced.strata")],
+                F.MTP_CONFIG_KEY: str(side),
+                F.MTP_MODE_KEY: "on",
+                "backend": "cuda",
+            }
+            with mock.patch.object(DS.sys, "platform", "linux"), \
+                    mock.patch.dict(F.FILES, {F.MTP_FILE: (len(side_bytes), F.FILES[F.MTP_FILE][1])}):
+                self.assertTrue(DS.refresh_needed(strata_cfg))
+                self.assertFalse(DS.refresh_needed({**strata_cfg, F.MTP_SIDECAR_CONFIG_KEY: str(side)}))
+
+
 if __name__ == "__main__":
     unittest.main()
