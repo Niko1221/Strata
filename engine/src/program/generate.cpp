@@ -14378,6 +14378,13 @@ int main(int argc, char** argv) {
         // them in the path's own Impl), so a path that is laid out again - the prompt room, below - has to be armed
         // again.  Both calls start by dropping what they built before, and both leave `err` clear on a decline.
         auto arm_prompt_helpers = [&]() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (ep2.active() && !sp.set_peer_cache(ep2.dev1(), ep2.cache1(), ep2.host_res1(), err)) {
+                std::fprintf(stderr, "strata serve: %s - the prompt path stays on the primary GPU\n", err.c_str());
+                err.clear();
+                (void) cudaGetLastError();
+            }
+#endif
             if (peer.valid() && o.peer_prefill_rows != 0) {
                 const int64_t rows = o.peer_prefill_rows > 0 ? o.peer_prefill_rows : o.prefill_chunk * K / 2;
                 if (!sp.set_peer(&peer, rows, err)) {
@@ -17752,6 +17759,12 @@ int main(int argc, char** argv) {
             if (ep2.active()) ep2.print_vram_budget("serve-ready");
 #endif
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2.active() && !ep2.prepare_prefill_weights(ram_fallback_headroom, err)) {
+            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+            return 1;
+        }
+#endif
         // STRATA_SLOT_READ (opt-in, #5864, off until the two-card measurement: =1): the pipelined groups can read a
         // conversation's next turn in the slot that holds it (the request path, below) where they draft - STRATA_PIPED_MTP
         // with the deferred commit, whose windows leave an idle slot's state alone.  INFO says so (slot_read=1) and the
@@ -23889,9 +23902,24 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            int64_t ep2_tail = -1;
+#endif
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                // A checkpoint often leaves only the assistant header. Run that final text
+                // segment on the split weights after the cache loan is returned. No state
+                // snapshot, image, or draft tap may depend on the batched path reading it.
+                if (ep2_skip_ver && !o.short_read_set && !no_short && !req_prefill_only &&
+                    !use_df2 && !pipe && !kvg.on && req_imgs.empty() && sp.embd_rows == nullptr &&
+                    to == n - 1 && to - at <= ep2.max_t() && to != turn_at && to != root_at &&
+                    to != message_at && to != pin_at && std::getenv("STRATA_LOGPOS") == nullptr) {
+                    ep2_tail = at;
+                    break;
+                }
+#endif
                 const bool win = windows_ok(at, to);
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
@@ -23969,6 +23997,35 @@ int main(int argc, char** argv) {
             }
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (ep2_tail >= 0 && stop_req.load()) cancelled = true;
+            if (ep2_tail >= 0 && !cancelled) {
+                // Teacher-force every row. Picks are discarded, so the request's sampling,
+                // bias and penalty history apply only from the first generation window on.
+                const int T = (int) (n - 1 - ep2_tail);
+                std::vector<int32_t> tail(ids.begin() + ep2_tail, ids.begin() + n);
+                std::vector<int32_t> unused((size_t) T);
+                strata::kernels::SamplerParams greedy{};
+                greedy.greedy = true;
+                ep2.set_sampling(greedy);
+                ep2.set_history(nullptr, 0);
+                drive.d.layers = drive.d.experts = 0;
+                drive.d.failed = false;
+                if (!ep2.sync_from_prefill(ss, ep2_tail, err) ||
+                    !ep2.run(T, tail.data(), ep2_tail, drive.d, unused.data(), err) || drive.d.failed ||
+                    !ep2.commit(T, err) || !ep2.wait_commit(err) ||
+                    (use_mtp && !mtp.prefill(ep2.final_R_all(), tail.data() + 1, T, ep2_tail, err))) {
+                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    return 1;
+                }
+                pp_reached = n - 1;
+                pp_exact = true;
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                std::printf("PP %lld %lld %.0f %.1f\n", (long long) pp_reached, (long long) pp_total, ms,
+                            ms > 0.0 ? 1000.0 * (double) (pp_reached - pp_from) / ms : 0.0);
+                strata::core::progress_beat();
+            }
+#endif
             tr("prompt done (slots refilled)");
             if (il_parts > 0)
                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
@@ -25037,7 +25094,7 @@ int main(int argc, char** argv) {
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
                 ep2.set_sampling(req_sp);
                 ep2.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
-                if (!ep2.set_logit_bias(req_bias, err) || !ep2.sync_from_prefill(ss, p, err)) {
+                if (!ep2.set_logit_bias(req_bias, err) || (ep2_tail < 0 && !ep2.sync_from_prefill(ss, p, err))) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }

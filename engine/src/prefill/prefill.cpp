@@ -1407,6 +1407,18 @@ struct Stager {
 // are laid out local-first, so the peer's are one contiguous block at the end.
 struct PeerPrefill {
     core::PeerExperts* peer = nullptr;
+    const core::ExpertCache* cache = nullptr;
+    const std::vector<int32_t>* resident = nullptr;
+    int64_t n_expert = 0;
+    const uint8_t* slot_ptr(int64_t l, int32_t e) const {
+        if (peer) return peer->slot_ptr(l, e);
+        if (!resident) return nullptr;
+        const int32_t slot = (*resident)[(size_t) l * n_expert + e];
+        return slot >= 0 ? cache->device_slot(slot) : nullptr;
+    }
+    bool has(int64_t l, int32_t e) const {
+        return peer ? peer->has(l, e) : slot_ptr(l, e) != nullptr;
+    }
     int dev = -1;
     int64_t cap_rows = 0, T_max = 0;
     cudaStream_t s = nullptr;
@@ -1467,7 +1479,7 @@ struct PeerPrefill {
     size_t host_x_cap = 0, host_rows_cap = 0, host_src_cap = 0;   // elements
     static constexpr size_t kHostBounds = 2 * (NE + NE / 16 + 2) + 64;
     int64_t back_at = 0, back_rows = 0;
-    // SUMS (the host route's default, STRATA_PF_PEER_SUMS=0: rows): the peer adds its rows into one weighted sum per
+    // SUMS (default for --peer-device, opt-in for a borrowed cache): the peer adds its rows into one weighted sum per
     // token (`sum`, from the routing weights `wk` and each row's routed pair `pair`) and sends that back (`host_sum`,
     // T x N) instead of its rows (rows_peer x N, up to K times more over the primary's link); the primary's combine
     // adds it to its own experts' rows (eddoursul/Strata's second-GPU prompt path, f8de703).
@@ -3604,10 +3616,30 @@ bool peer_layer_i8_ok(int64_t l) {
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
     Impl& m = *impl_;
     if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
+    return set_peer_impl(peer, cap_rows, peer->device(), nullptr, nullptr, err);
+}
+
+bool Prefill::set_peer_cache(int dev, const core::ExpertCache& cache, const std::vector<int32_t>& resident, std::string& err) {
+    Impl& m = *impl_;
+    m.pp.reset();
+    const char* gather = std::getenv("STRATA_PREFILL_GROUP_GATHER");
+    if (!cache.valid() || !m.g || resident.size() != (size_t) m.g->n_layers * m.g->n_expert ||
+        m.fused_bufs || m.group_cap || ws::mode() || pf_wmma() || pf_peer_cpu() ||
+        !m.GU || !m.Dm || !m.src_dev || !m.ids_identity || (gather && !std::atoi(gather))) {
+        err = "prefill peer cache: needs resident experts and the grouped prompt path";
+        return false;
+    }
+    return set_peer_impl(nullptr, m.T_max * K, dev, &cache, &resident, err);
+}
+
+bool Prefill::set_peer_impl(core::PeerExperts* peer, int64_t cap_rows, int dev, const core::ExpertCache* cache,
+                            const std::vector<int32_t>* resident, std::string& err) {
+    Impl& m = *impl_;
+    const bool p2p = peer && peer->p2p();
     // Without P2P the activations and the result rows take the mapped host route of the layer split's helper
     // (STRATA_PF_PEER_HOST=0: refuse as before, the prompt path then stays on the primary)
     const bool host_route_ok = [] { const char* v = std::getenv("STRATA_PF_PEER_HOST"); return v == nullptr || std::atoi(v) != 0; }();
-    if (!peer->p2p() && !host_route_ok) { err = "prefill peer: the two GPUs cannot access each other (no P2P)"; return false; }
+    if (!p2p && !host_route_ok) { err = "prefill peer: the two GPUs cannot access each other (no P2P)"; return false; }
     const MmqPlan& mp = mmq_plan();
     const auto& lay = strata::kernels::cpu::expert_layout();
     const int64_t n_layers_p = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
@@ -3623,6 +3655,10 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         const bool ok_l = mmq_ok || i8_ok;
         if (ok_l) any_peer_layer = true;
         else all_peer_layers = false;
+    }
+    if (cache && !all_peer_layers) {
+        err = "prefill peer cache: unsupported prompt expert layout";
+        return false;
     }
     if (!any_peer_layer) {
 #if defined(STRATA_PF_OWN_ONLY)
@@ -3643,7 +3679,10 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     }
     auto pp = std::make_unique<PeerPrefill>();
     pp->peer = peer;
-    pp->p2p = peer->p2p();
+    pp->cache = cache;
+    pp->resident = resident;
+    pp->n_expert = m.g->n_expert;
+    pp->p2p = p2p;
     pp->T_max = m.T_max;
     pp->cap_rows = std::max<int64_t>(1, std::min<int64_t>(cap_rows, m.T_max * K));
     const int64_t R = pp->cap_rows;
@@ -3659,7 +3698,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     }
     int prev = 0;
     cudaGetDevice(&prev);
-    pp->dev = peer->device();
+    pp->dev = dev;
     cudaSetDevice(pp->dev);
     bool ok = cudaStreamCreateWithFlags(&pp->s, cudaStreamNonBlocking) == cudaSuccess &&
               cudaEventCreateWithFlags(&pp->ev_done, cudaEventDisableTiming) == cudaSuccess;
@@ -3711,7 +3750,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         // tokens or more in non-finite logits (also over the host route, STRATA_PEER_NO_P2P=1); with STRATA_PF_PEER_STREAM=0 the answers
         // were bit-identical to the build without the peer prompt path.
         const double ps_default = (kPfOwnOnlyBuild && any_peer_i8) ? 0.0 : 0.35;
-        pp->ps_frac = fs ? std::atof(fs) : ps_default;
+        pp->ps_frac = cache ? 0.0 : (fs ? std::atof(fs) : ps_default);
         if (pp->ps_frac > 0.0 && all_peer_layers && m.T_max >= stream_all_min()) {
             pp->RP = 48;
             if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) pp->RP = std::atoi(pr);
@@ -3738,11 +3777,15 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     const int64_t Rt = pp->cap_rows;
     if (!pp->p2p && pp->compact) {
         const char* v = std::getenv("STRATA_PF_PEER_SUMS");
-        pp->sums = v == nullptr || std::atoi(v) != 0;
+        // Returning the individual FP32 rows preserves the original routing order. The
+        // opt-in weighted sums trade a different rounding order for less host traffic.
+        const char* det = std::getenv("STRATA_DETERMINISTIC");
+        const bool deterministic = det && det[0] != '\0' && det[0] != '0';
+        pp->sums = cache ? (!deterministic && v && std::atoi(v) != 0) : (!v || std::atoi(v) != 0);
     }
     if (pp->sums) {
         const char* v = std::getenv("STRATA_PF_PEER_F16");
-        pp->f16 = (v == nullptr || std::atoi(v) != 0) && N % 8 == 0;
+        pp->f16 = !cache && (v == nullptr || std::atoi(v) != 0) && N % 8 == 0;
         if (pp->f16) pp->sum16 = (uint16_t*) take((size_t) m.T_max * N * 2);
         const char* gv = std::getenv("STRATA_PF_PEER_GATHER");
         pp->gather = gv == nullptr || std::atoi(gv) != 0;
@@ -5000,6 +5043,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
         }
+        // Short chunks also use the peer when the few-rows kernels are enabled. Otherwise
+        // stay local below the int8 crossover, with the same kernels as a primary-only prompt.
+        const bool peer_chunk = m.pp && (!m.pp->cache ||
+            strata::kernels::native_expert_i8_few_rows_limit() > 0 ||
+            (int64_t) T * K >= strata::kernels::kI8MinGroupEntries * ((m.g->n_expert + MMQ_GROUP - 1) / MMQ_GROUP));
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
         // multi-GPU: the peer's ring - issue its copies up to `limit` / give entries back (the peer device is current)
@@ -5084,7 +5132,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (kva_skips_layer(l)) continue;   // no transfer for a layer whose MoE half is skipped
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                    if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                    if (peer_chunk && m.pp->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
                     int job = -1;
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
@@ -6339,7 +6387,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // --peer-device with MMQ: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
                     // fused_ring() chose MMQ's buffer layout.  Without MMQ the share is always declined: the
                     // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
-                    const bool no_peer = !m.pp && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
+                    const bool no_peer = !peer_chunk && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
                     // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input
@@ -6533,7 +6581,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return false;
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
+                                         lay.native && (!peer_chunk || pf_peer_cpu()) && !lay.fmt.empty();
                         if (strata::core::rdna23_exact() && strata::core::rdna23_cpu_active()) {   // (EXACT alone, a refused card or a CUDA build: the default share)
                             bool exact_i8_pair = false;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -6695,14 +6743,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                         const bool pre_peer_i8 = m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr &&
                                                  !fused_l && peer_layer_i8_ok(l);
-                        const bool pre_peer = pre_mmq || pre_peer_i8;
+                        const bool pre_peer = peer_chunk && (pre_mmq || pre_peer_i8);
                         // STRATA_PF_PEER_CPU: an expert the peer computes below (streamed to it, or held by it) is not
                         // the CPU's to take, nor one the primary would stream
                         auto peer_takes = [&](int32_t e) -> bool {
                             if (!m.pp || !pre_peer) return false;
                             const size_t i = (size_t) l * m.g->n_expert + e;
                             if (!m.pp->ps_flag.empty() && m.pp->ps_flag[i]) return true;
-                            return m.pp->peer != nullptr && m.pp->peer->has(l, e);
+                            return m.pp->has(l, e);
                         };
                         if (cpu_maybe) {
                             std::vector<std::pair<int32_t, int32_t>> cand;   // (tokens, expert)
@@ -6773,7 +6821,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     continue;
                                 }
                                 if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) ||
-                                    !m.pp->peer || !m.pp->peer->has(l, e))
+                                    !m.pp->has(l, e))
                                     continue;
                                 if (rows_peer + c > m.pp->cap_rows) { ++m.pp->over_cap; continue; }
                                 on_peer[(size_t) e] = 1;
@@ -7146,7 +7194,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
                         const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
-                                               on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
+                                               on_peer.empty() && !peer_chunk && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
                                                !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() && staged_group_entry_on() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
 #if STRATA_EXPERT_NIBBLE_BUILT
@@ -7213,8 +7261,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     (order.empty() || strata::kernels::native_expert_scratch_bytes(max_rows, kFF) <= (size_t) rows_local * (size_t) kFF2 * sizeof(float)) &&
                                     peer_fit)
                                     i8_few = true;
-                                else
+                                else if (order_peer.empty() || !m.pp->cache)
                                     i8_l = strata::kernels::native_expert_i8_prompt(i8_L, i8_rows / i8_groups);
+                                // A borrowed cache cannot fall back to primary-only kernels once rows
+                                // have been assigned. Keep the supported int8 kernel for these groups.
                             }
                             if (i8_count_on() && i8_groups > 0) {
                                 I8Count& c = i8_count();
@@ -7427,6 +7477,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
                         const bool peer_i8 = i8_l && !wmma_l && m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr;
                         peer_now = (use_mmq || peer_i8) && !order_peer.empty();
+                        if (!peer_now && !order_peer.empty() && m.pp && m.pp->cache) {
+                            err = "prefill peer cache: no kernel for the selected expert rows";
+                            return false;
+                        }
                         if (peer_now) {
                             PeerPrefill& P = *m.pp;
                             // the host route's copies beside the compute stream: the primary's own experts start at once
@@ -7589,7 +7643,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             ++P.pk;
                                             ++P.ps_experts;
                                         } else {
-                                            bd = P.peer->slot_ptr(l, e);
+                                            bd = P.slot_ptr(l, e);
                                         }
                                         const size_t q = j - j0;
                                         if (peer_i8) {
@@ -7753,7 +7807,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const auto& f = lay.fmt[(size_t) l];
                                 for (size_t j = 0; j < n; ++j) {
                                     const int32_t e = order_peer[j];
-                                    const uint8_t* bd = P.peer->slot_ptr(l, e);
+                                    const uint8_t* bd = P.slot_ptr(l, e);
                                     const size_t q = j % MMQ_GROUP;
                                     if (lay.native)
                                         mmq::gather_native(bd, bd + f.up_off, mmq_gub / 2, bd + f.down_off, mmq_db,
@@ -9311,7 +9365,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // no layer-major form
     const bool split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
     if (hand_in_ != nullptr) { why = "a layer split's chunk hand-off is in use"; return 0; }
-    if (m.pp || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
+    if ((m.pp && !m.pp->cache) || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
     // the PLE block (layer 1) reads the token history: on a split it runs in a first stage that holds layers 0 and 1
     // (a later stage never reaches it)
     if (split && m.ss->ple.ready() && stage_lb_ <= 1 && !(stage_lb_ == 0 && stage_le_ >= 2)) {

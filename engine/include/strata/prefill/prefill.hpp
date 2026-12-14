@@ -237,6 +237,9 @@ public:
     /// rows per layer; the rest of the peer's experts are read by this GPU over P2P).  Allocates the peer's buffers for
     /// chunks of up to init's `chunk` tokens.  Needs P2P between the two cards.
     bool set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err);
+    /// Borrow a second rank's expert cache and current residency table. The owner must finish any
+    /// placement changes before each prompt and keep both objects alive until the last prompt.
+    bool set_peer_cache(int dev, const core::ExpertCache& cache, const std::vector<int32_t>& resident, std::string& err);
 
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
@@ -372,6 +375,8 @@ public:
     }
 
 private:
+    bool set_peer_impl(core::PeerExperts* peer, int64_t cap_rows, int dev, const core::ExpertCache* cache,
+                       const std::vector<int32_t>* resident, std::string& err);
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src, int64_t tail = -1);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool

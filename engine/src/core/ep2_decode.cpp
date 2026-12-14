@@ -1,6 +1,8 @@
 // Based on Dino Vitale's EP2 work for Strata (PR #9420, 89572334e, MIT).
 #include "strata/core/ep2_decode.hpp"
 
+#include <new>
+
 #include "strata/core/device.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/pending_cuda_error.hpp"
@@ -813,6 +815,10 @@ void Ep2Decode::close() {
         r_[rk] = RankState{};
     }
     auto free_host = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+    if (prefill_weights_) {
+        (void) pin_unregister(prefill_weights_.get());
+        prefill_weights_.reset();
+    }
     free_host(h_tok_);
     free_host(h_step_);
     free_host(h_pos_);
@@ -2312,6 +2318,45 @@ bool Ep2Decode::init_weights(WeightTable& wt0, NativeDense* native_dense0, const
         split_names_.push_back(ps.name);
         wr_mut->ep2_split = &split_specs_.back();
     }
+    return true;
+}
+
+// A cross-device copy without P2P stages through system memory on every chunk. Keep one
+// immutable copy of just the remote projections after required slot allocations have succeeded.
+// No extra VRAM. If host memory is tight, leave the original copy descriptors in place.
+bool Ep2Decode::prepare_prefill_weights(uint64_t keep_ram, std::string& err) {
+    if (p2p_active_ || prefill_weights_ || !dropped_native_dense_) return true;
+    constexpr size_t limit = 1ull << 30;
+    size_t bytes = 0;
+    for (const auto& sp : split_specs_) {
+        if (sp.rank_bytes[1] > limit - bytes) return true;
+        bytes += (size_t) sp.rank_bytes[1];
+    }
+    detail::HostMemory mem;
+    if (!bytes || !detail::host_available_memory(mem)) return true;
+    const uint64_t available = std::min(mem.available, mem.commit);
+    if (available < bytes || available - bytes < keep_ram) return true;
+    OnDevice on(r_[1].dev);
+    std::unique_ptr<uint8_t[]> mirror(new (std::nothrow) uint8_t[bytes]);
+    if (!mirror) return true;
+    const auto status = pin_register(mirror.get(), bytes, cudaHostRegisterPortable);
+    if (status != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata ep2: cannot pin remote prompt weights (%s), using device copies\n",
+                     cudaGetErrorString(status));
+        return true;
+    }
+    prefill_weights_ = std::move(mirror);
+    uint8_t* dst = prefill_weights_.get();
+    for (auto& sp : split_specs_) {
+        if (!ck(cudaMemcpy(dst, sp.rank_data[1], (size_t) sp.rank_bytes[1], cudaMemcpyDeviceToHost),
+                "copy remote prompt weights", err)) return false;
+        // Only the prefill descriptor changes. cudaMemcpyDefault now reads pinned host memory,
+        // while decode continues to read the weight arena directly on rank 1.
+        sp.rank_data[1] = dst;
+        dst += sp.rank_bytes[1];
+    }
+    std::fprintf(stderr, "strata ep2: pinned %.1f MiB of remote prompt weights in RAM\n", (double) bytes / (1 << 20));
     return true;
 }
 

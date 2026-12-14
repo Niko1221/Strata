@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,6 +54,9 @@ public:
     bool dropped_native_dense() const { return dropped_native_dense_; }
     uint64_t native_dense_freed_bytes() const { return vram_native_freed_; }
     int dev0() const { return r_[0].dev; }
+    bool prepare_prefill_weights(uint64_t keep_ram, std::string& err);
+    int dev1() const { return r_[1].dev; }
+    const ExpertCache& cache1() const { return cache1_; }
     int max_t() const { return max_t_; }
     int64_t vocab() const { return n_vocab_; }
     int64_t slots0() const { return slots0_; }
@@ -453,6 +457,7 @@ private:
     SessionState* ss0_ = nullptr;
     ExpertCache* cache0_ = nullptr;
     ExpertSource* src_ = nullptr;
+    std::unique_ptr<uint8_t[]> prefill_weights_;
     std::vector<Ep2WeightSplit> split_specs_;
     std::vector<std::string> split_names_;
     std::vector<Ep2KvSplit> kv_splits_;
