@@ -18,8 +18,11 @@
 #include <fstream>
 #include <limits>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -28,7 +31,7 @@
 #include <vector>
 #include <stdexcept>
 
-#if defined(__AVX__) && !defined(__AVX2__)
+#if defined(__AVX__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -230,6 +233,25 @@ void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequ
 void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160); }
 void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_dequant(row, scale, out160); }
 
+void fitq_int8row_dequant_row(const uint8_t* u8, uint16_t scale_f16, float* out) {
+    const float sc = f32_from_f16(scale_f16);
+#if defined(__AVX2__)
+    const __m256 vsc = _mm256_set1_ps(sc);
+    const __m128i v80 = _mm_set1_epi8((char) 0x80u);
+    for (int j = 0; j < PLE_HEAD_DIM; j += 8) {
+        __m128i raw8 = _mm_loadl_epi64((const __m128i*) (u8 + j));
+        __m128i signed8 = _mm_xor_si128(raw8, v80);
+        __m256i i32 = _mm256_cvtepi8_epi32(signed8);
+        __m256 f32 = _mm256_cvtepi32_ps(i32);
+        _mm256_storeu_ps(out + j, _mm256_mul_ps(f32, vsc));
+    }
+#else
+    for (int j = 0; j < PLE_HEAD_DIM; ++j) {
+        out[j] = sc * static_cast<float>(static_cast<int8_t>(u8[j] ^ 0x80u));
+    }
+#endif
+}
+
 const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
     {PleFormat::Q5_0, "Q5_0", "Q5_0", (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>},
@@ -310,7 +332,44 @@ struct PleTable::Impl {
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
+    bool fitq_int8row = false;
+    const uint16_t* fitq_scales = nullptr;
+    size_t fitq_scales_mmap_bytes = 0;
+    std::vector<uint16_t> fitq_scales_vec;
+    const uint8_t* fitq_mmap_base = nullptr;
+    size_t fitq_mmap_size = 0;
+    std::vector<PleTable::FitqShard> fitq_shards;
+    uint64_t fitq_uniform_rows = 0;
+    const uint8_t* fitq_row_ptr(uint32_t row) const {
+        if (fitq_mmap_base == nullptr || row >= n_rows || fitq_shards.empty()) return nullptr;
+        size_t idx = 0;
+        if (fitq_uniform_rows > 0) {
+            idx = (size_t) (row / fitq_uniform_rows);
+            if (idx >= fitq_shards.size()) idx = fitq_shards.size() - 1;
+        } else {
+            size_t lo = 0, hi = fitq_shards.size();
+            while (lo + 1 < hi) {
+                const size_t mid = (lo + hi) >> 1;
+                if (fitq_shards[mid].row_start <= row) lo = mid;
+                else hi = mid;
+            }
+            idx = lo;
+        }
+        const auto& sh = fitq_shards[idx];
+        return fitq_mmap_base + sh.u8_file_offset + (size_t) (row - sh.row_start) * (size_t) rb;
+    }
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    void decode_at(uint32_t row_idx, const uint8_t* raw_bytes, float* out160) const {
+        if (fitq_int8row) {
+            if (row_idx >= n_rows || fitq_scales == nullptr) {
+                std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                return;
+            }
+            fitq_int8row_dequant_row(raw_bytes, fitq_scales[row_idx], out160);
+            return;
+        }
+        fmt->dequant(raw_bytes, scale, out160);
+    }
     // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
@@ -555,6 +614,176 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     return true;
 }
 
+bool PleTable::open_fitq_sharded(const std::string& fitq_path, const std::vector<FitqShard>& shards,
+                                 uint64_t n_rows, const std::string& shm_key, std::string& err,
+                                 const PleIoOptions& io) {
+    close();
+    if (shards.empty() || n_rows == 0) { err = "FITQ PLE: no shards"; return false; }
+
+    const size_t sc_bytes = (size_t) n_rows * sizeof(uint16_t);
+    auto read_scales_into = [&](uint16_t* dst) -> bool {
+#if !defined(_WIN32)
+        const int fd = ::open(fitq_path.c_str(), O_RDONLY);
+        if (fd < 0) { err = "FITQ PLE: cannot open " + fitq_path + ": " + std::strerror(errno); return false; }
+        for (const auto& sh : shards) {
+            uint8_t* p = reinterpret_cast<uint8_t*>(dst + sh.row_start);
+            size_t rem = (size_t) sh.row_count * sizeof(uint16_t);
+            off_t off = static_cast<off_t>(sh.scale_file_offset);
+            while (rem > 0) {
+                const ssize_t got = ::pread(fd, p, rem, off);
+                if (got <= 0) {
+                    err = "FITQ PLE: pread scale failed on " + fitq_path;
+                    ::close(fd);
+                    return false;
+                }
+                p += got;
+                off += got;
+                rem -= (size_t) got;
+            }
+        }
+        ::close(fd);
+        return true;
+#else
+        std::ifstream f(fitq_path, std::ios::binary);
+        if (!f) { err = "FITQ PLE: cannot open " + fitq_path; return false; }
+        for (const auto& sh : shards) {
+            f.seekg((std::streamoff) sh.scale_file_offset);
+            f.read(reinterpret_cast<char*>(dst + sh.row_start), (std::streamsize) (sh.row_count * sizeof(uint16_t)));
+            if (!f) { err = "FITQ PLE: read scale failed on " + fitq_path; return false; }
+        }
+        return true;
+#endif
+    };
+
+    bool shm_ok = false;
+#if !defined(_WIN32)
+    if (!shm_key.empty()) {
+        const std::string shm_path = "/dev/shm/strata_fitq_ple_sc_" + shm_key + ".bin";
+        struct stat st {};
+        if (::stat(shm_path.c_str(), &st) == 0 && (size_t) st.st_size == sc_bytes) {
+            const int sfd = ::open(shm_path.c_str(), O_RDONLY);
+            if (sfd >= 0) {
+                void* m = ::mmap(nullptr, sc_bytes, PROT_READ, MAP_SHARED, sfd, 0);
+                ::close(sfd);
+                if (m != MAP_FAILED) {
+                    impl_->fitq_scales = static_cast<const uint16_t*>(m);
+                    impl_->fitq_scales_mmap_bytes = sc_bytes;
+                    shm_ok = true;
+                }
+            }
+        }
+        if (!shm_ok) {
+            const std::string tmp_path = shm_path + ".tmp." + std::to_string((long) ::getpid());
+            const int tfd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            if (tfd >= 0) {
+                if (::ftruncate(tfd, (off_t) sc_bytes) == 0) {
+                    void* wm = ::mmap(nullptr, sc_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0);
+                    if (wm != MAP_FAILED) {
+                        const bool ok = read_scales_into(static_cast<uint16_t*>(wm));
+                        ::munmap(wm, sc_bytes);
+                        if (ok) {
+                            ::close(tfd);
+                            if (::rename(tmp_path.c_str(), shm_path.c_str()) == 0) {
+                                const int rfd = ::open(shm_path.c_str(), O_RDONLY);
+                                if (rfd >= 0) {
+                                    void* rm = ::mmap(nullptr, sc_bytes, PROT_READ, MAP_SHARED, rfd, 0);
+                                    ::close(rfd);
+                                    if (rm != MAP_FAILED) {
+                                        impl_->fitq_scales = static_cast<const uint16_t*>(rm);
+                                        impl_->fitq_scales_mmap_bytes = sc_bytes;
+                                        shm_ok = true;
+                                    }
+                                }
+                            } else {
+                                ::unlink(tmp_path.c_str());
+                            }
+                        } else {
+                            ::close(tfd);
+                            ::unlink(tmp_path.c_str());
+                            close();
+                            return false;
+                        }
+                    } else {
+                        ::close(tfd);
+                        ::unlink(tmp_path.c_str());
+                    }
+                } else {
+                    ::close(tfd);
+                    ::unlink(tmp_path.c_str());
+                }
+            }
+        }
+    }
+#endif
+    if (!shm_ok) {
+        impl_->fitq_scales_vec.resize((size_t) n_rows);
+        if (!read_scales_into(impl_->fitq_scales_vec.data())) {
+            close();
+            return false;
+        }
+        impl_->fitq_scales = impl_->fitq_scales_vec.data();
+    }
+
+#if !defined(_WIN32)
+    if (io.mode == PleIo::Mmap) {
+        const int fd = ::open(fitq_path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            err = "FITQ PLE mmap: cannot open " + fitq_path + ": " + std::strerror(errno);
+            close();
+            return false;
+        }
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+            ::close(fd);
+            err = "FITQ PLE mmap: fstat failed on " + fitq_path;
+            close();
+            return false;
+        }
+        void* m = ::mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) {
+            err = "FITQ PLE mmap: mmap failed on " + fitq_path + ": " + std::strerror(errno);
+            close();
+            return false;
+        }
+        impl_->fitq_mmap_base = static_cast<const uint8_t*>(m);
+        impl_->fitq_mmap_size = (size_t) st.st_size;
+        impl_->fitq_shards = shards;
+        uint64_t urows = shards[0].row_count;
+        for (size_t i = 0; i + 1 < shards.size(); ++i) {
+            if (shards[i].row_count != urows || shards[i].row_start != (uint64_t) i * urows) { urows = 0; break; }
+        }
+        if (urows > 0 && shards.back().row_start != (uint64_t) (shards.size() - 1) * urows) urows = 0;
+        impl_->fitq_uniform_rows = urows;
+        impl_->fitq_int8row = true;
+        impl_->n_rows = n_rows;
+        impl_->rb = PLE_HEAD_DIM;
+        impl_->mode = PleIo::Mmap;
+        impl_->path = fitq_path;
+        impl_->table_offset = shards[0].u8_file_offset;
+        return true;
+    }
+#endif
+    std::vector<strata::ngram::PleReader::ShardSpan> rshards;
+    rshards.reserve(shards.size());
+    for (const auto& sh : shards) {
+        rshards.push_back(strata::ngram::PleReader::ShardSpan{sh.row_start, sh.row_count, sh.u8_file_offset});
+    }
+    if (!impl_->reader.open_sharded(fitq_path, rshards, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread, PLE_HEAD_DIM)) {
+        close();
+        return false;
+    }
+    if (io.keepalive_ms > 0) impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+
+    impl_->fitq_int8row = true;
+    impl_->n_rows = n_rows;
+    impl_->rb = PLE_HEAD_DIM;
+    impl_->mode = PleIo::Direct;
+    impl_->path = fitq_path;
+    impl_->table_offset = shards[0].u8_file_offset;
+    return true;
+}
+
 void PleTable::wait_prefetches() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->n_prefetch == 0) return;
@@ -586,6 +815,16 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
     }
+#else
+    if (impl_->fitq_mmap_base != nullptr && g_ple_prefetch) {
+        for (int h = 0; h < PLE_N_HEADS; ++h) {
+            const uint8_t* ptr = impl_->fitq_row_ptr(rows16[h]);
+            if (ptr == nullptr) continue;
+            const uintptr_t r0 = (uintptr_t) ptr;
+            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+        }
+    }
 #endif
 }
 
@@ -613,9 +852,25 @@ void PleTable::close() {
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
+#if !defined(_WIN32)
+    if (impl_->fitq_scales_mmap_bytes > 0 && impl_->fitq_scales != nullptr) {
+        ::munmap(const_cast<uint16_t*>(impl_->fitq_scales), impl_->fitq_scales_mmap_bytes);
+    }
+    if (impl_->fitq_mmap_size > 0 && impl_->fitq_mmap_base != nullptr) {
+        ::munmap(const_cast<uint8_t*>(impl_->fitq_mmap_base), impl_->fitq_mmap_size);
+    }
+#endif
+    impl_->fitq_scales_mmap_bytes = 0;
+    impl_->fitq_scales = nullptr;
+    impl_->fitq_scales_vec.clear();
+    impl_->fitq_mmap_base = nullptr;
+    impl_->fitq_mmap_size = 0;
+    impl_->fitq_shards.clear();
+    impl_->fitq_uniform_rows = 0;
+    impl_->fitq_int8row = false;
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
+bool PleTable::is_open() const { return impl_->data != nullptr || impl_->fitq_mmap_base != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
@@ -624,7 +879,7 @@ bool PleTable::unlock() {
     impl_->locked = false;
     return true;
 }
-const char* PleTable::format() const { return impl_->fmt->name; }
+const char* PleTable::format() const { return impl_->fitq_int8row ? "FITQ_INT8ROW" : impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
@@ -640,8 +895,18 @@ void PleTable::read_row(uint32_t row, float* out160) const {
             std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
             return;
         }
-        impl_->decode(raw, out160);
+        impl_->decode_at(row, raw, out160);
         if (Impl::check_on()) impl_->check_row("read_row", row, raw, out160);
+        impl_->bytes_read += impl_->rb;
+        return;
+    }
+    if (impl_->fitq_mmap_base != nullptr) {
+        const uint8_t* ptr = impl_->fitq_row_ptr(row);
+        if (ptr == nullptr) {
+            std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            return;
+        }
+        impl_->decode_at(row, ptr, out160);
         impl_->bytes_read += impl_->rb;
         return;
     }
@@ -687,7 +952,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
-            impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
+            impl_->decode_at(impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
         if (Impl::check_on())
             for (int h = 0; h < PLE_N_HEADS; ++h)
                 impl_->check_row("collect", impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
@@ -727,8 +992,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 if (!collect_ok) return false;
                 for (size_t t = 0; t < n_tokens; ++t) {
                     for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
-                                      out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                        impl_->decode_at(rows[t * PLE_N_HEADS + (size_t) h],
+                                         impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                                         out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                         if (Impl::check_on())
                             impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
                                              impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
@@ -791,7 +1057,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     const size_t i1 = std::min(n, i0 + chunk);
                     workers.emplace_back([&, i0, i1]() {
                         for (size_t i = i0; i < i1; ++i) {
-                            impl_->decode(raw.data() + (size_t) row_map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
+                            impl_->decode_at(rows[i], raw.data() + (size_t) row_map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
                         }
                     });
                 }
@@ -799,7 +1065,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             } else {
                 for (size_t i = 0; i < n; ++i) {
                     const uint8_t* src = raw.data() + (size_t) row_map[i] * impl_->rb;
-                    impl_->decode(src, out + i * PLE_HEAD_DIM);
+                    impl_->decode_at(rows[i], src, out + i * PLE_HEAD_DIM);
                     if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], src, out + i * PLE_HEAD_DIM);
                 }
             }
@@ -810,13 +1076,64 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i) {
-            impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
+            impl_->decode_at(rows[i], raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
             if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
         }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
     wait_prefetches();
+    if (impl_->fitq_mmap_base != nullptr) {
+        const unsigned max_thr = std::thread::hardware_concurrency();
+        const unsigned n_thr = (n >= 1024 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+        const bool do_adv = g_ple_prefetch && n >= 512;
+        (void) do_adv;
+        auto work_range = [&](size_t lo, size_t hi) {
+#if !defined(_WIN32)
+            constexpr size_t kAhead = 256;
+            uintptr_t seen_pg[1024] = {};
+            auto adv_one = [&](size_t idx) {
+                const uint8_t* ptr = impl_->fitq_row_ptr(rows[idx]);
+                if (ptr == nullptr) return;
+                const uintptr_t r0 = (uintptr_t) ptr;
+                const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+                const size_t slot = (size_t) ((p0 >> 12) & 1023u);
+                if (seen_pg[slot] == p0) return;
+                seen_pg[slot] = p0;
+                (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+            };
+            if (do_adv) {
+                const size_t pre_hi = std::min(hi, lo + kAhead);
+                for (size_t j = lo; j < pre_hi; ++j) adv_one(j);
+            }
+#endif
+            for (size_t i = lo; i < hi; ++i) {
+#if !defined(_WIN32)
+                if (do_adv && i + kAhead < hi) adv_one(i + kAhead);
+#endif
+                const uint8_t* ptr = impl_->fitq_row_ptr(rows[i]);
+                if (ptr == nullptr) std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                else impl_->decode_at(rows[i], ptr, out + i * PLE_HEAD_DIM);
+            }
+        };
+        if (n_thr > 1u) {
+            std::vector<std::thread> workers;
+            workers.reserve(n_thr - 1u);
+            auto work = [&](unsigned tid) {
+                const size_t lo = (n * tid) / n_thr;
+                const size_t hi = (n * (tid + 1u)) / n_thr;
+                work_range(lo, hi);
+            };
+            for (unsigned tid = 1u; tid < n_thr; ++tid) workers.emplace_back(work, tid);
+            work(0u);
+            for (auto& th : workers) th.join();
+        } else {
+            work_range(0u, n);
+        }
+        strata::core::progress_beat();
+        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        return true;
+    }
     // #1984 #1971: a mapped table that is not in the file cache served this loop as serial demand faults, one random
     // 4 KiB page at a time (16 rows a token, 16 x the chunk's tokens for a prompt), and the first chunk of a prompt has
     // only layer 0 to hide it behind: a cold 27 GB table at ~0.2-1 ms a fault is minutes with no progress mark, which

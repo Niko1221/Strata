@@ -70,6 +70,68 @@ inline bool skip_draft_for_shadow_lookup(bool df2_active, int global_min_match, 
     return false;
 }
 
+// Copy-ahead suffix drafting gate inspired by GPTware TensorFold (Copyright 2026 GPTware /
+// TensorFold contributors, Apache-2.0): when a recent suffix of length >= copy_gate (default 8)
+// matches an earlier occurrence in history, take the copied continuation directly and skip the
+// DFlash2 neural drafter forward pass for that round. 100% lossless (target verify accepts/rejects
+// identically; DFlash2 context ring absorbs committed rows cleanly on skip).
+
+/// Parse STRATA_SUFFIX_DRAFT (default ON; "0" disables copy-ahead DFlash2 skip).
+inline bool suffix_copy_ahead_from_str(const char* e) {
+    if (e == nullptr || e[0] == '\0') return true;
+    return std::atoi(e) != 0;
+}
+
+inline bool suffix_copy_ahead_enabled() {
+    static const bool on = suffix_copy_ahead_from_str(std::getenv("STRATA_SUFFIX_DRAFT"));
+    return on;
+}
+
+/// Parse STRATA_SUFFIX_GATE (default `build_default`, typically 8 tokens; 0 = off).
+/// Falls back to legacy STRATA_DF2_LOOKUP_SKIP when STRATA_SUFFIX_GATE is unset.
+inline int suffix_copy_gate_from_str(int build_default, const char* gate_env, const char* legacy_env) {
+    if (gate_env != nullptr && gate_env[0] != '\0') {
+        const int v = std::atoi(gate_env);
+        return v > 0 ? v : 0;
+    }
+    if (legacy_env != nullptr && legacy_env[0] != '\0') {
+        const int v = std::atoi(legacy_env);
+        return v > 0 ? v : 0;
+    }
+    return build_default > 0 ? build_default : 0;
+}
+
+inline int suffix_copy_gate(int build_default = 8) {
+    static const int v = suffix_copy_gate_from_str(
+        build_default, std::getenv("STRATA_SUFFIX_GATE"), std::getenv("STRATA_DF2_LOOKUP_SKIP"));
+    return v;
+}
+
+struct SuffixCopyDecision {
+    bool take_copy = false;
+    int window_t = 1;
+};
+
+/// Resolve a deferred DFlash2 round when a suffix match triggered skip_draft_for_shadow_lookup:
+/// - If DraftPolicy already chose a lookup window (`policy_lookup`), honor its width (up to `max(cap_df2, cap_lookup)`).
+/// - Otherwise, if copy-ahead (`copy_ahead_on`) is enabled and the match meets `copy_gate` (or the shadow skip gate),
+///   take the copy-ahead continuation directly up to `cap_df2` without letting DraftPolicy veto the saved DFlash2 pass.
+inline SuffixCopyDecision decide_deferred_suffix_window(bool copy_ahead_on, int copy_gate, int cap_df2, int cap_lookup,
+                                                        int lookup_k, int match, int source, int shadow_min_match,
+                                                        bool policy_lookup, int policy_t) {
+    if (lookup_k <= 0) return {};
+    const int wide_cap = std::max(1, std::max(cap_df2, cap_lookup));
+    if (policy_lookup && policy_t > 1) {
+        return {true, std::clamp(policy_t, 2, wide_cap)};
+    }
+    if (copy_ahead_on &&
+        skip_draft_for_shadow_lookup(true, copy_gate, shadow_min_match, lookup_k, match, source)) {
+        const int t = std::min(std::max(1, cap_df2), lookup_k + 1);
+        if (t > 1) return {true, t};
+    }
+    return {};
+}
+
 inline int choose_window(const WindowRuleIn& in) {
     int T = in.start;
     if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {

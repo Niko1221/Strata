@@ -46,6 +46,9 @@
 #include <string>
 #include <vector>
 
+#ifdef STRATA_HAVE_FITQ
+namespace strata::kernels { class FitqMoeStore; }
+#endif
 namespace strata::core {
 
 class PeerExperts;
@@ -524,6 +527,9 @@ public:
     /// times its pool, and after each window *model (the dispatch's) takes the costs. One GPU, no batch slots. Set
     /// before `init` (the stamps are captured). `paused`: a request's own --pcie-frac holds meanwhile.
     void set_pcie_balance(PcieModel* model) { bal_ = model; }
+#ifdef STRATA_HAVE_FITQ
+    void set_fitq_moe(const strata::kernels::FitqMoeStore* m) { fitq_moe_ = m; }
+#endif
     void pause_pcie_balance(bool paused) {
         bal_paused_ = paused;
         if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !paused;
@@ -633,6 +639,7 @@ private:
 #endif
     void note_prio_fork(cudaStream_t from);
     void note_prio_tail(cudaStream_t on, int prio);
+    bool use_graph_node_prio() const;
     void apply_node_priorities(cudaGraph_t graph, int T);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);
@@ -791,6 +798,9 @@ private:
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    cudaStream_t fitq_sh_cs_ = nullptr;  ///< High-priority non-blocking side stream overlapping dense shared expert with FitqMoeStore
+#endif
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
     // on these side streams (record_window); the same kernels on the same inputs, only their order is freer
@@ -885,6 +895,9 @@ private:
     std::vector<int32_t> bal_nc_, bal_np_;
     std::vector<char> bal_ok_;
     PcieModel* bal_ = nullptr;
+#ifdef STRATA_HAVE_FITQ
+    const strata::kernels::FitqMoeStore* fitq_moe_ = nullptr;
+#endif
     bool bal_paused_ = false;
     void pcie_balance_window(int64_t steps, int G);
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit

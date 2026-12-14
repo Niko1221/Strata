@@ -819,6 +819,12 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 #endif
 }
 
+void Gemm::mark_scratch_used() {
+    if (side_scratch_) {
+        (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    }
+}
+
 bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
     side_scratch_ = scratch2;
     side_cur_ = 0;

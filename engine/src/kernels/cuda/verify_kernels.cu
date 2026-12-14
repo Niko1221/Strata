@@ -1968,13 +1968,17 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 const int m = std::atoi(v);
                 return (m == 1 || m == 2 || m == 4 || m == 8) ? m : 1;
             }
-            if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
+            if (!strata::qwen_defaults_026() && fa.binaryVersion >= 80) {
                 int dev = 0, maj = 0, mnr = 0;
                 if (cudaGetDevice(&dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
-                    return 1;
+                    cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+                    if (strata::sm120_series() && fa.binaryVersion >= 90 && strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
+                        return 1;
+                    }
+                    if (strata::cc_of(maj, mnr) == 86 && strata::sm86_series()) {
+                        return 8;
+                    }
                 }
                 (void) cudaGetLastError();
             }

@@ -18,6 +18,10 @@ constexpr int kTreeMaxT = 8;
 /// chimeras whose true depth>=2 child fell outside top-16 are crushed instead of normalized to 1.0.
 void df2_logits_tail_sink(const float* logits, int n_vocab, const float* topval, int rows,
                           float* out_log_z_tail, void* stream, float* part_scratch = nullptr);
+/// Split-band variant of df2_logits_tail_sink over [0, n_prefix) U [tail_start, tail_start + n_tail).
+void df2_logits_tail_sink_band(const float* logits_prefix, int n_prefix, const float* logits_tail, int n_tail,
+                               const float* topval, int rows, float* out_log_z_tail, void* stream,
+                               float* part_scratch = nullptr);
 
 void df2_select_tree(const float* hp, const float* unary, const int32_t* tok,
                      const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,

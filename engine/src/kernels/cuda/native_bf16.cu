@@ -577,9 +577,106 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
 }
 #endif   // STRATA_Q4_OPT
 
+
+#if !defined(__HIPCC__)
+// High-bandwidth vectorized uint4 (8 BF16/load) 1-warp-per-row multi-token BF16 GEMV (0 __syncthreads__).
+// Exact FP32 accumulation, 2 warps/CTA -> 129 CTAs for 256+1 router rows (saturates 82-SM sm_86 GPUs).
+template <int NT, bool HAS_AUX>
+__global__ void __launch_bounds__(64)
+bf16_f32_warp_multi_kernel(const float* __restrict__ x, int64_t ldx,
+                           const uint16_t* __restrict__ w, float* __restrict__ y, int64_t ldy,
+                           const uint16_t* __restrict__ w_aux, float* __restrict__ y_aux, int64_t ldy_aux,
+                           int n_in, int n_out) {
+    const int warp_in_cta = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int) blockIdx.x * 2 + warp_in_cta;
+    const int total_rows = HAS_AUX ? (n_out + 1) : n_out;
+    if (row >= total_rows) return;
+    const bool is_aux = HAS_AUX && (row == n_out);
+    const uint16_t* wr = is_aux ? w_aux : (w + (size_t) row * (size_t) n_in);
+    const uint4* wr4 = reinterpret_cast<const uint4*>(wr);
+    const int n_vec8 = n_in >> 3;  // 8 BF16 per uint4
+
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+
+    for (int v = lane; v < n_vec8; v += 32) {
+        const uint4 wv = __ldg(wr4 + v);
+        // Unpack 8 BF16 -> 8 FP32 via exact bit shift
+        const float w0 = __uint_as_float((wv.x & 0xFFFFu) << 16);
+        const float w1 = __uint_as_float(wv.x & 0xFFFF0000u);
+        const float w2 = __uint_as_float((wv.y & 0xFFFFu) << 16);
+        const float w3 = __uint_as_float(wv.y & 0xFFFF0000u);
+        const float w4 = __uint_as_float((wv.z & 0xFFFFu) << 16);
+        const float w5 = __uint_as_float(wv.z & 0xFFFF0000u);
+        const float w6 = __uint_as_float((wv.w & 0xFFFFu) << 16);
+        const float w7 = __uint_as_float(wv.w & 0xFFFF0000u);
+        const int col = v << 3;
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float* xk = x + (size_t) k * (size_t) ldx + col;
+            const float4 x0 = *reinterpret_cast<const float4*>(xk);
+            const float4 x1 = *reinterpret_cast<const float4*>(xk + 4);
+            acc[k] = fmaf(x0.x, w0, acc[k]);
+            acc[k] = fmaf(x0.y, w1, acc[k]);
+            acc[k] = fmaf(x0.z, w2, acc[k]);
+            acc[k] = fmaf(x0.w, w3, acc[k]);
+            acc[k] = fmaf(x1.x, w4, acc[k]);
+            acc[k] = fmaf(x1.y, w5, acc[k]);
+            acc[k] = fmaf(x1.z, w6, acc[k]);
+            acc[k] = fmaf(x1.w, w7, acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        float s = acc[k];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+        if (lane == 0) {
+            if (is_aux) y_aux[(size_t) k * (size_t) ldy_aux] = s;
+            else y[(size_t) k * (size_t) ldy + row] = s;
+        }
+    }
+}
+
+static bool bf16_warp_router_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_BF16_WARP_ROUTER");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+#endif   // !__HIPCC__
+
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
+#if !defined(__HIPCC__)
+#if !defined(__HIPCC__)
+    if (bf16_warp_router_on() && n_tok >= 1 && n_tok <= 8 && n_out >= 64 && n_in >= 256 && (n_in & 7) == 0 &&
+        (ldx & 3) == 0 && x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(w_aux) & 15u) == 0) {
+        const cudaStream_t st = (cudaStream_t) stream;
+        const unsigned grid = (unsigned) ((n_out + 1 + 1) / 2);
+        const int ni = (int) n_in, no = (int) n_out;
+        switch (n_tok) {
+            case 1: bf16_f32_warp_multi_kernel<1, true><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+            case 2: bf16_f32_warp_multi_kernel<2, true><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+            case 3: bf16_f32_warp_multi_kernel<3, true><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+            case 4: bf16_f32_warp_multi_kernel<4, true><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+            case 5: bf16_f32_warp_multi_kernel<5, true><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+            case 6: bf16_f32_warp_multi_kernel<6, true><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+            case 7: bf16_f32_warp_multi_kernel<7, true><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+            case 8: bf16_f32_warp_multi_kernel<8, true><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no); break;
+        }
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_f32_warp_multi_aux launch: ") + cudaGetErrorString(result));
+        return true;
+    }
+#endif
 #ifdef STRATA_Q4_OPT
     if (strata::core::q4_opt_enabled() && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
         y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
@@ -1151,6 +1248,28 @@ static bool bf16_tc_enabled() {
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    if (bf16_warp_router_on() && n_tok >= 1 && n_tok <= 8 && n_out >= 64 && n_in >= 256 && (n_in & 7) == 0 &&
+        (ldx & 3) == 0 && x != nullptr && w != nullptr && y != nullptr &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
+        const cudaStream_t st = (cudaStream_t) stream;
+        const unsigned grid = (unsigned) ((n_out + 1) / 2);
+        const int ni = (int) n_in, no = (int) n_out;
+        switch (n_tok) {
+            case 1: bf16_f32_warp_multi_kernel<1, false><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, nullptr, nullptr, 0, ni, no); break;
+            case 2: bf16_f32_warp_multi_kernel<2, false><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, nullptr, nullptr, 0, ni, no); break;
+            case 3: bf16_f32_warp_multi_kernel<3, false><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, nullptr, nullptr, 0, ni, no); break;
+            case 4: bf16_f32_warp_multi_kernel<4, false><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, nullptr, nullptr, 0, ni, no); break;
+            case 5: bf16_f32_warp_multi_kernel<5, false><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, nullptr, nullptr, 0, ni, no); break;
+            case 6: bf16_f32_warp_multi_kernel<6, false><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, nullptr, nullptr, 0, ni, no); break;
+            case 7: bf16_f32_warp_multi_kernel<7, false><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, nullptr, nullptr, 0, ni, no); break;
+            case 8: bf16_f32_warp_multi_kernel<8, false><<<grid, 64, 0, st>>>(x, ldx, w, y, ldy, nullptr, nullptr, 0, ni, no); break;
+        }
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_f32_warp_multi launch: ") + cudaGetErrorString(result));
+        return;
+    }
+#endif
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
