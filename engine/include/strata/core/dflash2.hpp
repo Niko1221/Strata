@@ -178,6 +178,8 @@ public:
     int n_kv_heads() const { return NKV_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
+    const std::string& pack_tap() const { return pack_tap_; }
+    const std::string& pack_source() const { return pack_source_; }
     cudaStream_t stream() const { return cs_; }
     /// Opt-in G2 disjoint Green Context partition (#8962): bind drafter streams to decode_ctx.
     void set_green_ctx(const GreenPartition* gp) { green_ = gp; }
@@ -231,6 +233,7 @@ private:
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
+    std::string pack_tap_, pack_source_;
     int64_t vocab_ = 0;
 
     // target pieces
