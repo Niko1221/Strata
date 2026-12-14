@@ -33,8 +33,9 @@ unset or set to `0` for the unchanged default behavior.
 
 ## Bounded file-backed DMA pinning
 
-On Linux CUDA builds, `STRATA_ADAPT_FILE_PIN=1` opts into a bounded
-`experts.bin` mmap path for `STRATA_ADAPT_FETCH=1` / `STRATA_ADAPT_FETCH_DMA=1`.
+On Linux CUDA builds, `STRATA_ADAPT_FILE_PIN=1` opts into bounded `experts.bin` mmap pinning when adaptive fetch is active
+(`STRATA_ADAPT_FETCH=1`); `STRATA_ADAPT_FETCH_DMA=1` additionally enables
+direct-to-slot DMA destinations when the remaining planner gates allow them.
 It registers only the routed experts' page ranges in the current layer, merging overlapping ranges before calling CUDA; the default aggregate budget is 512 MiB
 and `STRATA_ADAPT_FILE_PIN_MB` can lower or raise it (capped at 4096 MiB).
 The feature is OFF by default and does not apply to GGUF role mappings, staged
