@@ -119,6 +119,12 @@ if(STRATA_HIP_WAVE32_KERNELS)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_WAVE32_KERNELS=1)
   message(STATUS "Strata: HIP wave32 kernel variants ON (STRATA_HIP_WAVE32_KERNELS)")
 endif()
+# The same IQ2/IQ3 variants are the default in the RDNA2 device code (gfx1030 / gfx1031 / gfx1032; iq_kernels.cu, measured on an RX 6700 XT:
+# identical tokens, decode +1.0-1.4 %).  OFF keeps upstream's kernels there too.  Other targets are not affected by this switch.
+option(STRATA_HIP_WAVE32_GFX103 "HIP: the wave32 IQ2/IQ3 decode variants in the RDNA2 (gfx103x) device code (default ON)" ON)
+if(NOT STRATA_HIP_WAVE32_GFX103)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_HIP_WAVE32_GFX103_OFF=1)
+endif()
 # #313: the RDNA3 WMMA GEMM's intrinsics only compile for gfx11 targets and the host pass does not define
 # __gfx11xx__, so the build supplies the macro for gfx11 configs (the kernels also gate on the device at runtime)
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
