@@ -77,7 +77,7 @@ if has engine; then
   rm -rf "$BUILD"
   # shellcheck disable=SC2086
   nice -n 19 "$CMAKE" -S engine/metal -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NINJA" -DMETAL_CPP_DIR="$METAL_CPP_DIR" \
-      -DSTRATA_BUILD_ID="$BUILD_ID" $GEOM_CMAKE $sym_cmake > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
+      -DSTRATA_BUILD_ID="$BUILD_ID" -DSTRATA_METAL_VERSION="$VERSION-metal" $GEOM_CMAKE $sym_cmake > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
   nice -n 19 "$NINJA" -j"$JOBS" -C "$BUILD" strata > "$WORK/metal-build.log" 2>&1 || { tail -30 "$WORK/metal-build.log"; exit 1; }
   tail -3 "$WORK/metal-build.log"
 fi
@@ -128,6 +128,8 @@ if has pkg; then
   for n in $HEADERS; do
     cmp "$PKG/metal/$n" "$QUANT" || { echo "metal/$n in the package is not the header text"; exit 1; }
   done
-  "$PKG/strata" --version
+  said=$("$PKG/strata" --version | head -1)
+  echo "$said"
+  case "$said" in "strata $VERSION-metal"*) ;; *) echo "strata --version said '$said', not 'strata $VERSION-metal'"; exit 1 ;; esac
   echo "== done: $PKG (unsigned)"
 fi
