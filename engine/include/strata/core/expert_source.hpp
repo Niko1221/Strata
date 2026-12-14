@@ -1518,8 +1518,10 @@ public:
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* blob_stable(int64_t layer, int64_t expert) override { return blob(layer, expert); }
-    bool transient(int64_t layer, int64_t expert) const override { (void) layer; (void) expert; return true; }
-    bool pinned(int64_t, int64_t) const override { return false; }
+    /// A blob in the page-locked tier (pin_tier) is stable and pinned: the prompt path DMAs it straight from there and the
+    /// adaptive tier's swaps copy it asynchronously; every other blob is assembled from the mapped file as before.
+    bool transient(int64_t layer, int64_t expert) const override { return !pcie_pinned(layer, expert); }
+    bool pinned(int64_t layer, int64_t expert) const override { return pcie_pinned(layer, expert); }
     /// The page-locked tier (pin_tier): the decode misses the GPU reads over PCIe, each blob laid out as in a cache slot
     /// (256-byte header, then the body), so the grouped kernel takes its pointer like a VRAM slot's.
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;

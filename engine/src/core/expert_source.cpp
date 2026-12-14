@@ -7881,6 +7881,11 @@ int Q4sExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
     if (base_ == nullptr || out == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_)
         return 0;
     const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) {   // the page-locked tier holds header + body in one piece (its mapped pages were handed back)
+        out[0] = {tier_host_ + (size_t) tier_off_[idx], (uint64_t) kQ4sHeaderBytes + body_bytes_[idx], 0};
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        return 1;
+    }
     out[0] = {reinterpret_cast<const uint8_t*>(&headers_[idx]), (uint64_t) kQ4sHeaderBytes, 0};
     out[1] = {sec4_base_ + body_off_[idx], (uint64_t) body_bytes_[idx], (uint64_t) kQ4sHeaderBytes};
     reads_.fetch_add(1, std::memory_order_relaxed);
@@ -7891,8 +7896,12 @@ bool Q4sExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     if (base_ == nullptr || dst == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_)
         return false;
     const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    std::memcpy(dst, &headers_[idx], kQ4sHeaderBytes);
-    std::memcpy(dst + kQ4sHeaderBytes, sec4_base_ + body_off_[idx], body_bytes_[idx]);
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0)
+        std::memcpy(dst, tier_host_ + (size_t) tier_off_[idx], (size_t) kQ4sHeaderBytes + body_bytes_[idx]);
+    else {
+        std::memcpy(dst, &headers_[idx], kQ4sHeaderBytes);
+        std::memcpy(dst + kQ4sHeaderBytes, sec4_base_ + body_off_[idx], body_bytes_[idx]);
+    }
     reads_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

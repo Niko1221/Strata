@@ -10749,7 +10749,11 @@ int main(int argc, char** argv) {
         // the arithmetic is the same (QUAL-PAR2: 12/12 identical, KL 0).  A card that cannot hold all experts keeps the loan -
         // its cache is worth more than the buffers (a 16 GB A4000 lost 2.5x on a long prompt and ran out of memory with them).
         // Not with an explicit --prefill N, a split, helper caches, STRATA_PREFILL_BORROW=1 or STRATA_AUTO_NOBORROW=0.
-        if (auto_cache && pf_borrow && o.prefill_auto && o.batch >= 2 && !multi_gpu && stages.empty() && !profile.empty() &&
+        // ONE-ENG: the .strata (Q4S) main route as well, one user and its --prefill N chunk kept: with the loan, every lent slot's
+        // expert was streamed from the mapped file during each chunk (Q4S has no pinned arena) - RTX 5090, Compact v2 / v3 on
+        // the whole card, 4K prompt 5.3K / 6.0K tok/s with the loan, 11.3K / 11.5K without; decode unchanged.
+        const bool q4s_solo = strata::kernels::cpu::expert_layout().sk && o.serve && o.batch < 2;
+        if (auto_cache && pf_borrow && (o.prefill_auto || q4s_solo) && (o.batch >= 2 || q4s_solo) && !multi_gpu && stages.empty() && !profile.empty() &&
             sized_slots.size() == profile.size() && std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
             const char* e1 = std::getenv("STRATA_AUTO_NOBORROW");
             const char* e2 = std::getenv("STRATA_PREFILL_BORROW");
@@ -10757,7 +10761,8 @@ int main(int argc, char** argv) {
                 constexpr int64_t kNoBorrowChunk = 8192, kNoBorrowKeepMib = 3072;
                 uint64_t used_b = 0;
                 for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
-                const int64_t chunk = std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
+                const int64_t chunk = !o.prefill_auto && o.prefill_chunk > 0 ? o.prefill_chunk   // q4s_solo with --prefill N: N stays
+                                                                             : std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
                 const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) >> 20) + 64;
                 const size_t fb = strata::core::device_free_bytes();
                 const int64_t room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
@@ -11218,7 +11223,7 @@ int main(int argc, char** argv) {
         if (srcp == &q4s_src && !per_layer && !multi_gpu && stages.empty() && o.serve) {
             const char* tv = std::getenv("STRATA_Q4S_PCIE_TIER");
             const bool tier_on = !(tv != nullptr && tv[0] == '0' && tv[1] == '\0');
-            if (tier_on && (size_t) want < profile.size()) {
+            if (tier_on && ((size_t) want < profile.size() || !o.no_prefill_borrow)) {
                 const auto mem = strata::core::sample_host_memory();
                 const uint64_t keep = mem ? std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20,
                                                                mem->limit / 5) : 0;
@@ -11226,14 +11231,27 @@ int main(int argc, char** argv) {
                 if (const char* cap = std::getenv("STRATA_Q4S_PCIE_TIER_MIB"); cap != nullptr && cap[0] != '\0')
                     budget = std::min<uint64_t>(budget, (uint64_t) std::max(0LL, std::atoll(cap)) << 20);
                 std::vector<std::pair<int32_t, int32_t>> rest(profile.begin() + (ptrdiff_t) want, profile.end());
+                // then the coldest experts WITH a slot, about as many bytes as the prompt path will borrow (it lends the last
+                // slots, the profile's coldest): during a prompt their copies come from here by DMA, not from the mapped file
+                static const bool lent_on = [] { const char* v = std::getenv("STRATA_Q4S_TIER_LENT"); return v == nullptr || v[0] != '0'; }();
+                if (!o.no_prefill_borrow && want > 0 && lent_on) {   // STRATA_Q4S_TIER_LENT=0: only the experts without a slot
+                    const auto& tl = strata::kernels::cpu::expert_layout();
+                    const uint64_t lend_b = strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk > 0 ? o.prefill_chunk : 4096);
+                    uint64_t acc = 0;
+                    for (int64_t i = want - 1; i >= 0 && acc < lend_b + lend_b / 8; --i) {
+                        rest.push_back(profile[(size_t) i]);
+                        acc += (uint64_t) tl.blob_bytes(profile[(size_t) i].first, profile[(size_t) i].second);
+                    }
+                }
                 const auto t0 = std::chrono::steady_clock::now();
                 std::string terr;
                 const uint64_t got = budget > 0 ? q4s_src.pin_tier(rest, budget, terr) : 0;
                 if (got > 0) {
-                    std::fprintf(stderr, "strata generate: Q4S page-locked tier: %lld of the %zu experts without a slot (%.2f GiB of RAM, %.1f s); "
-                                         "the decode window reads them over PCIe (STRATA_Q4S_PCIE_TIER=0 turns it off)\n",
-                                 (long long) q4s_src.tier_blobs(), rest.size(), (double) got / 1073741824.0,
-                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                    std::fprintf(stderr, "strata generate: Q4S page-locked tier: %lld experts (%lld without a slot, then the coldest the prompt path "
+                                         "borrows; %zu asked), %.2f GiB of RAM, %.1f s; the decode window reads the misses over PCIe and the prompt "
+                                         "path DMAs them (STRATA_Q4S_PCIE_TIER=0 turns it off)\n",
+                                 (long long) q4s_src.tier_blobs(), (long long) (profile.size() - (size_t) want), rest.size(),
+                                 (double) got / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                     // every miss the tier holds goes over the link (as strata-q4-lite reads its spilled experts); a miss it does not hold
                     // stays a CPU miss.  Measured (RTX 5090 with 12 GB left, 5 pool workers, v2 / v3 Compact): short decode +25 % / +30 %
                     // against the CPU pool, the default share (0.55) only +3 %.  A --pcie-frac you give wins.
