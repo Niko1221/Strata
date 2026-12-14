@@ -563,7 +563,7 @@ class StrataFloors(unittest.TestCase):
         self.assertIn("drive", QF.MODE_WORDS)
 
     def test_a_small_card_is_a_hint_not_a_block(self):
-        a = QF.advise(5.0, 64.0, build="Compact")
+        a = QF.advise(5.0, 64.0, build="Compact", backend="hip")          # the floor hint is the q4-lite numbers: AMD (cuda and sycl follow the main route, one engine, owner 2026-12-14)
         self.assertNotEqual(a["mode"], "short")
         self.assertTrue(any("holds only a small part of Compact" in w for w in a["warnings"]), a["warnings"])
         h = QF.advise(12.0, 64.0, build="Compact", backend="hip")                                    # AMD keeps its hint numbers

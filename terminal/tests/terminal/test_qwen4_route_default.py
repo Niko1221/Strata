@@ -158,7 +158,8 @@ class RouteRule(unittest.TestCase):
                 self.assertTrue(F.main_parallel_offered("Compact", "cuda", env={}))
                 self.assertTrue(F.parallel_offered("Compact", "cuda", env={}))                     # the Parallel choice shows for a main-route tier
                 self.assertFalse(F.parallel_offered("Compact", "sycl", env={}))                    # ... not on Intel Arc: no slots measured there
-                self.assertEqual(F.parallel_for("Compact", 12.0, 32768, False, backend="cuda", env={}), 1)          # the default stays one request: the person asks for more
+                self.assertEqual(F.parallel_for("Compact", 12.0, 32768, False, backend="cuda", env={}), 1)          # a 12 GB card at 32K: the fitted number (here 1); a 24 GB card gets 8, the cap
+                self.assertEqual(F.parallel_for("Compact", 24.0, 32768, False, backend="cuda", env={}), 8)
                 self.assertEqual(F.parallel_args(4, "Compact", "cuda", env={}), [])               # never `--parallel N` of the standalone host: the server's generic path writes `--batch N`
 
 
@@ -239,6 +240,23 @@ class RamFit(unittest.TestCase):
         adv = FIT.advise(96.0, 32.0, build="Compact", backend="cuda", on_main=True, kv="int8")
         self.assertEqual(adv["mode"], "resident")
         self.assertFalse(any("memory edge" in w for w in adv["warnings"]))
+
+
+class FitHintsFollowTheRoute(unittest.TestCase):
+    """Owner decision 2026-12-14: the Models-page hints (mode_of, advise, rows) use the main route's numbers on every backend but AMD."""
+
+    def test_cuda_and_sycl_default_to_the_main_numbers_and_hip_keeps_its_own(self):
+        self.assertTrue(FIT.main_by_default(None) and FIT.main_by_default("cuda") and FIT.main_by_default("sycl"))
+        self.assertFalse(FIT.main_by_default("hip") or FIT.main_by_default("metal"))
+        for backend in ("cuda", "sycl"):
+            for ram in (8.0, 16.0, 32.0, 64.0):
+                for build in F.BUILDS:
+                    self.assertEqual(FIT.mode_of(build, 12.0, ram, "Q4", backend=backend), FIT.mode_of(build, 12.0, ram, "Q4", backend=backend, on_main=True), (backend, build, ram))
+            self.assertEqual(FIT.advise(16.0, 32.0, backend=backend)["download_gb"], FIT.advise(16.0, 32.0, backend=backend, on_main=True)["download_gb"])
+        self.assertEqual(FIT.advise(16.0, 32.0, backend="hip")["download_gb"], FIT.advise(16.0, 32.0, backend="hip", on_main=False)["download_gb"])
+        self.assertLess(FIT.advise(16.0, 32.0, backend="hip")["download_gb"], FIT.advise(16.0, 32.0, backend="cuda")["download_gb"])          # the main route also writes the converted dense GGUF
+        rows = FIT.rows(12.0, 32.0, backend="cuda")
+        self.assertEqual([r["mode"] for r in rows], [FIT.mode_of(r["build"], 12.0, 32.0, r["ple"], backend="cuda", on_main=True) for r in rows])
 
 
 class EngineDeclares(unittest.TestCase):

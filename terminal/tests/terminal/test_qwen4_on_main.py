@@ -418,7 +418,8 @@ class TestFitOnMainAndStopgap(unittest.TestCase):
         self.assertIn(rec["mode"], ("resident", "hybrid"))
 
         adv_main = FIT.advise(16.0, 32.0, backend="cuda", on_main=True)
-        adv_def = FIT.advise(16.0, 32.0, backend="cuda", on_main=False)
+        adv_def = FIT.advise(16.0, 32.0, backend="hip")          # AMD keeps the q4-lite numbers; cuda and sycl follow the main route by default (owner 2026-12-14)
+        self.assertEqual(FIT.advise(16.0, 32.0, backend="cuda")["download_gb"], adv_main["download_gb"])
         self.assertGreater(adv_main["download_gb"], adv_def["download_gb"])
 
     def test_stopgap_spill_gguf_flag(self):

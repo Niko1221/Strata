@@ -294,6 +294,11 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
     return "Q8" if ram >= ple_gib("Q8") + spill + OS_RESERVE_GIB + PLE_Q8_RAM_EXTRA_GIB else "Q4"
 
 
+def main_by_default(backend: str | None = None) -> bool:
+    """Does a .strata tier of this backend run on the main `strata` engine by default?  ONE ENGINE (owner decision 2026-12-14): on CUDA and SYCL always; AMD (hip) keeps strata-q4-lite and its own numbers; a Mac has its own pool rule (metal).  No backend means cuda."""
+    return str(backend or "cuda").strip().lower() in ("cuda", "sycl")
+
+
 def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None,
             metal: bool = False, backend: str | None = None, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False, on_main: bool = False) -> str:
     """"resident" / "hybrid" / "unified" / "drive": where the build lives on this PC.  "drive": the build does not fit the memory it may use, so the least-used parts are read from the drive (slower, never wrong);
@@ -301,6 +306,7 @@ def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4",
     When `on_main=True` (a `.strata` build running on the main `strata` engine on CUDA/HIP/SYCL), spilled experts live in the OS RAM page cache (not pinned RAM) and are computed by the CPU pool."""
     if metal:                                                 # a .strata tier on a Mac: one pool, the PLE table read from the disk (metal_pool_gib)
         return "unified" if metal_pool_gib(build, ctx, mtp, kv) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "drive"
+    on_main = on_main or main_by_default(backend)          # the numbers follow the route: main on every backend but AMD (Mac is the metal branch above)
     need = main_vram_need_gib(build, ctx, vision, mtp, loop, kv) if (on_main and build in BUILD_BYTES) else vram_need_gib(build, ctx, vision, mtp, loop, kv)
     if unified:
         budget = strix_card_budget_gib(vram_gib or ram_gib, gpu_cap_gib) if gpu_cap_gib is not None else float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB
@@ -508,6 +514,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
     {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
     metal = backend == "metal" and unified                    # a .strata tier on a Mac: converted at install, one pool, the PLE table read from the disk
+    on_main = on_main or (not metal and main_by_default(backend))          # one engine (owner 2026-12-14): the hints follow the route, main on every backend but AMD
     strix_ssd = bool(ple_on_ssd or gpu_cap_gib is not None)
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     b = build if build in BUILD_BYTES else rec["build"]

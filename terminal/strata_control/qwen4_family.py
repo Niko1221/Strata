@@ -844,11 +844,15 @@ def parallel_default(build=None, vram_gib=None, ctx=None) -> int:
 
 def parallel_for(build=None, vram_gib=None, ctx=None, loop_on=False, backend=None, *, env: dict | None = None, archs=None) -> int:
     """The number of requests a start asks for when nobody chose one: 1 when Loop is on (Loop runs one request at a time), for a build that is not on the standalone host or while the engine has no slots; else the rule's
-    (an AMD card is not measured: 1 there, a person can still ask, also under `STRATA_HALO_Q4=1` on a Strix Halo)."""
+    (an AMD card is not measured: 1 there, a person can still ask, also under `STRATA_HALO_Q4=1` on a Strix Halo; NVIDIA: the fitted number, at most MAIN_PARALLEL_MAX)."""
     if loop_on or not parallel_offered(build, backend, env=env, archs=archs):
         return 1
     if main_parallel_offered(build, backend, env=env):
-        return 1   # a tier on the main route: several requests at once are the person's choice (Concurrent requests, --parallel N); the rule below is strata-q4-lite's (its slots cost the experts' room, the main route's cost more: slot_sessions in the engine log)
+        # a tier on the main route (NVIDIA; owner 2026-12-14, one engine): the fitted default of the q4-lite rule, capped at what the engine's batch window holds (MAIN_PARALLEL_MAX).  ONE-ENG/PAR measured main --batch
+        # at or above q4-lite at N = 2..4 (MAIN_PARALLEL_BACKENDS comment).  The rule's inputs are q4-lite's (experts resident on the card, one slot of K/V + GDN state), used as they are: they are the conservative
+        # side for the main route (its experts spill to RAM and the slots' K/V is mapped on demand), so a card that holds the tier gets the same N as before, a card that does not gets 1-3 (12 GB Compact: 3,
+        # inside the measured 2..4), an unknown card 1.
+        return min(parallel_default(build, vram_gib, ctx), MAIN_PARALLEL_MAX)
     if str(backend or "cuda").lower() != "cuda":
         return 1   # an AMD card keeps the released one request, also under STRATA_HALO_Q4=1 (REVIEW-STRIX M8: a 128K multi-slot start was never shown; --parallel N is still honoured when a person asks)
     return parallel_default(build, vram_gib, ctx)

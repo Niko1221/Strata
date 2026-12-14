@@ -73,13 +73,18 @@ class Tables(unittest.TestCase):
 
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"parallel": True})                 # an engine that takes the flag (the released ones do not)
     def test_parallel_for_is_the_rule_where_the_engine_runs_slots(self):
-        self.assertEqual(F.parallel_for("Compact", 24, 32768, False), 1)          # NVIDIA: the main route, whose default is one request (the person asks for more); strata-q4-lite's fitted number is gone with the program there
+        self.assertEqual(F.parallel_for("Compact", 24, 32768, False), 8)          # NVIDIA, the main route: the fitted number (16) capped at MAIN_PARALLEL_MAX (owner 2026-12-14; the rule's inputs are strata-q4-lite's, used as they are)
+        self.assertEqual(F.parallel_for("Compact", 12, 4096, False), 3)             # a card the tier spills: the rule's own 3, inside the measured 2..4
+        self.assertEqual(F.parallel_for("Ultra", 24, 8192, False), 1)
+        self.assertEqual(F.parallel_for("Balanced", 24, 32768, False), 4)
+        self.assertEqual(F.parallel_for("Compact", None, 32768, False), 1)         # an unknown card: one request there
         self.assertEqual(F.parallel_for("Compact", 24, 32768, True), 1)             # Loop on: one request at a time
         self.assertEqual(F.parallel_for("UD-Q4_K_XL", 24, 32768, False), 1)         # the GGUF build never gets slots
         self.assertEqual(F.parallel_for("Compact", 24, 32768, False, backend="metal"), 1)
         self.assertEqual(F.parallel_for("Compact", 24, 32768, False, backend="hip"), 1)    # an AMD card is not measured
         with ready(False):
-            self.assertEqual(F.parallel_for("Compact", 24, 32768, False), 1)
+            self.assertEqual(F.parallel_for("Compact", 24, 32768, False), 8)           # the main route does not wait for the standalone host's table
+            self.assertEqual(F.parallel_for("Compact", 24, 32768, False, backend="hip"), 1)
 
     def test_a_person_asking_for_more_is_told_once(self):
         self.assertIsNone(F.parallel_note("Compact", 4, 24, 32768))                 # within the default: nothing to say
@@ -235,7 +240,8 @@ class CatalogRow(unittest.TestCase):
         self.assertEqual(row["parallel_default"], F.parallel_for("Compact", 24.0, 131072, False, backend="cuda"))    # the rule for this card at the default context
         for build, ctx in (("Compact", 32768), ("Balanced", 8192)):
             row = s.qwen4_fit_row(build, 64.0, cards, ctx=ctx)
-            self.assertEqual(row["parallel_default"], 1)                                 # NVIDIA: the main route, one request unless the person asks (owner 2026-12-14, one engine)
+            self.assertEqual(row["parallel_default"], F.parallel_for(build, 24.0, ctx, False, backend="cuda"))          # NVIDIA: the fitted number capped at MAIN_PARALLEL_MAX (owner 2026-12-14, one engine)
+            self.assertLessEqual(row["parallel_default"], F.MAIN_PARALLEL_MAX)
         with ready(False):
             self.assertTrue(s.qwen4_fit_row("Compact", 32.0, cards)["parallel_ready"])          # NVIDIA: the main route's batch slots do not wait for the standalone host's table
         self.assertFalse(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards)["parallel_ready"])      # the GGUF build is not on the standalone host
