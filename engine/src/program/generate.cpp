@@ -154,6 +154,7 @@
 #include "strata/prefill/fit_out_rule.hpp"
 #endif
 #include "strata/comm/win_pseudo_p2p_si.hpp"
+#include "strata/kernels/sm86_blackwell_compat.hpp"
 #include "strata/prefill/share_rules.hpp"
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
