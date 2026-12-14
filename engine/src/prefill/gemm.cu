@@ -794,6 +794,9 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
 }  // namespace
 
 bool prompt_f16() {
+#if defined(STRATA_HIP_GFX906)      // set_act_f16() is a no-op in the wave64 build: the FP16 activation
+    return false;                   // image is never written, so the plan must not expect it even when
+#endif                              // STRATA_HIP_PROMPT_F16=1 asks for it (it would read BF16 as FP16)
 #if defined(__HIPCC__)
     constexpr int kMaxDev = 64;
     static std::atomic<int8_t> cached[kMaxDev] = {};   // 0 unknown, 1 off, 2 on

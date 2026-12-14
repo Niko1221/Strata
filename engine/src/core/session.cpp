@@ -309,7 +309,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
 bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::string& error) {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // the wave64 build has no deferred-GDN kernels
-    (void) g; (void) device; error = "deferred GDN is CUDA-only"; return false;
+    (void) g; (void) device; error = "deferred GDN is not available on this backend (no wave64 kernels)"; return false;
 #else
     if (gdn_defer) {
         if (gdn_defer_device != device || gdn_defer_heads != g.ssm_v_heads || gdn_defer_layers != gdn_alloc ||

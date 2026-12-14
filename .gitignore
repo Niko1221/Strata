@@ -127,3 +127,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# pristine copies kept beside patched headers (cublas_v2.h.orig)
+*.orig
