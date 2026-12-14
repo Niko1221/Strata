@@ -1700,8 +1700,10 @@ void Gemm::native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& s
                      (long long) ldx, (long long) K);
         std::exit(1);
     }
+    const int rc0 = sp.rank_cols;
+    const int rc1 = sp.rank_cols1 >= 0 ? sp.rank_cols1 : sp.rank_cols;
     const int64_t need = strata::core::ep2_split_scratch_elems_needed(
-        sp.split_axis, N, K, sp.rank_cols, sp.rank_bytes[1]);
+        sp.split_axis, N, K, rc0, sp.rank_bytes[1], rc1);
     if (need > scratch_elems_) {
         std::fprintf(stderr, "prefill gemm: native_split scratch too small (need %lld elems, have %lld, N=%lld K=%lld axis=%d)\n",
                      (long long) need, (long long) scratch_elems_, (long long) N, (long long) K, sp.split_axis);
@@ -1715,11 +1717,11 @@ void Gemm::native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& s
     int64_t off = align128(N * K);
     uint16_t* tmp0 = nullptr;
     uint16_t* tmp1 = nullptr;
-    if (sp.split_axis == 1) {
+    if (sp.split_axis == 1 && rc0 > 0 && rc1 > 0) {
         tmp0 = scratch_ + off;
-        off += align128(N * sp.rank_cols);
+        off += align128(N * rc0);
         tmp1 = scratch_ + off;
-        off += align128(N * sp.rank_cols);
+        off += align128(N * rc1);
     }
     uint8_t* const stage1 = reinterpret_cast<uint8_t*>(scratch_ + off);
     const cudaError_t cp_err = sp.p2p
@@ -1736,13 +1738,16 @@ void Gemm::native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& s
             strata::kernels::dequant_f16(sp.type, qsrc, pc.src_off, pc.count, K,
                                          dst_w + (int64_t) pc.dst_off * K, stream_);
         }
+    } else if (rc0 == 0) {
+        strata::kernels::dequant_f16(sp.type, stage1, 0, N, rc1, dst_w, stream_);
     } else {
-        strata::kernels::dequant_f16(sp.type, sp.rank_data[0], 0, N, sp.rank_cols, tmp0, stream_);
-        strata::kernels::dequant_f16(sp.type, stage1, 0, N, sp.rank_cols, tmp1, stream_);
+        strata::kernels::dequant_f16(sp.type, sp.rank_data[0], 0, N, rc0, tmp0, stream_);
+        strata::kernels::dequant_f16(sp.type, stage1, 0, N, rc1, tmp1, stream_);
         for (int i = 0; i < sp.n_pieces; ++i) {
             const auto& pc = sp.pieces[i];
             const uint16_t* fsrc = (pc.rank == 0) ? tmp0 : tmp1;
-            strata::kernels::ep2_scatter_cols_f16(fsrc, dst_w, (int) N, sp.rank_cols, (int) K,
+            const int src_cols = (pc.rank == 0) ? rc0 : rc1;
+            strata::kernels::ep2_scatter_cols_f16(fsrc, dst_w, (int) N, src_cols, (int) K,
                                                   pc.src_off, pc.dst_off, pc.count, stream_);
         }
     }

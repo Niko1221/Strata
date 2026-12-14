@@ -6,7 +6,10 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/artifact/dequant.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/quant/act.hpp"
+#include "strata/quant/fp16.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -589,9 +592,156 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
-    if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    int head_type_use = head->type();
+    int64_t head_rb_use = row_bytes;
+    const char* head_q4_str = std::getenv("STRATA_DF2_HEAD_Q4");
+    const bool head_q4_k = head_q4_str != nullptr && (std::strcmp(head_q4_str, "q4k") == 0 || std::strcmp(head_q4_str, "Q4K") == 0 || std::strcmp(head_q4_str, "q4_k") == 0);
+    const bool head_q4_0 = head_q4_str != nullptr && head_q4_str[0] != '\0' && head_q4_str[0] != '0' && !head_q4_k;
+    if (head_q4_k && dhead_ != nullptr && !dhead_shared_ && head->type() == 8 && (N_ % 256) == 0 && head_rows > 0) {
+        const int64_t nb_row = N_ / 256;
+        const size_t q8_bytes = (size_t) head_rows * (size_t) row_bytes;
+        const size_t q4k_rb = (size_t) nb_row * 144u;
+        const size_t q4k_bytes = (size_t) head_rows * q4k_rb;
+        std::vector<uint8_t> h_q8(q8_bytes), h_q4k(q4k_bytes);
+        if (cudaMemcpy(h_q8.data(), dhead_, q8_bytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            double se = 0.0, sx2 = 0.0;
+            int64_t n_chk = 0;
+            for (int64_t r = 0; r < head_rows; ++r) {
+                const uint8_t* src_r = h_q8.data() + (size_t) r * (size_t) row_bytes;
+                uint8_t* dst_r = h_q4k.data() + (size_t) r * q4k_rb;
+                float tmp[256];
+                for (int64_t b = 0; b < nb_row; ++b) {
+                    for (int sb = 0; sb < 8; ++sb) {
+                        strata::dequantize_q8_0(src_r + (size_t) (b * 8 + sb) * 34u, tmp + sb * 32);
+                    }
+                    float sc_f[8], mn_f[8];
+                    float max_sc = 0.0f, max_mn = 0.0f;
+                    for (int j = 0; j < 8; ++j) {
+                        const float* x = tmp + j * 32;
+                        float xmin = 0.0f, xmax = x[0];
+                        for (int l = 0; l < 32; ++l) {
+                            if (x[l] < xmin) xmin = x[l];
+                            if (x[l] > xmax) xmax = x[l];
+                        }
+                        const float sc = (xmax - xmin) / 15.0f;
+                        const float mn = -xmin;
+                        sc_f[j] = sc > 0.0f ? sc : 0.0f;
+                        mn_f[j] = mn > 0.0f ? mn : 0.0f;
+                        if (sc_f[j] > max_sc) max_sc = sc_f[j];
+                        if (mn_f[j] > max_mn) max_mn = mn_f[j];
+                    }
+                    const uint16_t dh = strata::quant::fp32_to_fp16(max_sc / 63.0f);
+                    const uint16_t mh = strata::quant::fp32_to_fp16(max_mn / 63.0f);
+                    const float d = strata::fp16_to_fp32(dh);
+                    const float dmin = strata::fp16_to_fp32(mh);
+                    uint8_t sc_q[8], m_q[8];
+                    for (int j = 0; j < 8; ++j) {
+                        int sq = (d > 0.0f) ? (int) std::lround(sc_f[j] / d) : 0;
+                        int mq = (dmin > 0.0f) ? (int) std::lround(mn_f[j] / dmin) : 0;
+                        sc_q[j] = (uint8_t) std::clamp(sq, 0, 63);
+                        m_q[j] = (uint8_t) std::clamp(mq, 0, 63);
+                    }
+                    uint8_t* out_b = dst_r + (size_t) b * 144u;
+                    out_b[0] = (uint8_t) (dh & 0xffu); out_b[1] = (uint8_t) (dh >> 8);
+                    out_b[2] = (uint8_t) (mh & 0xffu); out_b[3] = (uint8_t) (mh >> 8);
+                    uint8_t* scales = out_b + 4;
+                    std::memset(scales, 0, 12);
+                    for (int j = 0; j < 4; ++j) {
+                        scales[j] = sc_q[j];
+                        scales[j + 4] = m_q[j];
+                    }
+                    for (int j = 4; j < 8; ++j) {
+                        scales[j + 4] = (uint8_t) ((sc_q[j] & 15) | ((m_q[j] & 15) << 4));
+                        scales[j - 4] |= (uint8_t) ((sc_q[j] >> 4) << 6);
+                        scales[j] |= (uint8_t) ((m_q[j] >> 4) << 6);
+                    }
+                    uint8_t* qs = out_b + 16;
+                    for (int g = 0; g < 4; ++g) {
+                        const float d0 = d * (float) sc_q[2 * g], n0 = dmin * (float) m_q[2 * g];
+                        const float d1 = d * (float) sc_q[2 * g + 1], n1 = dmin * (float) m_q[2 * g + 1];
+                        const float inv0 = d0 > 0.0f ? 1.0f / d0 : 0.0f;
+                        const float inv1 = d1 > 0.0f ? 1.0f / d1 : 0.0f;
+                        const float* x0 = tmp + (2 * g) * 32;
+                        const float* x1 = tmp + (2 * g + 1) * 32;
+                        for (int l = 0; l < 32; ++l) {
+                            int q0 = (d0 > 0.0f) ? (int) std::lround((x0[l] + n0) * inv0) : 0;
+                            int q1 = (d1 > 0.0f) ? (int) std::lround((x1[l] + n1) * inv1) : 0;
+                            q0 = std::clamp(q0, 0, 15);
+                            q1 = std::clamp(q1, 0, 15);
+                            qs[32 * g + l] = (uint8_t) (q0 | (q1 << 4));
+                        }
+                    }
+                    if (r < 64) {
+                        float rec[256];
+                        strata::dequantize_q4_K(out_b, rec);
+                        for (int i = 0; i < 256; ++i) {
+                            const double diff = (double) rec[i] - (double) tmp[i];
+                            se += diff * diff;
+                            sx2 += (double) tmp[i] * (double) tmp[i];
+                        }
+                        n_chk += 256;
+                    }
+                }
+            }
+            uint8_t* d_q4k = nullptr;
+            if (cudaMalloc((void**) &d_q4k, q4k_bytes) == cudaSuccess &&
+                cudaMemcpy(d_q4k, h_q4k.data(), q4k_bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                cudaFree(dhead_);
+                dhead_ = d_q4k;
+                vram_ = vram_ >= q8_bytes ? (vram_ - q8_bytes + q4k_bytes) : q4k_bytes;
+                hw = dhead_;
+                head_type_use = 12;   // GGML_TYPE_Q4_K
+                head_rb_use = (int64_t) q4k_rb;
+                const double rel_rmse = (sx2 > 0.0) ? std::sqrt(se / sx2) : 0.0;
+                std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD_Q4=q4k: draft head requantized Q8_0 %.1f MiB -> Q4_K %.1f MiB (rel_rmse=%.4f over %lld elems, target head untouched)\n",
+                             (double) q8_bytes / 1048576.0, (double) q4k_bytes / 1048576.0, rel_rmse, (long long) n_chk);
+            } else {
+                if (d_q4k) cudaFree(d_q4k);
+                (void) cudaGetLastError();
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    } else if (head_q4_0 && dhead_ != nullptr && !dhead_shared_ && head->type() == 8 && (N_ % 32) == 0 && head_rows > 0) {
+        const int64_t nb_row = N_ / 32;
+        const size_t q8_bytes = (size_t) head_rows * (size_t) row_bytes;
+        const size_t q4_rb = (size_t) nb_row * 18u;
+        const size_t q4_bytes = (size_t) head_rows * q4_rb;
+        std::vector<uint8_t> h_q8(q8_bytes), h_q4(q4_bytes);
+        if (cudaMemcpy(h_q8.data(), dhead_, q8_bytes, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            float tmp[32];
+            for (int64_t r = 0; r < head_rows; ++r) {
+                const uint8_t* src_r = h_q8.data() + (size_t) r * (size_t) row_bytes;
+                uint8_t* dst_r = h_q4.data() + (size_t) r * q4_rb;
+                for (int64_t b = 0; b < nb_row; ++b) {
+                    strata::dequantize_q8_0(src_r + (size_t) b * 34u, tmp);
+                    strata::quant::quantize_q4_0_ref(tmp, dst_r + (size_t) b * 18u, 32);
+                }
+            }
+            uint8_t* d_q4 = nullptr;
+            if (cudaMalloc((void**) &d_q4, q4_bytes) == cudaSuccess &&
+                cudaMemcpy(d_q4, h_q4.data(), q4_bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                cudaFree(dhead_);
+                dhead_ = d_q4;
+                vram_ = vram_ >= q8_bytes ? (vram_ - q8_bytes + q4_bytes) : q4_bytes;
+                hw = dhead_;
+                head_type_use = 2;   // GGML_TYPE_Q4_0
+                head_rb_use = (int64_t) q4_rb;
+                std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD_Q4=1: draft head requantized Q8_0 %.1f MiB -> Q4_0 %.1f MiB (target head untouched)\n",
+                             (double) q8_bytes / 1048576.0, (double) q4_bytes / 1048576.0);
+            } else {
+                if (d_q4) cudaFree(d_q4);
+                (void) cudaGetLastError();
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (!bind_raw(embed, hw, head_type_use, head_rows, vocab, err)) return false;
+    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
+                 (double) (n_dvocab_ * head_rb_use) / 1048576.0,
+                 head_type_use == 12 ? ", Q4_K" : (head_type_use == 2 ? ", Q4_0" : ""),
+                 dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");

@@ -44,6 +44,14 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+// Split-vocabulary exact top-K helper for TP=2 EP2 decode (no penalties / logit_bias):
+// each shard emits k = clamp(p.top_k, 1, 64) ordered (global_id, float_bits) int32 pairs per row
+// (2 * k int32 per row), then rank 0 merges the two shard lists and runs the exact sampled_tail_warp().
+bool sample_shard_topk(const float* logits, int n_tokens, int n_rows, int row_offset, int n_vocab_full,
+                       const SamplerParams& p, int32_t* out_topk_pairs, void* stream);
+void sample_merge_two_topk(const int32_t* topk0_pairs, const int32_t* topk1_pairs, int n_tokens, int n_vocab_full,
+                           const SamplerParams& p, int* out, void* stream);
+
 // Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
 // alive until stream completion. Returns false without launching if the split path cannot be used.
 struct SamplerSlotRow {

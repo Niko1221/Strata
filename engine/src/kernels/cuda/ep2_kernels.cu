@@ -1202,14 +1202,14 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     const float4* sh4 = reinterpret_cast<const float4*>(shared);
     const float4* hit4 = reinterpret_cast<const float4*>(hit_out);
     const float4* ym4 = reinterpret_cast<const float4*>(m_ymiss);
-    const bool scale_sh = (sh_g != nullptr);
+    const bool scale_sh = (sh4 != nullptr && sh_g != nullptr);
 
     float4 acc[MAX_V4];
     int idx = 0;
     for (int i = tid; i < n4; i += 256, ++idx) {
         const int t = i / emb4;
         const int c4 = i - t * emb4;
-        float4 a = sh4[i];
+        float4 a = sh4 ? sh4[i] : make_float4(0.f, 0.f, 0.f, 0.f);
         if (scale_sh) {
             const float gs = s_sh_scale[t];
             a.x *= gs;

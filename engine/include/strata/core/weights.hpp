@@ -59,7 +59,8 @@ struct Ep2WeightSplit {
     int split_axis = 0;      // 0 = row-split (along ne1 / N), 1 = col-split (along ne0 / K)
     int dev0 = 0;
     int dev1 = 1;
-    int rank_cols = 0;       // col-split: cols per row in each rank's packed buffer
+    int rank_cols = 0;       // col-split: cols per row in rank 0's packed buffer
+    int rank_cols1 = -1;     // col-split: cols per row in rank 1's packed buffer (-1 = same as rank_cols)
     const void* rank_data[2] = {};
     uint64_t rank_bytes[2] = {};
     bool p2p = false;

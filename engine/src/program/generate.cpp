@@ -11413,6 +11413,9 @@ int main(int argc, char** argv) {
         c0.dev1 = ep2_pp2_s0_d1;
         c0.max_t = ep2_max_t;
         c0.reserve_mib = std::max(o.vram_reserve_mib, 512);
+        if (const char* v = std::getenv("STRATA_EP2_S0_RESERVE_MIB"); v && v[0]) {
+            c0.reserve_mib = std::max(std::atoi(v), 256);
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) c0.reserve0_extra_bytes = 64ull << 20;
 #endif
@@ -25973,6 +25976,11 @@ int main(int argc, char** argv) {
                     if (!cancelled) {
                         ep2_s0.print_stats("serve-s0");
                         ep2_s1.print_stats("serve-s1");
+                        if (strata::core::ep2_env_on(std::getenv("STRATA_EP2_PP2_TIMING")) && dec_windows > 0) {
+                            const double nw = (double) dec_windows;
+                            std::fprintf(stderr, "strata ep2pp2 req timing (w=%lld avgT=%.2f): run=%.2fms commit=%.2fms draft=%.2fms\n",
+                                         (long long) dec_windows, (double) dec_T / nw, dt_run / nw, dt_commit / nw, dt_draft / nw);
+                        }
                         if (!ep2_s0.sync_to_prefill(ss, p + ep2_s0.max_t(), err) ||
                             !ep2_s1.sync_to_prefill(stages[0]->ss, p + ep2_s1.max_t(), err)) {
                             std::printf("ERR %s\n", err.c_str());

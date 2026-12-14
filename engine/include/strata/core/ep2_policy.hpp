@@ -181,14 +181,17 @@ inline double ep2_stamp_delta_ms(unsigned long long a, unsigned long long b) {
 
 inline void ep2_accumulate_rank_stamps(Ep2StampAccum& acc, int rk, int64_t n_layers,
                                        const uint8_t* is_qsa, bool ple_enabled,
-                                       const unsigned long long* s) {
+                                       const unsigned long long* s,
+                                       int64_t layer_begin = 0, int64_t layer_end = -1, bool has_head = true) {
     if (rk < 0 || rk > 1 || n_layers <= 0 || is_qsa == nullptr || s == nullptr) return;
+    if (layer_end < 0 || layer_end > n_layers) layer_end = n_layers;
+    if (layer_begin < 0) layer_begin = 0;
     const unsigned long long win_in = s[kEp2StampWinIn];
-    if (ple_enabled) {
+    if (ple_enabled && layer_begin <= 1 && layer_end > 1) {
         acc.ple_wait_ms[rk] += ep2_stamp_delta_ms(s[kEp2StampPleWaitIn], s[kEp2StampPleWaitOut]);
     }
     unsigned long long prev = win_in;
-    for (int64_t l = 0; l < n_layers; ++l) {
+    for (int64_t l = layer_begin; l < layer_end; ++l) {
         const unsigned long long* ls = s + ep2_stamp_layer_off(l);
         const unsigned long long mix_in = ls[kEp2StampMixArIn];
         const unsigned long long mix_out = ls[kEp2StampMixArOut];
@@ -208,12 +211,16 @@ inline void ep2_accumulate_rank_stamps(Ep2StampAccum& acc, int rk, int64_t n_lay
         acc.ffn_ar_wait_ms[rk] += (double) ls[kEp2StampFfnArWaitNs] * 1e-6;
         prev = comb_out;
     }
-    const unsigned long long head_sync_in = s[kEp2StampHeadSyncIn];
-    const unsigned long long head_end_out = s[kEp2StampHeadEndOut];
-    acc.head_hc_logits_ms[rk] += ep2_stamp_delta_ms(prev, head_sync_in);
-    acc.head_sync_ms[rk] += ep2_stamp_delta_ms(head_sync_in, head_end_out);
-    acc.head_wait_ms[rk] += (double) s[kEp2StampHeadWaitNs] * 1e-6;
-    acc.total_gpu_ms[rk] += ep2_stamp_delta_ms(win_in, head_end_out);
+    if (has_head) {
+        const unsigned long long head_sync_in = s[kEp2StampHeadSyncIn];
+        const unsigned long long head_end_out = s[kEp2StampHeadEndOut];
+        acc.head_hc_logits_ms[rk] += ep2_stamp_delta_ms(prev, head_sync_in);
+        acc.head_sync_ms[rk] += ep2_stamp_delta_ms(head_sync_in, head_end_out);
+        acc.head_wait_ms[rk] += (double) s[kEp2StampHeadWaitNs] * 1e-6;
+        acc.total_gpu_ms[rk] += ep2_stamp_delta_ms(win_in, head_end_out);
+    } else {
+        acc.total_gpu_ms[rk] += ep2_stamp_delta_ms(win_in, prev);
+    }
 }
 
 inline bool ep2_commit_async_of(const char* sync_env) {
@@ -777,28 +784,30 @@ struct Ep2GdnSlices {
 
 // Default GGUF GDN pairing is tiled (qh = hv % 16); STRATA_GDN_PAIR_GROUPED uses hv / 2.
 // Each V-head span is a multiple of 8 heads (1024 cols), divisible by 256-elem quant super-blocks.
-inline Ep2GdnSlices ep2_gdn_slices(int rank, bool grouped) {
+inline Ep2GdnSlices ep2_gdn_slices(int rank, bool grouped, int k0 = 8) {
     Ep2GdnSlices s{};
+    if (k0 < 1 || k0 > 15) k0 = 8;
+    const int k1 = 16 - k0;
     if (rank == 0) {
-        s.q = {0, 8};
-        s.k = {0, 8};
+        s.q = {0, k0};
+        s.k = {0, k0};
         if (grouped) {
-            s.v[0] = {0, 16};
+            s.v[0] = {0, 2 * k0};
             s.n_v_ranges = 1;
         } else {
-            s.v[0] = {0, 8};
-            s.v[1] = {16, 8};
+            s.v[0] = {0, k0};
+            s.v[1] = {16, k0};
             s.n_v_ranges = 2;
         }
     } else {
-        s.q = {8, 8};
-        s.k = {8, 8};
+        s.q = {k0, k1};
+        s.k = {k0, k1};
         if (grouped) {
-            s.v[0] = {16, 16};
+            s.v[0] = {2 * k0, 2 * k1};
             s.n_v_ranges = 1;
         } else {
-            s.v[0] = {8, 8};
-            s.v[1] = {24, 8};
+            s.v[0] = {k0, k1};
+            s.v[1] = {16 + k0, k1};
             s.n_v_ranges = 2;
         }
     }
@@ -1150,14 +1159,17 @@ inline void ep2_add_split_pieces(Ep2WeightSplit& sp, int rank,
 }
 
 // Verifies that split pieces partition [0, full_dim) with zero overlap, zero gaps, and valid rank offsets.
-inline bool ep2_validate_split_pieces(const Ep2WeightSplit& sp, int64_t full_dim, int64_t rank_dim) {
-    if (sp.n_pieces <= 0 || sp.n_pieces > 8 || full_dim <= 0 || rank_dim <= 0) return false;
+inline bool ep2_validate_split_pieces(const Ep2WeightSplit& sp, int64_t full_dim, int64_t rank_dim0, int64_t rank_dim1 = -1) {
+    if (rank_dim1 < 0) rank_dim1 = rank_dim0;
+    if (sp.n_pieces <= 0 || sp.n_pieces > 8 || full_dim <= 0 || rank_dim0 < 0 || rank_dim1 < 0) return false;
+    if (rank_dim0 + rank_dim1 != full_dim) return false;
     std::vector<uint8_t> covered((size_t) full_dim, 0);
     int64_t rank_sum[2] = {0, 0};
+    const int64_t rlim[2] = {rank_dim0, rank_dim1};
     for (int i = 0; i < sp.n_pieces; ++i) {
         const auto& pc = sp.pieces[i];
         if (pc.rank < 0 || pc.rank > 1 || pc.count <= 0) return false;
-        if (pc.src_off < 0 || (int64_t) pc.src_off + pc.count > rank_dim) return false;
+        if (pc.src_off < 0 || (int64_t) pc.src_off + pc.count > rlim[pc.rank]) return false;
         if (pc.dst_off < 0 || (int64_t) pc.dst_off + pc.count > full_dim) return false;
         rank_sum[pc.rank] += pc.count;
         for (int64_t j = 0; j < pc.count; ++j) {
@@ -1166,7 +1178,7 @@ inline bool ep2_validate_split_pieces(const Ep2WeightSplit& sp, int64_t full_dim
             c = 1;
         }
     }
-    if (rank_sum[0] != rank_dim || rank_sum[1] != rank_dim) return false;
+    if (rank_sum[0] != rank_dim0 || rank_sum[1] != rank_dim1) return false;
     for (uint8_t c : covered) {
         if (!c) return false;
     }
@@ -1174,14 +1186,15 @@ inline bool ep2_validate_split_pieces(const Ep2WeightSplit& sp, int64_t full_dim
 }
 
 // Required FP16 elements inside Gemm::scratch_ to reconstruct a split weight (full FP16 + col temps + rank-1 quant stage).
-inline int64_t ep2_split_scratch_elems_needed(int split_axis, int64_t N, int64_t K, int64_t rank_cols,
-                                              uint64_t rank1_quant_bytes) {
+inline int64_t ep2_split_scratch_elems_needed(int split_axis, int64_t N, int64_t K, int64_t rank_cols0,
+                                              uint64_t rank1_quant_bytes, int64_t rank_cols1 = -1) {
+    if (rank_cols1 < 0) rank_cols1 = rank_cols0;
     constexpr int64_t kAlignElems = 128;  // 256 bytes in FP16 elements
     auto align_e = [](int64_t e) { return (e + kAlignElems - 1) & ~(kAlignElems - 1); };
     int64_t elems = align_e(N * K);
     if (split_axis == 1) {
-        elems += align_e(N * rank_cols);
-        elems += align_e(N * rank_cols);
+        if (rank_cols0 > 0) elems += align_e(N * rank_cols0);
+        if (rank_cols1 > 0 && rank_cols0 > 0) elems += align_e(N * rank_cols1);
     }
     const int64_t stage_elems = (int64_t) ((rank1_quant_bytes + 1) / 2);
     elems += align_e(stage_elems);

@@ -300,6 +300,8 @@ private:
         float* head_peer_val = nullptr;
         int32_t* head_peer_idx = nullptr;
         uint32_t* head_peer_flag = nullptr;
+        int32_t* m_sel_buf = nullptr;
+        uint32_t* m_sel_flag = nullptr;
 
         // Mapped device pointers for host-staged buffers
         int32_t* m_tok = nullptr;
@@ -435,6 +437,12 @@ private:
     std::vector<int> df2_tap_slot_;
     bool active_ = false;
     bool p2p_active_ = false;
+    bool shexp_r1_ = false;
+    int64_t shexp_ff_[2] = {0, 0};
+    bool idx_r1_ = false;
+    bool miss_r1_ = false;
+    int gdn_k0_ = 8;
+    int head_pct0_ = 50;
     bool gdn_grouped_ = false;
     bool ple_enabled_ = false;
     bool hc_q8_active_ = false;
@@ -495,6 +503,7 @@ private:
 
     ModelGeometry g_{};
     ModelGeometry g_half_{};
+    ModelGeometry g_rank_[2]{};
     WeightTable* wt0_ = nullptr;
     const NativeHead* head0_ = nullptr;
     SessionState* ss0_ = nullptr;
@@ -539,6 +548,8 @@ private:
     float* h_head_val_ = nullptr;
     int32_t* h_head_idx_ = nullptr;
     uint32_t* h_head_flag_ = nullptr;
+    int32_t* h_sel_mbox_ = nullptr;
+    uint32_t* h_sel_flag_ = nullptr;
 
     // Optional sampling + full logits scratch for non-greedy / STRATA_DUMP_FIRST_LOGITS
     strata::kernels::SamplerParams sampling_{};
@@ -547,6 +558,10 @@ private:
     float* full_logits_dev0_ = nullptr;
     float* h_logits1_ = nullptr;
     size_t h_logits1_floats_ = 0;
+    int32_t* d_topk0_ = nullptr;
+    int32_t* h_topk1_ = nullptr;
+    int32_t* d_topk1_mapped0_ = nullptr;
+    int32_t* d_topk1_mapped1_ = nullptr;
 
     // Telemetry
     mutable int64_t stat_windows_ = 0;
