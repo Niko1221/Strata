@@ -288,6 +288,76 @@ class GgufImportPlan(Base):
         (root / "data" / "gguf_fingerprints.json").write_text(json.dumps(table))
         return root
 
+    def layout_gguf(self, tensors: list[tuple[str, int]], first: bool = True) -> bytes:
+        def s(v):
+            raw = v.encode()
+            return struct.pack("<Q", len(raw)) + raw
+        pairs = [("general.architecture", 8, s("qwen4exp")), ("tokenizer.ggml.model", 8, s("gpt2")),
+                 ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 1) + s("a")),
+                 ("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 1) + s("a b"))] if first else []
+        head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(pairs)) + b"".join(s(k) + struct.pack("<I", t) + v for k, t, v in pairs)
+        for i, (name, kind) in enumerate(tensors):
+            head += s(name) + struct.pack("<IQIQ", 1, 64 if kind == 42 else 32, kind, 32 * i)
+        return head + b"\0" * (-len(head) % 32) + b"\0" * (32 * len(tensors))
+
+    def layout_plan(self, shards: list[list[tuple[str, int]]], near: str, experts: dict | None = None, folder: str = "tune") -> dict:
+        from strata_control import gguf_preflight
+        f = self.folder(folder)
+        names = [f"tune-{i:05d}-of-{len(shards):05d}.gguf" for i in range(1, len(shards) + 1)] if len(shards) > 1 else ["tune.gguf"]
+        for i, (name, tensors) in enumerate(zip(names, shards)):
+            (f / name).write_bytes(self.layout_gguf(tensors, first=i == 0))
+        payload = sum(gguf_preflight.inspect_metadata(f / name)["payload_bytes_required"] for name in names)
+        count = sum(len(t) for t in shards)
+        table = {sel: {"arch": "qwen4exp", "tensors": count, "bytes": payload + (1000 if sel.startswith(near) else 2000),
+                       "expert_bytes": (experts or {}).get(sel, {"Q2_0": 1}), "files": [f"{sel.split('/')[0]}-00001-of-00002.gguf"], "repo": "x"}
+                 for sel in ("qwen/IQ3_S", "swift/IQ3_S")}
+        root = self.folder(f"{folder}-root")
+        (root / "data").mkdir()
+        (root / "data" / "gguf_fingerprints.json").write_text(json.dumps(table))
+        with mock.patch.object(models, "ROOT", root), mock.patch.object(models, "SUPPORTED_SELECTIONS", frozenset(table)):
+            plan = models.plan_import(str(f / names[0]))
+        self.assertEqual(plan["issues"], [])
+        self.assertEqual(plan["candidate_selection"]["basis"], "same_layout_other_build")
+        return plan["candidate_selection"]
+
+    def test_a_split_set_with_the_ngram_table_alone_in_shard_2_is_the_original_layout_even_when_swift_is_closer_in_size(self):
+        cand = self.layout_plan([[("blk.0.ffn_gate_exps.weight", 42), ("blk.1.ffn_gate_exps.weight", 42)],
+                                 [("per_layer_token_embd.weight", 20)]], near="swift")
+        self.assertEqual((cand["family"], cand["model"]), ("qwen", "IQ3_S"))
+
+    def test_a_split_set_with_the_ngram_table_in_shard_1_is_the_swift_layout_even_when_the_original_is_closer_in_size(self):
+        cand = self.layout_plan([[("blk.0.ffn_gate_exps.weight", 42), ("per_layer_token_embd.weight", 20)],
+                                 [("blk.1.ffn_gate_exps.weight", 42)]], near="qwen")
+        self.assertEqual((cand["family"], cand["model"]), ("swift", "IQ3_S"))
+
+    def test_a_single_file_or_a_split_set_without_the_ngram_table_keeps_the_closest_size(self):
+        cand = self.layout_plan([[("blk.0.ffn_gate_exps.weight", 42), ("blk.1.ffn_gate_exps.weight", 42), ("per_layer_token_embd.weight", 20)]],
+                                near="qwen")
+        self.assertEqual(cand["family"], "qwen")
+        cand = self.layout_plan([[("blk.0.ffn_gate_exps.weight", 42), ("blk.1.ffn_gate_exps.weight", 42)],
+                                 [("blk.2.ffn_gate_exps.weight", 42)]], near="swift", folder="tune-split")
+        self.assertEqual(cand["family"], "swift")
+
+    def test_a_set_of_three_shards_keeps_the_closest_size_wherever_the_ngram_table_is(self):
+        cand = self.layout_plan([[("blk.0.ffn_gate_exps.weight", 42)], [("blk.1.ffn_gate_exps.weight", 42)],
+                                 [("per_layer_token_embd.weight", 20)]], near="swift")
+        self.assertEqual(cand["family"], "swift")
+        cand = self.layout_plan([[("blk.0.ffn_gate_exps.weight", 42), ("per_layer_token_embd.weight", 20)],
+                                 [("blk.1.ffn_gate_exps.weight", 42)], [("blk.2.ffn_gate_exps.weight", 42)]], near="qwen", folder="tune-first")
+        self.assertEqual(cand["family"], "qwen")
+
+    def test_a_shard_whose_tensors_cannot_be_read_keeps_the_closest_size(self):
+        with mock.patch("strata_control.gguf_preflight.tensor_types", side_effect=ProfileError("GGUF metadata could not be read", 5)):
+            cand = self.layout_plan([[("blk.0.ffn_gate_exps.weight", 42), ("blk.1.ffn_gate_exps.weight", 42)],
+                                     [("per_layer_token_embd.weight", 20)]], near="swift")
+        self.assertEqual(cand["family"], "swift")
+
+    def test_a_better_expert_format_match_still_wins_over_the_ngram_table_shard(self):
+        cand = self.layout_plan([[("blk.0.ffn_gate_exps.weight", 42), ("blk.1.ffn_gate_exps.weight", 42)],
+                                 [("per_layer_token_embd.weight", 20)]], near="qwen",
+                                experts={"qwen/IQ3_S": {"Q2_0": 1, "IQ3_S": 1}})
+        self.assertEqual(cand["family"], "swift")
+
     def test_a_fine_tuned_qwen38_gguf_with_another_name_size_and_hash_is_accepted_as_the_same_layout(self):
         f = self.folder("q38")
         (f / "My-Flash-Next-Tune-IQ3_S.gguf").write_bytes(gguf_fixture(expert_type=42))
