@@ -15,11 +15,11 @@ import os
 import shutil
 from pathlib import Path
 
-from strata_control import qwen4_family as F
+from strata_control import qwen4_family as F, qwen4_fit
 
 #: the one-time minutes of the move, per tier, as measured (the conversion of the dense GGUF, the engine pack and its fix, the expert profile, the draft layer and the picture reader).  The line the person
-#: reads is "Preparing the model for the faster engine (one time, about N min)".  A tier that is not measured is scaled by the size of its .strata file against the measured tier's.
-MEASURED_MINUTES = {"Compact": 3.0}
+#: reads is "Preparing the model for the faster engine (one time, about N min)".  A tier that is not measured is scaled by the size of its dense part (qwen4_fit.METAL_DENSE_BYTES) against the measured tier's until it is measured.
+MEASURED_MINUTES = {"Compact": 1.92}          # RTX 5070 PC, Windows, v2 Compact with draft layer and pictures: 115 s (dense GGUF 94, engine pack 16, draft layer 1, picture reader 2); the other tiers are measured on the Linux box and go in here
 SCALE_FROM = "Compact"
 
 PREPARING = "Preparing the model for the faster engine (one time, about {n} min)"
@@ -31,7 +31,7 @@ def minutes(build: str) -> int:
         return max(1, int(math.ceil(MEASURED_MINUTES[build])))
     base = MEASURED_MINUTES[SCALE_FROM]
     try:
-        ratio = F.FILES[F.MODEL_FILES[build]][0] / F.FILES[F.MODEL_FILES[SCALE_FROM]][0]
+        ratio = qwen4_fit.METAL_DENSE_BYTES[build] / qwen4_fit.METAL_DENSE_BYTES[SCALE_FROM]          # the conversion reads the dense part of the .strata (Compact and Balanced share it), not the experts
     except (KeyError, ZeroDivisionError):
         ratio = 1.0
     return max(1, int(math.ceil(base * max(ratio, 1.0))))

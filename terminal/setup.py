@@ -12578,9 +12578,28 @@ def qwen4_move_tokenizer(cfg: dict, strata: Path) -> dict | None:
     return got
 
 
+class qwen4_move_no_network:
+    """While the move runs, every way setup.py has to reach the network or install Python packages (_urlopen, qwen4_download, pip_install) refuses (AcquisitionRefused).  acquisition.forbidden() would
+    be too much: it also refuses run(), which starts the conversion tools (tools/*.py), the one thing the move does.  The names are put back on exit."""
+    NAMES = {"_urlopen": "a download", "qwen4_download": "a download", "pip_install": "an install of Python packages"}
+
+    def __enter__(self):
+        g = globals()
+        self.saved = {n: g[n] for n in self.NAMES}
+        for n, what in self.NAMES.items():
+            def refuse(*a, _what=what, **k):
+                raise acquisition.AcquisitionRefused(_what + " (the move to the faster engine makes the model from the files that are here)")
+            g[n] = refuse
+        return self
+
+    def __exit__(self, *exc):
+        globals().update(self.saved)
+        return False
+
+
 def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None, components=None, vram_gib=None, ram_gib=None, reader=None, tok=None) -> dict:
     """The one-time move of an installed Qwen4 .strata run config from `strata-q4-lite` to the main `strata` route, when the route rule says main for it now (qwen4_move.of_config: the rule, the files, the free disk,
-    the picture reader).  NOTHING IS DOWNLOADED (acquisition is forbidden for the whole move): the conversion (qwen4_main_prepare_if_needed: the dense GGUF, the engine pack, the profile, the draft layer, the
+    the picture reader).  NOTHING IS DOWNLOADED (every network and pip entry of this file refuses for the whole move: qwen4_move_no_network): the conversion (qwen4_main_prepare_if_needed: the dense GGUF, the engine pack, the profile, the draft layer, the
     picture reader's mmproj) is made from the files that are on the disk; a step that is made already is skipped, so an interrupted move goes on where it stopped.  The run config is written only after all of it
     worked, whole or not at all (a temporary file and os.replace; the earlier one is kept as <name>.bak): on a short disk, a failed conversion or a config that cannot be written the file is untouched and the
     next run tries again.  What the config had stays: the picture setting (its budget: the kept vision section's max_tokens, else the reader's default), the draft layer's choice, every ui_* key, the person's own args.
@@ -12611,7 +12630,7 @@ def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None
     t0 = time.monotonic()
     folder = strata.parent
     try:
-        with acquisition.forbidden():
+        with qwen4_move_no_network():
             out = qwen4_main_prepare_if_needed(cfg, models_folder=folder, tok=tok, reader=rd, free_bytes=free_bytes, env=env, components=components, vram_gib=vram_gib)
     except (SystemExit, subprocess.SubprocessError, OSError, ValueError, acquisition.AcquisitionRefused) as e:
         note = f"The model could not be prepared for the faster engine ({e}). It keeps running as it is, and the next Load tries again."
@@ -15609,7 +15628,7 @@ def main() -> int:
                          "the old file goes only after all of that (strata models update)")
     ap.add_argument("--move-to-main", metavar="CONFIG", default=None,
                     help="move the installed Qwen4-35B-A3B .strata config of this run config from strata-q4-lite to the main strata engine when the route rule says main for it now: the model is prepared once from the files on "
-                         "the disk (nothing is downloaded, about 3 minutes for Compact), the run config is rewritten only when that worked and the earlier one is kept as <name>.bak (strata models move-to-main)")
+                         "the disk (nothing is downloaded, about 2 minutes for Compact), the run config is rewritten only when that worked and the earlier one is kept as <name>.bak (strata models move-to-main)")
     ap.add_argument("--rollback-engine", action="store_true",
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")

@@ -3,7 +3,7 @@
 Verifies:
 1. qwen4_move.of_config: a q4-lite v2 config on NVIDIA whose engine declares strata_q4s_tier needs the move; an engine without the word, AMD (hip), Intel (sycl) with pictures, a fitting v3, a config that is
    on the main route already, a run of several requests and the switch off do not.
-2. setup.qwen4_route_move: the conversion is made from the files on the disk (acquisition forbidden: nothing is downloaded), the config is written whole with a .bak, the picture setting (reader, budget), the draft
+2. setup.qwen4_route_move: the conversion is made from the files on the disk (every network and pip entry of setup.py refuses while it runs: nothing is downloaded), the config is written whole with a .bak, the picture setting (reader, budget), the draft
    layer's choice, the ui_* keys and the person's own args stay; a short disk, a failed conversion, a failed write and a missing reader leave the file untouched and the next call tries again.
 3. The update step (updater._move_steps) runs after the engine steps, finds the configs when it runs, and never fails an update; the Control CLI (strata models move-to-main) and the models list row.
 """
@@ -35,6 +35,7 @@ V3_SHA = hashlib.sha256(V3_BYTES).hexdigest()
 PINS_V3 = {COMPACT: (len(V3_BYTES), V3_SHA)}
 PINS_V2 = {COMPACT: (len(V2_BYTES), V2_SHA)}
 RICH = 10 ** 12
+REAL_ENTRIES = (setup._urlopen, setup.qwen4_download, setup.pip_install)
 
 
 def declares(*words):
@@ -102,10 +103,24 @@ class Fixture(unittest.TestCase):
     def read(self):
         return json.loads(self.cfg_path.read_text(encoding="utf-8"))
 
+
+
+    def network_refused(self):
+        """Every way setup.py reaches the network or pip refuses right now, and run() (the conversion tools) is NOT refused."""
+        for fn, args in ((setup._urlopen, (object(),)), (setup.qwen4_download, ("x", Path("x"))), (setup.pip_install, (["x"], "x"))):
+            try:
+                fn(*args)
+            except acquisition.AcquisitionRefused:
+                continue
+            except Exception:                                            # noqa: BLE001 - the real function ran: not refused
+                return False
+            return False
+        return not acquisition.is_forbidden()
+
     def fake_prepare(self, mtp_ok=True, vision_ok=True, ok=True, boom=None):
         """qwen4_main_prepare without the converter tools: makes the files the real one would, and says what the acquisition guard was while it ran."""
         def prepare(paths, strata, ple, tok, mtp_strata=None, vision_strata=None, *, build=None, free_bytes=None):
-            self.prepared.append({"forbidden": acquisition.is_forbidden(), "mtp": mtp_strata, "vision": vision_strata, "tok": tok, "build": build})
+            self.prepared.append({"forbidden": self.network_refused(), "mtp": mtp_strata, "vision": vision_strata, "tok": tok, "build": build})
             if boom is not None:
                 raise boom
             if not ok:
@@ -225,7 +240,7 @@ class TheMove(Fixture):
         self.assertEqual(F.program_of(out["exe"]), F.GGUF_PROGRAM)
         self.assertEqual(self.cfg_path.with_name(self.cfg_path.name + ".bak").read_bytes(), before, "the earlier config is kept as <name>.bak")
         self.assertEqual(sorted(p.name for p in self.cfg_path.parent.iterdir()), [self.cfg_path.name, self.cfg_path.name + ".bak"], "no temporary file is left")
-        self.assertFalse(acquisition.is_forbidden(), "the guard ends with the move")
+        self.assertTrue((setup._urlopen, setup.qwen4_download, setup.pip_install) == REAL_ENTRIES, "the entries are put back with the move")
 
     def test_the_preparing_line_is_the_plain_sentence_with_the_minutes(self):
         import io
