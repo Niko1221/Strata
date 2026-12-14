@@ -7882,6 +7882,9 @@ const uint8_t* Q4sExpertSource::q4s_body(int64_t layer, int64_t expert) {
     if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
     const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     reads_.fetch_add(1, std::memory_order_relaxed);
+    // the page-locked tier holds header + body in one piece: the CPU pool reads the body from there (the tier copy's mapped pages were handed
+    // back: under RAM pressure every CPU-pool miss of a tier expert was a drive read, 75 ms of an 86 ms window for v3 Balanced on a 32 GB PC)
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) return tier_host_ + (size_t) tier_off_[idx] + kQ4sHeaderBytes;
     return sec4_base_ + body_off_[idx];
 }
 
