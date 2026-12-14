@@ -135,7 +135,7 @@ mkdir -p "$out"
 folder="$out/${ver}-linux-x86_64-sycl${variant:+-$variant}"
 [ -d "$folder" ] || { echo "build_sycl_port_linux.sh: $folder was not made" >&2; exit 1; }
 if [ "$serves" = "1" ]; then
-  "$py" -c 'import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); d = json.loads(p.read_text(encoding="utf-8")); d["features"] = ["strata_tiers"]; p.write_text(json.dumps(d, indent=1) + "\n", encoding="utf-8")' "$folder/engine-component.json"
+  "$py" -c 'import json, pathlib, sys; p = pathlib.Path(sys.argv[1]); d = json.loads(p.read_text(encoding="utf-8")); d["features"] = sorted(set(d.get("features") or []) | {"strata_tiers"}); p.write_text(json.dumps(d, indent=1) + "\n", encoding="utf-8")' "$folder/engine-component.json"
 fi
 "$py" tools/packaging/package_engine.py --verify "$folder"
 "$py" tools/packaging/binary_deps.py "$folder"
