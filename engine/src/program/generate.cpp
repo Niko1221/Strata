@@ -153,6 +153,7 @@
 #include "strata/prefill/equal_cut_rule.hpp"
 #include "strata/prefill/fit_out_rule.hpp"
 #endif
+#include "strata/comm/win_pseudo_p2p_si.hpp"
 #include "strata/prefill/share_rules.hpp"
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
@@ -4099,9 +4100,10 @@ int main(int argc, char** argv) {
         const char* prev = std::getenv(envname);
         if (prev && prev[0] && std::string(prev) != argv[i + 1])
             std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
-#if defined(_WIN32)
-        // Update both the CRT and Win32 process environment blocks: nvcuda.dll / cudart
-        // reads via GetEnvironmentVariableA, which ignores _putenv_s alone on Windows.
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        // Propagate PCI_BUS_ID and visible devices to both CRT and Win32 environment blocks.
+        (void) strata::comm::win_p2p_si::apply_win32_pci_bus_order(argv[i + 1]);
+#elif defined(_WIN32)
         _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
         _putenv_s(envname, argv[i + 1]);
         SetEnvironmentVariableA("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
