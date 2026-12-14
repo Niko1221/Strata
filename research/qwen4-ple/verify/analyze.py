@@ -25,11 +25,21 @@ def holm(raw):
     return result
 
 
-def median_rate(row):
+def measured_times(row):
     times = row["decode_ms"]
     if len(times) != 6 or not all(math.isfinite(x) and x > 0 for x in times):
         raise ValueError("expected six positive decode times in ms")
-    return statistics.median(64000 / ms for ms in times[1:])
+    return times[1:]
+
+
+def median_rate(row):
+    return statistics.median(64000 / ms for ms in measured_times(row))
+
+
+def minimum_repeat_ratio(row, base):
+    """Each run emits 64 tokens. Compare the same repeat number in each arm."""
+    pairs = zip(measured_times(row), measured_times(base), strict=True)
+    return min(reference / candidate for candidate, reference in pairs)
 
 
 def audit(arms):
@@ -64,6 +74,10 @@ if __name__ == "__main__":
     path = Path(__file__).with_name("windows-01119.json")
     data = json.loads(path.read_bytes())
     print("Exploratory sign symmetry only. Fixed prompts, post hoc settings, no randomized order.")
-    print("arm ref prose math copy first_difference sign_p Holm_p")
+    print("arm ref prose math copy first_difference sign_p Holm_p min_repeat_ratio")
     for arm, ref, ratios, differences, p, adj in audit(data["arms"]):
-        print(arm, ref, *(f"{x:.4f}" for x in ratios), ",".join(differences) or "-", p, adj)
+        minimum = min(
+            minimum_repeat_ratio(row, data["arms"][ref]["prompts"][case])
+            for case, row in data["arms"][arm]["prompts"].items()
+        )
+        print(arm, ref, *(f"{x:.4f}" for x in ratios), ",".join(differences) or "-", p, adj, f"{minimum:.4f}")

@@ -83,6 +83,15 @@ from tokens after the first mismatch. Keep light-cone selection, PHOTON KV
 and residual mixing fixed when comparing arms. These controls do not
 guarantee bit-identical logits across batched and serial kernels.
 
+For long contexts, distinguish the final KV selection from the work used
+to find it. PHOTON builds shared coarse summaries up to the last row in a
+window. A boundary such as 5,119 to 5,120 cells can extend the last group
+for an earlier query. Its cutoff uses complete groups for that query and
+the final scan excludes later blocks. A shared upper bound can still
+change which groups the intermediate scan visits. Equivalence of the
+pruning decisions to an exhaustive search relies on conservative bounds.
+The short tests do not establish this for every floating-point input.
+
 ## CPU check
 
 From the repository root in a Visual Studio Developer Command Prompt, run

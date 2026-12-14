@@ -17,6 +17,8 @@ print("READY 131072 stop hold holdb", flush=True)
 print("discard this private startup detail", file=sys.stderr)
 print("pre-filled 7800 of 7800 slots from the profile", file=sys.stderr)
 print("mapped IQ4_NL, 1152 bytes/token", file=sys.stderr)
+if "--no-markers" not in sys.argv:
+    print("strata verify: STRATA_Q4_PRECAPTURE=1 linear=1,2,3,4 (capture only)", file=sys.stderr)
 for index, line in enumerate(sys.stdin):
     if line == "QUIT\n":
         assert index == 18
@@ -31,21 +33,35 @@ for index, line in enumerate(sys.stdin):
     tokens = REFERENCE if n == 120 else [n] * 64
     for token in tokens:
         print("T", token)
-    print("strata spec adapt: active resident=1/2", file=sys.stderr)
+    if "--no-markers" not in sys.argv:
+        cap = "" if index == 0 else f" max_T={2 if index % 2 else 4}"
+        print(f"strata spec adapt: active resident=1/2{cap} mtp_allowed=0", file=sys.stderr)
+    print("discard private linear=7,8 max_T=99", file=sys.stderr)
     print("strata verify: Q4 precapture decode_instantiations=0 fallback=0", file=sys.stderr)
     print("DONE 64", n, 5, 100 + trial if trial else 1000, "length 3 5 0 0 0 0 0 0.0 0 0", flush=True)
 """
 
 
 class VerifyTest(unittest.TestCase):
-    def test_session(self):
-        self.assertEqual([s.count(",") + 1 for s in run.QUERIES.values()], [59, 89, 120])
+    def session(self, *options):
         code = "REFERENCE = " + repr(run.COPY_REFERENCE) + "\n" + MOCK
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
-            rows, diag = run.collect([sys.executable, "-I", "-B", "-c", code], os.environ.copy(), Path(tmp), 15)
+            return run.collect([sys.executable, "-I", "-B", "-c", code, *options], os.environ.copy(), Path(tmp), 15)
+
+    def test_missing_widths(self):
+        _, diag = self.session("--no-markers")
+        self.assertIsNone(diag["linear"])
+        self.assertEqual(diag["max_T"], [])
+        self.assertEqual(diag["adaptive_requests"], 0)
+
+    def test_session(self):
+        self.assertEqual([s.count(",") + 1 for s in run.QUERIES.values()], [59, 89, 120])
+        rows, diag = self.session()
         self.assertEqual(len(rows), 18)
         self.assertEqual(diag["decode_instantiations"], [0] * 18)
         self.assertEqual(diag["adaptive_requests"], 18)
+        self.assertEqual(diag["linear"], [1, 2, 3, 4])
+        self.assertEqual(diag["max_T"], [None, 2] + [4, 2] * 8)
         self.assertEqual(diag["profile_filled"], [7800])
         self.assertTrue(diag["compact"])
         self.assertNotIn("private", json.dumps(diag))
@@ -86,6 +102,9 @@ class VerifyTest(unittest.TestCase):
             self.assertNotIn('"ids"', text)
             self.assertNotIn("STRATA_", text)
             base = json.loads(text)["arms"]["base"]
+            recorded = json.loads(Path(__file__).with_name("windows-01119.json").read_bytes())
+            expected = recorded["arms"]["s6base"]["prompts"]["copy"]["id_sha256"]
+            self.assertEqual(base["metrics"]["copy"]["output_hash"], expected)
             self.assertIsNone(base["diagnostics"]["zero_decode_graphs"])
             self.assertEqual(base["settings"]["cache_slots"], "auto")
             self.assertEqual(base["settings"]["suffix_draft"], 0)

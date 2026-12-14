@@ -161,7 +161,7 @@ def frame(writer, reader, ids):
 
 def collect(cmd, env, work, timeout=1200):
     rows = []
-    diag = dict(decode_instantiations=[], fallback=[], adaptive_requests=0, compact=False, split25=False,
+    diag = dict(linear=None, max_T=[], decode_instantiations=[], fallback=[], adaptive_requests=0, compact=False, split25=False,
                 profile_filled=[None] * (2 if "--layer-split" in cmd else 1))
 
     def diagnostics(stream):
@@ -170,7 +170,12 @@ def collect(cmd, env, work, timeout=1200):
             if m:
                 diag["decode_instantiations"].append(int(m[1]))
                 diag["fallback"].append(int(m[2]))
-            diag["adaptive_requests"] += "strata spec adapt: active " in line
+            if widths := re.search(r"STRATA_Q4_PRECAPTURE=1 linear=([0-9]+(?:,[0-9]+)*)(?=\s|$)", line):
+                diag["linear"] = [int(t) for t in widths[1].split(",")]
+            if "strata spec adapt: active " in line:
+                diag["adaptive_requests"] += 1
+                cap = re.search(r"\bmax_T=([0-9]+)(?=\s|$)", line)
+                diag["max_T"].append(int(cap[1]) if cap else None)
             diag["compact"] |= "mapped IQ4_NL, 1152 bytes/token" in line
             diag["split25"] |= "layer split: CUDA1 runs layers 25-39" in line
             if first := re.search(r"pre-filled (\d+) of \d+ slots from the profile", line):
@@ -217,7 +222,7 @@ def summarize(rows, baseline):
         group = [r for r in rows if r["case"] == case]
         stats = {key: statistics.median(r[key] for r in group[1:]) for key in METRICS}
         ids = group[0]["ids"]
-        stats["output_hash"] = hashlib.sha256(str(ids).encode("ascii")).hexdigest()
+        stats["output_hash"] = hashlib.sha256(",".join(map(str, ids)).encode("ascii")).hexdigest()
         stats["stable"] = all(r["ids"] == ids for r in group)
         if baseline:
             before = [r["ids"] for r in baseline if r["case"] == case]
