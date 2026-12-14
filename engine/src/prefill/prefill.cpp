@@ -1487,6 +1487,7 @@ struct PeerPrefill {
     bool sums = false;
     cudaStream_t x_stream = nullptr;      // primary: the host route's copies beside its compute stream
     cudaEvent_t ev_x = nullptr;
+    bool return_groups() const { return cache && !sums && x_stream; }
     bool f16 = false;                     // the sums mode's transfers in FP16 (STRATA_PF_PEER_F16=0: FP32)
     // the sums in one launch per group (STRATA_PF_PEER_GATHER=0: per expert): per group [tokens | starts | rows] at
     // adds_at[g], built on the host from the rows' pairs, uploaded once per layer
@@ -7498,7 +7499,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaStreamWaitEvent(P.x_stream, P.ev_x, 0);
                                 xs = P.x_stream;
                             }
-                            if (!P.p2p && P.f16) cudaMemcpyAsync(P.host_x16, m.mixed_h, (size_t) T * N * 2, cudaMemcpyDeviceToHost, xs);
+                            // The same 36-byte quantized blocks feed both devices. Transfer that existing
+                            // image once instead of copying FP32 activations and quantizing again.
+                            const size_t packed_bytes = (size_t) T * (N / 32) * 36;
+                            if (P.cache && peer_i8) {
+                                if (cudaMemcpyAsync(P.host_x, m.fr_xq, packed_bytes, cudaMemcpyDeviceToHost, xs) != cudaSuccess) {
+                                    err = "prefill peer: staging packed activations";
+                                    return false;
+                                }
+                            } else if (!P.p2p && P.f16) cudaMemcpyAsync(P.host_x16, m.mixed_h, (size_t) T * N * 2, cudaMemcpyDeviceToHost, xs);
                             else if (!P.p2p) cudaMemcpyAsync(P.host_x, m.mixed, (size_t) T * N * 4, cudaMemcpyDeviceToHost, xs);
                             if (P.sums) {   // the routing weights, and each peer row's routed pair (t * K + k)
                                 cudaMemcpyAsync(P.host_w, m.w, (size_t) T * K * 4, cudaMemcpyDeviceToHost, xs);
@@ -7515,7 +7524,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             pe.mark(kPeMoeIn, ps);
                             if (peer_i8) {
                                 if (P.p2p) {
-                                    cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.fr_xq, prevd, (size_t) T * (size_t) (N / 32) * 36, ps);
+                                    cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.fr_xq, prevd, packed_bytes, ps);
+                                } else if (P.cache) {
+                                    if (cudaMemcpyAsync(P.fr_xq, P.host_x, packed_bytes, cudaMemcpyHostToDevice, ps) != cudaSuccess) {
+                                        err = "prefill peer: uploading packed activations";
+                                        cudaSetDevice(prevd);
+                                        return false;
+                                    }
                                 } else {
                                     if (P.f16) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
                                     else copy_f32_wide(P.mixed, P.host_x, T * N, ps);
@@ -7782,10 +7797,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (P.p2p)
                                         cudaMemcpyPeerAsync(m.Dm + (size_t) (peer_at + r0) * N, prevd, P.Dm_b[b], P.dev,
                                                             (size_t) nr * N * 4, P.s_out);
-                                    else   // the primary reads them when it combines (below)
-                                        cudaMemcpyAsync(P.host_rows + (size_t) r0 * N, P.Dm_b[b], (size_t) nr * N * 4,
-                                                        cudaMemcpyDeviceToHost, P.s_out);
-                                    cudaEventRecord(P.ev_dm[b], P.s_out);
+                                    else if (cudaMemcpyAsync(P.host_rows + (size_t) r0 * N, P.Dm_b[b], (size_t) nr * N * sizeof(float),
+                                                             cudaMemcpyDeviceToHost, P.s_out) != cudaSuccess) {
+                                        err = "prefill peer: staging result rows";
+                                        cudaSetDevice(prevd);
+                                        return false;
+                                    }
+                                    if (cudaEventRecord(P.ev_dm[b], P.s_out) != cudaSuccess) {
+                                        err = "prefill peer: recording staged result rows";
+                                        cudaSetDevice(prevd);
+                                        return false;
+                                    }
+                                    if (P.return_groups()) {
+                                        // Each group owns a disjoint span in both the host staging buffer and
+                                        // the primary's Dm. Start its second leg while the peer produces the
+                                        // next group. Reusing the peer's device buffer need only wait for D2H.
+                                        if (cudaSetDevice(prevd) != cudaSuccess ||
+                                            cudaStreamWaitEvent(P.x_stream, P.ev_dm[b], 0) != cudaSuccess ||
+                                            cudaMemcpyAsync(m.Dm + (size_t) (peer_at + r0) * N, P.host_rows + (size_t) r0 * N,
+                                                            (size_t) nr * N * sizeof(float), cudaMemcpyHostToDevice, P.x_stream) != cudaSuccess) {
+                                            err = "prefill peer: uploading result rows";
+                                            return false;
+                                        }
+                                        if (cudaSetDevice(P.dev) != cudaSuccess) {
+                                            err = "prefill peer: restoring the peer device";
+                                            return false;
+                                        }
+                                    }
                                     P.dm_live[b] = true;
                                 }
                             } else {
@@ -7872,6 +7910,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             pe.mark(kPeIdle, ps);
                             cudaSetDevice(prevd);
+                            if (P.return_groups() && cudaEventRecord(P.ev_x, P.x_stream) != cudaSuccess) {
+                                err = "prefill peer: recording result transfer";
+                                return false;
+                            }
                             ++P.layers;
                             P.experts += (int64_t) n;
                             P.rows += rows_peer;
@@ -8621,8 +8663,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.pend_wall_n = n_stream;
                     }
                     if (peer_now) {   // multi-GPU: the peer's rows are in Dm (or, without P2P, in host memory)
-                        cudaStreamWaitEvent(m.cs, m.pp->ev_done, 0);
-                        if (!m.pp->p2p && !m.pp->sums)
+                        if (cudaStreamWaitEvent(m.cs, m.pp->return_groups() ? m.pp->ev_x : m.pp->ev_done, 0) != cudaSuccess) {
+                            err = "prefill peer: waiting for result rows";
+                            return false;
+                        }
+                        if (!m.pp->p2p && !m.pp->sums && !m.pp->return_groups())
                             copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
                     }
                     // K9-C2 (CUDA): when the MoE combine feeds directly into gr_write_norm_rs on the next half, fuse
