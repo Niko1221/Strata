@@ -1,4 +1,4 @@
-# Hakua / Strata 0.11.22
+# Hakua / Strata 0.11.23
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,7 +8,18 @@
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.22) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.23) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+
+## 0.11.23 の変更点
+
+- **サーブモデルが API 経由へ誤ルーティングされるバグを修正（`app/host/src/lib/store.ts`, `app/host/server/native-control.mjs`）**
+  - ローカルのネイティブサーブモデルが新しく `ready` になった際に、チャットに残っていた古い外部 API 選択（`remoteModel`）を自動でクリアし、未起動ポートへの `502 ECONNREFUSED` 誤送信を防止します。
+  - `pollProviders()` が稼働中のネイティブインスタンスと同一ポート/モデル ID のプロバイダを `external: true` として重複登録しないよう修正しました。
+- **モデル名とモデル表示の不一致を修正（`app/host/server/native-control.mjs`）**
+  - ロード済みインスタンスの `label` 生成で `entry.display_name` を優先し、モデル一覧とチャット画面の表示名を一致させました。
+- **Playwright E2E 回帰テスト追加・検証（`app/host/tests/e2e-serve-model-routing.mjs`）**
+  - ホスト正常起動・ルート/モデル画面描画・`pageerror=0`・`502`/`ECONNREFUSED`/`probe_transport_failed` ゼロを実ブラウザで検証（`E2E_PASS`）。
+  - Qwen4-35B-A3B **BF16 n-gram (PLE)**（40.96 GB, SHA256 一致確認済み）および別リポジトリ化した [win-dual-gpu-orchestrator v0.2.0](https://github.com/zapabob/win-dual-gpu-orchestrator/releases/tag/v0.2.0) との連携を確認済み。
 
 ## 0.11.22 の変更点
 

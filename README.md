@@ -1,12 +1,23 @@
-# Hakua / Strata 0.11.22
+# Hakua / Strata 0.11.23
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.22) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.23) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Hakua 0.11.22** adds three inference-side anti-divergence guards across both the main CUDA 13 engine and the Q4 Lite engine (`engine/src/q4lite/`) to keep 4-stream Hyper-Connections (HC), Light-Cone v2.3 QSA, and Gated DeltaNet (GDN) numerically stable over long contexts and quantized weights, while preserving full bit-exact parity in the normal operating regime and 2-GPU **267.45 tok/s** throughput on **Qwen4-35B-A3B** (including BF16 n-gram PLE and BF16 mmproj support).
+**Hakua 0.11.23** fixes local serve-model routing and display-name alignment in the host UI (`app/host/src/lib/store.ts`, `app/host/server/native-control.mjs`), adds a Playwright E2E regression suite (`app/host/tests/e2e-serve-model-routing.mjs`), and pairs with verified **Qwen4-35B-A3B BF16 n-gram PLE** (`40.96 GB`, shared across abliterated and base models) plus the standalone [win-dual-gpu-orchestrator](https://github.com/zapabob/win-dual-gpu-orchestrator) (`v0.2.0`) toolkit.
+
+## What changed in 0.11.23
+
+- **Local serve-model routing fix (`app/host/src/lib/store.ts`, `app/host/server/native-control.mjs`).**
+  - Automatically clears stale external API selections (`selectRemoteModel(null)`) when a local native serve model becomes `ready`, preventing chat turns from misrouting to unreachable external API ports (`502 ECONNREFUSED`).
+  - Prevents `pollProviders()` from registering duplicate `external: true` pseudo-instances when a live native serve instance already owns the same port or model ID.
+- **Model name & display-label alignment (`app/host/server/native-control.mjs`).**
+  - Prioritizes `entry.display_name` when constructing loaded instance labels so the model picker and active chat header match consistently instead of collapsing to generic `shape_title` strings.
+- **Playwright E2E regression & verification (`app/host/tests/e2e-serve-model-routing.mjs`).**
+  - Verifies clean host startup, `/api/native` non-duplication invariant, root/models UI render, zero `pageerror`, and zero `502`/`ECONNREFUSED`/`probe_transport_failed` errors (`E2E_PASS`).
+  - Verified Qwen4-35B-A3B BF16 n-gram PLE (`40,960,917,696` bytes, SHA256 `7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49`) auto-selection and companion [win-dual-gpu-orchestrator v0.2.0](https://github.com/zapabob/win-dual-gpu-orchestrator/releases/tag/v0.2.0) (C++20/CUDA 13.5 Pseudo-P2P/SI + DirectX VRR + game/VR/Blender auto-switching).
 
 ## What changed in 0.11.22
 

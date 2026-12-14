@@ -1,3 +1,14 @@
+## 0.11.23 Windows
+
+[Hakua 0.11.23](https://github.com/zapabob/Strata/releases/tag/v0.11.23) fixes
+local serve-model routing so newly ready native models automatically clear stale
+external API selections (`remoteModel`), prevents `pollProviders()` from
+shadowing live native serve models as duplicate external API entries, aligns
+loaded instance labels with `display_name`/`model_name`, and adds a Playwright
+E2E regression test (`app/host/tests/e2e-serve-model-routing.mjs`). Verified
+with Qwen4-35B-A3B BF16 n-gram PLE (`40.96 GB`, SHA256 verified) and
+`win-dual-gpu-orchestrator` v0.2.0. Q38 Dense stays at 0.11.15.
+
 ## 0.11.22 Windows
 
 [Hakua 0.11.22](https://github.com/zapabob/Strata/releases/tag/v0.11.22) adds
