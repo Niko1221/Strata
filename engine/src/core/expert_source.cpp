@@ -1741,7 +1741,8 @@ void FileExpertSource::close() {
             adaptive_file_pin_event_ = nullptr;
         }
         adaptive_file_pin_event_live_ = false;
-        if (adaptive_file_pin_bytes_ != 0) (void) cudaHostUnregister((void*) adaptive_file_pin_begin_);
+        if (adaptive_file_pin_bytes_ != 0 && cudaHostUnregister((void*) adaptive_file_pin_begin_) == cudaSuccess)
+            strata::core::pr9539_diag::note_adaptive_file_unpin();
         adaptive_file_pin_begin_ = 0;
         adaptive_file_pin_bytes_ = 0;
         adaptive_file_pin_layer_ = -1;
@@ -2473,6 +2474,7 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
         return;
     }
     adaptive_file_pin_event_live_ = true;
+    strata::core::pr9539_diag::note_adaptive_file_pin_dma_blob();
 #endif
 }
 
@@ -3916,7 +3918,8 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
                 adaptive_file_pin_event_ = nullptr;
             }
             if (adaptive_file_pin_bytes_ != 0) {
-                (void) cudaHostUnregister((void*) adaptive_file_pin_begin_);
+                if (cudaHostUnregister((void*) adaptive_file_pin_begin_) == cudaSuccess)
+                    strata::core::pr9539_diag::note_adaptive_file_unpin();
                 adaptive_file_pin_begin_ = 0;
                 adaptive_file_pin_bytes_ = 0;
                 adaptive_file_pin_layer_ = -1;
@@ -3940,6 +3943,7 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
                     adaptive_file_pin_begin_ = lo;
                     adaptive_file_pin_bytes_ = (size_t) bytes;
                     adaptive_file_pin_layer_ = layer;
+                    strata::core::pr9539_diag::note_adaptive_file_pin(bytes);
                 } else {
                     (void) cudaGetLastError();
                 }
