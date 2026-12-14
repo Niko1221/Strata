@@ -11250,7 +11250,16 @@ int main(int argc, char** argv) {
                 uint64_t keep = mem ? std::max<uint64_t>(3ull << 30, mem->limit / 10) : 0;
                 if (const char* kv = std::getenv("STRATA_Q4S_PCIE_TIER_KEEP_MIB"); kv != nullptr && kv[0] != '\0')
                     keep = (uint64_t) std::max(0LL, std::atoll(kv)) << 20;
-                uint64_t budget = (mem && mem->available > keep) ? mem->available - keep : 0;
+                // the RAM the tier may take: MemAvailable, as strata-q4-lite pins against the RAM itself.  A cgroup about the size of the
+                // machine (a rented box's container) reads lower because it counts this process's own mapped .strata / GGUF pages as
+                // used although they are clean and the kernel takes them back for the pin (16 GB PC emulation: 1.6 GiB instead of ~6);
+                // a cgroup clearly below the RAM (a container capped at 16 of 64 GB) keeps its own number.
+                uint64_t avail = mem ? mem->available : 0;
+                if (mem && mem->source == strata::core::MemorySource::cgroup && mem->mem_available > avail) {
+                    const uint64_t phys = strata::platform::total_physical_memory();
+                    if (phys > 0 && mem->limit >= phys / 10 * 9) avail = mem->mem_available;
+                }
+                uint64_t budget = avail > keep ? avail - keep : 0;
                 if (const char* cap = std::getenv("STRATA_Q4S_PCIE_TIER_MIB"); cap != nullptr && cap[0] != '\0')
                     budget = std::min<uint64_t>(budget, (uint64_t) std::max(0LL, std::atoll(cap)) << 20);
                 std::vector<std::pair<int32_t, int32_t>> rest(profile.begin() + (ptrdiff_t) want, profile.end());
@@ -11287,7 +11296,7 @@ int main(int argc, char** argv) {
                 } else
                     std::fprintf(stderr, "strata generate: Q4S page-locked tier: off (%s; %.1f GiB of RAM available, %.1f GiB kept free): the "
                                          "CPU pool computes every miss\n", budget == 0 ? "no RAM to spare" : terr.c_str(),
-                                 mem ? (double) mem->available / 1073741824.0 : 0.0, (double) keep / 1073741824.0);
+                                 (double) avail / 1073741824.0, (double) keep / 1073741824.0);
             }
         }
 #endif
