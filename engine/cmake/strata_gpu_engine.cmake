@@ -96,6 +96,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
+                          src/kernels/cuda/route_and_plan_q4.cu
                           src/kernels/cuda/tree_verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
@@ -272,6 +273,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_gdn.cu
       src/kernels/cuda/native_gr_postops.cu
       src/kernels/cuda/native_router.cu
+      src/kernels/cuda/route_and_plan_q4.cu   # the fused router: the same fast-math bits as native_router_topk_logits
       src/kernels/cuda/native_gdn_preprocess.cu
       src/kernels/cuda/native_qsa.cu
       src/kernels/cuda/native_rope.cu
@@ -1206,6 +1208,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(resident_plan_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(resident_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME resident_plan_parity COMMAND resident_plan_parity)
+  # the qwen4-opt fused router + plan (1..8 rows) against native_router_topk_logits + the resident_plan contract (skipped without STRATA_Q4_OPT)
+  add_executable(route_and_plan_parity src/kernels/route_and_plan_parity.cpp)
+  target_include_directories(route_and_plan_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(route_and_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME route_and_plan_parity COMMAND route_and_plan_parity)
+  set_tests_properties(route_and_plan_parity PROPERTIES SKIP_RETURN_CODE 77)
   # #783 PR-g: the multi-token hyper-connection read/write (exact-T projections under them) against the single-token calls
   add_executable(gr_multi_parity src/kernels/gr_multi_parity.cpp)
   target_include_directories(gr_multi_parity PRIVATE ${_strata_gpu_include_directories})
