@@ -11224,15 +11224,20 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP)
         // ONE-ENG (NVIDIA only; the AMD main route is unchanged): the .strata experts that did not get a slot go to a page-locked host tier (as strata-q4-lite keeps its spilled
         // experts), hottest first, so the decode window's PCIe share reads them over the link instead of every miss waiting for the
-        // CPU pool.  Only within the RAM this PC can spare: the larger of the conversation cache's floor and a fifth of the RAM
-        // stays free; short of that (or STRATA_Q4S_PCIE_TIER=0) the misses stay on the CPU pool as before.
+        // CPU pool.  Only within the RAM this PC can spare (see `keep` below); short of that (or STRATA_Q4S_PCIE_TIER=0) the misses stay on the CPU pool as before.
         if (srcp == &q4s_src && !per_layer && !multi_gpu && stages.empty() && o.serve) {
             const char* tv = std::getenv("STRATA_Q4S_PCIE_TIER");
             const bool tier_on = !(tv != nullptr && tv[0] == '0' && tv[1] == '\0');
             if (tier_on && ((size_t) want < profile.size() || !o.no_prefill_borrow)) {
                 const auto mem = strata::core::sample_host_memory();
-                const uint64_t keep = mem ? std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20,
-                                                               mem->limit / 5) : 0;
+                // what stays free: 3 GiB or a tenth of the RAM (the system, and what the engine allocates after this: ~1.5 GiB of
+                // buffers and thread arenas), as strata-q4-lite keeps 2 GiB beside its pinned experts (the owner's rule: RAM before
+                // the drive).  It was the conversation cache's floor (8 GiB from the Control) or a fifth of the RAM: a 32 GB PC then
+                // pinned nothing and every miss went to the CPU pool from the page cache (RTX 5090 with 12 GB left, 16 GiB of RAM
+                // available: v2 Compact decode 121 tok/s against strata-q4-lite's 224).  STRATA_Q4S_PCIE_TIER_KEEP_MIB sets it.
+                uint64_t keep = mem ? std::max<uint64_t>(3ull << 30, mem->limit / 10) : 0;
+                if (const char* kv = std::getenv("STRATA_Q4S_PCIE_TIER_KEEP_MIB"); kv != nullptr && kv[0] != '\0')
+                    keep = (uint64_t) std::max(0LL, std::atoll(kv)) << 20;
                 uint64_t budget = (mem && mem->available > keep) ? mem->available - keep : 0;
                 if (const char* cap = std::getenv("STRATA_Q4S_PCIE_TIER_MIB"); cap != nullptr && cap[0] != '\0')
                     budget = std::min<uint64_t>(budget, (uint64_t) std::max(0LL, std::atoll(cap)) << 20);
