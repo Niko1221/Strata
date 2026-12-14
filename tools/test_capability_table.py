@@ -40,6 +40,16 @@ class CapabilityTable(unittest.TestCase):
         self.assertNotIn("intel_linux", pk)
         self.assertIn("nvidia_win", pk)
 
+    def test_the_windows_intel_column_exists_and_reads_the_windows_sycl_package(self):
+        self.assertIn("intel_win", [c["id"] for c in self.cap["columns"]])
+        self.assertEqual(ct.column_for("windows", "x86_64", "sycl"), "intel_win")
+        fam = {f["id"]: f for f in self.cap["families"]}["qwen38"]
+        ev = self.release["engine_version"]            # the release's engine version, not a literal (the 0.2.26 stamp moved it to 0.1.74 and left this test at 0.1.73)
+        self.assertEqual(ct.packages(self.release, fam)["intel_win"], [("sycl", ev)])
+        self.assertIn("strata-engine-%s-windows-x86_64-sycl.tar.gz" % ev, self.release["assets"])
+        self.assertIn("strata-inkling-%s-windows-x86_64-sycl.tar.gz" % ev, self.release["assets"])
+        self.assertIn("strata-ling32-%s-windows-x86_64-sycl.tar.gz" % ev, self.release["assets"])
+
     def test_the_version_line_names_carried_packages(self):
         rel = {"product_version": "0.2.14", "control_version": "0.1.60", "engine_version": "0.1.60",
                "assets": ["strata-engine-0.1.60-linux-x86_64-cuda-cuda13.tar.gz", "strata-engine-0.1.59-linux-x86_64-sycl.tar.gz",

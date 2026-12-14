@@ -64,6 +64,8 @@ public:
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
     void set_f16_io(bool on) { f16_io_ = on; }
+    /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
+    void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -112,6 +114,8 @@ private:
     static std::atomic<bool>& w16_auto_default_() { static std::atomic<bool> v{false}; return v; }
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
+    void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
+    size_t ws_bytes_ = 0;
     bool f16_io_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
@@ -142,6 +146,7 @@ private:
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    bool mxfp8_nocache_ = false;
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

@@ -88,7 +88,7 @@ function fixture({ plan, split = null, installFails = false, startFails = 0, met
     cleanup: () => { if (earlier === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = earlier; rmSync(root, { recursive: true, force: true }); } };
 }
 const finish = async (native, id) => { for (let i = 0; i < 1500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
-const load = (f, args = {}) => f.native.operation('load', { model: 'ud_q4_k_xl', ...args });
+const load = (f, args = {}) => f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true, ...args });
 
 /** The split engine's answer: the layer config with the split's engine and a lane count (Control's split_config, in miniature), written where the host asked. */
 const splitAnswer = (options) => {

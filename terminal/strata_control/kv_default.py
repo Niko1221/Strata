@@ -1,6 +1,6 @@
 """Whether a run config names `--kv` itself, or leaves the format to the engine.
 
-This tree's engine is the Strata release it was changed from plus the suffix of what it adds: **0.1.63-q4u32**.
+This tree's engine is the Strata release it was changed from plus the suffix of what it adds: **0.1.80-q4u32**.
 The suffix is the marker: an upstream engine has no suffix and no q4u32 default, so a config for one names the format
 it always named and that start stays byte-identical to the release.  A config for a q4u32 build on a **gfx12** card
 leaves `--kv` out above 8K and lets the engine choose (q4u32 there, where its prompt path was measured); up to 8K

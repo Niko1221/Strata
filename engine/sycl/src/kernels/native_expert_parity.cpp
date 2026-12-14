@@ -62,6 +62,11 @@ static std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed, in
     quant(f.gu_type, FF, H, blob.data());
     quant(f.gu_type, FF, H, blob.data() + f.up_off);
     quant(f.d_type, H, FF, blob.data() + f.down_off);
+    if (f.tail_off) {   // NVFP4's {s_gate, s_up, s_down, 0}: non-unit for NVFP4 projections, 1.0 otherwise
+        const bool g4 = f.gu_type == 40, d4 = f.d_type == 40;
+        const float tail[4] = {g4 ? 0.75f : 1.f, g4 ? 1.25f : 1.f, d4 ? 0.5f : 1.f, 0.f};
+        std::memcpy(blob.data() + f.tail_off, tail, sizeof tail);
+    }
     return blob;
 }
 
@@ -73,6 +78,9 @@ static double rel(const std::vector<float>& a, const std::vector<float>& b) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // keep the trail on a crash
+    // ggml-cpu's vec_dot reads the block scales through ggml_table_f32_f16 on x86, which only ggml_cpu_init() fills:
+    // without it every vec_dot reference below is 0 and the row-kernel checks fail at rel ~1e33 (#7296)
+    ggml_cpu_init();
     if (argc < 2) { std::fprintf(stderr, "usage: native_expert_parity <shard1.gguf> [layer ...] | --synthetic GU/DOWN ...\n"); return 2; }
     const bool synthetic = std::string(argv[1]) == "--synthetic";
     std::unique_ptr<strata::GgufFile> gguf_p;
@@ -132,6 +140,13 @@ int main(int argc, char** argv) {
             tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
         }
         for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
+        if (f.tail_off) {   // NVFP4 per-expert scales: gate * s_gate, up * s_up, down * s_down
+            float tail[4];
+            std::memcpy(tail, blob.data() + f.tail_off, sizeof tail);
+            for (auto& v : G) v *= tail[0];
+            for (auto& v : U) v *= tail[1];
+            for (auto& v : D) v *= tail[2];
+        }
         std::mt19937 rng(11 + l);
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> x((size_t) NT * H);

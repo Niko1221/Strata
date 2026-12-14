@@ -36,6 +36,17 @@ export default defineConfig({
   build: {
     target: 'es2022',
     outDir: 'dist',
-    sourcemap: true,
+    sourcemap: process.env.STRATA_SOURCEMAP === '1',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const norm = id.replace(/\\/g, '/');
+          if (norm.includes('/src/locales/') && (norm.endsWith('/en.json') || norm.endsWith('-en.json'))) {
+            return 'catalog-en';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

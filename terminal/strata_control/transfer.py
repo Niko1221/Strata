@@ -34,6 +34,7 @@ from strata_control import tls
 tls.install()      # #3722: the operating system's certificates, like the browser
 
 CHUNK = 1 << 20
+PARALLEL_MIN_BYTES = 256 << 20    # from this size a file of a server that answers ranges comes over several connections (the same bar as setup.DL_MIN_PARALLEL); smaller ones are one stream
 WAITED_S = 0.002                 # a read that took longer than this had to wait for the server
 # errors on the DESTINATION (the .part file) that waiting cannot cure: raised at once, as before the network rule, never retried
 # (a full disk, a quota, a read-only drive, no permission); any other write error (EIO on a flaky drive, a share that drops) is retried
@@ -217,10 +218,51 @@ def resolve_ref(base: str, ref: str, environ=None) -> str:
     return str(target)
 
 
+def _hf_host(hostname: str, environ=None) -> bool:
+    """True when `hostname` is Hugging Face (huggingface.co / hf.co) or the configured HF_ENDPOINT host."""
+    h = (hostname or "").strip().lower()
+    if not h:
+        return False
+    if h == "huggingface.co" or h.endswith(".huggingface.co") or h == "hf.co" or h.endswith(".hf.co"):
+        return True
+    env = os.environ if environ is None else environ
+    ep = (env.get("HF_ENDPOINT") or "").strip()
+    if ep:
+        try:
+            ep_host = (urllib.parse.urlparse(ep).hostname or "").lower()
+            if ep_host and h == ep_host:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def hf_auth_headers(url: str, environ=None) -> dict[str, str]:
+    """Optional Bearer auth header for Hugging Face downloads when HF_TOKEN / HUGGING_FACE_HUB_TOKEN is set.
+    Returns {} for public zero-auth downloads or any non-HF host (never leaks tokens to third-party hosts)."""
+    env = os.environ if environ is None else environ
+    tok = (env.get("HF_TOKEN") or env.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if not tok:
+        return {}
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return {}
+    if not _hf_host(parsed.hostname or "", env):
+        return {}
+    return {"Authorization": f"Bearer {tok}"}
+
+
 class _PolicyRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         check_url_policy(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        out = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if out is not None:
+            old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+            new_host = (urllib.parse.urlparse(newurl).hostname or "").lower()
+            if old_host != new_host:
+                out.remove_header("Authorization")
+                out.unredirected_hdrs.pop("Authorization", None)
+        return out
 
 
 _opener = netpolicy.build_opener(_PolicyRedirects)      # the network rule: the connection phase is bounded, a stalled read ends after 60 s
@@ -264,7 +306,7 @@ def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, 
     try:
         if kind in ("http", "https"):
             check_url_policy(location)
-            request = urllib.request.Request(location, headers={"User-Agent": _USER_AGENT, "Cache-Control": "no-cache"})
+            request = urllib.request.Request(location, headers={"User-Agent": _USER_AGENT, "Cache-Control": "no-cache", **hf_auth_headers(location)})
             try:                                         # the network rule: 12 s, then one retry with the full timeout; clear failures at once
                 def attempt(req, timeout):
                     _SERVER_DATE.clear()                 # only the answer of the try that worked counts
@@ -301,6 +343,65 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+_PARALLEL_LOCK = threading.Lock()
+
+
+def _setup_module():
+    """setup.py, which holds the parallel ranged downloader the model files use (W1-16: the engine and Control packages use the same one, not a second copy).  None when it cannot be imported here."""
+    import sys
+    module = sys.modules.get("setup")
+    if module is None:
+        try:
+            import importlib
+            module = importlib.import_module("setup")
+        except Exception:                                  # noqa: BLE001 - not importable here: one stream, as before
+            return None
+    return module if hasattr(module, "parallel_download") and hasattr(module, "DownloadCancelled") else None
+
+
+def _drop_pieces(partial: Path) -> None:
+    for side in (".chunks", ".src"):
+        partial.with_name(partial.name + side).unlink(missing_ok=True)
+
+
+def _parallel(location: str, partial: Path, size: int, progress, cancel, what: str) -> bool:
+    """Fill `partial` over several ranged connections with setup's own downloader (finished pieces are kept in <partial>.chunks, so a stopped download continues).  True: the file is whole.
+    False: not done and `partial` is left for the one-stream path (a server that does not do ranges, setup.py cannot be imported, STRATA_DL_CONNECTIONS=1).  Raises Cancelled, or a resumable
+    TransferError with setup's own words.  Only a fresh download or one that was started this way comes here: a one-stream .part is continued as one stream."""
+    if size < PARALLEL_MIN_BYTES or kind_of(location) not in ("http", "https"):
+        return False
+    pieces = partial.with_name(partial.name + ".chunks")
+    if partial.exists() and not pieces.exists():
+        return False                                       # a one-stream .part (an earlier version, or a server without ranges): continued as it is
+    try:
+        check_url_policy(location)
+    except TransferError:
+        return False                                       # the one-stream path says why
+    setup = _setup_module()
+    if setup is None:
+        return False
+    conns = setup.dl_connections()
+    if conns <= 1:
+        return False
+    try:
+        with _PARALLEL_LOCK:
+            whole = setup.parallel_download(location, partial, size, what, conns, partial.name, (), None, progress=progress, cancel=cancel, quiet=True)
+    except setup.DownloadCancelled:
+        raise Cancelled() from None
+    except setup.DownloadFailed as exc:
+        raise Interrupted(f"{exc}", resumable=True) from None
+    except (OSError, http.client.HTTPException) as exc:
+        got = partial.stat().st_size if partial.exists() else 0
+        raise Interrupted(f"the download of {location} was interrupted ({type(exc).__name__}: {exc}); the pieces that are whole are kept and the next try continues", resumable=True) from None
+    if not whole:                                          # no ranges: nothing was written; a part that was started this way cannot go on as one stream
+        if pieces.exists():
+            partial.unlink(missing_ok=True)
+            _drop_pieces(partial)
+        return False
+    _drop_pieces(partial)
+    return True
+
+
 def download(location: str, partial: Path, *, size: int, sha256: str,
              progress: Callable[[int, int], None] | None = None,
              cancel: threading.Event | None = None, timeout: float = 60, what: str | None = None,
@@ -319,7 +420,9 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
     if have > size:
         partial.unlink()
         have = 0
-    if have < size:
+    if have < size and _parallel(location, partial, size, progress, cancel, what or "the download"):
+        have = size
+    elif have < size:
         what = what or "the download"
         clock = netpolicy.StallClock()
         first = True
@@ -353,6 +456,7 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
                             resumable=True)
     if sha256_file(partial) != sha256.lower():
         partial.unlink(missing_ok=True)
+        _drop_pieces(partial)
         raise ChecksumMismatch(f"{location} does not match the SHA-256 in the signed feed; the download was deleted")
     return partial
 
@@ -368,7 +472,7 @@ def _transfer(location, partial: Path, have: int, size: int, progress, cancel, t
     try:
         if kind in ("http", "https"):
             check_url_policy(location)
-            headers = {"User-Agent": _USER_AGENT}
+            headers = {"User-Agent": _USER_AGENT, **hf_auth_headers(location)}
             if have:
                 headers["Range"] = f"bytes={have}-"
             request = urllib.request.Request(location, headers=headers)

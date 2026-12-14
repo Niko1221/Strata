@@ -403,8 +403,16 @@ def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) 
     """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
     mib = info.get("conversation_cache_mib")
+    if not (isinstance(mib, int) and mib > 0):
+        # strata-inkling's own budget (--slot-cache-mib, INFO slot_cache_mib; 0 when the load cannot park): the same card
+        try:
+            slot_mib = int(info.get("slot_cache_mib") or 0)
+        except (TypeError, ValueError):
+            slot_mib = 0
+        if slot_mib > 0:
+            mib = slot_mib
     last = hist[-1] if hist else None
-    return {"enabled": isinstance(mib, int) and mib > 0, "budget_mib": mib if isinstance(mib, int) else None,
+    return {"enabled": (isinstance(mib, int) and mib > 0) or bool(parked.get("disk_on")), "budget_mib": mib if isinstance(mib, int) else None,
             "slots": info.get("conversation_cache_slots"), **parked,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
@@ -587,6 +595,8 @@ def vision_log_size(log=None) -> int:
     """How long the encoder's stderr file is now (0 when there is none): a start reads only what it wrote after this."""
     try:
         name = getattr(log, "name", None)
+        if not isinstance(name, (str, bytes, os.PathLike)):  # #6467: never pass an int fd from os.fdopen()
+            return 0
         return os.path.getsize(name) if name else 0
     except (OSError, TypeError):
         return 0
@@ -597,7 +607,7 @@ def vision_log_tail(log=None, limit: int = 16384, since: int = 0) -> str:
     is none or it cannot be read), but nothing from before `since` (the file's size when this start began: a log that several starts share)."""
     try:
         name = getattr(log, "name", None)
-        if name:
+        if isinstance(name, (str, bytes, os.PathLike)) and name:  # #6467: open(int) would wrap and close the log fd
             with open(name, "rb") as f:
                 f.seek(0, 2)
                 f.seek(max(since, f.tell() - limit))
@@ -788,8 +798,8 @@ def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> s
     """The sentence for a Qwen3.6 start whose --max-context does not fit its one card (strata_control/own_path_fit.py, the rule setup's menu
     uses); None for any other model, a context that fits, or a card that is not known.  Nothing about the start changes."""
     try:
-        from strata_control import own_path_fit
-        fit = own_path_fit.from_model_name(cfg.get("model_name"))
+        from strata_control import custom_models, own_path_fit
+        fit = custom_models.own_path_inputs(cfg) or own_path_fit.from_model_name(cfg.get("model_name"))      # a custom build: the closest published size's rule
         if not fit or not vram_mib or "--max-context" not in args:
             return None
         ctx = int(args[args.index("--max-context") + 1])
@@ -821,6 +831,14 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
         if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
             args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
         return []
+    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text"):
+        # Inkling-2-Mini supports native 1..64 continuous batching (`--parallel 1|4|8|32|64`)!
+        if "--parallel" in args or "--batch" in args or "--slots" in args:
+            return []
+        n = cfg.get("parallel")
+        if isinstance(n, bool) or not isinstance(n, int) or n <= 1:
+            return []
+        return ["--parallel", str(min(n, 64))]
     if "--batch" in args or "--slots" in args:
         return []
     n = cfg.get("parallel")
@@ -1004,7 +1022,7 @@ def igpu_cards(indices: list[int], archs: dict[int, str] | None) -> set[int]:
 
 
 #: AMD chips that share the system memory (an iGPU): never preferred over a card that has memory of its own.
-HIP_IGPU_ARCHS = ("gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx90c")
+HIP_IGPU_ARCHS = engine_component.HIP_IGPU_ARCHS      # one list, also what the package choice counts (#6650)
 
 
 def parse_hip_devices(text: str) -> list[dict]:
@@ -1058,9 +1076,9 @@ def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]
 
 
 def parallel_slots(cfg: dict) -> int:
-    """How many batch slots the config asks for (0 = none): the args' own --batch/--slots, else "parallel"."""
+    """How many batch slots the config asks for (0 = none): the args' own --batch/--slots/--parallel, else "parallel"."""
     args = list(cfg.get("args") or [])
-    for k in ("--batch", "--slots"):
+    for k in ("--batch", "--slots", "--parallel"):
         if k in args:
             try:
                 return int(args[args.index(k) + 1])

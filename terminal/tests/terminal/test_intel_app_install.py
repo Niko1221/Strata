@@ -7,6 +7,7 @@ Terminal's own two steps (the pack, then the run config of strata_cli/launch/ado
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -48,8 +49,11 @@ class CardList(unittest.TestCase):
         self.assertEqual(self.add([], [AMD]), [])
         self.assertEqual(self.add([NVIDIA], [AMD]), [])
 
-    def test_only_linux_and_only_when_the_engine_is_the_intel_one(self):
-        self.assertEqual(self.add([], [], platform="win32"), [])           # no Windows Intel engine in the feed
+    def test_only_linux_and_windows_with_ling_and_only_when_the_engine_is_the_intel_one(self):
+        self.assertEqual([c["name"] for c in self.add([], [], platform="win32")], ["Intel Arc A750"])      # Windows: the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED)
+        from strata_control import ling32_family
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False), mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False), mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", False):
+            self.assertEqual(self.add([], [], platform="win32"), [])       # every Windows switch off: no Windows Intel engine
         self.assertEqual(self.add([], [], platform="darwin"), [])
         self.assertEqual(self.add([], [], intel=False), [])                # the engine Control would pick is not SYCL (STRATA_ENGINE_BACKEND, a saved choice)
         self.assertEqual(self.add([], [], cards=()), [])
@@ -74,12 +78,85 @@ class CardList(unittest.TestCase):
         self.assertEqual([g["name"] for g in s.engine_gpus(hw)], ["Intel Arc A750"])
 
 
+B70_ADAPTERS = [{"vendor": "8086", "device": 0xE223, "name": "Intel(R) Arc(TM) Pro B70 Graphics", "vram_gb": 32.0},
+                {"vendor": "8086", "device": 0x7D55, "name": "Intel(R) Arc(TM) Graphics", "vram_gb": 0.12}]          # the card and the integrated one (left out)
+
+
+class WindowsIntel(unittest.TestCase):
+    """A Windows PC with an Intel Arc Pro B70 (the app run of GUI-LING on devcloud2: the hardware report listed no GPU, so the Ling row said cuda / no_card and the engine ran with no card-aware plan)."""
+
+    def test_the_windows_intel_routes_follow_each_familys_switch(self):
+        self.assertTrue(intel_app.route_here("ling32", "win32"))               # Ling-3.2-Air ships on Windows Intel (ling32_family.SYCL_ENGINE_SHIPPED)
+        self.assertTrue(intel_app.route_here("inkling", "win32"))              # Inkling-2-Mini: INK-B70 gated it on the Windows B70
+        self.assertTrue(intel_app.route_here("qwen", "win32"))                 # QFN-B70's shipping package passed its gate (the packs: intel_app.QWEN_SYCL_WINDOWS_PACKS)
+        self.assertFalse(intel_app.route_here("hy4", "win32"))                 # no gated Windows Hy4 engine
+        self.assertFalse(intel_app.route_here("inkling", "darwin"))
+        for kind in ("ling32", "inkling", "hy4", "qwen"):
+            self.assertTrue(intel_app.route_here(kind, "linux"), kind)
+        with mock.patch.object(intel_app, "QWEN_SYCL_WINDOWS_SHIPPED", False):
+            self.assertFalse(intel_app.route_here("qwen", "win32"))            # one word turns the Windows Qwen route off
+        with mock.patch.object(intel_app, "INKLING_SYCL_WINDOWS_SHIPPED", False):
+            self.assertFalse(intel_app.route_here("inkling", "win32"))
+        self.assertEqual([intel_app.family_kind(m) for m in ({"ling32": True}, {"inkling": True}, {"hy4": True}, {})], ["ling32", "inkling", "hy4", "qwen"])
+
+    def test_the_windows_model_rows_offer_only_the_routes_that_can_run(self):
+        s = M.Strata(ROOT)
+        hw = {"ram_gb": 64.0, "gpus": [{"vendor": "intel", "name": "Intel(R) Arc(TM) Pro B70 Graphics", "vram_gb": 32.0, "usable": True, "index": 0, "id": "intel:0"}], "engine_vendor": "intel", "cpu": {"avx2": True}}
+        import types
+        with mock.patch.object(intel_app, "sys", types.SimpleNamespace(platform="win32")):
+            rows = {r["family"]: r for r in s.model_table(hw)}
+        def offered(family):
+            return [x.get("offered", True) for x in rows[family]["sizes"]]
+        by_size = {x["model"]: x.get("offered", True) for fam in ("qwen", "coder") if fam in rows for x in rows[fam]["sizes"]}
+        for pack in ("IQ1_M", "IQ2_XS", "IQ3_S"):                                           # the gated packs are offered on a Windows Arc PC
+            if pack in by_size:
+                self.assertTrue(by_size[pack], pack)
+        for pack in ("Q2_0", "IQ3_XXS"):                                                    # the others are not (no Windows engine run for them)
+            if pack in by_size:
+                self.assertFalse(by_size[pack], pack)
+        self.assertTrue(any("Linux" in str(x.get("offered_note")) for x in rows["qwen"]["sizes"]))
+        if "inkling-2-mini" in rows:
+            self.assertTrue(all(offered("inkling-2-mini")))                                  # Inkling: the owner's own Windows B70 work, offered
+        if "ling-3.2-air" in rows:
+            self.assertTrue(all(offered("ling-3.2-air")))
+        with mock.patch.object(intel_app, "sys", types.SimpleNamespace(platform="linux")):   # Linux: everything as before
+            linux = {r["family"]: r for r in s.model_table(hw)}
+        self.assertTrue(all(x.get("offered", True) for x in linux["qwen"]["sizes"]))
+
+    def test_the_windows_adapters_give_the_arc_card_with_its_memory(self):
+        cards = intel_app.windows_arc_cards(B70_ADAPTERS)
+        self.assertEqual([(c["vendor"], c["name"], c["vram_gb"], c["index"]) for c in cards], [("intel", "Intel(R) Arc(TM) Pro B70 Graphics", 32.0, 0)])
+        self.assertEqual(intel_app.windows_arc_cards([]), [])
+
+    def test_the_hardware_report_of_a_windows_arc_pc_carries_the_card_and_the_ling_row_follows_it(self):
+        s = M.Strata(ROOT)
+        S = s.setup_module()
+        import types
+        with mock.patch.object(intel_app, "sys", types.SimpleNamespace(platform="win32")), mock.patch.object(M, "WIN", True), \
+                mock.patch.object(S, "gpus", lambda: []), mock.patch.object(S, "amd_gpus", lambda: []), \
+                mock.patch.object(M, "windows_video_controllers", lambda: []), mock.patch.object(M, "windows_desktop_adapters", lambda: []), \
+                mock.patch("strata_control.engine_component.windows_display_adapters", lambda: [dict(x) for x in B70_ADAPTERS]), \
+                mock.patch.object(intel_app, "engine_is_intel", lambda: True), \
+                mock.patch("strata_control.engine_component.status", lambda: {"usable": False}):
+            hw = s._hardware()
+        self.assertEqual([(g["vendor"], g["vram_gb"], g["id"]) for g in hw["gpus"]], [("intel", 32.0, "intel:0")])
+        self.assertEqual(hw["engine_vendor"], "intel")
+        row = s.ling32_fit_row("SQ-96", 32.0, s.engine_gpus(hw))
+        self.assertIsNotNone(row)
+        self.assertEqual(row["tier"], "C")                                     # a 32 GB card with 32 GB of RAM: the pool layout, tier C
+        self.assertGreater(row["placement"]["vram_gb"], 20.0)                  # the card's memory is in the plan (it was 0.15 GB with no card)
+        self.assertFalse([w for w in row["warnings"] if "no engine yet" in w])
+
+
 class Recommendation(unittest.TestCase):
-    def test_an_arc_is_a_sycl_pc_and_says_there_is_no_download(self):
+    def test_an_arc_is_a_sycl_pc_and_says_there_is_no_download_only_where_there_is_none(self):
         s = M.Strata(ROOT)
         rec = s.recommend({"ram_gb": 64.0, "gpus": [dict(A750)], "engine_vendor": "intel", "cpu": {"avx2": True}})
         self.assertEqual(rec["backend"], "sycl")
-        self.assertIn(intel_app.NO_DOWNLOAD, rec["notes"])
+        self.assertNotIn(intel_app.NO_DOWNLOAD, rec["notes"])                  # Linux: the Qwen sizes download (setup.py fetch_gguf_shards), so nothing says "can't download"
+        with mock.patch.object(intel_app, "can_download", lambda *a, **k: False):
+            rec = s.recommend({"ram_gb": 64.0, "gpus": [dict(A750)], "engine_vendor": "intel", "cpu": {"avx2": True}})
+        self.assertIn(intel_app.NO_DOWNLOAD, rec["notes"])                     # a model that does not (a pack not gated on a Windows Arc, a feed model): the block stays, with its words
         self.assertTrue(rec["setup_command"].endswith(" --backend sycl"))
 
     def test_nvidia_and_amd_recommendations_are_unchanged(self):
@@ -134,9 +211,11 @@ class InstallPlan(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             data = Path(t) / "Strata-data"
             data.mkdir()
-            with self.assertRaises(M.ToolError) as raised:
+            with mock.patch.object(intel_app, "can_download", lambda *a, **k: False), self.assertRaises(M.ToolError) as raised:     # not downloadable: the block, with its words
                 self.plan([A750], data_dir=str(data))
             self.assertEqual(str(raised.exception), intel_app.NO_DOWNLOAD)
+            plan, args = self.plan([A750], data_dir=str(data))                  # downloadable (Linux, every Qwen size): the install goes on and setup downloads
+            self.assertEqual(args[-2:], ["--backend", "sycl"])
             shards(data / "models" / "Q2_0")                                   # the files are where the Terminal looks (<data>/models/<tag>)
             plan, args = self.plan([A750], data_dir=str(data))
         self.assertEqual(args[-2:], ["--backend", "sycl"])
@@ -196,7 +275,8 @@ class SetupControlMode(unittest.TestCase):
                 mock.patch.object(setup, "prepare_pack_only", fake_pack), \
                 mock.patch.object(intel_app, "arc_cards", lambda root="": [dict(A750)]), \
                 mock.patch("strata_cli.launch.adopt.intel_driver", lambda: driver), \
-                mock.patch.object(intel_app, "supported_here", lambda platform=None: True):
+                mock.patch.object(intel_app, "supported_here", lambda platform=None: True), \
+                mock.patch.object(sys, "platform", "linux"):       # the Linux Arc route these tests describe (Windows runs only the packs QFN-B70 gated: route_here, adopt.py win_sycl)
             return setup.intel_control_setup(a)
 
     def test_the_pack_and_the_run_config_are_written_as_the_terminal_writes_them(self):
@@ -247,7 +327,8 @@ class SetupControlMode(unittest.TestCase):
         """CONTROL mode (the app, the Terminal's installer mode) prepares and adopts; a checkout keeps the from-source Intel setup."""
         for control, expect in ((True, "intel_control_setup"), (False, "sycl_setup")):
             with mock.patch.object(setup, "CONTROL", control), mock.patch.object(setup, "intel_control_setup", return_value=11) as ctl, \
-                    mock.patch.object(setup, "sycl_setup", return_value=22) as old, mock.patch.object(sys, "argv", ["setup.py", "--backend", "sycl", "--yes"]):
+                    mock.patch.object(setup, "sycl_setup", return_value=22) as old, mock.patch.object(sys, "argv", ["setup.py", "--backend", "sycl", "--yes"]), \
+                    mock.patch.dict(os.environ):             # setup.main() sets GGML_NO_BACKTRACE in this process (childenv.quiet_crash_env): the environment is put back, or the config snapshots that run later see it as already set
                 self.assertEqual(setup.main(), 11 if control else 22)
                 self.assertEqual((ctl.called, old.called), (control, not control), expect)
 

@@ -77,12 +77,31 @@ class ArcChoice(unittest.TestCase):
             best, _ = self.pick(hw)
             self.assertEqual(best.backend, want, vendors)
 
-    def test_windows_has_no_intel_package_and_says_why(self):
+    def test_nouveau_bound_nvidia_card_does_not_hide_an_intel_arc_beside_it(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            fake_drm(root, "0x10de", "0x8086")
+            (root / "card0" / "device" / "driver").write_text("")
+            (root / "card1" / "device" / "driver").write_text("")
+            mapping = {str(root / "card0" / "device" / "driver"): "/sys/bus/pci/drivers/nouveau",
+                       str(root / "card1" / "device" / "driver"): "/sys/bus/pci/drivers/xe"}
+            with mock.patch.object(ec.os.path, "realpath", side_effect=lambda p: mapping.get(str(p), str(p))):
+                self.assertEqual(ec._drm_vendor_backend(str(root)), "sycl")
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            fake_drm(root, "0x10de")
+            (root / "card0" / "device" / "driver").write_text("")
+            mapping = {str(root / "card0" / "device" / "driver"): "/sys/bus/pci/drivers/nouveau"}
+            with mock.patch.object(ec.os.path, "realpath", side_effect=lambda p: mapping.get(str(p), str(p))):
+                self.assertEqual(ec._drm_vendor_backend(str(root)), "cuda")
+
+    def test_windows_has_no_intel_package_in_this_feed_and_a_mac_is_not_a_sycl_platform(self):
         hw = self.detect("0x8086", platform=WIN)
         best, why = self.pick(hw)
-        self.assertIsNone(best)
-        self.assertTrue(any("sycl" in r and WIN in r for r in why), why)
-        self.assertEqual(ec.backend_supported("sycl", WIN)[0], False)
+        self.assertIsNone(best)                                                  # this fixture feed holds no Windows Intel package
+        self.assertTrue(why, why)
+        self.assertEqual(ec.backend_supported("sycl", WIN)[0], True)             # Windows is committed to since Ling on Intel ships (ling32_family.SYCL_ENGINE_SHIPPED)
+        self.assertEqual(ec.backend_supported("sycl", "macos-arm64")[0], False)
         self.assertEqual(ec.backend_supported("sycl", LINUX)[0], True)
 
     def test_the_package_is_not_offered_to_a_mac_or_to_a_forced_other_backend(self):
@@ -115,6 +134,8 @@ class Recipe(unittest.TestCase):
         for needed in ("collect_libs.py", "libur_adapter_level_zero", "libur_adapter_opencl", "patchelf --set-rpath",
                        "package_engine.py --verify", "binary_deps.py", "env -i", "--version", "--backend sycl", "intel-arc"):
             self.assertIn(needed, text)
+        self.assertLess(text.index("symbols_keep elf"), text.index("patchelf --set-rpath"),
+                        "#7663: symbols_keep (objcopy --strip-debug) must run before patchelf so .dynstr stays mapped in PT_LOAD")
         self.assertNotIn("\r", text, "a shell script with CRLF endings does not run on Linux")
 
     def test_a_sycl_package_needs_an_arch_tag_and_only_linux(self):
@@ -122,7 +143,17 @@ class Recipe(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 package_engine.build(Path(t), "sycl", "0.1.47", LINUX, Path(t) / "out")
         self.assertIn(LINUX, ec.BACKEND_MATRIX["sycl"])
-        self.assertNotIn(WIN, ec.BACKEND_MATRIX["sycl"])
+        self.assertIn(WIN, ec.BACKEND_MATRIX["sycl"])                       # the Ling Intel engine ships (ling32_family.SYCL_ENGINE_SHIPPED): Windows joins the sycl family
+
+    def test_the_ling_intel_switch_adds_windows_to_the_sycl_family_and_nothing_else(self):
+        from unittest import mock
+        from strata_control import ling32_family, targets
+        self.assertEqual(targets.sycl_platforms(False), ("linux-x86_64",))
+        self.assertEqual(targets.sycl_platforms(True), ("linux-x86_64", "windows-x86_64"))
+        self.assertEqual(targets.sycl_platforms(), ("linux-x86_64", "windows-x86_64"))        # the switch is on in the repository
+        with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", False):
+            self.assertEqual(targets.sycl_platforms(), ("linux-x86_64",))                      # one word flips the Windows combination
+        self.assertEqual(targets.BACKEND_MATRIX["sycl"], ("linux-x86_64", "windows-x86_64"))
 
 
 if __name__ == "__main__":

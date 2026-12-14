@@ -88,12 +88,13 @@ strata launch --show-key
 | --- | --- |
 | `--preset NAME` | Start a saved preset. Other flags change that start only; add `--save-preset` to keep them. |
 | `--family`, `--model` | The model family and size, for example `qwen`, `q2_0`. Any case. |
-| `--model-path PATH` | Use model files you already have: a folder of shards or one `.gguf`. |
+| `--model-path PATH` | Use model files you already have: a folder of shards, or one `.gguf` or `.strata` file. Your own fine-tunes, merges and other quantizations of a model Strata runs work too: they are used where they are, listed as a custom build next to the official one, and never copied. |
+| `--custom-label NAME` | The name of your custom build in the lists (default: the file name). It gets its own settings file; the official install of that model is not changed. `strata models remove ID` takes it out of the list and leaves your files. |
 | `--data-dir DIR`, `--move-data` | Where new downloads go. `--move-data` also moves the models you already have. |
 | `--context SIZE` | `32k`, `64k`, `128k`, `256k` or a number of tokens. |
 | `--kv FORMAT` | Conversation memory format: `int8`, `q4_0` (half the memory), `q4u32`, `k8v4`, `fp16`. Left out: `int8` above 8K of context, `fp16` up to 8K — and `q4u32` on RDNA4 with this tree's engine, where it was measured. |
 | `--vision off\|on\|gpu\|cpu` | Picture reading. Default: on when the model and the engine can. |
-| `--parallel N` | Requests answered at the same time, 1 to 8. Default: fit to your card; one at a time with DFlash2 (the Auto drafter where the engine has it). |
+| `--parallel N` | Requests answered at the same time, 1 to 64. Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere (a layer split over several cards can run more); Hy4-Flash answers one. Launch says in plain words when a family or a card cannot hold N (Inkling: when the slots do not fit the card at the chosen context, or leave less of the model in graphics memory). Default: fit to your card; one at a time with DFlash2 (the Auto drafter where the engine has it). |
 | `--mtp on\|off` | The draft layer. `off` saves about 1 GB of graphics memory and is slower. Default: on. |
 | `--drafting auto\|mtp\|dflash2\|off` | Which drafter guesses ahead. `dflash2` is for Qwen3.8-Flash-Next only and downloads its drafter once (0.34 GB for the models that have a tuned drafter, 0.52 GB on Intel Arc, else 1.2 GB). If it cannot run, MTP is used and the start says why. |
 | `--gpu LIST`, `--gpu-roles LIST` | Which cards to use, and a role per card. |
@@ -194,6 +195,8 @@ strata connect opencode --check --output json
 With `--output json` the object has the file and environment fields, `checks` (one entry per check with `name`, `ok`, `detail`,
 `seconds`) and `checked_server`. `ok` is true only when both checks passed. The exit code is 0 when both worked and 1 otherwise;
 then `error` says which check failed or that the server could not be reached.
+
+The OpenCode setup includes image input when the running Strata server reports it for the selected model.
 
 Each configuration was tested against a Strata server at 32K context. Known limits are printed in plain words, for example:
 Claude Code needs `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; OpenCode needs `limit.input`; Hermes refuses windows under 64K unless set up

@@ -135,6 +135,16 @@ const PROBE = () => {
  * The distinction matters because a probe that fails on things WCAG does not
  * require is a probe people learn to ignore — and then it catches nothing.
  */
+async function switchToDark(page) {
+  if ((await page.evaluate(() => document.documentElement.dataset.theme)) === 'dark') return;
+  const direct = await page.$('button[title="Dark mode"], button[title="Switch to dark mode"]');
+  if (direct) { await direct.click(); return; }
+  const more = await page.$('button.nav__more');
+  if (!more) return;
+  await more.click();
+  await page.click('button[role="menuitem"]:has-text("Dark mode")');
+}
+
 async function nonText(theme) {
   const page = await browser.newPage({ viewport: { width: 1512, height: 1110 } });
   const errors = [];
@@ -145,11 +155,8 @@ async function nonText(theme) {
     await page.goto(`${BASE}/#/${route}`, { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(1000);
     if (theme === 'dark') {
-      const t = await page.$('button[title="Switch to dark mode"]');
-      if (t) {
-        await t.click();
-        await page.waitForTimeout(350);
-      }
+      await switchToDark(page);
+      await page.waitForTimeout(350);
     }
     // Drive the keyboard so a real focus ring renders rather than a simulated one.
     await page.keyboard.press('Tab');
@@ -228,7 +235,7 @@ async function measure(theme, hoverSelector, view) {
   await page.goto(`${BASE}/#/chat`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1200);
   if (theme === 'dark') {
-    await page.click('button[title="Switch to dark mode"]');
+    await switchToDark(page);
     await page.waitForTimeout(500);
   }
   if (view === 'conversation') {
@@ -318,7 +325,7 @@ async function fillVsPage(theme) {
   await page.goto(`${BASE}/#/chat`, { waitUntil: 'domcontentloaded' });
   await page.waitForTimeout(1300);
   if (theme === 'dark') {
-    await page.click('button[title="Switch to dark mode"]');
+    await switchToDark(page);
     await page.waitForTimeout(500);
   }
   const out = await page.evaluate(() => {

@@ -17,16 +17,21 @@ macro(strata_cpu_kernels)
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
+add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/pack_bpe_codec.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
             src/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)
+  target_link_libraries(arch_defaults_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME arch_defaults_test COMMAND arch_defaults_test)
   add_executable(pcie_share_rule_test src/core/pcie_share_rule_test.cpp)
   target_include_directories(pcie_share_rule_test PRIVATE include)
   add_test(NAME pcie_share_rule_test COMMAND pcie_share_rule_test)
+  # STRATA_RDNA23: the RX 7900 XT and the RX 6700 XT only, by name; the PCI ID only without a model name (header only, no GPU)
+  add_executable(rdna23_match_test src/core/rdna23_match_test.cpp)
+  target_include_directories(rdna23_match_test PRIVATE include)
+  add_test(NAME rdna23_match_test COMMAND rdna23_match_test)
   add_executable(kpack_path_test src/core/kpack_path_test.cpp)   # #5060: the package's kpack archives for ROCM_KPACK_PATH
   target_include_directories(kpack_path_test PRIVATE include)
   add_test(NAME kpack_path_test COMMAND kpack_path_test)
@@ -42,15 +47,26 @@ if(STRATA_BUILD_TESTS)
   add_executable(gfx12_extra_test src/core/gfx12_extra_test.cpp src/core/arch_defaults.cpp)   # gfx12 extra defaults and their off switches
   target_include_directories(gfx12_extra_test PRIVATE include)
   add_test(NAME gfx12_extra_test COMMAND gfx12_extra_test)
-  add_executable(nv_defaults_test src/core/nv_defaults_test.cpp src/core/nv_defaults.cpp)   # the sm_121 (GB10) table and its two off switches
+  add_executable(gfx11_extra_test src/core/gfx11_extra_test.cpp src/core/arch_defaults.cpp)   # discrete RDNA3 (gfx1100/1101/1102) defaults and off switches
+  target_include_directories(gfx11_extra_test PRIVATE include)
+  add_test(NAME gfx11_extra_test COMMAND gfx11_extra_test)
+  add_executable(nv_defaults_test src/core/nv_defaults_test.cpp src/core/nv_defaults.cpp)   # the sm_121 (GB10) and sm_70 (Volta) tables and their off switches
   target_include_directories(nv_defaults_test PRIVATE include)
+  target_link_libraries(nv_defaults_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME nv_defaults_test COMMAND nv_defaults_test)
+  add_executable(device_hits_plan_test src/core/device_hits_plan_test.cpp)   # partial-VRAM device hit planning and tail-skip renorm
+  target_include_directories(device_hits_plan_test PRIVATE include)
+  add_test(NAME device_hits_plan_test COMMAND device_hits_plan_test)
   add_executable(adapt_fetch_default_test src/core/adapt_fetch_default_test.cpp src/core/nv_defaults.cpp)   # STRATA_ADAPT_FETCH=2 for a 12.x card of 16 GiB or less: the rule, the off switches, the user's value
   target_include_directories(adapt_fetch_default_test PRIVATE include)
+  target_link_libraries(adapt_fetch_default_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME adapt_fetch_default_test COMMAND adapt_fetch_default_test)
   add_executable(kva_test src/prefill/kva_test.cpp)   # KVA: the switch, the automatic tail, the reasons a read is turned away
   target_include_directories(kva_test PRIVATE include)
   add_test(NAME kva_test COMMAND kva_test)
+  add_executable(hipblaslt_tuning_test src/prefill/hipblaslt_tuning_test.cpp)   # #6574: gfx1103 cwsr_enable guard and tuning table parser
+  target_include_directories(hipblaslt_tuning_test PRIVATE include src/prefill)
+  add_test(NAME hipblaslt_tuning_test COMMAND hipblaslt_tuning_test)
   add_executable(adapt_async_default_test src/core/adapt_async_default_test.cpp)
   target_include_directories(adapt_async_default_test PRIVATE include)
   add_test(NAME adapt_async_default_test COMMAND adapt_async_default_test)
@@ -71,6 +87,9 @@ if(STRATA_BUILD_TESTS)
     target_link_options(draft_policy_test PRIVATE /STACK:8388608)
   endif()
   add_test(NAME draft_policy_test COMMAND draft_policy_test)
+  add_executable(ubtree_test src/spec/ubtree_test.cpp)
+  target_include_directories(ubtree_test PRIVATE include)
+  add_test(NAME ubtree_test COMMAND ubtree_test)
   add_executable(window_rule_test src/spec/window_rule_test.cpp)   # which rule picks the window / whose q judges it, by the active draft source
   target_include_directories(window_rule_test PRIVATE include)
   add_test(NAME window_rule_test COMMAND window_rule_test)
@@ -131,6 +150,39 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(tail_skip_default_test PRIVATE include)
   target_compile_features(tail_skip_default_test PRIVATE cxx_std_17)
   add_test(NAME tail_skip_default_test COMMAND tail_skip_default_test)
+  # Linux cgroup v1/v2 ancestor walk + reclaimable file cache + exact GiB bytes + Windows Job commit bounds (header-only, CPU)
+  add_executable(cgroup_mem_test tests/core/cgroup_mem_test.cpp)
+  target_include_directories(cgroup_mem_test PRIVATE include)
+  target_compile_features(cgroup_mem_test PRIVATE cxx_std_17)
+  add_test(NAME cgroup_mem_test COMMAND cgroup_mem_test)
+  # volta-forever sm_70 shim detection, LAZY module loading, and 512-thread CUDA Graph bounds (header-only, CPU)
+  add_executable(volta_forever_test tests/core/volta_forever_test.cpp)
+  target_include_directories(volta_forever_test PRIVATE include)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(volta_forever_test PRIVATE ${CMAKE_DL_LIBS})
+  endif()
+  target_compile_features(volta_forever_test PRIVATE cxx_std_17)
+  add_test(NAME volta_forever_test COMMAND volta_forever_test)
+  # Lossless NVFP4 hybrid layer eligibility and <stem>.input_scale W4A4 vs W4A8 dispatch guard (header-only, CPU)
+  add_executable(nvfp4_recipe_test tests/core/nvfp4_recipe_test.cpp)
+  target_include_directories(nvfp4_recipe_test PRIVATE include)
+  target_compile_features(nvfp4_recipe_test PRIVATE cxx_std_17)
+  add_test(NAME nvfp4_recipe_test COMMAND nvfp4_recipe_test)
+  # 4-row shared-activation VPDPBUSD dot kernels parity vs 1-row Arith::Avx2
+  add_executable(dot_x4_test tests/core/dot_x4_test.cpp)
+  target_link_libraries(dot_x4_test PRIVATE strata_quant)
+  target_compile_features(dot_x4_test PRIVATE cxx_std_17)
+  add_test(NAME dot_x4_test COMMAND dot_x4_test)
+  # speed of the same kernels, 4-row against four 1-row calls, per type (a measurement, not a test: #6552, STRATA_NO_DOT_X4)
+  add_executable(dot_x4_bench tests/core/dot_x4_bench.cpp)
+  target_link_libraries(dot_x4_bench PRIVATE strata_quant)
+  target_compile_features(dot_x4_bench PRIVATE cxx_std_17)
+  # 3-Tier NVMe streaming primitives: 2-priority chunked I/O scheduler, proj_ready[3], pe128 wave planner, lookahead v2
+  add_executable(ssd_stream_test tests/core/ssd_stream_test.cpp)
+  target_include_directories(ssd_stream_test PRIVATE include)
+  target_link_libraries(ssd_stream_test PRIVATE Threads::Threads)
+  target_compile_features(ssd_stream_test PRIVATE cxx_std_20)
+  add_test(NAME ssd_stream_test COMMAND ssd_stream_test)
   # the first-request VRAM note: said only when the free memory fell since the start-up line or is under 512 MiB (item 17, 0.1.63; header-only, CPU)
   add_executable(vram_request_notice_test tests/core/vram_request_notice_test.cpp)
   target_include_directories(vram_request_notice_test PRIVATE include)
@@ -175,6 +227,10 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(draft_cap_test src/core/draft_cap_test.cpp)
   target_include_directories(draft_cap_test PRIVATE include)
   add_test(NAME draft_cap_test COMMAND draft_cap_test)
+  # DFlash2 block-attention mode defaults and causal visibility (header-only, CPU)
+  add_executable(dflash2_attention_mode_test tests/core/dflash2_attention_mode_test.cpp)
+  target_include_directories(dflash2_attention_mode_test PRIVATE include)
+  add_test(NAME dflash2_attention_mode_test COMMAND dflash2_attention_mode_test)
   # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only, CPU)
   add_executable(bf16_bits_test src/kernels/bf16_bits_test.cpp)
   target_include_directories(bf16_bits_test PRIVATE include)
@@ -191,6 +247,11 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(bdone_drafts_test src/program/bdone_drafts_test.cpp)
   target_include_directories(bdone_drafts_test PRIVATE include)
   add_test(NAME bdone_drafts_test COMMAND bdone_drafts_test)
+  # which layer's tensor a DFlash2 tap row is taken from: --draft-tap output (the pinned packs) or block-input (the Qwen4 checkpoint), and a
+  # layer split's per-stage share and slot0 (header-only, CPU)
+  add_executable(tap_plan_test tests/core/tap_plan_test.cpp)
+  target_include_directories(tap_plan_test PRIVATE include)
+  add_test(NAME tap_plan_test COMMAND tap_plan_test)
 endif()
 
 if(STRATA_CPU_X86)
@@ -251,6 +312,82 @@ else()
   set(_strata_avxvnni STRATA_AVXVNNI=0)
 endif()
 set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
+# Qwen4-35B-A3B One-Engine Q4S CPU kernels & .strata container reader: linked into strata_kernels_cpu so both
+# ExpertPool (kNativeTypeQ4s = 150) and Q4sExpertSource (StrataFileReader) share one zstd + S_K + SIMD stack.
+# The q4_lite shape of the CUDA / HIP engines only (STRATA_HAVE_Q4S_BUILD, cmake/strata_geometry.cmake): every other
+# build's strata_kernels_cpu has the sources and libraries it had before.
+if(STRATA_HAVE_Q4S_BUILD)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
+  if(NOT TARGET strata_zstd_dec)
+    enable_language(C)
+    set(_strata_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec")
+    add_library(strata_zstd_dec STATIC
+      ${_strata_zstd_dir}/common/debug.c
+      ${_strata_zstd_dir}/common/entropy_common.c
+      ${_strata_zstd_dir}/common/error_private.c
+      ${_strata_zstd_dir}/common/fse_decompress.c
+      ${_strata_zstd_dir}/common/xxhash.c
+      ${_strata_zstd_dir}/common/zstd_common.c
+      ${_strata_zstd_dir}/decompress/huf_decompress.c
+      ${_strata_zstd_dir}/decompress/zstd_ddict.c
+      ${_strata_zstd_dir}/decompress/zstd_decompress.c
+      ${_strata_zstd_dir}/decompress/zstd_decompress_block.c
+    )
+    target_include_directories(strata_zstd_dec PUBLIC ${_strata_zstd_dir} ${_strata_zstd_dir}/common ${_strata_zstd_dir}/decompress)
+    target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+  endif()
+  target_link_libraries(strata_kernels_cpu PUBLIC strata_zstd_dec)
+else()
+  find_path(STRATA_ZSTD_INCLUDE_DIR zstd.h)
+  find_library(STRATA_ZSTD_LIBRARY NAMES zstd libzstd zstd_static)
+  if(STRATA_ZSTD_INCLUDE_DIR AND STRATA_ZSTD_LIBRARY)
+    target_include_directories(strata_kernels_cpu PRIVATE ${STRATA_ZSTD_INCLUDE_DIR})
+    target_link_libraries(strata_kernels_cpu PUBLIC ${STRATA_ZSTD_LIBRARY})
+  endif()
+endif()
+target_sources(strata_kernels_cpu PRIVATE
+  src/q4lite/q4_moe_cpu.cpp
+  src/q4lite/q4_moe_cpu_rdna23.cpp
+  src/q4lite/q4_file.cpp
+  src/artifact/strata_reader.cpp
+)
+# When STRATA_NATIVE_EXPERTS=ON and STRATA_OWN_CPU_QUANT=ON, strata_quant already provides strata::quant::sk::*.
+# Otherwise supply sk_codecs.cpp here so q4_file.cpp resolves dequant_sk_row without duplicate symbols.
+# Contraction off on every compiler (MSVC: /fp:precise; clang-cl / icx: /fp:precise alone allows it, so also -ffp-contract=off).
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+  set(_strata_q4s_fp "/fp:precise;/clang:-ffp-contract=off")
+elseif(MSVC)
+  set(_strata_q4s_fp "/fp:precise")
+else()
+  set(_strata_q4s_fp "-ffp-contract=off")
+endif()
+if(NOT (STRATA_NATIVE_EXPERTS AND STRATA_OWN_CPU_QUANT))
+  target_sources(strata_kernels_cpu PRIVATE src/quant/sk_codecs.cpp)
+  set_source_files_properties(src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
+endif()
+target_include_directories(strata_kernels_cpu PRIVATE src/q4lite)
+set_source_files_properties(src/q4lite/q4_moe_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
+if(STRATA_CPU_X86)
+  # Only q4_moe_cpu_rdna23_avx512.cpp gets AVX-512 flags (whitelisted in tools/check_isa_guard.py, no STL/COMDAT), on every compiler:
+  # the engine's Q4S rows (q4s_cpu.cpp) call its kernels behind their own CPU check.  q4lite's own STRATA_RDNA23 pool
+  # (q4_moe_cpu_rdna23.cpp) asks GCC / Clang's __builtin_cpu_supports for AVX-512, so only those compilers define
+  # Q4LITE_HAVE_RDNA23_AVX512 for it; on MSVC-style compilers it is compiled without its AVX-512 tier.
+  target_sources(strata_kernels_cpu PRIVATE src/q4lite/q4_moe_cpu_rdna23_avx512.cpp)
+  if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;${_strata_q4s_fp}")
+  elseif(MSVC)
+    # (cl.exe: that file spells restrict the GCC way)
+    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "/arch:AVX512;${_strata_q4s_fp}" COMPILE_DEFINITIONS "__restrict__=__restrict")
+  else()
+    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off"
+      COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+    set_property(SOURCE src/q4lite/q4_moe_cpu_rdna23.cpp src/q4lite/q4_moe_cpu.cpp APPEND PROPERTY
+      COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
+  endif()
+endif()
+endif()   # STRATA_HAVE_Q4S_BUILD
 find_package(Threads REQUIRED)
 target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
 endmacro()
@@ -260,9 +397,24 @@ macro(strata_cpu_native_experts)
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
+  if(STRATA_HAVE_Q4S_BUILD)
+    # the Q4S (.strata) expert rows (q4s_cpu.cpp: baseline ISA, the CPU check and the NEON / scalar tiers; q4s_avx2.cpp: AVX2 + FMA + F16C;
+    # the AVX-512 tier is q4lite's q4_moe_cpu_rdna23_avx512.cpp, above).  Contraction off on all of them: every multiply-add is the one
+    # written, so each tier is q4_moe_cpu.cpp's scalar expert bit for bit (q4s_layout_cpu_test).
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/q4s_cpu.cpp)
+    set_source_files_properties(src/kernels/cpu/q4s_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_strata_q4s_fp}")
+    if(STRATA_CPU_X86)
+      target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/q4s_avx2.cpp)
+      if(MSVC)
+        set_source_files_properties(src/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;${_strata_q4s_fp}")
+      else()
+        set_source_files_properties(src/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+      endif()
+    endif()
+  endif()
   if(STRATA_CPU_X86)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
-                                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
+                                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
                                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
   else()
@@ -275,7 +427,7 @@ macro(strata_cpu_native_experts)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
@@ -291,7 +443,7 @@ macro(strata_cpu_native_experts)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
@@ -474,7 +626,7 @@ if(STRATA_BUILD_TESTS)
 
   if(STRATA_NATIVE_EXPERTS)
     # APR port: a Hadamard-folded trellis expert (TQ2_T / TQK6 / TQK7) on the CPU path vs llama.cpp's graph for the
-    # same weights (synthetic; needs STRATA_GGML_DIR = a ggml with the trellis types, else it reports and fails)
+    # same weights (synthetic; needs STRATA_ORACLE_GGML_DIR = a ggml with the trellis types, else it reports and fails)
     add_executable(native_hadamard_test src/kernels/cpu/native_hadamard_test.cpp)
     target_link_libraries(native_hadamard_test PRIVATE strata_kernels_cpu strata_artifact)
     add_test(NAME native_hadamard_test COMMAND native_hadamard_test)
@@ -496,6 +648,17 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME tqp_cpu_test_fast COMMAND ${CMAKE_COMMAND} -E env STRATA_TQP_AVX2_FAST=1 $<TARGET_FILE:tqp_cpu_test>)
     add_test(NAME tqp_cpu_test_avx2_fast COMMAND ${CMAKE_COMMAND} -E env STRATA_TQP_AVX2_FAST=1 STRATA_FORCE_AVX2=1 $<TARGET_FILE:tqp_cpu_test>)
     set_tests_properties(tqp_cpu_test tqp_cpu_test_avx2 tqp_cpu_test_fast tqp_cpu_test_avx2_fast PROPERTIES TIMEOUT 120)
+  endif()
+  if(STRATA_NATIVE_EXPERTS AND STRATA_HAVE_Q4S_BUILD)
+    # Qwen4-35B-A3B One-Engine Q4S layout v6, Q4sBlobHeader + BlobPart assembly, and ExpertPool 0-ULP CPU parity across all 8 codes
+    add_executable(q4s_layout_cpu_test tests/core/q4s_layout_cpu_test.cpp)
+    target_include_directories(q4s_layout_cpu_test PRIVATE include src/q4lite)
+    target_link_libraries(q4s_layout_cpu_test PRIVATE strata_kernels_cpu)
+    add_test(NAME q4s_layout_cpu_test COMMAND q4s_layout_cpu_test)
+    add_test(NAME q4s_layout_cpu_test_avx2 COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_AVX2=1 $<TARGET_FILE:q4s_layout_cpu_test>)
+    add_test(NAME q4s_layout_cpu_test_scalar COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=sse $<TARGET_FILE:q4s_layout_cpu_test>)
+    add_test(NAME q4s_layout_cpu_test_dep0 COMMAND ${CMAKE_COMMAND} -E env STRATA_POOL_DEP=0 $<TARGET_FILE:q4s_layout_cpu_test>)
+    set_tests_properties(q4s_layout_cpu_test q4s_layout_cpu_test_avx2 q4s_layout_cpu_test_scalar q4s_layout_cpu_test_dep0 PROPERTIES TIMEOUT 180)
   endif()
 
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
@@ -596,6 +759,12 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
+  endif()
+  if(WIN32)
+    # #8132: DirectFile::open of a path in the ANSI code page (what main() gets from the command line) and of a UTF-8 path
+    add_executable(direct_file_ansi_path_win_test tests/platform/direct_file_ansi_path_win.cpp src/platform/direct_file.cpp)
+    target_include_directories(direct_file_ansi_path_win_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME direct_file_ansi_path_win_test COMMAND direct_file_ansi_path_win_test)
   endif()
   # --aux-cpus: the CPU-set derivation (pure) and the placement of live threads; header-only, no GPU
   add_executable(aux_cpus_test tests/platform/aux_cpus_test.cpp)

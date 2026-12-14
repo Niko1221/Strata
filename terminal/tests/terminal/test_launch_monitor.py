@@ -23,13 +23,29 @@ def flat(app) -> str:
 
 
 class Connect(unittest.TestCase):
-    def run_app(self, coro, info=None):
+    def run_app(self, coro, info=None, size=(120, 40)):
         async def go():
             app = LaunchMonitor(Source(metrics("idle")), None, info=info or dict(INFO), interval=30)
-            async with app.run_test(size=(120, 40)) as pilot:
+            async with app.run_test(size=size) as pilot:
                 await pilot.pause(0.5)
                 return await coro(app, pilot)
         return asyncio.run(go())
+
+    def test_opencode_uses_only_the_current_models_vision_sample(self):
+        app = LaunchMonitor(Source(metrics("idle")), None, info={**INFO, "model": ""})
+
+        def modalities(model):
+            config = json.loads(app._rendered()["files"][0]["text"])
+            return config["providers"]["strata"]["models"][model]["capabilities"]["input"]
+
+        self.assertEqual(modalities("strata"), ["text"])
+        app.latest = {"model": {"id": "vision-model", "vision": True}}
+        self.assertEqual(modalities("vision-model"), ["text", "image"])
+        app.latest = {"model": {"id": "new-model"}}
+        self.assertEqual(modalities("new-model"), ["text"])
+        app.info["model"] = "selected-model"
+        app.latest = {"model": {"id": "different-model", "vision": True}}
+        self.assertEqual(modalities("selected-model"), ["text"])
 
     def test_overview_first_and_connect_on_7(self):
         async def case(app, pilot):
@@ -45,12 +61,12 @@ class Connect(unittest.TestCase):
             self.assertIn("also reachable at http://192.168.1.5:8080/v1", t)
             self.assertIn("key sk-strata-", t)
             self.assertNotIn("abcdefghijklmnop", t)                      # masked until k
-            for name in ("OpenCode", "Codex CLI", "Claude Code", "oh-my-pi", "pi (pi.dev)", "Hermes Agent", "OpenClaw", "DeepSeek Harness"):
+            for name in ("OpenCode", "Codex CLI", "Claude Code", "Cline", "oh-my-pi", "pi (pi.dev)", "Hermes Agent", "OpenClaw", "DeepSeek Harness"):
                 self.assertIn(name, t)
             self.assertIn("Vendor tested", t)
             self.assertIn("This server", t)
             self.assertIn("Not checked", t)
-            self.assertIn("opencode 1.19.3", t)
+            self.assertIn("opencode 2.2.3", t)
             self.assertIn("OpenCode setup", t)
             self.assertIn("~/.config/opencode/opencode.json", t)
             await pilot.press("k")
@@ -72,10 +88,21 @@ class Connect(unittest.TestCase):
             self.assertNotIn("Connect an app", text_of(app))
         self.run_app(case)
 
+    def test_lan_address_remains_visible_in_the_compact_monitor(self):
+        async def case(app, pilot):
+            self.assertIn("LAN " + INFO["urls"][1], text_of(app))
+            await pilot.press("7")
+            await pilot.pause(0.2)
+            self.assertIn(INFO["urls"][1] + "/v1", text_of(app))
+            self.assertIn(INFO["url"] + "/v1", text_of(app))
+
+        with Home():
+            self.run_app(case, {**INFO, "lan_url": INFO["urls"][1]}, size=(60, 20))
+
     def test_choosing_an_app_shows_its_limits_in_words(self):
         async def case(app, pilot):
             await pilot.press("7")
-            for _ in range(5):
+            for _ in range(6):
                 await pilot.press("down")
             await pilot.pause(0.2)
             t = flat(app)
@@ -88,7 +115,7 @@ class Connect(unittest.TestCase):
             await pilot.press("down")
             await pilot.pause(0.2)
             self.assertIn("built into the Strata app", flat(app))
-            await pilot.press("up", "up", "up", "up", "up", "up", "up")
+            await pilot.press("up", "up", "up", "up", "up", "up", "up", "up")
             await pilot.pause(0.2)
             self.assertIn("OpenCode setup", flat(app))
         self.run_app(case)
@@ -124,7 +151,7 @@ class Connect(unittest.TestCase):
             self.run_app(case)
             data = json.loads(target.read_text())
             self.assertEqual(data["theme"], "dark")
-            self.assertIn("strata", data["provider"])
+            self.assertIn("strata", data["providers"])
             self.assertEqual(len(list(target.parent.glob("opencode.json.strata-bak-*"))), 1)
 
     def test_write_can_be_declined(self):

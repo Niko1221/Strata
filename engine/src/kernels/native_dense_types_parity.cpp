@@ -172,6 +172,9 @@ int main(int argc, char** argv) {
     const Case narrow[] = {{"Q5_0", GGML_TYPE_Q5_0, 640}, {"Q8_0", GGML_TYPE_Q8_0, 640}, {"IQ4_NL", GGML_TYPE_IQ4_NL, 640},
                            {"Q2_0", GGML_TYPE_Q2_0, 640}, {"Q6_K", GGML_TYPE_Q6_K, 2048}, {"Q5_K", GGML_TYPE_Q5_K, 2048}};
     for (const Case& c : narrow) run(c, 2560, false, s);
+    // ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs keep IQ4_XS and Q4_K attention / SSM projections at their width (n_in 2048)
+    const Case qwen4[] = {{"IQ4_XS", GGML_TYPE_IQ4_XS, 2048}, {"Q4_K", GGML_TYPE_Q4_K, 2048}};
+    for (const Case& c : qwen4) run(c, 2048, false, s);
     std::printf("native_dense_types_parity: %d failures\n", g_fail);
     return g_fail ? 1 : 0;
 }

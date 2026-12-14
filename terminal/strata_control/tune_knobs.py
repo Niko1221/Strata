@@ -47,8 +47,9 @@ def default_unsteady(ctx: "Context") -> bool:
 
 #: Flags that take no value (present = on, absent = off).
 BOOL_FLAGS = frozenset({"--kv-grow", "--trim-stage-weights", "--no-host-worker", "--no-pool", "--mmap-experts",
-                        "--resident-experts", "--prompt-cache-tail", "--vram-elastic", "--split-skip-if-fits",
-                        "--resident-cpu-experts", "--no-hit-poke", "--expert-cache-per-layer", "--batch-mtp"})
+                        "--resident-experts", "--prompt-cache-tail", "--prompt-cache-spread", "--vram-elastic",
+                        "--split-skip-if-fits", "--resident-cpu-experts", "--no-hit-poke",
+                        "--expert-cache-per-layer", "--batch-mtp"})
 
 
 
@@ -129,7 +130,7 @@ PER_REQUEST: tuple[dict[str, Any], ...] = (
      "label": "PCIe share", "answer": "placement"},
     {"key": "spec_min_p", "values": (0.7, 0.5), "backends": ("cuda", "hip", "sycl", "metal"),
      "label": "speculative confidence floor", "answer": "exact"},
-    {"key": "aux_cpus", "values": (1, 0), "backends": ("cuda", "hip"), "label": "spare CPU cores for helper threads",
+    {"key": "aux_cpus", "values": (1, 0), "backends": ("cuda", "hip", "sycl"), "label": "spare CPU cores for helper threads",
      "answer": "exact"},
 )
 

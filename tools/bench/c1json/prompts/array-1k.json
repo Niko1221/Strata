@@ -1,0 +1,59 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Reference names: Wenca Magaman, Gaca Tamason, Xiza Xicaer, Ilil Nawenman, Zail Beralini, Haza Laorez, Sonor Haalez, Bobe Sapaer, Tonel Sapaer, Tamer Pamaer, Fabo Pasonson, Naza Uljoez, Majo Tonhaini, Anyo Maeler, Tonva Papaini, Merda Wengaer, Cael Enpaini, Bola Berelini, Besa Sasaman, Wenil Anlaini, Berva Ratonman, Xika Vaxier, Berton Tadaer, Vaen Taorer, Caca Arwenman, Zaal Wenaler, Lajo Toncason, Merza Karaez, Nara Sonsonson, Elal Zalinson, Nava Kaelson, Sawen Yodason, Enil Daulez, Wenmer Enpaer, Bexi Kawenson, Gaga Boxiez, Enor Famerini, Linda Meryoman, Laka Sonwenman, Bojo Ulvaer, Saca Sonyoini, Cava Sonmaman, Naton Pasonez, Daxi Linberson, Wenka Elhaman, Berwen Ansaman, Vayo Ulsonson, Caton Ragaez, Caan Anximan, Enber Varaer, Taca Laraini, Paha Josaez, Gaen Merlaini, Ulbe Bepaman, Sabo Linenez, Mael Lapaini, Tonmer Kaarini, Elfa Yoanson, Arel Paxison, Enka Sonzaez, Naha Daxiez, Labo Berwenson, Alfa Taaler, Rael Cagaez, Dafa Faaner, Palin Andaer, Wenson Behaer, Merva Linmaez, Xiton Beanman, Kaul Gayoez, Ilyo Taalson, Elna Sasoner, Caton Elgaez, Vabo Linwenez, Beren Nafason, Gasa Navaman, Wenton Fataez, Jofa Tontaman, Enson Bekaman, Beor Jomaer, Ilan Rakaman, Tayo Bonaini, Taen Laenez, Enxi Beryoini, Tonmer Tonpason, Ulor Tahaez, Ulza Radaez, Naul Zagaman, Cara Haenson, Elpa Bertaman, Elza Uljoini, Alta Ulrason, Beor Sonarman, Gayo Wenximan, Haan Tonilini, Tonjo Ragaez, Dalin Orpaez, Anga Anarer, Elul Aranini, Hason Yosonez, Berjo Caberson, Tana Sonarini, Sonjo Alalman, Wenka Allinman, Haen Laelez, Tabe Betonini, Xilin Paenez, Linan Behaez, Linen Allinson, Taca Merfason, Wenmer Bewener, Haul Raalez, Dara Jolinman, Habo Sajoez, Maor Habeer, Wenca Gajoer, Kaan Joyoini, Cama Fadaman, Saha Gaelez, Laka Orlinez, Enla Kafaman, Rawen Lataer, Wenpa Alulez, Vaka Ortaini, Tonwen Dabeson, Talin Layoer, Ulda Bohaman, Orton Faarson, Yoxi Kaalini, Fasa Bernaer, Labe Tagaman, Anbe Pamerer, Wenma Yokaini, Rabo Laliner, Xiil Tasonini, Meror Kamaman, Boka Tonarini, Wenfa Arsoner, Paen Enraer, Vason Linulson, Wenor Hasonini, Yoan Boaner, Beryo Savason, Berton Pagaer, Faber Tonsason, Najo Dacaez, Tana Paelson, Taga Danaini\nReference cities: Oslo, Lyon, Porto, Graz, Turin, Kyoto, Austin, Denver, Quito, Lima, Hanoi, Cork, Tartu, Split, Plovdiv, Gdansk, Brno, Bergen, Malmo, Seville, Leeds, Ghent, Basel, Nantes, Cardiff, Perth, Tucson, Boise, Fresno, Tulsa\n\nGenerate a JSON array of 200 records for a demo user table. Each record has: id (1 to 200 in order), name, email, city, plan (one of free, pro, team, enterprise), active (true or false) and score (a number with one decimal, 0.0 to 10.0). Use the names and cities from the reference lists above where they are given. Output only the JSON array."
+  }
+ ],
+ "schema": {
+  "type": "array",
+  "items": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer"
+    },
+    "name": {
+     "type": "string"
+    },
+    "email": {
+     "type": "string"
+    },
+    "city": {
+     "type": "string"
+    },
+    "plan": {
+     "type": "string",
+     "enum": [
+      "free",
+      "pro",
+      "team",
+      "enterprise"
+     ]
+    },
+    "active": {
+     "type": "boolean"
+    },
+    "score": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "id",
+    "name",
+    "email",
+    "city",
+    "plan",
+    "active",
+    "score"
+   ]
+  }
+ },
+ "max_new": 2048,
+ "note": "200 records asked, cut by max_new",
+ "id": "array-1k",
+ "kind": "array",
+ "size": "1k",
+ "target_tokens": 1024,
+ "approx_prompt_tokens": 1036
+}
