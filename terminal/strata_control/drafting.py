@@ -203,7 +203,8 @@ def hardware_for(engine_backend: str | None, devices: Any = None) -> tuple[str |
     Without a known family (or for one whose cards are not named here): detect_hardware() unchanged.
     ``devices``: the NVIDIA cards the model runs on, as nvidia-smi numbers them (engine_component.cuda_devices_of_config).  With an older card
     beside the serving one (a Quadro P620 as GPU 0 for the display, the model on --gpu 1), the first card listed is not the one that drafts:
-    only the named cards' architectures are kept.  None, or numbers that are not cards of this computer: every card, as before."""
+    only the named cards' architectures are kept, each read with its own nvidia-smi index (engine_component.cuda_archs_of).  None, numbers that
+    are not cards of this computer, or a named card whose capability nvidia-smi does not give: every card, as before."""
     backend, archs = detect_hardware()
     want = str(engine_backend or "").strip().lower()
     prefix = _FAMILY_ARCH_PREFIX.get(want)
@@ -211,12 +212,12 @@ def hardware_for(engine_backend: str | None, devices: Any = None) -> tuple[str |
         if devices and not want and str(backend or "").lower() == "cuda":      # a run config without a "backend" key (the Terminal's own launches): the detected family
             from strata_control import engine_component
             cuda = [a for a in archs if str(a).lower().startswith("sm_")]
-            return backend, engine_component.narrow_archs(cuda, devices) + [a for a in archs if not str(a).lower().startswith("sm_")]
+            return backend, (engine_component.cuda_archs_of(devices) or cuda) + [a for a in archs if not str(a).lower().startswith("sm_")]
         return backend, archs
     own = [a for a in archs if str(a).lower().startswith(prefix)]
     if want == "cuda" and devices:
         from strata_control import engine_component
-        own = engine_component.narrow_archs(own, devices)
+        own = engine_component.cuda_archs_of(devices) or own
     return want, own
 
 

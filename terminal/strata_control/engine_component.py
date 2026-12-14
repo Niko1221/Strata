@@ -944,6 +944,24 @@ def narrow_archs(archs: list[str], devices) -> list[str]:
     return picked or list(archs)
 
 
+def cuda_archs_of(devices) -> list[str] | None:
+    """``sm_XX`` of the named NVIDIA cards (numbers as nvidia-smi gives them), read with each card's own index (#9718): cuda_archs_present() leaves out
+    a card whose capability nvidia-smi gives as ``[N/A]``, so a position in its list is not a card number once one row is missing.
+    None when it cannot say: nvidia-smi does not answer, none of the numbers is a card of this PC, or a named card's capability is not given
+    (the caller then keeps every card, as before; nothing is judged from a row that cannot be read)."""
+    table: dict[int, str | None] = {}
+    for line in _smi_query("index,compute_cap"):
+        index, _, cap = line.partition(",")
+        if not index.strip().isdigit():
+            continue
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        table[int(index.strip())] = f"sm_{match.group(1)}{match.group(2)}" if match else None
+    named = [i for i in (devices or []) if isinstance(i, int) and not isinstance(i, bool) and i in table]
+    if not named or any(table[i] is None for i in named):
+        return None
+    return [table[i] for i in named]
+
+
 def cuda_devices_of_config(cfg) -> list[int] | None:
     """The NVIDIA cards (numbers as nvidia-smi gives them) a run config runs its model on: its "gpu" (one card or a layer split), else its saved card roles (Main / Helper; Off cards left out).
     None when it names none: the engine then takes its own default card, which is not known here (#8520)."""
