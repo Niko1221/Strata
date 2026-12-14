@@ -585,6 +585,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(MSVC)
     # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
     target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
+    # generate.cpp is past the COFF section limit of a default object (C1128 "number of sections exceeded"): the big-object format
+    target_compile_options(strata PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
   endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})

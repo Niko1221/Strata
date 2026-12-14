@@ -18720,6 +18720,7 @@ int main(int argc, char** argv) {
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
         strata::spec::DraftPolicy policy_long(S);   // --spec-long-ctx: the long requests' policy (swapped in while a long request runs)
         bool policy_is_long = false;
+        bool long_seeded = false;   // STRATA_SPEC_LONG_POLICY=copy: the long policy was seeded
         struct DraftBandit { double tps[2] = {0, 0}; int n[2] = {0, 0}; int64_t reqs = 0; };   // [1] = DFlash2, [0] = MTP: decode tok/s of finished requests (--draft-rule learn)
         std::unordered_map<uint64_t, DraftBandit> bandit;
         static const bool draft_log = std::getenv("STRATA_DRAFT_LOG") != nullptr;   // one stderr line per request: drafter, tokens, rounds, ms, upkeep ms
@@ -22688,8 +22689,8 @@ int main(int argc, char** argv) {
                 S_mtp = want_long ? 2 : S_mtp_uncapped;
                 // STRATA_SPEC_LONG_POLICY: own (default) = a policy of their own from the first long request; copy = the shared policy's
                 // state at the first long request, then their own; shared = one policy for both (an A/B switch while the default is measured)
-                static const std::string long_pol = std::getenv("STRATA_SPEC_LONG_POLICY") ? std::getenv("STRATA_SPEC_LONG_POLICY") : "own";
-                static bool long_seeded = false;
+                const char* lpv = std::getenv("STRATA_SPEC_LONG_POLICY");   // (no function-local static: generate.cpp is at MSVC's section limit, C1128)
+                const std::string long_pol = lpv != nullptr ? lpv : "own";
                 if (want_long != policy_is_long && long_pol != "shared") {
                     if (want_long && !long_seeded && long_pol == "copy") policy_long = policy;
                     long_seeded = true;
