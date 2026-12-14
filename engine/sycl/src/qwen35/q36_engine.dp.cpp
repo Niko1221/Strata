@@ -1652,6 +1652,11 @@ struct Engine {
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
     float *mtp_seeds = nullptr;   // the priming pass' seeds ([prev h, hmain rows 0 .. T-2])
+    // --serve --split: a checkpoint of the GDN recurrent state (conv + S) at the start of the previous answer.  The
+    // client re-renders the assistant turn (its reasoning is not what the engine generated), so the tokens past that
+    // point differ; the recurrence cannot step back, so without this every turn would read the whole prompt again.
+    std::vector<float*> ck_conv[2], ck_S[2];
+    int64_t ck_pos[2] = {-1, -1};
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
     // graphs: [0] the decode step, [T] a verify window of T rows, mtp1 the MTP draft step
     // (the graphs hold the current session's state pointers as kernel arguments: one set per session)
@@ -4445,6 +4450,42 @@ work-group size if needed.
         forward_mtp(T, p0, mtp_seeds, false, false);
         st->memcpy(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4).wait_and_throw();
     }
+    /// The GDN recurrent state (conv history + S) of every layer, kept for restore_checkpoint.
+    void alloc_checkpoint() {
+        const auto& g = m->g;
+        const size_t C = (size_t) g.ssm_conv_channels;
+        for (int s_ = 0; s_ < 2; ++s_)
+            for (const Layer& L : m->layers) {
+                if (L.attn) { ck_conv[s_].push_back(nullptr); ck_S[s_].push_back(nullptr); continue; }
+                ck_conv[s_].push_back(dalloc(C * (g.ssm_d_conv - 1)));
+                ck_S[s_].push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
+            }
+    }
+    /// Take checkpoint `s` at position `at` (0: before the last answer's role token, 1: the prompt's end).
+    void save_checkpoint(int s_, int64_t at) {
+        const auto& g = m->g;
+        const size_t C = (size_t) g.ssm_conv_channels;
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            if (!ck_conv[s_][l]) continue;
+            st->memcpy(ck_conv[s_][l], conv[l], C * (g.ssm_d_conv - 1) * 4);
+            st->memcpy(ck_S[s_][l], S[l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4);
+        }
+        st->wait_and_throw();
+        ck_pos[s_] = at;
+    }
+    /// Put the recurrence back at checkpoint `s` (the K / V cells before it still hold the same tokens).
+    void restore_checkpoint(int s_) {
+        const auto& g = m->g;
+        const size_t C = (size_t) g.ssm_conv_channels;
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            if (!ck_conv[s_][l]) continue;
+            st->memcpy(conv[l], ck_conv[s_][l], C * (g.ssm_d_conv - 1) * 4);
+            st->memcpy(S[l], ck_S[s_][l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4);
+        }
+        st->wait_and_throw();
+        pos = ck_pos[s_];
+        sess[(size_t) cur].pos = ck_pos[s_];
+    }
 
     /// After a verify window of T rows: the GDN state takes the first n_keep rows (conv history and recurrence run
     /// again over the rows' kept inputs).
@@ -7228,6 +7269,268 @@ int serve(Engine& E) {
     return sv.run();
 }
 
+/// --serve --split K: the engine protocol of serve/server.py over the layer-split pipeline.  One sequence (the
+/// service's FIFO), no pictures and no MTP: the first half embeds the prompt / next token and hands its raw residual
+/// over, the second half runs its layers, the head and the sampler.  A request that extends the last one reads only its
+/// tail - both halves keep their caches (the recurrent state cannot step back, so a diverging prompt reads from 0).
+int serve_split(Engine& E0, Engine& E1, int ckpt_token) {
+    if (E0.ctx != E1.ctx) { std::fprintf(stderr, "strata-q36: --serve --split needs one context on both halves\n"); return 2; }
+    const auto& g = E1.m->g;
+    const int N = (int) g.n_embd, ctx = (int) E1.ctx;
+    const int C = (int) std::min<int64_t>(E0.tmax, E1.tmax);
+    std::vector<float> hidden((size_t) C * N), h1((size_t) N), lg;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> lines;
+    bool eof = false;
+    std::atomic<bool> stop{false};
+    std::thread reader([&] {
+        std::string l;
+        while (std::getline(std::cin, l)) {
+            if (!l.empty() && l.back() == '\r') l.pop_back();
+            if (l == "STOP") { stop.store(true); continue; }
+            std::lock_guard<std::mutex> lk(mu);
+            lines.push_back(l);
+            cv.notify_one();
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        eof = true;
+        cv.notify_one();
+    });
+    std::printf("READY %d stop\n", ctx);
+    std::fflush(stdout);
+    std::vector<int32_t> live;   // the tokens both halves hold (the prompt and what this engine generated)
+    std::vector<int32_t> ck_src;    // the prompt the checkpoints were taken on
+    int64_t ck_at[2] = {-1, -1};    // 0: before the last answer's role token, 1: the prompt's end
+    for (;;) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            if (lines.empty() && !eof) cv.wait(lk, [&] { return eof || !lines.empty(); });
+            if (!lines.empty()) { line = std::move(lines.front()); lines.pop_front(); }
+            else if (eof) break;
+            else continue;
+        }
+        if (line.empty()) continue;
+        if (line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+            std::fflush(stdout);
+            continue;
+        }
+        char* p = const_cast<char*>(line.c_str()) + 4;
+        const long long max_new = std::strtoll(p, &p, 10);
+        Sampling smp;
+        for (;;) {
+            while (*p == ' ') ++p;
+            const char* st0 = p;
+            while (*p && *p != ' ') ++p;
+            const std::string tk(st0, (size_t) (p - st0));
+            const size_t eq = tk.find('=');
+            if (tk.empty() || eq == std::string::npos) { p = const_cast<char*>(st0); break; }
+            const std::string key = tk.substr(0, eq);
+            const char* v = tk.c_str() + eq + 1;
+            if (key == "temperature") smp.temperature = std::strtof(v, nullptr);
+            else if (key == "top_p") smp.top_p = std::strtof(v, nullptr);
+            else if (key == "top_k") smp.top_k = std::atoi(v);
+            else if (key == "min_p") smp.min_p = std::strtof(v, nullptr);
+            else if (key == "penalty_last_n") smp.last_n = std::atoi(v);
+            else if (key == "penalty_repeat") smp.repeat = std::strtof(v, nullptr);
+            else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
+            else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
+            else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+        }
+        const std::vector<int32_t> ids = parse_ids(p);
+        if (max_new < 1 || ids.empty()) { std::printf("ERR bad request: max_new or the ids\n"); std::fflush(stdout); continue; }
+        if ((int64_t) ids.size() + max_new > ctx) {
+            std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%d)\n", ids.size(), max_new, ctx);
+            std::fflush(stdout);
+            continue;
+        }
+        bool bad = false;
+        for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) g.n_vocab;
+        if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); continue; }
+        stop.store(false);
+        size_t reuse = 0;
+        // The furthest checkpoint the prompt still shares: put the recurrence back there and read from it.  The client's
+        // re-rendered assistant turn differs from what the engine generated, so only the point before the answer's role
+        // token (and the prompt's end) are safe - the recurrence cannot step back.
+        int rslot = -1;
+        for (int s_ = 1; s_ >= 0 && rslot < 0; --s_)
+            if (ck_at[s_] > 0 && (size_t) ck_at[s_] <= ids.size() && (size_t) ck_at[s_] <= ck_src.size() &&
+                std::equal(ck_src.begin(), ck_src.begin() + (long) ck_at[s_], ids.begin()))
+                rslot = s_;
+        if (rslot >= 0) {
+            dpct::select_device(0);
+            E0.restore_checkpoint(rslot);
+            dpct::select_device(1);
+            E1.restore_checkpoint(rslot);
+            reuse = (size_t) ck_at[rslot];
+            live.assign(ids.begin(), ids.begin() + (long) reuse);
+        } else {
+            while (reuse < live.size() && reuse < ids.size() && live[reuse] == ids[reuse]) ++reuse;
+            if (reuse < live.size()) reuse = 0;   // it diverges: the recurrent state cannot step back, read from the start
+            if (reuse == 0) {
+                dpct::select_device(0);
+                E0.select(0);
+                E0.reset();
+                dpct::select_device(1);
+                E1.select(0);
+                E1.reset();
+                live.clear();
+                ck_at[0] = ck_at[1] = -1;
+            }
+        }
+        const int64_t fresh = (int64_t) ids.size() - (int64_t) reuse;
+        if (std::getenv("STRATA_Q36_SERVE_DEBUG") != nullptr) {
+            std::fprintf(stderr, "q36 split serve: %zu ids, reuse %zu, first", ids.size(), reuse);
+            for (size_t i = 0; i < ids.size() && i < 10; ++i) std::fprintf(stderr, " %d", ids[i]);
+            std::fprintf(stderr, "\n");
+        }
+        const auto t0 = Clock::now();
+        // The last role token of the prompt: the answer starts right after it, and the next request's rendering of the
+        // assistant turn differs from what this engine generated (a checkpoint before it is what lets a conversation
+        // continue without reading its whole history again).
+        const int64_t j = ckpt_token >= 0 ? [&] {
+            for (size_t i = ids.size(); i-- > 0;)
+                if (ids[i] == ckpt_token) return (int64_t) i;
+            return (int64_t) -1;
+        }() : (int64_t) -1;
+        bool ck0 = false;
+        if (j > 0 && j == (int64_t) reuse) {
+            dpct::select_device(0);
+            E0.save_checkpoint(0, j);
+            dpct::select_device(1);
+            E1.save_checkpoint(0, j);
+            ck0 = true;
+        }
+        bool cancelled = false;
+        for (size_t off = reuse; off < ids.size();) {
+            size_t n = std::min<size_t>((size_t) C, ids.size() - off);
+            if (!ck0 && j > (int64_t) off && (size_t) j < off + n) n = (size_t) j - off;   // stop exactly at it
+            const int heads = off + n >= ids.size() ? 1 : 0;
+            dpct::select_device(0);
+            E0.forward_pipe_first_raw((int) n, (int64_t) off, ids.data() + off, hidden.data());
+            dpct::select_device(1);
+            E1.forward_pipe_last_raw((int) n, (int64_t) off, hidden.data(), heads);
+            off += n;
+            const double done = (double) (off - reuse);
+            std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
+                        done / std::max(1e-9, ms_since(t0) / 1000.0));
+            std::fflush(stdout);
+            if (!ck0 && j > 0 && (int64_t) off == j) {
+                dpct::select_device(0);
+                E0.save_checkpoint(0, j);
+                dpct::select_device(1);
+                E1.save_checkpoint(0, j);
+                ck0 = true;
+            }
+            if (stop.load() && off < ids.size()) { cancelled = true; break; }
+        }
+        const double prompt_ms = ms_since(t0);
+        if (cancelled) {
+            dpct::select_device(0);
+            E0.reset();
+            dpct::select_device(1);
+            E1.reset();
+            live.clear();
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) fresh);
+            std::fflush(stdout);
+            continue;
+        }
+        live.insert(live.end(), ids.begin() + (long) reuse, ids.end());
+        dpct::select_device(0);
+        E0.save_checkpoint(1, (int64_t) ids.size());
+        dpct::select_device(1);
+        E1.save_checkpoint(1, (int64_t) ids.size());
+        ck_src.assign(ids.begin(), ids.end());
+        ck_at[0] = ck0 ? j : -1;
+        ck_at[1] = (int64_t) ids.size();
+        std::mt19937_64 rng(smp.seed);
+        std::vector<int32_t> hist = ids;
+        const auto d0 = Clock::now();
+        long long produced = 0;
+        const char* finish = "length";
+        int32_t x = 0;
+        if (smp.needs_logits()) {
+            dpct::select_device(1);
+            E1.host_logits(lg);
+            x = (int32_t) sample(lg, smp, hist, rng);
+        } else {
+            dpct::select_device(1);
+            x = (int32_t) E1.greedy();
+        }
+        int64_t cell = (int64_t) ids.size();   // the cell of x (the token the head just predicted)
+        for (;;) {
+            std::printf("T %d\n", x);
+            std::fflush(stdout);
+            ++produced;
+            hist.push_back(x);
+            if (is_eos(x)) { finish = "stop"; break; }
+            if (produced >= max_new) { finish = "length"; break; }
+            if (stop.load()) { finish = "cancel"; break; }
+            if (cell + 1 > ctx) { finish = "length"; break; }
+            dpct::select_device(0);
+            E0.forward_pipe_first_raw(1, cell, &x, h1.data());
+            dpct::select_device(1);
+            E1.forward_pipe_last_raw(1, cell, h1.data(), 1);
+            ++cell;
+            live.push_back(x);   // the cell holds x now: a request that continues this conversation reuses it
+            if (smp.needs_logits()) {
+                E1.host_logits(lg);
+                x = (int32_t) sample(lg, smp, hist, rng);
+            } else {
+                x = (int32_t) E1.greedy();
+            }
+        }
+        const double dec_ms = ms_since(d0);
+        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms, dec_ms,
+                    finish, reuse, (long long) fresh);
+        std::fflush(stdout);
+        std::fprintf(stderr, "strata-q36 split serve: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
+                     "%lld generated in %.0f ms (%.1f tok/s), %s\n",
+                     ids.size(), reuse, (long long) fresh, prompt_ms,
+                     prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced, dec_ms,
+                     dec_ms > 0 ? 1000.0 * (double) produced / dec_ms : 0.0, finish);
+    }
+    reader.detach();
+    return 0;
+}
+
+/// --serve --split: load both halves once and serve on them (the bench's loading, without tokens).
+int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int ckpt_token) {
+    std::string err;
+    dpct::select_device(0);
+    Model m0;
+    if (!load(path, m0, err, false, 0, split)) {
+        std::fprintf(stderr, "strata-q36: first half: %s\n", err.c_str());
+        return 1;
+    }
+    Engine E0;
+    const int C = chunk > 0 ? std::min(chunk, 4096) : 4096;
+    E0.init(m0, ctx, C, 1, false);
+    E0.alloc_checkpoint();   // before place_experts: the expert budget must see it
+    if (!place_experts(m0, E0, -1.0, 8, 128, 0, err)) {
+        std::fprintf(stderr, "strata-q36: first half: %s\n", err.c_str());
+        return 1;
+    }
+    dpct::select_device(1);
+    Model m1;
+    if (!load(path, m1, err, false, split, m0.g.n_layers)) {
+        std::fprintf(stderr, "strata-q36: second half: %s\n", err.c_str());
+        return 1;
+    }
+    Engine E1;
+    E1.init(m1, ctx, C, 1, false);
+    E1.alloc_checkpoint();
+    if (!place_experts(m1, E1, -1.0, 8, 128, 0, err)) {
+        std::fprintf(stderr, "strata-q36: second half: %s\n", err.c_str());
+        return 1;
+    }
+    E0.warmup();
+    E1.warmup();
+    return serve_split(E0, E1, ckpt_token);
+}
+
 /// True layer split (prototype): layer 0 .. split-1 on device 0, split .. n-1 on device 1.  The first half embeds
 /// the prompt/next token, runs its layers and hands the normed hidden state to the second half; the second half
 /// runs its layers and the head.  One process, two Models/Engines, one queue per device.
@@ -7428,7 +7731,7 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     int peer_device = -1, peer_slots = 0, peer_reserve = 600;
-    int split_at = 0;
+    int split_at = 0, ckpt_token = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -7472,6 +7775,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--peer-slots") peer_slots = std::atoi(next().c_str());     // 0: as many as fit
         else if (a == "--peer-reserve-mib") peer_reserve = std::atoi(next().c_str());
         else if (a == "--split") split_at = std::atoi(next().c_str());   // true layer split: first half / second half
+        else if (a == "--ckpt-token") ckpt_token = std::atoi(next().c_str());   // --serve --split: checkpoint before the last of these tokens
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
@@ -7516,6 +7820,8 @@ int strata::qwen35::run(int argc, char** argv) {
 #endif
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
+    if (split_at > 0 && serve_mode)
+        return serve_pipeline(model, split_at, ctx, chunk ? chunk : 512, ckpt_token);
     if (split_at > 0)
         return pipeline_bench(model, split_at, ctx, chunk ? chunk : 512, tokens, n_gen, mtp_d);
     Model m;
