@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 #if defined(__linux__)
@@ -36,8 +37,8 @@ void gpu(const std::string& proc, const char* id, const char* text) {
 
 int main() {
 #if defined(__linux__)
-    char tmpl[] = "/tmp/gpu_pause_test_XXXXXX";
-    const char* root = mkdtemp(tmpl);
+    std::string tmpl = (std::filesystem::temp_directory_path() / "gpu_pause_test_XXXXXX").string();
+    const char* root = mkdtemp(tmpl.data());
     CHECK(root != nullptr);
     if (root == nullptr) return 1;
     const std::string r = root;

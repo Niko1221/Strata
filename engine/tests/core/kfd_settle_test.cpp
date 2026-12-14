@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <filesystem>
 #include <string>
 
 #if defined(__linux__)
@@ -118,8 +119,8 @@ int main() {
 #if defined(__linux__)
     // the folder reader: sum over stats_*, missing, unreadable
     {
-        char tmpl[] = "/tmp/kfd_settle_test_XXXXXX";
-        const char* dir = mkdtemp(tmpl);
+        std::string tmpl = (std::filesystem::temp_directory_path() / "kfd_settle_test_XXXXXX").string();
+        const char* dir = mkdtemp(tmpl.data());
         CHECK(dir != nullptr);
         if (dir != nullptr) {
             const std::string d = dir;
