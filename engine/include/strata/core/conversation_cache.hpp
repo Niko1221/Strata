@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/conversation_provenance.hpp"
 
 #include <algorithm>
 #include <array>
@@ -110,9 +111,10 @@ struct ConversationKvReuse {
     // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse).
     uint64_t loop_key = 0;
 #endif
+    StoreProvenance store;   // v2 restore -> reuse -> append proof (empty for v1)
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
-                   ids.capacity() * sizeof(int32_t);
+                   ids.capacity() * sizeof(int32_t) + store.chain.capacity() * sizeof(ChainPoint);
         for (const auto& layer : kv) n += layer.bytes();
         for (const auto& s : stages) n += s.bytes();
         return n;
@@ -231,6 +233,10 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    // Runtime-only v2 provenance; a v1 session writer/reader ignores it.  store_trusted is the park
+    // authority bit: false marks a replay below the store head (attach for skip, never append/base).
+    StoreProvenance store;
+    bool store_trusted = false;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -240,7 +246,7 @@ struct SavedConversation {
 
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
-                   kv.capacity() * sizeof(ConversationKv);
+                   kv.capacity() * sizeof(ConversationKv) + store.chain.capacity() * sizeof(ChainPoint);
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
@@ -268,10 +274,13 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
 
 template<class Token>
 int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
-                            const std::vector<ConversationImageKey>& images) {
+                            const std::vector<ConversationImageKey>& images, bool allow_equal = false) {
     const size_t n = c.ids.size();
-    // The last prompt token always starts the next verify window.
-    if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
+    // The last prompt token always starts the next verify window.  A park-gain query may count an equal
+    // prefix (it only decides whether the old copy still covers the outgoing live state); restore keeps the
+    // strict rule.
+    if (n == 0 || (allow_equal ? n > prompt.size() : n >= prompt.size()) ||
+        !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
     size_t j = 0;
     for (const auto& image : images) {
         if (image.start >= (int64_t) n) continue;
@@ -309,6 +318,14 @@ public:
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
         : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
+    /// The RAM budget for parked images (bytes; 0 when the cache is off).
+    size_t budget() const { return budget_; }
+    /// Whether an image of `incoming` bytes fits the budget at all, ignoring the parked entries (make_room() may
+    /// evict them).  False when the cache is off or the image alone is larger than the budget: a caller with an
+    /// SSD tier can capture and spill such an image instead of skipping the park.
+    bool budget_fits(size_t incoming, size_t held = 0) const {
+        return enabled() && held <= budget_ && incoming <= budget_ - held;
+    }
     /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth one of `slots`.  Every
     /// parked conversation costs a whole slot whatever its length, so a client that interleaves short side requests
     /// with one long conversation spends the cache on the side requests and evicts the long one (oldest first) -
@@ -359,6 +376,7 @@ public:
     }
     void limit_reuse(int64_t first_dirty) {
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
+        reuse_.store.first_dirty = std::min<uint64_t>(reuse_.store.first_dirty, (uint64_t) std::max<int64_t>(first_dirty, 0));
         for (auto& s : reuse_.stages) s.unchanged_tokens = std::min(s.unchanged_tokens, first_dirty);
         if (reuse_.unchanged_tokens <= 0) reuse_ = {};
     }
@@ -499,7 +517,7 @@ public:
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
-        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        if (!budget_fits(incoming, held)) return false;
         auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
@@ -697,8 +715,11 @@ public:
             bool holds = deepest && !deepest->ids.empty() && deepest->ids == ids && deepest->imgs == images;
             for (const auto& k : checkpoints)
                 if (deepest && !deepest->ids.empty() && !holds && k.ids == deepest->ids && k.imgs == deepest->imgs) holds = true;
+            // `holds` and `live_extended_by` are independent: an entry can expose a held checkpoint and still
+            // have a longer live prefix.  Reporting only the checkpoint depth would make park-gain park when the
+            // live copy already covers the outgoing state.
             if (holds) longest = std::max(longest, deepest->ids.size());
-            else if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
+            if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());
         }
         return longest;
     }
