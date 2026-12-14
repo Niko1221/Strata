@@ -9,6 +9,8 @@
 //   * Distinct GDN and QSA recurrent/KV state slots per pass p = 1..T-1 while sharing 100% of base weights & RAM experts.
 #pragma once
 
+#include "strata/math/qwen38_loop_rh.hpp"
+
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -294,5 +296,11 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 /// Reads `omega_per_tok[t]` from device memory; tokens with `omega == 0.0f` leave `R_out` bit-identical to `m_cur`.
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
                             int n_tok, void* stream);
+
+
+/// Get/set active CUDA kernel schedule genome (also initialized from STRATA_LOOP_CUDA_CFG).
+/// Fork feature: the float4 / shared-memory kernels' schedule (strata/math/qwen38_loop_rh.hpp).
+const strata::math::LoopCudaKernelConfig& loop_adapter_cuda_config();
+void loop_adapter_set_cuda_config(const strata::math::LoopCudaKernelConfig& cfg);
 
 }  // namespace strata::kernels

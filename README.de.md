@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.0
+﻿# Hakua / Strata 0.12.1
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -19,4 +19,4 @@ Der Windows-orientierte Strata-Fork für lokale Chats, Dateianalyse und Agentena
 
 Laufende Anfragen abschließen, Strata über den Infobereich beenden und die SHA-256-Prüfsumme vergleichen.
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.0) - [English](README.md) - [日本語](README.ja.md) - [Installationsanleitung](docs/HAKUA_INSTALL.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.1) - [English](README.md) - [日本語](README.ja.md) - [Installationsanleitung](docs/HAKUA_INSTALL.md)

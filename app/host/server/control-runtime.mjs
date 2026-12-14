@@ -340,7 +340,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) return result.json;
       throw failure(result, 'The installed engines could not be read.');
     },
-    /** Switch to an installed engine (`strata components use`): nothing is downloaded. `root` is kept for older callers. */
+    /** Switch to an installed engine (`strata components use`): nothing is downloaded. `root` is only for a DeepSeek engine that lives in more than one place. */
     async useEngine({ family, folder }) {
       const result = await call(['components', 'use', folder, '--family', family, '--output', 'json'], { timeoutMs: 600_000 });
       if (result.json?.ok) return result.json;
@@ -352,13 +352,17 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) return result.json;
       throw failure(result, 'The engine could not be deleted.');
     },
-    async engine({ backend = null } = {}) {
-      const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : [])], { timeoutMs: 30_000 });
+    async engine({ backend = null, nativeRunner = null } = {}) {
+      const result = await call(['components', 'engine', '--output', 'json', ...(backend ? ['--backend', backend] : []), ...(nativeRunner ? ['--native-runner', nativeRunner] : [])], { timeoutMs: nativeRunner ? 120_000 : 30_000 });
       if (result.json) return result.json;                  // exit 5 still carries the report and the notice
       throw failure(result, 'The engine check failed.');
     },
     async installedModels({ installDir = null } = {}) {
-      const result = await call(['models', 'list', '--installed', ...(installDir ? ['--install-dir', installDir] : []), '--output', 'json'], { timeoutMs: 60_000 });
+      // On hosts with many installed engines or slow disks, Control's model
+      // directory scan can exceed a minute. A stale "no models" from a timeout
+      // hides installed native models from the chat picker, so let the scan
+      // finish rather than reporting an empty list.
+      const result = await call(['models', 'list', '--installed', ...(installDir ? ['--install-dir', installDir] : []), '--output', 'json'], { timeoutMs: 180_000 });
       if (result.code !== 0 || !result.json) throw failure(result, 'The installed models could not be read.');
       return result.json;
     },
@@ -408,6 +412,11 @@ export function createControl({ control = findControl(), env = process.env, run 
       const result = await call(['downloads', 'clear', '--output', 'json'], { timeoutMs: 30_000 });
       if (result.json?.ok) return result.json;
       throw failure(result, 'The list could not be cleared.');
+    },
+    async importDense(path,{installDir,context,kv,outputLanguage}={}) {
+      const result=await call(['models','import',path,'--native-dense','--output','json',...(installDir?['--install-dir',installDir]:[]),...(context!=null?['--context',String(context)]:[]),...(kv?['--kv',kv]:[]),...(outputLanguage?['--output-language',outputLanguage]:[])],{timeoutMs:120_000});
+      if(result.code===0&&result.json?.ok)return result.json;
+      throw failure(result,'The dense native model could not be registered.');
     },
     /** What picking `to` as the models folder means (sizes, free space, which choices are possible, why not): nothing is changed. */
     async planModelsMove(from, to) {

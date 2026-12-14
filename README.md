@@ -1,10 +1,10 @@
-# Hakua / Strata 0.12.0
+﻿# Hakua / Strata 0.12.1
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.0) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.1) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
 **Hakua 0.12.0** merges upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) `main` (**0.2.31 / Control 0.1.80**) — bringing parallel ranged downloads for Engine & Control packages, SC117 abliterated GSQ-RCO & Unsloth UD-Q4_K_M builds, ModelScope + Hugging Face download sources, and MTP/vision/security fixes — while preserving every Hakua feature: Windows-native **Pseudo-P2P/SI** (`267.45 tok/s` on 2-GPU Qwen4-35B-A3B), Ampere `sm_86` Blackwell compatibility, HC/Light-Cone/GDN anti-divergence guards, serve-model routing & `display_name` label fixes (also submitted upstream in [Niko1221/Strata#9765](https://github.com/Niko1221/Strata/pull/9765)), Playwright E2E regression, and verified **Qwen4-35B-A3B BF16 n-gram PLE** (`40.96 GB`) + [win-dual-gpu-orchestrator v0.2.0](https://github.com/zapabob/win-dual-gpu-orchestrator).
 

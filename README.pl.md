@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.0
+﻿# Hakua / Strata 0.12.1
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -19,4 +19,4 @@ Fork Strata zorientowany na Windows do lokalnego czatu, analizy plików i pracy 
 
 Zakończ trwające zapytania, zamknij Strata z zasobnika systemowego i zweryfikuj sumy kontrolne SHA-256.
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.0) - [English](README.md) - [日本語](README.ja.md) - [Instrukcja instalacji](docs/HAKUA_INSTALL.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.1) - [English](README.md) - [日本語](README.ja.md) - [Instrukcja instalacji](docs/HAKUA_INSTALL.md)

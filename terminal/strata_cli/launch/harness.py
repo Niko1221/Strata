@@ -32,7 +32,6 @@ class Target:
     key: str                           # real key, or the placeholder
     model: str
     context: int = 32768
-    vision: bool = False
 
     @property
     def base(self) -> str:
@@ -134,7 +133,7 @@ def opencode_file(t: Target) -> str:
                                             "type": "chat",
                                             "capabilities": {
                                                 "tools": True,
-                                                "input": ["text", "image"] if t.vision else ["text"],
+                                                "input": ["text"],
                                                 "output": ["text"],
                                                 "reasoning": {"supported": not _is_inkling(t), "effort": ["low", "medium", "high"],
                                                               "toggle": not _is_inkling(t)},
@@ -343,8 +342,8 @@ def server_root(url: str) -> str:
     return root[:-3].rstrip("/") if root.lower().endswith("/v1") else root
 
 
-def target(url: str, key: str | None, model: str, context: int | None = None, *, vision: bool = False) -> Target:
-    return Target(url=server_root(url), key=key or PLACEHOLDER_KEY, model=model or "strata", context=int(context or 32768), vision=vision)
+def target(url: str, key: str | None, model: str, context: int | None = None) -> Target:
+    return Target(url=server_root(url), key=key or PLACEHOLDER_KEY, model=model or "strata", context=int(context or 32768))
 
 
 def render(h: Harness, t: Target) -> dict:

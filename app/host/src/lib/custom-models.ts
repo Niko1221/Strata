@@ -29,8 +29,11 @@ export function customGroupOf(baseFamily: string | undefined | null): CustomGrou
   if (!f) return undefined;
   if (f === 'hy4-flash') return 'hy4-flash';
   if (f === 'inkling-2-mini') return 'inkling-2-mini';
+  // Qwen4 first: the display group takes upstream's id (`qwen4-35b-a3b`, the value QWEN4_FAMILY
+  // bridges the catalog's `qwen4exp_q4_lite` to), and its ids carry "35b-a3b" too, which the
+  // Qwen3.6 test below would otherwise claim.
+  if (f === 'qwen4exp_q4_lite' || /^qwen4/.test(f)) return 'qwen4-35b-a3b';
   if (f === 'ling-3.2-air') return 'ling-3.2-air';
-  if (f === 'qwen4-35b-a3b') return 'qwen4-35b-a3b';      // before the 35b-a3b test below: Qwen4 is its own group, not Qwen3.6 (#8588)
   if (/ornith|qwen3[._-]?6|35b[-_]?a3b/.test(f)) return 'qwen3.6';
   if (['qwen', 'swift', 'coder', 'unsloth', 'gyro', 'nvfp4', 'qwen3.8'].includes(f)) return 'qwen3.8';
   return undefined;

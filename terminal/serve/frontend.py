@@ -27,13 +27,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
-import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
+from jinja2.ext import Extension
+from jinja2 import nodes
 
 LOGGER = logging.getLogger(__name__)
 
 
 # ------------------------------------------------------------------------------------------------ template
+class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
+    """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
+    client gets a 400 with the template's message instead of a dropped connection (#365)."""
+
+
 class _GenerationExtension(jinja2.ext.Extension):
     """No-op Jinja2 `{% generation %}...{% endgeneration %}` tag used by HuggingFace chat templates (e.g. Inkling-2-Mini)."""
     tags = {"generation"}
@@ -43,26 +49,20 @@ class _GenerationExtension(jinja2.ext.Extension):
         return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
-class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
-    """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
-    client gets a 400 with the template's message instead of a dropped connection (#365)."""
-
-
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None, *, source: str | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                            extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        self.source = source if source is not None else Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
@@ -70,6 +70,8 @@ class ChatTemplate:
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
+        from serve import toolformat
+        self._is_inkling = toolformat.tool_format(self.source) == "inkling2"
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -80,10 +82,7 @@ class ChatTemplate:
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
-        if self._is_hy4 and kwargs:
-            from serve import hy4_dialect
-            kwargs = hy4_dialect.template_kwargs(kwargs)
-        elif self._is_inkling2:
+        if self._is_inkling:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
             kwargs = inkling_dialect.template_kwargs(kwargs)
@@ -104,6 +103,15 @@ class ChatTemplate:
                 # discovery still answers for the others, and the start-up goes on.
                 LOGGER.debug("chat template capability probe failed: %s", exc, exc_info=True)
                 return ""
+
+        if self._is_inkling:
+            return {
+                "supports_tools": True,
+                "supports_tool_calls": True,
+                "supports_system_role": True,
+                "supports_parallel_tool_calls": True,
+                "supports_preserve_reasoning": False,
+            }
 
         user = {"role": "user", "content": "strata_caps_user"}
         tools = [{"name": f"strata_caps_call_{i}", "description": "strata_caps_description",
@@ -198,25 +206,33 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
+CLIENT_DEFAULT_THINKING_BUDGET = 31999  # #7133: Claude Code's default thinking budget
+
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
+# DeepSeek-V4.1's template takes low, medium, high (its default) and max, or a whole number 1..100 (the "Reasoning
+# Effort: N" line of its prompt).  use_family("deepseek41") switches the table; the other families keep the one above.
+EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                   "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
 EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
               "no_think": None,
               "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
               "maximum": "max"}
 _OFF_KWARGS = {"enable_thinking": False}
 _EFFORT_QWEN = dict(EFFORT)
-_FAMILY: str | None = None
+_NUMERIC_EFFORT = False
+_FAMILY = None  # family of the running server (official API)
 
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
-    global _FAMILY, _OFF_KWARGS
+    global _NUMERIC_EFFORT, _FAMILY, _OFF_KWARGS
     _FAMILY = family
     _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
     EFFORT.clear()
+    _NUMERIC_EFFORT = family == "deepseek41"
     if family == "hy4-flash":
         EFFORT.update(EFFORT_HY4_FLASH)
         return
@@ -232,11 +248,11 @@ def use_family(family: str | None) -> None:
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
         return
-    EFFORT.update(_EFFORT_QWEN)
+    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
 
 
 def effort_kwargs(value) -> dict:
-    """A reasoning effort as given by a client -> the template's kwargs."""
+    """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash."""
     if value is None or value == "":
         return {}
     if value is False:
@@ -251,26 +267,25 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _NUMERIC_EFFORT and isinstance(value, int) and not isinstance(value, bool):
+        if not 1 <= value <= 100:
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high, max or 1..100")
+        return {"reasoning_effort": value}
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high"
+                         + (", max or 1..100" if _NUMERIC_EFFORT else ""))
     level = EFFORT[key]
     return dict(_OFF_KWARGS) if level is None else {"reasoning_effort": level}
 
 
-#: Claude Code's default thinking budget on /v1/messages (`thinking: {type: enabled, budget_tokens: 31999}`; its maximum output tokens, 32,000, less one). Only this exact
-#: number marks a request as "the client's default" (#7133); any other budget is a number somebody chose.
-CLIENT_DEFAULT_THINKING_BUDGET = 31999
-
-
 def budget_effort(tokens) -> dict:
-    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high (clamped through EFFORT for Hy4-Flash)."""
+    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high."""
     try:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    level = EFFORT.get("low", "low") if n < 2048 else EFFORT.get("medium", "medium") if n < 8192 else EFFORT["high"]
-    return {"reasoning_effort": level}
+    return {"reasoning_effort": EFFORT["low" if n < 2048 else "medium" if n < 8192 else "high"]}
 
 
 def thinking_enabled(kwargs: dict) -> bool:
@@ -395,8 +410,7 @@ def literal_tags(controls) -> dict[str, str]:
     written inside a message - a file an agent reads, a pasted chat template - opened or ended a turn there.  Longest
     first, as the tokenizer matches them: a literal inside a longer one is not marked before it."""
     tags = {**LITERAL_TAGS, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls
-                                                                                if c not in LITERAL_TAGS)
-                               if CONTROL_MARK0 + k < 0x10FFFE}}
+                                                                                if c not in LITERAL_TAGS)}}
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
@@ -987,8 +1001,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     bt = thinking.get("budget_tokens") if isinstance(thinking, dict) and thinking.get("type") != "disabled" else None
     if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0 and req.get("reasoning_budget_tokens") is None:
         req["reasoning_budget_tokens"] = bt
-        if bt == CLIENT_DEFAULT_THINKING_BUDGET:
-            req["strata_default_thinking_budget"] = True       # #7133: Claude Code's own default, not a number somebody chose (Service.reasoning_budget caps only this one)
+        if bt == 31999:
+            req["strata_default_thinking_budget"] = True   # #7133: client default, capped to the level's default
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs.update(_OFF_KWARGS)
     elif effort:
@@ -1934,6 +1948,9 @@ class OutputParser:
         """Nothing is held back: a clean point to stop the thinking at (a parser that rewrites the model's text also counts
         what it holds; #4686: so does a call body moved out of the buffer while it streams)."""
         return not self.buf and not self._held and not self._scan_parts
+        """Nothing is held back: a clean point to stop the thinking at (a parser that rewrites the model's text, as
+        serve/dsml.py's does, also counts what it holds)."""
+        return not self.buf and not self._held
 
     def _ok_at(self, p: int) -> bool:
         """self.buf[p] would open a call: at the start of a line, outside a code fence and inline code."""
@@ -3132,6 +3149,9 @@ class JsonOutputParser(OutputParser):
                          declared_only=declared_only, deferred=deferred)
 
 
+
+
+
 class Hy4OutputParser(OutputParser):
     """The parser for Hy4-Flash: the model writes its reasoning and its calls with tagged tokens (`<think:opensource>`, `<tool_calls:opensource>`, `<arg_key:opensource>` ...);
     serve/hy4_dialect.py turns them into the form OutputParser reads as the text arrives, and everything else (reasoning, content, declared-tool rules, recovery) is
@@ -3186,6 +3206,7 @@ class InklingOutputParser(JsonOutputParser):
                          declared_only=declared_only, deferred=deferred)
         from serve import inkling_dialect
         self._dialect = inkling_dialect.InklingDialect()
+        self._inkling_thinking = thinking
         self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)
         self.wrap_up_short = inkling_dialect.END_MSG          # ... and when the room left to answer is short: just the block's end
 
@@ -3206,7 +3227,8 @@ class InklingOutputParser(JsonOutputParser):
         out: list[Event] = []
         for kind, chunk in chunks:
             if kind == "reasoning":
-                out.append(Event("reasoning", chunk))
+                if self._inkling_thinking:
+                    out.append(Event("reasoning", chunk))
             elif chunk:
                 out.extend(super().feed(chunk))
         return out
@@ -3224,14 +3246,15 @@ class InklingOutputParser(JsonOutputParser):
 
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
-    the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
-    here reads keep OutputParser (the same class as before this existed)."""
+    the JSON form gets JsonOutputParser; the Inkling-2-Mini channel form gets InklingOutputParser; the XML form every Strata
+    model ships with, templates without tools, and forms nothing here reads keep OutputParser. DeepSeek's DSML parser is chosen
+    by the model family (Service.set_family), not here."""
     from serve import toolformat
-    kind = toolformat.tool_format(source or "")
-    if kind == "hy4":
+    fmt = toolformat.tool_format(source or "")
+    if fmt == "hy4":
         return Hy4OutputParser
-    if kind == "ling32":
+    if fmt == "ling32":
         return Ling32OutputParser
-    if kind == "inkling2":
+    if fmt == "inkling2":
         return InklingOutputParser
-    return JsonOutputParser if kind == "json" else OutputParser
+    return JsonOutputParser if fmt == "json" else OutputParser

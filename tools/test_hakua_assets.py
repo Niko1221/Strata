@@ -21,11 +21,11 @@ import verify_hakua_assets as assets  # noqa: E402
 
 class ReleaseNames(unittest.TestCase):
     def test_q4_install_example_checks_the_published_zip(self):
-        pins = (assets.ROOT / "docs/data/hakua-v0.12.0.SHA256SUMS").read_text(encoding="ascii")
-        archive = "Strata-Q4-Lite-v0.12.0-windows-x64-cuda13.zip"
+        pins = (assets.ROOT / "docs/data/hakua-v0.12.1.SHA256SUMS").read_text(encoding="ascii")
+        archive = "Strata-Q4-Lite-v0.12.1-windows-x64-cuda13.zip"
         (digest,) = [line.split()[0] for line in pins.splitlines() if line.split()[1] == archive]
         self.assertRegex(digest, r"^[a-f0-9]{64}$")
-        notes = (assets.ROOT / "_docs/2026-12-14_v0120-release.md").read_text(encoding="utf-8")
+        notes = (assets.ROOT / "_docs/2026-12-14_v0121-release.md").read_text(encoding="utf-8")
         example = notes.split("```powershell\n", 1)[1].split("```", 1)[0].splitlines()
         self.assertIn(rf"$zip = '.\{archive}'", example)
         (check,) = [line for line in example if "Get-FileHash" in line]
@@ -35,7 +35,7 @@ class ReleaseNames(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             file = Path(work) / assets.Q4_NAME
             manifest = dict(
-                version="0.12.0", shape="q4_lite", backend="cuda", variant="cuda13", platform="windows-x86_64", entrypoint="strata.exe", archs=["sm_86", "sm_120"], files=[dict(path="strata.exe", sha256=assets.Q4_EXE_SHA256, bytes=1)]
+                version="0.12.1", shape="q4_lite", backend="cuda", variant="cuda13", platform="windows-x86_64", entrypoint="strata.exe", archs=["sm_86", "sm_120"], files=[dict(path="strata.exe", sha256=assets.Q4_EXE_SHA256, bytes=1)]
             )
             with ZipFile(file, "w") as zf:
                 zf.writestr(assets.engine_component.MANIFEST, json.dumps(manifest))

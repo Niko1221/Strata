@@ -14,14 +14,9 @@ child is still there.
 """
 
 from __future__ import annotations
-import sys
-if sys.platform == "win32":
-    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
-    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
-    sys.modules["_wmi"] = None
 
 from strata_control.private_files import private_mkdir as _private_mkdir
-from strata_control.childenv import arena_env, limit_own_arenas, quiet_crash_env
+from strata_control.childenv import quiet_crash_env
 import argparse
 import errno
 import hashlib
@@ -53,27 +48,6 @@ MAX_MESSAGE = 64 * 1024
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
 _STARTED_HOSTS: dict[str, subprocess.Popen] = {}
-
-#: what a person reads when the helper process that owns the engine is gone (T21); the launch adds the next step (strata_cli/launch/runner.py)
-HELPER_GONE = "The helper program that runs this model stopped by itself, or does not answer."
-
-
-def _note_host_gone(name: str, exc: ProfileError) -> None:
-    """The start lost its host: put the reason into the host log (it is empty when the host died without a word) - what the launcher saw, and the
-    host's exit code when this process started it. Never raises."""
-    if HELPER_GONE not in str(exc):
-        return
-    try:
-        proc = _STARTED_HOSTS.get(name)
-        code = proc.poll() if proc is not None else None
-        seen = (f"the host process {proc.pid} ended with exit code {code}" if code is not None else
-                f"the host process {proc.pid} was still running" if proc is not None else "the host process is not one this launcher started")
-        _, _, log_path = _paths(name)
-        with open(log_path, "a", encoding="utf-8") as stream:
-            stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [strata runtime] profile {name}: the launcher lost the host while the model started "
-                         f"({seen}; its address did not answer). No other line before this one means the host ended without writing one.\n")
-    except Exception:                                   # noqa: BLE001 - a note in a log never changes the outcome
-        pass
 
 
 def _is_private(details: os.stat_result, path: Path) -> bool:
@@ -248,10 +222,10 @@ def _read_state(name: str, pending_ok: bool = False) -> dict | None:
         details = path.lstat()
     except FileNotFoundError:
         return None
-    if pending_ok and stat.S_ISREG(details.st_mode) and details.st_size == 0:
-        return None
     if not stat.S_ISREG(details.st_mode) or not _is_private(details, path) or details.st_size > 16 * 1024:
         raise ProfileError("runtime state file is not private or is invalid", 5)
+    if pending_ok and details.st_size == 0:
+        return None
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -330,6 +304,19 @@ def _host_lease_active(name: str) -> bool:
         os.close(descriptor)
 
 
+def _unlink_recovered_file(path: Path) -> None:
+    """Remove caller-verified state, allowing brief Windows reader locks only."""
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError as exc:
+            if not WINDOWS or getattr(exc, "winerror", None) not in (32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def _recover_stale(name: str, *, wait: float) -> bool:
     """Reclaim private state only after the host lease and owned child are gone."""
     state = _read_state(name)
@@ -378,7 +365,7 @@ def _recover_stale(name: str, *, wait: float) -> bool:
                 details = ready.lstat()
                 if not stat.S_ISREG(details.st_mode) or not _is_private(details, ready):
                     raise ProfileError("lost host ready file is invalid; inspect before recovery", 6)
-                ready.unlink()
+                _unlink_recovered_file(ready)
             except FileNotFoundError:
                 pass
         if not owner_transport.WINDOWS:
@@ -414,13 +401,13 @@ def _recover_stale(name: str, *, wait: float) -> bool:
             details = snapshot.lstat()
             if not stat.S_ISREG(details.st_mode) or not _is_private(details, snapshot):
                 raise ProfileError("lost-host config snapshot is not private; inspect before recovery", 6)
-            snapshot.unlink()
-        marker.unlink()
+            _unlink_recovered_file(snapshot)
+        _unlink_recovered_file(marker)
         if WINDOWS:                    # an open file cannot be deleted on Windows: release the lease first
             _unlock_file(descriptor)
             os.close(descriptor)
             descriptor = -1
-        state_path.unlink()
+        _unlink_recovered_file(state_path)
         return True
     finally:
         if descriptor >= 0:
@@ -458,7 +445,7 @@ def _rpc(name: str, command: str, *, timeout: float = 5, params: dict | None = N
     try:
         client = owner_transport.connect(state["socket"], timeout=timeout)
     except OSError:      # nothing listens there any more (a lost owner), or it did not answer in time
-        raise ProfileError(HELPER_GONE, 3) from None
+        raise ProfileError("runtime control is unavailable; inspect the private host log", 3) from None
     try:
         try:
             client.sendall(raw)
@@ -473,7 +460,7 @@ def _rpc(name: str, command: str, *, timeout: float = 5, params: dict | None = N
         except socket.timeout:
             raise ProfileError("runtime operation wait expired; inspect runtime status", 8) from None
         except OSError:
-            raise ProfileError(HELPER_GONE, 3) from None
+            raise ProfileError("runtime control is unavailable; inspect the private host log", 3) from None
     finally:
         client.close()
     if len(answer) > MAX_MESSAGE:
@@ -563,16 +550,16 @@ def _check_start_candidate(name: str, expected_profile_revision: str | None,
 
 def _repair_config_paths(name: str) -> tuple[str | None, str | None]:
     """Before a start: every path of the saved run configs that names a version folder of Strata's own that an update removed (the Control bundle
-    that ran setup: cwd, --expert-profile; an engine package: the picture reader, library folders) is pointed at the current
+    that ran setup: cwd, --expert-profile; an engine package: the picture reader, library folders; the DeepSeek package) is pointed at the current
     version and written once (strata_control/cfg_paths.py; the same resolver the config reader applies in memory).  One line of what it did goes to
     the profile's host log.  Returns (the profile's own run config digest before, after) when it changed that file, for a caller that planned the
     start on the old digest.  A path that exists in no current version stops the start with the file named."""
     try:
-        from strata_control import cfg_paths
+        from strata_control import cfg_paths, dsv41_paths
         profile, _ = profiles.load(name)
         own = Path(profile["source_config"])
         before = hashlib.sha256(own.read_bytes()).hexdigest()
-        configs = [own, *[c for c in cfg_paths.saved_configs() if c != own]]
+        configs = [own, *[c for c in dsv41_paths.saved_configs() if c != own]]
         notes, problems = cfg_paths.repair(configs)
         if notes:
             _, _, log_path = _paths(name)
@@ -591,18 +578,24 @@ def _repair_config_paths(name: str) -> tuple[str | None, str | None]:
         return None, None
 
 
-def _refuse_deepseek(name: str) -> None:
-    """Before a start: a saved profile whose run config is a DeepSeek one stops here with the plain refusal (the model's folder and size
-    when they can be read; strata_control/retired.py).  Nothing is written, no process is started; a local, bounded check."""
-    from strata_control import retired
+def _repair_dsv41_paths(name: str) -> None:
+    """Before a start: a saved profile that runs the DeepSeek engine from an engine-dsv41/ folder an update has replaced is pointed at the newest
+    installed package of its own kind (every saved profile's run config, so the next start of another one is repaired too).  Local only: it never
+    looks at the feed and fetches nothing - engine updates are the explicit `strata update` / the app's "Update engine".  Never fails a start;
+    one line of what it did goes to the profile's host log."""
     try:
+        from strata_control import dsv41_paths
         profile, _ = profiles.load(name)
-        source = profile.get("source_config")
-    except Exception:                                    # noqa: BLE001 - the usual checks below say what is wrong with the profile
-        return
-    cfg = retired.read_config(source)
-    if retired.config_reason(cfg) or retired.config_file_reason(source):
-        raise ProfileError(retired.refusal(cfg, retired.title(cfg, source)), 6)
+        configs = [Path(profile["source_config"]), *[c for c in dsv41_paths.saved_configs() if c != Path(profile["source_config"])]]
+        notes = dsv41_paths.repair_missing(configs)
+        if notes:
+            _, _, log_path = _paths(name)
+            if log_path.parent.is_dir():
+                with open(log_path, "ab") as stream:
+                    for note in notes:
+                        stream.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} engine: {note}\n".encode("utf-8"))
+    except Exception:                                    # noqa: BLE001 - a start never fails because of this
+        pass
 
 
 CHILD_EXIT_GRACE = 10.0     # seconds a host whose server ended on its own keeps answering "failed" (a waiting client reads why), then leaves (#4574 #4824)
@@ -624,47 +617,6 @@ def start(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
           expected_profile_revision: str | None = None,
           expected_source_sha256: str | None = None,
           die_with_pid: int | None = None, on_status=None) -> dict:
-    """Start the saved profile under a new owner host (see _start_once). #5400: an engine the last update switched to without loading the model
-    (memory was short then) is proven by this start: ready clears that; a failure of the engine itself goes back to the previous engine and starts
-    once more, within the same wait. Never a loop: one switch back, and only for that engine."""
-    began = time.monotonic()
-    kw = dict(shutdown_timeout=shutdown_timeout, expected_profile_revision=expected_profile_revision,
-              expected_source_sha256=expected_source_sha256, die_with_pid=die_with_pid, on_status=on_status)
-    try:
-        from strata_control import updater
-        updater.expire_fallback_pin()                   # Strata's own fallback pin does not outlive a newer engine: that one is tried by this start (and falls back once more if it fails)
-    except Exception:                                   # noqa: BLE001 - never a reason not to start
-        pass
-    result = _start_once(name, wait=wait, **kw)
-    try:
-        from strata_control import updater
-    except Exception:                                   # noqa: BLE001
-        return result
-    if result.get("state") == "ready":
-        updater.mark_proven()
-        return result
-    if result.get("state") != "failed" or wait == 0 or _NO_ROOM.search(f"{result.get('error', '')}\n{result.get('log_tail', '')}"):
-        return result
-    if updater.unproven_in_use() is None:
-        return result
-    try:
-        stop(name, timeout=60)                          # the failed start's host, so nothing serves while the engine is switched
-    except Exception:                                   # noqa: BLE001 - a host that already left
-        pass
-    back = updater.fall_back_from_unproven()
-    if back is None:
-        return result
-    left = max(30.0, wait - (time.monotonic() - began))
-    again = _start_once(name, wait=min(left, MAX_START_WAIT), **kw)
-    again["engine_fallback"] = back
-    again["note"] = back["message"]
-    return again
-
-
-def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
-                expected_profile_revision: str | None = None,
-                expected_source_sha256: str | None = None,
-                die_with_pid: int | None = None, on_status=None) -> dict:
     """Start the saved profile under a new owner host.
 
     ``on_status`` (optional) is called with each status answer while the start waits (about every 0.2 s; the caller throttles), so a
@@ -689,10 +641,10 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     if expected_source_sha256 is not None and (not isinstance(expected_source_sha256, str) or
             not re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256)):
         raise ProfileError("expected source digest must be 64 lowercase hex characters")
-    _refuse_deepseek(name)                             # before anything is written or started (strata_control/retired.py)
     changed_from, changed_to = _repair_config_paths(name)
     if changed_from is not None and expected_source_sha256 == changed_from:
         expected_source_sha256 = changed_to              # (the caller planned on the file as it was; Strata rewrote it, the caller did not)
+    _repair_dsv41_paths(name)
     plan, _ = _check_start_candidate(name, expected_profile_revision, expected_source_sha256)
     on_status = _progress(on_status, {"ok": True, "profile": name, "state": "starting", "phase": "checking_engine"})
     _engine_preflight(plan)                # hashes every engine file (1.4 GB or more): minutes on a slow disk, no owner exists yet
@@ -723,7 +675,7 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
                       if WINDOWS else {"start_new_session": True})
             proc = subprocess.Popen(command,
                                     cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream,
-                                    stderr=subprocess.STDOUT, close_fds=True, env=arena_env(os.environ.copy()), **detach)
+                                    stderr=subprocess.STDOUT, close_fds=True, **detach)
         _STARTED_HOSTS[name] = proc
         deadline = time.monotonic() + max(5.0, wait)
         while _read_state(name, pending_ok=True) is None and proc.poll() is None and time.monotonic() < deadline:
@@ -734,7 +686,7 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
             raise ProfileError("runtime host failed to start; inspect " + str(log_path), 6)
     if wait == 0:
         return {"ok": True, "profile": name, "state": "starting", "plan": plan}
-    return _await_start(name, wait, on_status)
+    return _await_start(name, wait, on_status, proc=proc)
 
 
 MAX_LOG_BYTES = 10 * 1024 * 1024
@@ -750,7 +702,13 @@ def _rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
         pass
 
 
-def _await_start(name: str, wait: float, on_status=None) -> dict:
+def _wait_for_start(name: str, proc: subprocess.Popen, wait: float, on_status=None) -> dict:
+    """Keep the existing five-second status polling contract for direct callers."""
+    return _await_start(name, wait, on_status, proc=proc, rpc_timeout=5.0)
+
+
+def _await_start(name: str, wait: float, on_status=None, *,
+                 proc: subprocess.Popen | None = None, rpc_timeout: float = STATUS_RPC_TIMEOUT) -> dict:
     """Ask the owner how the start is going until it is ready, failed, or `wait` seconds have passed."""
     deadline = time.monotonic() + wait
     result: dict = {}
@@ -762,16 +720,19 @@ def _await_start(name: str, wait: float, on_status=None) -> dict:
         if now >= limit:
             break
         try:
-            result = _rpc(name, "status", timeout=min(STATUS_RPC_TIMEOUT, max(1.0, limit - now)))
+            result = _rpc(name, "status", timeout=min(rpc_timeout, limit - now))
         except ProfileError as exc:
             # An owner that is busy does not answer for a while (its first imports, a slow disk, a virus scan of the engine). One
             # missed answer is not a failed start: keep asking until the wait is over, as long as the owner is still alive. A lost
             # owner (its lease is free, or nothing listens any more) is a failure now.
-            if exc.exit_code not in (3, 8) or not _owner_alive(name):
-                _note_host_gone(name, exc)
+            if exc.exit_code not in (3, 8):
+                raise
+            if proc is not None and proc.poll() is not None:
+                raise
+            if (proc is None or exc.exit_code == 3) and not _owner_alive(name):
                 raise
             result = {**result, "state": "starting", "phase": result.get("phase") or "owner_not_answering"}
-            time.sleep(0.2)
+            time.sleep(min(0.2, max(0.0, limit - time.monotonic())))
             continue
         if on_status is not None:
             try:
@@ -781,7 +742,7 @@ def _await_start(name: str, wait: float, on_status=None) -> dict:
         if result.get("state") in ("ready", "failed"):
             return {**result, "ok": result["state"] == "ready",
                     "exit_code": 6 if result["state"] == "failed" else 0}
-        time.sleep(0.2)
+        time.sleep(min(0.2, max(0.0, limit - time.monotonic())))
     return {"ok": False, "profile": name, "state": "starting", "error": "startup_wait_expired",
             "phase": result.get("phase"), "exit_code": 8}
 
@@ -835,15 +796,27 @@ def stop(name: str, *, timeout: float = 330,
     lost = _stop_lost(name)
     if lost is not None:
         return lost
+    owner = _read_state(name)
+    host_pid = (owner or {}).get("host_pid")
+    host_token = procs.start_token(host_pid) if type(host_pid) is int else None
     result = _rpc(name, "stop", timeout=timeout, params=params)
     if not result["ok"]:
         return result
+    # The reply says the server stopped. The owner host still has to release
+    # its listener, leases and log handle, including when another CLI started
+    # it. On Windows a caller cannot remove that log until the host exits.
+    deadline = time.monotonic() + 5
     owned = _STARTED_HOSTS.pop(name, None)
     if owned is not None:
         try:
             owned.wait(timeout=5)
         except subprocess.TimeoutExpired:
             _STARTED_HOSTS[name] = owned
+    if host_token is not None:
+        while procs.start_token(host_pid) == host_token:
+            if time.monotonic() >= deadline:
+                return {**result, "ok": False, "error": "runtime_host_shutdown_pending", "exit_code": 8}
+            time.sleep(0.02)
     return result
 
 
@@ -989,7 +962,6 @@ class Host:
         self.probe_key: tuple[int, str] | None = None
         self.probe_result: dict | None = None
         self.rollback_snapshots: set[Path] = set()
-        self.last_teardown_s: float | None = None   # what the last stop of a running server took here (informational, never a bound: #5956)
 
     def _mark_child(self, phase: str, *, pid: int | None = None, ready: Path | None = None) -> None:
         payload = {"host_token": self.token, "phase": phase}
@@ -1074,7 +1046,7 @@ class Host:
                        "--owner-fd", "0" if WINDOWS else str(reader)]
         attestation_key = secrets.token_bytes(32)
         expected_attestation = launch_identity.attestation(attestation_key, source_bytes, server_args)
-        child_env = arena_env(quiet_crash_env(os.environ.copy()))   # no debugger on a user's machine for the server's engine and reader; glibc arenas capped (childenv)
+        child_env = quiet_crash_env(os.environ.copy())   # the server's engine and reader start no debugger on a user's machine
         child_env["STRATA_OWNER_ATTEST_KEY"] = attestation_key.hex()
         child_env["STRATA_NO_ACQUIRE"] = "1"      # a managed server never installs or downloads (acquisition.py)
         child_env["STRATA_RUNTIME_PROFILE"] = self.name   # the records of its engine say which profile they belong to
@@ -1222,22 +1194,17 @@ class Host:
             if self.ready_path is not None:
                 self.ready_path.unlink(missing_ok=True)
             return {"ok": True, "state": "stopped", "exit_code": child.returncode if child else 0}
-        began = time.monotonic()
         if WINDOWS:
             self._close_owner_pipe()             # EOF on the server's stdin: it drains and stops (no SIGTERM here)
         else:
             child.send_signal(signal.SIGTERM)
         try:
-            code = child.wait(timeout=self.shutdown_timeout + STOP_KILL_GRACE)
+            code = child.wait(timeout=self.shutdown_timeout + 8)
         except subprocess.TimeoutExpired:
             self._kill_child_tree()
-            try:
-                child.wait(timeout=STOP_REAP_WAIT)
-            finally:
-                self.last_teardown_s = round(time.monotonic() - began, 1)
+            child.wait(timeout=10)
             self._close_owner_pipe()
             return {"ok": False, "state": "failed", "error": "server_stop_deadline_expired", "exit_code": 8}
-        self.last_teardown_s = round(time.monotonic() - began, 1)
         self._close_owner_pipe()
         if self.ready_path is not None:
             self.ready_path.unlink(missing_ok=True)
@@ -1418,12 +1385,6 @@ class Host:
                 "changed": switched or migrated or self.args != candidate_args or
                            self.revision != plan["profile_revision"],
                 "shutdown_timeout": self.shutdown_timeout,
-                # #5956: the stop phase's own worst case (the drain, then the kill and the reap: Host._stop_child) and, apart from it, what the last
-                # stop here took. last_teardown_s is informational: a fast stop says nothing about the next one, so no client may wait less than
-                # the limit. A restart's whole budget is teardown_limit_s + its startup wait, and on a failed load another
-                # teardown_limit_s + startup wait for the rollback (docs/MANAGEMENT_PROTOCOL.md).
-                "teardown_limit_s": round(self.shutdown_timeout + STOP_KILL_GRACE + STOP_REAP_WAIT, 1),
-                "last_teardown_s": self.last_teardown_s,
                 "would_drain": False, "would_start": False}
 
     def _handle(self, request: dict) -> dict:
@@ -1705,12 +1666,6 @@ class Host:
 
 def main(argv: list[str] | None = None) -> int:
     quiet_crash_env()                                   # the host's children inherit it (strata_control/childenv.py)
-    try:                                                # a native death (an access violation) names its Python line in the host log (stderr is that file)
-        import faulthandler
-        faulthandler.enable(all_threads=True)
-    except Exception:                                   # noqa: BLE001 - no stderr to write to: nothing to arm
-        pass
-    limit_own_arenas()                                  # a host started by hand has no MALLOC_ARENA_MAX from its starter
     parser = argparse.ArgumentParser(prog="strata-runtime-host")
     parser.add_argument("--host", required=True)
     parser.add_argument("--shutdown-timeout", type=float, default=30)

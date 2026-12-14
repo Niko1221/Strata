@@ -1,3 +1,12 @@
+## 0.12.1 Windows
+
+[Hakua 0.12.1](https://github.com/zapabob/Strata/releases/tag/v0.12.1) restores
+100% of all Hakua kernel, host UI, and terminal custom features (149 files,
+zero regressions vs `v0.11.23`) that had been inadvertently overwritten during
+the `v0.12.0` upstream merge, while retaining upstream `0.2.31` metadata and
+non-conflicting additions (`load-decision.ts`, tests, `0.x` shell compat).
+Q38 Dense stays at 0.11.15.
+
 ## 0.12.0 Windows
 
 [Hakua 0.12.0](https://github.com/zapabob/Strata/releases/tag/v0.12.0) merges

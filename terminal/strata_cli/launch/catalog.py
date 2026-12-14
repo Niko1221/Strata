@@ -2,7 +2,7 @@
 
 There is ONE catalog: setup.py's MODELS / FAMILIES / CONTEXTS, which the desktop app reads through tools/strata_mcp.py
 (`Strata.model_table`, `Strata.hardware`, `Strata.recommend`; the app page's own fit arithmetic is
-app/host/src/lib/native-fit.ts `fitOn`). This module loads that same file from the installer folder and ports `fitOn` line by
+apps/host/src/lib/native-fit.ts `fitOn`). This module loads that same file from the installer folder and ports `fitOn` line by
 line; it holds no table of its own. Without the installer files (a Terminal bundle made before launch existed) it says so in
 words instead of guessing.
 """
@@ -30,7 +30,7 @@ def _merge_families(cat: Any, families: dict) -> dict:
             all_fams.update(strata.own_families())
             s = strata.setup_module()
             if s is not None:
-                for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
+                for tbl in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
                     for f, d in (getattr(s, tbl, None) or {}).items():
                         all_fams.setdefault(f, d)
     except Exception:                                  # noqa: BLE001
@@ -42,7 +42,7 @@ class CatalogUnavailable(RuntimeError):
     """The installer files (setup.py, tools/strata_mcp.py) are not there; the message is for the user."""
 
 
-# --- app/host/src/lib/native-fit.ts, ported (same constants, same rules) ------------------------------------------------
+# --- apps/host/src/lib/native-fit.ts, ported (same constants, same rules) ------------------------------------------------
 DENSE_GB = 5.0
 SYSTEM_ROOM_GB = 10.0
 DENSE_EXTRA_GB = 1.0
@@ -85,13 +85,16 @@ DISK_ROOM_GB = 8.0               # working room beside the download (the Folder 
 def verdict(on_this_pc: str | None) -> tuple[str, str]:
     """(category, plain words) from the catalog's own `on_this_pc` text (strata_control/fit_label.py through strata_mcp: "fits" or "may run slower").
 
-    No card and a Mac with little memory get "may run slower" too (owner 11-08); an older Control's "does not fit..." is read the same way.  Never a block: the person can always try, and the screen says so."""
+    The one other word is not about memory: DeepSeek's "tight: needs more disk space".  No card and a Mac with little memory get "may run slower" too (owner 11-08);
+    an older Control's "does not fit..." is read the same way.  Never a block: the person can always try, and the screen says so."""
     text = (on_this_pc or "").strip()
     low = text.lower()
     if not text:
         return TIGHT, "not checked (this computer's memory could not be read)"
     if low.startswith("does not fit"):
         return SLOWER, "may run slower"
+    if "free disk space" in low:                           # DeepSeek: fits in memory, not on the disk (still allowed)
+        return TIGHT, "tight: needs more disk space"
     if low == "may run slower":
         return SLOWER, "may run slower"
     if low == "fits":
@@ -215,33 +218,28 @@ class Computer:
         return None
 
     @property
+    def rx7000_card(self) -> bool:
+        """Is a usable AMD card an RX 7000 (gfx1100, gfx1101, gfx1102)?  DeepSeek has a package for those cards since the 0.2.9 update, built and not run on a real one."""
+        from strata_control import engine_component as ec, gpu_fit
+        for c in gpu_fit.usable_cards(gpu_fit.for_vendor(self.gpus, self.engine_vendor)[0])[0]:
+            if c.get("vendor") == "amd" and (str(c.get("arch") or "") or ec.gfx_from_name(str(c.get("name", "")))) in ("gfx1100", "gfx1101", "gfx1102"):
+                return True
+        return False
+
+    @property
     def main_vram_gb(self) -> float:
         return max((float(g.get("vram_gb") or 0) for g in self.usable_gpus), default=0.0)
 
-    def line(self, data_dir: str | None = None, width: int | None = None) -> str:
-        """The computer in one line. `width`: the room it has; the graphics card's NAME gives way (ending in an ellipsis), never the memory and disk figures at the end
-        (0217 item 11: "... · 28 GB" lost its "free" at 80 columns)."""
+    def line(self, data_dir: str | None = None) -> str:
         g = self.usable_gpus
         if g and g[0].get("unified_gb"):                       # a Mac: one pool of memory, the chip is the graphics
             disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
-            rest = " · ".join(x for x in (f"{self.ram_gb:.0f} GB unified memory" if self.ram_gb else "memory unknown", disk) if x)
-            return " · ".join((self._fit_name(g[0].get("name", "Apple silicon"), "", rest, width), rest))
-        name = g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '') if g else "no usable graphics card found"
-        tail = (f" {g[0].get('vram_gb', 0):.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
+            return " · ".join(x for x in (g[0].get("name", "Apple silicon"), f"{self.ram_gb:.0f} GB unified memory" if self.ram_gb else "memory unknown", disk) if x)
+        card = (f"{g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '')} {g[0].get('vram_gb', 0):.0f} GB"
+                + (f" x{len(g)}" if len(g) > 1 else "")) if g else "no usable graphics card found"
         ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM unknown"
         disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
-        rest = " · ".join(x for x in (ram, disk) if x)
-        return " · ".join(x for x in (self._fit_name(name, tail, rest, width) + tail, rest) if x)
-
-    @staticmethod
-    def _fit_name(name: str, tail: str, rest: str, width: int | None) -> str:
-        if width is None or len(name) + len(tail) + 3 + len(rest) <= width:
-            return name
-        name = name.replace("(TM)", "").replace("(R)", "")
-        if len(name) + len(tail) + 3 + len(rest) <= width:
-            return name
-        room = width - len(tail) - 3 - len(rest)
-        return name if room < 6 else name[:room - 1].rstrip() + "…"
+        return " · ".join(x for x in (card, ram, disk) if x)
 
 
 def installer_folder(explicit: str | os.PathLike | None = None) -> Path:
@@ -270,8 +268,8 @@ def install_root(explicit: str | os.PathLike | None = None, src: str | os.PathLi
     return discovery.find_install(here=installer_folder(src))[0]
 
 
-# Intel Arc cards by PCI id: (name, memory in GB).  The memory figure is the fallback: a card's own size (arc_vram_gb: sysfs, else Level
-# Zero sysman) is used when it can be read, and the kernel does not always tell an ordinary user. The discrete cards are listed (the same ids as sycl/setup_intel.py; tests/terminal/test_intel_cards_029.py keeps the two in step).  An id that is not
+# Intel Arc cards by PCI id: (name, memory in GB).  The kernel does not tell an ordinary user how much memory the card has, so the discrete
+# cards are listed (the same ids as sycl/setup_intel.py; tests/terminal/test_intel_cards_029.py keeps the two in step).  An id that is not
 # here is NOT counted: it is skipped, because an Intel chip built into the processor shares this vendor id and must never be named as a card.
 # (A770: the 8 GB model shares the id of the 16 GB one, so the smaller figure is used.)
 INTEL_ARC = {"0x56a1": ("Arc A750", 8.0), "0x56a2": ("Arc A580", 8.0), "0x56a0": ("Arc A770", 8.0), "0x56a5": ("Arc A380", 6.0),
@@ -361,7 +359,6 @@ def intel_arc_cards(root: str = "/sys/class/drm") -> list[dict]:
         if entry is None:
             continue
         name, gb = entry
-        gb = arc_vram_gb(card) or gb                         # the card's own size; the table (an unlisted id: the family's smallest) when unread
         cards.append({"vendor": "intel", "name": "Intel " + name, "vram_gb": gb, "usable": True, "index": len(cards)})
     return cards
 
@@ -491,12 +488,17 @@ class Catalog:
     # ---- the tables
     def tables(self):
         models, families, contexts, source = self.strata.tables()
-        return models, families, list(contexts), source
+        return models, _merge_families(self, families), list(contexts), source
 
     def contexts(self) -> list[int]:
         return [int(c) for c in self.tables()[2]]
 
     def contexts_for(self, family: str | None, model: str | None = None) -> list[int]:
+        """The context sizes to offer for this model: DeepSeek-V4.1-Flash goes up to 1M (its installed pack's own limit when it has one), the
+        others keep the shared list."""
+        if family and self.strata.multi_family(family):
+            from strata_control import dsv41_context
+            return dsv41_context.choices(self.pack_limit(family, model))
         """The context sizes to offer for this model: Hy4-Flash's own list (8K..128K), else the shared list."""
         if family == "hy4-flash":
             from strata_control import hy4_family
@@ -512,28 +514,41 @@ class Catalog:
             return qwen4_fit.contexts_for(model)                 # one maximum per source (qwen4_fit.contexts_for: 1M for every build today)
         return self.contexts()
 
+    def pack_limit(self, family: str | None, model: str | None) -> int | None:
+        """The installed DeepSeek pack's own context limit (ds4.txt), None when it is not installed or the file does not say."""
+        if not (family and model and self.strata.multi_family(family)):
+            return None
+        try:
+            from strata_control import dsv41_context
+            from strata_cli.launch.runner import read_config
+            path = self.installed_config(self.tag_of(family, model))
+            return dsv41_context.limit_of_config(read_config(path)) if path else None
+        except Exception:                                  # noqa: BLE001 - no file, no limit: the choices stay as they are
+            return None
+
     def recommendation(self, hw: dict | None = None) -> dict:
         return self.strata.recommend(hw or self.hardware())
 
-    def rows(self, hw: dict | None = None, own: tuple[str, str] | None = None) -> list[ModelRow]:
-        """The model list for this computer. `own`: (family, model) of the files in the person's own folder (apply_disk: no download for it)."""
+    def rows(self, hw: dict | None = None, *, own: tuple[str, str] | None = None) -> list[ModelRow]:
         hw = hw or self.hardware()
         comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
         vram = comp.main_vram_gb
         rec = self.recommendation(hw)
         out: list[ModelRow] = []
-        # #5869: every family of the shared table, Qwen3.6-35B-A3B (an engine path of its own) included, as the app lists them: its rows
-        # are a group of their own (family_title), the Flash-Next rows are as before
         for fam in self.strata.model_table(hw):
             for size in fam["sizes"]:
                 f = fit_on(size, hw.get("ram_gb"), vram)
+                if size.get("multi_file"):            # DeepSeek-V4.1-Flash: shared over every card (strata_control/dsv41_fit.py)
+                    dsv41 = self.strata.dsv41_plan(hw, model=size["model"])
+                    f = {"vramUseGb": _round1(dsv41["vram_experts_gb"] + sum(c["dense_gb"] for c in dsv41["cards"])),
+                         "ramUseGb": _round1(dsv41.get("ram_needed_gb") or dsv41["cpu_experts_gb"]), "spillGb": _round1(dsv41.get("spill_gb") or 0.0)}
                 cat, words = verdict(size.get("on_this_pc"))
                 out.append(ModelRow(
                     family=fam["family"], family_title=fam["title"], model=size["model"], id=size["id"],
                     about=size["about"], download_gb=float(size["download_gb"]), need_vram_gb=f["vramUseGb"],
                     need_ram_gb=f["ramUseGb"], spill_gb=f["spillGb"], verdict=cat, words=words,
                     experimental=bool(size.get("experimental") or fam.get("experimental")), images=bool(size.get("images")),
-                    installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
+                    installed=bool(size.get("installed")) or self.installed_config(str(size["id"])) is not None, mem_total=bool(size.get("mem_total")),
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
                     offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available")),
@@ -629,8 +644,10 @@ class Catalog:
             need = max(r.download_gb - got, 0.0) + DISK_ROOM_GB
             if need > float(free):
                 r.mem_verdict, r.mem_words = r.verdict, r.words
-                r.verdict = DISK
-                r.words = "not enough disk space"                  # (a model that is also slow says so in the sentence under the list)
+                if r.family == "deepseek41":
+                    r.verdict, r.words = TIGHT, "tight: needs more disk space"
+                else:
+                    r.verdict, r.words = DISK, "not enough disk space"                  # (a model that is also slow says so in the sentence under the list)
                 r.disk_need_gb, r.disk_free_gb = need, float(free)
 
     def unavailable(self, hw: dict | None = None) -> list[tuple[str, str]]:
@@ -641,48 +658,57 @@ class Catalog:
         except Exception:                                  # noqa: BLE001 - a line for information
             return []
 
-    def _all_families(self, families: dict) -> dict:
-        return _merge_families(self, families)
+    def own_files_verdict(self, hw: dict | None, model: str) -> tuple[str, str]:
+        """DeepSeek-V4.1-Flash with the person's own files used where they are (--model-path): nothing is downloaded or copied, so the disk
+        part of the menu row (which counts the whole download of a set that is not in Strata's folder) does not apply: the memory words alone."""
+        return verdict(self.strata._dsv41_memory_words(hw or self.hardware(), model))
 
     def resolve(self, model: str, family: str | None = None) -> tuple[str, str]:
         """`iq3_xxs` or `IQ3_XXS` (and an optional family) -> (family, model); raises ValueError with the closest match."""
         if family == "hy4-flash" and model.lower() == "q4_k_m":
             return family, "Q4_K_M"
         models, families, _ctx, _src = self.tables()
-        all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))
-        match = next((n for n in names if n.lower() == model.lower()), None)
+        import re
+        wanted = re.sub(r"(?i)^ista-das(?=-\d)", "IST-DAS", model)     # the set's name on screen is ISTA-DAS; its ids keep the first spelling
+        wanted = re.sub(r"(?i)^ist-das(?=-coder$)", "ISTA-DAS", wanted)  # (the Coder has only the longer spelling; the shorter one is accepted)
+        match = next((n for n in names if n.lower() == wanted.lower()), None)
         if match is None:
             near = S.closest(model, names)
             raise ValueError(f"There is no model called '{model}'." + (f" Did you mean '{near}'?" if near else "")
                              + " Models: " + ", ".join(names) + ".")
-        if family is not None and family not in all_families:
-            near = S.closest(family, list(all_families))
+        if family is not None and family not in families:
+            near = S.closest(family, list(families))
             raise ValueError(f"There is no model family called '{family}'." + (f" Did you mean '{near}'?" if near else "")
-                             + " Families: " + ", ".join(all_families) + ".")
-        offered = [f for f in all_families if match in self.strata.sizes_of(models, f)]
+                             + " Families: " + ", ".join(families) + ".")
+        from strata_control import dsv41_fit
+        line = dsv41_fit.not_here(match) or (dsv41_fit.MAC_NOT_YET_LINE if match in dsv41_fit.MAC_NOT_YET and self._mac_hardware() else None)
+        if line:
+            raise ValueError(line + " Use ist-das-2.00bpw or ist-das-2.25bpw.")
+        offered = [f for f in families if match in self.strata.sizes_of(models, f)]
         if family is not None:
             if family not in offered:
-                raise ValueError(f"{all_families[family]['title']} has no size {match}. It offers: "
+                raise ValueError(f"{families[family]['title']} has no size {match}. It offers: "
                                  + ", ".join(self.strata.sizes_of(models, family)) + ".")
             return family, match
         if not offered:
             raise ValueError(f"{match} is not offered by any model family here.")
+        if len(offered) > 1 and "deepseek41" in offered:     # UD-IQ1_M is Unsloth's name in two families (round 0214): the bare name stays DeepSeek's, as it was; the Qwen set is --family unsloth
+            return "deepseek41", match
         return ("qwen" if "qwen" in offered else offered[0]), match
 
     def model_name_of(self, family: str | None, model: str | None) -> str | None:
         """The ``model_name`` setup writes into this model's run config (``qwen3.8-flash-next-iq3_s``), known before the model is installed: what the drafter table is keyed by."""
         if not family or not model:
             return None
-        fam = _merge_families(self, self.tables()[1]).get(family) or {}
+        fam = self.tables()[1].get(family) or {}
         return f"{fam.get('name', family)}-{model.lower()}"
 
     def tag_of(self, family: str, model: str, custom_id: str | None = None) -> str:
         if custom_id:                                      # a custom build has a run config of its own, never the official one's
             return str(custom_id).lower()
         _m, families, _c, _s = self.tables()
-        all_families = _merge_families(self, families)
-        return (all_families[family].get("tag", "") + model).lower()
+        return (families[family].get("tag", "") + model).lower()
 
     def model_folder(self, base: Path, family: str, model: str) -> Path:
         """The folder a model's files are in under `base/models`. setup.py names it with the case kept (`models/IQ3_S`), the run-config tag is
@@ -691,27 +717,23 @@ class Catalog:
         return self.model_folder_trace(base, family, model)["folder"]
 
     def model_folder_trace(self, base: Path, family: str, model: str) -> dict:
-        """model_folder's lookup with its steps (#4887, `strata models explain`): {"folder", "rule", "tried": [{"path", "rule", "exists"}]}. rule: "exact" (setup's
-        spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback" (none is there: setup's spelling, where a download goes)."""
-        _m, families, _c, _s = self.tables()
-        all_families = _merge_families(self, families)
+        """model_folder's lookup with its steps (#4887, `strata models explain`): {"folder", "rule", "tried": [{"path", "rule", "exists"}]}.
+        rule: "exact" (setup's spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback"
+        (none is there: setup's spelling, where a download goes).  This fork's lookup rules are kept and reported; upstream's entry point
+        is what `strata models explain` reads."""
+        _m, all_families, _c, _s = self.tables()
         models = Path(base) / "models"
         if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)
         lower = models / self.tag_of(family, model)
-        tried = []
-        for candidate, rule in ((own, "exact"), (lower, "lower")):
-            if any(t["path"] == candidate for t in tried):
-                continue                                     # (a tag that is lower case already: one folder)
-            try:
-                here = candidate.is_dir()
-            except OSError:                                  # a parent this account may not read (PermissionError): not there, as far as it can tell
-                here = False
-            tried.append({"path": candidate, "rule": rule, "exists": here})
-            if here:
-                return {"folder": candidate, "rule": rule, "tried": tried}
+        tried = [{"path": own, "rule": "exact", "exists": own.is_dir()},
+                 {"path": lower, "rule": "lower", "exists": lower.is_dir()}]
+        if own.is_dir():
+            return {"folder": own, "rule": "exact", "tried": tried}
+        if lower.is_dir():
+            return {"folder": lower, "rule": "lower", "tried": tried}
         try:
             for entry in models.iterdir():
                 if entry.name.lower() == lower.name and entry.is_dir():
@@ -744,7 +766,7 @@ class Catalog:
         the one rule of the app, the Terminal and setup). A Mac keeps its unified-memory rule."""
         from strata_control import default_context
         hw = hw or self.hardware()
-        if hw.get("mac") and hw.get("ram_gb") and family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
+        if hw.get("mac") and hw.get("ram_gb") and not self.strata.multi_family(family) and family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             mac = self.strata.mac()                           # a Mac: the context by unified memory (strata_control/mac_fit.py)
             if mac is not None:
                 return int(mac.recommend_context(float(hw["ram_gb"])))
@@ -798,7 +820,7 @@ class Catalog:
         return None
 
     def reader_state(self, family: str | None = None) -> str:
-        """"present" when the installed engine carries the picture reader (strata-vision; built into strata-hy4 for Hy4-Flash), "missing" when an engine is installed without it,
+        """"present" when the installed engine carries the picture reader (strata-vision), "missing" when an engine is installed without it,
         "unknown" before any engine is installed (the first launch fetches one that has it)."""
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             return "present"
@@ -821,7 +843,7 @@ class Catalog:
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             return "on" if images else "off"
         from strata_control import vision_reader as VR
-        if not images or self.reader_state() == "missing" or self.pictures_not_on_card():
+        if not images or self.reader_state() == "missing":
             return "off"
         if self.is_mac():
             return VR.default_mode(None, unified=True)           # a Mac (unified memory): the Metal reader, nothing to keep free for a card
@@ -836,8 +858,14 @@ class Catalog:
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b") or not sys.platform.startswith("linux"):
             return False
         try:
-            return self.engine_backend() == "sycl" and self.reader_state() != "present"
-        except Exception:                                    # noqa: BLE001
+            return self.engine_backend() == 'sycl' and self.reader_state() != 'present'
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _mac_hardware(self) -> bool:
+        try:
+            return bool(self.hardware().get("mac"))
+        except Exception:                                    # noqa: BLE001 - no hardware report: not a Mac as far as this check knows
             return False
 
     def is_mac(self) -> bool:
@@ -874,9 +902,9 @@ class Catalog:
         return None
 
     def installed_with_files(self, tag: str) -> bool:
-        """Is this model on this computer, as the list's "(installed)" tag means it (#6240)?  A run config that survived its files (deleted, or the
-        data folder moved) is not: its weights or its prepared pack are named and not there.  A config that names no weights (nothing to check), or
-        that cannot be read, still counts, as before; a missing draft layer or picture reader does not matter (they are fetched on their own)."""
+        """Is this model on this computer, as the list's "(installed)" tag means it (#6240)?  A run config that survived its
+        data folder moved) is not: its weights or its prepared pack are named and not there.  A config that names no weights
+        that cannot be read, still counts, as before; a missing draft layer or picture reader does not matter (they are fetchable)."""
         path = self.installed_config(tag)
         if path is None:
             return False
@@ -913,28 +941,3 @@ class Catalog:
 
     def disk_free(self, path: str | os.PathLike) -> float | None:
         return self.strata.disk_free(Path(path))
-
-    def inkling_source_info(self, path_or_repo: str | os.PathLike) -> dict[str, Any]:
-        """Inspect a local .strata/.gguf/HF safetensors path or community Inkling-2-Mini HF repo.
-
-        Official Strata .strata builds (SQ-20 / SQ-15 / SQ-10 + Vision) remain the default recommendation;
-        this helper exposes local-file and community HF import metadata for TUI/GUI/CLI callers.
-        """
-        s = self.strata.setup_module()
-        raw = str(path_or_repo).strip()
-        sources = dict(getattr(s, "INKLING_COMMUNITY_SOURCES", {}) or {}) if s is not None else {}
-        if raw in sources:
-            return {"kind": "hf_repo", "recommended_default": False, **sources[raw]}
-        for info in sources.values():
-            if info.get("repo") == raw:
-                return {"kind": "hf_repo", "recommended_default": False, **info}
-        fmt = "unknown"
-        if s is not None and hasattr(s, "detect_inkling_source_format"):
-            fmt = s.detect_inkling_source_format(raw)
-        return {
-            "kind": "local",
-            "path": raw,
-            "format": fmt,
-            "recommended_default": fmt == "strata",
-            "community_sources": sources,
-        }

@@ -18,11 +18,18 @@ using strata::platform::DirectFile;
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 
 static std::string narrow(const std::wstring& w, UINT cp, bool* lossless) {
+    // Windows best-fit substitutions can silently drop an accent on CP932.
+    // Only probe an ANSI name if it actually round-trips to the created folder.
+    if (cp == CP_ACP) cp = GetACP();
     BOOL used_default = FALSE;
     const int n = WideCharToMultiByte(cp, 0, w.c_str(), (int) w.size(), nullptr, 0, nullptr, cp == CP_UTF8 ? nullptr : &used_default);
     std::string s((size_t) n, '\0');
     WideCharToMultiByte(cp, 0, w.c_str(), (int) w.size(), s.data(), n, nullptr, cp == CP_UTF8 ? nullptr : &used_default);
-    if (lossless != nullptr) *lossless = !used_default;
+    if (lossless != nullptr) {
+        std::wstring decoded(w.size(), L'\0');
+        const int count = MultiByteToWideChar(cp, 0, s.data(), n, decoded.data(), (int) decoded.size());
+        *lossless = !used_default && count == (int) w.size() && decoded == w;
+    }
     return s;
 }
 

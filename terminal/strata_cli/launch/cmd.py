@@ -122,9 +122,11 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--preset", metavar="NAME", help="start a saved preset (other flags change it for this start)")
     g.add_argument("--model", metavar="NAME", help="the model size, e.g. iq3_xxs, q2_0, ud-q4_k_xl (any case)")
     g.add_argument("--family", metavar="NAME", help="the model family when a size is offered by several (qwen, swift, coder, ...)")
-    g.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)        # DeepSeek (no longer run): accepted, answered in plain words
+    g.add_argument("--dsv41-package", metavar="FILE", help="DeepSeek: the engine package you downloaded from the release page (.tar.gz or .zip); "
+                                                          "it is checked and installed instead of being fetched")
     g.add_argument("--model-path", metavar="PATH", help="use model files you already have: a folder of shards, or one .gguf or .strata file (your own fine-tune, merge or quantization of a model Strata runs)")
     g.add_argument("--custom-label", metavar="NAME", help="with --model-path: the name your own build is listed under (default: the file's own name). It gets a run config of its own; the official build is never replaced and your files are never copied or deleted")
+    g.add_argument("--inkling-engine", metavar="STRATA-INKLING", help="serve a local Inkling .strata or PQ2_0 GGUF with a specified native build; use --gpu-roles to reserve a game card or split the model across up to four NVIDIA cards")
     g.add_argument("--engine-path", metavar="FILE", help="hy4-flash: locally built Strata engine (default: build-local-h20/strata or build/strata)")
     g.add_argument("--pack-path", metavar="DIR", help="hy4-flash: prepared pack (default: pack beside the GGUF); missing packs are prepared locally")
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
@@ -136,8 +138,15 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--move-data", action="store_true",
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
                         "where they are and stay usable, and the new folder gets the new downloads")
-    g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
-    g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
+    g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens (DeepSeek-V4.1-Flash: up to 512k and 1m)")
+    g.add_argument("--hp-lightcone", type=_choice("a light-cone setting", S.HP_LIGHTCONE_MODES), metavar="on|off|auto",
+                   help="use light-cone selection for compatible QSA decode layers. auto respects "
+                        "STRATA_HP_LIGHTCONE and defaults to on. Unsupported layers use the regular path.")
+    g.add_argument("--photon-kv", type=_choice("a PHOTON KV setting", S.HP_LIGHTCONE_MODES), metavar="on|off|auto",
+                   help="use the CUDA PHOTON KV selector on supported Q4 Lite paths. "
+                        "auto leaves STRATA_PHOTON_KV unchanged. This is separate from --hp-lightcone.")
+    g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0, k8v4, fp16 (Inkling-2-Mini: fp16, fp8, k8v8, k8v4; dense native: auto, f16, spin8_k8v4, f16_turbo2/3/4)")
+    g.add_argument("--output-language", choices=("ja", "model-default"), help="owned dense native output language preference")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
                         "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
@@ -184,8 +193,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs): the engine leaves out an expert that carries little of a token's routing weight. "
                         "Offered on every Ling engine except the Mac's. Off unless you ask")
     g.add_argument("--cpu-coexec", type=_parallel, metavar="N", help="Ling-3.2-Air only: N CPU threads work on the experts that are not on the card (answers stay identical; off unless you ask)")
-    g.add_argument("--speed", metavar="WORD", help=argparse.SUPPRESS)                # DeepSeek (no longer run): accepted, answered in plain words
-    g.add_argument("--full-quality", action="store_true", help=argparse.SUPPRESS)    # DeepSeek (no longer run): accepted, answered in plain words
+    g.add_argument("--speed", type=_choice("a speed", S.SPEED_MODES), metavar="faster|full",
+                   help="DeepSeek: faster uses 5 of 6 experts per word (a small quality change, usually not noticeable; the default on a PC with 16 GB "
+                        "of graphics memory or less, and on a single Radeon RX 9000 / AI PRO R9700 card, or several that hold half of the experts), full uses all 6")
+    g.add_argument("--full-quality", action="store_true", help="DeepSeek: all 6 experts per word (the same as --speed full), for scripts")
     g.add_argument("--gpu", metavar="LIST", help="graphics card numbers to use, e.g. 0 or 0,1 (default: the engine's choice). "
                    "With more than one card the engine decides which is the Main card; --gpu-roles (instead of --gpu) sets the roles yourself.")
     g.add_argument("--backend", metavar="nvidia|amd|intel|auto",
@@ -193,9 +204,11 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "then AMD, then Intel). Your choice is remembered for the next launch, update and app; 'auto' forgets it")
     g.add_argument("--gpu-roles", metavar="LIST", help="a role for each graphics card: main, helper or off, e.g. 1=main,0=helper (cards you do not name are off). "
                    "Main does the last steps of every answer; a helper holds part of the model")
-    g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip)")
+    g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip here; the guided screens suggest quick the first time)")
     g.add_argument("--tune-allow-small", action="store_true", help="let the tuner also try settings that can change answers very slightly")
-    g.add_argument("--dspark", metavar="WORD", help=argparse.SUPPRESS)               # DeepSeek (no longer run): accepted, answered in plain words
+    g.add_argument("--dspark", type=_choice("a DSpark mode", ("on", "off", "auto", "none")), metavar="on|off|auto|none",
+                   help="DeepSeek: the DSpark drafter that guesses ahead (auto loads it only where it helps; off still loads it on some cards). "
+                        "The same as --set dspark=<word>")
     g.add_argument("--turbo", action="store_true",
                    help="Inkling-2-Mini on NVIDIA or AMD cards: skip the experts that matter least for a word in the last pass (about 3 percent of the expert reads). "
                         "Faster answers on cards that read the model from RAM or the SSD; answers differ slightly from exact. Off unless you ask. See docs/INKLING_TURBO.md")
@@ -217,11 +230,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "lscpu show). The default is one worker per physical core, which the engine's start line names; "
                         "two entries on one core are kept with a warning")
     a = p.add_argument_group("who can use it")
-    a.add_argument("--access", type=_choice("a way to share Strata", S.ACCESS_KINDS), metavar="local|lan|address|cloudflare|tailscale",
-                   help="local: this computer only; lan: your network; address: one address of this computer (see --listen); "
-                        "cloudflare: a quick tunnel; tailscale: your tailnet")
-    a.add_argument("--listen", metavar="ADDRESS",
-                   help="serve on this one address of this computer (a second network card or a VPN) instead of all of them")
+    a.add_argument("--access", type=_choice("a way to share Strata", S.ACCESS_KINDS), metavar="local|lan|cloudflare|tailscale",
+                   help="local: this computer only; lan: your network; cloudflare: a quick tunnel; tailscale: your tailnet")
     a.add_argument("--port", type=_port, metavar="N", help=f"port (default {S.DEFAULT_PORT})")
     a.add_argument("--api-key", metavar="KEY", help="the key clients must send (made for you when you share beyond this computer)")
     a.add_argument("--api-key-env", metavar="NAME", help="read the key from this environment variable")
@@ -254,7 +264,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Shows the settings file and environment an app needs to talk to the Strata server that `strata launch` started. "
                     "Without a name it lists the apps. With --write it writes the file after asking, keeping a backup of any file it replaces.")
-    c.add_argument("harness", nargs="?", help="opencode, codex, claude-code, cline, omp, pi, hermes, openclaw, deepseek-harness")
+    c.add_argument("harness", nargs="?", help="opencode, codex, claude-code, omp, pi, hermes, openclaw, deepseek-harness")
     c.add_argument("--url", metavar="URL", help="the server address (default: the running launch, else http://127.0.0.1:8080)")
     c.add_argument("--key", metavar="KEY", help="the API key (default: the running launch's)")
     c.add_argument("--key-env", metavar="NAME", help="read the key from this environment variable")
@@ -263,9 +273,6 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     c.add_argument("--preset", metavar="NAME", help="take the address, key and model from this saved preset")
     c.add_argument("--check", action="store_true", help="send one prompt and one tool call to the running server the way this app would, and say if each worked")
     c.add_argument("--write", action="store_true", help="write the file(s), after asking; a replaced file is backed up first")
-    c.add_argument("--dry-run", action="store_true", help="with --write: preview what would be written or backed up without changing any file on disk")
-    c.add_argument("--if-unchanged", action="store_true",
-                   help="with --write: a file that already holds exactly the rendered content is left alone - no write, no backup (reported as unchanged)")
     c.add_argument("--yes", action="store_true", help="do not ask before --write")
     c.add_argument("--show-key", action="store_true", help="print the real key instead of a masked one")
     c.add_argument("--output", choices=("human", "json"), default="human")
@@ -306,6 +313,12 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     from strata_cli.launch import store
     notices: list[str] = []
     s = store.load(a.preset) if a.preset else S.LaunchSettings()
+    if getattr(a, "output_language", None) is not None:
+        s.output_language = a.output_language
+    if getattr(a, "hp_lightcone", None) is not None:
+        s.hp_lightcone = a.hp_lightcone
+    if getattr(a, "photon_kv", None) is not None:
+        s.photon_kv = a.photon_kv
     if a.preset and s.family == "hy4-flash" and getattr(a, "resident_experts", None) is not None:
         s.extra.pop("--expert-host", None)
     if a.preset and getattr(a, "dfly_model", None):
@@ -320,17 +333,13 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             setattr(s, key, value)
     if a.preset:
         s.name = s.name or a.preset
+    if getattr(a, "dsv41_package", None):
+        s.dsv41_package = str(Path(a.dsv41_package).expanduser())
     if a.model_path:
         s.model_path = str(Path(a.model_path).expanduser())
         if not a.model:
             s.family = s.model = None
             s.custom_id = s.custom_label = None
-    from strata_control import retired
-    if any(getattr(a, k, None) for k in ("dsv41_package", "speed", "full_quality", "dspark")):
-        raise ValueError(retired.NOT_OFFERED)                       # a DeepSeek-only flag (an old script, a saved shortcut): DeepSeek is no longer run
-    if retired.is_name(a.family) or (a.model and retired.is_name(a.model) and (not a.family or retired.is_name(a.family))) or (
-            not a.model and (retired.is_name(s.family) or retired.is_name(s.model, s.family))):
-        raise ValueError(retired.NOT_OFFERED)                       # DeepSeek: typed, or in a saved preset (strata_control/retired.py)
     from strata_control import hy4_gguf
     if a.model and hy4_gguf.canonical(a.model) and not a.model_path and (not a.family or a.family == hy4_gguf.FAMILY):
         # AngelSlim's Hy4-Flash GGUF builds are downloaded by the app (Models) or by setup.py; `strata launch` starts files that are already here
@@ -377,10 +386,14 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.mtp = a.mtp
     if a.drafting:
         s.drafting = a.drafting
-    if a.draft_vocab:
-        s.draft_vocab = a.draft_vocab
     if getattr(a, "split_engine", None):
         s.split_engine = a.split_engine
+    if getattr(a, "full_quality", False):
+        if getattr(a, "speed", None) == "faster":
+            notices.append(S.Notice("warn", "--full-quality and --speed faster were both given; full quality is used.", ""))
+        s.speed = "full"
+    elif getattr(a, "speed", None):
+        s.speed = a.speed
     if getattr(a, "thinking", None):                         # Ling-3.2-Air (strata_control/ling32_family.py): the chat template's thinking switch, serve's default
         s.thinking = a.thinking
     if getattr(a, "effort", None):                           # Qwen4-35B-A3B: the thinking effort (strata_control/qwen4_family.py EFFORTS)
@@ -419,12 +432,6 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.tune_allow_small = True
     if a.access:
         s.access = a.access
-    if getattr(a, "listen", None):                       # #5917: --listen ADDRESS is the "One address only" way to share
-        s.access, s.listen = "address", a.listen.strip()
-    elif s.access == "address" and not s.listen:
-        from strata_cli.launch import access
-        found = access.local_addresses()
-        s.listen = found[0] if found else None
     if a.port:
         s.port = a.port
     if a.api_key:
@@ -443,6 +450,11 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.no_key = False
     if a.set:
         s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+    if a.dspark:
+        s.extra = {**s.extra, "--dspark": a.dspark}
+        if a.dspark == "on" and sys.platform == "darwin":
+            notices.append(S.Notice("warn", "DeepSeek's drafter (DSpark) is not supported on a Mac yet, so --dspark on will probably stop the engine.",
+                                    "Leave it out: on a Mac the drafter is off and answers are as fast without it."))
     if getattr(a, "draft", None):
         s.extra = {**s.extra, "--draft": a.draft}
     if getattr(a, "turbo", False) or getattr(a, "turbo_max", False):
@@ -482,11 +494,43 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     return s, notices
 
 
+def _placement_lines(placement: dict | None) -> None:
+    """DeepSeek-V4.1-Flash's plan: the cards, the experts in graphics memory and on the CPU, the n-gram table on the SSD, the warnings."""
+    if not placement:
+        return
+    import textwrap
+    _say("  placement")
+    for line in placement.get("lines") or []:
+        wrapped = textwrap.wrap(line, 94) or [""]
+        _say("    - " + wrapped[0])
+        for w in wrapped[1:]:
+            _say("      " + w)
+    for line in placement.get("warnings") or []:
+        wrapped = textwrap.wrap(line, 90) or [""]
+        _say("  [!] " + wrapped[0])
+        for w in wrapped[1:]:
+            _say("      " + w)
+
+
 def _parallel_word(plan: dict, s: S.LaunchSettings) -> str:
-    """The plan's parallel word: fit to the card unless a number was given (1 for Hy4-Flash)."""
-    if s.family == "hy4-flash":
-        return "1"
+    """The plan's parallel word: DeepSeek is one at a time unless --parallel 2 to 8; other models fit to the card unless a number was given."""
+    if plan.get("placement"):
+        k = (plan.get("parallel") or {}).get("conversations")
+        return f"{k} conversations at the same time" if k else "one at a time"
     return str(s.parallel or "fit to your card")
+
+
+def _parallel_lines(info: dict | None) -> None:
+    """DeepSeek `--parallel N` in --plan: what it does, in plain words with the measured numbers (only when it was asked for)."""
+    if not info or not info.get("conversations"):
+        return
+    import textwrap
+    _say("  parallel")
+    for line in info.get("lines") or []:
+        wrapped = textwrap.wrap(line, 94) or [""]
+        _say("    - " + wrapped[0])
+        for w in wrapped[1:]:
+            _say("      " + w)
 
 
 def _broken_nvidia_note(comp) -> str | None:
@@ -513,6 +557,19 @@ def _broken_nvidia_note(comp) -> str | None:
 def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list[S.Notice]]:
     """Fill what was left open with the recommendation for this computer, and collect warnings (never errors for a bad fit)."""
     notices: list[S.Notice] = []
+    if s.family == "qwen38_dense":
+        from strata_control.qwen38_dense import KV
+        if s.parallel not in (None, 1) or s.vision not in (None, "off") or s.drafting not in (None, "off") or s.mtp == "on" or s.kv is not None and s.kv not in KV:
+            notices.append(S.Notice("error", "Dense native requires one text session, drafting off and a supported dense KV format."))
+        if s.access != "local" and not s.api_key and not s.no_key:
+            from strata_cli.launch import access
+            s.api_key = access.kept_key(s.name or "local default") or access.new_key()
+        notices += S.check_access(s)
+        return s, notices
+    if s.output_language is not None:
+        notices.append(S.Notice("error", "--output-language requires a supported dense native local GGUF."))
+    if s.kv in ("auto", "f16", "spin8_k8v4", "f16_turbo2", "f16_turbo3", "f16_turbo4"):
+        notices.append(S.Notice("error", "This KV format requires a supported dense native local GGUF."))
     comp = catalog.computer()
     hw = comp.raw
     if S.is_hy4_gguf(s):
@@ -572,16 +629,16 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         rows = [r for r in [pick_row(catalog.rows(hw, own=(s.family, s.model) if s.model_path else None), s)] if r is not None]
         if rows:
             r = rows[0]
-            if r.verdict == "disk":
-                other = catalog.disk_free(s.data_dir) if s.data_dir else None      # --data-dir names another drive: its free space decides
-                if other is not None and other >= r.disk_need_gb:
-                    r = r.without_disk()
+            if s.model_path and s.family == "deepseek41" and r.words == "tight: needs more disk space":
+                # (the person's own files stay where they are: no download, so the free disk space of Strata's folder is not the question)
+                try:
+                    r.verdict, r.words = catalog.own_files_verdict(hw, s.model)
+                except Exception:                                # noqa: BLE001 - keep the menu row's words when the memory words cannot be read
+                    pass
             if r.verdict == "no":
                 notices.append(S.Notice("warn", f"{r.title} does not fit this computer.", "It can still start; expect it to be slow or to run out of memory."))
             elif r.verdict == "slower":
                 notices.append(S.Notice("warn", f"{r.title}: {r.words}.", ""))
-            elif r.verdict == "disk":
-                notices.append(S.Notice("warn", f"{r.title}: {r.sentence}.", "It can still start, but the download is likely to stop; free some space first."))
             elif r.verdict == "tight" and s.model_path and "disk space" in r.words:
                 pass                                         # the files are already here ("used where they are"): there is no download to make room for
             elif r.verdict == "tight":
@@ -595,7 +652,16 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                 if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
-        notices += S.check_context(s, max_fit_tokens=None)
+        if catalog.strata.multi_family(s.family):           # DeepSeek-V4.1-Flash: one request at a time unless --parallel N, no tuning
+            if s.parallel and s.parallel > 1:               # off by default; asked for: passed on, with what it does and what was run (never refused)
+                notices += parallel_notices(s, comp)
+            # pictures: on unless the person chose off - the engine reads them with its own vision tower, no separate reader
+            s.vision = "off" if s.vision == "off" else "on"   # (tuning is DeepSeek's own short tune: tools/dsv41/tune.py, run by the launch)
+        elif s.speed:
+            notices.append(S.Notice("warn", "--speed and --full-quality are for DeepSeek; this model uses all its experts, so they are not used.", ""))
+            s.speed = None
+        deepseek = bool(catalog.strata.multi_family(s.family))
+        notices += S.check_context(s, max_fit_tokens=None, deepseek=deepseek, pack_limit=catalog.pack_limit(s.family, s.model) if deepseek else None)
     if s.access != "local" and not s.api_key and not s.no_key:
         from strata_cli.launch import access
         kept = access.kept_key(s.name or f"{s.model or 'model'} {S.context_label(s.context)}")
@@ -622,6 +688,20 @@ def _host_platform() -> tuple[str, str]:
     return sys.platform, sysinfo.machine()
 
 
+def parallel_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
+    """DeepSeek `--parallel N` asked for: a warning for each way this pick goes beyond what was run (strata_control/dsv41_parallel.py), never a refusal.
+    The explanation itself is in `--plan` (and the engine prints the memory it took)."""
+    from strata_control import dsv41_fit, dsv41_parallel
+    try:
+        cards = dsv41_fit.run_cards(comp.usable_gpus, comp.engine_vendor, named=bool(s.gpus or s.gpu_roles))[0]
+    except Exception:                                        # noqa: BLE001 - the notes must never stop a launch
+        cards = list(getattr(comp, "usable_gpus", None) or [])
+    if s.gpus:
+        cards = [c for c in cards if int(c.get("index", -1)) in {int(g) for g in s.gpus}] or cards
+    return [S.Notice("warn", what, todo) for what, todo in dsv41_parallel.warnings(
+        s.parallel, cards=cards, context=s.context, os_name=_host_platform()[0], machine=_host_platform()[1], vendor=comp.engine_vendor)]
+
+
 def roles_line(s: S.LaunchSettings, catalog) -> str | None:
     """`Main: GPU 2 (--gpu 1) RTX 4070 Ti. Helper: GPU 1 (--gpu 0) RTX 3060.` for the cards this launch names (--gpu-roles, or --gpu: the faster card goes last), else None. "GPU n"
     counts from 1 like the screens; the bracket is the number --gpu takes (the server sets the engine's CUDA_VISIBLE_DEVICES from it, so it is the nvidia-smi number whatever the
@@ -641,6 +721,9 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
         return gpu_roles.describe(roles, cards, card_numbers=True)
     except Exception:                                        # noqa: BLE001 - a summary line must never stop a launch
         return None
+
+
+DEEPSEEK_RX7000_NOTE = "DeepSeek has not been tested on RX 7000 cards yet; please report how it runs."
 
 
 def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
@@ -678,6 +761,8 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
     new_card = comp.new_card_note
     if new_card:
         out.append(S.Notice("warn", new_card[0], new_card[1]))
+    if s.family == "deepseek41" and comp.rx7000_card:
+        out.append(S.Notice("warn", DEEPSEEK_RX7000_NOTE, "If something fails, tell us at https://github.com/Niko1221/Strata/issues (attach the engine log)."))
     return out
 
 
@@ -754,17 +839,6 @@ def _stop_all(name: str | None) -> int:
     if not stopped and not failed:                           # zero targets only: a failed stop already said so and must not be followed by "nothing"
         _say("Nothing from `strata launch` is running.")
     return 1 if failed else 0                                # any failed stop is a nonzero exit, also when another one succeeded
-
-
-def no_screens_words(platform: str | None = None) -> str:
-    """The sentence for a window that cannot show the screens, in the words of the computer's own system (Git Bash is Windows-only)."""
-    platform = platform or ("win32" if os.environ.get("MSYSTEM") else sys.platform)      # (Git Bash and mintty set MSYSTEM: Windows)
-    if platform.startswith("win"):
-        return ("This window cannot show Strata's screens (Git Bash and similar windows do not pass the keyboard through). "
-                "For the screens, open Windows Terminal, PowerShell or cmd, or run `winpty strata launch`. Going on with plain questions.")
-    app = "the Terminal app (or iTerm)" if platform == "darwin" else "a normal terminal window"
-    return ("This window cannot show Strata's screens (it does not pass the keyboard through, as a script or an editor panel does not). "
-            f"For the screens, open {app} and run `strata launch` there. Going on with plain questions.")
 
 
 def _can_ask() -> bool:
@@ -886,7 +960,6 @@ def _tui(run, *args, **kw) -> int:
 
 def running_launches() -> list[dict]:
     """Launch profiles whose server is up now: [{name, profile, url, state}]."""
-    from strata_cli.launch import access
     from strata_control import profiles, runtime
     out = []
     try:
@@ -910,7 +983,7 @@ def running_launches() -> list[dict]:
             prof, ov = {}, {}
         port = ov.get("port", S.DEFAULT_PORT)
         out.append({"name": p["id"][7:], "profile": p["id"], "state": st.get("state"), "port": port,
-                    "url": access.host_url(ov.get("host"), port), "host": ov.get("host", "127.0.0.1"), "config": prof.get("source_config")})
+                    "url": f"http://127.0.0.1:{port}", "host": ov.get("host", "127.0.0.1"), "config": prof.get("source_config")})
     return out
 
 
@@ -992,6 +1065,9 @@ def run_launch(a: argparse.Namespace) -> int:
         return code
 
     try:
+        if getattr(a, "inkling_engine", None):
+            from strata_cli.launch.inkling_pq2 import launch
+            return launch(a)
         if a.list_presets:
             items = store.list_presets()
             if machine:
@@ -1006,8 +1082,8 @@ def run_launch(a: argparse.Namespace) -> int:
                     req = "1 request" if is_hy4 else ((str(i.parallel) + ' request' + ('s' if i.parallel != 1 else '')) if i.parallel else 'fit to card')
                     tuned = "built-in" if is_native else (('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned')
                     _say(f"{i.name:<28} {sm['model']:<14} {S.context_label(i.context):<6} "
-                         f"{req:<14} "
-                         f"{tuned:<16} {i.last_used or ''}")
+                         f"{(str(i.parallel) + ' request' + ('s' if i.parallel != 1 else '')) if i.parallel else 'fit to card':<14} "
+                         f"{('tuned ' + (i.tuned_at or '')) if i.is_tuned else 'not tuned':<16} {i.last_used or ''}")
             return 0
         if a.delete_preset:
             store.delete(a.delete_preset)
@@ -1082,7 +1158,7 @@ def run_launch(a: argparse.Namespace) -> int:
         if not machine:
             _interrupted_move_notice()
         have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
-                            getattr(a, "split_engine", None))
+                            getattr(a, "split_engine", None) or getattr(a, "speed", None) or getattr(a, "full_quality", False))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
         no_screens_package = None
@@ -1098,7 +1174,8 @@ def run_launch(a: argparse.Namespace) -> int:
             # Git Bash, mintty and some editor panels cannot show the screens although a person is typing: go on in plain lines, and ask first
             plain_questions = True
             if no_screens_package is None:
-                _say(no_screens_words())
+                _say("This window cannot show Strata's screens (Git Bash and similar windows do not pass the keyboard through). "
+                     "For the screens, open Windows Terminal, PowerShell or cmd, or run `winpty strata launch`. Going on with plain questions.")
         if interactive and not have_choices:
             if catalog is None:
                 return fail("This Terminal does not carry the model list, so the screens cannot open. Install it again with the one-line installer.", 5)
@@ -1147,6 +1224,10 @@ def run_launch(a: argparse.Namespace) -> int:
                 _say(f"  download  {(plan.get('download') or {}).get('text', '')}")
                 if plan.get("drafting"):
                     _say(f"  drafting  {plan['drafting'].replace('Drafting: ', '', 1)}")
+                if plan.get("speed"):
+                    _say(f"  speed     {plan['speed'].replace('Speed: ', '', 1)}")
+                _placement_lines(plan.get("placement"))
+                _parallel_lines(plan.get("parallel"))
                 tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune if s.tune == "skip" or runner.tuning_applies() else "skipped (no tuning settings)"
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
                      + ("    API key on" if s.api_key else ""))
@@ -1164,6 +1245,8 @@ def run_launch(a: argparse.Namespace) -> int:
         for n in notes:
             if not machine:
                 _say(f"[!] {n.line()}")
+        if not machine and runner.multi_file() and s.parallel and s.parallel > 1:
+            _parallel_lines(runner.parallel_plan())          # at launch too: what it does and the numbers (the plan says the same)
         if not machine:
             line = roles_line(s, catalog)
             if line:
@@ -1228,6 +1311,14 @@ def run_launch(a: argparse.Namespace) -> int:
             from strata_cli.launch import access
             _say(f"  {'API key':<14} {access.mask_key(result.key)}   (show it: strata launch --show-key"
                  + (f" --preset \"{s.name}\")" if (a.preset or a.save_preset) else ")"))
+        speed_line = ""
+        if hasattr(runner, "speed_line"):
+            from strata_cli.launch.runner import experts_from_log
+            speed_line = runner.speed_line(experts_from_log(_engine_log_of(result.config) or None))
+            if not isinstance(speed_line, str):
+                speed_line = ""
+        if speed_line:
+            _say(f"  {'Speed':<14} {speed_line.replace('Speed: ', '', 1)}")
         engine_log = _engine_log_of(result.config)
         if engine_log:
             _say(f"  {'Engine log':<14} {engine_log}   (follow it: strata logs --follow)")
@@ -1254,50 +1345,6 @@ def run_launch(a: argparse.Namespace) -> int:
 
 
 # ------------------------------------------------------------------------------------------------ connect
-
-def _connect_write(harness, out, a, machine: bool):
-    """Run the --write block for either output mode. Returns (results, exit_code, message);
-    message is set only when nothing was written or the ask could not happen."""
-    if not out["files"]:
-        return [], 0, "Nothing to write for this app."
-    dry_run = bool(getattr(a, "dry_run", False))
-    if not a.yes and not dry_run:
-        if not sys.stdin.isatty():
-            return [], 2, "--write asks first; run it in a terminal or add --yes."
-        ask = "\nWrite these files now? A file that exists is copied to a backup first. [y/N] "
-        if machine:                                   # stdout stays one JSON object
-            print(ask, file=sys.stderr)
-            ans = sys.stdin.readline().strip().lower()
-        else:
-            try:
-                ans = input(ask).strip().lower()
-            except EOFError:                         # the input ended: that is a no
-                ans = ""
-        if ans not in ("y", "yes"):
-            return [], 0, "Nothing was written."
-    # The files are written in order. One that cannot be written ends the write there: it is reported with its error, the ones after it with
-    # "not_written", and the exit code is 1 (before, an OSError ended the command with a traceback and the JSON path said nothing).
-    results: list[dict] = []
-    for n, f in enumerate(out["files"]):
-        try:
-            results.append(harness.write_file(f, if_unchanged=bool(getattr(a, "if_unchanged", False)), dry_run=dry_run))
-        except OSError as exc:
-            path = str(harness.expand(f["path"]))
-            results.append({"path": path, "backup": None, "action": "failed", "error": exc.strerror or str(exc)})
-            results += [{"path": str(harness.expand(g["path"])), "backup": None, "action": "not_written"} for g in out["files"][n + 1:]]
-            return results, 1, f"Could not write {path}: {exc.strerror or exc}."
-    return results, 0, ("Dry run: nothing was written." if dry_run else None)
-
-def _connect_vision(url: str, model: str) -> bool:
-    from strata_cli.client import ClientError, Endpoint
-    from strata_cli.launch.harness import server_root
-
-    try:
-        health = Endpoint(server_root(url), timeout=1.0).get("/health")
-    except (ClientError, ValueError):
-        return False
-    return health.get("service") == "strata" and health.get("model") == model and health.get("images") is True
-
 
 def run_connect(a: argparse.Namespace) -> int:
     from strata_cli.launch import harness
@@ -1326,7 +1373,7 @@ def run_connect(a: argparse.Namespace) -> int:
     key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
     model = a.model or info.get("model") or "strata"
     context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
+    tgt = harness.target(url, key, model, context)
     out = harness.render(h, tgt)
     shown_key = key if a.show_key else None
     if machine:
@@ -1334,39 +1381,26 @@ def run_connect(a: argparse.Namespace) -> int:
                                                        if k != "files"},
                    "files": [{**f, "text": harness.mask(f["text"], key)} for f in out["files"]],
                    "vendor_tested": h.tested or None}
-        # The same order as the plain-words output: --check first, and a failed check writes nothing (exit 1); then --write (#5955).
-        if a.check:
-            # --check runs the same two checks as the plain-words output (one prompt, one tool call, the way this app sends them) and the answer
-            # says what they found: "ok" is true only when both worked, and the exit code is 1 when one failed or the server cannot be reached.
-            from strata_cli.launch import check
-            results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
-            passed = all(r.ok for r in results)
-            payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1)} for r in results]
-            payload["checked_server"] = tgt.url
-            payload["ok"] = passed
-            if not passed:
-                reached = any(r.ok for r in results)
-                payload["error"] = {"code": 1, "message": ("The server answered, but the app's prompt or tool call did not work: "
-                                                           + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok))
-                                    if reached else
-                                    "The server could not be reached or did not answer the check: "
-                                    + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok)}
-                if a.write:
-                    payload["write"] = {"written": []}
-                print(json.dumps(payload))
-                return 1
-        if a.write or getattr(a, "dry_run", False):   # the JSON path writes too (or previews with --dry-run), and reports each file
-            written, code, message = _connect_write(harness, out, a, True)
-            payload["write"] = {"written": written, **({"dry_run": True} if getattr(a, "dry_run", False) else {})}
-            if code:
-                payload["ok"] = False
-                payload["error"] = {"code": code, "message": message}
-                print(json.dumps(payload))
-                return code
-            if message:
-                payload["write"]["note"] = message
+        if not a.check:
+            print(json.dumps(payload))
+            return 0
+        # --check runs the same two checks as the plain-words output (one prompt, one tool call, the way this app sends them) and the answer
+        # says what they found: "ok" is true only when both worked, and the exit code is 1 when one failed or the server cannot be reached.
+        from strata_cli.launch import check
+        results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
+        passed = all(r.ok for r in results)
+        payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1)} for r in results]
+        payload["checked_server"] = tgt.url
+        payload["ok"] = passed
+        if not passed:
+            reached = any(r.ok for r in results)
+            payload["error"] = {"code": 1, "message": ("The server answered, but the app's prompt or tool call did not work: "
+                                                       + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok))
+                                if reached else
+                                "The server could not be reached or did not answer the check: "
+                                + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok)}
         print(json.dumps(payload))
-        return 0
+        return 0 if passed else 1
     _say(f"{h.title}  ({h.speaks}; {h.status})")
     if not info.get("running") and not a.url:
         _say("[!] No running Strata server was found, so this uses the default address. Start one with: strata launch")
@@ -1381,9 +1415,6 @@ def run_connect(a: argparse.Namespace) -> int:
         for k, v in out["env"].items():
             _say((f"  {k}={v}" if os.name != "nt" else f"  set {k}={v}") if shown_key or v == key and not key else
                  (f"  {k}={harness.mask(v, key)}" if os.name != "nt" else f"  set {k}={harness.mask(v, key)}"))
-    if key and not shown_key and (any(key in f["text"] for f in out["files"]) or any(key in str(v) for v in out["env"].values())):
-        _say("")
-        _say("The key is hidden here; add --show-key to print it.")      # #5948: a masked key copied as it is fails with "invalid API key"
     if out["limits"]:
         _say("")
         _say("Good to know:")
@@ -1403,16 +1434,22 @@ def run_connect(a: argparse.Namespace) -> int:
             _say(f"{'PASS' if r.ok else 'FAIL'} {r.name}: {r.detail} ({r.seconds:.0f} s)")
         if not all(r.ok for r in results):
             return 1
-    if a.write or getattr(a, "dry_run", False):
-        written, code, message = _connect_write(harness, out, a, False)
-        for r in written:
-            if r["action"] not in ("failed", "not_written"):
-                label = r["action"].replace("_", " ").capitalize()
-                _say(f"{label} {r['path']}" + (f" (backup: {r['backup']})" if r["backup"] else ""))
-        if message:
-            if code:
-                print(f"strata: {message}", file=sys.stderr)
-            else:
-                _say(message)
-            return code
+    if a.write:
+        if not out["files"]:
+            _say("Nothing to write for this app.")
+            return 0
+        if not a.yes:
+            if not sys.stdin.isatty():
+                print("strata: --write asks first; run it in a terminal or add --yes.", file=sys.stderr)
+                return 2
+            try:
+                ans = input("\nWrite these files now? A file that exists is copied to a backup first. [y/N] ").strip().lower()
+            except EOFError:                                 # the input ended: that is a no
+                ans = ""
+            if ans not in ("y", "yes"):
+                _say("Nothing was written.")
+                return 0
+        for f in out["files"]:
+            r = harness.write_file(f)
+            _say(f"{r['action'].capitalize()} {r['path']}" + (f" (backup: {r['backup']})" if r["backup"] else ""))
     return 0

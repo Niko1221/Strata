@@ -183,10 +183,6 @@ def _object(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _vision_field(value: object) -> dict[str, bool]:
-    return {"vision": value} if isinstance(value, bool) else {}
-
-
 def _rows(value: Any, fields: tuple[str, ...], limit: int) -> list[dict]:
     if not isinstance(value, list):
         return []
@@ -441,7 +437,7 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                      "state": instance.get("state") if instance.get("state") in ("ready", "draining") else None},
         "model": {"id": _short(model.get("id")),
                   "loaded": model.get("loaded") if isinstance(model.get("loaded"), bool) else None,
-                  "context": _number(model.get("context")), **_vision_field(model.get("vision"))},
+                  "context": _number(model.get("context"))},
         "work": {**{k: _number(work.get(k)) for k in ("slots_requested", "slots_effective", "active", "queued",
                                                        "waiting", "outside_slots", "groups",
                                                        "requests_omitted", "max_queue", "admission_limit",
@@ -497,8 +493,7 @@ def normalize_status_only(status: dict[str, Any]) -> dict[str, Any]:
                          "server": _short(status.get("service"))},
             "model": {"id": _short(status.get("model")),
                       "loaded": status.get("loaded") if isinstance(status.get("loaded"), bool) else None,
-                      "context": _number(status.get("cache_max_tokens")),
-                      **_vision_field(_object(status.get("vision")).get("enabled"))},
+                      "context": _number(status.get("cache_max_tokens"))},
             "work": {"slots_effective": _number(concurrency.get("serving"))}}
 
 
@@ -554,8 +549,7 @@ def normalize_legacy(metrics: dict[str, Any], status: dict[str, Any]) -> dict[st
     return {"schema_version": 1, "source": "legacy-adapter", "sampled_at": _number(metrics.get("time")),
             "instance": {"boot_time": _number(status.get("started")), "server": _short(status.get("service"))},
             "model": {"id": _short(status.get("model")), "loaded": status.get("loaded") if isinstance(status.get("loaded"), bool) else None,
-                      "context": _number(status.get("cache_max_tokens")),
-                      **_vision_field(_object(status.get("vision")).get("enabled"))},
+                      "context": _number(status.get("cache_max_tokens"))},
             "work": {"slots_requested": None, "slots_effective": effective_slots,
                      "active": _number(live.get("running")) if "running" in live else (1 if live.get("state") in ("reading", "generating") else 0),
                      "occupied_slots": (sum(row["state"] != "idle" for row in reported_slots)

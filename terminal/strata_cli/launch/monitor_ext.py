@@ -237,16 +237,12 @@ class LaunchMonitor(MonitorApp):
             return
         event.stop()
 
-    def _connect_model(self) -> str:
-        return self.info.get("model") or ((self.latest or {}).get("model") or {}).get("id") or "strata"
-
     def _rendered(self) -> dict:
         h = self._harness()
         key = self.info.get("key") or ""
-        model = self._connect_model()
-        latest_model = (self.latest or {}).get("model") or {}
-        vision = latest_model.get("id") == model and latest_model.get("vision") is True
-        return harness.render(h, harness.target(self.info["url"], key, model, self.info.get("context"), vision=vision))
+        if not self.info.get("model"):
+            self.info["model"] = ((self.latest or {}).get("model") or {}).get("id") or "strata"
+        return harness.render(h, harness.target(self.info["url"], key, self.info.get("model") or ((self.latest or {}).get("model") or {}).get("id") or "strata", self.info.get("context")))
 
     def _copy(self) -> None:
         out = self._rendered()
@@ -292,7 +288,7 @@ class LaunchMonitor(MonitorApp):
         self._paint()
         key = self.info.get("key") or ""
         url = self.info["url"]
-        model = self._connect_model()
+        model = self.info.get("model") or "strata"
 
         def work() -> None:
             res = check.run_checks(h.id, url, key, model)

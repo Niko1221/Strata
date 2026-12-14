@@ -77,6 +77,11 @@ def parser() -> argparse.ArgumentParser:
     serve.add_argument("--queue-timeout", type=float, help="seconds to wait for the first engine turn (0.1..600)")
     serve.add_argument("--batch-telemetry", action=argparse.BooleanOptionalAction, default=None,
                        help="sample actual engine decode-window rows for the monitor (opt-in)")
+    serve.add_argument("--cache-type-k", help="native KV cache K type (f16, bf16, q8_0, q4_0, turbo2..turbo6)")
+    serve.add_argument("--cache-type-v", help="native KV cache V type (f16, bf16, q8_0, q4_0, turbo2..turbo6)")
+    serve.add_argument("--spin8-mode", help="native Spin(8) KV rotation mode")
+    serve.add_argument("--spin8-native-config", help="verified Spin(8) native capsule JSON path")
+    serve.add_argument("--spin8-native-sha256", help="expected lowercase SHA-256 of --spin8-native-config")
     serve.add_argument("--offline", action="store_true", help="disable remote image fetches and MCP/tool subprocesses")
     serve.add_argument("--ready-file", help="absolute path for a new instance record (use a private directory)")
     serve.add_argument("--shutdown-timeout", type=float, default=30,
@@ -156,6 +161,7 @@ def parser() -> argparse.ArgumentParser:
     components_engine.add_argument("--components-dir", default=None,
                                    help="the component folder (default: STRATA_COMPONENTS_DIR or the per-user folder)")
     components_engine.add_argument("--full", action="store_true", help="hash every file, not only the entrypoint")
+    components_engine.add_argument("--native-runner", choices=("qwen38_dense",))
     components_engine.add_argument("--output", choices=("human", "json"), default="human")
     from strata_cli import update_cmd
     update_parsers = update_cmd.add_parsers(sp, components_sp)
@@ -186,8 +192,14 @@ def parser() -> argparse.ArgumentParser:
     models_explain.add_argument("--output", choices=("human", "json"), default="human")
     models_import = models_sp.add_parser("import", help="preview an existing GGUF file set without adopting it")
     models_import.add_argument("path", metavar="PATH")
-    models_import.add_argument("--plan", action="store_true", required=True,
+    models_import_mode = models_import.add_mutually_exclusive_group(required=True)
+    models_import_mode.add_argument("--plan", action="store_true",
                                help="inspect only; adoption requires a qualified model workflow")
+    models_import_mode.add_argument("--native-dense", action="store_true", help="register a local dense Qwen3.8-27B native trial without copying weights")
+    models_import.add_argument("--install-dir")
+    models_import.add_argument("--context", type=int)
+    models_import.add_argument("--kv", choices=("auto", "f16", "k8v4", "spin8_k8v4", "f16_turbo2", "f16_turbo3", "f16_turbo4"))
+    models_import.add_argument("--output-language", choices=("ja", "model-default"))
     models_import.add_argument("--output", choices=("human", "json"), default="human")
     models_remove = models_sp.add_parser("remove", help="remove one of your own builds (a custom .gguf or .strata) from Strata's list: only its run settings go, your model files stay where they are")
     models_remove.add_argument("model_id", help="the build's id, as `strata models list` shows it")
@@ -533,6 +545,8 @@ def parser() -> argparse.ArgumentParser:
     tune_commands.add_tune_auto(tune_sp)
     tune_commands.add_presets(sp)
     from strata_cli.launch import cmd as launch_cmd
+    from strata_cli import tts
+    tts.add_parser(sp)
     launch_cmd.add_parsers(sp)
     monitor_commands.add_status(sp)
     monitor_commands.add_monitor(sp)
@@ -607,6 +621,11 @@ def _models(a: argparse.Namespace) -> int:
             return _error(str(exc), 2, a.output == "json")
         return _success(result, machine=a.output == "json", human=models_explain.words(result))
     if a.models_command == "import":
+        if a.native_dense:
+            from strata_control.qwen38_dense import register
+            result = register(a.path, directory=models.resolve_install(a.install_dir)[0] if a.install_dir else None,
+                              context=a.context, kv=a.kv, language=a.output_language)
+            return _success(result, machine=a.output == "json", human=f"Registered native trial {result['model']}: {result['config']}. Native load and quality remain unverified.")
         result = models.plan_import(a.path)
         if result["issues"]:
             if a.output == "json":
@@ -877,7 +896,9 @@ def _effective(cfg: dict, saved: dict | None, cli: argparse.Namespace | None = N
     origins = {}
     for key, default in (("host", "127.0.0.1"), ("port", 8095), ("parallel", None),
                          ("batch_groups", None), ("max_queue", None), ("queue_timeout", None),
-                         ("offline", False), ("batch_telemetry", False)):
+                         ("offline", False), ("batch_telemetry", False),
+                         ("cache_type_k", None), ("cache_type_v", None), ("spin8_mode", None),
+                         ("spin8_native_config", None), ("spin8_native_sha256", None)):
         explicit = getattr(cli, key, None) if cli is not None else None
         if key == "offline" and explicit is False:
             explicit = None
@@ -894,7 +915,8 @@ def _effective(cfg: dict, saved: dict | None, cli: argparse.Namespace | None = N
         values[key], origins[key] = value, origin
     profiles.validate_overrides({key: value for key, value in values.items() if key in
                                   ("host", "port", "parallel", "batch_groups", "max_queue", "queue_timeout",
-                                   "offline", "batch_telemetry")
+                                   "offline", "batch_telemetry", "cache_type_k", "cache_type_v",
+                                   "spin8_mode", "spin8_native_config", "spin8_native_sha256")
                                   and value is not None})
     if values["queue_timeout"] is not None and values["max_queue"] is None:
         raise ProfileError("queue_timeout requires max_queue to bound pending calls")
@@ -904,6 +926,13 @@ def _effective(cfg: dict, saved: dict | None, cli: argparse.Namespace | None = N
             raise ProfileError("parallel override conflicts with --batch/--slots in run config args")
     if values["batch_groups"] is not None and "--batch-groups" in cfg["args"]:
         raise ProfileError("batch_groups override conflicts with --batch-groups in run config args")
+    for key, flags in (("cache_type_k", ("--cache-type-k", "-ctk")),
+                       ("cache_type_v", ("--cache-type-v", "-ctv")),
+                       ("spin8_mode", ("--spin8-mode",)),
+                       ("spin8_native_config", ("--spin8-native-config",)),
+                       ("spin8_native_sha256", ("--spin8-native-sha256",))):
+        if values[key] is not None and origins[key] != "run_config" and any(f in cfg["args"] for f in flags):
+            raise ProfileError(f"{key} override conflicts with {flags[0]} in run config args")
     if values["offline"] and (cfg.get("mcp_servers") or cfg.get("before_load")):
         raise ProfileError("offline serving requires MCP servers and before_load to be absent")
     return values, origins
@@ -926,7 +955,10 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
     if cli is not None:
         server_args += ["--shutdown-timeout", str(cli.shutdown_timeout)]
     for key, flag in (("parallel", "--parallel"), ("batch_groups", "--batch-groups"),
-                      ("max_queue", "--max-queue"), ("queue_timeout", "--queue-timeout")):
+                      ("max_queue", "--max-queue"), ("queue_timeout", "--queue-timeout"),
+                      ("cache_type_k", "--cache-type-k"), ("cache_type_v", "--cache-type-v"),
+                      ("spin8_mode", "--spin8-mode"), ("spin8_native_config", "--spin8-native-config"),
+                      ("spin8_native_sha256", "--spin8-native-sha256")):
         if values[key] is not None and origins[key] != "run_config":
             server_args += [flag, str(values[key])]
     if values["offline"]:
@@ -943,10 +975,16 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
         effective_cfg["parallel"] = values["parallel"]
     if values["batch_groups"] is not None:
         effective_cfg["args"] += ["--batch-groups", str(values["batch_groups"])]
+    for key in ("cache_type_k", "cache_type_v", "spin8_mode", "spin8_native_config", "spin8_native_sha256"):
+        if values[key] is not None:
+            effective_cfg[key] = values[key]
     from serve.server import engine_args
     notes = io.StringIO()
-    with contextlib.redirect_stdout(notes):
-        engine_argv = engine_args(effective_cfg)
+    try:
+        with contextlib.redirect_stdout(notes):
+            engine_argv = engine_args(effective_cfg)
+    except ValueError as exc:
+        raise ProfileError(str(exc)) from None
     plan = {"profile": saved["id"] if saved else None, "profile_revision": revision,
             "source_config": str(path), "model_name": cfg.get("model_name"),
             "effective": values, "origin": origins, "server_argv": server_args,
@@ -1071,8 +1109,9 @@ def _serve(a: argparse.Namespace) -> int:
         return _success({"plan": plan}, machine=a.output == "json")
     # (#7418) `serve` starts the server in this process, not through the runtime start that points a run config's paths at the current Control / engine folder
     # after an update removed the old one: llama-swap and every other `strata serve --profile` start failed with FileNotFoundError until one `strata launch`.
-    from strata_control import cfg_paths
-    notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
+    from strata_control import cfg_paths, dsv41_paths
+    own_config = Path(plan["source_config"])
+    notes, problems = cfg_paths.repair([own_config, *(p for p in dsv41_paths.saved_configs() if p != own_config)])
     if notes and not a.quiet:
         for note in notes:
             print(note, file=sys.stderr if a.output == "jsonl" else sys.stdout, flush=True)
@@ -2193,6 +2232,13 @@ def _components_engine(a: argparse.Namespace) -> int:
     root = Path(a.components_dir) if a.components_dir else None
     try:
         report = engine_component.status(root, backend=a.backend, full=a.full)
+        if getattr(a, "native_runner", None):
+            try:
+                helper = engine_component.expand("component:strata-engine", {"backend": a.backend or "cuda", "native_runner": a.native_runner}, root=root)
+                selected = engine_component.read_manifest_any(Path(helper).parent)
+                report.update(usable=True, notice=None, engine={**selected.to_dict(), "exe": helper, "native_runner": a.native_runner})
+            except engine_component.EngineMissing as exc:
+                report.update(usable=False, notice=str(exc))
     except engine_component.ComponentProblem as exc:
         return _error(str(exc), 2, a.output == "json")
     code = 0 if report["usable"] else 5
@@ -2347,6 +2393,9 @@ def _run(a: argparse.Namespace) -> int:
             from strata_cli import completion
             sys.stdout.write(completion.script(parser(), a.shell))
             return 0
+        if a.command == "tts":
+            from strata_cli import tts
+            return tts.run(a)
         if a.command in ("launch", "connect"):
             from strata_cli.launch import cmd as launch_cmd
             return launch_cmd.run_launch(a) if a.command == "launch" else launch_cmd.run_connect(a)

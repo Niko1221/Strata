@@ -99,6 +99,7 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/hp_control.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -132,6 +133,11 @@ bool nv8211_batch_wide() {
 #include <cstring>
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
+
+#if defined(STRATA_Q4_PLE_BATCH_BUILD) && defined(STRATA_Q4_OPT) && defined(CUDART_VERSION) && \
+    !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#define STRATA_VERIFY_COMPACT_PLE_CUDA 1
+#endif
 
 #if defined(STRATA_GPU_METAL)
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
@@ -1111,6 +1117,19 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
+// All window types share this staging buffer, including deferred batches and pipelined windows.
+// A captured compact graph cannot consume FP32 rows if the table becomes unavailable.
+bool Verifier::stage_ple_rows(const uint32_t* rows, int tokens, std::string& err) {
+#if defined(STRATA_VERIFY_COMPACT_PLE_CUDA)
+    if (compact_ple_) {
+        if (ss_->ple.table->gather_raw_iq4nl(rows, (size_t) tokens, reinterpret_cast<uint8_t*>(h_ple_))) return true;
+        err = "verify: the mapped IQ4_NL table is unavailable for compact PLE staging";
+        return false;
+    }
+#endif
+    return ss_->ple.table->gather_batch(rows, (size_t) tokens, h_ple_, err);
+}
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -1212,6 +1231,25 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
+    // Choose the format once, before allocating staging and recording any CUDA graphs.
+    size_t ple_token_bytes = N * sizeof(float);
+#if defined(STRATA_VERIFY_COMPACT_PLE_CUDA)
+    compact_ple_ = false;
+    const char* compact = std::getenv("STRATA_Q4_VERIFY_PLE_COMPACT");
+    if (compact && std::strcmp(compact, "1") == 0 && ple_stage() && ss.ple.ready()) {
+        using namespace strata::kernels;
+        static_assert(PLE_HEAD_DIM == 128 && PLE_N_HEADS * PLE_ROW_BYTES == 1152);
+        compact_ple_ = g.n_embd == NG_N_EMBD && g.n_layers == 40 && ss.ple.table->mode() == PleIo::Mmap &&
+                       ss.ple.table->is_iq4nl();
+        if (compact_ple_) {
+            ple_token_bytes = PLE_N_HEADS * PLE_ROW_BYTES;
+            std::fprintf(stderr, "strata verify: STRATA_Q4_VERIFY_PLE_COMPACT=1: mapped IQ4_NL, %zu bytes/token on CUDA%d\n",
+                         ple_token_bytes, device_);
+        } else {
+            std::fprintf(stderr, "strata verify: compact PLE requires Qwen4 Lite with a mapped IQ4_NL table, keeping FP32 staging\n");
+        }
+    }
+#endif
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
@@ -1220,7 +1258,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(2 * strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_parent_, (void**) &m_tree_parent_) &&
               mapped(strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_anc_, (void**) &m_tree_anc_) &&
               mapped(16 * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_) &&
-              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
+              mapped(T * ple_token_bytes, (void**) &h_ple_, (void**) &m_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
@@ -1434,6 +1472,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         idx_raw_L_ = b.take<float>(nQ * T * ID); qidx_ = b.take<float>(T * IQ * ID);
         scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        // Part of the verifier's normal allocation, including its sizing pass.
+        // No allocator, host reads or cross-session state during CUDA capture.
+        photon_bytes_ = strata::kernels::qsa_photon_on() && max_blocks_ > 2048
+            ? strata::kernels::qsa_photon_scratch_bytes(T, max_blocks_) : 0;
+        photon_scratch_ = photon_bytes_ ? b.take<uint8_t>(photon_bytes_) : nullptr;
+#endif
         if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
             topk_scratch_ = b.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
@@ -2121,7 +2166,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             if (grp == 0) {
                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
-                copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+#if defined(STRATA_VERIFY_COMPACT_PLE_CUDA)
+                if (compact_ple_) {
+                    // broadcast_streams already consumed emb_ on this stream. Reuse its T*N floats to
+                    // copy each packed row once over PCIe, then read its scales and nibbles in VRAM.
+                    constexpr int64_t bytes = PLE_N_HEADS * PLE_ROW_BYTES;
+                    static_assert(bytes % 16 == 0 && bytes <= NG_N_EMBD * sizeof(float));
+                    copy_from_mapped(emb_, m_ple_, T * (bytes / sizeof(float)), cs);
+                    ple_iq4nl_dequant(reinterpret_cast<const uint8_t*>(emb_), (int64_t) T * PLE_N_HEADS, ple_, cs);
+                } else
+#endif
+                    copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             static const bool ple_batch_env = [] {
@@ -2955,8 +3010,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                         return;
                     }
-                    qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
-                                     s, scores_ + (size_t) tb * max_blocks_, ns);
+                    bool photon = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    // A split, tree or batched window can have independent step orders.
+                    if (photon_scratch_ && G == 1 && !tree_rec_ && !batch_rec_) {
+                        photon = qsa_block_scores_photon_steps(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                            step_ + tb * kStepCount, n, max_blocks_, cap_, s, scores_ + (size_t) tb * max_blocks_,
+                            photon_scratch_, photon_bytes_, ns);
+                        if (photon) {
+                            static const bool logged = [] {
+                                std::fprintf(stderr, "strata verify: QSA selection path: PHOTON KV (verifier scratch)\n");
+                                return true;
+                            }();
+                            (void) logged;
+                        }
+                    }
+#endif
+                    if (!photon) {
+                        qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
+                                         s, scores_ + (size_t) tb * max_blocks_, ns);
+                    }
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
                                    sel_ + (size_t) tb * cap_, ns);
 #if !defined(STRATA_GPU_METAL)
@@ -3965,6 +4038,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 LoopTarget::kMlp, n, cs, cd_omega_ + tb);
 #endif
         stamp(l, 24, grp);
+#if defined(STRATA_HP_Q4_CUDA)
+        // Mix the residual once before the deferred FFN write, including graph replay.
+        strata::kernels::hp_residual_mix(Rt(tb), N, HC, n, cs);
+#endif
 #ifdef STRATA_WITH_LOOP
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
         // after it, as the prompt path does. Always captured when loop_on so per-token thinking gating and per-request
@@ -4350,8 +4427,11 @@ void Verifier::refresh_ar() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    return capture_variant(T, active_tree_ != nullptr, err);
+}
+
+bool Verifier::capture_variant(int T, bool is_tree, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    const bool is_tree = active_tree_ != nullptr;
     cudaGraphExec_t& exec_t = is_tree
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -5102,7 +5182,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!stage_ple_rows(ple_rows, T, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -5111,7 +5191,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         flag_raised = true;
     } else if (!pre && peer_autonomous_ && do_ple) {
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+        if (!stage_ple_rows(ple_rows, T, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);
@@ -5248,7 +5328,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!stage_ple_rows(ple_rows, T, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
@@ -5385,7 +5465,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!stage_ple_rows(ple_rows, T, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -6835,6 +6915,75 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     return true;
 }
 
+#if defined(STRATA_Q4_PRECAPTURE_CUDA)
+bool Verifier::precapture_q4(const std::vector<int>& widths, int tree_max, bool& no_vram, std::string& err) {
+    no_vram = false;
+    if (!g_ || !ss_ || released_.load() || fl_active_ || commit_live_ || prelaunched_ || batch_rec_ || active_tree_) {
+        err = "verify: precapture requires an idle initialized stage";
+        return false;
+    }
+    if (widths.empty() || tree_max < 0 || tree_max > max_t_ || tree_max > strata::spec::TreePlan::kMaxT ||
+        (tree_max && (next_ || lb_ > 0))) {
+        err = "verify: invalid precapture widths or split tree";
+        return false;
+    }
+    for (int t : widths) {
+        if (t < 1 || t > max_t_ || ((next_ || lb_ > 0) && t > strata::kernels::kVerifyNarrowT)) {
+            err = "verify: precapture width exceeds stage capacity";
+            return false;
+        }
+    }
+    const OnDevice on(device_);
+    if (commit_pending_ && !wait_commit(err)) return false;
+    refresh_ar();   // the stage's actual residency, including any outstanding expert loans
+    // Keep earlier captures. If this pass runs out of VRAM, release only the handles it added
+    // on this device, leaving the regular first-use and eviction policy available.
+    struct Scope {
+        int& select;
+        bool& no_evict;
+        int previous_select;
+        bool previous_no_evict;
+        std::vector<cudaGraphExec_t*> added;
+        ~Scope() {
+            select = previous_select;
+            no_evict = previous_no_evict;
+            for (auto* slot : added) {
+                (void) cudaGraphExecDestroy(*slot);
+                *slot = nullptr;
+            }
+        }
+    } guard{sel_long_, no_window_eviction_, sel_long_, no_window_eviction_, {}};
+    no_window_eviction_ = true;
+    auto ensure = [&](cudaGraphExec_t& slot, auto record) {
+        if (slot) return true;
+        capture_oom_ = false;
+        if (!record()) {
+            no_vram = capture_oom_;
+            return false;
+        }
+        guard.added.push_back(&slot);
+        return true;
+    };
+    // Recording uses stable device/mapped addresses. No run(), launch, fabricated tokens,
+    // commit replay or session reset: the live QSA tail, GDN and PLE history stay untouched.
+    for (int sl = 0; sl < (select_long_on() ? 2 : 1); ++sl) {
+        sel_long_ = sl;
+        for (int t : widths) {
+            auto& slot = ar_off_ ? exec_nr_[sl][t] : exec_[sl][t];
+            if (!ensure(slot, [&] { return capture_variant(t, false, err); })) return false;
+        }
+        for (int t = 2; t <= tree_max; ++t) {
+            auto& slot = ar_off_ ? exec_tree_nr_[sl][t] : exec_tree_[sl][t];
+            if (!ensure(slot, [&] { return capture_variant(t, true, err); })) return false;
+        }
+    }
+    if (!ensure(commit_exec_, [&] { return capture_commit(err); })) return false;
+    if (tree_max >= 2 && !ensure(commit_tree_exec_, [&] { return capture_commit_tree(err); })) return false;
+    guard.added.clear();
+    return true;
+}
+#endif
+
 bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
     no_vram = false;
 #if defined(STRATA_GPU_METAL)
@@ -6912,7 +7061,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
             batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) S * PLE_N_HEADS);
             batch_ple_pending_ = true;
-        } else if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+        } else if (!stage_ple_rows(ple_rows, S, err)) return false;
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
     // decoding may change the prefix length after comparing the draft with these picks.
@@ -7009,7 +7158,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                 const Clock::time_point tp = Clock::now();
                 bool ok = false;
                 try {
-                    ok = ss_->ple.table->gather_batch(batch_ple_rows_.data(), (size_t) S, h_ple_, err);
+                    ok = stage_ple_rows(batch_ple_rows_.data(), S, err);
                 } catch (const std::exception& e) {
                     err = std::string("verify batch: PLE gather: ") + e.what();
                 } catch (...) {
@@ -7684,7 +7833,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_host += ms_since(t0);
     strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
     if (peer_autonomous_ && fl_ple_) {
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (!stage_ple_rows(pl_ple_rows_.data(), T, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         fl_ple_ = false;
@@ -7731,7 +7880,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     auto gather_ple = [&]() -> bool {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (!stage_ple_rows(pl_ple_rows_.data(), T, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);

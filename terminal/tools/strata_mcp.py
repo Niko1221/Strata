@@ -175,12 +175,10 @@ if WIN:
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_BREAKAWAY_FROM_JOB = 0x200, 0x08000000, 0x01000000
 
 
-def ready_pack_dir(target, md) -> "Path | None":
-    """Where setup keeps a ready-made pack (a size whose setup entry names a `repo`): <data>/models/<owner>--<repo> (setup.py ready_where). The family tag
-    folder is where the other models' GGUF files go; looking only there made "Download and prepare" ask for the whole pack's size on a pack that was
-    already on the disk (#4892). None for a size that names no repository."""
-    repo = md.get("repo") if isinstance(md, dict) else None
-    return Path(target) / "models" / str(repo).replace("/", "--") if repo else None
+def ready_pack_dir(target: Path, md: dict) -> Path | None:
+    """The repository folder used by setup.ready_where for a ready-made model pack."""
+    repo = md.get("repo")
+    return target / "models" / repo.replace("/", "--") if repo else None
 
 
 def log(msg: str) -> None:
@@ -602,7 +600,6 @@ class Strata:
         # tests: the interpreter that runs setup / the server. The app's Control runs the installer on its own Python.
         self.python_override: str | None = sys.executable if CONTROL else None
         self.health_timeout = 2.0
-        self._non_strata_ports: set[int] = set()        # #6475: unconfigured fallback ports that already answered as non-Strata
 
     # ---- setup.py's own tables and logic
     def setup_module(self):
@@ -648,6 +645,9 @@ class Strata:
         for f, d in (getattr(s, "OWN_PATH_FAMILIES", None) or {}).items():
             out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"),
                       "vision": bool(d.get("vision", True)), "own_path": True, **({"feed": True} if d.get("feed") else {})}
+        for f, d in (getattr(s, "MULTI_FILE_FAMILIES", None) or {}).items():     # DeepSeek-V4.1-Flash: nine shards, its own engine
+            out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"),
+                      "vision": bool(d.get("vision", False)), "own_path": True, "multi_file": True}
         if self.hy4_visible() or self.hy4_gguf_visible():   # Tencent Hy4-Flash (setup.py HY4_FAMILIES): the `.strata` builds (listed once there is a source or the files are here) and AngelSlim's GGUF builds (on an NVIDIA computer)
             for f, d in (getattr(s, "HY4_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "hy4": True}
@@ -720,13 +720,17 @@ class Strata:
             return False
 
     def own_size_names(self) -> list:
-        """The size names of the families that have an engine path of their own (Qwen3.6, Hy4-Flash, Inkling-2-Mini): the install tool accepts them as `model`."""
+        """The size names of the families that have an engine path of their own (Qwen3.6, DeepSeek-V4.1-Flash, Hy4-Flash, Inkling-2-Mini): the install tool accepts them as `model`."""
         s = self.setup_module()
         names = []
-        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
+        for table in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
             for fam in (getattr(s, table, None) or {}).values():
                 names.extend(n for n in fam.get("models", {}) if n not in names)
         return names
+
+    def multi_family(self, family) -> dict | None:
+        """setup.py's MULTI_FILE_FAMILIES entry (DeepSeek-V4.1-Flash), else None."""
+        return (getattr(self.setup_module(), "MULTI_FILE_FAMILIES", None) or {}).get(family)
 
     def hy4_fit_row(self, build, ram, usable, vision: bool = True) -> dict | None:
         """Where Hy4-Flash `build`'s experts go on this PC (hy4_fit.place) and whether it is the recommended build; None when the RAM is not known."""
@@ -1076,6 +1080,13 @@ class Strata:
     def own_size(self, family, model) -> dict | None:
         """One size of an own-path family as a model-table row for install_plan / model_table (None: not an own-path size).
         The download is the GGUF; the picture reader (mmproj, ~0.9 GB) is counted by the plan when pictures are on."""
+        big = self.multi_family(family)
+        if big and model in big["models"]:
+            # nine shards; the memory the weights need is VRAM + RAM together WITHOUT the n-gram table (it stays on the SSD)
+            gb = sum(big["sha256"][n][0] for n in [*big["models"][model]["shards"], *big["models"][model].get("shared", [])]) / 1e9
+            return {"about": big["models"][model]["about"], "download_gb": round(gb, 1), "ram_gb": big["models"][model]["ram_gb"],
+                    "arena_gb": round(float(big["models"][model]["ram_gb"]) - 17.0, 1), "mem_total": True, "vision": bool(big.get("vision", True)),
+                    "engine": None, "families": (family,), "multi_file": True}
         d = (getattr(self.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
         if not d and family in (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}):
             return self.hy4_size(family, model)
@@ -1105,6 +1116,7 @@ class Strata:
     def sizes_of(self, models, family) -> list:
         """The family's sizes as setup lists them: an experimental one last (never the default)."""
         own = ((getattr(self.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
+               or self.multi_family(family)
                or (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "INKLING_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "LING32_FAMILIES", None) or {}).get(family)
@@ -1278,21 +1290,6 @@ class Strata:
         except Exception:                               # noqa: BLE001 - no engine, an unknown component, a damaged folder: missing
             return False
 
-    @staticmethod
-    def context_arg(cfg: dict, val) -> str | None:
-        """The context word of a run config by the ONE table of strata_control.models.context_flags (the Qwen4 .strata tiers spell it --max-ctx; the page compares it with its own choice, and a context it
-        cannot read made every Load model of an installed tier run the setup again).  An older strata_control without the table: the flags this reader always knew."""
-        try:
-            from strata_control import models as control_models
-            flags = control_models.context_flags(cfg.get("arch"))
-        except Exception:                               # noqa: BLE001
-            flags = ("--context",) if cfg.get("arch") == "hy4-flash" else ("--ctx",) if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else ()
-        for flag in flags:
-            word = val(flag)
-            if word is not None:
-                return word
-        return None
-
     def describe_config(self, path: Path, usage: dict | None = None) -> dict:
         cfg = self.read_config(path)
         a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
@@ -1315,7 +1312,7 @@ class Strata:
         own_usage = (usage or self.disk_usage())["models"].get(tag) or {"gb": 0.0, "bytes": 0, "shared_bytes": 0}
         plan = self.removal_plan(path)
         return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
-                "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or self.context_arg(cfg, val)),
+                "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or (val("--context") if cfg.get("arch") == "hy4-flash" else None) or (val("--ctx") if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else None)),
                 "kv": val("--kv") or (cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
                 else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
@@ -1336,10 +1333,7 @@ class Strata:
     def tier_update_of(cfg: dict) -> dict | None:
         try:
             from strata_control import qwen4_update
-            info = qwen4_update.update_for_config(cfg)
-            if info is not None and hasattr(qwen4_update, "engine_plan"):          # W1-13: the engine step of the same Update (None: the engine here is good enough); cheap, no network
-                info = {**info, "engine": qwen4_update.engine_plan(cfg)}
-            return info
+            return qwen4_update.update_for_config(cfg)
         except Exception:                               # noqa: BLE001 - an older strata_control without the module: no update to offer
             return None
 
@@ -1755,7 +1749,7 @@ class Strata:
                 if g.get("uma") and g.get("usable"):
                     g["usable"], g["problem"] = False, "integrated graphics: Strata uses the NVIDIA card in this computer"
         try:                                            # does the card drive a display?  (the app keeps less VRAM free on one that does not, #3215)
-            mark_display(nv + amd, nvidia_display_active() if nv else {}, windows_desktop_adapters() if WIN and (amd or nv) else [])
+            mark_display(nv + amd, nvidia_display_active() if nv else {}, windows_desktop_adapters() if WIN and amd else [])
         except Exception:                               # noqa: BLE001 - unknown stays unknown: the app then keeps its safety default
             pass
         try:                                            # the reserve setup writes for this chip when a run config names none (strata_control/setup_config.py UMA_WIN_RESERVE_MIB, G16):
@@ -1939,6 +1933,9 @@ class Strata:
             if sizes:
                 out.append({"family": family, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                             "images": any(x["images"] for x in sizes), "sizes": sizes})
+        ds = self._mac_deepseek(hw, have)                # DeepSeek-V4.1-Flash on the Mac (0.2.7.1): after Qwen, never the default
+        if ds is not None:
+            out.append(ds)
         strata_builds, gguf_builds = self.hy4_visible(), self.hy4_gguf_visible(hw)
         if strata_builds or gguf_builds:
             usable = self.engine_gpus(hw) or ([{"unified_gb": ram}] if ram else [])
@@ -2039,6 +2036,60 @@ class Strata:
                     out.append({"family": f, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                                 "images": True, "sizes": sizes})
         return self._feed_rows(out, S)
+
+    def dsv41_engine_exe(self) -> Path | None:
+        """The installed strata-dsv41 (STRATA_DSV41_EXE, else the newest package in the engine-dsv41 folders of this install), None when there is none; only looked at, never started."""
+        from strata_control import dsv41_engine
+        own = (os.environ.get("STRATA_DSV41_EXE") or "").strip()
+        if own:
+            return Path(own) if Path(own).is_file() else None
+        roots = [self.root, self.src]
+        try:
+            S = self.setup_module()
+            roots += [Path(S.ROOT), Path(S.home())]
+        except Exception:                                    # noqa: BLE001 - the roots above are enough
+            pass
+        for r in roots:
+            found = dsv41_engine.find(Path(r) / dsv41_engine.DIR)
+            if found is not None:
+                return found
+        return None
+
+    def mac_deepseek_pictures(self) -> bool:
+        """DeepSeek reads pictures on a Mac when the installed engine has the Metal picture tower, or when no engine is installed yet (the first start fetches the newest and setup
+        looks again); False for an engine without it."""
+        from strata_control import dsv41_engine
+        return dsv41_engine.mac_vision_state(self.dsv41_engine_exe()) != "no"
+
+    def _mac_deepseek(self, hw: dict, have: set) -> dict | None:
+        """DeepSeek-V4.1-Flash for a Mac: the official sets that were run on one (strata_control/dsv41_fit.MAC_SET_PACK), with the Mac fit words.
+        None when setup.py has no DeepSeek family (an older Terminal)."""
+        big = self.multi_family("deepseek41")
+        if not big:
+            return None
+        from strata_control import dsv41_fit
+        mf, ram = self.mac(), float(hw.get("ram_gb") or 0)
+        mac_pics = self.mac_deepseek_pictures()
+        sizes = []
+        for m in big["models"]:
+            if m not in dsv41_fit.MAC_SET_PACK:
+                continue
+            d = self.own_size("deepseek41", m)
+            if d is None:
+                continue
+            tag = (big.get("tag", "") + m).lower()
+            sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"], "experimental": False,
+                          "images": mac_pics, "images_reader": "gpu" if mac_pics else "none",       # the engine's own picture tower, when the installed engine has it (dsv41_engine.MARK_MAC_VISION): docs/DEEPSEEK_MAC.md
+                          "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": True, "multi_file": True,
+                          "disk_gb": self.dsv41_disk_gb(d), "engine_min": None,
+                          "memory_gb": round(float(d["ram_gb"]), 1), "fit_gb": self.dsv41_files_gb(hw, m, d),
+                          "on_this_pc": ("may run slower" if ram and ram < mf.MIN_STREAM_RAM_GB
+                                         else self.dsv41_words(hw, m, installed=tag in have)),
+                          "installed": tag in have, "id": tag, "gpu_options": None})
+        if not sizes:
+            return None
+        return {"family": "deepseek41", "title": big["title"], "about": big.get("about"), "experimental": False,
+                "images": False, "sizes": sizes}
 
     def recommend(self, hw: dict) -> dict:
         """setup.py's own rules: the size it preselects (IQ3_XXS from 60 GB of RAM, else the first, Q2_0), the
@@ -2169,6 +2220,8 @@ class Strata:
         for f, fd in sorted(families.items(), key=lambda kv: bool(kv[1].get("feed"))):      # the signed feed's models after the built-in ones (False sorts first, the order is kept)
             sizes = []
             for m in self.sizes_of(models, f):
+                if f == "deepseek41" and self.dsv41_not_here(m):      # the Unsloth 1-bit sets on a DGX Spark: not offered until a Spark run passes
+                    continue
                 if q4_offered is not None and f == "qwen4-35b-a3b" and m not in q4_offered:
                     continue
                 own = self.own_size(f, m)
@@ -2178,12 +2231,16 @@ class Strata:
                     if (own.get("gguf") and not self.hy4_gguf_visible(hw) and tag not in have) or (not own.get("gguf") and not self.hy4_visible()):
                         continue
                 # the model's files without the lookup table's file (download size minus the table) against the card's memory plus the RAM: "fits" or "may run slower"
-                # (strata_control/fit_label.py, the owner's one rule)
+                # (strata_control/fit_label.py, the owner's one rule); DeepSeek's own words keep the one thing that is not about memory: the free disk
                 memory_gb = round(float(d["ram_gb"]) if d.get("mem_total") else float(d.get("arena_gb") or d["ram_gb"]) + 1.0, 1)      # the placement estimate (experts + dense)
-                fit_gb = fit_label.files_gb(f, m, d)          # what the label and the Terminal's "Needs" column use
+                multi = bool(own and own.get("multi_file"))
+                fit_gb = self.dsv41_files_gb(hw, m, d) if multi else fit_label.files_gb(f, m, d)          # what the label and the Terminal's "Needs" column use
                 verdict = None
                 if ram is not None:
-                    verdict = fit_label.label(fit_gb, ram, card_room)
+                    if multi:                               # DeepSeek-V4.1-Flash: strata_control/dsv41_fit.py (every card, the Engram table on the SSD)
+                        verdict = self.dsv41_words(hw, m, installed=tag in have)
+                    else:
+                        verdict = fit_label.label(fit_gb, ram, card_room)
                 hy4 = None
                 ink = None
                 ling = None
@@ -2225,8 +2282,10 @@ class Strata:
                               "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"),
                               # RAM + VRAM the weights need together, WITHOUT the n-gram table (that stays on the SSD): Gyro states it
                               # (mem_total), for the rest the experts plus ~1 GB for the dense part (Swift IQ2_XS: 35.5 + 1 = 36.5)
-                              "mem_total": bool(d.get("mem_total")), "multi_file": False,
-                              "disk_gb": None,
+                              "mem_total": bool(d.get("mem_total")), "multi_file": bool(own and own.get("multi_file")),
+                              # DeepSeek only: the free disk the set needs, from the set itself (the download: model files, n-gram table, drafter and
+                              # metadata, plus the pack folder and room to work, strata_control/dsv41_fit.DISK_HEADROOM_GB): 2.00 and 2.25 differ
+                              "disk_gb": self.dsv41_disk_gb(d) if own and own.get("multi_file") else None,
                               # the first engine that reads this size's files (setup.py "engine"); the app says "needs a newer engine"
                               # with the update step when the installed one is older. None: any engine that setup accepts.
                               "engine_min": ".".join(map(str, d["engine"])) if d.get("engine") else None,
@@ -2235,10 +2294,13 @@ class Strata:
                               # #5715): the app's context estimate and its warning use these; absent for every other model
                               **({"context_fit": d["context_fit"]} if d.get("context_fit") else {}),
                               "on_this_pc": verdict, "installed": tag in have, "id": tag,
-                              "rdna4_faster": None,
+                              # DeepSeek only: does the engine's `--experts auto` give 5 here? (strata_control/dsv41_fit.py rdna4_faster: one RDNA4 card, or
+                              # several holding half of the experts); the app's Speed label says so. None: the app's own rules (16 GiB, integrated) decide.
+                              "rdna4_faster": self.dsv41_rdna4_faster(hw, m) if own and own.get("multi_file") else None,
                               # which graphics cards to use for it (strata_control/gpu_fit.py, the one rule app / Terminal / setup share):
                               # only with two or more cards that count; "recommended" names the pre-selected option
-                              "gpu_options": None if own else self.gpu_options(d, ram, hw)})   # Qwen3.6 runs on one card so far
+                              "gpu_options": (self.dsv41_options(hw, m) if own and own.get("multi_file")
+                                              else None if own else self.gpu_options(d, ram, hw))})   # Qwen3.6 runs on one card so far
             if not sizes and fd.get("hy4"):             # Hy4-Flash with no build offered on this computer (no source or files for the `.strata` builds, no NVIDIA card for the GGUF ones): no group
                 continue
             out.append({"family": f, "title": fd["title"], "about": fd.get("about"),
@@ -2261,6 +2323,116 @@ class Strata:
                 out.append({"family": fid, "title": u["title"], "about": u["reason"], "experimental": False, "images": False, "sizes": [], "feed": True,
                             "available": False, "unavailable_reason": u["reason"]})
         return out
+
+    @staticmethod
+    def dsv41_not_on_mac() -> tuple:
+        """The DeepSeek sets the Metal engine cannot run yet (IQ1_S experts): strata_control/dsv41_fit.MAC_NOT_YET."""
+        from strata_control import dsv41_fit
+        return dsv41_fit.MAC_NOT_YET
+
+    @staticmethod
+    def dsv41_not_here(model: str) -> str | None:
+        """The plain line when this computer (a Mac, a DGX Spark) is not offered `model`, else None: strata_control/dsv41_fit.not_here."""
+        from strata_control import dsv41_fit
+        return dsv41_fit.not_here(model)
+
+    @staticmethod
+    def dsv41_not_on_mac_line() -> str:
+        from strata_control import dsv41_fit
+        return dsv41_fit.MAC_NOT_YET_LINE
+
+    @staticmethod
+    def dsv41_disk_gb(d: dict) -> float:
+        """The free disk a DeepSeek set needs: its whole download plus the pack and room to work (the card text says "about")."""
+        from strata_control import dsv41_fit
+        return round(float(d["download_gb"]) + dsv41_fit.DISK_HEADROOM_GB, 1)
+
+    def dsv41_plan(self, hw, disk_free=None, only=None, model=None) -> dict:
+        """strata_control/dsv41_fit.plan for this computer; `only`: the card numbers a launch names (else every card that counts)."""
+        from strata_control import dsv41_fit
+        cards = list((hw or {}).get("gpus", []))
+        if only:
+            cards = [c for c in cards if int(c.get("index", -1)) in {int(i) for i in only}]
+        return dsv41_fit.plan(cards, (hw or {}).get("ram_gb"), disk_free, vendor=(hw or {}).get("engine_vendor"), model=model, named=bool(only))
+
+    def dsv41_words(self, hw, model=None, installed: bool = False) -> str:
+        """The catalog's `on_this_pc` text for DeepSeek-V4.1-Flash, with the disk it needs (download and preparation) beside the memory: a set that
+        fits in memory but not on the disk is "tight", never refused (strata_cli/launch/catalog.verdict reads its first words)."""
+        words = self._dsv41_memory_words(hw, model)
+        free = (hw or {}).get("disk_free_gb")
+        if installed or free is None or words.startswith("does not fit"):
+            return words
+        pl = self.dsv41_plan(hw, free, model=model)
+        from strata_control import dsv41_fit
+        left = self.dsv41_left_gb(model, pl["download_gb"])                   # only what still has to be downloaded (files already here count as done)
+        need = left + dsv41_fit.DISK_HEADROOM_GB                             # + the pack (MBs) and room to work
+        if left > 0.05 and free < need:
+            return (f"tight: it needs about {need:.0f} GB of free disk space (the rest of the download and its preparation) and this computer has "
+                    f"{free:.0f} GB free; free some space or choose another drive when you install it ({words})")
+        return words
+
+    def dsv41_left_gb(self, model, default: float) -> float:
+        """GB of this DeepSeek set's files still to be downloaded: the files already in Strata's models folder (the right size; the first release's
+        names count too) are done, so the disk check asks only for the rest.  Files the person keeps elsewhere (--model-path) are handled by the plan.
+        `default`: what to answer when the tables cannot be read (the whole download)."""
+        S = self.setup_module()
+        try:
+            fam = S.MULTI_FILE_FAMILIES["deepseek41"]
+            md = fam["models"][model]
+            models = self.data_dir() / "models"
+            folder, shared = models / (fam["tag"] + model), models / (fam["tag"] + "shared")
+            left = 0
+            for where, names in ((folder, md["shards"]), (shared, md.get("shared", []))):
+                for n in names:
+                    for cand in (n, getattr(S, "DSV41_LEGACY_NAMES", {}).get(n)):
+                        if cand and (where / cand).is_file() and (where / cand).stat().st_size == S.DSV41_ALL_FILES[cand][0]:
+                            break
+                    else:
+                        left += S.DSV41_ALL_FILES[n][0]
+            return left / 1e9
+        except Exception:                                    # noqa: BLE001 - a hint for the menu: when unsure, count the whole download
+            return default
+
+    def dsv41_files_gb(self, hw, model, d=None) -> float:
+        """DeepSeek-V4.1-Flash's size for the fit label: the set's download minus its Engram file (the plan knows both; the catalog's `download_gb` when it cannot say)."""
+        try:
+            pl = self.dsv41_plan(hw, model=model)
+            return round(float(pl["download_gb"]) - float(pl["engram_gb"]), 1)
+        except Exception:                                  # noqa: BLE001 - a figure for the list: never break the model list
+            return round(float((d or {}).get("download_gb") or 0.0), 1)
+
+    def _dsv41_memory_words(self, hw, model=None) -> str:
+        """The memory part of DeepSeek-V4.1-Flash's `on_this_pc`: "fits" or "may run slower" (strata_control/fit_label.py: the set's files without its Engram table
+        against every card's memory plus the RAM; a Mac or a chip that shares the RAM: the plan's own count of what is read from the SSD).  No card gets the same two
+        words.  The plan's lines say the rest."""
+        from strata_control import fit_label
+        pl = self.dsv41_plan(hw, model=model)
+        v = pl["verdict"]
+        if v == "unknown" or pl.get("ram_gb") is None:
+            return "not checked (this computer's memory could not be read)"
+        if pl.get("mac"):                       # an Apple Silicon Mac: one pool of unified memory, the rest of the experts streams from the SSD
+            return fit_label.FITS if pl["mac_verdict"] == "fits" else fit_label.SLOWER
+        if pl.get("uma"):                       # Ryzen AI Max (Strix Halo, Windows): the graphics memory is the RAM, counted once
+            return fit_label.FITS if float(pl.get("streamed_gb") or 0.0) <= 0.0 else fit_label.SLOWER
+        size = float(pl["download_gb"]) - float(pl["engram_gb"])
+        return fit_label.label(size, pl["ram_gb"], sum(float(c.get("vram_gb") or 0.0) for c in pl["cards"]))
+
+    @staticmethod
+    def dsv41_rdna4_faster(hw, model) -> bool | None:
+        from strata_control import dsv41_fit
+        try:
+            return dsv41_fit.rdna4_faster(list((hw or {}).get("gpus", [])), model, (hw or {}).get("engine_vendor"))
+        except Exception:                                  # noqa: BLE001 - a convenience for the label: never break the model list
+            return None
+
+    def dsv41_options(self, hw, model=None) -> dict | None:
+        """gpu_fit-shaped card choices for DeepSeek-V4.1-Flash: every card (recommended: the model is bigger than any one card), or the
+        largest alone; each with the placement words."""
+        from strata_control import dsv41_fit
+        try:
+            return dsv41_fit.options(list((hw or {}).get("gpus", [])), (hw or {}).get("ram_gb"), (hw or {}).get("engine_vendor"), model=model)
+        except Exception:                                  # noqa: BLE001 - the choice is a convenience: never break the model list
+            return None
 
     @staticmethod
     def images_reader(vram) -> str:
@@ -2296,39 +2468,28 @@ class Strata:
 
     @staticmethod
     def default_port() -> int:
-        """Default model server port: STRATA_MODEL_PORT when set, else DEFAULT_PORT (8080)."""
-        return Strata.configured_default_port() or DEFAULT_PORT
+        """Default model server port: STRATA_MODEL_PORT when set, else DEFAULT_PORT (8080).
 
-    @staticmethod
-    def no_default_port() -> bool:
-        """Whether STRATA_NO_DEFAULT_PORT disables probing the unconfigured fallback default port (8080)."""
-        return (os.environ.get("STRATA_NO_DEFAULT_PORT") or "").strip().lower() in ("1", "true", "yes", "on")
+        describe_config names this for every config that records no port of its own; missing it made
+        strata_status - the app's only hardware read - crash with AttributeError, so the app showed
+        "no compatible graphics card" and every GPU fit degraded to a CPU-only plan (found live on the
+        owner's RTX 5060 Ti + RTX 3080, where NVFP4 said "0 GB of graphics memory, 39 GB of RAM")."""
+        return Strata.configured_default_port() or DEFAULT_PORT
 
     def ports(self, port: int | None) -> list[int]:
         if port:
             return [port]
-        ps = [p for p in ([self.state("server").get("port")] + [self.describe_config(c)["port"] for c in self.configs()])
-              if isinstance(p, int) and 1 <= p <= 65535]
-        explicit = self.configured_default_port()
-        if explicit is not None:
-            if explicit not in ps and explicit not in self._non_strata_ports:
-                ps.append(explicit)
-        elif not ps and not self.no_default_port():
-            # #6475: only probe DEFAULT_PORT (8080) as a fallback when no Strata configs/servers name other ports,
-            # STRATA_NO_DEFAULT_PORT is not set, and 8080 has not already answered as a non-Strata listener.
-            if DEFAULT_PORT not in self._non_strata_ports:
-                ps.append(DEFAULT_PORT)
-        return list(dict.fromkeys(int(p) for p in ps))
+        ps = [self.state("server").get("port")] + [self.describe_config(c)["port"] for c in self.configs()]
+        return list(dict.fromkeys(int(p) for p in [*ps, DEFAULT_PORT] if isinstance(p, int)))
 
     def api_key_for(self, port: int) -> str | None:
         """The key a config of this folder set for that port (used for our own requests; never shown)."""
         def real(cfg):                                   # "api_key": "none" = served without a key on purpose
             k = cfg.get("api_key")
             return k if k and str(k).strip().lower() != "none" else None
-        fallback = self.default_port()
         for c in self.configs():
             cfg = self.read_config(c)
-            if real(cfg) and int(cfg.get("port", fallback)) == port:
+            if real(cfg) and int(cfg.get("port", DEFAULT_PORT)) == port:
                 return cfg["api_key"]
         for c in self.configs():
             if real(self.read_config(c)):
@@ -2349,15 +2510,12 @@ class Strata:
         nothing."""
         base = f"http://127.0.0.1:{port}"
         if not port_accepts(port):
-            self._non_strata_ports.discard(port)
             return None
         st, health = http_json(base + "/health", timeout=self.health_timeout)
         if st == 0:
             return None
         if st != 200 or not isinstance(health, dict) or health.get("service") != "strata":
-            self._non_strata_ports.add(port)
             return {"port": port, "other": True, "note": "something else answers on this port (not a Strata server)"}
-        self._non_strata_ports.discard(port)
         info = {"port": port, "url": base, "model": health.get("model"), "context": health.get("max_context"),
                 "images": health.get("images"), "loaded": health.get("loaded"),
                 "api_key_required": bool(health.get("api_key"))}
@@ -2409,6 +2567,7 @@ class Strata:
 
     # ---- install job
     def install_job(self) -> dict | None:
+        self.reap()  # Reap completed owned children before the non-/proc liveness probe.
         j = self.state("install")
         if not j:
             return None
@@ -2463,6 +2622,12 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, n
     Empty when the setup module cannot say (the caller then falls back to the folder scan)."""
     out = []
     try:
+        big = (getattr(S, "MULTI_FILE_FAMILIES", None) or {}).get(family)
+        if big:                                         # DeepSeek-V4.1-Flash: its nine shards in the model's folder
+            folder = Path(models_dir) / (big["tag"] + model)
+            shared = Path(models_dir) / (big["tag"] + "shared")        # the Engram, the drafter and the metadata shard of the official sets
+            return ([{"path": str(folder / n), "bytes": big["sha256"][n][0], "role": "model"} for n in big["models"][model]["shards"]]
+                    + [{"path": str(shared / n), "bytes": big["sha256"][n][0], "role": "model"} for n in big["models"][model].get("shared", [])])
         if family in (getattr(S, "HY4_FAMILIES", None) or {}):          # Hy4-Flash: the build and the Engram shard every build shares, in one folder
             from strata_control import hy4_family, hy4_gguf
             folder = Path(models_dir) / hy4_family.FAMILY
@@ -2541,19 +2706,9 @@ def files_here(S, family: str, model: str, models_dir: Path, vision: bool) -> di
         size = f.get("bytes")
         if size is None:
             try:
-                pin = S.fam_pin(fam, path)
-            except KeyError:
-                if "sha256" in fam:
-                    return None
-                try:
-                    pin = S.file_pin(S.model_hf(fam, model) + path.name)
-                except Exception:                       # noqa: BLE001
-                    return None
+                size = S.fam_pin(fam, path)[0]
             except Exception:                           # noqa: BLE001 - an unpinned file: its size is not known, so "complete" cannot be said
                 return None
-            if not pin:
-                return None
-            size = pin[0]
         total += size
         try:
             if path.is_file() and path.stat().st_size == size and not path.with_name(path.name + ".part").exists():
@@ -2725,11 +2880,18 @@ def combined_progress(prog: dict, job: dict) -> dict:
 
 def install_progress(lines: list[str]) -> dict:
     """setup's progress from its output: the step, a download's percentage, a failure."""
-    step, title, dl, err = None, None, None, None
+    step, title, dl, err, packing = None, None, None, None, None
     for i, line in enumerate(lines):
         m = re.search(r"=== Step (\d+): (.+?) ===", line)
         if m:
             step, title, err, dl = int(m.group(1)), m.group(2), None, None      # a download figure belongs to its own step
+            packing = None
+        m = re.match(r"\[pack-progress\] (\d+)/(\d+) layers (\d+)/(\d+) bytes$", line.strip())
+        if m:
+            done, total, written, size = map(int, m.groups())
+            if 0 <= done <= total and total > 0 and 0 <= written <= size and size > 0:
+                packing = {"layers_done": done, "layers_total": total, "bytes_done": written, "bytes_total": size,
+                           "percent": min(100, int(100 * written / size))}
         m = re.match(r"\s*(\S.*?): +([\d.]+) / ([\d.]+) GB \((\d+)%\)", line)
         if m:
             dl = {"file": m.group(1), "done_gb": float(m.group(2)), "total_gb": float(m.group(3)),
@@ -2746,6 +2908,8 @@ def install_progress(lines: list[str]) -> dict:
     words = progress_words_for(step, lines, dl)
     if words:
         out["label"], out["phase"] = words
+    if packing and out.get("phase") == "pack":
+        out["packing"] = packing
     return out
 
 
@@ -2817,16 +2981,12 @@ def own_nvidia_gpus() -> list:
 
 
 def nvidia_display_active() -> dict:
-    """{GPU index: True when a display is attached to the card} from nvidia-smi (display_active Enabled, or >400 MiB used on Windows #4641); {} when it says nothing."""
+    """{GPU index: True when a display is attached to the card} from nvidia-smi (display_active Enabled); {} when it says nothing."""
     found = {}
-    for line in run_quiet(["nvidia-smi", "--query-gpu=index,display_active,memory.used", "--format=csv,noheader,nounits"]).strip().splitlines():
-        parts = [x.strip() for x in line.split(",")]
-        if len(parts) >= 2 and parts[0].isdigit():
-            idx = int(parts[0])
-            active = parts[1].lower() == "enabled"
-            if not active and WIN and len(parts) >= 3 and parts[2].isdigit():
-                active = int(parts[2]) > 400
-            found[idx] = active
+    for line in run_quiet(["nvidia-smi", "--query-gpu=index,display_active", "--format=csv,noheader"]).strip().splitlines():
+        idx, _, state = line.partition(",")
+        if idx.strip().isdigit() and state.strip().lower() in ("enabled", "disabled"):
+            found[int(idx)] = state.strip().lower() == "enabled"
     return found
 
 
@@ -2860,17 +3020,6 @@ def mark_display(gpus: list, nvidia_active: dict, desktop_pnp: list) -> None:
     desk = [str(p).upper() for p in desktop_pnp]
     for g in gpus:
         if g.get("vendor") == "nvidia" and g.get("index") in nvidia_active:
-            # #4641: On Windows, nvidia-smi display_active reports Disabled even for cards driving displays.
-            # If windows_desktop_adapters() found active NVIDIA display adapter(s) but nvidia-smi said False,
-            # check PCI device id or leave unknown if twins/unmatched so the app safely treats it as a display card.
-            if not nvidia_active[g["index"]] and desk and any("VEN_10DE" in p for p in desk):
-                if isinstance(g.get("pci_id"), int):
-                    tag = f"DEV_{g['pci_id']:04X}"
-                    twins = [x for x in gpus if x.get("vendor") == "nvidia" and x.get("pci_id") == g["pci_id"]]
-                    if len(twins) == 1 and any(tag in p and "VEN_10DE" in p for p in desk):
-                        g["drives_display"] = True
-                        continue
-                continue
             g["drives_display"] = nvidia_active[g["index"]]
         elif g.get("vendor") == "amd" and isinstance(g.get("pci_id"), int) and desktop_pnp is not None and desktop_pnp:
             tag = f"DEV_{g['pci_id']:04X}"
@@ -2893,7 +3042,7 @@ def windows_video_controllers() -> list:
     return [{"name": x.get("Name"), "driver": x.get("DriverVersion")} for x in d if isinstance(x, dict)]
 
 
-KFD_SUPPORTED = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151")   # gfx1032: the RX 6600 / 6650 XT, in the RX 6000 engine package since 0.2.16 (#5261)
+KFD_SUPPORTED = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1151")
 
 
 def kfd_gpus(sysfs: str = "/sys") -> list:
@@ -3344,13 +3493,6 @@ class Tools:
                 res = s.state("install-result")
                 child = res.get("child_pid") if res.get("job") == j.get("job") else None
                 tree = proc_tree_snapshot(j["pid"]) if proc_alive(j["pid"], j["ident"]) else []   # setup.py and what it runs (#3257)
-                if not WIN and proc_alive(j["pid"], j["ident"]):
-                    # The job is a session leader and setup.py and the packer are in its group: end the whole group first. Ending setup.py first
-                    # let the job end too, and the group was then no longer reached (the packer, a grandchild, kept writing).
-                    try:
-                        os.killpg(int(j["pid"]), signal.SIGKILL)
-                    except OSError:
-                        pass
                 if child:
                     proc_kill_tree(child, res.get("child_ident"))
                 proc_kill_tree(j["pid"], j["ident"])
@@ -3397,6 +3539,25 @@ class Tools:
     def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None):
         s = self.s
         models, families, contexts, _src = s.tables()
+        if gguf_dir:
+            from strata_control import models as local_models
+            from strata_control.profiles import ProfileError
+
+            local = Path(os.path.expandvars(gguf_dir)).expanduser()
+            is_model_file = local.is_file() and local.suffix.lower() in (".gguf", ".strata")
+            if not local.is_absolute() or (not local.is_dir() and not is_model_file) or ".." in local.parts:
+                raise ToolError("gguf_dir must be an existing absolute folder or .gguf/.strata file")
+            # Empty acquisition folders retain the existing setup behavior.
+            preview = {}
+            if is_model_file or any(local.glob("*.gguf")):
+                try:
+                    preview = local_models.plan_import(str(local))
+                except ProfileError as error:
+                    raise ToolError(str(error)) from error
+            if preview.get("local_runtime") == "PrismML":
+                raise ToolError("These GGUF files require PrismML and cannot use native Qwen Q2_0 preparation. "
+                                "In Models, choose Load with Strata (PrismML). "
+                                "No model download or native pack preparation is needed.")
         context_asked = context is not None
         if gpu is not None and gpus is not None:
             raise ToolError("give gpu (one card) or gpus (several), not both")
@@ -3429,7 +3590,19 @@ class Tools:
             if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("qwen4") and rec.get("model") is None and model is not None and s.mac() and hw.get("ram_gb", 0) < s.mac().MIN_STREAM_RAM_GB:
                 raise ToolError(f"{model} does not fit this Mac: {rec['why']}")
             gpu = gpus = kv = low_ram = None
-            if md.get("hy4"):
+            if md.get("multi_file"):                    # DeepSeek on a Mac (0.2.7.1): the sets that were run there, 8K like everywhere, text only
+                from strata_control import dsv41_fit
+                if model in dsv41_fit.MAC_NOT_YET:
+                    raise ToolError(dsv41_fit.MAC_NOT_YET_LINE)
+                if model not in dsv41_fit.MAC_SET_PACK:
+                    raise ToolError(f"{model} is not offered on a Mac: DeepSeek runs there as " + " or ".join(dsv41_fit.MAC_SET_PACK))
+                if not s.mac_deepseek_pictures():
+                    if vision in ("yes", "gpu", "cpu"):
+                        from strata_control import dsv41_engine
+                        raise ToolError(dsv41_engine.MAC_TEXT_LINE + " Use vision=no.")
+                    vision = "no"
+                context = context or getattr(s.setup_module(), "DSV41_MAC_CONTEXT", 8192)
+            elif md.get("hy4"):
                 from strata_control import hy4_family
                 context = context or hy4_family.DEFAULT_CONTEXT
             elif md.get("inkling"):
@@ -3437,6 +3610,12 @@ class Tools:
                 context = context or inkling_fit.default_context(model, None, float(hw.get("ram_gb") or 0.0), True, backend="metal")["context"]   # 128K, or the largest size that fits the unified memory
             else:
                 context = context or (s.mac().recommend_context(hw.get("ram_gb") or 0) if s.mac() else 32768)
+        if context is None and md.get("multi_file"):
+            context = getattr(s.setup_module(), "DSV41_CONTEXT", 8192)      # the context the engine was checked at
+        if md.get("multi_file"):                          # DeepSeek-V4.1-Flash reads up to 1,048,576 positions (Project Maya #442): a size past that cannot run
+            from strata_control import dsv41_context
+            if dsv41_context.problem(int(context)):
+                raise ToolError(dsv41_context.problem(int(context)))
         if context is None:
             usable = s.engine_gpus(hw)
             vram = max((g["vram_gb"] for g in usable), default=12)
@@ -3464,7 +3643,16 @@ class Tools:
         target = self.check_data_dir(data_dir) if data_dir else s.data_dir()
         tag = (families[family].get("tag", "") + model)
         have_dir = target / "models" / tag
-        ready_dir = ready_pack_dir(target, md)                 # a ready-made pack (NVFP4): setup keeps it under <owner>--<repo>, not under the family tag (#4892)
+        if not gguf_dir and not md.get("multi_file") and not md.get("hy4") and not md.get("inkling") and not families[family].get("ready"):
+            from strata_control.models import existing_model_folder
+            from strata_control.profiles import ProfileError
+            try:
+                existing = existing_model_folder(target, family, model, managed=have_dir)
+            except ProfileError as error:
+                raise ToolError(str(error)) from error
+            if existing:
+                gguf_dir = str(existing)
+
         # An Intel Arc (Linux, the SYCL engine): setup.py's `--backend sycl` in its CONTROL mode prepares the model's files and writes the run config, as the
         # Terminal does (strata_control/intel_app.py); it downloads the files that are not there when intel_app.can_download says so (the gated Qwen packs). NVIDIA and AMD never come here.
         arc = backend == "sycl" or (backend in (None, "auto") and any(g.get("vendor") == "intel" for g in hw.get("gpus", [])))
@@ -3475,7 +3663,7 @@ class Tools:
                 raise ToolError("no Intel Arc card Strata can use was found in this computer")
             if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
                 raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
-            if not ling_arc and not intel_app.can_set_up(family, families[family]):
+            if md.get("multi_file") or (not ling_arc and not intel_app.can_set_up(family, families[family])):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
                                 "the Qwen4-35B-A3B, Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
             backend = "sycl"
@@ -3519,6 +3707,7 @@ class Tools:
                 ink_dir = next((d / inkling_family.FAMILY for d in (target / "models", target / "Models") if (d / inkling_family.FAMILY).is_dir()), target / "models" / inkling_family.FAMILY)
                 have_files = inkling_family.local_files(ink_dir)
                 md = {**md, "download_gb": round(sum(inkling_family.size_of(n) / 1e9 for n in inkling_family.files_of(model, vision != "no", drafter=True) if n not in have_files), 1)}
+        ready_dir = ready_pack_dir(target, md)
         partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir) \
             or (ready_dir is not None and ready_dir.is_dir() and any(ready_dir.glob("*.gguf*")))   # a local folder: nothing to download
         repack_gb = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("qwen4")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
@@ -3589,7 +3778,15 @@ class Tools:
                 args += ["--loop", loop]
         fit = None
         ram = hw.get("ram_gb")
-        if ram is not None:
+        if ram is not None and md.get("multi_file"):
+            fit = s.dsv41_words(hw, model)
+        elif ram is not None and md.get("hy4"):
+            row = s.hy4_fit_row(model, ram, s.engine_gpus(hw))
+            fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
+        elif ram is not None and md.get("inkling"):
+            row = s.inkling_fit_row(model, ram, s.engine_gpus(hw))
+            fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
+        elif ram is not None:
             from strata_control import fit_label
             fit = fit_label.label(fit_label.files_gb(family, model, md), ram, fit_label.card_room_gb(s.engine_gpus(hw)))
             if md.get("hy4"):
@@ -3612,7 +3809,7 @@ class Tools:
             except Exception:                           # noqa: BLE001 - a hint for the page: never break the plan
                 here = None
         plan = {"title": f"{families[family]['title']} {model}", "family": family, "model": model,
-                "context": context, "images": vision or "no", "download_gb": md["download_gb"], "install_names": md.get("qwen4_names"),
+                "context": context, "images": vision or "no", "download_gb": 0 if gguf_dir else md["download_gb"], "install_names": md.get("qwen4_names"),
                 "partly_downloaded": partly, "files_complete": here["complete"] if here else None,
                 "download_left_gb": here["left_gb"] if here else None, "ram": fit, "data_folder": str(target), "model_folder": str(have_dir),
                 "disk_free_gb": free,
@@ -3620,6 +3817,10 @@ class Tools:
                 "setup_command": ("START-HERE.bat " if WIN else "./setup.sh ") + " ".join(args),
                 "takes": "about 20-90 minutes, mostly the download; the PC stays usable",
                 "recommended_for_this_pc": rec if rec.get("model") else None}
+        if gguf_dir:
+            plan["model_folder"] = gguf_dir
+            plan["reuse_local_files"] = True
+            plan["takes"] = "Uses existing model files; preparation time depends on the model and disk."
         if run_id:
             plan["run_id"] = run_id
             plan["custom"] = True
@@ -3666,7 +3867,7 @@ class Tools:
             raise ToolError("setup did not start: " + " | ".join(read_tail(log_path, 5)))
         folder = plan.get("model_folder")
         files = []
-        if s.setup_module() is not None and folder:     # every file of this install, for a progress that counts all the parts
+        if s.setup_module() is not None and folder and not plan.get("reuse_local_files"):     # own GGUFs are not a catalog download
             files = expected_files(s.setup_module(), plan["family"], plan["model"], Path(folder).parent,
                                    plan.get("images") in ("yes", "gpu", "cpu"), names=plan.get("install_names"))
         s.save_state("install", {"job": job_id, "pid": p.pid, "ident": ident, "log": str(log_path),
@@ -3691,7 +3892,7 @@ class Tools:
             if not desc["ready"]:
                 raise ToolError(f"{cfg_path.name} refers to missing files ({', '.join(desc['missing_files'])}): run "
                                 "the install again (strata_install with confirm=true) to repair it")
-            port = port or desc["port"] or s.default_port()
+            port = port or desc["port"] or DEFAULT_PORT
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended"):
                 info = s.probe(tracked["port"])
@@ -3883,7 +4084,7 @@ class Tools:
                 break
         if port is None:
             cfgs = s.configs()
-            port = target["port"] if target else (s.describe_config(cfgs[0])["port"] if cfgs else s.default_port())
+            port = target["port"] if target else (s.describe_config(cfgs[0])["port"] if cfgs else DEFAULT_PORT)
         model = (target or {}).get("model") or "strata"
         key_needed = (target or {}).get("api_key_required")
         if key_needed is None:

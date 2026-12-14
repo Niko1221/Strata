@@ -23,7 +23,7 @@ class ReleaseManifest(unittest.TestCase):
 
     def test_a_held_installer_stays_named_at_its_old_version(self):
         """0.2.29: the Mac dmg stays on v0.2.28. The pages keep naming it; --check does not ask for it in the asset list; the other two names still follow the product version."""
-        m = copy.deepcopy(rm.load())
+        m = copy.deepcopy(rm.load()["upstream"])
         m["held_installers"] = ["Strata-0.2.1-macos-arm64.dmg"]
         names = rm.expand(m)
         self.assertEqual(len(names), 2)
@@ -33,15 +33,17 @@ class ReleaseManifest(unittest.TestCase):
         self.assertEqual(rm.held_installers(rm.load()), set(rm.load().get("held_installers") or []))
 
     def test_version_lines_are_rewritten_and_a_second_pass_changes_nothing(self):
-        m = rm.load()
+        m = rm.load()["upstream"]
         page, regex, keys = [r for r in rm.LINES if r[0] == "AGENTS.md"][0]
-        text = "Version 0.2.5, engine 0.1.50. The public model families"
+        text = "Version 0.2.5, engine 0.1.1."
         once = rm.rewrite(text, regex, keys, m)
-        self.assertEqual(once, "Version %s, engine %s. The public model families" % (m["product_version"], m["engine_version"]))
+        self.assertEqual(once, "Version %s, engine %s." % (m["product_version"], m["engine_version"]))
         self.assertEqual(rm.rewrite(once, regex, keys, m), once)
 
     def test_a_drifting_manifest_is_reported(self):
         m = copy.deepcopy(rm.load())
+        m.pop("public_version", None)
+        m.pop("installer_names", None)
         m["product_version"] = "0.2.99"
         m["tag"] = "v0.2.99"
         m.pop("terminal_version", None)                             # the Terminal then has to say the product version
@@ -57,19 +59,31 @@ class ReleaseManifest(unittest.TestCase):
         wrong = copy.deepcopy(m)
         wrong["control_version"] = m["engine_version"] + ".9"       # the manifest names a Control hotfix the source does not have
         problems = "\n".join(rm.check(wrong))
-        self.assertIn("CMakeLists.txt (Control) says", problems)
+        # The fork has a separate CONTROL_VERSION; native CMake is the engine,
+        # not Control. Keep the upstream Terminal hotfix check below as well.
+        self.assertIn("CONTROL_VERSION says", problems)
         wrong = copy.deepcopy(m)
-        wrong["engine_version"] = "0.1.58"                          # engines two builds behind Control: not a hotfix
+        wrong["engine_source_version"] = "0.1.58"                 # CMake tracks the source version in the fork
         self.assertIn("CMakeLists.txt (engine) says", "\n".join(rm.check(wrong)))
         wrong = copy.deepcopy(m)
         wrong["terminal_version"] = m["product_version"] + ".9"     # the manifest names a Terminal the source does not say
         terminal = rm.code_versions()["terminal/strata_cli/__init__.py"][0]
         self.assertIn("terminal/strata_cli/__init__.py says %s" % terminal, "\n".join(rm.check(wrong)))
 
+    def test_fork_control_and_native_versions_are_independent(self):
+        from unittest.mock import patch
+        manifest = copy.deepcopy(rm.load())
+        self.assertIn("upstream", manifest)
+        manifest["control_version"] += ".1"
+        versions = rm.code_versions()
+        versions["CONTROL_VERSION"] = (manifest["control_version"], "control_version")
+        with patch.object(rm, "code_versions", return_value=versions):
+            self.assertEqual(rm.check(manifest), [])
+
     def test_a_release_that_carries_its_engines_names_where_they_come_from(self):
         """0.2.15: Control 0.1.61 and the 0.1.60 engines of v0.2.14 (no engine built). Without "engines_from" Control may not be ahead of
         the engines; with it, the engines at engine_version must be packages the release offers."""
-        m = copy.deepcopy(rm.load())
+        m = copy.deepcopy(rm.load()["upstream"])
         m["engines_from"] = "v0.2.14"
         m["control_version"], m["engine_version"] = "0.1.61", "0.1.60"
         m["assets"] = [a for a in m["assets"] if not a.startswith("strata-engine-")] + ["strata-engine-0.1.60-linux-x86_64-cuda-cuda13.tar.gz"]   # the live list's engines are this release's own
@@ -87,22 +101,15 @@ class ReleaseManifest(unittest.TestCase):
         finally:
             rm.code_versions = real
 
-    def test_a_control_only_update_of_the_same_release_names_its_own_tag_as_the_engines_source(self):
-        """0.2.21.1: Control 0.1.68 joins the v0.2.21 release, whose engines stay 0.1.67 (no engine built, tag unchanged)."""
-        m = copy.deepcopy(rm.load())
-        m["tag"], m["engines_from"] = "v" + m["product_version"], "v" + m["product_version"]
-        m["control_version"], m["engine_version"] = "0.1.68", "0.1.67"
-        m["assets"] = [a for a in m["assets"] if not a.startswith("strata-engine-")] + ["strata-engine-0.1.67-linux-x86_64-cuda-cuda13.tar.gz"]
-        cmake = {"CMakeLists.txt (engine)": ("0.1.68", "engine_version"), "CMakeLists.txt (Control)": ("0.1.68", "control_version")}
-        real = rm.code_versions
-        try:
-            rm.code_versions = lambda: {**real(), **cmake}
-            self.assertNotIn("CMakeLists.txt (engine) says", "\n".join(rm.check(m)))
-            no_from = copy.deepcopy(m)
-            no_from.pop("engines_from")
-            self.assertIn("CMakeLists.txt (engine) says", "\n".join(rm.check(no_from)))
-        finally:
-            rm.code_versions = real
+    def test_preview_uses_a_public_suffix_bound_to_the_build(self):
+        m = rm.load()
+        m.update(tag="v0.11.15a", public_version="0.11.15a", product_version="0.11.15+1",
+                 installer_names=["Strata-v{v}-windows-x64-setup.exe"])
+        self.assertEqual(rm.expand(m), ["Strata-v0.11.15a-windows-x64-setup.exe"])
+        m["public_version"] = "0.11.16a"
+        problems = "\n".join(rm.check(m))
+        self.assertIn("public_version must use", problems)
+        self.assertIn("does not match release version", problems)
 
     def test_a_planned_family_that_still_ships_released_false_fails_the_release_check(self):
         """0.2.25: Ling was nearly shipped hidden ("released": false). The release plan names the families; each must be released."""
@@ -143,6 +150,24 @@ class ReleaseManifest(unittest.TestCase):
         m = rm.load()
         for name in rm.expand(m):
             self.assertIn(name, m["assets"])
+
+    def test_unlisted_installer_is_rejected_even_when_other_releases_are_declared(self):
+        from unittest.mock import patch
+        original = rm.read
+        with patch.object(rm, 'read', side_effect=lambda page: original(page) + ('\nStrata-9.9.9-windows-x64-setup.exe\n' if page == 'README.md' else '')):
+            self.assertIn('Strata-9.9.9', '\n'.join(rm.check(rm.load())))
+
+    def test_installer_download_tag_must_match_its_declared_asset(self):
+        from unittest.mock import patch
+        original = rm.read
+        asset = rm.expand(rm.load())[0]
+        with patch.object(rm, 'read', side_effect=lambda page: original(page) + (f'\nhttps://github.com/zapabob/Strata/releases/download/v9.9.9/{asset}\n' if page == 'README.md' else '')):
+            self.assertIn('immutable download tag', '\n'.join(rm.check(rm.load())))
+
+    def test_control_is_checked_independently_of_the_engine(self):
+        manifest = copy.deepcopy(rm.load())
+        manifest['control_version'] = '9.9.9'
+        self.assertIn('CONTROL_VERSION says', '\n'.join(rm.check(manifest)))
 
 
 if __name__ == "__main__":

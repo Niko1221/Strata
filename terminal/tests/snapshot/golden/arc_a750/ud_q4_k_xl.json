@@ -10,7 +10,13 @@
   "launch": {
    "entry": "launch",
    "command": "strata launch --model UD-Q4_K_XL --yes --no-tui --context 131072",
-   "fetches": [],
+   "fetches": [
+    {
+     "call": "ensure",
+     "file": "qwen3.8-flash-next-dflash2.q4_0.pack",
+     "gb": 1.2
+    }
+   ],
    "setup_args": [
     "--yes",
     "--no-start",
@@ -82,34 +88,47 @@
      "auto",
      "--prefill",
      "auto",
-     "--spec",
-     "4",
-     "--spec-min-p",
-     "0.5",
-     "--mtp",
-     "<ROOT>/data/mtp/rt",
      "--max-context",
      "131072",
      "--kv",
      "int8",
      "--resident-budget-gib",
      "24",
-     "--prompt-cache-spread"
+     "--prompt-cache-spread",
+     "--draft",
+     "dflash2",
+     "--draft-model",
+     "<ROOT>/data/dflash2/qwen3.8-flash-next-dflash2.q4_0.pack",
+     "--draft-fallback",
+     "none",
+     "--mtp-draft-vocab",
+     "<ROOT>/data/mtp/rt/draft_vocab.bin",
+     "--spec",
+     "6",
+     "--draft-conf",
+     "0.6"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
-     "MALLOC_ARENA_MAX": "2",
-     "STRATA_ROUTE_TAIL_SKIP": "0"
+     "STRATA_REQUIRE_Q36_KV": "0",
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
     },
     "notes": [
-     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
+     "[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.6)",
+     "[strata] drafting: draft vocabulary: draft_vocab.bin (the default)"
     ]
    }
   },
   "app_plain": {
    "entry": "app_plain",
    "command": "plain Load unsloth-ud-q4_k_xl",
-   "fetches": [],
+   "fetches": [
+    {
+     "call": "ensure",
+     "file": "qwen3.8-flash-next-dflash2.q4_0.pack",
+     "gb": 1.2
+    }
+   ],
    "control_calls": [
     {
      "call": "draftingPlan",
@@ -128,6 +147,27 @@
      }
     },
     {
+     "call": "draftingFetch",
+     "mode": "auto",
+     "noSplit": false
+    },
+    {
+     "call": "draftingPlan",
+     "mode": null,
+     "noSplit": false,
+     "result": {
+      "needed": false,
+      "choice": "dflash2",
+      "drafter": "dflash2",
+      "gb": 0,
+      "line": "Drafting: DFlash2",
+      "note": "",
+      "split": false,
+      "mtp_needed": false,
+      "mtp_here": true
+     }
+    },
+    {
      "call": "saveProfile"
     },
     {
@@ -135,6 +175,7 @@
     }
    ],
    "config_file": {
+    "arch": "qwen4exp",
     "exe": "<ROOT>/engine/strata",
     "args": [
      "--pack",
@@ -159,7 +200,11 @@
      "int8",
      "--resident-budget-gib",
      "24",
-     "--prompt-cache-spread"
+     "--prompt-cache-spread",
+     "--prompt-cache",
+     "0",
+     "--conversation-cache-mib",
+     "0"
     ],
     "cwd": "<REPO>",
     "tokenizer": "<ROOT>/data/packs/ud_q4_k_xl/tokenizer",
@@ -172,6 +217,16 @@
     "open_browser": false,
     "mcp": {},
     "fit_max_tokens": true,
+    "hakua_harness": {
+     "enabled": true,
+     "users": [
+      {
+       "principal": "local",
+       "key_env": "STRATA_HAKUA_LOCAL_KEY",
+       "root": "<ROOT>/host-data/hakua-memory/local"
+      }
+     ]
+    },
     "effort_position": "end",
     "aliases": [
      "unsloth-ud-q4_k_xl"
@@ -192,34 +247,51 @@
      "auto",
      "--prefill",
      "auto",
-     "--spec",
-     "4",
-     "--spec-min-p",
-     "0.5",
-     "--mtp",
-     "<ROOT>/data/mtp/rt",
      "--max-context",
      "131072",
      "--kv",
      "int8",
      "--resident-budget-gib",
      "24",
-     "--prompt-cache-spread"
+     "--prompt-cache-spread",
+     "--prompt-cache",
+     "0",
+     "--conversation-cache-mib",
+     "0",
+     "--draft",
+     "dflash2",
+     "--draft-model",
+     "<ROOT>/data/dflash2/qwen3.8-flash-next-dflash2.q4_0.pack",
+     "--draft-fallback",
+     "none",
+     "--mtp-draft-vocab",
+     "<ROOT>/data/mtp/rt/draft_vocab.bin",
+     "--spec",
+     "6",
+     "--draft-conf",
+     "0.6"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
-     "MALLOC_ARENA_MAX": "2",
-     "STRATA_ROUTE_TAIL_SKIP": "0"
+     "STRATA_REQUIRE_Q36_KV": "0",
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
     },
     "notes": [
-     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
+     "[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.6)",
+     "[strata] drafting: draft vocabulary: draft_vocab.bin (the default)"
     ]
    }
   },
   "app_models": {
    "entry": "app_models",
    "command": "Models screen: Load unsloth-ud-q4_k_xl with Drafting = Auto",
-   "fetches": [],
+   "fetches": [
+    {
+     "call": "ensure",
+     "file": "qwen3.8-flash-next-dflash2.q4_0.pack",
+     "gb": 1.2
+    }
+   ],
    "control_calls": [
     {
      "call": "draftingPlan",
@@ -238,6 +310,11 @@
      }
     },
     {
+     "call": "draftingFetch",
+     "mode": "auto",
+     "noSplit": false
+    },
+    {
      "call": "saveProfile"
     },
     {
@@ -245,6 +322,7 @@
     }
    ],
    "config_file": {
+    "arch": "qwen4exp",
     "exe": "<ROOT>/engine/strata",
     "args": [
      "--pack",
@@ -269,7 +347,11 @@
      "int8",
      "--resident-budget-gib",
      "24",
-     "--prompt-cache-spread"
+     "--prompt-cache-spread",
+     "--prompt-cache",
+     "0",
+     "--conversation-cache-mib",
+     "0"
     ],
     "cwd": "<REPO>",
     "tokenizer": "<ROOT>/data/packs/ud_q4_k_xl/tokenizer",
@@ -278,11 +360,21 @@
     "lib_dirs": [],
     "port": 18500,
     "backend": "sycl",
+    "drafting": "auto",
     "host": "127.0.0.1",
     "open_browser": false,
-    "drafting": "auto",
     "mcp": {},
     "fit_max_tokens": true,
+    "hakua_harness": {
+     "enabled": true,
+     "users": [
+      {
+       "principal": "local",
+       "key_env": "STRATA_HAKUA_LOCAL_KEY",
+       "root": "<ROOT>/host-data/hakua-memory/local"
+      }
+     ]
+    },
     "effort_position": "end",
     "aliases": [
      "unsloth-ud-q4_k_xl"
@@ -303,27 +395,38 @@
      "auto",
      "--prefill",
      "auto",
-     "--spec",
-     "4",
-     "--spec-min-p",
-     "0.5",
-     "--mtp",
-     "<ROOT>/data/mtp/rt",
      "--max-context",
      "131072",
      "--kv",
      "int8",
      "--resident-budget-gib",
      "24",
-     "--prompt-cache-spread"
+     "--prompt-cache-spread",
+     "--prompt-cache",
+     "0",
+     "--conversation-cache-mib",
+     "0",
+     "--draft",
+     "dflash2",
+     "--draft-model",
+     "<ROOT>/data/dflash2/qwen3.8-flash-next-dflash2.q4_0.pack",
+     "--draft-fallback",
+     "none",
+     "--mtp-draft-vocab",
+     "<ROOT>/data/mtp/rt/draft_vocab.bin",
+     "--spec",
+     "6",
+     "--draft-conf",
+     "0.6"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
-     "MALLOC_ARENA_MAX": "2",
-     "STRATA_ROUTE_TAIL_SKIP": "0"
+     "STRATA_REQUIRE_Q36_KV": "0",
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
     },
     "notes": [
-     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
+     "[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.6)",
+     "[strata] drafting: draft vocabulary: draft_vocab.bin (the default)"
     ]
    }
   }
