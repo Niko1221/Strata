@@ -1754,7 +1754,7 @@ void FileExpertSource::close() {
                 unreg = cudaHostUnregister((void*) range.first);
             }
             if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
-            else std::fprintf(stderr, "strata: failed to unregister an adaptive file DMA range: %s\\n", cudaGetErrorString(unreg));
+            else std::fprintf(stderr, "strata: failed to unregister an adaptive file DMA range: %s\n", cudaGetErrorString(unreg));
         }
         adaptive_file_pin_ranges_.clear();
         adaptive_file_pin_layer_ = -1;
