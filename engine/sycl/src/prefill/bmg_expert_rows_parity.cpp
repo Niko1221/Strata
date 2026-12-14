@@ -2,9 +2,50 @@
 #include "bmg_expert_rows.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <numeric>
 #include <random>
 #include <vector>
+
+namespace {
+
+bool qwen4_scatter_matches(sycl::queue& queue) {
+    constexpr int tokens = 3071, experts = 8, width = 2048, guard = 128;
+    constexpr uint16_t sentinel = 0x7e55;
+    std::mt19937 generator(317);
+    std::vector<int32_t> slots(tokens * experts);
+    std::iota(slots.begin(), slots.end(), 0);
+    std::shuffle(slots.begin(), slots.end(), generator);
+    std::vector<uint16_t> input(tokens * width);
+    for (auto& value : input) value = uint16_t(generator());
+    std::vector<uint16_t> actual(slots.size() * width + 2 * guard);
+
+    auto* x = sycl::malloc_device<uint16_t>(input.size(), queue);
+    auto* index = sycl::malloc_device<int32_t>(slots.size(), queue);
+    auto* y = sycl::malloc_device<uint16_t>(actual.size(), queue);
+    queue.memcpy(x, input.data(), input.size() * sizeof(uint16_t));
+    queue.memcpy(index, slots.data(), slots.size() * sizeof(int32_t));
+    queue.fill(y, sentinel, actual.size());
+    using strata::prefill::bmg_rows::scatter_expert_rows;
+    bool ok = !scatter_expert_rows(queue, x, index, y + guard, tokens, experts, width) &&
+               scatter_expert_rows(queue, x, index, y + guard, tokens, experts, width, true);
+    queue.memcpy(actual.data(), y, actual.size() * sizeof(uint16_t)).wait_and_throw();
+    for (size_t i = 0; i < slots.size() && ok; ++i) {
+        const auto* row = input.data() + (i / experts) * width;
+        ok = std::equal(row, row + width, actual.data() + guard + size_t(slots[i]) * width);
+    }
+    const auto intact = [](uint16_t value) { return value == sentinel; };
+    ok = ok && std::all_of(actual.begin(), actual.begin() + guard, intact) &&
+               std::all_of(actual.end() - guard, actual.end(), intact);
+    sycl::free(y, queue);
+    sycl::free(index, queue);
+    sycl::free(x, queue);
+    std::printf("Qwen4 routed row scatter (%d tokens, %d experts, width %d): %s\n",
+                tokens, experts, width, ok ? "bitwise match" : "failed");
+    return ok;
+}
+
+}  // namespace
 
 int main() {
     sycl::queue queue(sycl::gpu_selector_v, sycl::property::queue::in_order{});
@@ -67,5 +108,9 @@ int main() {
     sycl::free(y, queue);
     sycl::free(index, queue);
     sycl::free(x, queue);
+    if (strata::qwen4_bmg::supported(device)) {
+        const bool qwen4_ok = qwen4_scatter_matches(queue);
+        ok = ok && qwen4_ok;
+    }
     return ok ? 0 : 1;
 }

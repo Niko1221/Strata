@@ -19,6 +19,7 @@
 // reference: (S, h_v, S) with j fastest instead of (S, S, h_v).  A layout mix-up is silent, so the state is
 // filled with a value that encodes its own coordinates.
 #define DPCT_PROFILING_ENABLED
+#include "../qwen4_bmg.hpp"
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/kernels/gdn.hpp"
@@ -96,6 +97,7 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
     }
     return d / (m > 1e-30 ? m : 1e-30);
 }
+
 
 // Compare every state element and every token/head output, including FP16 bits.
 // Fixtures have nonzero initial state, modulo-paired heads, signed q/k/v, and
@@ -236,7 +238,9 @@ int main(int argc, char** argv) {
     for (auto n : device.get_info<sycl::info::device::sub_group_sizes>()) std::printf(" %zu", n);
     std::printf("\n");
     int prefill_bad = 0;
-    for (int t : prefill_tokens ? std::vector<int>{prefill_tokens} : std::vector<int>{1, 7, 127, 128, 129, 256, 1000})
+    std::vector<int> lengths{1,7,127,128,129,256,1000};
+    if(prefill_tokens) lengths={prefill_tokens};
+    for (int t : lengths)
         for (int seed : {2025, 2026}) prefill_bad += prefill_case(t, seed, prefill_repeat);
     std::printf("prefill gdn: %d failures\n", prefill_bad);
     if (prefill_only) {
@@ -247,6 +251,7 @@ int main(int argc, char** argv) {
     const int S = strata::core::kCompiledGeometry.ssm_state_size, h_k = strata::core::kCompiledGeometry.ssm_k_heads, h_v = strata::core::kCompiledGeometry.ssm_v_heads;      // the compiled shape (Flash-Next: the artifact's 128 / 16 / 48)
     std::mt19937 rng(2024);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
+
     int bad = prefill_bad;
 
     // ================= 1. the recurrence =================

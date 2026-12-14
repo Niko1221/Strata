@@ -443,6 +443,12 @@ endif()
 set(STRATA_SYCL_TLA_ATTN "AUTO" CACHE STRING "Battlemage FP32 TLA prompt attention: AUTO, ON or OFF")
 set_property(CACHE STRATA_SYCL_TLA_ATTN PROPERTY STRINGS AUTO ON OFF)
 set(_tla_default_dir "${STRATA_ROOT}/third_party/sycl-tla")
+set(_qwen4_bmg_aot OFF)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
+   STRATA_SYCL_AOT MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$")
+  set(_qwen4_bmg_aot ON)
+  set_property(SOURCE src/kernels/cuda/fused_gr.dp.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAS_QWEN4_HC_NATIVE_BF16=1)
+endif()
 set(STRATA_SYCL_TLA_DIR "" CACHE PATH "sycl-tla checkout containing include/cute/tensor.hpp")
 set(_tla_attn_dir "${STRATA_SYCL_TLA_DIR}")
 if(NOT _tla_attn_dir)
@@ -511,6 +517,11 @@ endif()
 if(_expert_tla_enabled)
   set(_expert_gu ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/bmg_gate_up.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/bmg_direct_experts.cpp)
+  if(_qwen4_bmg_aot AND NOT STRATA_SYCL_NO_ONEMKL)
+    message(STATUS "Strata SYCL: enabling Qwen4 HC upmix for Battlemage in AOT targets ${STRATA_SYCL_AOT}")
+    list(APPEND _expert_gu ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/bmg_hc_upmix.cpp)
+    target_compile_definitions(strata_prefill PRIVATE STRATA_HAS_TLA_HC_UPMIX=1)
+  endif()
   target_sources(strata_prefill PRIVATE ${_expert_gu} src/prefill/bmg_expert_window.cpp)
   set_property(SOURCE ${_expert_gu} APPEND PROPERTY COMPILE_OPTIONS "-isystem" "${_expert_tla_dir}/include")
   set_property(SOURCE ${_expert_gu} APPEND PROPERTY COMPILE_DEFINITIONS
@@ -740,8 +751,11 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_test(NAME qsa_verify_batch_parity_switches COMMAND qsa_verify_batch_parity --selftest --ref ${_qvb_ref})
   set_tests_properties(qsa_verify_batch_parity_switches PROPERTIES FIXTURES_REQUIRED qsa_verify_batch_ref
                        ENVIRONMENT "STRATA_QSA_TOPK_SCAN=1;STRATA_QSA_SCORES_TRANSPOSED=1;STRATA_ATTN_MERGE_ACTIVE=1")
-  # not built here: qsa_topk_parity / qsa_topk_active_parity (the sm_90 thread-block-cluster QSA top-k has no SYCL
-  # counterpart: the callers take the plain kernels), route_window_parity and fused_gr_bench (no migrated copy yet)
+  # Test the SYCL decode and prefill top-k implementations. The native sm_90 cluster top-k has its own tests.
+  add_executable(qsa_topk_parity src/kernels/qsa_topk_parity.cpp)
+  target_link_libraries(qsa_topk_parity PRIVATE strata_kernels)
+  add_test(NAME qsa_topk_decode_parity COMMAND qsa_topk_parity 4101 8 1 8192 0)
+  add_test(NAME qsa_topk_prefill_parity COMMAND qsa_topk_parity 4095 64 1 8192 1)
   # (upstream PR #413's gdn_rec_parity is an SM-holding NVIDIA bench - PTX timers, __nanosleep - not built here; the
   # key-head kernel is checked through the engine: output hashes with STRATA_GDN_KEYHEAD=1 and without)
   # the conversation snapshots (#216) against the engine, as upstream's STRATA_BUILD_CONVERSATION_TESTS
@@ -795,6 +809,17 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_test(NAME bmg_native_dequant_parity COMMAND ${CMAKE_COMMAND} -E env
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS $<TARGET_FILE:iq2xxs_fused_parity> --native)
   set_tests_properties(bmg_native_dequant_parity PROPERTIES SKIP_RETURN_CODE 77)
+  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_executable(qwen4_moe_down_parity src/kernels/qwen4_moe_down_parity.cpp)
+    target_link_libraries(qwen4_moe_down_parity PRIVATE strata_kernels)
+    add_test(NAME qwen4_moe_down_parity COMMAND qwen4_moe_down_parity)
+    set_tests_properties(qwen4_moe_down_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
+  add_executable(qwen4_packed_projection_parity src/kernels/qwen4_packed_projection_parity.cpp)
+  target_link_libraries(qwen4_packed_projection_parity PRIVATE strata_kernels)
+  add_test(NAME qwen4_packed_projection_parity COMMAND qwen4_packed_projection_parity)
+  set_tests_properties(qwen4_packed_projection_parity PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(mmvq_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_bench.cpp)   # dense mmvq timing
   target_link_libraries(mmvq_bench PRIVATE strata_kernels)
   add_executable(dflash2_ring_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/dflash2_ring_test.cpp)   # DF2-SYCL: the ring log: rebuilt K/V rows are the original ones
