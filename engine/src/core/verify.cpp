@@ -2482,13 +2482,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool gdn_qfuse = g_qfuse() || (strata::core::r9700_q4_gdn_fuse_q8() && !self_commit && !batch_rec_);
                 bool gdn_coop_done = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                if (!batch_rec_ && !tree_rec_ && !self_commit && tb == 0 && gdn_z_fused &&
+                if (!batch_rec_ && !tree_rec_ && !self_commit && tb == 0 &&
 #ifdef STRATA_WITH_LOOP
                     !gdn_br && !gdn_sidem && !gdn_side_proj && !has_ab_l && !has_gdn_l &&
 #else
                     !br && !sidem && !side_proj &&
 #endif
-                    n >= 2 && n <= 32 && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact()) {
+                    n >= 2 && n <= 32 && strata::core::r9700_q4_active()) {
+                    if (!gdn_z_fused) {
+                        mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                        gdn_z_fused = true;
+                    }
                     ss.flush_gdn_deferred_layer(gi, cs);
                     gdn_coop_done = gdn_mixer_coop_r97(
                         state, conv, qkv, (const float*) wc->data, hb, xm,
