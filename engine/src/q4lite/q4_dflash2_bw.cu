@@ -4,8 +4,10 @@
 // and Ultra.strata's resident embed_tokens + q4_vhead_bw bit-plane S8_K head (0 MiB extra draft head VRAM!).
 #include "q4_dflash2_bw.hpp"
 #include "q4_bw.hpp"
+#include "q4_spec_sample_gpu.cuh"
 #include "ling32_kernels.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/dflash2.hpp"
 
 #if !defined(STRATA_USE_HIP)   // ROCm has no cuda_bf16.h; the HIP build gets the stubs at the end of this file (REVIEW-NV B1)
@@ -1285,8 +1287,13 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
             // Fallback full head projection + df2_topk
             if (!gpu::bw_verify_dense(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
                                       target_->head.qp, target_->head.ep, fn_rot_, ndraft_, logits_, static_cast<int>(vocab_), device_, s)) {
-                L::gemv_sk(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
-                           fn_rot_, false, ndraft_, logits_, static_cast<int>(vocab_), false, s);
+                if (!target_->head.p && target_->head.qp && target_->head.ep) {
+                    gpu::gemv_s8_split(target_->head.qp, target_->head.ep, target_->head.rows, target_->head.cols,
+                                       fn_rot_, ndraft_, logits_, static_cast<int>(vocab_), s);
+                } else {
+                    L::gemv_sk(target_->head.p, target_->head.code, target_->head.rows, target_->head.cols,
+                               fn_rot_, false, ndraft_, logits_, static_cast<int>(vocab_), false, s);
+                }
             }
             K::df2_topk(logits_, static_cast<int>(vocab_), nullptr, ndraft_, topscratch_, topval_, toptok_, s);
         }
@@ -1708,8 +1715,14 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
     const int32_t ft32 = seq.back();
     suffix_.ingest_host_dyn(&ft32, 1, st);
 
-    std::vector<float> win_lg(static_cast<size_t>(N_max) * static_cast<size_t>(V)), copy;
+    static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
+    const bool use_gpu_sample = gpu_sample_on && N_max <= gpu::SpecGpuSamplerWs::kMaxN;
+    std::vector<float> win_lg, copy;
+    if (!use_gpu_sample) win_lg.resize(static_cast<size_t>(N_max) * static_cast<size_t>(V));
     std::vector<int> scratch, hist;
+    std::vector<gpu::SpecPenEntry> pen_host;
+    gpu::SpecGpuSamplerWs gpu_ws;
+    struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{gpu_ws};
     int32_t h_tok[8] = {};
     float h_prob[8] = {};
     int win[16] = {};
@@ -1746,12 +1759,37 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
         for (int j = 0; j < nd; ++j) win[1 + j] = h_tok[j];
 
         const int pos0 = eng.pos();
-        if (!eng.spec_launch(win, N, err, true)) return false;
-        if (!eng.spec_logits(win_lg.data(), N, err)) return false;
-
         int keep = 1, next_tok = -1;
-        spec_accept_sampled_host(win_lg.data(), N, V, win, sp, seq, rng, copy, scratch, hist, keep, next_tok);
-        if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
+        if (use_gpu_sample) {
+            double u_rand[32] = {};
+            std::uniform_real_distribution<double> udist(0.0, 1.0);
+            for (int j = 0; j < nd; ++j) u_rand[j] = udist(rng);
+            for (int j = 0; j <= nd; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
+            if (!eng.spec_launch(win, N, err, true)) return false;
+            if (!gpu::spec_sample_window_gpu(gpu_ws, eng.logits_dev(), V, N, win,
+                                             sp.temperature, sp.top_k, sp.top_p, sp.min_p,
+                                             sp.has_penalty(), sp.pen_repeat, sp.pen_freq, sp.pen_present, sp.pen_last_n, sp.pen_from,
+                                             seq, scratch, pen_host, u_rand, eng.keep_dev(), eng.argmax_dev(), st)) {
+                err = "q4_dflash2_runner: spec_sample_window_gpu failed";
+                return false;
+            }
+            if (!eng.spec_commit_dev(err)) return false;
+            int32_t h_keep_am[17] = {};
+            if (cudaMemcpyAsync(&h_keep_am[0], eng.keep_dev(), sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaMemcpyAsync(&h_keep_am[1], eng.argmax_dev(), static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                err = "q4_dflash2_runner: spec_sample D2H failed";
+                return false;
+            }
+            keep = h_keep_am[0];
+            if (keep < 1 || keep > N) { err = "q4_dflash2_runner: bad accepted count " + std::to_string(keep); return false; }
+            next_tok = h_keep_am[keep];
+        } else {
+            if (!eng.spec_launch(win, N, err, true)) return false;
+            if (!eng.spec_logits(win_lg.data(), N, err)) return false;
+            spec_accept_sampled_host(win_lg.data(), N, V, win, sp, seq, rng, copy, scratch, hist, keep, next_tok);
+            if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
+        }
         eng.spec_finish(keep);
         if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
 

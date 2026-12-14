@@ -55,6 +55,12 @@ def build_two(parent: Path, version: str, key: dict, *, second: bool = True) -> 
 
 
 class Installed(TS.Base):
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {"STRATA_QWEN4_ON_MAIN": "0"})       # these tests are about the standalone host: the route default (it reads this PC's card) stays out
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def put(self, second: bool = True, version: str = "0.2.30") -> Path:
         """The package copied into <components>/shapes/q4_lite/engine/ (what the install leaves); returns its folder."""
         folder = build_two(self.root / f"two-{version}-{int(second)}", version, self.key, second=second)
@@ -278,7 +284,7 @@ class SetupWritesTheProgram(unittest.TestCase):
     def test_the_installers_set_the_program_by_source(self):
         text = (ROOT / "setup.py").read_text(encoding="utf-8")
         gguf = text[text.index("def install_qwen4_gguf("):text.index("def install_qwen4(")]
-        strata = text[text.index("def install_qwen4("):text.index("def install_qwen4(") + 12000]
+        strata = text[text.index("def install_qwen4("):text.index("def install_qwen4(") + 16000]
         self.assertNotIn('SHAPE_ENGINE["program"]', gguf)
         self.assertIn('SHAPE_ENGINE["program"] = qwen4_family.STRATA_PROGRAM', strata)
 

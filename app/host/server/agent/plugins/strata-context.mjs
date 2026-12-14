@@ -214,11 +214,13 @@ export function apply(ctx, config = {}) {
       }
       log('info', `Context Optimizer used standard compaction (${result.reason}, ${elapsed} ms)`);
     }
-    // Default compaction reasoning to 'off' (#7385) so summarization doesn't waste time and tokens thinking ('off' is the Harness effort key in profile.mjs).
+    let model;
+    try { model = await llm.resolveModelInfo(options.provider, options.model, options.signal); } catch { /* use the Harness defaults */ }
+    // Keep the cheaper summary (#7385) when this exact model supports turning reasoning off.
     const compactionReasoning = config.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
-    options = { ...options, ...(compactionReasoning ? {} : { reasoningEffort: 'off' }), messages: withSummaryLanguage(options.messages) };   // #4750: the summary follows the conversation's language
-    let window = 0;
-    try { window = (await llm.resolveModelInfo(options.provider, options.model, options.signal))?.context?.contextWindow ?? 0; } catch { window = 0; }
+    const turnReasoningOff = !compactionReasoning && model?.reasoning?.efforts?.some(effort => effort.id === 'off');
+    options = { ...options, ...(turnReasoningOff ? { reasoningEffort: 'off' } : {}), messages: withSummaryLanguage(options.messages) };   // #4750: the summary follows the conversation's language
+    const window = model?.context?.contextWindow ?? 0;
     const messages = options.messages ?? [];
     const key = String(options.sessionId ?? '');
     const summaryTokens = options.maxTokens ?? 4096;

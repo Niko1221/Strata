@@ -369,11 +369,11 @@ class SyntheticSets(unittest.TestCase):
             for f in files:
                 for t in f["tensors"]:
                     if t[0] == "blk.5.attn_qkv.weight":
-                        t[2] = 10                     # Q2_K as a dense projection: not in any native_mmvq_supported list
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "q2k", retype))
+                        t[2] = 15                     # Q8_K as a dense projection: not in any native_mmvq_supported list (Q2_K, type 10, has a SYCL one since 0.1.78)
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "q8k", retype))
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("Q8_K" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
         r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen5")),
