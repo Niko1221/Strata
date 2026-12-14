@@ -76,11 +76,13 @@ MAIN_ROUTE_FOR_LEGACY = False
 #: Intel (sycl) v2 follows after the picture-budget check; AMD (hip) is the owner's.  An engine without the word keeps v2 on q4-lite (its main route lost: 46 / 28 against 77 / 74 tok/s above).
 MAIN_ROUTE_FOR_LEGACY_BACKENDS = ("cuda",)
 #: ... and on the backends listed here a tier on the main route also runs several requests at once (`"parallel": N`, the engine's `--batch N` batch slots, written by the generic server path, up to MAIN_PARALLEL_MAX), the route
-#: rule above being the same with one request or several.  EMPTY today: ONE-ENG/PAR 2026-12-14 (RTX 4090 24 GB, Linux, v3 Compact, the real server, greedy, 200 tokens, N chats started together, STRATA_SLOT_KV_ELASTIC=1; table in
-#: docs/QWEN4_35B.md, "Several requests at once on the main route") found the main engine correct with slots, with the MTP drafter (one request) and with pictures, but behind strata-q4-lite: whole card N = 2 / 3 / 4, 1K prompt, aggregate
-#: tok/s 155 / 185 / 194 against 170 / 214 / 245 (8K prompt 81 / 84 / 85 against 84 / 98 / 103); card held to 16 GB: 41 / 47 / 58 against 102 / 86 / 65, per chat 22 / 18 / 17 against 71 / 42 / 25 tok/s.  The route goes to main for N > 1 only where
-#: main is at least as fast at every N; add "cuda" here when an engine does that.  Intel Arc and AMD keep strata-q4-lite for N > 1 (no slots measured there).
-MAIN_PARALLEL_BACKENDS = ()
+#: rule above being the same with one request or several.  CUDA only (AMD and Intel Arc: no slots measured on the main route; strata-q4-lite keeps N > 1 there).  ONE-ENG/PAR 2026-12-14, RTX 4090 24 GB, Linux, v3 Compact, the real server,
+#: greedy, 200 tokens, N chats started together, engine 2375a58ced (the slots' K/V mapped on demand, the page-locked tier fixes of cf424a1c4b).  Aggregate tok/s with the prompt read (1K / 8K prompt), per-chat decode tok/s at 1K, N = 2 / 3 / 4:
+#:   whole card   main 182/89, 218/94, 239/95 ; 117, 96, 80      strata-q4-lite 170/84, 214/98, 245/103 ; 105, 88, 79
+#:   held to 16 GB  main 145/76, 163/62, 181/82 ; 95, 73, 64     strata-q4-lite 120/46, 123/40, 120/36 ; 80, 58, 45
+#:   held to 12 GB  main 106/63, 117/66, 122/66 ; 71, 54, 42     strata-q4-lite 51/15, 56/16, 43/13 ; 40, 28, 15
+#: (before the on-demand slot K/V the main route fell to 62 aggregate and 17 tok/s a chat at N = 4: docs/QWEN4_35B.md, "Several requests at once on the main route").
+MAIN_PARALLEL_BACKENDS = ("cuda",)
 MAIN_PARALLEL_MAX = 8      # the engine's batch window holds eight rows without a layer split (docs/BATCHING.md); a larger request is capped there, with its own line
 
 

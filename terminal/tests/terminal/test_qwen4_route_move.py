@@ -172,13 +172,14 @@ class WhoMoves(Fixture):
             self.assertIsNone(self.info(self.config(backend="sycl")))
             self.assertIsNone(self.info(self.config(backend="metal")))
 
-    def test_already_on_the_main_route_a_fitting_v3_several_requests_and_the_switch_off_do_not_move(self):
+    def test_already_on_the_main_route_a_fitting_v3_and_the_switch_off_do_not_move(self):
         mp = F.main_paths(self.folder, "Compact")
         main = self.config(exe="component:strata-q4-lite", args=F.main_engine_args(mp, self.ple, ctx=131072, kv="int8", vision=True, build="Compact", backend="cuda"), model_name="qwen4-35b-a3b-compact")
         self.assertTrue(F.is_main_converted_config(main))
         with declares(*TIER_ENGINE):
             self.assertIsNone(self.info(main))
-            self.assertIsNone(self.info(self.config(parallel=2)))
+            self.assertIsNotNone(self.info(self.config(parallel=2)))          # several requests at once run on the main route on NVIDIA (ONE-ENG/PAR): they move like one
+            self.assertIsNone(self.info(self.config(parallel=2, backend="hip")))      # AMD keeps strata-q4-lite for several
             self.assertIsNone(self.info(env={F.QWEN4_ON_MAIN_ENV: "0"}))
             self.assertIsNone(self.info(self.config(own_gguf_dir=str(self.folder))))
             self.strata.write_bytes(V3_BYTES)                       # a v3 file of a tier that fits the card: stays on q4-lite

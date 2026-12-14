@@ -164,26 +164,20 @@ class RouteRule(unittest.TestCase):
         self.assertIsNone(F.qwen4_on_main_forced({}))
         self.assertIsNone(F.qwen4_on_main_forced({F.QWEN4_ON_MAIN_ENV: "  "}))
 
-    def test_several_requests_at_once_stay_on_q4_lite(self):
-        with declares("strata_on_main"):
-            self.assertTrue(self.main("Compact", "cuda", 12.0, parallel=1))
-            self.assertFalse(self.main("Compact", "cuda", 12.0, parallel=4))
-
-    def test_the_main_route_runs_several_requests_where_a_backend_is_listed_and_none_is_listed_today(self):
-        """ONE-ENG/PAR 2026-12-14: the main engine's slots measured behind strata-q4-lite (MAIN_PARALLEL_BACKENDS comment), so the list is empty and every N > 1 stays on q4-lite; the lift is one entry."""
-        self.assertEqual(F.MAIN_PARALLEL_BACKENDS, ())
+    def test_the_main_route_runs_several_requests_on_nvidia(self):
+        """ONE-ENG/PAR 2026-12-14: the main engine's slots measured at least as fast as strata-q4-lite --parallel N on an RTX 4090 (MAIN_PARALLEL_BACKENDS comment): N does not change the route on NVIDIA."""
+        self.assertEqual(F.MAIN_PARALLEL_BACKENDS, ("cuda",))
         self.assertEqual(F.MAIN_PARALLEL_MAX, 8)
-        with declares("strata_on_main"), mock.patch.object(F, "route_vram_gib", return_value=12.0), mock.patch.object(F, "route_ram_gib", return_value=64.0):
-            self.assertFalse(F.main_parallel_offered("Compact", "cuda", env={}))
-            self.assertFalse(F.parallel_offered("Compact", "cuda", env={}))
-        with declares("strata_on_main"), mock.patch.object(F, "MAIN_PARALLEL_BACKENDS", ("cuda",)):
+        with declares("strata_on_main"):
             for n in (1, 2, 3, 4, 8):
                 self.assertTrue(self.main("Compact", "cuda", 12.0, parallel=n), n)                 # a tier that does not fit: main with one request or several
                 self.assertTrue(self.main("Balanced", "cuda", 24.0, parallel=n), n)
                 self.assertFalse(self.main("Compact", "cuda", 32.0, parallel=n), n)               # a tier that fits: q4-lite as with one request
-            self.assertFalse(self.main("Compact", "sycl", 12.0, parallel=4, pictures=False))       # Intel: not listed
-            self.assertFalse(F.uses_main_converter("Compact", "hip", env=ON, vram_gib=12.0, ram_gib=64.0, parallel=4))
-            self.assertTrue(F.uses_main_converter("Compact", "cuda", env=ON, vram_gib=96.0, ram_gib=64.0, parallel=4))          # the switch speaks on a listed backend
+            self.assertTrue(self.main("Compact", "sycl", 12.0, parallel=1, pictures=False))
+            self.assertFalse(self.main("Compact", "sycl", 12.0, parallel=4, pictures=False))       # Intel: no slots measured on the main route
+            self.assertFalse(F.uses_main_converter("Compact", "hip", env=ON, vram_gib=12.0, ram_gib=64.0, parallel=4))          # AMD, forced for one request, not for several
+            self.assertTrue(F.uses_main_converter("Compact", "hip", env=ON, vram_gib=12.0, ram_gib=64.0, parallel=1))
+            self.assertTrue(F.uses_main_converter("Compact", "cuda", env=ON, vram_gib=96.0, ram_gib=64.0, parallel=4))          # the switch speaks
             with mock.patch.object(F, "route_vram_gib", return_value=12.0), mock.patch.object(F, "route_ram_gib", return_value=64.0):
                 self.assertTrue(F.main_parallel_offered("Compact", "cuda", env={}))
                 self.assertTrue(F.parallel_offered("Compact", "cuda", env={}))                     # the Parallel choice shows for a main-route tier

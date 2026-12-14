@@ -76,15 +76,16 @@ class TestQwen4OnMainSwitchAndRouting(unittest.TestCase):
                 self.assertFalse(F.qwen4_on_main_enabled(env={F.QWEN4_ON_MAIN_ENV: falsy}), falsy)
                 self.assertEqual(F.program_for("Compact", "cuda", env={F.QWEN4_ON_MAIN_ENV: falsy}), F.STRATA_PROGRAM)
 
-    def test_parallel_greater_than_1_stays_on_strata_q4_lite(self):
+    def test_parallel_greater_than_1_follows_the_backend_list(self):
         on = {F.QWEN4_ON_MAIN_ENV: "1"}
         for b in F.BUILDS:
             for be in ("cuda", "hip", "sycl"):
                 self.assertTrue(F.uses_main_converter(b, be, env=on, parallel=1))
                 self.assertEqual(F.program_for(b, be, env=on, parallel=1), F.GGUF_PROGRAM)
-                self.assertFalse(F.uses_main_converter(b, be, env=on, parallel=4))
-                self.assertEqual(F.program_for(b, be, env=on, parallel=4), F.STRATA_PROGRAM)
-                self.assertTrue(F.uses_standalone_host(b, be, env=on, parallel=4))
+                main_ok = be in F.MAIN_PARALLEL_BACKENDS           # NVIDIA: the main engine's batch slots; AMD and Intel keep strata-q4-lite for N > 1
+                self.assertEqual(F.uses_main_converter(b, be, env=on, parallel=4), main_ok, (b, be))
+                self.assertEqual(F.program_for(b, be, env=on, parallel=4), F.GGUF_PROGRAM if main_ok else F.STRATA_PROGRAM, (b, be))
+                self.assertEqual(F.uses_standalone_host(b, be, env=on, parallel=4), not main_ok, (b, be))
         # GGUF builds and Metal are never routed through main_converter
         self.assertFalse(F.uses_main_converter(F.GGUF_BUILD, "cuda", env=on))
         self.assertFalse(F.uses_main_converter("Compact", "metal", env=on))
