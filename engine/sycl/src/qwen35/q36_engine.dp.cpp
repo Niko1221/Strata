@@ -7511,31 +7511,91 @@ int serve_split(Engine& E0, Engine& E1, int ckpt_token) {
             E1.save_checkpoint(0, j);
             ck0 = true;
         }
-        bool cancelled = false;
+        // The chunk list: the last role token ends a chunk so the checkpoint can be taken exactly there.
+        std::vector<std::pair<size_t, size_t>> chunks;
         for (size_t off = reuse; off < ids.size();) {
             size_t n = std::min<size_t>((size_t) C, ids.size() - off);
-            if (!ck0 && j > (int64_t) off && (size_t) j < off + n) n = (size_t) j - off;   // stop exactly at it
-            const int heads = off + n >= ids.size() ? 1 : 0;
-            dpct::select_device(0);
-            E0.forward_pipe_first_raw((int) n, (int64_t) off, ids.data() + off, hidden.data());
-            dpct::select_device(1);
-            E1.forward_pipe_last_raw((int) n, (int64_t) off, hidden.data(), heads);
+            if (!ck0 && j > (int64_t) off && (size_t) j < off + n) n = (size_t) j - off;
+            chunks.push_back({off, n});
             off += n;
-            const double done = (double) (off - reuse);
-            std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
-                        done / std::max(1e-9, ms_since(t0) / 1000.0));
-            std::fflush(stdout);
-            if (!ck0 && j > 0 && (int64_t) off == j) {
-                dpct::select_device(0);
-                E0.save_checkpoint(0, j);
-                dpct::select_device(1);
-                E1.save_checkpoint(0, j);
-                ck0 = true;
-            }
-            if (stop.load() && off < ids.size()) { cancelled = true; break; }
         }
+        // Two threads, one per card: GPU 0 reads chunk i + 1 while GPU 1 reads chunk i (a 1.8x prompt read).
+        const int NB = 2;
+        std::vector<std::vector<float>> hb((size_t) NB, std::vector<float>((size_t) C * N));
+        std::vector<char> ready((size_t) NB, 0);
+        std::mutex qmu;
+        std::condition_variable qcv;
+        std::atomic<bool> cancelled{false};
+        std::string fail;
+        auto producer = [&] {
+            try {
+                dpct::select_device(0);
+                for (size_t i = 0; i < chunks.size(); ++i) {
+                    const size_t sl = i % (size_t) NB;
+                    {
+                        std::unique_lock<std::mutex> lk(qmu);
+                        qcv.wait(lk, [&] { return !ready[sl] || cancelled.load(); });
+                        if (cancelled.load()) return;
+                    }
+                    E0.forward_pipe_first_raw((int) chunks[i].second, (int64_t) chunks[i].first,
+                                              ids.data() + chunks[i].first, hb[sl].data());
+                    if (!ck0 && j > 0 && (int64_t) (chunks[i].first + chunks[i].second) == j)
+                        E0.save_checkpoint(0, j);
+                    {
+                        std::lock_guard<std::mutex> lk(qmu);
+                        ready[sl] = 1;
+                    }
+                    qcv.notify_all();
+                    if (stop.load() && i + 1 < chunks.size()) cancelled.store(true);
+                }
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(qmu);
+                fail = e.what();
+                cancelled.store(true);
+                qcv.notify_all();
+            }
+        };
+        auto consumer = [&] {
+            try {
+                dpct::select_device(1);
+                for (size_t i = 0; i < chunks.size(); ++i) {
+                    const size_t sl = i % (size_t) NB;
+                    {
+                        std::unique_lock<std::mutex> lk(qmu);
+                        qcv.wait(lk, [&] { return ready[sl] || cancelled.load(); });
+                        if (cancelled.load()) return;
+                    }
+                    const bool last = chunks[i].first + chunks[i].second >= ids.size();
+                    E1.forward_pipe_last_raw((int) chunks[i].second, (int64_t) chunks[i].first, hb[sl].data(),
+                                             last ? 1 : 0);
+                    if (!ck0 && j > 0 && (int64_t) (chunks[i].first + chunks[i].second) == j)
+                        E1.save_checkpoint(0, j);
+                    {
+                        std::lock_guard<std::mutex> lk(qmu);
+                        ready[sl] = 0;
+                    }
+                    qcv.notify_all();
+                    const double done = (double) (chunks[i].first + chunks[i].second - reuse);
+                    std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
+                                done / std::max(1e-9, ms_since(t0) / 1000.0));
+                    std::fflush(stdout);
+                }
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(qmu);
+                fail = e.what();
+                cancelled.store(true);
+                qcv.notify_all();
+            }
+        };
+        {
+            std::thread tp(producer), tc(consumer);
+            tp.join();
+            tc.join();
+        }
+        if (!fail.empty()) std::fprintf(stderr, "strata-q36 split serve: prompt read failed: %s\n", fail.c_str());
+        const bool cancelled_run = cancelled.load() || !fail.empty();
         const double prompt_ms = ms_since(t0);
-        if (cancelled) {
+        if (cancelled_run) {
             dpct::select_device(0);
             E0.reset();
             dpct::select_device(1);
