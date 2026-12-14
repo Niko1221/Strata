@@ -4247,7 +4247,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS");
         return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) -1;
     }();
-    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (int64_t) 7168);
+    // STRATA_TOPK_REG_MIN_BLOCKS_FAST=1 (opt-in): the register kernel from 2,048 blocks instead of 7,168 (the same ids)
+    static const bool kRegMinFast = [] {
+        const char* v = std::getenv("STRATA_TOPK_REG_MIN_BLOCKS_FAST");
+        const bool on = v != nullptr && v[0] == '1';
+        if (on) std::fprintf(stderr, "[strata] STRATA_TOPK_REG_MIN_BLOCKS_FAST=1: QSA register top-k from 2048 blocks (was 7168)\n");
+        return on;
+    }();
+    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (qsa_halo_mode() != 0 ? (int64_t) 4096 : (kRegMinFast ? (int64_t) 2048 : (int64_t) 7168));
     const bool too_small = counted && reach < kRegMinBlocks;
     // campaign3: `reach > fit` no longer forces the ref radix - the wide kernel below takes it (same ids).
     if (old || too_small) {
