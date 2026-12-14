@@ -1,0 +1,50 @@
+// ink_moe_plan.comp - 1 TG, 128 threads (4 subgroups), one thread per expert.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer TopK { int tk[]; };
+layout(set=0, binding=2) writeonly buffer UExp { int ue[]; };
+layout(set=0, binding=3) writeonly buffer UOff { int uo[]; };
+layout(set=0, binding=4) writeonly buffer UCnt { int uc[]; };
+layout(set=0, binding=5) writeonly buffer PairL { int pl[]; };
+layout(set=0, binding=6) writeonly buffer Meta { uint mt[]; };
+layout(set=0, binding=7) writeonly buffer Tiles { uvec2 tl[]; };
+layout(push_constant) uniform PC { int P; } pc;
+
+shared int sg_u[4];
+shared int sg_p[4];
+shared int sg_t[4];
+
+void main() {
+    const uint e = gl_LocalInvocationIndex;
+    const uint lane = (gl_LocalInvocationIndex & 31u);
+    const uint sg = (gl_LocalInvocationIndex >> 5u);
+    int c = 0;
+    for (int i = 0; i < pc.P; ++i) if (tk[i] == int(e)) ++c;
+    const int has = c > 0 ? 1 : 0;
+    const int nt = (c + 31) >> 5;
+    const int ex_u = int(sg32_excl(has));
+    const int ex_p = int(sg32_excl(c));
+    const int ex_t = int(sg32_excl(nt));
+    if (lane == 31) { sg_u[sg] = ex_u + has; sg_p[sg] = ex_p + c; sg_t[sg] = ex_t + nt; }
+    barrier();
+    int base_u = 0, base_p = 0, base_t = 0;
+    for (uint w = 0; w < sg; ++w) { base_u += sg_u[w]; base_p += sg_p[w]; base_t += sg_t[w]; }
+    const int pos_u = base_u + ex_u, pos_p = base_p + ex_p, pos_t = base_t + ex_t;
+    if (has != 0) {
+        ue[pos_u] = int(e); uo[pos_u] = pos_p; uc[pos_u] = c;
+        int k = 0;
+        for (int i = 0; i < pc.P; ++i) if (tk[i] == int(e)) pl[pos_p + k++] = i;
+        for (int ti = 0; ti < nt; ++ti) {
+            const int rem = min(32, c - ti * 32);
+            tl[pos_t + ti] = uvec2((e << 16) | uint(rem), uint(pos_p + ti * 32));
+        }
+    }
+    if (e == 127) {
+        const uint n_uniq = uint(base_u + ex_u + has);
+        const uint n_tiles = uint(base_t + ex_t + nt);
+        mt[0] = n_uniq; mt[1] = uint(pc.P);
+        mt[2] = 144u; mt[3] = n_uniq; mt[4] = 1u;
+        mt[5] = 72u;  mt[6] = n_uniq; mt[7] = 1u;
+        mt[8] = 36u;  mt[9] = n_tiles; mt[10] = 1u;
+        mt[11] = 36u; mt[12] = n_uniq; mt[13] = 1u;
+    }
+}

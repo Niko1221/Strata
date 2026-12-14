@@ -1,0 +1,59 @@
+// dspark_meff_argmax_q8.comp - port of ink_metal_dspark.metal:dspark_meff_argmax_q8
+// grid (ceil(V/32), 1, 1), 256 threads (8 SGs x 4 rows/SG)
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer BaseR { float br[]; };
+layout(set=0, binding=1) readonly buffer MSC { float msc[]; };
+layout(set=0, binding=2) readonly buffer MQ { int8_t mq[]; };
+layout(set=0, binding=3) readonly buffer Lat { float lat[]; };
+layout(set=0, binding=4) writeonly buffer PartV { float pv[]; };
+layout(set=0, binding=5) writeonly buffer PartI { int pi[]; };
+layout(push_constant) uniform PC { int V; } pc;
+
+shared vec4 sh_lat[64];
+shared float sh_v[8];
+shared int sh_i[8];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid < 64u) sh_lat[tid] = vec4(lat[tid * 4u], lat[tid * 4u + 1], lat[tid * 4u + 2], lat[tid * 4u + 3]);
+    barrier();
+
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int v0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
+    float bv = -1e30; int bi = 0;
+    if (v0 < pc.V) {
+        const bool h1 = (v0 + 1) < pc.V, h2 = (v0 + 2) < pc.V, h3 = (v0 + 3) < pc.V;
+        const int l0 = int(lane) * 2, l1 = l0 + 1;
+        const vec4 x0 = sh_lat[l0], x1 = sh_lat[l1];
+        const uint b0 = uint(v0) * 256u;
+        const uint b1 = uint(v0 + (h1 ? 1 : 0)) * 256u;
+        const uint b2 = uint(v0 + (h2 ? 2 : 0)) * 256u;
+        const uint b3 = uint(v0 + (h3 ? 3 : 0)) * 256u;
+        const int i0 = l0 * 4, i1 = l1 * 4;
+        const vec4 q00 = vec4(float(mq[b0 + i0]), float(mq[b0 + i0 + 1]), float(mq[b0 + i0 + 2]), float(mq[b0 + i0 + 3]));
+        const vec4 q01 = vec4(float(mq[b0 + i1]), float(mq[b0 + i1 + 1]), float(mq[b0 + i1 + 2]), float(mq[b0 + i1 + 3]));
+        const vec4 q10 = vec4(float(mq[b1 + i0]), float(mq[b1 + i0 + 1]), float(mq[b1 + i0 + 2]), float(mq[b1 + i0 + 3]));
+        const vec4 q11 = vec4(float(mq[b1 + i1]), float(mq[b1 + i1 + 1]), float(mq[b1 + i1 + 2]), float(mq[b1 + i1 + 3]));
+        const vec4 q20 = vec4(float(mq[b2 + i0]), float(mq[b2 + i0 + 1]), float(mq[b2 + i0 + 2]), float(mq[b2 + i0 + 3]));
+        const vec4 q21 = vec4(float(mq[b2 + i1]), float(mq[b2 + i1 + 1]), float(mq[b2 + i1 + 2]), float(mq[b2 + i1 + 3]));
+        const vec4 q30 = vec4(float(mq[b3 + i0]), float(mq[b3 + i0 + 1]), float(mq[b3 + i0 + 2]), float(mq[b3 + i0 + 3]));
+        const vec4 q31 = vec4(float(mq[b3 + i1]), float(mq[b3 + i1 + 1]), float(mq[b3 + i1 + 2]), float(mq[b3 + i1 + 3]));
+        float a0 = dot(q00, x0) + dot(q01, x1);
+        float a1 = h1 ? (dot(q10, x0) + dot(q11, x1)) : 0.0;
+        float a2 = h2 ? (dot(q20, x0) + dot(q21, x1)) : 0.0;
+        float a3 = h3 ? (dot(q30, x0) + dot(q31, x1)) : 0.0;
+        bv = br[v0] + simd_sum(a0) * msc[v0];
+        bi = v0;
+        if (h1) { const float s1 = br[v0 + 1] + simd_sum(a1) * msc[v0 + 1]; if (s1 > bv) { bv = s1; bi = v0 + 1; } }
+        if (h2) { const float s2 = br[v0 + 2] + simd_sum(a2) * msc[v0 + 2]; if (s2 > bv) { bv = s2; bi = v0 + 2; } }
+        if (h3) { const float s3 = br[v0 + 3] + simd_sum(a3) * msc[v0 + 3]; if (s3 > bv) { bv = s3; bi = v0 + 3; } }
+    }
+    if (lane == 0) { sh_v[sg] = bv; sh_i[sg] = bi; }
+    barrier();
+    if (tid == 0) {
+        float tv = sh_v[0]; int ti = sh_i[0];
+        for (int s = 1; s < 8; ++s)
+            if (sh_v[s] > tv || (sh_v[s] == tv && sh_i[s] < ti)) { tv = sh_v[s]; ti = sh_i[s]; }
+        pv[gl_WorkGroupID.x] = tv; pi[gl_WorkGroupID.x] = ti;
+    }
+}

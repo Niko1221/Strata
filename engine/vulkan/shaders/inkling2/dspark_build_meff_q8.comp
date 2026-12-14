@@ -1,0 +1,84 @@
+// dspark_build_meff_q8.comp - port of ink_metal_dspark.metal:dspark_build_meff_q8
+// (naive shared-tile GEMM, no simdgroup matrix: M_eff[v,r] = dot(W_unemb[v,:], W_hout_T[r,:]))
+// grid (ceil(V/16), 1, 1), 256 threads. Row-quantizes the 16x256 result to Q8_ROW.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WU { uint8_t wu[]; };
+layout(set=0, binding=0) readonly buffer WUf { float wuf[]; };
+layout(set=0, binding=0) readonly buffer WU16 { uint16_t wu16[]; };
+layout(set=0, binding=1) readonly buffer WHT { float16_t wht[]; };
+layout(set=0, binding=2) writeonly buffer MSc { float msc[]; };
+layout(set=0, binding=3) writeonly buffer MQ { int8_t mq[]; };
+layout(push_constant) uniform PC { int V; int V_padded; int unemb_fmt; } pc;
+
+shared float sA[16 * 16];     // decoded W_unemb tile (16 rows x 16 k)
+shared float sBO[256 * 16];   // W_hout_T tile, reused as sO[16*256] after acc
+
+#define SK6_ROWB 1782u  // 9 * 198
+#define SK6_SB 198u
+
+float unemb_elem(uint gv, uint col) {
+    if (pc.unemb_fmt == 0) {   // BF16 rows
+        return bf16_to_f32(uint(wu16[gv * INK_D + col]));
+    } else if (pc.unemb_fmt == 1) {   // Q8_ROW: [V_padded f32 scales][int8 rows]
+        const float sc = wuf[gv];
+        return float(int8_t(wu[uint(pc.V_padded) * 4u + gv * INK_D + col])) * sc;
+    }
+    // S6_K packed: row = 9 blocks x 198B; blk = [fp16 scale][4 byte scales][128 S4][64 S2hi]
+    const uint sbi = col >> 8;
+    const uint j = col & 255u;
+    const uint boff = gv * SK6_ROWB + sbi * SK6_SB;
+    const float eff = unpackHalf2x16(LD16(wu, boff)).x * (float(wu[boff + 2u + (j >> 6)]) * (1.0 / 255.0));
+    const uint pl = boff + 6u;
+    const uint lb = uint(wu[pl + (j >> 1)]);
+    const uint hb = uint(wu[pl + 128u + (j >> 2)]);
+    const float nib = float(((j & 1u) != 0u) ? (lb >> 4) : (lb & 15u));
+    const float hi2 = float((hb >> ((j & 3u) * 2u)) & 3u);
+    return (nib + hi2 * 16.0 - 31.5) * eff;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int v0 = int(gl_WorkGroupID.x) * 16;
+    if (v0 >= pc.V) return;
+
+    const uint r = tid >> 4;         // output row 0..15
+    const uint lc = tid & 15u;       // output col group: lc*16 .. +15
+    float acc[16];
+    for (int j = 0; j < 16; ++j) acc[j] = 0.0;
+
+    for (uint k0 = 0u; k0 < uint(INK_D); k0 += 16u) {
+        {   // stage sA: thread (r, c=tid&15) decodes W_unemb[v0+r, k0+c]
+            const uint gv = uint(v0) + r;
+            const uint c = tid & 15u;
+            sA[r * 16u + c] = (int(gv) < pc.V) ? unemb_elem(gv, k0 + c) : 0.0;
+        }
+        for (uint p = 0u; p < 16u; ++p)   // stage sBO = W_hout_T[256 x 16]
+            sBO[tid * 16u + p] = float(wht[tid * INK_D + k0 + p]);
+        barrier();
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            const float a = sA[r * 16u + kk];
+            for (int j = 0; j < 16; ++j)
+                acc[j] += a * sBO[(lc * 16u + uint(j)) * 16u + kk];
+        }
+        barrier();
+    }
+
+    // reuse sBO as sO[16 x 256]
+    for (int j = 0; j < 16; ++j) sBO[r * 256u + lc * 16u + uint(j)] = acc[j];
+    barrier();
+
+    const uint gv = uint(v0) + r;
+    if (int(gv) >= pc.V) return;
+    const uint l16 = tid & 15u;
+    float mx = 0.0;
+    for (uint k = l16; k < 256u; k += 16u) mx = max(mx, abs(sBO[r * 256u + k]));
+    mx = max(mx, simd_shuffle_xor(mx, 1));
+    mx = max(mx, simd_shuffle_xor(mx, 2));
+    mx = max(mx, simd_shuffle_xor(mx, 4));
+    mx = max(mx, simd_shuffle_xor(mx, 8));
+    const float sc = (mx > 0.0) ? (mx / 127.0) : 1.0;
+    const float inv = (mx > 0.0) ? (127.0 / mx) : 0.0;
+    if (l16 == 0u) msc[gv] = sc;
+    for (uint k = l16; k < 256u; k += 16u)
+        mq[gv * 256u + k] = int8_t(clamp(int(roundEven(sBO[r * 256u + k] * inv)), -127, 127));
+}

@@ -1,0 +1,20 @@
+// dspark_ctx_kv_tree_commit.comp - port of ink_metal_dspark.metal:dspark_ctx_kv_tree_commit
+// grid (L, 8, 1), 128 threads.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer TK { float16_t tk[]; };
+layout(set=0, binding=1) readonly buffer TV { float16_t tv[]; };
+layout(set=0, binding=2) writeonly buffer CK { float16_t ck[]; };
+layout(set=0, binding=3) writeonly buffer CV { float16_t cv[]; };
+layout(set=0, binding=4) readonly buffer Path { int path[]; };
+layout(push_constant) uniform PC { int slot; int anchor_pos; int kv_stride; } pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int i = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y);
+    const int node = path[i];
+    const int kpos = (pc.anchor_pos + i) % pc.kv_stride;
+    const uint src = (uint(node) * INK_NKV + uint(kh)) * INK_HD + tid;
+    const uint dst = ((uint(pc.slot) * uint(pc.kv_stride) + uint(kpos)) * INK_NKV + uint(kh)) * INK_HD + tid;
+    ck[dst] = tk[src];
+    cv[dst] = tv[src];
+}

@@ -1,0 +1,55 @@
+// ink_unembed_argmax_sk6.comp - fused unembed + per-TG argmax, S6_K. grid ceil(N/16), 256 thr
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { uint8_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer PV { float pv[]; };
+layout(set=0, binding=3) writeonly buffer PI { int pi[]; };
+layout(push_constant) uniform PC { int N; int K; } pc;
+
+#define SK_SB 198
+shared float sh_v[8];
+shared int sh_i[8];
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
+    float bv = -1e30; int bi = 0;
+    if (row0 < pc.N) {
+        const bool h1 = (row0 + 1) < pc.N;
+        const int nsb = pc.K >> 8;
+        const uint rowb = uint(nsb * SK_SB);
+        const uint r0 = uint(row0) * rowb;
+        const uint r1 = h1 ? (r0 + rowb) : r0;
+        float a0 = 0.0, a1 = 0.0;
+        for (int unit = int(lane); unit < nsb * 32; unit += 32) {
+            const int sbi = unit >> 5, u = unit & 31, g = u >> 3;
+            const uint j = uint((g << 6) + ((u & 7) << 3));
+            const uint xb = uint(sbi) * 256 + j;
+            const vec4 x0 = vec4(x[xb], x[xb+1], x[xb+2], x[xb+3]);
+            const vec4 x1 = vec4(x[xb+4], x[xb+5], x[xb+6], x[xb+7]);
+            vec4 w0, w1;
+            {
+                const uint blk = r0 + uint(sbi * SK_SB);
+                const float eff = LD_HF(w, blk) * (float(w[blk + 2 + g]) * (1.0 / 255.0));
+                SK_W8(w, blk + 6, int(j), 6, w0, w1)
+                a0 = fma(eff, dot(w0, x0) + dot(w1, x1), a0);
+            }
+            if (h1) {
+                const uint blk = r1 + uint(sbi * SK_SB);
+                const float eff = LD_HF(w, blk) * (float(w[blk + 2 + g]) * (1.0 / 255.0));
+                SK_W8(w, blk + 6, int(j), 6, w0, w1)
+                a1 = fma(eff, dot(w0, x0) + dot(w1, x1), a1);
+            }
+        }
+        bv = simd_sum(a0); bi = row0;
+        if (h1) { const float v1 = simd_sum(a1); if (v1 > bv) { bv = v1; bi = row0 + 1; } }
+    }
+    if (lane == 0) { sh_v[sg] = bv; sh_i[sg] = bi; }
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        float tv = sh_v[0]; int ti = sh_i[0];
+        for (int s = 1; s < 8; ++s)
+            if (sh_v[s] > tv || (sh_v[s] == tv && sh_i[s] < ti)) { tv = sh_v[s]; ti = sh_i[s]; }
+        pv[gl_WorkGroupID.x] = tv; pi[gl_WorkGroupID.x] = ti;
+    }
+}

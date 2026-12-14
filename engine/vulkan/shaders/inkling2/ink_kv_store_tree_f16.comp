@@ -1,0 +1,22 @@
+// ink_kv_store_tree_f16.comp - port of ink_metal_ops.metal:ink_kv_store_tree_f16
+// grid (M, 8, 1), 128 threads. L2-clip K + RMS-norm V -> tree_k/v scratch.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer KIn { float ki[]; };
+layout(set=0, binding=1) readonly buffer VIn { float vi[]; };
+layout(set=0, binding=2) writeonly buffer TK { float16_t tk[]; };
+layout(set=0, binding=3) writeonly buffer TV { float16_t tv[]; };
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y);
+    const uint src = (uint(m) * INK_NKV + uint(kh)) * INK_HD;
+    const float kv = ki[src + tid];
+    const float kss = ops_tg_sum(kv * kv, tid, 128u);
+    const float kfac = min(1.0, 22.627416997969522 / (sqrt(kss) + 1e-6));
+    const float vv = vi[src + tid];
+    const float vss = ops_tg_sum(vv * vv, tid, 128u);
+    const float vfac = inversesqrt(vss / float(INK_HD) + INK_RMS_EPS);
+    const uint dst = (uint(m) * INK_NKV + uint(kh)) * INK_HD + tid;
+    tk[dst] = float16_t(kv * kfac);
+    tv[dst] = float16_t(vv * vfac);
+}

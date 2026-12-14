@@ -1,0 +1,118 @@
+#define SK_F 8
+#ifndef SK_F
+#define SK_F 6
+#endif
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { uint8_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+#define SK_SB sk_sb_bytes(SK_F)
+
+float blk_eff(uint blk, uint g) {
+    return LD_HF(w, blk) * (float(w[blk + 2 + g]) * (1.0 / 255.0));
+}
+void sk_dec(uint blk6, uint j, out vec4 w0, out vec4 w1) {
+    SK_W8(w, blk6, int(j), SK_F, w0, w1)
+}
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
+    if (row0 >= pc.N) return;
+    const bool has1 = (row0 + 1) < pc.N;
+    const int nsb = pc.K >> 8;
+    const uint rowb = uint(nsb * SK_SB);
+    const uint r0 = uint(row0) * rowb;
+    const uint r1 = has1 ? (r0 + rowb) : r0;
+    if (pc.M == 1) {
+        float acc0 = 0.0, acc1 = 0.0;
+        for (int unit = int(lane); unit < nsb * 32; unit += 32) {
+            const int sbi = unit >> 5, u = unit & 31, g = u >> 3;
+            const uint j = uint((g << 6) + ((u & 7) << 3));
+            const uint xb = uint(sbi) * 256 + j;
+            const vec4 x0 = vec4(x[xb], x[xb+1], x[xb+2], x[xb+3]);
+            const vec4 x1 = vec4(x[xb+4], x[xb+5], x[xb+6], x[xb+7]);
+            vec4 w0, w1;
+            {
+                const uint blk = r0 + uint(sbi * SK_SB);
+                const float eff = blk_eff(blk, uint(g));
+                sk_dec(blk + 6, j, w0, w1);
+                acc0 = fma(eff, dot(w0, x0) + dot(w1, x1), acc0);
+            }
+            if (has1) {
+                const uint blk = r1 + uint(sbi * SK_SB);
+                const float eff = blk_eff(blk, uint(g));
+                sk_dec(blk + 6, j, w0, w1);
+                acc1 = fma(eff, dot(w0, x0) + dot(w1, x1), acc1);
+            }
+        }
+        const float v0 = simd_sum(acc0);
+        if (lane == 0) y[row0] = v0;
+        if (has1) { const float v1 = simd_sum(acc1); if (lane == 0) y[row0 + 1] = v1; }
+        return;
+    }
+    if (pc.M <= 8) {
+        float a0[8] = float[8](0.,0.,0.,0.,0.,0.,0.,0.);
+        float a1[8] = float[8](0.,0.,0.,0.,0.,0.,0.,0.);
+        for (int unit = int(lane); unit < nsb * 32; unit += 32) {
+            const int sbi = unit >> 5, u = unit & 31, g = u >> 3;
+            const uint j = uint((g << 6) + ((u & 7) << 3));
+            const uint b0 = r0 + uint(sbi * SK_SB);
+            const float e0 = blk_eff(b0, uint(g));
+            vec4 w00, w01;
+            sk_dec(b0 + 6, j, w00, w01);
+            float e1 = 0.0; vec4 w10 = vec4(0.0), w11 = vec4(0.0);
+            if (has1) {
+                const uint b1 = r1 + uint(sbi * SK_SB);
+                e1 = blk_eff(b1, uint(g));
+                sk_dec(b1 + 6, j, w10, w11);
+            }
+            for (int i = 0; i < pc.M; ++i) {
+                const uint xb = uint(i) * uint(pc.K) + uint(sbi) * 256 + j;
+                const vec4 x0 = vec4(x[xb], x[xb+1], x[xb+2], x[xb+3]);
+                const vec4 x1 = vec4(x[xb+4], x[xb+5], x[xb+6], x[xb+7]);
+                a0[i] = fma(e0, dot(w00, x0) + dot(w01, x1), a0[i]);
+                if (has1) a1[i] = fma(e1, dot(w10, x0) + dot(w11, x1), a1[i]);
+            }
+        }
+        for (int i = 0; i < pc.M; ++i) {
+            const float v0 = simd_sum(a0[i]);
+            if (lane == 0) y[uint(i) * uint(pc.N) + uint(row0)] = v0;
+            if (has1) { const float v1 = simd_sum(a1[i]); if (lane == 0) y[uint(i) * uint(pc.N) + uint(row0) + 1] = v1; }
+        }
+        return;
+    }
+    for (int m0 = 0; m0 < pc.M; m0 += 4) {
+        const int mm = min(4, pc.M - m0);
+        float a0[4] = float[4](0.,0.,0.,0.);
+        float a1[4] = float[4](0.,0.,0.,0.);
+        for (int unit = int(lane); unit < nsb * 32; unit += 32) {
+            const int sbi = unit >> 5, u = unit & 31, g = u >> 3;
+            const uint j = uint((g << 6) + ((u & 7) << 3));
+            const uint b0 = r0 + uint(sbi * SK_SB);
+            const float e0 = blk_eff(b0, uint(g));
+            vec4 w00, w01;
+            sk_dec(b0 + 6, j, w00, w01);
+            float e1 = 0.0; vec4 w10 = vec4(0.0), w11 = vec4(0.0);
+            if (has1) {
+                const uint b1 = r1 + uint(sbi * SK_SB);
+                e1 = blk_eff(b1, uint(g));
+                sk_dec(b1 + 6, j, w10, w11);
+            }
+            for (int i = 0; i < mm; ++i) {
+                const uint xb = uint(m0 + i) * uint(pc.K) + uint(sbi) * 256 + j;
+                const vec4 x0 = vec4(x[xb], x[xb+1], x[xb+2], x[xb+3]);
+                const vec4 x1 = vec4(x[xb+4], x[xb+5], x[xb+6], x[xb+7]);
+                a0[i] = fma(e0, dot(w00, x0) + dot(w01, x1), a0[i]);
+                if (has1) a1[i] = fma(e1, dot(w10, x0) + dot(w11, x1), a1[i]);
+            }
+        }
+        for (int i = 0; i < mm; ++i) {
+            const float v0 = simd_sum(a0[i]);
+            if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0)] = v0;
+            if (has1) { const float v1 = simd_sum(a1[i]); if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0) + 1] = v1; }
+        }
+    }
+}

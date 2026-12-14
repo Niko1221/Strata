@@ -1,0 +1,28 @@
+// ink_kv_norm_store_pf_swa_f16.comp - intra-chunk SWA prefill KV store, linear.
+// grid (M, 8, 1), 128 threads. kv_fp8 -> quantize-dequantize through E4M3.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer KIn { float ki[]; };
+layout(set=0, binding=1) readonly buffer VIn { float vi[]; };
+layout(set=0, binding=2) writeonly buffer PK { float16_t pk[]; };
+layout(set=0, binding=3) writeonly buffer PV { float16_t pv[]; };
+layout(push_constant) uniform PC { int kv_fp8; } pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y);
+    const uint hb = (uint(uint(m)) * INK_NKV + uint(kh)) * INK_HD;
+    const float kv = ki[hb + tid];
+    const float kss = ops_tg_sum(kv * kv, tid, 128u);
+    const float kfac = min(1.0, 22.627416997969522 / (sqrt(kss) + 1e-6));
+    const float vv = vi[hb + tid];
+    const float vss = ops_tg_sum(vv * vv, tid, 128u);
+    const float vfac = inversesqrt(vss / float(INK_HD) + INK_RMS_EPS);
+    const uint dst = hb + tid;
+    if (pc.kv_fp8 != 0) {
+        pk[dst] = float16_t(ops_fp8_e4m3_to_f32(uint(ops_f32_to_fp8_e4m3(kv * kfac))));
+        pv[dst] = float16_t(ops_fp8_e4m3_to_f32(uint(ops_f32_to_fp8_e4m3(vv * vfac))));
+    } else {
+        pk[dst] = float16_t(kv * kfac);
+        pv[dst] = float16_t(vv * vfac);
+    }
+}

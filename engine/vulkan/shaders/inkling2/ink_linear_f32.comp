@@ -1,0 +1,41 @@
+// ink_linear_f32.comp - grid (ceil(N/4) * 8 sgs... row = x*4 + sg, m-block y*4)
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer WB { float w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row = int(gl_WorkGroupID.x) * 4 + int(sg);
+    if (row >= pc.N) return;
+    const int m0 = int(gl_WorkGroupID.y) * 4;
+    if (m0 >= pc.M) return;
+    const uint wb = uint(row) * uint(pc.K);
+    const int K4 = pc.K >> 2;
+    if (pc.M == 1) {
+        float acc = 0.0;
+        for (int k = int(lane); k < K4; k += 32) {
+            const uint e = uint(k) * 4;
+            acc += dot(vec4(w[wb+e], w[wb+e+1], w[wb+e+2], w[wb+e+3]),
+                       vec4(x[e], x[e+1], x[e+2], x[e+3]));
+        }
+        const float v = simd_sum(acc);
+        if (lane == 0) y[row] = v;
+        return;
+    }
+    const int mm = min(4, pc.M - m0);
+    float a[4] = float[4](0.,0.,0.,0.);
+    for (int k = int(lane); k < K4; k += 32) {
+        const uint e = uint(k) * 4;
+        const vec4 wv = vec4(w[wb+e], w[wb+e+1], w[wb+e+2], w[wb+e+3]);
+        for (int i = 0; i < mm; ++i) {
+            const uint xb = uint(m0 + i) * uint(pc.K) + e;
+            a[i] += dot(wv, vec4(x[xb], x[xb+1], x[xb+2], x[xb+3]));
+        }
+    }
+    for (int i = 0; i < mm; ++i) {
+        const float v = simd_sum(a[i]);
+        if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row)] = v;
+    }
+}

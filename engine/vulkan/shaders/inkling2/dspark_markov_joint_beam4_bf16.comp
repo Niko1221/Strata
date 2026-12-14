@@ -1,0 +1,27 @@
+// dspark_markov_joint_beam4_bf16.comp - port of ink_metal_dspark.metal:dspark_markov_joint_beam4_bf16
+// grid (ceil(5120/256), 4, 1), 256 threads. joint[b] = [state[b](256); markov_w1[tok[b]](256); cur[slot_i](2304); ctx(2304)]
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer StIn { float st[]; };
+layout(set=0, binding=1) readonly buffer MW1 { uint16_t mw[]; };
+layout(set=0, binding=2) readonly buffer CurA { float ca[]; };
+layout(set=0, binding=3) readonly buffer CtxV { float cv[]; };
+layout(set=0, binding=4) readonly buffer BToks { int bt[]; };
+layout(set=0, binding=5) writeonly buffer JointO { float jo[]; };
+layout(push_constant) uniform PC { int slot_i; } pc;
+
+void main() {
+    const uint gid = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    if (gid >= 5120u) return;
+    const uint b = gl_WorkGroupID.y;
+    const uint dst = b * 5120u;
+    if (gid < 256u) {
+        jo[dst + gid] = st[b * 256u + gid];
+    } else if (gid < 512u) {
+        const int prev = bt[b];
+        jo[dst + gid] = bf16_to_f32(uint(mw[uint(prev) * 256u + (gid - 256u)]));
+    } else if (gid < 512u + INK_D) {
+        jo[dst + gid] = ca[uint(pc.slot_i) * INK_D + (gid - 512u)];
+    } else {
+        jo[dst + gid] = cv[gid - (512u + INK_D)];
+    }
+}

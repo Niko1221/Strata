@@ -1,0 +1,53 @@
+// dspark_score_512_q8row.comp - port of ink_metal_dspark.metal:dspark_score_512_q8row
+// grid (16,1,1), 256 threads. W aliased: f32 scales [V_padded] + int8 rows.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WSc { float wsc[]; };
+layout(set=0, binding=0) readonly buffer W8 { int8_t w[]; };
+layout(set=0, binding=1) readonly buffer Corr { vec4 xp[]; };
+layout(set=0, binding=2) readonly buffer CandV { float cv[]; };
+layout(set=0, binding=3) readonly buffer CandI { int ci[]; };
+layout(set=0, binding=4) writeonly buffer PartV { float pv[]; };
+layout(set=0, binding=5) writeonly buffer PartI { int pi[]; };
+layout(push_constant) uniform PC { int V_padded; } pc;
+
+shared float sh_v[8];
+shared int sh_i[8];
+
+vec4 q4(int id, int k4) {
+    const uint b = uint(pc.V_padded) * 4u + uint(id) * 2304u + uint(k4) * 4u;
+    return vec4(float(w[b]), float(w[b + 1]), float(w[b + 2]), float(w[b + 3]));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int c0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
+    const int id0 = ci[c0 + 0], id1 = ci[c0 + 1], id2 = ci[c0 + 2], id3 = ci[c0 + 3];
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (int k = int(lane); k < 144; k += 32) {
+        const int k4 = k * 4;
+        const vec4 x0 = xp[k4], x1 = xp[k4 + 1], x2 = xp[k4 + 2], x3 = xp[k4 + 3];
+        a0 += dot(q4(id0, k4), x0) + dot(q4(id0, k4 + 1), x1) + dot(q4(id0, k4 + 2), x2) + dot(q4(id0, k4 + 3), x3);
+        a1 += dot(q4(id1, k4), x0) + dot(q4(id1, k4 + 1), x1) + dot(q4(id1, k4 + 2), x2) + dot(q4(id1, k4 + 3), x3);
+        a2 += dot(q4(id2, k4), x0) + dot(q4(id2, k4 + 1), x1) + dot(q4(id2, k4 + 2), x2) + dot(q4(id2, k4 + 3), x3);
+        a3 += dot(q4(id3, k4), x0) + dot(q4(id3, k4 + 1), x1) + dot(q4(id3, k4 + 2), x2) + dot(q4(id3, k4 + 3), x3);
+    }
+    const float v0 = cv[c0 + 0] + simd_sum(a0) * wsc[id0];
+    const float v1 = cv[c0 + 1] + simd_sum(a1) * wsc[id1];
+    const float v2 = cv[c0 + 2] + simd_sum(a2) * wsc[id2];
+    const float v3 = cv[c0 + 3] + simd_sum(a3) * wsc[id3];
+    if (lane == 0) {
+        float bv = v0; int bi = id0;
+        if (v1 > bv || (v1 == bv && id1 < bi)) { bv = v1; bi = id1; }
+        if (v2 > bv || (v2 == bv && id2 < bi)) { bv = v2; bi = id2; }
+        if (v3 > bv || (v3 == bv && id3 < bi)) { bv = v3; bi = id3; }
+        sh_v[sg] = bv; sh_i[sg] = bi;
+    }
+    barrier();
+    if (tid == 0) {
+        float bv = sh_v[0]; int bi = sh_i[0];
+        for (int s = 1; s < 8; ++s)
+            if (sh_v[s] > bv || (sh_v[s] == bv && sh_i[s] < bi)) { bv = sh_v[s]; bi = sh_i[s]; }
+        pv[gl_WorkGroupID.x] = bv; pi[gl_WorkGroupID.x] = bi;
+    }
+}

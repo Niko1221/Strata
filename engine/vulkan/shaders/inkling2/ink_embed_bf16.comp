@@ -1,0 +1,30 @@
+// ink_embed_bf16.comp - port of ink_metal_ops.metal:ink_embed_bf16
+// grid (M,1,1), 256 threads. b_is_img always bound (zeroed when unused).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer EmbedW { uint16_t w[]; };
+layout(set=0, binding=1) readonly buffer NormW { float nw[]; };
+layout(set=0, binding=2) readonly buffer TokIds { int ids[]; };
+layout(set=0, binding=3) readonly buffer IsImg { uint8_t img[]; };
+layout(set=0, binding=4) readonly buffer ImgEmb { float ie[]; };
+layout(set=0, binding=5) writeonly buffer CurOut { float o[]; };
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    if (img[m] != uint8_t(0)) {
+        for (uint d = tid; d < INK_D; d += 256)
+            o[uint(m) * INK_D + d] = ie[uint(m) * INK_D + d];
+        return;
+    }
+    const int id = ids[m];
+    const uint base = uint(uint(id)) * INK_D;
+    float ss = 0.0;
+    for (uint d = tid; d < INK_D; d += 256) {
+        const float v = ops_bf16_to_f32(uint(w[base + d]));
+        ss += v * v;
+    }
+    const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+    for (uint d = tid; d < INK_D; d += 256) {
+        o[uint(m) * INK_D + d] = ops_bf16_to_f32(uint(w[base + d])) * inv * nw[d];
+    }
+}

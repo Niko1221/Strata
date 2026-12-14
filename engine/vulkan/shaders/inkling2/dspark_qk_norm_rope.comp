@@ -1,0 +1,26 @@
+// dspark_qk_norm_rope.comp - port of ink_metal_dspark.metal:dspark_qk_norm_rope
+// grid (8, NH, 1), 128 threads. In-place on x_buf [8, NH, 128].
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) buffer XB { float x[]; };
+layout(set=0, binding=1) readonly buffer NW { float nw[]; };
+layout(push_constant) uniform PC { int NH; int apos; float theta; } pc;
+
+shared float xn[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int b = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
+    const uint x0 = (uint(uint(b)) * uint(uint(pc.NH)) + uint(h)) * INK_HD;
+    const float v = x[x0 + tid];
+    const float inv = inversesqrt(ops_tg_sum(v * v, tid, 128u) / float(INK_HD) + INK_RMS_EPS);
+    xn[tid] = v * inv * nw[tid];
+    barrier();
+    if (tid < 64) {
+        const float freq = 1.0 / pow(pc.theta, float(2 * tid) / float(INK_HD));
+        const float ang = float(pc.apos + b) * freq;
+        const float cs = cos(ang), sn = sin(ang);
+        const float xa = xn[tid], xb = xn[tid + 64];
+        x[x0 + tid]      = xa * cs - xb * sn;
+        x[x0 + tid + 64] = xa * sn + xb * cs;
+    }
+}

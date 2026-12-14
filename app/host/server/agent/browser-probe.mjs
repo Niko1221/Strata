@@ -8,10 +8,12 @@ import { spawnSync } from 'node:child_process';
 
 /** @returns {Array<{name: string, path: string}>} candidate programs for a platform, best first */
 export function browserCandidates(platform = process.platform, env = process.env) {
+  const own = env.STRATA_BROWSER_PATH ? [{ name: 'STRATA_BROWSER_PATH', path: env.STRATA_BROWSER_PATH }] : [];   // an explicit ask wins (CI, tests)
   if (platform === 'win32') {
     const roots = [env.PROGRAMFILES, env['PROGRAMFILES(X86)'], env.LOCALAPPDATA].filter(Boolean);
     const at = rel => roots.map(r => join(r, rel));
     return [
+      ...own,
       ...at('Google\\Chrome\\Application\\chrome.exe').map(path => ({ name: 'Google Chrome', path })),
       ...at('Microsoft\\Edge\\Application\\msedge.exe').map(path => ({ name: 'Microsoft Edge', path })),
       ...at('Chromium\\Application\\chrome.exe').map(path => ({ name: 'Chromium', path })),
@@ -19,12 +21,16 @@ export function browserCandidates(platform = process.platform, env = process.env
   }
   if (platform === 'darwin') {
     return [
+      ...own,
+      // Chrome for Testing first where it exists: the automation build is meant for exactly this driver use.
+      { name: 'Google Chrome for Testing', path: '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing' },
       { name: 'Google Chrome', path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' },
       { name: 'Microsoft Edge', path: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' },
       { name: 'Chromium', path: '/Applications/Chromium.app/Contents/MacOS/Chromium' },
     ];
   }
   return [
+    ...own,
     ...['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/opt/google/chrome/chrome'].map(path => ({ name: 'Google Chrome', path })),
     ...['/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable', '/opt/microsoft/msedge/msedge'].map(path => ({ name: 'Microsoft Edge', path })),
     ...['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'].map(path => ({ name: 'Chromium', path })),

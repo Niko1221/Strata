@@ -1,0 +1,19 @@
+// ink_rms_norm.comp - grid (M,1,1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XIn { float x[]; };
+layout(set=0, binding=1) readonly buffer WB { float w[]; };
+layout(set=0, binding=2) writeonly buffer YOut { float y[]; };
+layout(push_constant) uniform PC { int D; } pc;
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = uint(m) * uint(uint(pc.D));
+    float ss = 0.0;
+    for (uint d = tid; d < uint(pc.D); d += 256) {
+        const float v = x[off + d];
+        ss += v * v;
+    }
+    const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(pc.D) + INK_RMS_EPS);
+    for (uint d = tid; d < uint(pc.D); d += 256) y[off + d] = x[off + d] * inv * w[d];
+}

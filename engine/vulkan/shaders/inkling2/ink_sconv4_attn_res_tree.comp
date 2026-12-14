@@ -1,0 +1,35 @@
+// ink_sconv4_attn_res_tree.comp - port of ink_metal_ops.metal:ink_sconv4_attn_res_tree
+// grid (M, 9, 1), 256 threads.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XIn { float x[]; };
+layout(set=0, binding=1) readonly buffer SW { float sw[]; };
+layout(set=0, binding=2) readonly buffer Hist { float hp[]; };
+layout(set=0, binding=3) readonly buffer ParB { int par[]; };
+layout(set=0, binding=4) writeonly buffer Raw { float rs[]; };
+layout(set=0, binding=5) buffer CurB { float cb[]; };
+layout(set=0, binding=6) writeonly buffer BlkD { float bd[]; };
+layout(push_constant) uniform PC { int slot; int save_block; } pc;
+
+void main() {
+    const int m = int(gl_WorkGroupID.x);
+    const int c = int(gl_WorkGroupID.y) * 256 + int(gl_LocalInvocationIndex);
+    if (c >= INK_D) return;
+    const uint hb = uint(pc.slot) * 3u * uint(INK_D);
+    const int p1 = par[m];
+    const int p2 = (p1 >= 0) ? par[p1] : -1;
+    const int p3 = (p2 >= 0) ? par[p2] : -1;
+    const uint idx = uint(m) * uint(INK_D) + uint(c);
+    const float cur = x[idx];
+    const float h2 = (p1 >= 0) ? x[uint(p1) * uint(INK_D) + uint(c)] : hp[hb + 2u * uint(INK_D) + uint(c)];
+    const float h1 = (p2 >= 0) ? x[uint(p2) * uint(INK_D) + uint(c)] : ((p1 >= 0) ? hp[hb + 2u * uint(INK_D) + uint(c)] : hp[hb + 1u * uint(INK_D) + uint(c)]);
+    const float h0 = (p3 >= 0) ? x[uint(p3) * uint(INK_D) + uint(c)] : ((p2 >= 0) ? hp[hb + 2u * uint(INK_D) + uint(c)] : ((p1 >= 0) ? hp[hb + 1u * uint(INK_D) + uint(c)] : hp[hb + 0u * uint(INK_D) + uint(c)]));
+    rs[idx] = cur;
+    const vec4 sw = vec4(sw[uint(c) * 4u], sw[uint(c) * 4u + 1], sw[uint(c) * 4u + 2], sw[uint(c) * 4u + 3]);
+    const float y = (cur + h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w) * 0.4472135954999579;
+    if (pc.save_block != 0) {
+        bd[idx] = cb[idx];
+        cb[idx] = y;
+    } else {
+        cb[idx] += y;
+    }
+}

@@ -1,0 +1,31 @@
+// ink_argmax_part_reduce.comp - 1 TG, 256 threads. deterministic first-max.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PV { float pv[]; };
+layout(set=0, binding=1) readonly buffer PI { int pi[]; };
+layout(set=0, binding=2) writeonly buffer OutId { int oi[]; };
+layout(push_constant) uniform PC { int n_parts; } pc;
+
+shared float sh_v[256];
+shared int sh_i[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    float bv = -1e30; int bi = 0;
+    for (int i = int(tid); i < pc.n_parts; i += 256) {
+        const float v = pv[i]; const int idx = pi[i];
+        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    }
+    sh_v[tid] = bv; sh_i[tid] = bi;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float v1 = sh_v[tid + s];
+            const int i1 = sh_i[tid + s];
+            if (v1 > sh_v[tid] || (v1 == sh_v[tid] && i1 < sh_i[tid])) {
+                sh_v[tid] = v1; sh_i[tid] = i1;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0) oi[0] = sh_i[0];
+}

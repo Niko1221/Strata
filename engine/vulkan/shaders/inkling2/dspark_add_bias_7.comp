@@ -1,0 +1,13 @@
+// dspark_add_bias_7.comp - port of ink_metal_dspark.metal:dspark_add_bias_7
+// grid (7, 1, 1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer CurA { float ca[]; };
+layout(set=0, binding=1) readonly buffer Bias { float b[]; };
+layout(set=0, binding=2) writeonly buffer Out7 { float o7[]; };
+
+void main() {
+    const uint s = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+    const uint src = (s + 1u) * INK_D;
+    const uint dst = s * INK_D;
+    for (uint d = tid; d < INK_D; d += 256) o7[dst + d] = ca[src + d] + b[d];
+}

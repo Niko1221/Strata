@@ -1,0 +1,51 @@
+// ink_moe_gu_situ.comp - mixed-codec MoE gate/up+activation. grid (144, n_uniq), 256 thr.
+// sec4 dl-wrap pieces declared in ink_moe_common.glsl as sec4[64] @ binding 0.
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+
+
+void main() {
+    const int y = int(gl_WorkGroupID.y);
+    if (y >= int(meta[0])) return;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int r = int(gl_WorkGroupID.x) * 8 + int(sg);
+    if (r >= 1152) return;
+
+    const int e = uexp[y], off = uoff[y], n = ucnt[y];
+    const uint gu_code = ED_GU(exb, e);
+    const uint dn_code = ED_DN(exb, e);
+    const int c = int(ED_CHUNK(exb, e));
+    const uint body = ED_BODY(exb, e);
+    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u);
+    const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
+
+    for (int t0 = 0; t0 < n; t0 += MOE_TB) {
+        const int mm = min(MOE_TB, n - t0);
+        uint pid[MOE_TB], tk[MOE_TB];
+        float ag[MOE_TB], au[MOE_TB];
+        for (int i = 0; i < MOE_TB; ++i) {
+            const uint p = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
+            pid[i] = p; tk[i] = p >> 3;
+            ag[i] = 0.0; au[i] = 0.0;
+        }
+        if (gu_code == 15u)
+            sf4_w13(c, body, r, tk, mm, int(lane), ag, au);
+        else if (gu_code == 16u)
+            mx8_w13(c, body, r, tk, mm, int(lane), ag, au);
+        else if (gu_code == 20u)
+            gguf_w13(c, body, r, tk, mm, int(lane), ag, au);
+        else
+            sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const float g = simd_sum(ag[i]);
+            const float u = simd_sum(au[i]);
+            if (lane == 0) h_act[pid[i] * 1152 + uint(r)] = situ_act(g, u) * inv_sq;
+        }
+    }
+}

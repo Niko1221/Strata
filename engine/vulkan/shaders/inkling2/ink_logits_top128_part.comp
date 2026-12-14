@@ -1,0 +1,124 @@
+// ink_logits_top128_part.comp - exact top-128 of one vocab partition (ids p, p+16, p+32, ...).
+// grid (16, M, 1), 256 threads -> part_id/val[m,16,128] + part_fin[m,16]
+// Order: larger logit first, smaller id first on equal logits (the sampler's order). The 128th key is found by a
+// bitwise search over the order-preserving uint of the logit, ties at it by a search over the id, so the result is
+// exact for any distribution (the old two-per-thread / 32-per-partition scan dropped tokens that shared a stride).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Log { float lg[]; };
+layout(set=0, binding=1) writeonly buffer PId { int pid[]; };
+layout(set=0, binding=2) writeonly buffer PVal { float pvl[]; };
+layout(set=0, binding=3) writeonly buffer PFin { uint8_t pf[]; };
+layout(push_constant) uniform PC { int V; } pc;
+
+const int TK = 128;
+shared uint sh_cnt[64];   // one per subgroup: 256 threads in subgroups of 4 or more
+shared uint sh_n;
+shared uint sh_key[TK];
+shared int sh_id[TK];
+
+// Order-preserving uint of a finite float; +0 and -0 compare equal, as floats do.
+uint okey(float v) {
+    const uint u = floatBitsToUint(v == 0.0 ? 0.0 : v);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+uint block_sum(uint c) {
+    c = sg32_sum(c);
+    if (((gl_LocalInvocationIndex & 31u) == 0u)) sh_cnt[(gl_LocalInvocationIndex >> 5u)] = c;
+    barrier();
+    uint t = 0u;
+    for (uint s = 0u; s < ((gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z) / 32u); ++s) t += sh_cnt[s];
+    barrier();
+    return t;
+}
+
+bool before(uint ka, int ia, uint kb, int ib) { return ka > kb || (ka == kb && uint(ia) < uint(ib)); }
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int p = int(gl_WorkGroupID.x), m = int(gl_WorkGroupID.y);
+    const uint row = uint(m) * uint(pc.V);
+
+    uint nonfin = 0u, n = 0u;
+    for (int i = p + int(tid) * 16; i < pc.V; i += 256 * 16) {
+        const float v = lg[row + uint(i)];
+        if (isnan(v) || isinf(v)) nonfin = 1u; else ++n;
+    }
+    const uint all_nf = block_sum(nonfin);
+    const uint total = block_sum(n);
+
+    // T = the largest key with at least TK finite logits at or above it; fewer than TK are above it, and the smallest
+    // ids among the keys equal to T fill the rest, up to id J. Every finite logit is taken when total <= TK.
+    uint T = 0u;
+    int J = pc.V;
+    if (total > uint(TK)) {
+        for (int b = 31; b >= 0; --b) {
+            const uint cand = T | (1u << uint(b));
+            uint c = 0u;
+            for (int i = p + int(tid) * 16; i < pc.V; i += 256 * 16) {
+                const float v = lg[row + uint(i)];
+                if (!isnan(v) && !isinf(v) && okey(v) >= cand) ++c;
+            }
+            if (block_sum(c) >= uint(TK)) T = cand;
+        }
+        uint gt = 0u;
+        for (int i = p + int(tid) * 16; i < pc.V; i += 256 * 16) {
+            const float v = lg[row + uint(i)];
+            if (!isnan(v) && !isinf(v) && okey(v) > T) ++gt;
+        }
+        const uint need = uint(TK) - block_sum(gt);
+        int X = -1;   // the largest id bound with fewer than need equal keys at or below it
+        for (int b = 17; b >= 0; --b) {
+            const int cand = X + (1 << b);
+            if (cand >= pc.V) continue;
+            uint c = 0u;
+            for (int i = p + int(tid) * 16; i < pc.V && i <= cand; i += 256 * 16) {
+                const float v = lg[row + uint(i)];
+                if (!isnan(v) && !isinf(v) && okey(v) == T) ++c;
+            }
+            if (block_sum(c) < need) X = cand;
+        }
+        J = X + 1;
+    }
+
+    if (tid == 0u) sh_n = 0u;
+    if (tid < uint(TK)) { sh_key[tid] = 0u; sh_id[tid] = -1; }
+    barrier();
+    for (int i = p + int(tid) * 16; i < pc.V; i += 256 * 16) {
+        const float v = lg[row + uint(i)];
+        if (isnan(v) || isinf(v)) continue;
+        const uint k = okey(v);
+        if (k > T || (k == T && i <= J)) {
+            const uint slot = atomicAdd(sh_n, 1u);
+            if (slot < uint(TK)) { sh_key[slot] = k; sh_id[slot] = i; }
+        }
+    }
+    barrier();
+
+    // Bitonic sort of the TK picks into the sampler's order; empty slots (key 0) end up last.
+    for (uint k = 2u; k <= uint(TK); k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            if (tid < uint(TK)) {
+                const uint o = tid ^ j;
+                if (o > tid) {
+                    const bool asc = (tid & k) == 0u;
+                    const bool swap = asc ? before(sh_key[o], sh_id[o], sh_key[tid], sh_id[tid])
+                                          : before(sh_key[tid], sh_id[tid], sh_key[o], sh_id[o]);
+                    if (swap) {
+                        const uint tk = sh_key[tid]; sh_key[tid] = sh_key[o]; sh_key[o] = tk;
+                        const int ti = sh_id[tid]; sh_id[tid] = sh_id[o]; sh_id[o] = ti;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    const uint ob = (uint(m) * 16u + uint(p)) * uint(TK);
+    if (tid < uint(TK)) {
+        const int id = sh_id[tid];
+        pid[ob + tid] = id;
+        pvl[ob + tid] = id >= 0 ? lg[row + uint(id)] : -1e30;
+    }
+    if (tid == 0u) pf[uint(m) * 16u + uint(p)] = uint8_t(all_nf == 0u ? 1u : 0u);
+}

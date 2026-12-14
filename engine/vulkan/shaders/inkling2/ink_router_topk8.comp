@@ -1,0 +1,57 @@
+// ink_router_topk8.comp - grid (M,1,1), 128 threads
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer RL { float rl[]; };
+layout(set=0, binding=1) readonly buffer RBs { float rb[]; };
+layout(set=0, binding=2) writeonly buffer TopIdx { int ti[]; };
+layout(set=0, binding=3) writeonly buffer TopW { float tw[]; };
+layout(push_constant) uniform PC { float route_scale; } pc;
+
+shared float sh_prob[128];
+shared float sh_gm[128];
+shared uint sh_gi[128];
+shared int sh_sel[8];
+
+// Top 8 of the 128 scores: highest first, lowest index on a tie, and k itself when no score is
+// above -1e30, the same picks as a serial scan with `>`. Two subgroup reductions per pick
+// instead of one thread scanning all 128 scores 8 times. Writes sh_sel.
+void topk8_select(uint tid, float s) {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), ns = ((gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z) / 32u);
+    for (int k = 0; k < 8; ++k) {
+        const float m = sg32_maxf(s);
+        if (((gl_LocalInvocationIndex & 31u) == 0u)) sh_gm[sg] = m;
+        barrier();
+        float gm = sh_gm[0];
+        for (uint w = 1; w < ns; ++w) gm = max(gm, sh_gm[w]);
+        const uint ci = sg32_minu(s == gm ? tid : 0xffffffffu);
+        if (((gl_LocalInvocationIndex & 31u) == 0u)) sh_gi[sg] = ci;
+        barrier();
+        uint bi = sh_gi[0];
+        for (uint w = 1; w < ns; ++w) bi = min(bi, sh_gi[w]);
+        if (gm <= -1e30) bi = uint(k);
+        if (tid == bi) s = -1e30;
+        if (tid == 0) sh_sel[k] = int(bi);
+    }
+    barrier();
+}
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const float p = 1.0 / (1.0 + exp(-rl[uint(m) * 128 + tid]));
+    const float sc = p + rb[tid];
+    sh_prob[tid] = (isinf(p) || isnan(p)) ? 0.0 : p;
+    topk8_select(tid, (isinf(sc) || isnan(sc)) ? -1e29 : sc);
+    if (tid == 0) {
+        float pw[8];
+        float sum = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            pw[k] = sh_prob[sh_sel[k]];
+            sum += pw[k];
+        }
+        const float inv = pc.route_scale / (sum + 1e-20);
+        for (int k = 0; k < 8; ++k) {
+            ti[uint(m) * 8 + uint(k)] = sh_sel[k];
+            tw[uint(m) * 8 + uint(k)] = pw[k] * inv;
+        }
+    }
+}

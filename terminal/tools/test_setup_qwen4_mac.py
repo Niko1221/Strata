@@ -36,7 +36,11 @@ def fake_tools(ran: list, fail: str | None = None):
         if tool in ("qwen4_strata_to_gguf.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"):
             out = Path(cmd[cmd.index("--out") + 1])
             out.parent.mkdir(parents=True, exist_ok=True)
+            existed = out.exists()
             out.write_bytes(b"gguf")
+            if existed:
+                newer = time.time() + 1000                      # a rewrite is newer than every mark the earlier run wrote, whatever the host's mtime granularity or read-back lag
+                os.utime(out, (newer, newer))
         elif tool == "iq_pack.py":
             out = Path(cmd[cmd.index("--out") + 1])
             (out / "tokenizer").mkdir(parents=True, exist_ok=True)
@@ -141,7 +145,8 @@ class Chain(unittest.TestCase):
                 self.assertEqual(setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp), True)
             self.assertEqual((first, len(ran)), (4, 4))                                               # nothing ran the second time
             with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
-                os.utime(strata, None)                                                                # a newer .strata: the conversion and what depends on it run again, not the draft layer
+                newer = time.time() + 1000
+                os.utime(strata, (newer, newer))                                                        # a newer .strata (utime None can land in the output's own clock tick on Windows): the conversion and what depends on it run again, not the draft layer
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
             self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py"])
 

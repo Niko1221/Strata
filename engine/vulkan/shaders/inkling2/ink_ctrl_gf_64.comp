@@ -1,0 +1,34 @@
+// ink_ctrl_gf_64.comp - grid (144, M, 1), 256 threads = 16 rows x 16 lanes
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer CurB { float cur[]; };
+layout(set=0, binding=1) readonly buffer MsgB { float msg[]; };
+layout(set=0, binding=2) readonly buffer GateB { float gate[]; };
+layout(set=0, binding=3) readonly buffer WGain { float wg[]; };
+layout(set=0, binding=4) readonly buffer WForget { float wf[]; };
+layout(set=0, binding=5) writeonly buffer OutB { float outb[]; };
+
+shared float g_sh[64];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = int(gl_WorkGroupID.y);
+    if (tid < 64) g_sh[tid] = gate[uint(m) * 64 + tid];
+    barrier();
+    const int local_row = int(tid >> 4);
+    const int k4 = int(tid & 15u);
+    const int d = int(gl_WorkGroupID.x) * 16 + local_row;
+    if (d >= INK_D) return;
+    const vec4 gv = vec4(g_sh[4*k4], g_sh[4*k4+1], g_sh[4*k4+2], g_sh[4*k4+3]);
+    const uint wb = uint(uint(d)) * 64 + uint(4 * k4);
+    float sg = dot(vec4(wg[wb], wg[wb+1], wg[wb+2], wg[wb+3]), gv);
+    float sf = dot(vec4(wf[wb], wf[wb+1], wf[wb+2], wf[wb+3]), gv);
+    sg += subgroupShuffleXor(sg, 1); sf += subgroupShuffleXor(sf, 1);
+    sg += subgroupShuffleXor(sg, 2); sf += subgroupShuffleXor(sf, 2);
+    sg += subgroupShuffleXor(sg, 4); sf += subgroupShuffleXor(sf, 4);
+    sg += subgroupShuffleXor(sg, 8); sf += subgroupShuffleXor(sf, 8);
+    if (k4 == 0) {
+        const uint idx = uint(uint(m)) * INK_D + uint(uint(d));
+        outb[idx] = (1.0 - tanh(clamp(sf, -15.0, 15.0))) * cur[idx]
+                  + tanh(clamp(sg, -15.0, 15.0)) * msg[idx];
+    }
+}

@@ -1,0 +1,14 @@
+// dspark_swiglu.comp - port of ink_metal_dspark.metal:dspark_swiglu
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Gate { float g[]; };
+layout(set=0, binding=1) readonly buffer Up { float u[]; };
+layout(set=0, binding=2) writeonly buffer OutB { float o[]; };
+layout(push_constant) uniform PC { int N; } pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (int(gid) < pc.N) {
+        const float gv = g[gid];
+        o[gid] = (gv / (1.0 + exp(-gv))) * u[gid];
+    }
+}

@@ -1,0 +1,29 @@
+// ink_kv_commit_pf_swa.comp - commit tail tokens from pf into SWA ring.
+// grid (tail, 8, 1), 128 threads. Caches bound twice: f16 view + u8 view.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer PK { float16_t pk[]; };
+layout(set=0, binding=1) readonly buffer PV { float16_t pv[]; };
+layout(set=0, binding=2) buffer KC { float16_t kc[]; };
+layout(set=0, binding=2) buffer KC8 { uint8_t kc8[]; };
+layout(set=0, binding=3) buffer VC { float16_t vc[]; };
+layout(set=0, binding=3) buffer VC8 { uint8_t vc8[]; };
+layout(push_constant) uniform PC {
+    int slot; int pos0; int M; int tail; int kv_stride; int kv_fp8;
+} pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int ti = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y);
+    const int m = (pc.M - pc.tail) + ti;
+    const int p = pc.pos0 + m;
+    const int kpos = p % pc.kv_stride;
+    const uint src = ((uint(uint(m)) * INK_NKV + uint(kh)) * INK_HD + tid);
+    const uint dst = ((uint(uint(pc.slot)) * uint(uint(pc.kv_stride)) + uint(uint(kpos))) * INK_NKV + uint(kh)) * INK_HD + tid;
+    if (pc.kv_fp8 != 0) {
+        kc8[dst] = ops_f32_to_fp8_e4m3(float(pk[src]));
+        vc8[dst] = ops_f32_to_fp8_e4m3(float(pv[src]));
+    } else {
+        kc[dst] = pk[src];
+        vc[dst] = pv[src];
+    }
+}

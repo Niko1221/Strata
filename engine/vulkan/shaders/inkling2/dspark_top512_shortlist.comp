@@ -1,0 +1,56 @@
+// dspark_top512_shortlist.comp - port of ink_metal_dspark.metal:dspark_top512_shortlist
+// grid (128, 7, 1), 256 threads. Each TG emits Top-4 of its chunk -> [7, 512] cands.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer BaseL { float bl[]; };
+layout(set=0, binding=1) writeonly buffer CandV { float cv[]; };
+layout(set=0, binding=2) writeonly buffer CandI { int ci[]; };
+layout(push_constant) uniform PC { int V; } pc;
+
+shared float sh_v[256];
+shared int sh_i[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int b = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y);
+    const int chunk = (pc.V + 127) / 128;
+    const int v0 = b * chunk;
+    const int v1 = min(pc.V, v0 + chunk);
+    const uint row = uint(s) * uint(pc.V);
+
+    float tv[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+    int ti[4] = int[4](0, 0, 0, 0);
+    for (int v = v0 + int(tid); v < v1; v += 256) {
+        const float val = bl[row + uint(v)];
+        if (val > tv[3]) {
+            int pos = 3;
+            while (pos > 0 && (val > tv[pos - 1] || (val == tv[pos - 1] && v < ti[pos - 1]))) {
+                tv[pos] = tv[pos - 1]; ti[pos] = ti[pos - 1]; --pos;
+            }
+            tv[pos] = val; ti[pos] = v;
+        }
+    }
+
+    int used = 0;
+    for (int k = 0; k < 4; ++k) {
+        sh_v[tid] = (used < 4) ? tv[used] : -1e30;
+        sh_i[tid] = (used < 4) ? ti[used] : 0;
+        barrier();
+        for (uint st = 128; st > 0; st >>= 1) {
+            if (tid < st) {
+                const float v_o = sh_v[tid + st];
+                const int i_o = sh_i[tid + st];
+                if (v_o > sh_v[tid] || (v_o == sh_v[tid] && i_o < sh_i[tid])) {
+                    sh_v[tid] = v_o; sh_i[tid] = i_o;
+                }
+            }
+            barrier();
+        }
+        const int win_i = sh_i[0];
+        if (tid == 0) {
+            cv[uint(s) * 512u + uint(b) * 4u + uint(k)] = sh_v[0];
+            ci[uint(s) * 512u + uint(b) * 4u + uint(k)] = win_i;
+        }
+        if (used < 4 && ti[used] == win_i) ++used;
+        barrier();
+    }
+}

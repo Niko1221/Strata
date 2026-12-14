@@ -1,0 +1,62 @@
+// dspark_top3_reduce.comp - port of ink_metal_dspark.metal:dspark_top3_reduce
+// grid (1,1,1), 256 threads. tok_chain_dst already offset (write [0]).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PartV { float pv[]; };
+layout(set=0, binding=1) readonly buffer PartI { int pi[]; };
+layout(set=0, binding=2) writeonly buffer TokC { int tc[]; };
+layout(set=0, binding=3) writeonly buffer T3I { int t3i[]; };
+layout(set=0, binding=4) writeonly buffer T3V { float t3v[]; };
+layout(push_constant) uniform PC { int nparts; } pc;
+
+shared float sh_v[256 * 3];
+shared int sh_i[256 * 3];
+
+void top3_insert(inout float tv[3], inout int ti[3], float v, int idx) {
+    if (v > tv[2] || (v == tv[2] && idx < ti[2])) {
+        if (v > tv[1] || (v == tv[1] && idx < ti[1])) {
+            tv[2] = tv[1]; ti[2] = ti[1];
+            if (v > tv[0] || (v == tv[0] && idx < ti[0])) {
+                tv[1] = tv[0]; ti[1] = ti[0];
+                tv[0] = v; ti[0] = idx;
+            } else {
+                tv[1] = v; ti[1] = idx;
+            }
+        } else {
+            tv[2] = v; ti[2] = idx;
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    float tv[3] = float[3](-1e30, -1e30, -1e30);
+    int ti[3] = int[3](0, 0, 0);
+    for (int p = int(tid); p < pc.nparts; p += 256) {
+        top3_insert(tv, ti, pv[p * 3 + 0], pi[p * 3 + 0]);
+        top3_insert(tv, ti, pv[p * 3 + 1], pi[p * 3 + 1]);
+        top3_insert(tv, ti, pv[p * 3 + 2], pi[p * 3 + 2]);
+    }
+    sh_v[tid * 3 + 0] = tv[0]; sh_i[tid * 3 + 0] = ti[0];
+    sh_v[tid * 3 + 1] = tv[1]; sh_i[tid * 3 + 1] = ti[1];
+    sh_v[tid * 3 + 2] = tv[2]; sh_i[tid * 3 + 2] = ti[2];
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float bv[3] = float[3](sh_v[tid * 3 + 0], sh_v[tid * 3 + 1], sh_v[tid * 3 + 2]);
+            int bi[3] = int[3](sh_i[tid * 3 + 0], sh_i[tid * 3 + 1], sh_i[tid * 3 + 2]);
+            const uint o = (tid + s) * 3;
+            top3_insert(bv, bi, sh_v[o + 0], sh_i[o + 0]);
+            top3_insert(bv, bi, sh_v[o + 1], sh_i[o + 1]);
+            top3_insert(bv, bi, sh_v[o + 2], sh_i[o + 2]);
+            sh_v[tid * 3 + 0] = bv[0]; sh_i[tid * 3 + 0] = bi[0];
+            sh_v[tid * 3 + 1] = bv[1]; sh_i[tid * 3 + 1] = bi[1];
+            sh_v[tid * 3 + 2] = bv[2]; sh_i[tid * 3 + 2] = bi[2];
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        tc[0] = sh_i[0];
+        t3i[0] = sh_i[0]; t3i[1] = sh_i[1]; t3i[2] = sh_i[2];
+        t3v[0] = sh_v[0]; t3v[1] = sh_v[1]; t3v[2] = sh_v[2];
+    }
+}

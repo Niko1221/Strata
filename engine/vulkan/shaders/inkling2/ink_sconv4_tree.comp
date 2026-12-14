@@ -1,0 +1,35 @@
+// ink_sconv4_tree.comp - port of ink_metal_ops.metal:ink_sconv4_tree
+// grid (M, ceil(C/256), 1), 256 threads. parent-chain 4-tap causal conv.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XIn { float x[]; };
+layout(set=0, binding=1) readonly buffer SW { float sw[]; };
+layout(set=0, binding=2) readonly buffer DT { float dt[]; };
+layout(set=0, binding=3) readonly buffer Hist { float hp[]; };
+layout(set=0, binding=4) readonly buffer ParB { int par[]; };
+layout(set=0, binding=5) writeonly buffer Raw { float rs[]; };
+layout(set=0, binding=6) writeonly buffer YO { float y[]; };
+layout(push_constant) uniform PC { int slot; int C; int has_dyn; } pc;
+
+void main() {
+    const int m = int(gl_WorkGroupID.x);
+    const int c = int(gl_WorkGroupID.y) * 256 + int(gl_LocalInvocationIndex);
+    if (c >= pc.C) return;
+    const uint hb = uint(pc.slot) * 3u * uint(pc.C);
+    const int p1 = par[m];
+    const int p2 = (p1 >= 0) ? par[p1] : -1;
+    const int p3 = (p2 >= 0) ? par[p2] : -1;
+    const float cur = x[uint(m) * uint(pc.C) + uint(c)];
+    const float h2 = (p1 >= 0) ? x[uint(p1) * uint(pc.C) + uint(c)] : hp[hb + 2u * uint(pc.C) + uint(c)];
+    const float h1 = (p2 >= 0) ? x[uint(p2) * uint(pc.C) + uint(c)] : ((p1 >= 0) ? hp[hb + 2u * uint(pc.C) + uint(c)] : hp[hb + 1u * uint(pc.C) + uint(c)]);
+    const float h0 = (p3 >= 0) ? x[uint(p3) * uint(pc.C) + uint(c)] : ((p2 >= 0) ? hp[hb + 2u * uint(pc.C) + uint(c)] : ((p1 >= 0) ? hp[hb + 1u * uint(pc.C) + uint(c)] : hp[hb + 0u * uint(pc.C) + uint(c)]));
+    rs[uint(m) * uint(pc.C) + uint(c)] = cur;
+    const vec4 sw = vec4(sw[uint(c) * 4u], sw[uint(c) * 4u + 1], sw[uint(c) * 4u + 2], sw[uint(c) * 4u + 3]);
+    const float scale = (pc.has_dyn != 0) ? (1.0 / 3.0) : 0.4472135954999579;
+    float acc = h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w;
+    if (pc.has_dyn != 0) {
+        const uint db = (uint(m) * 8u + uint(c >> 7)) * 4u;
+        const vec4 dtv = vec4(dt[db], dt[db + 1], dt[db + 2], dt[db + 3]);
+        acc += cur * dtv.x + h2 * dtv.y + h1 * dtv.z + h0 * dtv.w;
+    }
+    y[uint(m) * uint(pc.C) + uint(c)] = (cur + acc) * scale;
+}

@@ -57,8 +57,9 @@ int main() {
     volatile unsigned sum = 0;   // volatile: an optimised build must really touch every page
     for (size_t i = 0; i < kSize; i += 4096) sum = sum + d[i];
     const long touched = rss_kb();
-    const size_t got = release_mapped_pages(d + 4096 + 100, kSize - 8192);   // unaligned both ends: rounded inward
-    CHECK(got >= kSize - 3 * 4096 && got <= kSize);
+    const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t got = release_mapped_pages(d + pg + 100, kSize - 2 * pg);   // unaligned both ends: rounded inward
+    CHECK(got >= kSize - 3 * pg && got <= kSize);
     const long after = rss_kb();
     if (touched > 0 && after > 0) {
         std::printf("RSS touched %ld kB, after release %ld kB\n", touched, after);

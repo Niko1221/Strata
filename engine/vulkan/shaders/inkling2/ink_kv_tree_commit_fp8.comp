@@ -1,0 +1,21 @@
+// ink_kv_tree_commit_fp8.comp - port of ink_metal_ops.metal:ink_kv_tree_commit_fp8
+// grid (L, 8, 1), 128 threads.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer TK { float16_t tk[]; };
+layout(set=0, binding=1) readonly buffer TV { float16_t tv[]; };
+layout(set=0, binding=2) writeonly buffer KC { uint8_t kc[]; };
+layout(set=0, binding=3) writeonly buffer VC { uint8_t vc[]; };
+layout(set=0, binding=4) readonly buffer Path { int path[]; };
+layout(push_constant) uniform PC { int slot; int anchor_pos; int is_swa; int kv_stride; } pc;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int i = int(gl_WorkGroupID.x), kh = int(gl_WorkGroupID.y);
+    const int node = path[i];
+    const int pos = pc.anchor_pos + i;
+    const int kpos = (pc.is_swa != 0) ? (pos % pc.kv_stride) : pos;
+    const uint src = (uint(node) * INK_NKV + uint(kh)) * INK_HD + tid;
+    const uint dst = ((uint(pc.slot) * uint(pc.kv_stride) + uint(kpos)) * INK_NKV + uint(kh)) * INK_HD + tid;
+    kc[dst] = ops_f32_to_fp8_e4m3(float(tk[src]));
+    vc[dst] = ops_f32_to_fp8_e4m3(float(tv[src]));
+}

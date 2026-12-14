@@ -1,0 +1,26 @@
+// dspark_markov_joint_q8row.comp - port of ink_metal_dspark.metal:dspark_markov_joint_q8row
+// markov_w1 aliased: f32 scales + int8 rows (one buffer).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer StateB { float st[]; };
+layout(set=0, binding=1) readonly buffer MW1Sc { float msc[]; };
+layout(set=0, binding=1) readonly buffer MW1 { int8_t mw[]; };
+layout(set=0, binding=2) readonly buffer CurA { float ca[]; };
+layout(set=0, binding=3) readonly buffer CtxV { float cv[]; };
+layout(set=0, binding=4) readonly buffer TokC { int tc[]; };
+layout(set=0, binding=5) writeonly buffer JointO { float jo[]; };
+layout(push_constant) uniform PC { int slot_i; int V_padded; } pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid < 256u) {
+        jo[gid] = st[gid];
+    } else if (gid < 512u) {
+        const int prev = tc[pc.slot_i - 1];
+        const float sc = msc[prev];
+        jo[gid] = float(mw[uint(pc.V_padded) * 4 + uint(prev) * 256u + (gid - 256u)]) * sc;
+    } else if (gid < 512u + INK_D) {
+        jo[gid] = ca[uint(pc.slot_i) * INK_D + (gid - 512u)];
+    } else if (gid < 512u + 2u * INK_D) {
+        jo[gid] = cv[gid - (512u + INK_D)];
+    }
+}

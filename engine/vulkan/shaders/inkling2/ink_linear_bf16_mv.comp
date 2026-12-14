@@ -1,0 +1,76 @@
+// ink_linear_bf16_mv.comp - port of ink_metal_codecs.metal:ink_linear_bf16_mv
+// grid ceil(N/16), 256 threads. Each subgroup does 2 rows, M in 1..8+.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { uint16_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+vec4 bf16x4_at(uint eidx) {
+    return vec4(bf16_to_f32(uint(w[eidx])), bf16_to_f32(uint(w[eidx + 1])),
+                bf16_to_f32(uint(w[eidx + 2])), bf16_to_f32(uint(w[eidx + 3])));
+}
+vec4 x4_at(uint i, uint k) {
+    const uint b = i * uint(pc.K) + k * 4;
+    return vec4(x[b], x[b+1], x[b+2], x[b+3]);
+}
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 16 + int(sg) * 2;
+    if (row0 >= pc.N) return;
+    const bool has1 = (row0 + 1) < pc.N;
+    const int K4 = pc.K >> 2;
+    const uint b0 = uint(row0) * uint(pc.K);
+    const uint b1 = uint(row0 + (has1 ? 1 : 0)) * uint(pc.K);
+    if (pc.M == 1) {
+        float a0 = 0.0, a1 = 0.0;
+        for (int k = int(lane); k < K4; k += 32) {
+            const vec4 xv = x4_at(0u, uint(k));
+            a0 += dot(bf16x4_at(b0 + uint(k)*4), xv);
+            if (has1) a1 += dot(bf16x4_at(b1 + uint(k)*4), xv);
+        }
+        const float v0 = simd_sum(a0);
+        if (lane == 0) y[row0] = v0;
+        if (has1) { const float v1 = simd_sum(a1); if (lane == 0) y[row0 + 1] = v1; }
+        return;
+    }
+    if (pc.M <= 8) {
+        float a0[8] = float[8](0.,0.,0.,0.,0.,0.,0.,0.);
+        float a1[8] = float[8](0.,0.,0.,0.,0.,0.,0.,0.);
+        for (int k = int(lane); k < K4; k += 32) {
+            const vec4 w0 = bf16x4_at(b0 + uint(k)*4);
+            const vec4 w1 = has1 ? bf16x4_at(b1 + uint(k)*4) : vec4(0.0);
+            for (int i = 0; i < pc.M; ++i) {
+                const vec4 xv = x4_at(uint(i), uint(k));
+                a0[i] += dot(w0, xv);
+                if (has1) a1[i] += dot(w1, xv);
+            }
+        }
+        for (int i = 0; i < pc.M; ++i) {
+            const float v0 = simd_sum(a0[i]);
+            if (lane == 0) y[uint(i) * uint(pc.N) + uint(row0)] = v0;
+            if (has1) { const float v1 = simd_sum(a1[i]); if (lane == 0) y[uint(i) * uint(pc.N) + uint(row0) + 1] = v1; }
+        }
+        return;
+    }
+    for (int m0 = 0; m0 < pc.M; m0 += 4) {
+        const int mm = min(4, pc.M - m0);
+        float a0[4] = float[4](0.,0.,0.,0.);
+        float a1[4] = float[4](0.,0.,0.,0.);
+        for (int k = int(lane); k < K4; k += 32) {
+            const vec4 w0 = bf16x4_at(b0 + uint(k)*4);
+            const vec4 w1 = has1 ? bf16x4_at(b1 + uint(k)*4) : vec4(0.0);
+            for (int i = 0; i < mm; ++i) {
+                const vec4 xv = x4_at(uint(m0 + i), uint(k));
+                a0[i] += dot(w0, xv);
+                if (has1) a1[i] += dot(w1, xv);
+            }
+        }
+        for (int i = 0; i < mm; ++i) {
+            const float v0 = simd_sum(a0[i]);
+            if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0)] = v0;
+            if (has1) { const float v1 = simd_sum(a1[i]); if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0) + 1] = v1; }
+        }
+    }
+}
