@@ -16,8 +16,8 @@
 - **Upstream Expert mode alignment (`9d5ff8dec`, `f664a5018`).**
   - Integrated upstream `load-decision.ts` (`loadsAsIs`) into `NativeModels.tsx` alongside upstream Expert mode (`NativePresets`, `NativeTune`, `NativeSettings`) while preserving 100% of Hakua custom features (`ServedModels`, `SafeConstellationsCard`, `q38-dense`, `Spin8 K8V4`, `qwen4exp_q4_lite`).
   - Fixed `ReferenceError: dataDir is not defined` by switching `/api/native/safe-constellations*` and `/api/native/loop-adapter*` to `store.DATA_DIR`.
-- **Live 2-GPU measured performance (`RTX 5060 Ti 16GB` + `RTX 3080 10GB`, Qwen4-35B-A3B `Q4_K_M`, `--layer-split auto --ple-io direct`, `STRATA_HP_LIGHTCONE=1`, `STRATA_PHOTON_KV=1`, `STRATA_HP_RESIDUAL=1`, `STRATA_GDN_STRICT_FP32=1`).**
-  - **Prefill: `~3,200 tok/s`** · **Decode: `~150 tok/s`** (verified live in Strata Desktop with zero NaN).
+- **Live 2-GPU measured performance at 131K context (`RTX 5060 Ti 16GB` + `RTX 3080 10GB`, Qwen4-35B-A3B `Q4_K_M`, `--max-context 131072 --layer-split auto --ple-io direct`, `STRATA_HP_LIGHTCONE=1`, `STRATA_PHOTON_KV=1`, `STRATA_HP_RESIDUAL=1`, `STRATA_GDN_STRICT_FP32=1`).**
+  - **Prefill: `~3,200 tok/s`** · **Decode: `~150 tok/s`** (measured at 131K context live in Strata Desktop with zero NaN).
 - **Verification.**
   - `ruff check` (`All checks passed!`), `pnpm run typecheck` (0 errors), `pnpm run build` (607 modules), Playwright E2E (`E2E_PASS`), `tools/test_hakua_assets.py` (11/11 OK), and live HTTP 200 verification on `/api/native/safe-constellations` and `/api/native/loop-adapter`.
 

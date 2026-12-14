@@ -18,8 +18,8 @@ Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォー�
 - **上流の上級モード整合 & `dataDir` 参照エラー修正（`9d5ff8dec`, `f664a5018`）**
   - 上流 `load-decision.ts` (`loadsAsIs`) を `NativeModels.tsx` へ取り込みつつ、Hakua 独自機能（`ServedModels`, `SafeConstellationsCard`, `q38-dense`, `Spin8 K8V4`, `qwen4exp_q4_lite`、全 CUDA カーネル・光円錐/HC/GDN/疑似 P2P-SI）を 100% 維持。
   - `/api/native/safe-constellations*` および `/api/native/loop-adapter*` の `ReferenceError: dataDir is not defined` を `store.DATA_DIR` へ修正し、実機 HTTP 200 を確認済み。
-- **2-GPU 実機計測（RTX 5060 Ti 16GB + RTX 3080 10GB / Qwen4-35B-A3B `Q4_K_M` / `--layer-split auto --ple-io direct`）**
-  - **Prefill: 約 `3,200 tok/s`** ・ **Decode: 約 `150 tok/s`**（Strata Desktop 実機・NaN ゼロ確認済み）。
+- **2-GPU 131K コンテキスト実機計測（RTX 5060 Ti 16GB + RTX 3080 10GB / Qwen4-35B-A3B `Q4_K_M` / `--max-context 131072 --layer-split auto --ple-io direct`）**
+  - **Prefill: 約 `3,200 tok/s`** ・ **Decode: 約 `150 tok/s`**（131K コンテキスト設定・Strata Desktop 実機・NaN ゼロ確認済み）。
 - **検証結果**: `ruff check` PASS、`tsc --noEmit` エラー 0、`vite build` (607 modules) PASS、Playwright E2E (`E2E_PASS`)、`tools/test_hakua_assets.py` 11/11 OK。
 
 ## 0.12.1a の変更点
