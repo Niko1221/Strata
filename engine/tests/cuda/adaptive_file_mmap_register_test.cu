@@ -2,7 +2,7 @@
 // and remains valid until the stream event recorded after the copy completes.
 #include <cuda_runtime.h>
 
-#include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -51,8 +51,6 @@ int main() {
         close(fd);
         return 1;
     }
-
-    auto* host = static_cast<const uint8_t*>(mapping);
 
     uint8_t* device = nullptr;
     cudaStream_t stream = nullptr;
