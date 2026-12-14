@@ -18,9 +18,10 @@ int main() {
         }
         return ids;
     };
-    auto check = [&](const std::vector<int64_t>& ids, int64_t last, int64_t min, int64_t first, int64_t system_end) {
+    auto check = [&](const std::vector<int64_t>& ids, int64_t last, int64_t min, int64_t first, int64_t system_end,
+                     int64_t read_from = 0, bool from0 = true) {
         ++checks;
-        const auto r = root_checkpoint_boundaries(ids, last, turn, min);
+        const auto r = root_checkpoint_boundaries(ids, last, turn, min, read_from, from0);
         if (r.first != first || r.system_end != system_end) {
             std::printf("check %d: first %lld (want %lld), system_end %lld (want %lld)\n", checks, (long long) r.first,
                         (long long) first, (long long) r.system_end, (long long) system_end);
@@ -46,13 +47,26 @@ int main() {
     ok &= check(prompt(5000, {{0, sys}, {10, sys}, {4990, asst}}), 4990, 2048, -1, -1);
     // no turn token at 0 (a BOS first): the first boundary only
     ok &= check(prompt(5000, {{1, sys}, {11, sys}, {4400, user}, {4990, asst}}), 4990, 2048, -1, -1);
+    // a short system prompt after a long tools header (45 tools + "Be brief."): the header only, the system prompt's
+    // end would add 8 tokens; the end counts from the header's checkpoint, so the gap has to reach the threshold
+    ok &= check(prompt(6000, {{0, sys}, {4815, sys}, {4823, user}, {5990, asst}}), 5990, 1024, 4815, -1);
+    ok &= check(prompt(9000, {{0, sys}, {4815, sys}, {5839, user}, {8990, asst}}), 8990, 1024, 4815, 5839);
+    ok &= check(prompt(9000, {{0, sys}, {4815, sys}, {5838, user}, {8990, asst}}), 8990, 1024, 4815, -1);
+    // a read resumed from the header's checkpoint (same tools, new system prompt): no root; the system prompt's end
+    // counts from where the read starts
+    ok &= check(prompt(6000, {{0, sys}, {4815, sys}, {4823, user}, {5990, asst}}), 5990, 1024, -1, -1, 4815, false);
+    ok &= check(prompt(9000, {{0, sys}, {4815, sys}, {6000, user}, {8990, asst}}), 8990, 1024, -1, 6000, 4815, false);
+    // a read resumed past the system prompt's end (a later checkpoint of the same chat): nothing
+    ok &= check(prompt(9000, {{0, sys}, {4815, sys}, {6000, user}, {8990, asst}}), 8990, 1024, -1, -1, 7000, false);
+    // a parked read that had started at token 0 (from0) and resumes past the header: the root, as before
+    ok &= check(prompt(9000, {{0, sys}, {4815, sys}, {6000, user}, {8990, asst}}), 8990, 1024, 4815, 6000, 4900, true);
     // no boundary before the last turn, bad arguments, an empty prompt
     ok &= check(prompt(5000, {{0, sys}, {4990, asst}}), 4990, 2048, -1, -1);
     ok &= check(prompt(5000, {{0, sys}, {10, sys}, {4400, user}, {4990, asst}}), 4990, 0, -1, -1);
     ok &= check({}, 0, 2048, -1, -1);
     {
         ++checks;
-        const auto r = root_checkpoint_boundaries(prompt(5000, {{0, sys}, {3000, user}}), 5000, -1, 2048);
+        const auto r = root_checkpoint_boundaries(prompt(5000, {{0, sys}, {3000, user}}), 5000, -1, 2048, 0, true);
         ok &= r.first == -1 && r.system_end == -1;
     }
     if (!ok) return 1;

@@ -23636,12 +23636,14 @@ int main(int argc, char** argv) {
             // (Qwen4): there the first boundary is the header's end, the client's system prompt ends further on.  Both
             // are kept when both qualify; the shorter one is the chain's root (conv_cache.hpp).  The root is looked for
             // only in a read from token 0; the end of the system turns also in a read that resumed before it (another
-            // client's chat with the same tools resumed from the header's checkpoint, and this system prompt is new)
+            // client's chat with the same tools resumed from the header's checkpoint, and this system prompt is new),
+            // and only when it is --prompt-cache-root tokens or more past the header's checkpoint or the read's start
             int64_t root_at = -1, system_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0) {
-                const auto rb = strata::program::root_checkpoint_boundaries(ids, last_turn, o.turn_token, o.prompt_cache_root);
-                if (read_from == 0 || resumed_from0) root_at = rb.first;
-                if (rb.system_end > read_from) system_at = rb.system_end;
+                const auto rb = strata::program::root_checkpoint_boundaries(ids, last_turn, o.turn_token, o.prompt_cache_root,
+                                                                            read_from, read_from == 0 || resumed_from0);
+                root_at = rb.first;
+                system_at = rb.system_end;
             }
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
