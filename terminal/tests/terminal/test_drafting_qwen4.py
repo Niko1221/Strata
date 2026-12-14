@@ -14,6 +14,7 @@ from unittest import mock
 from serve import qwen4_kind, server
 from strata_cli import drafting_cmd
 from strata_control import acquisition, drafting, drafting_fetch, qwen4_family
+from tests.terminal.strata_fixtures import df2p_pack
 
 
 def _write_fake_q4lite_exe(folder: Path, *, with_dflash2: bool = True) -> Path:
@@ -249,6 +250,51 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertNotIn("--draft", argv_g)
             self.assertIn("--mtp", argv_g)
             self.assertEqual(argv_g[argv_g.index("--mtp") + 1], str(mtp_rt))
+
+    def test_native_cuda_custom_pack_accepts_advertised_dflash2_without_form_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            engine = _write_fake_q4lite_exe(folder)
+            old_engine = _write_fake_q4lite_exe(folder / "old", with_dflash2=False)
+            pack = folder / "custom.gguf"
+            vocab = folder / "draft_vocab.bin"
+            mtp = folder / "Qwen4-35B-A3B-MTP.strata"
+            pack.write_bytes(df2p_pack())
+            for path in (vocab, mtp):
+                path.touch()
+            cfg = {
+                "exe": str(engine), "backend": "cuda", "arch": qwen4_family.ARCH,
+                "model_name": "qwen4-35b-a3b-compact", "drafting": "dflash2",
+                "args": ["--model", str(folder / "Qwen4-35B-A3B-Compact.strata"), "--mtp-draft-vocab", str(vocab)],
+                "qwen4_mtp": str(mtp), "qwen4_mtp_mode": "auto",
+            }
+            self.assertTrue(qwen4_kind.is_strata_build(cfg))
+            self.assertEqual(drafting.engine_form(engine), drafting.FORM_NONE)
+            for pack_options in (
+                {"args": cfg["args"] + ["--draft-model", str(pack), "--draft-tap", "block-input"]},
+                {"dflash2": {"pack": str(pack), "tap": "block-input"}},
+            ):
+                for exe, arch, slots, expected in (
+                    (engine, "sm_89", 1, True), (old_engine, "sm_89", 1, False),
+                    (engine, "sm_70", 1, False), (engine, "sm_89", 4, False),
+                ):
+                    with self.subTest(engine=exe, arch=arch, slots=slots, pack_options=pack_options), mock.patch.object(
+                        drafting, "hardware_for", return_value=("cuda", [arch])
+                    ), mock.patch.object(qwen4_family, "card_vram_gib", return_value=16.0):
+                        argv = server.engine_args({**cfg, **pack_options, "exe": str(exe), "parallel": slots},
+                                                  str(exe), announce=False)
+                        if expected:
+                            for flag, value in (("--draft", "dflash2"), ("--draft-model", str(pack)),
+                                                ("--mtp-draft-vocab", str(vocab)), ("--draft-fallback", "none"),
+                                                ("--draft-tap", "block-input")):
+                                self.assertIn(flag, argv)
+                                self.assertEqual(argv[argv.index(flag) + 1], value)
+                            self.assertNotIn("--mtp", argv)
+                        else:
+                            self.assertNotIn("--draft", argv)
+                            self.assertNotIn("--draft-model", argv)
+                            self.assertIn("--mtp", argv)
+
 
     def test_selected_emits_dflash2_flags_and_omits_mtp_on_both_engines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

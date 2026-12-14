@@ -688,6 +688,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 vram_mib=vram_mib,
                 slots=explicit_par if isinstance(explicit_par, int) and explicit_par > 1 else 0,
                 engine=resolved_exe,
+                native_qwen4_dflash2=df2_cap is True and str(cfg.get("backend") or "cuda").lower() == "cuda",
             )
             out = shaped["args"]
             df2_on = decision.drafter == "dflash2"

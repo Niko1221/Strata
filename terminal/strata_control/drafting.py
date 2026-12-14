@@ -2363,7 +2363,7 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | 
 
 def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | None = None, family: str | None = None,
           backend: str | None = None, archs: Any = None, vram_mib: float | None = None, split: bool = False, slots: int = 0,
-          engine: str | os.PathLike[str] | None = None, stages: int = 1) -> Decision:
+          engine: str | os.PathLike[str] | None = None, stages: int = 1, native_qwen4_dflash2: bool = False) -> Decision:
     """Put the config's ``"drafting"`` choice on its engine arguments (in place): ONE drafter's options and none of the other's. DFlash2: no ``--mtp``, no MTP option,
     ``--draft dflash2 --draft-model <pack> --draft-fallback none --mtp-draft-vocab <file> --spec W --draft-conf C`` (W = window_for: 8 on Strix Halo and on cc 12.0 with >= 48 GB, else 6); the person's own ``--spec`` or ``--draft-conf``
     in ``user_args`` stays, as does an explicit ``--draft-model`` path. C is 0.35 where the card holds most experts and higher where fewer slots fit (conf_for_slots): from the person's own ``--expert-cache N``,
@@ -2379,7 +2379,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     output the pinned packs read. Nothing else about the start changes: the window, the confidence and the vocabulary keep their usual rules (a ``--spec`` /
     ``--draft-conf`` / ``--mtp-draft-vocab`` in ``user_args`` stays the person's own).
     `engine` is the engine program that will start (None: not known, the usual flags): an engine that only takes `--mtp DIR` for the vocabulary gets that
-    (still without the MTP layer), and an engine without `--draft-fallback` gets no DFlash2 flag at all (the MTP, said in one line)."""
+    (still without the MTP layer), and an engine without `--draft-fallback` gets no DFlash2 flag at all (the MTP, said in one line).
+    `native_qwen4_dflash2` is the standalone CUDA server's confirmed capability. Its parser takes the file form even without the generic markers."""
     args = [str(a) for a in cfg.get("args") or []]
     if normalize(cfg.get("drafting")) == "manual":
         # The caller supplies all draft flags, including a model-specific pack.
@@ -2387,6 +2388,13 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
     mine = cfg.get("user_args") or []
+    def start_form() -> str | None:
+        form = engine_form(engine)
+        if (form == FORM_NONE and native_qwen4_dflash2 and qwen4_cuda_arch_ok(backend, archs)
+                and request_count(args, slots) <= 1):
+            return FORM_FILE
+        return form
+
     q4_mode = q4_lite_draft_mode(cfg, family)
     if q4_mode is not None:
         from . import user_args
@@ -2396,7 +2404,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["args"] = strip_mtp_flags(base) if q4_mode == "off" else base
             cfg["mtp"] = q4_mode == "mtp"
             return Decision(q4_mode, q4_mode)
-        form = engine_form(engine)
+        form = start_form()
         if backend != "cuda" or form == FORM_NONE:
             cfg["args"] = strip_draft_flags(args)
             return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
@@ -2487,7 +2495,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision(asked, "mtp")
     mtp_here = mtp_ready(args)
     vocab = vocab_path(args, data_dir)
-    form = engine_form(engine)
+    form = start_form()
     if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
         vocab = None                                          # `--mtp DIR` can only name DIR/draft_vocab.bin
     mode = cfg.get("drafting")
