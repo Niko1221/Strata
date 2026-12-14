@@ -105,6 +105,30 @@ class AdmitOrderTest(unittest.TestCase):
             order = self.queue(("agent1", 120000), ("chat", 500))
         self.assertEqual(sorted(order), ["agent1", "chat"])            # both get their turn, in any order
 
+    def test_full_slots_only_give_way_to_a_waiter_with_a_slot(self):
+        e = self.e
+        e.slot_busy = [True] * e.batch
+        with e.ctl:
+            self.take("new", 32, new=True)
+            self.until(lambda: e.waiting == 1)
+            self.assertFalse(e._shorter_waiting(64))
+            # Coalescing can assign a slot after the follower joined the queue.
+            with e.slot_cv:
+                self.cancels[-1]._strata_preslot = 0
+            self.assertTrue(e._shorter_waiting(64))
+            self.assertFalse(e._shorter_waiting(63))
+        self.until(lambda: self.order == ["new"])
+
+    def test_a_parked_read_can_resume_with_every_slot_busy(self):
+        e = self.e
+        e.slot_busy = [True] * e.batch
+        with e.ctl:
+            self.take("parked", 32, after_epoch=0)
+            self.until(lambda: e.waiting == 1)
+            self.assertTrue(e._shorter_waiting(64))
+            self.assertFalse(e._shorter_waiting(63))
+        self.until(lambda: self.order == ["parked"])
+
     def test_a_continuation_is_not_held_back(self):
         """A request already admitted once (new=False: promoted from the solo path) is not part of the order."""
         with mock.patch.object(server, "ADMIT_SHORT_FIRST", 8192), mock.patch.object(server, "ADMIT_MAX_WAIT_S", 60.0):
