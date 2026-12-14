@@ -50,6 +50,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/native_router.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
@@ -1857,6 +1858,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     // S26 STRATA_LFUSE=1: where the shared expert's gate / scale fusions apply (the paths they replace are the ones taken)
     auto lfuse_on = [&](int n) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_LFUSE", true)) {
+            return ar_on() && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= 32 &&
+                   shared_expert_native_bf16_enabled();
+        }
+#endif
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite shape also fuses a one-row window (n >= 1; the gate / up pair bit stays n > 1)
         return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && (n > 1 || strata::core::q4_opt_enabled()) && n <= 8 &&
                shared_expert_native_bf16_enabled();
@@ -2178,8 +2185,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
                                   (ple_post_env || tree_rec_);
 #else
+            const bool ple_r97 = strata::core::r9700_q4_active() &&
+                                 strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_PLE_POST", true);
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
-                                  (ple_post_env || tree_rec_) && (!batch_rec_ || (slot_runs && !keep_rows));
+                                  (ple_post_env || ple_r97 || tree_rec_) && (!batch_rec_ || (slot_runs && !keep_rows));
 #endif
             if (tree_rec_ && !ple_post) {
                 err = "verify: tree PLE requires BF16 or native key and BF16 value projections";
@@ -2438,11 +2447,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) sidem, (long) side_proj, (long) br);
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
+                bool gdn_z_fused = false;
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!gdn_side_proj) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    if (!gdn_br) {
+                        const DenseI8SegR97 segs[2] = {
+                            {wqkv->native_type, wqkv->native_data, qkv + (size_t) tb * C, (int) C},
+                            {wg->native_type, wg->native_data, z_ + (size_t) tb * ZV, (int) ZV},
+                        };
+                        gdn_z_fused = dense_i8_tc_mmvq_multi_r97(segs, 2, xq_, (int) N, n, cs);
+                    }
+#endif
+                    if (!gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                }
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!side_proj) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    if (!br) {
+                        const DenseI8SegR97 segs[2] = {
+                            {wqkv->native_type, wqkv->native_data, qkv + (size_t) tb * C, (int) C},
+                            {wg->native_type, wg->native_data, z_ + (size_t) tb * ZV, (int) ZV},
+                        };
+                        gdn_z_fused = dense_i8_tc_mmvq_multi_r97(segs, 2, xq_, (int) N, n, cs);
+                    }
+#endif
+                    if (!gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                }
 #endif
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -2514,10 +2546,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP
@@ -2676,9 +2708,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope in one launch, bit-identical to the pair
                 // (rope_parity check 6); STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes
-                const bool fuse_nr = native_qsa_enabled() && native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
+                const bool r97_nr =
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                    strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_NORM_ROPE", true) &&
+                    ((int) HD == 128 || (int) HD == 256) && (int) s.n_rot == 64;
+#else
+                    false;
+#endif
+                const bool fuse_nr = native_qsa_enabled() && native_rope_enabled() &&
+                                     (r97_nr || native_norm_rope_usable((int) HD, (int) s.n_rot));
                 auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
-                    if (fuse_nr && native_norm_rope_usable(cols, (int) s.n_rot)) {
+                    if (fuse_nr && ((r97_nr && (cols == 128 || cols == 256) && (int) s.n_rot == 64) ||
+                                    native_norm_rope_usable(cols, (int) s.n_rot))) {
                         native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
                                                  rope_scaling(), pos, cs);
                         return;
@@ -2727,7 +2768,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the in-line code with its stream as a parameter; with the switch off they run on cs in the same order
                 // as before (STRATA_DF_BRANCH, the same idea for fewer of these steps, is off whenever this is on).
                 auto norm_rope_s = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos, cudaStream_t ns) {
-                    if (fuse_nr && native_norm_rope_usable(cols, (int) s.n_rot)) {
+                    if (fuse_nr && ((r97_nr && (cols == 128 || cols == 256) && (int) s.n_rot == 64) ||
+                                    native_norm_rope_usable(cols, (int) s.n_rot))) {
                         native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
                                                  rope_scaling(), pos, ns);
                         return;
@@ -3058,10 +3100,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
                 }
-                if (!sidem) idx_key(cs);
+                bool qsa_qkv_fused = false;
+                bool qsa_idx_fused = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (!sidem && !side_proj && !qbr && qb) {
+                    qsa_idx_fused = bf16_gemv_pair_r97(mixed_ + tb * N, N,
+                                                       (const uint16_t*) wik->data, idx_raw + tb * ID, ID, ID,
+                                                       (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID, IQ * ID,
+                                                       N, n, cs);
+                    const DenseI8SegR97 segs[3] = {
+                        {wq->native_type, wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
+                        {wk->native_type, wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        {wv->native_type, wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                    };
+                    qsa_qkv_fused = dense_i8_tc_mmvq_multi_r97(segs, 3, xq_, (int) N, n, cs);
+                }
+#endif
+                if (!sidem && !qsa_idx_fused) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                if (!qsa_qkv_fused) {
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
@@ -3183,8 +3243,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
                 } else {
-                    if (!side_proj && !q_chain(cs)) return false;
-                    if (!sidem) idx_query(cs);
+                    if (!side_proj) {
+                        if (qsa_qkv_fused) {
+#ifdef STRATA_WITH_LOOP
+                            if (has_qsa_l)
+                                loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
+                                              LoopTarget::kQsaQ, n, cs);
+#endif
+                            if (fuse_nr) {
+                                native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
+                                                         qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS,
+                                                         rope_scaling(), pos_ + tb * NH, cs);
+                            } else {
+                                copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD, cs);
+                                norm_rope_s(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, cs);
+                            }
+                            if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);
+                        } else if (!q_chain(cs)) {
+                            return false;
+                        }
+                    }
+                    if (!sidem) {
+                        if (qsa_idx_fused) norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, cs);
+                        else idx_query(cs);
+                    }
                 }
                 stamp(l, 10, grp);
                 bool qsa_fused_gq = false;

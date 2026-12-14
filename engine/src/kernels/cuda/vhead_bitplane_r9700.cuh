@@ -233,9 +233,9 @@ __global__ void repack_q45_k_r97_kernel(const uint8_t* __restrict__ src, uint2* 
     }
 }
 
-// ---- Stage 1 gfx1201 Wave32 INT8 WMMA 16x16x16 Upper-Plane Scan (handles ALL T in [1, 16] in 1 tile!) ----
+// ---- Stage 1 gfx1201 Wave32 INT8 WMMA 16x16x16 Upper-Plane Scan (MTILE=1 for T<=16, MTILE=2 for T<=32!) ----
 // MODE: 0 = Q8_0, 1 = Q6_K, 2 = Q4_K/Q5_K
-template <int MODE>
+template <int MODE, int MTILE = 1>
 __global__ void __launch_bounds__(128) vhead_stage1_r97_kernel(
     const uint2* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled,
     const uint16_t* __restrict__ m_tiled, const uint16_t* __restrict__ rho_sb,
@@ -247,6 +247,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_r97_kernel(
     constexpr bool IS_Q6K  = (MODE == 1);
     constexpr bool HAS_OFF = (MODE == 2);
     constexpr int kActPad  = 264;  // 256B (8 * 32B) + 8B pad -> 8B aligned & 0 LDS bank conflicts!
+    constexpr int kRows    = MTILE * 16;
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -257,18 +258,22 @@ __global__ void __launch_bounds__(128) vhead_stage1_r97_kernel(
     const int n_tiles = (n_out + 15) >> 4;
     const int nb32 = n_in >> 5;
 
-    __shared__ __align__(8) int8_t s_xq[16][kActPad];
-    __shared__ float s_dx[16][8];
-    __shared__ float s_xsum[IS_Q6K ? 1 : 16][8];
-    __shared__ float s_xnorm[16][kRhoGroups];
+    __shared__ __align__(8) int8_t s_xq[kRows][kActPad];
+    __shared__ float s_dx[kRows][8];
+    __shared__ float s_xsum[IS_Q6K ? 1 : kRows][8];
+    __shared__ float s_xnorm[kRows][kRhoGroups];
 
-    for (int i = tid; i < 16 * kRhoGroups; i += 128) {
+    for (int i = tid; i < kRows * kRhoGroups; i += 128) {
         const int t = i / kRhoGroups;
         const int g = i - t * kRhoGroups;
         s_xnorm[t][g] = (t < T) ? x_norm_sb[(size_t) t * kRhoGroups + g] : 0.0f;
     }
 
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[MTILE][8];
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt)
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[mt][k] = 0.0f;
 
     const bool tile_ok = (tile < n_tiles);
     const uint2* hi2_base = tile_ok ? (hi_tiled + (size_t) tile * (size_t) nb32 * 32u + lane) : nullptr;
@@ -276,7 +281,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_r97_kernel(
     const uint16_t* mt_base = (HAS_OFF && tile_ok) ? (m_tiled + (size_t) tile * (size_t) nb32 * 16u) : nullptr;
 
     for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
-        for (int idx = tid; idx < 16 * 8; idx += 128) {
+        for (int idx = tid; idx < kRows * 8; idx += 128) {
             const int t = idx >> 3;
             const int b = idx & 7;
             uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[t][b * 32]);
@@ -313,34 +318,39 @@ __global__ void __launch_bounds__(128) vhead_stage1_r97_kernel(
                                        (int) unpack_s4x4((uint16_t) (pk.x >> 16))};
                 const vhr_i8x8_t a1 = {(int) unpack_s4x4((uint16_t) (pk.y & 0xFFFFu)),
                                        (int) unpack_s4x4((uint16_t) (pk.y >> 16))};
-                const int2 b0v = *reinterpret_cast<const int2*>(&s_xq[l16][b * 32 + 8 * hi]);
-                const int2 b1v = *reinterpret_cast<const int2*>(&s_xq[l16][b * 32 + 16 + 8 * hi]);
-                vhr_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
-                d = vhr_wmma_s8(a0, vhr_i8x8_t{b0v.x, b0v.y}, d);
-                d = vhr_wmma_s8(a1, vhr_i8x8_t{b1v.x, b1v.y}, d);
 
                 const uint4 db4 = __ldg(reinterpret_cast<const uint4*>(dt_base + (size_t) (k_blk0 + b) * 16u + 8 * hi));
                 const __half2* dbh = reinterpret_cast<const __half2*>(&db4);
                 const uint4 mb4 = HAS_OFF ? __ldg(reinterpret_cast<const uint4*>(mt_base + (size_t) (k_blk0 + b) * 16u + 8 * hi))
                                           : make_uint4(0u, 0u, 0u, 0u);
                 const __half2* mbh = reinterpret_cast<const __half2*>(&mb4);
-                const float dx = s_dx[l16][b];
-                const float xs = IS_Q6K ? 0.0f : s_xsum[l16][b];
+
 #pragma unroll
-                for (int k2 = 0; k2 < 4; ++k2) {
-                    const float2 dw2 = __half22float2(dbh[k2]);
-                    const float fv0 = static_cast<float>(d[2 * k2 + 0]);
-                    const float fv1 = static_cast<float>(d[2 * k2 + 1]);
-                    if constexpr (IS_Q6K) {
-                        acc[2 * k2 + 0] = fmaf(dw2.x * dx, fv0, acc[2 * k2 + 0]);
-                        acc[2 * k2 + 1] = fmaf(dw2.y * dx, fv1, acc[2 * k2 + 1]);
-                    } else if constexpr (HAS_OFF) {
-                        const float2 ov2 = __half22float2(mbh[k2]);
-                        acc[2 * k2 + 0] = fmaf(dw2.x * dx, fv0, fmaf(ov2.x, xs, acc[2 * k2 + 0]));
-                        acc[2 * k2 + 1] = fmaf(dw2.y * dx, fv1, fmaf(ov2.y, xs, acc[2 * k2 + 1]));
-                    } else {
-                        acc[2 * k2 + 0] = fmaf(dw2.x, fmaf(dx, fv0, xs), acc[2 * k2 + 0]);
-                        acc[2 * k2 + 1] = fmaf(dw2.y, fmaf(dx, fv1, xs), acc[2 * k2 + 1]);
+                for (int mt = 0; mt < MTILE; ++mt) {
+                    const int tk = mt * 16 + l16;
+                    const int2 b0v = *reinterpret_cast<const int2*>(&s_xq[tk][b * 32 + 8 * hi]);
+                    const int2 b1v = *reinterpret_cast<const int2*>(&s_xq[tk][b * 32 + 16 + 8 * hi]);
+                    vhr_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
+                    d = vhr_wmma_s8(a0, vhr_i8x8_t{b0v.x, b0v.y}, d);
+                    d = vhr_wmma_s8(a1, vhr_i8x8_t{b1v.x, b1v.y}, d);
+                    const float dx = s_dx[tk][b];
+                    const float xs = IS_Q6K ? 0.0f : s_xsum[tk][b];
+#pragma unroll
+                    for (int k2 = 0; k2 < 4; ++k2) {
+                        const float2 dw2 = __half22float2(dbh[k2]);
+                        const float fv0 = static_cast<float>(d[2 * k2 + 0]);
+                        const float fv1 = static_cast<float>(d[2 * k2 + 1]);
+                        if constexpr (IS_Q6K) {
+                            acc[mt][2 * k2 + 0] = fmaf(dw2.x * dx, fv0, acc[mt][2 * k2 + 0]);
+                            acc[mt][2 * k2 + 1] = fmaf(dw2.y * dx, fv1, acc[mt][2 * k2 + 1]);
+                        } else if constexpr (HAS_OFF) {
+                            const float2 ov2 = __half22float2(mbh[k2]);
+                            acc[mt][2 * k2 + 0] = fmaf(dw2.x * dx, fv0, fmaf(ov2.x, xs, acc[mt][2 * k2 + 0]));
+                            acc[mt][2 * k2 + 1] = fmaf(dw2.y * dx, fv1, fmaf(ov2.y, xs, acc[mt][2 * k2 + 1]));
+                        } else {
+                            acc[mt][2 * k2 + 0] = fmaf(dw2.x, fmaf(dx, fv0, xs), acc[mt][2 * k2 + 0]);
+                            acc[mt][2 * k2 + 1] = fmaf(dw2.y, fmaf(dx, fv1, xs), acc[mt][2 * k2 + 1]);
+                        }
                     }
                 }
             }
@@ -350,53 +360,65 @@ __global__ void __launch_bounds__(128) vhead_stage1_r97_kernel(
 
     if (!tile_ok) return;
 
-    float best_hi = -1.0e30f;
-    float best_lo = -1.0e30f;
-    float best_ap = -1.0e30f;
-    int   best_r  = n_out - 1;
+    const int rbase = tile * 16 + 8 * hi;
+    float best_hi[MTILE], best_lo[MTILE], best_ap[MTILE];
+    int   best_r[MTILE];
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+        best_hi[mt] = -1.0e30f;
+        best_lo[mt] = -1.0e30f;
+        best_ap[mt] = -1.0e30f;
+        best_r[mt]  = n_out - 1;
+    }
 
-    if (l16 < T) {
-        const int rbase = tile * 16 + 8 * hi;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int r = rbase + k;
-            if (r < n_out) {
-                const uint4 rpk = __ldg(reinterpret_cast<const uint4*>(rho_sb + (size_t) r * kRhoGroups));
-                const __half2* rh = reinterpret_cast<const __half2*>(&rpk);
-                float rad = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        const int r = rbase + k;
+        if (r < n_out) {
+            const uint4 rpk = __ldg(reinterpret_cast<const uint4*>(rho_sb + (size_t) r * kRhoGroups));
+            const __half2* rh = reinterpret_cast<const __half2*>(&rpk);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float2 rf = __half22float2(rh[j]);
-                    rad = fmaf(rf.x, s_xnorm[l16][2 * j + 0], rad);
-                    rad = fmaf(rf.y, s_xnorm[l16][2 * j + 1], rad);
-                }
-                const float ap = acc[k];
-                rad += 1e-3f * fabsf(ap) + 1e-4f;
-                const float hi_v = ap + rad;
-                const float lo_v = ap - rad;
-                if (hi_v > best_hi) best_hi = hi_v;
-                if (lo_v > best_lo) best_lo = lo_v;
-                if (ap > best_ap || (ap == best_ap && r < best_r)) {
-                    best_ap = ap;
-                    best_r = r;
+            for (int mt = 0; mt < MTILE; ++mt) {
+                const int tk = mt * 16 + l16;
+                if (tk < T) {
+                    float rad = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 rf = __half22float2(rh[j]);
+                        rad = fmaf(rf.x, s_xnorm[tk][2 * j + 0], rad);
+                        rad = fmaf(rf.y, s_xnorm[tk][2 * j + 1], rad);
+                    }
+                    const float ap = acc[mt][k];
+                    rad += 1e-3f * fabsf(ap) + 1e-4f;
+                    const float hi_v = ap + rad;
+                    const float lo_v = ap - rad;
+                    if (hi_v > best_hi[mt]) best_hi[mt] = hi_v;
+                    if (lo_v > best_lo[mt]) best_lo[mt] = lo_v;
+                    if (ap > best_ap[mt] || (ap == best_ap[mt] && r < best_r[mt])) {
+                        best_ap[mt] = ap;
+                        best_r[mt] = r;
+                    }
                 }
             }
         }
     }
 
-    // Reduce across hi=0 and hi=1 within the wave (1 shuffle!)
-    const float o_hi = __shfl_xor_sync(0xffffffffu, best_hi, 16);
-    const float o_lo = __shfl_xor_sync(0xffffffffu, best_lo, 16);
-    const float o_ap = __shfl_xor_sync(0xffffffffu, best_ap, 16);
-    const int   o_r  = __shfl_xor_sync(0xffffffffu, best_r, 16);
-    if (o_hi > best_hi) best_hi = o_hi;
-    if (o_lo > best_lo) best_lo = o_lo;
-    if (o_ap > best_ap || (o_ap == best_ap && o_r < best_r)) { best_ap = o_ap; best_r = o_r; }
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+        const int tk = mt * 16 + l16;
+        const float o_hi = __shfl_xor_sync(0xffffffffu, best_hi[mt], 16);
+        const float o_lo = __shfl_xor_sync(0xffffffffu, best_lo[mt], 16);
+        const float o_ap = __shfl_xor_sync(0xffffffffu, best_ap[mt], 16);
+        const int   o_r  = __shfl_xor_sync(0xffffffffu, best_r[mt], 16);
+        if (o_hi > best_hi[mt]) best_hi[mt] = o_hi;
+        if (o_lo > best_lo[mt]) best_lo[mt] = o_lo;
+        if (o_ap > best_ap[mt] || (o_ap == best_ap[mt] && o_r < best_r[mt])) { best_ap[mt] = o_ap; best_r[mt] = o_r; }
 
-    if (hi == 0 && l16 < T) {
-        d_tile_hi[(size_t) l16 * (size_t) n_tiles + (size_t) tile] = best_hi;
-        if (best_lo > -1.0e29f) atomic_max_float(d_max_lo + l16, best_lo);
-        if (best_ap > -1.0e29f) atomicMax(d_seed_best + l16, pack_val_row(best_ap, best_r));
+        if (hi == 0 && tk < T) {
+            d_tile_hi[(size_t) tk * (size_t) n_tiles + (size_t) tile] = best_hi[mt];
+            if (best_lo[mt] > -1.0e29f) atomic_max_float(d_max_lo + tk, best_lo[mt]);
+            if (best_ap[mt] > -1.0e29f) atomicMax(d_seed_best + tk, pack_val_row(best_ap[mt], best_r[mt]));
+        }
     }
 #else
     (void) hi_tiled; (void) d_tiled; (void) m_tiled; (void) rho_sb; (void) xq;

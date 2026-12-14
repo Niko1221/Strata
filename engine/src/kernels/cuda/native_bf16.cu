@@ -778,6 +778,228 @@ __global__ void __launch_bounds__(256) bf16_gemm_wmma_r97_kernel(
 #endif
 }
 
+template <int MTILE>
+__global__ void __launch_bounds__(256) bf16_router_wmma_mt_r97_kernel(
+    const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+    float* __restrict__ y, int64_t ldy, const uint16_t* __restrict__ w_aux,
+    float* __restrict__ y_aux, int64_t ldy_aux, int n_tok) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    constexpr int kRows = MTILE * 16;
+    const int tid = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    if (blockIdx.x == 16) {
+        __shared__ float partials[kRows][8];
+        const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(w_aux);
+        for (int mt = 0; mt < MTILE; ++mt) {
+            const int t0 = mt * 16;
+            const int nt = min(16, max(0, n_tok - t0));
+            if (nt <= 0) break;
+            float acc[16] = {};
+#pragma unroll
+            for (int qq = 0; qq < 4; ++qq) {
+                const uint32_t wt = __ldg(weights2 + tid + qq * 256);
+                const float w0 = f32_from_bf16((uint16_t) wt), w1 = f32_from_bf16((uint16_t) (wt >> 16));
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    if (k < nt) {
+                        const float2 inp = __ldg(reinterpret_cast<const float2*>(x + (size_t) (t0 + k) * ldx) + (tid + qq * 256));
+                        acc[k] = __fmaf_rn(w0, inp.x, acc[k]);
+                        acc[k] = __fmaf_rn(w1, inp.y, acc[k]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                if (k < nt) {
+                    acc[k] = mmvf_warp_sum(acc[k]);
+                    if (lane == 0) partials[t0 + k][wave] = acc[k];
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < n_tok) {
+            float s = 0.0f;
+#pragma unroll
+            for (int wv = 0; wv < 8; ++wv) s += partials[tid][wv];
+            y_aux[(size_t) tid * ldy_aux] = s;
+        }
+        return;
+    }
+
+    using bf16x8_t = __bf16 __attribute__((ext_vector_type(8)));
+    using f32x8_t  = float  __attribute__((ext_vector_type(8)));
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    const int row0 = (int) blockIdx.x * 16;
+    const int r_my = row0 + l16;
+    const int k_base = wave * 256;
+    const uint16_t* w_row = w + (size_t) r_my * 2048u + k_base;
+
+    auto split3 = [](float v, uint32_t& h, uint32_t& m, uint32_t& l) {
+        uint32_t u = __float_as_uint(v);
+        uint32_t uh = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+        float r1 = v - __uint_as_float(uh);
+        uint32_t u1 = __float_as_uint(r1);
+        uint32_t um = (u1 + 0x7fffu + ((u1 >> 16) & 1u)) & 0xffff0000u;
+        float r2 = r1 - __uint_as_float(um);
+        uint32_t u2 = __float_as_uint(r2);
+        uint32_t ul = (u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16;
+        h = uh >> 16; m = um >> 16; l = ul;
+    };
+
+    f32x8_t c_hi[MTILE], c_cor[MTILE];
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+        c_hi[mt]  = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        c_cor[mt] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    }
+
+#pragma unroll 1
+    for (int ks = 0; ks < 256; ks += 16) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + ks + hi * 8);
+        const uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
+        const bf16x8_t a = __builtin_bit_cast(bf16x8_t, wa);
+#pragma unroll
+        for (int mt = 0; mt < MTILE; ++mt) {
+            const int tk = mt * 16 + l16;
+            uint32_t xb_hi[4] = {0u, 0u, 0u, 0u};
+            uint32_t xb_md[4] = {0u, 0u, 0u, 0u};
+            uint32_t xb_lo[4] = {0u, 0u, 0u, 0u};
+            if (tk < n_tok) {
+                const float* xp = x + (size_t) tk * ldx + k_base + ks + hi * 8;
+                const float4 x0 = *reinterpret_cast<const float4*>(xp);
+                const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
+                uint32_t h0, m0, l0, h1, m1, l1;
+                split3(x0.x, h0, m0, l0); split3(x0.y, h1, m1, l1); xb_hi[0] = h0 | (h1 << 16); xb_md[0] = m0 | (m1 << 16); xb_lo[0] = l0 | (l1 << 16);
+                split3(x0.z, h0, m0, l0); split3(x0.w, h1, m1, l1); xb_hi[1] = h0 | (h1 << 16); xb_md[1] = m0 | (m1 << 16); xb_lo[1] = l0 | (l1 << 16);
+                split3(x1.x, h0, m0, l0); split3(x1.y, h1, m1, l1); xb_hi[2] = h0 | (h1 << 16); xb_md[2] = m0 | (m1 << 16); xb_lo[2] = l0 | (l1 << 16);
+                split3(x1.z, h0, m0, l0); split3(x1.w, h1, m1, l1); xb_hi[3] = h0 | (h1 << 16); xb_md[3] = m0 | (m1 << 16); xb_lo[3] = l0 | (l1 << 16);
+            }
+            c_cor[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_lo), c_cor[mt]);
+            c_cor[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_md), c_cor[mt]);
+            c_hi[mt]  = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_hi), c_hi[mt]);
+        }
+    }
+    __shared__ float red[8][kRows][16];
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+        const int tk = mt * 16 + l16;
+        if (tk < n_tok) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) red[wave][tk][hi * 8 + k] = c_hi[mt][k] + c_cor[mt][k];
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < n_tok * 16; idx += 256) {
+        const int tk = idx >> 4;
+        const int rr = idx & 15;
+        float s = 0.0f;
+#pragma unroll
+        for (int wv = 0; wv < 8; ++wv) s += red[wv][tk][rr];
+        y[(size_t) tk * ldy + row0 + rr] = s;
+    }
+#else
+    (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) w_aux; (void) y_aux; (void) ldy_aux; (void) n_tok;
+#endif
+}
+
+template <int MTILE>
+__global__ void __launch_bounds__(256) bf16_gemm_wmma_mt_r97_kernel(
+    const float* __restrict__ x, int64_t ldx,
+    const uint16_t* __restrict__ w1, float* __restrict__ y1, int64_t ldy1, int n_out1,
+    const uint16_t* __restrict__ w2, float* __restrict__ y2, int64_t ldy2,
+    int n_in, int n_tok) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    constexpr int kRows = MTILE * 16;
+    using bf16x8_t = __bf16 __attribute__((ext_vector_type(8)));
+    using f32x8_t  = float  __attribute__((ext_vector_type(8)));
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int b1 = n_out1 >> 4;
+    const int bx = (int) blockIdx.x;
+    const bool is2 = (w2 != nullptr && bx >= b1);
+    const uint16_t* w = is2 ? w2 : w1;
+    float* y = is2 ? y2 : y1;
+    const int64_t ldy = is2 ? ldy2 : ldy1;
+    const int row0 = (is2 ? (bx - b1) : bx) * 16;
+    const int r_my = row0 + l16;
+    const int k_per_wave = n_in >> 3;
+    const int k_base = wave * k_per_wave;
+    const uint16_t* w_row = w + (size_t) r_my * (size_t) n_in + k_base;
+
+    auto split3 = [](float v, uint32_t& h, uint32_t& m, uint32_t& l) {
+        uint32_t u = __float_as_uint(v);
+        uint32_t uh = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+        float r1 = v - __uint_as_float(uh);
+        uint32_t u1 = __float_as_uint(r1);
+        uint32_t um = (u1 + 0x7fffu + ((u1 >> 16) & 1u)) & 0xffff0000u;
+        float r2 = r1 - __uint_as_float(um);
+        uint32_t u2 = __float_as_uint(r2);
+        uint32_t ul = (u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16;
+        h = uh >> 16; m = um >> 16; l = ul;
+    };
+
+    f32x8_t c_hi[MTILE], c_cor[MTILE];
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+        c_hi[mt]  = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        c_cor[mt] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    }
+
+#pragma unroll 1
+    for (int ks = 0; ks < k_per_wave; ks += 16) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + ks + hi * 8);
+        const uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
+        const bf16x8_t a = __builtin_bit_cast(bf16x8_t, wa);
+#pragma unroll
+        for (int mt = 0; mt < MTILE; ++mt) {
+            const int tk = mt * 16 + l16;
+            uint32_t xb_hi[4] = {0u, 0u, 0u, 0u};
+            uint32_t xb_md[4] = {0u, 0u, 0u, 0u};
+            uint32_t xb_lo[4] = {0u, 0u, 0u, 0u};
+            if (tk < n_tok) {
+                const float* xp = x + (size_t) tk * ldx + k_base + ks + hi * 8;
+                const float4 x0 = *reinterpret_cast<const float4*>(xp);
+                const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
+                uint32_t h0, m0, l0, h1, m1, l1;
+                split3(x0.x, h0, m0, l0); split3(x0.y, h1, m1, l1); xb_hi[0] = h0 | (h1 << 16); xb_md[0] = m0 | (m1 << 16); xb_lo[0] = l0 | (l1 << 16);
+                split3(x0.z, h0, m0, l0); split3(x0.w, h1, m1, l1); xb_hi[1] = h0 | (h1 << 16); xb_md[1] = m0 | (m1 << 16); xb_lo[1] = l0 | (l1 << 16);
+                split3(x1.x, h0, m0, l0); split3(x1.y, h1, m1, l1); xb_hi[2] = h0 | (h1 << 16); xb_md[2] = m0 | (m1 << 16); xb_lo[2] = l0 | (l1 << 16);
+                split3(x1.z, h0, m0, l0); split3(x1.w, h1, m1, l1); xb_hi[3] = h0 | (h1 << 16); xb_md[3] = m0 | (m1 << 16); xb_lo[3] = l0 | (l1 << 16);
+            }
+            c_cor[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_lo), c_cor[mt]);
+            c_cor[mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_md), c_cor[mt]);
+            c_hi[mt]  = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, __builtin_bit_cast(bf16x8_t, xb_hi), c_hi[mt]);
+        }
+    }
+    __shared__ float red[8][kRows][16];
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+        const int tk = mt * 16 + l16;
+        if (tk < n_tok) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) red[wave][tk][hi * 8 + k] = c_hi[mt][k] + c_cor[mt][k];
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < n_tok * 16; idx += 256) {
+        const int tk = idx >> 4;
+        const int rr = idx & 15;
+        float s = 0.0f;
+#pragma unroll
+        for (int wv = 0; wv < 8; ++wv) s += red[wv][tk][rr];
+        y[(size_t) tk * ldy + row0 + rr] = s;
+    }
+#else
+    (void) x; (void) ldx; (void) w1; (void) y1; (void) ldy1; (void) n_out1;
+    (void) w2; (void) y2; (void) ldy2; (void) n_in; (void) n_tok;
+#endif
+}
+
 #endif
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
@@ -1154,10 +1376,18 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         n_in == 2048 && n_out == 256 && n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= 64 && (ldx & 3) == 0 &&
         x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
         (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
-        for (int t0 = 0; t0 < n_tok; t0 += 16) {
-            const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
+        if (n_tok <= 16) {
             bf16_router_wmma_r97_kernel<<<17u, 256u, 0, (cudaStream_t) stream>>>(
-                x + (size_t) t0 * ldx, ldx, w, y + (size_t) t0 * ldy, ldy, w_aux, y_aux + (size_t) t0 * ldy_aux, ldy_aux, nt);
+                x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_tok);
+        } else if (n_tok <= 32) {
+            bf16_router_wmma_mt_r97_kernel<2><<<17u, 256u, 0, (cudaStream_t) stream>>>(
+                x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, n_tok);
+        } else {
+            for (int t0 = 0; t0 < n_tok; t0 += 16) {
+                const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
+                bf16_router_wmma_r97_kernel<<<17u, 256u, 0, (cudaStream_t) stream>>>(
+                    x + (size_t) t0 * ldx, ldx, w, y + (size_t) t0 * ldy, ldy, w_aux, y_aux + (size_t) t0 * ldy_aux, ldy_aux, nt);
+            }
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)
@@ -1166,19 +1396,32 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
     }
 #endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (strata::core::r9700_q4_bf16_rows() && n_tok >= 4 && n_tok <= 16 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 &&
+    if (strata::core::r9700_q4_bf16_rows() && n_tok >= 4 && n_tok <= 32 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 &&
         (ldx & 1) == 0 && x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
         (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {
         const cudaStream_t st = (cudaStream_t) stream;
-        if (strata::core::r9700_q4_bf16_lds()) {
-            if (n_out >= 256)
-                launch_bf16_grp_lds_r97<2, true>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st, w_aux, y_aux, ldy_aux);
-            else
-                launch_bf16_grp_lds_r97<1, true>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st, w_aux, y_aux, ldy_aux);
-        } else if (n_out >= 128) {
-            launch_bf16_rows_r97<4, true>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st, w_aux, y_aux, ldy_aux);
-        } else {
-            launch_bf16_rows_r97<2, true>(x, ldx, w, y, ldy, (int) n_in, (int) n_out, n_tok, st, w_aux, y_aux, ldy_aux);
+        for (int t0 = 0; t0 < n_tok; t0 += 16) {
+            const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
+            const float* xs = x + (size_t) t0 * ldx;
+            float* ys = y + (size_t) t0 * ldy;
+            float* yas = y_aux + (size_t) t0 * ldy_aux;
+            if (nt >= 4 && strata::core::r9700_q4_bf16_lds()) {
+                if (n_out >= 256)
+                    launch_bf16_grp_lds_r97<2, true>(xs, ldx, w, ys, ldy, (int) n_in, (int) n_out, nt, st, w_aux, yas, ldy_aux);
+                else
+                    launch_bf16_grp_lds_r97<1, true>(xs, ldx, w, ys, ldy, (int) n_in, (int) n_out, nt, st, w_aux, yas, ldy_aux);
+            } else if (nt >= 4 && n_out >= 128) {
+                launch_bf16_rows_r97<4, true>(xs, ldx, w, ys, ldy, (int) n_in, (int) n_out, nt, st, w_aux, yas, ldy_aux);
+            } else if (nt >= 4) {
+                launch_bf16_rows_r97<2, true>(xs, ldx, w, ys, ldy, (int) n_in, (int) n_out, nt, st, w_aux, yas, ldy_aux);
+            } else {
+                const int f = mmvf_fast();
+                switch (nt) {
+                    case 1: bf16_f32_mmvf_aux1_kernel<256><<<(unsigned)(n_out + 1), 256, 0, st>>>(xs, w, ys, w_aux, yas, (int) n_in, (int) n_out, f); break;
+                    case 2: bf16_f32_mmvf_multi_aux_cta_kernel<256, 2><<<(unsigned)(n_out + 1), 256, 0, st>>>(xs, ldx, w, ys, ldy, w_aux, yas, ldy_aux, (int) n_in, (int) n_out, f); break;
+                    default: bf16_f32_mmvf_multi_aux_cta_kernel<256, 3><<<(unsigned)(n_out + 1), 256, 0, st>>>(xs, ldx, w, ys, ldy, w_aux, yas, ldy_aux, (int) n_in, (int) n_out, f); break;
+                }
+            }
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)
@@ -1742,6 +1985,35 @@ static bool bf16_tc_enabled() {
 #endif
 }
 
+bool bf16_gemv_pair_r97(const float* x, int64_t ldx,
+                        const uint16_t* w1, float* y1, int64_t ldy1, int64_t n_out1,
+                        const uint16_t* w2, float* y2, int64_t ldy2, int64_t n_out2,
+                        int64_t n_in, int n_tok, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!strata::core::r9700_q4_bf16_wmma()) return false;
+    static const bool on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_BF16_PAIR", true);
+    if (!on) return false;
+    if (n_tok < strata::core::r9700_q4_dense_wmma_min_t() || n_tok > 32) return false;
+    if (n_in < 256 || (n_in % 256) != 0 || n_out1 < 16 || (n_out1 % 16) != 0 || n_out2 < 16 || (n_out2 % 16) != 0)
+        return false;
+    if ((ldx & 3) != 0 || (reinterpret_cast<uintptr_t>(x) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(w1) & 15u) != 0 || (reinterpret_cast<uintptr_t>(w2) & 15u) != 0)
+        return false;
+    const unsigned grid = (unsigned) ((n_out1 + n_out2) / 16);
+    if (n_tok <= 16)
+        bf16_gemm_wmma_mt_r97_kernel<1><<<grid, 256u, 0, (cudaStream_t) stream>>>(
+            x, ldx, w1, y1, ldy1, (int) n_out1, w2, y2, ldy2, (int) n_in, n_tok);
+    else
+        bf16_gemm_wmma_mt_r97_kernel<2><<<grid, 256u, 0, (cudaStream_t) stream>>>(
+            x, ldx, w1, y1, ldy1, (int) n_out1, w2, y2, ldy2, (int) n_in, n_tok);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void) x; (void) ldx; (void) w1; (void) y1; (void) ldy1; (void) n_out1;
+    (void) w2; (void) y2; (void) ldy2; (void) n_out2; (void) n_in; (void) n_tok; (void) stream;
+    return false;
+#endif
+}
+
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
@@ -1753,10 +2025,18 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= 64 &&
         n_in >= 256 && (n_in % 256) == 0 && n_out >= 16 && (n_out % 16) == 0 && (ldx & 3) == 0 &&
         (reinterpret_cast<uintptr_t>(x) & 15u) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0) {
-        for (int t0 = 0; t0 < n_tok; t0 += 16) {
-            const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
+        if (n_tok <= 16) {
             bf16_gemm_wmma_r97_kernel<<<(unsigned) (n_out / 16), 256u, 0, (cudaStream_t) stream>>>(
-                x + (size_t) t0 * ldx, ldx, w, y + (size_t) t0 * ldy, ldy, (int) n_in, nt);
+                x, ldx, w, y, ldy, (int) n_in, n_tok);
+        } else if (n_tok <= 32) {
+            bf16_gemm_wmma_mt_r97_kernel<2><<<(unsigned) (n_out / 16), 256u, 0, (cudaStream_t) stream>>>(
+                x, ldx, w, y, ldy, (int) n_out, nullptr, nullptr, 0, (int) n_in, n_tok);
+        } else {
+            for (int t0 = 0; t0 < n_tok; t0 += 16) {
+                const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
+                bf16_gemm_wmma_r97_kernel<<<(unsigned) (n_out / 16), 256u, 0, (cudaStream_t) stream>>>(
+                    x + (size_t) t0 * ldx, ldx, w, y + (size_t) t0 * ldy, ldy, (int) n_in, nt);
+            }
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)

@@ -47,7 +47,11 @@ struct BitplaneHeadHandle {
     int n_out = 0;
     int n_tiles = 0;         // (n_out + 15) / 16
     int nb32 = 0;            // n_in / 32
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static constexpr int kMaxT = 32;
+#else
     static constexpr int kMaxT = 16;
+#endif
     static constexpr int kRhoGroups = 8;
     const void* raw_w = nullptr;
     uint2* hi_tiled = nullptr;      // ALL types: uint2[n_tiles * nb32 * 32] (4-bit nibbles, m16n8k32, 254 MiB @ 248K x 2048)
@@ -1088,18 +1092,34 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
 
     const unsigned grid_s1 = (unsigned) ((h->n_tiles + 3) / 4);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (is_q6k) {
-        vhead_stage1_r97_kernel<1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                           h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                           h->d_max_lo, h->d_tile_hi, h->d_seed_best);
-    } else if (has_off) {
-        vhead_stage1_r97_kernel<2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
-                                                           h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                           h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+    if (T <= 16) {
+        if (is_q6k) {
+            vhead_stage1_r97_kernel<1, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        } else if (has_off) {
+            vhead_stage1_r97_kernel<2, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
+                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        } else {
+            vhead_stage1_r97_kernel<0, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        }
     } else {
-        vhead_stage1_r97_kernel<0><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
-                                                           h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                           h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        if (is_q6k) {
+            vhead_stage1_r97_kernel<1, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        } else if (has_off) {
+            vhead_stage1_r97_kernel<2, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
+                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        } else {
+            vhead_stage1_r97_kernel<0, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
+                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
+                                                                  h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+        }
     }
 #elif !defined(__HIPCC__)
     const int ntiles = T <= 8 ? 1 : 2;
