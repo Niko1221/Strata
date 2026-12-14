@@ -144,7 +144,7 @@
  "q485": "{0} · {1} Go · lue depuis le disque ici",
  "q486": "Standard",
  "q487": "Pleine précision (BF16)",
- "q488": "La table dans laquelle le modèle cherche les mots. La pleine précision la garde exactement comme Qwen l'a faite ; le téléchargement est plus gros et il faut plus de mémoire pour la garder en RAM. La table standard est plus petite et c'est celle que la plupart des gens utilisent.",
- "q489": "Utilise environ 41 Go de disque en plus ; sur ce PC, elle est lue depuis le SSD et peut être plus lente.",
- "q490": "Utilise environ 41 Go de disque en plus ; sur ce Mac, elle est lue depuis le SSD et peut être plus lente."
+ "q488": "La table dans laquelle le modèle cherche les mots. La pleine précision la garde exactement comme Qwen l'a faite ; le téléchargement est plus gros et il faut plus de mémoire pour la garder en RAM. La table standard est plus petite et c'est celle que la plupart des gens utilisent.",
+ "q489": "Utilise environ 41 Go de disque en plus ; sur ce PC, elle est lue depuis le SSD et peut être plus lente.",
+ "q490": "Utilise environ 41 Go de disque en plus ; sur ce Mac, elle est lue depuis le SSD et peut être plus lente."
 }
