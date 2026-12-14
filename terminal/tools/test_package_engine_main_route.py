@@ -57,7 +57,7 @@ class PortPackagersKeepTheWord(unittest.TestCase):
         text = (PACK / "build_sycl_port_windows.py").read_text(encoding="utf-8")
         self.assertRegex(text, r'data\["features"\] = sorted\(set\(data\.get\("features"\) or \[\]\) \| \{FEATURE\}\)')
         self.assertNotRegex(text, r'data\["features"\] = \[FEATURE\]')
-        self.assertIn('- {"strata_on_main"}', text)                    # a manifest with only the main-route word is fine without --serves
+        self.assertIn('- {"strata_on_main", READER_FEATURE}', text)    # a manifest with only the main-route word and the reader word (strata_vision, package_engine.py) is fine without --serves
 
     def test_windows_pure_aot_package_says_min_runtime(self):
         text = (PACK / "build_sycl_port_windows.py").read_text(encoding="utf-8")

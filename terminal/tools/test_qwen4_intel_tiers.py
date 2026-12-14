@@ -110,12 +110,15 @@ class Recommendation(unittest.TestCase):
 
 
 class Features(unittest.TestCase):
-    def test_a_tier_on_intel_has_the_draft_layer_and_no_loop_or_pictures_on_the_main_route(self):
-        for build in TIERS:
-            self.assertTrue(F.mtp_ready(build, "sycl"), build)
-            self.assertFalse(F.vision_ready(build, "sycl"), build)                 # the Intel picture reader is not in the package yet (branch oneeng-0232-syclvis)
-            self.assertFalse(F.loop_ready(build, "sycl"), build)                   # the main route has no Loop row for sycl
-        self.assertEqual(F.STRATA_SYCL_READY, {"mtp": True, "vision": False, "loop": False})
+    def test_a_tier_on_intel_has_the_draft_layer_and_pictures_but_no_loop_on_the_main_route(self):
+        with mock.patch.object(F, "planned_features", lambda components=None, backend=None: {"strata_on_main", "strata_vision"}):          # the engine of this generation: the package holds the CPU reader
+            for build in TIERS:
+                self.assertTrue(F.mtp_ready(build, "sycl"), build)
+                self.assertTrue(F.vision_ready(build, "sycl"), build)              # the CPU `strata-vision` of the package (capability word strata_vision)
+                self.assertFalse(F.loop_ready(build, "sycl"), build)               # the main route has no Loop row for sycl
+        for build in TIERS:                                                         # with no word (an older package, or none planned): pictures off
+            self.assertFalse(F.vision_ready(build, "sycl"), build)
+        self.assertEqual(F.STRATA_SYCL_READY, {"mtp": True, "vision": True, "loop": False})
 
     def test_the_table_is_the_switch_for_a_saved_config_that_still_names_the_port_and_nothing_else_changes(self):
         saved = {"exe": "component:strata-q4-lite/strata-q4-lite", "backend": "sycl", "model_name": F.model_key("Compact"), "args": ["--model", "D:/m/Qwen4-35B-A3B-Compact.strata"]}

@@ -164,18 +164,22 @@ class RouteRule(unittest.TestCase):
 
 
 class IntelPicturesOnTheMainRoute(unittest.TestCase):
-    """The Intel main route has no picture reader (the SYCL package holds no strata-vision; branch oneeng-0232-syclvis adds it).  With no q4-lite left on Intel, a tier that read pictures runs on `strata` with pictures OFF."""
+    """The Intel main route reads pictures with the CPU `strata-vision` of the SYCL package (branch oneeng-0232-syclvis, merged here; capability word `strata_vision`).  With no q4-lite left on Intel the route is
+    main whatever the package holds; the reader decides only whether pictures are on (an older package: off).  tests/terminal/test_qwen4_sycl_main_pictures.py has the rest."""
 
-    def test_the_tier_stays_on_the_main_route_with_pictures_on_and_the_main_route_says_no_pictures(self):
-        with declares("strata_on_main"):
+    def test_the_tier_stays_on_the_main_route_and_pictures_follow_the_reader_of_the_package(self):
+        with declares("strata_on_main", "strata_vision"):
             for build in F.BUILDS:
                 for pictures in (None, True, False):
                     self.assertTrue(F.uses_main_converter(build, "sycl", env={}, pictures=pictures), (build, pictures))
-            self.assertFalse(F.vision_ready("Compact", "sycl", env={}))                          # no picture reader on the Intel main route
-            self.assertFalse(F.MAIN_ROUTE_PICTURES["sycl"])
+            self.assertTrue(F.vision_ready("Compact", "sycl", env={}))                           # a package with the reader: pictures on, as on NVIDIA
+            self.assertTrue(F.MAIN_ROUTE_PICTURES["sycl"])
             self.assertTrue(F.vision_ready("Compact", "cuda", env={}))
             self.assertTrue(F.mtp_ready("Compact", "sycl", env={}))                              # the draft layer is the main route's
-            self.assertFalse(F.loop_ready("Compact", "sycl", env={}))                            # Loop: no row for sycl on the main route (as before for a spilling tier)
+            self.assertFalse(F.loop_ready("Compact", "sycl", env={}))                            # Loop: no row for sycl on the main route
+        with declares("strata_on_main"):                                                          # an older package: the same route, pictures off (no q4-lite to read them)
+            self.assertTrue(F.uses_main_converter("Compact", "sycl", env={}))
+            self.assertFalse(F.vision_ready("Compact", "sycl", env={}))
 
     def test_the_update_hint_is_for_amd_only(self):
         with declares("strata_on_main"):

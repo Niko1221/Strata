@@ -106,7 +106,7 @@ def of_config(cfg, *, env: dict | None = None, components=None, vram_gib=None, r
         except ValueError:
             ctx_n = None
         wants_pictures = F.config_pictures(cfg, args)
-        pictures = wants_pictures and bool(F.MAIN_ROUTE_PICTURES.get(be, True))          # Intel Arc: no picture reader on the main route yet (MAIN_ROUTE_PICTURES): the tier moves with pictures OFF (owner 2026-12-14: no q4-lite left to keep them)
+        pictures = wants_pictures and F.main_route_reads_pictures(be, components)          # Intel Arc: pictures travel when the engine package holds the CPU reader (strata_vision); an older SYCL package has none, and strata-q4-lite is gone: the tier moves with pictures OFF
         if not F.uses_main_converter(build, be, env=env, components=components, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=strata.stat().st_size, ram_gib=ram_gib, pictures=pictures):
             return None
         if F.tier_engine_ready(build, be, components, env=env) is False:

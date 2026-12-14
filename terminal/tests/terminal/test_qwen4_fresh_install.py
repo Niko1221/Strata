@@ -152,7 +152,7 @@ class FreshSandboxNoKeptFeed(unittest.TestCase):
                    {"platform": "windows-x86_64", "backend": "sycl", "runtime": "0.1.79", "intel_archs": ["dg2"]},
                    {"platform": "linux-x86_64", "backend": "sycl", "runtime": "0.1.79", "intel_archs": []}):
             with self.fresh(hw):
-                self.assertEqual(F.planned_features(None, "sycl"), {"strata_on_main"})                      # no SYCL q4-lite port any more: strata_tiers is not planned
+                self.assertEqual(F.planned_features(None, "sycl"), {"strata_on_main", "strata_vision"})     # no SYCL q4-lite port any more: strata_tiers is not planned; the package of this generation holds the CPU reader
                 self.assertTrue(set(F.BUILDS) <= set(F.offered_builds("sycl")), hw)                          # the tiers run on `strata`, which every package holds
                 self.assertEqual(F.default_build_for("sycl"), "UD-Q4_K_XL")                                     # recommend, never force
                 self.assertEqual(F.offered_builds("sycl")[-3:], tuple(F.BUILDS))                              # the UD builds first, the tiers after as options
@@ -224,7 +224,7 @@ class IntelPicturesOnAFreshPc(unittest.TestCase):
         os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
         return stack
 
-    def test_the_host_and_the_terminal_rows_say_pictures_are_off_on_a_12_16_and_32_gb_arc_card(self):
+    def test_the_host_and_the_terminal_rows_offer_pictures_on_a_12_16_and_32_gb_arc_card(self):
         import tempfile
         sys.path.insert(0, str(TERMINAL / "tools"))
         import strata_mcp as M
@@ -235,21 +235,20 @@ class IntelPicturesOnAFreshPc(unittest.TestCase):
                 with mock.patch.object(s, "hardware", return_value=h), mock.patch.object(s, "disk_free", return_value=500.0):
                     rows = {size["model"]: size for f in s.model_table(h) if f["family"] == F.FAMILY for size in f["sizes"]}
                 for build in F.BUILDS:
-                    self.assertFalse(rows[build]["images"], (vram, build))                         # the main route has no Intel picture reader yet (MAIN_ROUTE_PICTURES): the Read pictures box is off
+                    self.assertTrue(rows[build]["images"], (vram, build))                          # the main route reads pictures with the package's CPU reader (strata_vision, planned for this generation): the Read pictures box is on
                 self.assertTrue(rows["UD-Q4_K_XL"]["images"], vram)                               # the UD build reads pictures
 
-    def test_the_route_is_main_for_every_card_and_pictures_are_off_on_it(self):
-        """Pictures on (the default) on Intel: the route is main for every card, the engine's pictures are not ready (no reader in the package), and the install writes no `--vision`
-        (vision_ready for the tier on sycl is false).  Branch oneeng-0232-syclvis adds the reader."""
+    def test_the_route_is_main_for_every_card_and_pictures_are_on_it(self):
+        """Pictures on (the default) on Intel: the route is main for every card and the package's CPU reader reads them (vision_ready true: the planned engine declares strata_vision)."""
         for vram in (12.0, 16.0, 32.0):
             with self.fresh():
                 self.assertTrue(F.uses_main_converter("Compact", "sycl", env={}, vram_gib=vram, ram_gib=64.0), vram)
                 self.assertTrue(F.uses_main_converter("Compact", "sycl", env={}, vram_gib=vram, ram_gib=64.0, pictures=True), vram)
-                self.assertFalse(F.vision_ready("Compact", "sycl"), vram)
-                self.assertFalse(F.vision_ready("Compact", "sycl", env={}), vram)
+                self.assertTrue(F.vision_ready("Compact", "sycl"), vram)
+                self.assertTrue(F.vision_ready("Compact", "sycl", env={}), vram)
                 self.assertTrue(F.mtp_ready("Compact", "sycl"), vram)
 
-    def test_the_terminal_catalog_row_says_no_images_for_a_tier_and_yes_for_the_ud_build(self):
+    def test_the_terminal_catalog_row_says_images_for_a_tier_and_for_the_ud_build(self):
         sys.path.insert(0, str(TERMINAL / "tests" / "terminal"))
         import tempfile
         from strata_cli.launch.catalog import Catalog
@@ -259,7 +258,7 @@ class IntelPicturesOnAFreshPc(unittest.TestCase):
             rows = {r.model: r for r in cat.rows(h) if getattr(r, "family", None) == F.FAMILY}
             self.assertTrue(rows, "the Qwen4 rows are listed")
             for build in F.BUILDS:
-                self.assertFalse(rows[build].images, build)
+                self.assertTrue(rows[build].images, build)
             self.assertTrue(rows["UD-Q4_K_XL"].images)
 
 

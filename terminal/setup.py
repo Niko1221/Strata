@@ -9419,6 +9419,15 @@ def qwen4_saved_vision(tag: str, adopted: Path | None = None) -> dict | None:
     return saved_vision_section(path if path.is_file() else adopted if adopted is not None and adopted.name == path.name else None)
 
 
+def qwen4_main_vision_tokens(asked: int | None, kept: dict | None, reader_kind: str) -> int:
+    """The picture budget (vision.max_tokens) of a Qwen4 `.strata` tier on the main route.  One rule for every backend (#9359): --vision-tokens, else the budget the earlier "vision" section kept, else
+    the Qwen4 default of 1024 tokens.  The GPU reader asks it as before.  The CPU reader of an Intel Arc package (qwen4_family.MAIN_ROUTE_CPU_READER) does NOT fall to the CPU default of 300: a
+    picture the q4-lite engine read at 1024 tokens must not get less on the main route (small digits are misread), so it takes the Qwen4 default and the kept value of a section of either reader."""
+    if reader_kind == "gpu":
+        return vision_tokens(asked, "gpu", kept)
+    return vision_tokens(asked, "gpu", {**kept, "gpu": True} if isinstance(kept, dict) else kept)
+
+
 def vision_tokens(asked: int | None, vision: str, earlier: Path | dict | None) -> int:
     """#625: the most image tokens a picture becomes (the config's vision.max_tokens): --vision-tokens N, else what an
     earlier config of this model chose for the same encoder device (a setup run again keeps it), else the device's
@@ -12654,7 +12663,7 @@ def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None
         warn(note)
         return {**res, "failed": True, "reason": "write", "note": note}
     ok(f"{build} now runs on the faster engine (took {res['seconds']:.0f} s)")
-    if info.get("pictures_dropped"):                                                 # Intel Arc: the main route has no picture reader yet (qwen4_family.MAIN_ROUTE_PICTURES), and strata-q4-lite is gone from that package: pictures are off, said once
+    if info.get("pictures_dropped"):                                                 # Intel Arc with an engine package that holds no picture reader (qwen4_family.main_route_reads_pictures) and strata-q4-lite gone from it: pictures are off, said once
         warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
     return {**res, "moved": True, "pictures_dropped": bool(info.get("pictures_dropped"))}
 
@@ -13614,6 +13623,8 @@ def qwen4_main_prepare_if_needed(
             vision_strata = None
         if reader is None and isinstance(cfg.get("vision"), dict):
             reader = cfg["vision"].get("exe")
+    if reader is None and vision_strata is not None and be == "sycl" and qwen4_family.main_route_reads_pictures(be, components):
+        reader = qwen4_family.engine_reader_path(components)     # Intel Arc: a q4-lite config with pictures (`--vision <file>`) moves to the main route WITH its picture reader, the CPU `strata-vision` of the engine package
     mp = qwen4_family.main_paths(folder, build)
     # An explicit draft is the exception to fallback: cfg may still name a previous runtime.
     requested = mtp_strata if explicit else None
@@ -13652,7 +13663,8 @@ def qwen4_main_prepare_if_needed(
         out[qwen4_family.MTP_MODE_KEY] = cfg.get(qwen4_family.MTP_MODE_KEY) or "auto"
     if vision_ok:
         kept = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None          # the config being converted again (a v3 update, a re-prepare) keeps its picture budget
-        out["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(None, "gpu", kept))
+        rkind = qwen4_family.main_reader_kind(be)
+        out["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(None, kept, rkind), gpu=rkind == "gpu")
     return out
 
 
@@ -13783,7 +13795,8 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True
     if vision_ok:
-        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", qwen4_saved_vision(tag, adopted)))
+        rkind = qwen4_family.main_reader_kind(backend)
+        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(getattr(a, "vision_tokens", None), qwen4_saved_vision(tag, adopted), rkind), gpu=rkind == "gpu")
     if a.host:
         cfg["host"] = a.host
     if a.api_key:

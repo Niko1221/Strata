@@ -11,7 +11,7 @@ Owner decision 2026-12-14: on NVIDIA (CUDA), Intel Arc (SYCL) and Mac (Metal) ev
 | Backend | Compact / Balanced / Ultra (`.strata`) | UD and GSQ-RCO GGUF builds |
 |---|---|---|
 | NVIDIA (CUDA) | main `strata`, always: the dense half is converted once at install, the routed experts run in place from the `.strata` file (the ones that do not fit the card stay in host RAM and run on the CPU pool). No rule about the card, the RAM, the file (v2 or v3), pictures or several requests at once. | `strata` |
-| Intel Arc (SYCL) | main `strata`, always, with pictures off for now (the Intel picture reader is not in the package yet) and no Loop. The tiers are listed after the UD builds, which stay the recommendation. | `strata` |
+| Intel Arc (SYCL) | main `strata`, always, with pictures read by the package's CPU `strata-vision` (capability word `strata_vision`; an older 0.1.79 / 0.1.80 package has no reader: pictures off until the engine is updated) and no Loop. The tiers are listed after the UD builds, which stay the recommendation. | `strata` |
 | Mac (Metal) | `strata` through the converted GGUF (unchanged) | `strata` |
 | AMD (HIP) | `strata-q4-lite`, unchanged, until the owner hands AMD over (`STRATA_QWEN4_ON_MAIN=1` still puts a tier on the main engine) | `strata` |
 
