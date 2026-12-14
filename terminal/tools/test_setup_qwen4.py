@@ -1121,6 +1121,40 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual((got["family"], got["model"], got["context"]), ("qwen4-35b-a3b", "UD-Q4_K_XL", 8192))
 
 
+class DesktopReserveTip(unittest.TestCase):
+    def test_linux_hip_setup_names_the_selected_engine_setting(self):
+        for model, run, flag in (
+            ("Compact", lambda: Install().run_install(
+                model="Compact", backend="hip", arch="gfx1201", vision="off", mtp="off"), "vram-reserve"),
+            ("UD-Q4_K_XL", lambda: GgufBuild().run_install(
+                backend_name="hip", seed=("shards",), vision="off", mtp="off"), "vram-reserve-mib"),
+        ):
+            with self.subTest(model=model), mock.patch.object(setup.sys, "platform", "linux"), \
+                    mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0"}):
+                result, written, lines, *_ = run()
+                self.assertEqual(result, 0)
+                tips = [line for line in lines if "also drives your desktop" in line]
+                self.assertEqual(len(tips), 1)
+                self.assertIn(f"{flag}=3072", tips[0])
+                self.assertNotIn("3072", written["cfg"]["args"])
+
+    def test_headless_other_backend_and_explicit_reserves_stay_quiet(self):
+        cases = (
+            ("hip", {}, None, []),
+            ("cuda", {"DISPLAY": ":0"}, None, []),
+            ("hip", {"DISPLAY": ":0"}, 0, []),
+            ("hip", {"DISPLAY": ":0"}, None, ["--vram-reserve", "3200"]),
+            ("hip", {"DISPLAY": ":0"}, None, ["--vram-reserve-mib", "0"]),
+        )
+        for backend, env, requested, saved in cases:
+            with self.subTest(backend=backend, env=env, requested=requested, saved=saved), \
+                    mock.patch.object(setup.sys, "platform", "linux"), \
+                    mock.patch.dict(os.environ, env, clear=True), mock.patch.object(setup, "say") as say:
+                cfg = {"args": ["--vram-reserve-mib", "512"], setup.user_args.USER_KEY: saved}
+                setup.say_qwen4_desktop_reserve_tip(ns(vram_reserve_mib=requested), cfg, backend, "vram-reserve")
+                say.assert_not_called()
+
+
 class ConfigAndCatalog(unittest.TestCase):
     def test_choices_are_read_back_from_a_qwen4_config(self):
         with tempfile.TemporaryDirectory() as d:
