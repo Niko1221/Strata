@@ -425,7 +425,7 @@ struct GpuPlanSink {
     int64_t cap = 0;
     void (*publish)(void* ctx) = nullptr;
     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
-    void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes) = nullptr;
+    void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes, ExpertSource* source) = nullptr;
     void* ctx = nullptr;
     /// Plan v0.3 P6: how a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
@@ -1200,6 +1200,15 @@ private:
         bool pinned = false;
         void operator()(uint8_t* p) const noexcept;
     };
+    // Bounded CUDA file-backed DMA pinning: one contiguous experts.bin layer at a time.
+    // The range remains registered until the copy-stream event completes; never used for GGUF roles or staging.
+    mutable std::mutex adaptive_file_pin_mu_;
+    uintptr_t adaptive_file_pin_begin_ = 0;
+    size_t adaptive_file_pin_bytes_ = 0;
+    int64_t adaptive_file_pin_layer_ = -1;
+    void* adaptive_file_pin_event_ = nullptr;  // cudaEvent_t, kept untyped in this public header
+    bool adaptive_file_pin_event_live_ = false;
+
     std::mutex stage_mu_;
     std::vector<std::unique_ptr<uint8_t[], StageBufFree>> stage_buf_;
     std::vector<int64_t> stage_key_;
