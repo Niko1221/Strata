@@ -399,6 +399,39 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
 }
 } // namespace
 
+#ifdef STRATA_SESSION_SHA256
+bool conversation_kv_stream_targets(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
+                                    const ConversationKv* file, std::array<SessionPart, 5>& parts,
+                                    std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (file && (file->format != l.format || file->cells != l.cells || file->pooled_rows != l.pooled_rows ||
+        file->page_size != l.page_size || file->heads != g.n_head_kv || file->head_dim != g.head_dim ||
+        file->idx_dim != g.idx_key_dim)) return false;
+    const auto dst = pools(st);
+    const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const bool device = i == 4 || st.kv_mode == 0;
+        void* p = dst[i];
+        if (sizes[i] && !p) return false;
+        if (!device && sizes[i]) {
+            // Streamed and draft-ring pools store CUDA aliases, not necessarily CPU addresses.
+            const auto alias = reinterpret_cast<uintptr_t>(p);
+            const auto base = reinterpret_cast<uintptr_t>(st.host_device_base);
+            if (!st.host_cpu_base || !base || alias < base || alias - base > st.host_allocation_bytes ||
+                sizes[i] > st.host_allocation_bytes - (alias - base)) {
+                error = "conversation snapshot: staged K/V outside its authoritative host allocation";
+                return false;
+            }
+            p = st.host_cpu_base + (alias - base);
+        }
+        parts[i] = {p, sizes[i], device};
+    }
+    return true;
+}
+
+#endif
+
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                    int64_t upto, bool index, size_t& bytes, std::string& error) {
     Layout l{};
@@ -628,6 +661,12 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     return true;
 }
 } // namespace
+
+#ifdef STRATA_SESSION_SHA256
+bool conversation_kv_stream_finish(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    return refresh_residency(st, g, upto, error);
+}
+#endif
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error, bool queued) {

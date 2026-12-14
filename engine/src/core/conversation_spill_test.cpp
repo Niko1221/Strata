@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 
 using namespace strata::core;
@@ -412,6 +413,291 @@ int main() {
         }
         sp.close();
     }
+    {
+        const SessionFileIdentity id{29, 1};
+        ConversationSpill spill;
+        std::string error;
+        const std::vector<SessionKvSource> no_layers;
+        auto image = [](int32_t token) {
+            SavedConversation snapshot;
+            snapshot.live.ids = {token};
+            snapshot.live.gdn.resize(1u << 20, static_cast<uint8_t>(token));
+            return snapshot;
+        };
+        check(spill.open(root / "root-lru", 16u << 20, error, nullptr, &id), "open a small root pool");
+        check(spill.put(image(7), id, error) &&
+              spill.put_stream(image(11), no_layers, id, error, true) &&
+              spill.put_stream(image(13), no_layers, id, error, true),
+              "ordinary entry and two roots fit in the small tier");
+        const auto recent = spill.best(std::vector<int32_t>{11, 0}, {}, true);
+        SavedConversation restored;
+        check(spill.take_serial(recent.serial, id, {}, restored, error), "touch the oldest root");
+        check(spill.put_stream(image(17), no_layers, id, error, true), "a third root makes room in the root pool");
+        check(spill.best(std::vector<int32_t>{7, 0}, {}, true).tokens == 1 &&
+              spill.best(std::vector<int32_t>{11, 0}, {}, true).serial == recent.serial &&
+              spill.best(std::vector<int32_t>{13, 0}, {}, true).tokens == 0 &&
+              spill.best(std::vector<int32_t>{17, 0}, {}, true).tokens == 1,
+              "root quota evicts the least recently used root and keeps the ordinary entry");
+        spill.close();
+        check(spill.open(root / "root-lru", 16u << 20, error, nullptr, &id, nullptr, UINT64_MAX),
+              "reopen with a disk floor that prevents new reservations");
+        check(!spill.put_stream(image(19), no_layers, id, error, true) && error == "no room in the SSD tier" &&
+              spill.best(std::vector<int32_t>{7, 0}, {}, true).tokens == 1,
+              "a root refused by the disk floor leaves the ordinary entry available");
+    }
+    if (sizeof(size_t) >= sizeof(uint64_t)) {
+        const SessionFileIdentity id{30, 1};
+        ConversationSpill spill;
+        std::string error;
+        SavedConversation snapshot;
+        snapshot.live.ids.resize(1u << 20, 1);
+        std::vector<SessionKvSource> layers(1);
+        const uint64_t logical_bytes = 11837 * (GiB / 1024);  // about 11.56 GiB
+        layers.front().sizes[0] = static_cast<size_t>(logical_bytes);
+        bool accepted = false;
+        const auto fail_write = [&](const char* step) {
+            if (std::strcmp(step, "write") != 0) return 0;
+            accepted = spill.budget().reserved >= logical_bytes;
+            return ENOSPC;
+        };
+        check(spill.open(root / "root-1m", 128 * GiB, error) &&
+              !spill.put_stream(snapshot, layers, id, error, true, fail_write) && accepted,
+              "a 1M root reserves its logical size and reaches the writer");
+        check(spill.budget().reserved == 0 && spill.bytes() == 0 && spill.size() == 0,
+              "a failed 1M root write releases its reservation");
+        spill.close();
+        accepted = false;
+        check(spill.open(root / "root-small", 32 * GiB, error) &&
+              !spill.put_stream(snapshot, layers, id, error, true, fail_write) && !accepted &&
+              error == "snapshot exceeds its SSD quota",
+              "the same root exceeds the fractional cap of a 32 GiB tier");
+    }
+#ifdef STRATA_SESSION_OPENZL
+    {
+        const auto directory = root / "mixed-codecs";
+        const SessionFileIdentity id{23, 1};
+        ConversationSpill spill;
+        SavedConversation raw, compressed, restored;
+        raw.live.ids = {7, 8, 9};
+        raw.live.gdn.assign(1u << 20, 10);
+        compressed.live.ids.assign(4096, 22);
+        compressed.live.gdn.assign(1u << 20, 50);
+        std::string error;
+        uint64_t raw_serial = 0, compressed_serial = 0;
+        setenv("STRATA_SESSION_COMPRESS", "off", 1);
+        check(spill.open(directory, 10u << 20, error, nullptr, &id) &&
+              spill.put(raw, id, error, &raw_serial), "commit uncompressed V1 to a persistent spill");
+        setenv("STRATA_SESSION_COMPRESS", "openzl", 1);
+        check(spill.put(compressed, id, error, &compressed_serial), "commit OpenZL V1 to the same persistent spill");
+        const auto small = spill.find(compressed_serial);
+        check(small && small->bytes < compressed.live.ids.size(), "spill budget uses compressed bytes");
+        unsetenv("STRATA_SESSION_COMPRESS");
+        spill.close();
+        size_t adopted = 0;
+        check(spill.open(directory, 10u << 20, error, nullptr, &id, &adopted) && adopted == 2,
+              "restart adopts both formats even when the index exceeds compressed size");
+        check(spill.take_serial(raw_serial, id, {}, restored, error) && restored.live.gdn == raw.live.gdn &&
+              spill.take_serial(compressed_serial, id, {}, restored, error) &&
+              restored.live.ids == compressed.live.ids && restored.live.gdn == compressed.live.gdn,
+              "spill reads both formats byte-exact with compression off");
+    }
+#endif
+#ifdef STRATA_SESSION_SHA256
+    {
+        const auto directory = root / "concurrent-prefix";
+        SessionFileIdentity id{32, 1};
+        id.manifest = session_sha256("concurrent-prefix", 17);
+        ConversationSpill spill;
+        std::string error;
+        SavedConversation initial, unrelated;
+        initial.live.ids.resize(4096, 1);
+        unrelated.live.ids.resize(2048, 2);
+        uint64_t unrelated_serial = 0;
+        check(spill.open(directory, 64u << 20, error, nullptr, &id) &&
+              spill.put(initial, id, error) &&
+              spill.put(unrelated, id, error, &unrelated_serial), "seed two indexed prefixes");
+
+        SavedConversation longer = initial;
+        longer.checkpoints.push_back(initial.live);
+        longer.live.ids.push_back(2);
+        // Pause token conversion during hashing so the writer can change the indexed lengths.
+        struct Token {
+            int32_t value = 0;
+            std::function<void()> on_read;
+            operator int32_t() const {
+                if (on_read) on_read();
+                return value;
+            }
+        };
+        std::vector<Token> prompt;
+        for (int32_t id : longer.live.ids) prompt.push_back({id, {}});
+        prompt.push_back({3, {}});
+        std::promise<void> hashing, resume;
+        auto started = hashing.get_future();
+        auto proceed = resume.get_future();
+        std::once_flag pause_once;
+        prompt.front().on_read = [&] {
+            std::call_once(pause_once, [&] {
+                hashing.set_value();
+                proceed.wait();
+            });
+        };
+        auto lookup = std::async(std::launch::async, [&] { return spill.best(prompt, {}, true); });
+        const auto timeout = std::chrono::seconds(5);
+        const bool paused = started.wait_for(timeout) == std::future_status::ready;
+        uint64_t longer_serial = 0;
+        auto writer = std::async(std::launch::async, [&] {
+            std::string write_error;
+            return spill.drop_serial(unrelated_serial) && spill.put(longer, id, write_error, &longer_serial);
+        });
+        const bool wrote_during_lookup = writer.wait_for(timeout) == std::future_status::ready;
+        resume.set_value();
+        const bool updated = writer.get();
+        check(paused && wrote_during_lookup && updated, "index update completes while a lookup hashes tokens");
+        const auto match = lookup.get();
+        check(match.tokens == static_cast<int64_t>(longer.live.ids.size()) &&
+              match.serial == longer_serial && match.live, "lookup includes a longer prefix added while it was hashing");
+    }
+    {
+        const auto directory = root / "durable";
+        SessionFileIdentity strong{};
+        strong.manifest = session_sha256("manifest", 8);
+        std::memcpy(&strong.model, strong.manifest.data(), 8);
+        std::memcpy(&strong.config, strong.manifest.data() + 8, 8);
+        std::string error;
+        ConversationSpill store;
+        const uint64_t legacy_fingerprint = 0xa1;
+        SpillNamespace legacy;
+        check(legacy.open(directory, error, nullptr, &legacy_fingerprint), "open legacy namespace for rollback");
+        const auto legacy_file = legacy.file_for(1);
+        touch(legacy_file);
+        legacy.close();
+        check(store.open(directory, 64u << 20, error, nullptr, &strong) && fs::exists(legacy_file),
+              "strong namespace leaves the legacy cache available for rollback");
+        SavedConversation old;
+        old.cvec = false;
+        old.live.ids = {1, 2, 3};
+        old.live.imgs = {{1, 40}};
+        old.live.gdn.resize(1 << 20, 7);
+        const std::vector<SessionKvSource> no_layers;
+        check(store.put_stream(old, no_layers, strong, error, true), "commit prefix-only root");
+        SavedConversation longer = old;
+        longer.checkpoints.push_back(old.live);
+        longer.live.ids.push_back(4);
+        check(!store.put_stream(longer, no_layers, strong, error, false,
+            [](const char* step) { return std::strcmp(step, "index") == 0 ? ENOSPC : 0; }),
+            "ENOSPC between snapshot rename and index commit");
+        const std::vector<int32_t> prompt{1, 2, 3, 4, 5};
+        const auto root_hit = store.best(prompt, old.live.imgs, false);
+        check(root_hit.tokens == 3 && store.find(root_hit.serial)->root, "failed replacement preserves root");
+        check(store.best(prompt, {{1, 41}}, false).tokens == 0, "picture key is part of the digest");
+        check(store.best(prompt, old.live.imgs, true).tokens == 0, "control mode is part of the digest");
+        check(store.put(longer, strong, error), "commit longer snapshot");
+        check(store.best(std::vector<int32_t>{1, 2, 3, 5}, old.live.imgs, false).serial == root_hit.serial,
+              "an equal prefix prefers the smaller root file");
+        SessionReadLimits refusal;
+        refusal.admit = [](uint64_t, std::string&) { return false; };
+        SavedConversation out;
+        check(!store.take_serial(root_hit.serial, strong, refusal, out, error) && store.find(root_hit.serial),
+              "transient RAM refusal preserves a committed file");
+        refusal = {};
+        refusal.cancelled = [] { return true; };
+        check(!store.take_serial(root_hit.serial, strong, refusal, out, error) && store.find(root_hit.serial),
+              "read cancellation preserves a committed file");
+        const auto ns = store.dir();
+        const auto root_file = store.find(root_hit.serial)->file;
+        SavedConversation collision = old;
+        collision.live.ids[0] = 91;
+        uint64_t collision_serial = 0;
+        check(store.put(collision, strong, error, &collision_serial), "commit a distinct prefix");
+        const auto collision_file = store.find(collision_serial)->file;
+        auto collision_index = collision_file;
+        collision_index.replace_extension(".meta");
+        {
+            std::ifstream input(collision_index, std::ios::binary);
+            std::string index((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            const auto key = store.find(root_hit.serial)->keys.front();
+            std::memcpy(index.data() + index.size() - sizeof(key) - 8, key.data(), sizeof(key));
+            const uint64_t checksum = session_hash64(index.data(), index.size() - 8, 0);
+            std::memcpy(index.data() + index.size() - 8, &checksum, 8);
+            check(session_publish_index(collision_index.string(), index), "inject a checksummed sidecar hash collision");
+        }
+        touch(ns / "conv-11000.session");
+        touch(ns / ".conv-11000.session.writing");
+        store.close();
+        check(store.best(prompt, old.live.imgs, false).tokens == 0 && store.budget().used == 0,
+              "closed store releases its in-memory prefix index and accounting");
+        SessionFileIdentity other = strong;
+        other.manifest.back() ^= 1;
+        size_t adopted = 0;
+        check(store.open(directory, 64u << 20, error, nullptr, &other, &adopted) &&
+              adopted == 0 && fs::exists(root_file),
+              "another deployment scope finds no entries and keeps the first scope on disk");
+        store.close();
+        check(legacy.open(directory, error, nullptr, &legacy_fingerprint) && fs::exists(root_file),
+              "legacy cleanup leaves strong namespaces on disk");
+        legacy.close();
+        check(store.open(directory, 64u << 20, error, nullptr, &strong, &adopted) && adopted == 2 &&
+              !fs::exists(ns / "conv-11000.session") && !fs::exists(ns / ".conv-11000.session.writing"),
+              "restart removes uncommitted snapshot and temporary file");
+        check(!fs::exists(collision_file) && !fs::exists(collision_index), "restart rejects a forged prefix index");
+        check(store.take_serial(root_hit.serial, strong, {}, out, error), "root reads after restart");
+        // A legitimate V1 file with a different prefix can otherwise have
+        // identical size and manifest. Its IDs still must match the index.
+        auto impostor = old;
+        impostor.live.ids[0] = 9;
+        size_t bytes = 0;
+        check(session_file_write(root_file.string(), impostor, strong, bytes, error), "simulate an index/file mismatch");
+        check(!store.take_serial(root_hit.serial, strong, {}, out, error) &&
+              out.live.ids == old.live.ids && !store.find(root_hit.serial),
+              "full token comparison isolates the substituted V1 file");
+        const auto hit = store.best(prompt, old.live.imgs, false);
+        const auto f = store.find(hit.serial)->file;
+        fs::resize_file(f, fs::file_size(f) - 1);
+        check(!store.take_serial(hit.serial, strong, {}, out, error) && !store.find(hit.serial),
+              "truncated V1 file is removed from the index");
+        store.close();
+
+        check(store.open(directory, 5u << 20, error, nullptr, &strong), "open tier with room for one generation");
+        SavedConversation a, b;
+        a.live.ids = {80, 81};
+        a.live.gdn.resize(3u << 20);
+        b.live.ids = {90, 91};
+        b.live.gdn.resize(3u << 20);
+        uint64_t serial = 0;
+        check(store.put(a, strong, error, &serial), "commit a generation for the reader");
+        std::mutex mu;
+        std::condition_variable cv;
+        bool reading = false, release = false, ok = false;
+        SessionReadLimits pause;
+        pause.admit = [&](uint64_t, std::string&) {
+            std::unique_lock<std::mutex> lock(mu);
+            reading = true;
+            cv.notify_one();
+            cv.wait(lock, [&] { return release; });
+            return true;
+        };
+        std::thread reader([&] {
+            std::string why;
+            ok = store.take_serial(serial, strong, pause, out, why);
+        });
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            check(cv.wait_for(lock, std::chrono::seconds(2), [&] { return reading; }), "reader reaches admitted file");
+        }
+        check(!store.put(b, strong, error) && store.find(serial) && store.budget().reserved == 0,
+              "LRU cannot evict an in-flight reader");
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            release = true;
+        }
+        cv.notify_one();
+        reader.join();
+        check(ok && out.live.ids == a.live.ids && store.put(b, strong, error) && !store.find(serial),
+              "LRU can evict the generation after the read completes");
+        store.close();
+    }
+#endif
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
