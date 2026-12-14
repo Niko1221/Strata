@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -110,6 +111,8 @@ struct DeviceDescriptor {
     uint64_t total_vram_bytes = 0;
     uint64_t free_vram_bytes = 0;
     uint64_t wddm_reserve_bytes = 0;
+    uint64_t l2_cache_bytes = 0;
+    double mem_bandwidth_gbps = 0.0;
     bool display_attached = false;
     std::string name;
 
@@ -265,6 +268,36 @@ public:
             } else {
                 const double frac = static_cast<double>(devices_[i].usable_vram_bytes()) / static_cast<double>(total);
                 int n = static_cast<int>(frac * static_cast<double>(num_layers) + 0.5);
+                n = std::clamp(n, 0, num_layers - assigned);
+                counts[i] = n;
+                assigned += n;
+            }
+        }
+        return counts;
+    }
+
+    /// Roofline bandwidth-aware layer split across heterogeneous GPUs:
+    /// weights each GPU by sqrt(usable_vram_bytes * mem_bandwidth_gbps) so faster-VRAM GPUs
+    /// (e.g. RTX 3080 760 GB/s vs RTX 5060 Ti 448 GB/s) absorb more bandwidth-bound MoE layers
+    /// while staying within usable VRAM proportions.
+    std::vector<int> plan_roofline_layer_split(int num_layers) const {
+        std::vector<int> counts(devices_.size(), 0);
+        if (devices_.empty() || num_layers <= 0) return counts;
+        std::vector<double> weights(devices_.size(), 0.0);
+        double wsum = 0.0;
+        for (size_t i = 0; i < devices_.size(); ++i) {
+            const double v = static_cast<double>(devices_[i].usable_vram_bytes());
+            const double bw = devices_[i].mem_bandwidth_gbps > 1.0 ? devices_[i].mem_bandwidth_gbps : 1.0;
+            weights[i] = v > 0.0 ? std::sqrt(v * bw) : 0.0;
+            wsum += weights[i];
+        }
+        if (wsum <= 0.0) return plan_layer_split(num_layers);
+        int assigned = 0;
+        for (size_t i = 0; i < devices_.size(); ++i) {
+            if (i + 1 == devices_.size()) {
+                counts[i] = num_layers - assigned;
+            } else {
+                int n = static_cast<int>((weights[i] / wsum) * static_cast<double>(num_layers) + 0.5);
                 n = std::clamp(n, 0, num_layers - assigned);
                 counts[i] = n;
                 assigned += n;
@@ -504,6 +537,13 @@ inline std::vector<DeviceDescriptor> discover_cuda_devices() {
         d.free_vram_bytes = static_cast<uint64_t>(free_b);
         d.display_attached = (i == 0);
         d.wddm_reserve_bytes = d.display_attached ? kDisplayWddmReserveBytes : kSecondaryWddmReserveBytes;
+        d.l2_cache_bytes = static_cast<uint64_t>(prop.l2CacheSize);
+        int mem_khz = 0, bus_bits = 0;
+        if (cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, i) == cudaSuccess &&
+            cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, i) == cudaSuccess &&
+            mem_khz > 0 && bus_bits > 0) {
+            d.mem_bandwidth_gbps = (2.0 * static_cast<double>(mem_khz) * 1e3 * (static_cast<double>(bus_bits) / 8.0)) / 1e9;
+        }
         d.name = prop.name;
         out.push_back(std::move(d));
     }

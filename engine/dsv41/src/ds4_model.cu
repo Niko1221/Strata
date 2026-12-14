@@ -2680,7 +2680,25 @@ struct Model::Impl {
             Dev& d = devs[i];
             d.id = ids[i];
             CK(cudaSetDevice(d.id));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            {
+                int prio_lo = 0, prio_hi = 0;
+                if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess && prio_hi < prio_lo) {
+                    CK(cudaStreamCreateWithPriority(&d.st, cudaStreamNonBlocking, prio_hi));
+                } else {
+                    CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
+                }
+                // Hakua L2 Persisting Cache: reserve up to 50% of persistingL2CacheMaxSize
+                // (up to 16 MiB on RTX 5060 Ti sm_120a 32 MiB L2) for hot decode activations/KV.
+                cudaDeviceProp l2prop{};
+                if (cudaGetDeviceProperties(&l2prop, d.id) == cudaSuccess && l2prop.persistingL2CacheMaxSize > 0) {
+                    const size_t l2_pin = std::min<size_t>((size_t) l2prop.persistingL2CacheMaxSize / 2u, 16u << 20);
+                    if (l2_pin > 0) (void) cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2_pin);
+                }
+            }
+#else
             CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
+#endif
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.ev2, cudaEventDisableTiming));
             if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {

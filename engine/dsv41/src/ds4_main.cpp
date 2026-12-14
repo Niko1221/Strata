@@ -2509,6 +2509,13 @@ int main(int argc, char** argv) {
         set_default_env("STRATA_HP_LIGHTCONE", "1");
         set_default_env("STRATA_PSEUDO_P2P", "1");
         set_default_env("STRATA_PSEUDO_SI", "1");
+        // Prevent 103 GiB Engram shards from polluting 48 GiB DDR4-2400 OS file cache,
+        // and enlarge the hot Engram RAM cache (1 GiB) + physical-core reader threads (6).
+        set_default_env("DS4_EG_DIRECT", "1");
+        set_default_env("DS4_ENGRAM_CACHE_MB", "1024");
+        set_default_env("DS4_ENGRAM_THREADS", "6");
+        // Reduce WDDM/OS CPU-to-GPU kernel launch scheduling jitter on Ryzen 5 4500.
+        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
 #else
     const char* evolve_env = std::getenv("STRATA_HAKUA_EVOLVE");
@@ -2534,7 +2541,7 @@ int main(int argc, char** argv) {
     unsigned long long cli_seed = 1;
     bool serve_mode = false, multi_check = false, vision_resident = false, vision_lazy_asked = false;   // (--vision-lazy: the default now, still accepted)
     bool pack_info_mode = false;
-    bool cli_reserve = false, cli_cpu_threads = false, cli_ssd_policy = false, cli_mmap = false;
+    bool cli_reserve = false, cli_cpu_threads = false, cli_ssd_policy = false, cli_mmap = false, cli_profile = false;
     std::string images, enc_rgb, enc_out;
     std::string score_ids, score_out, prof_ids, spec_ids;
     int enc_w = 0, enc_h = 0;
@@ -2554,7 +2561,7 @@ int main(int argc, char** argv) {
         else if (a == "--reserve-mib") { o.reserve_mib = std::atoll(val("--reserve-mib").c_str()); cli_reserve = true; }
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }
         else if (a == "--cpu-threads") { o.cpu_threads = std::atoi(val("--cpu-threads").c_str()); cli_cpu_threads = true; }
-        else if (a == "--expert-profile") o.profile = val("--expert-profile");
+        else if (a == "--expert-profile") { o.profile = val("--expert-profile"); cli_profile = true; }
         else if (a == "--profile-readonly") o.profile_readonly = true;   // (read the placement, never write the counts back)
         else if (a == "--ssd-cache") o.ssd_cache_gb = std::atof(val("--ssd-cache").c_str());
         else if (a == "--ssd-policy") {
@@ -2610,15 +2617,18 @@ int main(int argc, char** argv) {
             std::printf("Pseudo-SI (SLI) Fabric: %zu GPU(s), total_usable=%.2f GiB\n",
                         devs.size(), (double) fab.total_usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0));
             const auto split = fab.plan_layer_split(40);
+            const auto rsplit = fab.plan_roofline_layer_split(40);
             for (size_t gi = 0; gi < devs.size(); ++gi) {
                 const auto& d = devs[gi];
-                std::printf("  GPU %d: %s (sm_%d%d) total=%.2f GiB free=%.2f GiB usable=%.2f GiB wddm_reserve=%llu MiB layers_40=%d\n",
+                std::printf("  GPU %d: %s (sm_%d%d) bw=%.0f GB/s L2=%.0f MiB total=%.2f GiB usable=%.2f GiB reserve=%llu MiB cap_layers=%d roofline_layers=%d\n",
                             d.device_id, d.name.c_str(), d.cc_major, d.cc_minor,
+                            d.mem_bandwidth_gbps,
+                            (double) d.l2_cache_bytes / (1024.0 * 1024.0),
                             (double) d.total_vram_bytes / (1024.0 * 1024.0 * 1024.0),
-                            (double) d.free_vram_bytes / (1024.0 * 1024.0 * 1024.0),
                             (double) d.usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
                             (unsigned long long) (d.wddm_reserve_bytes >> 20),
-                            gi < split.size() ? split[gi] : 0);
+                            gi < split.size() ? split[gi] : 0,
+                            gi < rsplit.size() ? rsplit[gi] : 0);
             }
             if (devs.size() >= 2) {
                 const auto plan_small = strata::comm::win_p2p_si::plan_transfer(devs[0].device_id, devs[1].device_id, 32768, false);
@@ -2670,6 +2680,24 @@ int main(int argc, char** argv) {
         if (!cli_cpu_threads && o.cpu_threads <= 0 && hw >= 8 && hw <= 16) o.cpu_threads = (int) (hw / 2);
         // 3) Default to adaptive LFU+LRU expert cache policy and mmap-experts on <= 64 GiB DDR4 hosts.
         if (!cli_ssd_policy) o.ssd_policy = 2;
+        // 3b) First-load-only knapsack expert placement cache:
+        //     - First load (file absent): profiles & saves hakua_knapsack_profile.bin.
+        //     - Subsequent loads (file present): reuses cached knapsack placement read-only
+        //       (zero re-optimization/writeback overhead; set STRATA_KNAPSACK_REFRESH=1 to recompute).
+        if (!cli_profile && o.profile.empty() && !o.pack.empty()) {
+            std::error_code ec;
+            const std::filesystem::path pk_path(o.pack);
+            const std::filesystem::path base_dir = std::filesystem::is_directory(pk_path, ec) ? pk_path : pk_path.parent_path();
+            if (!base_dir.empty()) {
+                const std::filesystem::path kp = base_dir / "hakua_knapsack_profile.bin";
+                o.profile = kp.string();
+                const char* refresh = std::getenv("STRATA_KNAPSACK_REFRESH");
+                const bool want_refresh = refresh && std::strcmp(refresh, "1") == 0;
+                if (!want_refresh && std::filesystem::is_regular_file(kp, ec) && std::filesystem::file_size(kp, ec) > 0) {
+                    o.profile_readonly = true;
+                }
+            }
+        }
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
         if (!cli_mmap && GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys <= (68ull << 30)) o.mmap_experts = 1;
