@@ -79,6 +79,7 @@ from strata_control import drafter_source
 from strata_control import state_epoch
 from strata_control import draft_layer
 from strata_control import engine_component
+from strata_control import machine
 from strata_control import sysinfo
 from strata_control.discovery import in_trash
 from strata_control import user_args
@@ -1408,7 +1409,7 @@ def mark(path: Path, text=""):
 
 # ------------------------------------------------------------------------------------------------ the PC
 def _memory_status():
-    """Windows' GlobalMemoryStatusEx: RAM, and the commit limit (ullTotalPageFile = RAM + page file)."""
+    """Windows' GlobalMemoryStatusEx, for the commit limit (ullTotalPageFile = RAM + page file) the page file check reads."""
     class MS(ctypes.Structure):
         _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
                     ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
@@ -1422,80 +1423,16 @@ def _memory_status():
 
 
 def ram_gb():
-    if WIN:
-        return _memory_status().ullTotalPhys / 2**30
-    if sys.platform == "darwin":
-        try:
-            value = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
-                                   text=True, errors="replace", timeout=3, check=True).stdout.strip()
-            return int(value) / 2**30
-        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            return 0.0
-    total = 0.0
-    try:
-        with open("/proc/meminfo") as stream:
-            for line in stream:
-                if line.startswith("MemTotal"):
-                    total = int(line.split()[1]) * 1024 / 2**30
-                    break
-    except (OSError, ValueError):
-        pass
-    if total <= 0.0:
-        return 0.0
-    # In a container /proc/meminfo is the host's: the container's own limit is the RAM the engine gets.
-    limit = _cgroup_memory_limit()
-    if limit is not None and limit / 2**30 < total:
-        return limit / 2**30
-    return total
+    """The RAM this process can have, in GiB (strata-machine: inside a container its memory limit); 0.0 when the system does not say."""
+    return (machine.memory()["total"] or 0) / 2**30
 
 
 def ram_free_gb():
-    """RAM the PC can give a program right now, in GiB (Windows: GlobalMemoryStatusEx available physical; Linux: MemAvailable, and
-    in a container the limit minus what the cgroup uses; macOS: free + inactive pages); None when it cannot be read.  The Inkling planner
-    keeps the experts held in RAM inside this (#6662)."""
-    try:
-        if WIN:
-            return _memory_status().ullAvailPhys / 2**30
-        if sys.platform == "darwin":
-            text = subprocess.run(["vm_stat"], capture_output=True, text=True, errors="replace", timeout=3, check=True).stdout
-            page = 4096
-            m = re.search(r"page size of (\d+) bytes", text)
-            if m:
-                page = int(m.group(1))
-            pages = 0
-            for line in text.splitlines():
-                if line.startswith(("Pages free", "Pages inactive", "Pages speculative")):
-                    pages += int(re.sub(r"[^0-9]", "", line.split(":")[1]) or 0)
-            return pages * page / 2**30
-        with open("/proc/meminfo") as stream:
-            for line in stream:
-                if line.startswith("MemAvailable"):
-                    free = int(line.split()[1]) * 1024 / 2**30
-                    break
-            else:
-                return None
-        limit = _cgroup_memory_limit()
-        if limit is not None:
-            used = None
-            for name in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
-                try:
-                    with open(name) as stream:
-                        used = int(stream.read().strip())
-                    break
-                except (OSError, ValueError):
-                    continue
-            if used is not None:
-                free = min(free, max(0.0, (limit - used) / 2**30))
-        return free
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-
-
-def _cgroup_memory_limit(self_cgroup="/proc/self/cgroup", root="/sys/fs/cgroup"):
-    """The smallest memory limit (bytes) on this process's cgroup and its ancestors, as the engine's memory guard reads
-    it (strata_control/cgroup_memory.py). None when no level sets a limit or the files cannot be read."""
-    from strata_control import cgroup_memory
-    return cgroup_memory.memory_limit(self_cgroup, root)
+    """RAM the PC can give a program right now, in GiB (strata-machine: Windows' available physical memory; Linux MemAvailable, and in a
+    container the limit less what the group uses, clean file cache counted as free, as the engine counts it; macOS free + inactive +
+    speculative pages); None when it cannot be read.  The Inkling planner keeps the experts held in RAM inside this (#6662)."""
+    free = machine.memory()["available"]
+    return None if free is None else free / 2**30
 
 
 _MM_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"
@@ -9045,8 +8982,8 @@ def pull_summary(git: str, repo: Path, before: str) -> str:
 def update_pull(argv: list) -> int | None:
     """`setup.py --update` (START-HERE.bat --update, ./setup.sh --update) first gets the newest code, as UPDATE.bat / update.sh did
     before 0.2.16 (MAP-0215 Q6: those two files go with the 0.2.16 layout).  None: go on with this run (nothing new, not a clone, or
-    already pulled).  An exit code: the pull could not be done, or it brought new code and the update ran in the NEW setup.py
-    (this process has the old one in memory; after the 0.2.16 move that file is terminal/setup.py)."""
+    already pulled).  An exit code: the pull could not be done, or it brought new code and the update ran in the NEW start script
+    (setup.sh, START-HERE.bat: this process has the old code in memory), which builds the new code's Rust programs before its setup.py."""
     if os.environ.get(PULLED_ENV) == "1" or CONTROL:
         return None
     repo = source_checkout()
@@ -9077,9 +9014,8 @@ def update_pull(argv: list) -> int | None:
         say("  Strata is up to date.")
         return None
     say("  Got the newest Strata" + pull_summary(git, repo, before) + ".")
-    here = Path(__file__).resolve()
-    new = here if here.is_file() else repo / "terminal" / "setup.py"
-    return subprocess.call([sys.executable, str(new), *argv], cwd=str(new.parent), env={**os.environ, PULLED_ENV: "1"})
+    start = [str(repo / "START-HERE.bat")] if WIN else ["sh", str(repo / "setup.sh")]
+    return subprocess.call([*start, *argv], cwd=str(repo), env={**os.environ, PULLED_ENV: "1"})
 
 
 #: what setup writes into the folder it runs in: a clone made before 0.2.16 has these at its root; from 0.2.16 they are in terminal/

@@ -8,17 +8,21 @@ back to.
 |---|---|---|
 | `strata-launcher` | `strata` | Finds the Python that runs the Terminal and hands it the command line unchanged. |
 | `strata-gguf` | `strata-gguf` | Reads GGUF headers in bounded memory: `inspect` (import preview), `general-name`, `tensor-types`, `identity` (`strata scan`). Its ggml type table is `terminal/data/ggml_types.json`, which `tools/gguf_reader.py` reads too. |
+| `strata-machine` | `strata-machine` | Reads this computer: `memory` gives the total and available RAM in bytes, and the limit of a Linux container (cgroup v1 or v2), whose clean file cache counts as available. On macOS available is vm_stat's free, inactive and speculative pages; on Windows it comes from the system through `sysinfo`. Setup, `strata tune` and the split engine read the RAM only here (`strata_control/machine.py`). |
+| `strata-helper` | (library) | The helper contract below, shared by every helper program. |
 
 ## Where the programs are
 
 - In a Terminal archive (and the desktop app's Control, which is one): `bin/`, built by `tools/packaging/package_terminal.py`
   for the target (`RUST_TARGETS`: static musl on Linux, so no glibc floor). A Linux builder adds that target once:
   `rustup target add x86_64-unknown-linux-musl`.
-- In a source checkout, build them into `terminal/bin` once, and again after a change here:
+- In a source checkout, `setup.sh` and `START-HERE.bat` build them into `terminal/bin` before they start `setup.py`, every time (an
+  unchanged build takes about a second), and again after `--update` pulls new code. By hand, from `terminal`:
 
   ```sh
-  cargo install --locked --root terminal --path terminal/crates/strata-launcher
-  cargo install --locked --root terminal --path terminal/crates/strata-gguf
+  for main in crates/*/src/main.rs; do
+    CARGO_TARGET_DIR=crates/target cargo install --quiet --locked --root . --path "${main%/src/main.rs}"
+  done
   ```
 
   `terminal/bin/strata` then starts the checkout's `strata.py`, with its `.venv`.

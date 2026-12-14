@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["strata-gguf", "strata-launcher"]
+members = ["strata-gguf", "strata-helper", "strata-launcher", "strata-machine"]
 
 [workspace.package]
 edition = "2024"

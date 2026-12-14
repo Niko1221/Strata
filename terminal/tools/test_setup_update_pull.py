@@ -1,7 +1,7 @@
 """MAP-0215 Q6 (owner 11-16): `setup.py --update` gets the newest code itself, as UPDATE.bat / update.sh did; those two files go with the
 0.2.16 layout.  With real git repositories in a temp folder: a clone that is behind is pulled and the update then runs in the NEW
-setup.py (also when the pull moved setup.py into terminal/); a clone that is up to date goes on in this run; a zip download says how
-to get the newest one; an installed Terminal and an update started by a pull do not pull.
+start script, which builds the new code's Rust programs before its setup.py; a clone that is up to date goes on in this run; a zip
+download says how to get the newest one; an installed Terminal and an update started by a pull do not pull.
 
     python -m unittest tools.test_setup_update_pull
 """
@@ -98,28 +98,18 @@ class UpdatePull(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("fatal", out.lower())
 
-    def test_a_clone_that_is_behind_is_pulled_and_the_update_runs_in_the_new_setup(self):
-        (self.origin / "setup.py").write_text("# v2\n", encoding="utf-8")
-        git(self.origin, "commit", "-q", "-am", "v2")
-        rc, call, out = self.update(self.clone, self.clone / "setup.py")
-        self.assertEqual(rc, 0)
-        self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), "# v2\n")
-        argv, kw = call.call_args
-        self.assertEqual(argv[0][1:], [str((self.clone / "setup.py").resolve()), "--update", "--yes"])
-        self.assertEqual(kw["env"][setup.PULLED_ENV], "1", "the new setup.py does not pull again")
-
-    def test_the_pull_to_the_0216_layout_runs_terminal_setup_py(self):
-        git(self.origin, "mv", "setup.py", "terminal-setup.py")
-        (self.origin / "terminal").mkdir()
-        git(self.origin, "mv", "terminal-setup.py", "terminal/setup.py")
-        (self.origin / "engine").mkdir()
-        git(self.origin, "mv", "CMakeLists.txt", "engine/CMakeLists.txt")
-        git(self.origin, "commit", "-q", "-m", "0.2.16 layout")
-        rc, call, _ = self.update(self.clone, self.clone / "setup.py")
-        self.assertEqual(rc, 0)
-        self.assertFalse((self.clone / "setup.py").exists())
-        self.assertEqual(call.call_args[0][0][1], str(self.clone / "terminal" / "setup.py"))
-        self.assertEqual(call.call_args[1]["cwd"], str(self.clone / "terminal"))
+    def test_a_clone_that_is_behind_is_pulled_and_the_update_runs_in_the_new_start_script(self):
+        for windows, script in ((False, ["sh", str(self.clone / "setup.sh")]), (True, [str(self.clone / "START-HERE.bat")])):
+            (self.origin / "setup.py").write_text(f"# windows={windows}\n", encoding="utf-8")
+            git(self.origin, "commit", "-q", "-am", f"windows={windows}")
+            with mock.patch.object(setup, "WIN", windows):
+                rc, call, out = self.update(self.clone, self.clone / "setup.py")
+            self.assertEqual(rc, 0)
+            self.assertEqual((self.clone / "setup.py").read_text(encoding="utf-8"), f"# windows={windows}\n")
+            argv, kw = call.call_args
+            self.assertEqual(argv[0], [*script, "--update", "--yes"], "the new script builds the new Rust programs first")
+            self.assertEqual(kw["cwd"], str(self.clone))
+            self.assertEqual(kw["env"][setup.PULLED_ENV], "1", "the new setup.py does not pull again")
 
     def test_in_the_0216_layout_the_clone_is_the_folder_above_terminal(self):
         (self.origin / "terminal").mkdir()
@@ -132,9 +122,12 @@ class UpdatePull(unittest.TestCase):
             self.assertEqual(setup.source_checkout(), self.clone)
         (self.origin / "terminal" / "setup.py").write_text("# v3\n", encoding="utf-8")
         git(self.origin, "commit", "-q", "-am", "v3")
-        rc, call, _ = self.update(self.clone / "terminal", self.clone / "terminal" / "setup.py")
+        with mock.patch.object(setup, "WIN", False):
+            rc, call, _ = self.update(self.clone / "terminal", self.clone / "terminal" / "setup.py")
         self.assertEqual(rc, 0)
         self.assertEqual((self.clone / "terminal" / "setup.py").read_text(encoding="utf-8"), "# v3\n")
+        self.assertEqual(call.call_args[0][0][:2], ["sh", str(self.clone / "setup.sh")])
+        self.assertEqual(call.call_args[1]["cwd"], str(self.clone))
 
     def test_a_failed_pull_stops_the_update(self):
         (self.clone / "setup.py").write_text("# my edit\n", encoding="utf-8")

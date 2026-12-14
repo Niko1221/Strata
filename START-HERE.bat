@@ -1,6 +1,7 @@
 @echo off
 rem Strata for Windows: the first run installs everything and starts the model; later runs just start it.
 rem Needs only an NVIDIA or AMD graphics driver. Python is installed for your user account if it is missing (no admin needed).
+rem A source checkout needs Rust 1.85 or newer (https://rustup.rs): the Terminal's own programs are built from terminal\crates.
 setlocal
 rem Python reads and writes text as UTF-8, not in the Windows code page (cp1251, cp866, ...): a folder or user name with Cyrillic or other letters stays intact (#3202).
 set "PYTHONUTF8=1"
@@ -58,12 +59,33 @@ rem one block, read before it runs: setup.py --update pulls the newest code, whi
 )
 
 :run
+call :rust
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
   ".venv\Scripts\python.exe" setup.py %*
   if errorlevel 1 pause
   exit /b
 )
+
+:rust
+rem setup.py calls the Terminal's Rust programs (crates\): built into bin\ with Rust 1.85 or newer, again after every change
+if not exist "crates" exit /b 0
+setlocal
+where cargo >nul 2>nul
+if errorlevel 1 (
+  echo  Strata's own programs are written in Rust: install Rust 1.85 or newer from https://rustup.rs, then start START-HERE.bat again.
+  exit /b 1
+)
+set "CARGO_TARGET_DIR=crates\target"
+for /d %%C in (crates\*) do if exist "%%C\src\main.rs" (
+  cargo install --quiet --locked --root . --path "%%C"
+  if errorlevel 1 exit /b 1
+)
+exit /b 0
 
 :findpy
 rem the py launcher first, then python on PATH (not the Microsoft Store stub), then the usual per-user folders

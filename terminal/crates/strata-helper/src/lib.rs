@@ -1,0 +1,91 @@
+use std::env;
+use std::ffi::OsString;
+use std::process;
+
+use serde_json::{Value, json};
+
+/// The protocol version in the command line and in every answer.
+pub const PROTOCOL: u32 = 1;
+
+/// What a command gives back: its `result`, or the message of a refusal.
+pub type Reply = Result<Value, String>;
+
+/// Runs the command line `--strata-protocol 1 <command> <args...>` through `answer` and prints exactly one JSON object.
+/// `answer` returns None for a command or arguments it does not know; that, and any other command line, is a usage error:
+/// `usage` on stderr, exit 2 and nothing on stdout, so a caller of another protocol never misreads an answer.
+pub fn run(usage: &str, answer: impl FnOnce(&str, &[OsString]) -> Option<Reply>) {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    match envelope(&args, answer) {
+        Some(envelope) => println!("{envelope}"),
+        None => {
+            eprintln!("{usage}");
+            process::exit(2);
+        }
+    }
+}
+
+/// The JSON object for the arguments `args` (without the program's name), or None for a usage error.
+fn envelope(
+    args: &[OsString],
+    answer: impl FnOnce(&str, &[OsString]) -> Option<Reply>,
+) -> Option<Value> {
+    let [flag, protocol, command, rest @ ..] = args else {
+        return None;
+    };
+    if flag != "--strata-protocol" || *protocol != *PROTOCOL.to_string() {
+        return None;
+    }
+    Some(match answer(command.to_str()?, rest)? {
+        Ok(result) => json!({ "protocol": PROTOCOL, "ok": true, "result": result }),
+        Err(message) => json!({
+            "protocol": PROTOCOL,
+            "ok": false,
+            "error": { "code": 5, "message": message },
+        }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(args: &[&str]) -> Option<Value> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        envelope(&args, |command, rest| match (command, rest) {
+            ("echo", [word]) => Some(Ok(json!({ "word": word.to_str() }))),
+            ("refuse", []) => Some(Err("not a GGUF file".to_owned())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn an_answer_and_a_refusal() {
+        assert_eq!(
+            line(&["--strata-protocol", "1", "echo", "hi"]),
+            Some(json!({ "protocol": 1, "ok": true, "result": { "word": "hi" } }))
+        );
+        assert_eq!(
+            line(&["--strata-protocol", "1", "refuse"]),
+            Some(json!({
+                "protocol": 1,
+                "ok": false,
+                "error": { "code": 5, "message": "not a GGUF file" },
+            }))
+        );
+    }
+
+    #[test]
+    fn anything_else_is_a_usage_error() {
+        for args in [
+            &[][..],
+            &["--strata-protocol", "1"],
+            &["--strata-protocol", "2", "refuse"],
+            &["--protocol", "1", "refuse"],
+            &["--strata-protocol", "1", "other"],
+            &["--strata-protocol", "1", "echo"],
+            &["--strata-protocol", "1", "refuse", "extra"],
+        ] {
+            assert_eq!(line(args), None, "{args:?}");
+        }
+    }
+}

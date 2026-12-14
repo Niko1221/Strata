@@ -148,28 +148,14 @@ class MaxContext(unittest.TestCase):
 
 
 class SetupReadsFreeMemory(unittest.TestCase):
-    def test_ram_free_gb_linux_reads_memavailable(self):
-        meminfo = "MemTotal:       65843200 kB\nMemFree:         1000000 kB\nMemAvailable:   33554432 kB\n"
-        with mock.patch.object(S, "WIN", False), mock.patch.object(S.sys, "platform", "linux"), \
-                mock.patch("builtins.open", mock.mock_open(read_data=meminfo)), \
-                mock.patch.object(S, "_cgroup_memory_limit", return_value=None):
-            self.assertAlmostEqual(S.ram_free_gb(), 32.0, places=3)
-
-    def test_ram_free_gb_in_a_container_is_limited_by_the_cgroup(self):
-        meminfo = "MemTotal:       65843200 kB\nMemAvailable:   33554432 kB\n"
+    def test_ram_free_gb_is_strata_machines_available_figure(self):
         gib = 2 ** 30
-        real_open = open
-
-        def fake_open(name, *a, **k):
-            if str(name).endswith("memory.current"):
-                return mock.mock_open(read_data=str(14 * gib))()
-            if str(name) == "/proc/meminfo":
-                return mock.mock_open(read_data=meminfo)()
-            return real_open(name, *a, **k)
-
-        with mock.patch.object(S, "WIN", False), mock.patch.object(S.sys, "platform", "linux"), \
-                mock.patch("builtins.open", fake_open), mock.patch.object(S, "_cgroup_memory_limit", return_value=16 * gib):
-            self.assertAlmostEqual(S.ram_free_gb(), 2.0, places=3)         # a 16 GiB limit with 14 GiB used
+        with mock.patch.object(S.machine, "memory", return_value={"total": 64 * gib, "available": 32 * gib, "limit": None}):
+            self.assertEqual(S.ram_free_gb(), 32.0)
+        with mock.patch.object(S.machine, "memory", return_value={"total": 16 * gib, "available": 2 * gib, "limit": 16 * gib}):
+            self.assertEqual(S.ram_free_gb(), 2.0)                      # a container: strata-machine applies its limit
+        with mock.patch.object(S.machine, "memory", return_value={"total": None, "available": None, "limit": None}):
+            self.assertIsNone(S.ram_free_gb())
 
     def test_plan_extra_carries_free_ram_and_the_display(self):
         gpu = {"index": 0, "name": "NVIDIA GeForce RTX 3060", "vram_gb": 12.0, "free_gb": 11.0}

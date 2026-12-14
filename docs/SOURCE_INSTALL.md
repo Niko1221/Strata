@@ -8,6 +8,10 @@ layout: `START-HERE.bat --setup` and `./setup.sh --setup` do what `SETUP.bat` di
 Run them from a cloned or extracted **source folder**. They may install dependencies, prepare model files and
 acquire or build an engine. Check [model requirements](MODELS.md) before downloading.
 
+A source folder needs [Rust](https://rustup.rs) 1.85 or newer: `START-HERE.bat` and `setup.sh` build the Terminal's own programs
+(`terminal/crates`) into `terminal/bin` before setup starts, and stop with a message when `cargo` is missing. On Windows, rustup offers
+to install the Visual Studio Build Tools that Rust needs.
+
 ## Quick start
 
 | I use | Run in the source folder |
@@ -74,13 +78,8 @@ cd Strata
 this is still setup and can download and prepare a model. Inspect the printed paths and generated config before
 claiming to have tested a code change. A released engine cannot validate changes to your local C++ files.
 
-The Terminal calls Rust programs (`terminal/crates`). Build them into `terminal/bin` once, and again after a change there; this needs
-[Rust](https://rustup.rs) 1.85 or newer:
-
-```bash
-cargo install --locked --root terminal --path terminal/crates/strata-launcher
-cargo install --locked --root terminal --path terminal/crates/strata-gguf
-```
+After a change in `terminal/crates`, run `./setup.sh` again or build the programs by hand
+([terminal/crates/README.md](../terminal/crates/README.md#where-the-programs-are)).
 
 For a direct NVIDIA build, with the required compiler and CUDA toolkit installed:
 

@@ -406,26 +406,12 @@ def _named_or_visible(cards: list[Card], indexes: list[int] | None) -> list[Card
 
 
 def ram_gib() -> tuple[float, float]:
-    """(total, available) GiB of this PC's RAM from /proc/meminfo, inside a container its memory limit
-    (strata_control/cgroup_memory.py), or GlobalMemoryStatusEx on Windows; (0, 0) where there is none."""
-    import os
-    from strata_control import cgroup_memory
-    total, available = cgroup_memory.ram_bytes()
-    if total:
-        return total / (1 << 30), (available or 0) / (1 << 30)
-    if os.name == "nt":
-        try:
-            import ctypes
-            class _MS(ctypes.Structure):
-                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
-                            *((n, ctypes.c_ulonglong) for n in ("tp", "ap", "tpf", "apf", "tv", "av", "aev"))]
-            m = _MS()
-            m.dwLength = ctypes.sizeof(_MS)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
-                return m.tp / (1 << 30), m.ap / (1 << 30)
-        except Exception:                                    # noqa: BLE001
-            pass
-    return 0.0, 0.0
+    """(total, available) GiB of this PC's RAM from strata-machine (inside a container its memory limit); (0, 0) where there is none."""
+    from strata_control import machine
+    found = machine.memory()
+    if not found["total"]:
+        return 0.0, 0.0
+    return found["total"] / (1 << 30), (found["available"] or 0) / (1 << 30)
 
 
 def _flag(args: list, name: str) -> str | None:

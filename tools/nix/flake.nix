@@ -27,8 +27,10 @@
       devShells."${system}" = {
         default = (pkgs.mkShell.override { inherit stdenv; }) {
           packages = with pkgs; [
-            # ./setup.sh: makes .venv and runs setup.py
+            # ./setup.sh: makes .venv, builds the Terminal's Rust programs (terminal/crates) and runs setup.py
             python3
+            cargo
+            rustc
 
             # setup.py's engine build. cmake/ninja from PATH: the pip wheels' binaries do not run on NixOS.
             cuda

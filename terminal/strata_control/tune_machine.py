@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from strata_control import sysinfo
+from strata_control import machine, native_helpers, sysinfo
 import re
 import shutil
 import subprocess
@@ -28,41 +28,15 @@ MIB = 1024 * 1024
 # --------------------------------------------------------------------------- memory
 
 def memory() -> dict[str, int | None]:
-    """System RAM in MiB: ``total`` and ``available`` (what a new process could use without swapping)."""
+    """System RAM in MiB: ``total`` and ``available`` (what a new process could use without swapping), from strata-machine; both None when
+    either is unknown or the program cannot answer (a probe must not raise)."""
     try:
-        if os.name == "nt":
-            import ctypes
-
-            class _Status(ctypes.Structure):
-                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
-                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
-                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
-
-            status = _Status()
-            status.dwLength = ctypes.sizeof(_Status)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-                return {"total_mib": int(status.ullTotalPhys // MIB), "available_mib": int(status.ullAvailPhys // MIB)}
-        elif sys.platform == "darwin":
-            total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
-                                       timeout=5).stdout.strip()) // MIB
-            vm = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
-            page = int(re.search(r"page size of (\d+)", vm).group(1)) if re.search(r"page size of (\d+)", vm) else 16384
-            pages = 0
-            for key in ("Pages free", "Pages inactive", "Pages speculative"):
-                m = re.search(rf"{key}:\s+(\d+)", vm)
-                pages += int(m.group(1)) if m else 0
-            return {"total_mib": total, "available_mib": pages * page // MIB}
-        else:
-            # /proc/meminfo; inside a container its memory limit (strata_control/cgroup_memory.py)
-            from strata_control import cgroup_memory
-            total, available = cgroup_memory.ram_bytes()
-            if total is not None and available is not None:
-                return {"total_mib": total // MIB, "available_mib": available // MIB}
-    except Exception:  # noqa: BLE001 - a probe must not raise
-        pass
-    return {"total_mib": None, "available_mib": None}
+        found = machine.memory()
+    except native_helpers.HelperError:
+        found = {"total": None, "available": None}
+    if found["total"] is None or found["available"] is None:
+        return {"total_mib": None, "available_mib": None}
+    return {"total_mib": found["total"] // MIB, "available_mib": found["available"] // MIB}
 
 
 # --------------------------------------------------------------------------- graphics cards

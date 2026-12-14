@@ -14,7 +14,7 @@ an unreadable RAM figure and every explicit setting of the person behave as befo
 
 The free RAM is read before the model is loaded, so the model's file size (the most it can take) is taken off it; the engine's own gate
 (`--conversation-cache-min-free-mib`, 2560 MiB) still refuses a park that would leave less than the floor free, whatever the budget.  Inside a
-container the limit of its memory counts as the RAM (strata_control/cgroup_memory.py).
+container the limit of its memory counts as the RAM (strata-machine, through split_engine.ram_gib).
 """
 from __future__ import annotations
 

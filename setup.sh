@@ -2,6 +2,7 @@
 # Strata for Linux: the first run installs everything and starts the model; later runs just start it.
 # Needs only an NVIDIA driver (or, for an AMD Radeon card, the kernel's amdgpu driver: see docs/AMD_HIP.md).
 # Python (with venv) is installed through apt/dnf if it is missing (asks for sudo).
+# A source checkout needs Rust 1.85 or newer (https://rustup.rs): the Terminal's own programs are built from terminal/crates.
 # NixOS (or STRATA_UV=1) with uv installed: uv makes the project venv; every other Linux uses the standard venv.
 cd "$(dirname "$0")" || exit 1
 # the Terminal's sources and everything setup writes live in terminal/ (0.2.16 layout); an older clone's .venv moves there once
@@ -77,5 +78,13 @@ if [ ! -x .venv/bin/python ]; then
     # a private environment inside this folder (system Python stays untouched; newer distros refuse global pip)
     $PY -m venv .venv || { rm -rf .venv; echo "could not create .venv: sudo apt install python3-venv"; exit 1; }
   fi
+fi
+# setup.py calls the Terminal's Rust programs (crates/): built into bin/ with Rust 1.85 or newer, again after every change
+if [ -d crates ]; then
+  command -v cargo >/dev/null 2>&1 || { echo "Strata's own programs are written in Rust: install Rust 1.85 or newer (https://rustup.rs), then run this again."; exit 1; }
+  for main in crates/*/src/main.rs; do
+    crate=${main%/src/main.rs}
+    CARGO_TARGET_DIR=crates/target cargo install --quiet --locked --root . --path "$crate" || { echo "could not build $crate"; exit 1; }
+  done
 fi
 exec .venv/bin/python setup.py "$@"
