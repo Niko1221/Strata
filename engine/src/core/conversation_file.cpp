@@ -1,4 +1,5 @@
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/progress.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -616,6 +617,7 @@ private:
         }
         const uint64_t before = total_;
         total_ += have_;
+        if (have_) progress_beat();   // one 16 MiB session-file block (v1 take / explicit RESTORE)
         if (progress && total_ > before) (*progress)(total_, expected);
         return have_ > 0;
     }
