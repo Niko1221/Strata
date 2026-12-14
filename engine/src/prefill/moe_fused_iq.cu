@@ -2231,7 +2231,8 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         // (K-quant DOWN, gfx12 Qwen3.6 copy: n_ff 512 = two whole 256-value super-blocks a row, UD-Q4_K_XL's Q5_K / Q6_K downs) the same walk for a down row: a Q4_K / Q5_K / Q6_K down with K a multiple
         // of 256, as the CUDA kernel's GU256 (D_ROWS_K % 256 == 0).  False for every other instance: GU instances keep their value, and the downs that exist (Q2_0, Q5_0, Q5_1, Q8_0, IQ4_NL,
         // the trellis types) are no K-quants.
-        constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
+        // (STRATA_PF_FUSED_IQD=1, gfx12) a signed i-quant down walks its 256-value super-blocks the same way (n_ff a multiple of 256: q4_lite's 512)
+        constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0;
         constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0) || KQD256;
         auto unit = [&](int s) -> const uint8_t* {
             if constexpr (B128) return wrow + (s >> 1) * BS;
@@ -3887,6 +3888,15 @@ bool q8d_hip_requested() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q8D"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// STRATA_PF_FUSED_IQD on HIP (opt-in, gfx12 only): "1" lets a signed i-quant down (iq_down_format: IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S), an IQ4_XS down
+// and a Q4_K down (UD-IQ3_XXS's other 16 layers: IQ4_XS / Q4_K and IQ3_S / IQ4_XS) take
+// native_w11_kernel's down instance instead of gather + FP16 dequantize + hipBLASLt (Qwen4-35B-A3B UD-IQ3_XXS: IQ3_S down on every layer, so all 40 layers
+// left the fused path).  The same decoders as the gate/up instances, walking 256-value super-blocks along the down's K (n_ff), so only builds whose n_ff is a
+// multiple of 256 take it.  Unset or 0: the earlier route, byte-identical.
+bool iqd_hip_requested() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_IQD"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 // STRATA_PF_FUSED_TQ on HIP (phase 4, opt-in, gfx12 only): "1" lets Gyro-S's TQK6 / TQK7 and Gyro-M's TQ2_T / TQ2_T layers take native_w11_kernel's
 // trellis instances instead of MMQ (the decode is CUDA's: 15-bit states, MMQ's int8 codebook tq_lut_i8, one scale a 128-value block; Hadamard-folded
 // downs through the FP32-H epilogue and rot_quant_h_kernel, as on CUDA).  The same switch as CUDA's.  gfx1151: STRATA_PF_TQ_G1151 (below); other gfx11: keeps its path.
@@ -3953,6 +3963,7 @@ bool d_covered_on(int t, const DevInfo& d) {
 #if defined(__HIPCC__)
     if (t == T_Q5_0) return d.w12 ? q50_on(d) : q50_on(d) && f16::requested();   // gfx1151 has no int8 kernel for Q5_0 down (the F16 prompt set must be on); gfx12 has only the int8 one
     if (t == T_Q8_0 && !d.w12 && (f16::requested() || q8d_f16_default(d) || (d.g11_wmma && strata::core::rdna23_rx7900xt() && (q8gu_hip_requested() || q6k_hip_requested())))) return true;
+    if ((iq_down_format(t) || t == T_IQ4_XS || t == T_Q4_K) && d.w12 && D_ROWS_K % 256 == 0 && iqd_hip_requested()) return true;   // STRATA_PF_FUSED_IQD=1 (gfx12, opt-in)
     if (t == T_Q8_0 && d.w12 && (q8d_hip_requested() || q8gu_hip_requested() || q6k_hip_requested())) return true;   // (behind an i-quant gate/up with Q8D, a Q8_0 one with Q8GU, a Q6_K one with Q6K: native_supported)
     if (t == T_Q6_K && d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && strata::core::rdna23_rx7900xt() && q6k_hip_requested()) return true;
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
@@ -4599,7 +4610,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_IQ2_S ||
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS || g.gu_type == T_Q2_0 ||
                             (kq_occ && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K));
-        const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL || (kq_occ && g.d_type == T_Q5_1);
+        const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL || (kq_occ && g.d_type == T_Q5_1) || iq_down_format(g.d_type) || g.d_type == T_IQ4_XS;
 #endif
         if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
@@ -4687,6 +4698,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if constexpr (D_ROWS_K % 256 == 0) {
             if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
             else if (g.d_type == T_Q6_K) native_w11_kernel<T_Q6_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            // (STRATA_PF_FUSED_IQD=1, gfx12; d_covered_on checked it above) a signed i-quant down
+            else if (g.d_type == T_IQ3_S) STRATA_NW_D(T_IQ3_S);
+            else if (g.d_type == T_IQ3_XXS) STRATA_NW_D(T_IQ3_XXS);
+            else if (g.d_type == T_IQ2_S) STRATA_NW_D(T_IQ2_S);
+            else if (g.d_type == T_IQ2_XS) STRATA_NW_D(T_IQ2_XS);
+            else if (g.d_type == T_IQ2_XXS) STRATA_NW_D(T_IQ2_XXS);
+            else if (g.d_type == T_IQ4_XS) STRATA_NW_D(T_IQ4_XS);
+            else if (g.d_type == T_Q4_K) native_w11_kernel<T_Q4_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);   // (the K-quant kernels keep the plain launch)
             else STRATA_NW_D(T_IQ4_NL);
         }
         else STRATA_NW_D(T_IQ4_NL);

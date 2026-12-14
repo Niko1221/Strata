@@ -52118,6 +52118,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_IQD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3897,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "HIP gfx12 (opt-in, default off): a signed i-quant down (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S), an IQ4_XS down or a Q4_K down on native_w11_kernel instead of gather + FP16 dequantize + hipBLASLt; builds whose expert n_ff is a multiple of 256 (q4_lite). Qwen4-35B-A3B UD-IQ3_XXS: 40 of 40 layers fused instead of 0; RX 9060 XT (gfx1200, Windows) prompt +23..34% at 1K-24K tokens, first-token KL within run-to-run noise.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_KQ",
    "backends": [
     "cuda",
