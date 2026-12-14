@@ -6,6 +6,7 @@
 // then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
 #include "q4_attn.hpp"
 #include "q4_arch_switches.hpp"
+#include "q4_sgf.hpp"
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_gdn.hpp"
@@ -98,10 +99,15 @@ public:
         ke_ = opt.kv_elastic;
         device_ = opt.device;
         elastic_ix_ = (ke_ != nullptr) && (bw::elastic_on(opt.device) || q4_elastic_ix_enabled());
+        sgf_on_ = opt.sgf.enabled;
+        sgf_cfg_ = opt.sgf;
+        const int slot0_ctx = (sgf_on_ && !use_radix_ && !ke_) ? (sgf_cfg_.recall_cap > 0 ? 512 : 64) : max_ctx_;
         const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
                                             : (ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_));
+        const size_t attn_st_b0 = (sgf_on_ && !use_radix_ && !ke_) ? attn_state_bytes(as_, slot0_ctx) : attn_st_b;
         size_t per_attn = al(attn_st_b) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_, max_ver_n_));
+        size_t per_attn_slot0 = al(attn_st_b0) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_, max_ver_n_));
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
@@ -109,7 +115,7 @@ public:
         const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_, max_ver_n_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_, max_ver_n_));
         KW_ = (S_ > 1 && !use_batched_) ? std::min(8, S_) : 0;   // worker streams of the batched recurrences (0 when STRATA_HALO_Q4 single-stream batched path is active)
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
-        total = (alias_mix ? mix_union : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
+        total = (alias_mix ? mix_union : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn_slot0 * (n_a + x_a) +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
@@ -219,7 +225,7 @@ public:
                         : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
                     if (!aok) { err = "attn state"; return false; }
                     ++n_attn_seen;
-                } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                } else if (!attn_state_assign(as_, slot0_ctx, take(attn_state_bytes(as_, slot0_ctx)), a.st)) { err = "attn state"; return false; }
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
                 const AttnLayer& L = m.layers[il].attn;
                 attn_gamma_1pw(L.q_norm, gam, as_.hd, 0);
@@ -249,7 +255,7 @@ public:
                             : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
                         if (!aok) { err = "attn state"; return false; }
                         ++n_attn_seen;
-                    } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                    } else if (!attn_state_assign(as_, slot0_ctx, take(attn_state_bytes(as_, slot0_ctx)), a.st)) { err = "attn state"; return false; }
                     a.w = attn_[il].w;
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_, max_ver_n_)), a.vb, max_ver_n_)) { err = "attn verify"; return false; }
                 }
@@ -281,6 +287,26 @@ public:
                     } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state (slot)"; return false; }
                     a.w = attn_[il].w;
                 }
+            }
+        }
+        if (sgf_on_) {
+            sgf_.resize(nl);
+            int first_sgf = -1;
+            for (int il = 0; il < nl; ++il) {
+                if (c.is_full[il]) {
+                    if (!sgf_layer_init(sgf_[il], as_, sgf_cfg_, 1.0e7, own_, err)) return false;
+                    if (first_sgf < 0) first_sgf = il;
+                }
+            }
+            if (first_sgf >= 0) {
+                cudaMemsetAsync(pj_q_, 0, (size_t)2 * c.q_dim() * 4, own_);
+                cudaMemsetAsync(pj_k_, 0, (size_t)c.kv_dim() * 4, own_);
+                cudaMemsetAsync(pj_v_, 0, (size_t)c.kv_dim() * 4, own_);
+                if (!sgf_prepare_decode_step(sgf_[first_sgf], 0, own_, err) ||
+                    !sgf_attn_decode_dev(sgf_[first_sgf], attn_[first_sgf].w, pj_q_, pj_k_, pj_v_, pj_o_, own_, err)) {
+                    return false;
+                }
+                sgf_layer_reset(sgf_[first_sgf], own_);
             }
         }
         MX_CK(cudaDeviceSynchronize(), err);
@@ -400,6 +426,11 @@ public:
         if (d_bslot_) { cudaFree(d_bslot_); d_bslot_ = nullptr; }
         if (d_bpos_) { cudaFree(d_bpos_); d_bpos_ = nullptr; }
         batch_dev_ok_ = false;
+        for (auto& st : sgf_) sgf_layer_free(st);
+        sgf_.clear();
+        sgf_on_ = false;
+        reh_active_ = false;
+        sgf_sink_flags_ = nullptr;
         radix_arena_.destroy();
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         pool_stop();
@@ -416,6 +447,11 @@ public:
             if (gdn_state_present(gdn_[il].st)) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
             if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
             pos_[il] = 0;
+        }
+        if (sgf_on_) {
+            for (int il = 0; il < nl_; ++il) {
+                if (m_->cfg.is_full[il]) sgf_layer_reset(sgf_[il], 0);
+            }
         }
         if (radix_arena_.active()) {
             for (int k = 0; k < S_; ++k) radix_arena_.release_slot(k, own_);
@@ -435,6 +471,11 @@ public:
             if (gdn_state_present(gdn_[i].st)) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
             if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, 0); attn_[i].vb.n = 0; }
             pos_[i] = 0;
+        }
+        if (k == 0 && sgf_on_) {
+            for (int il = 0; il < nl_; ++il) {
+                if (m_->cfg.is_full[il]) sgf_layer_reset(sgf_[il], 0);
+            }
         }
         if (radix_arena_.active()) radix_arena_.release_slot(k, own_);
         cudaDeviceSynchronize();
@@ -727,16 +768,14 @@ public:
 
     bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
+        const int raw_il = il % nl_;
         il += pass_ * nl_ + base_;
         A& a = attn_[il];
         if (!attn_state_present(a.st)) { err = "attn: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
         if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]) + " (after graph decode steps call set_decode_pos for each token)"; return false; }
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
-        if (radix_arena_.active()) {
-            if (!radix_arena_.ensure_slot_cells(slot_, pos0 + N, s, err)) return false;
-        }
-        const AttnLayer& W = m_->layers[il % nl_].attn;
+        const AttnLayer& W = m_->layers[raw_il].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
         const bool reuse_n = (use_halo_ || use_r9700_reuse_) && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
@@ -744,6 +783,26 @@ public:
             gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
         if (!(reuse_n && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, N, pj_v_, c.kv_dim(), s)))
             gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
+        if (sgf_on_ && slot_ == 0 && !reh_active_) {
+            if (!sgf_attn_run(sgf_[raw_il], a.w, pj_q_, pj_k_, pj_v_, N, sgf_sink_flags_, pj_o_, s, err)) return false;
+            pos_[il] = pos0 + N;
+            if (!(reuse_n && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, N, y, D_, s))) {
+                L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+                gemv_dense(W.o, pj_r_, N, y, D_, s);
+            }
+            return true;
+        }
+        if (sgf_on_ && reh_active_) {
+            const int c_lo = std::max(pos0, reh_off_);
+            const int c_hi = std::min(pos0 + N, reh_off_ + reh_len_);
+            if (c_hi > c_lo) {
+                const float orig_p = reh_orig_pos_ + static_cast<float>(c_lo - reh_off_);
+                if (!sgf_capture_to_recall(sgf_[raw_il], a.w, pj_k_, pj_v_, N, c_lo - pos0, c_hi - c_lo, orig_p, s, err)) return false;
+            }
+        }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, pos0 + N, s, err)) return false;
+        }
         if (!(reuse_n && gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, xr, N, pj_ix_, as_.ix_width(), s)))
             gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
@@ -757,15 +816,25 @@ public:
         return true;
     }
 
-    bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_ && dec_ok_; }
+    bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_ && (dec_ok_ || (sgf_on_ && slot_ == 0 && !reh_active_)); }
     void set_decode_active_blocks(int64_t active_blocks) override { decode_active_blocks_ = active_blocks; }
 
     // the position of the next decode token goes to the device (one 1-thread kernel); the host trackers move to the position after it
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
-        if (!m_ || pos < 0 || pos >= max_ctx_) { err = "set_decode_pos: position out of range (max_ctx " + std::to_string(max_ctx_) + ")"; return false; }
+        if (!m_ || pos < 0 || (!(sgf_on_ && slot_ == 0 && !reh_active_) && pos >= max_ctx_)) { err = "set_decode_pos: position out of range (max_ctx " + std::to_string(max_ctx_) + ")"; return false; }
         if (bw::l2_on(device_) && gdn_l2_base_ && gdn_l2_bytes_ > 0 && l2_pin_stream_ != s) {
             bw::configure_blackwell_l2_window(s, gdn_l2_base_, gdn_l2_bytes_, device_);
             l2_pin_stream_ = s;
+        }
+        if (sgf_on_ && slot_ == 0 && !reh_active_) {
+            const uint8_t sf = sgf_sink_flags_ ? sgf_sink_flags_[0] : 0;
+            for (int il = 0; il < nl_; ++il) {
+                if (m_->cfg.is_full[il]) {
+                    if (!sgf_prepare_decode_step(sgf_[il], sf, s, err)) return false;
+                }
+            }
+            for (int il = base_; il < base_ + nl_ * T_; ++il) pos_[il] = pos + 1;
+            return true;
         }
         if (radix_arena_.active()) {
             if (!radix_arena_.ensure_slot_cells(slot_, pos + 1, s, err)) return false;
@@ -778,14 +847,21 @@ public:
     // attn() for N = 1 at the device position: capturable (see q4_attn.hpp), the host position argument is gone
     bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
+        const int raw_il = il % nl_;
         A& a = attn_[il + base_];
         if (!attn_state_present(a.st)) { err = "attn_decode: layer " + std::to_string(il) + " is not an attention layer"; return false; }
-        const AttnLayer& W = m_->layers[il % nl_].attn;
+        const AttnLayer& W = m_->layers[raw_il].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
         gemv_dense(W.q, xr, 1, pj_q_, 2 * c.q_dim(), s);
         gemv_dense(W.k, xr, 1, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
+        if (sgf_on_ && slot_ == 0 && !reh_active_) {
+            if (!sgf_attn_decode_dev(sgf_[raw_il], a.w, pj_q_, pj_k_, pj_v_, pj_o_, s, err)) return false;
+            L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
+            gemv_dense(W.o, pj_r_, 1, y, D_, s);
+            return true;
+        }
         gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
         if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err, decode_active_blocks_)) return false;
         L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
@@ -796,7 +872,7 @@ public:
     void set_pass(int p) override { pass_ = p; }
 
     // ---- graph-capturable speculative windows (see q4_mixers.hpp)
-    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= max_ver_n_ && (n <= 4 || win_wide_ok_); }
+    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && !(sgf_on_ && slot_ == 0) && n >= 1 && n <= max_ver_n_ && (n <= 4 || win_wide_ok_); }
 
     bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
         if (!m_ || n < 1 || n > max_ver_n_ || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
@@ -1101,7 +1177,89 @@ public:
         return true;
     }
 
-    size_t state_bytes() const override { return arena_bytes_ + static_cast<size_t>(radix_arena_.pool_bytes()); }
+    size_t state_bytes() const override {
+        size_t sgf_b = 0;
+        for (const auto& st : sgf_) sgf_b += st.arena_bytes;
+        return arena_bytes_ + static_cast<size_t>(radix_arena_.pool_bytes()) + sgf_b;
+    }
+    SgfStats sgf_stats() const override {
+        if (!sgf_on_ || !m_) return {};
+        SgfStats agg;
+        bool first = true;
+        for (int il = 0; il < nl_; ++il) {
+            if (!m_->cfg.is_full[il]) continue;
+            SgfStats ls = sgf_layer_stats(sgf_[il]);
+            if (first) {
+                agg = ls;
+                first = false;
+            } else {
+                agg.n_gist = std::max(agg.n_gist, ls.n_gist);
+                agg.total_merges += ls.total_merges;
+                agg.resident_bytes += ls.resident_bytes;
+            }
+        }
+        return agg;
+    }
+    void sgf_clear_recall() override {
+        if (!sgf_on_ || !m_) return;
+        for (int il = 0; il < nl_; ++il) {
+            if (m_->cfg.is_full[il]) sgf_layer_clear_recall(sgf_[il]);
+        }
+    }
+    void sgf_set_sink_flags(const uint8_t* f) override { sgf_sink_flags_ = f; }
+    void sgf_set_rehydrate_capture(bool on, int rec_off, int rec_len, float orig_pos) override {
+        reh_active_ = on;
+        reh_off_ = rec_off;
+        reh_len_ = rec_len;
+        reh_orig_pos_ = orig_pos;
+    }
+    void sgf_rehydrate_begin(cudaStream_t s) override {
+        if (!sgf_on_ || !m_) return;
+        const size_t sb = use_gdn_bf16_ ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
+        const size_t hb = gdn_hist_bytes(gs_);
+        size_t need = 0;
+        for (int il = 0; il < nl_; ++il) if (!m_->cfg.is_full[il]) need += sb + hb;
+        if (reh_gdn_host_.size() < need) reh_gdn_host_.resize(need);
+        reh_saved_pos_ = pos_;
+        size_t off = 0;
+        for (int il = 0; il < nl_; ++il) {
+            if (!m_->cfg.is_full[il]) {
+                const void* sp = use_gdn_bf16_ ? static_cast<const void*>(gdn_[il].st.S_bf16) : static_cast<const void*>(gdn_[il].st.S);
+                cudaMemcpyAsync(reh_gdn_host_.data() + off, sp, sb, cudaMemcpyDeviceToHost, s);
+                off += sb;
+                cudaMemcpyAsync(reh_gdn_host_.data() + off, gdn_[il].st.hist, hb, cudaMemcpyDeviceToHost, s);
+                off += hb;
+                gdn_state_reset(gs_, gdn_[il].st, s);
+                gdn_[il].pending = false;
+                gdn_[il].vb.n = 0;
+            } else if (attn_state_present(attn_[il].st)) {
+                attn_state_reset(as_, attn_[il].st, s);
+                attn_[il].pending = false;
+                attn_[il].vb.n = 0;
+            }
+            pos_[il] = 0;
+        }
+        cudaStreamSynchronize(s);
+    }
+    void sgf_rehydrate_end(cudaStream_t s) override {
+        if (!sgf_on_ || !m_) return;
+        const size_t sb = use_gdn_bf16_ ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
+        const size_t hb = gdn_hist_bytes(gs_);
+        size_t off = 0;
+        for (int il = 0; il < nl_; ++il) {
+            if (!m_->cfg.is_full[il]) {
+                void* dp = use_gdn_bf16_ ? static_cast<void*>(gdn_[il].st.S_bf16) : static_cast<void*>(gdn_[il].st.S);
+                cudaMemcpyAsync(dp, reh_gdn_host_.data() + off, sb, cudaMemcpyHostToDevice, s);
+                off += sb;
+                cudaMemcpyAsync(gdn_[il].st.hist, reh_gdn_host_.data() + off, hb, cudaMemcpyHostToDevice, s);
+                off += hb;
+                gdn_[il].pending = false;
+                gdn_[il].vb.n = 0;
+            }
+        }
+        pos_ = reh_saved_pos_;
+        cudaStreamSynchronize(s);
+    }
     bool ensure_ctx(int cells, std::string& err) override {
         if (radix_arena_.active()) {
             if (!radix_arena_.ensure_slot_cells(slot_, cells, own_, err)) return false;
@@ -1251,6 +1409,15 @@ private:
     size_t arena_bytes_ = 0;
     float *pj_qkv_ = nullptr, *pj_z_ = nullptr, *pj_a_ = nullptr, *pj_b_ = nullptr, *pj_y_ = nullptr, *pj_q_ = nullptr, *pj_k_ = nullptr, *pj_v_ = nullptr, *pj_ix_ = nullptr,
           *pj_o_ = nullptr, *pj_r_ = nullptr;
+    bool sgf_on_ = false;
+    SgfConfig sgf_cfg_;
+    std::vector<SgfLayerState> sgf_;
+    const uint8_t* sgf_sink_flags_ = nullptr;
+    bool reh_active_ = false;
+    int reh_off_ = 0, reh_len_ = 0;
+    float reh_orig_pos_ = 0.0f;
+    std::vector<uint8_t> reh_gdn_host_;
+    std::vector<int> reh_saved_pos_;
 };
 
 }  // namespace

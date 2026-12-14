@@ -127,6 +127,7 @@ struct Opts {
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
     std::string usage_profile = "auto"; // --usage-profile PATH|auto|off: the per-user profile of the experts the runs really used (auto: STRATA_HOME/q4lite-usage/<model file>.bin)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
+    SgfConfig sgf;
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
@@ -257,6 +258,36 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
+        else if (a == "--sgf") o.sgf.enabled = true;
+        else if (a == "--sgf-anchor") { o.sgf.enabled = true; o.sgf.anchor_cap = std::atoi(next()); }
+        else if (a == "--sgf-gist") { o.sgf.enabled = true; o.sgf.gist_cap = std::atoi(next()); }
+        else if (a == "--sgf-recall") { o.sgf.enabled = true; o.sgf.recall_cap = std::atoi(next()); }
+        else if (a == "--sgf-bridge") { o.sgf.enabled = true; o.sgf.bridge_cap = std::atoi(next()); }
+        else if (a == "--sgf-win") { o.sgf.enabled = true; o.sgf.window_cap = std::atoi(next()); }
+        else if (a == "--sgf-frame") { o.sgf.enabled = true; o.sgf.frame_span = std::atoi(next()); }
+        else if (a == "--sgf-alpha") { o.sgf.enabled = true; o.sgf.mass_alpha = static_cast<float>(std::atof(next())); }
+        else if (a == "--stream-equal") {
+            o.sgf.enabled = true;
+            o.sgf.anchor_cap = 64;
+            o.sgf.gist_cap = 0;
+            o.sgf.recall_cap = 0;
+            o.sgf.bridge_cap = 0;
+            o.sgf.window_cap = 1472;
+            o.sgf.frame_span = 1472;
+        }
+        else if (a == "--stream-window") {
+            const std::string sw = next();
+            int aw = 64, ww = 1472;
+            if (std::sscanf(sw.c_str(), "%d,%d", &aw, &ww) >= 1) {
+                o.sgf.enabled = true;
+                o.sgf.anchor_cap = std::max(0, aw);
+                o.sgf.gist_cap = 0;
+                o.sgf.recall_cap = 0;
+                o.sgf.bridge_cap = 0;
+                o.sgf.window_cap = std::max(1, ww);
+                o.sgf.frame_span = o.sgf.window_cap;
+            }
+        }
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
             if (ar > 0) { w += " "; w += next(); }
@@ -463,6 +494,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "q4lite: --loop: the DFlash2 drafter is off while the Loop runs\n");
         want_df2 = false;
     }
+    if (o.sgf.enabled) {
+        if (want_df2) { std::fprintf(stderr, "q4lite: --sgf: the DFlash2 drafter is off while SGF runs\n"); want_df2 = false; }
+        if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --sgf: the MTP drafter is off while SGF runs\n"); o.mtp.clear(); }
+    }
     if (want_df2 && o.parallel > 1) {
         std::fprintf(stderr, "strata-q4-lite: DFlash2 does not run with --parallel %d yet; falling back to %s\n",
                      o.parallel, !o.mtp.empty() ? "MTP" : "batched decode");
@@ -574,6 +609,7 @@ int main(int argc, char** argv) {
     cudaSetDevice(o.device);
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
+    if (o.sgf.enabled && o.elastic < 0) o.elastic = 0;
     const int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
     void* ballast = nullptr;   // --vram-cap-mib: the card looks like N MiB (everything below sees the real free memory)
     if (o.vram_cap_mib > 0 && free0 > (static_cast<uint64_t>(o.vram_cap_mib) << 20)) {
@@ -618,11 +654,14 @@ int main(int argc, char** argv) {
     eo.device = o.device;
     eo.capture = o.capture;
     eo.warm_df2_windows = want_df2;
+    eo.sgf = o.sgf;
+    if (o.sgf.enabled) eo.max_ctx = (o.sgf.recall_cap > 0) ? 512 : 64;
     if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
     else if (!o.jobs.empty() && !o.capture && bw::enabled(o.device)) eo.logits_rows = std::min(o.max_tokens, 256);   // teacher-forced jobs use <= 160 rows; cap logits buffer so 2048/4096 chunks don't waste 2-4 GiB VRAM
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
     int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
     if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
+    if (o.sgf.enabled && slots_asked > 1) { std::fprintf(stderr, "q4lite: --parallel %d: --sgf runs with one slot\n", slots_asked); slots_asked = 1; }
     eo.slots = slots_asked;
     if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
     if (bw::wide_win_on(o.device) && total0 < (28ull << 30)) {
