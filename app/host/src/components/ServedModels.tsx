@@ -7,7 +7,7 @@ import { forgetServedModel, go, loadVariant, selectRemoteModel, setSettingsSecti
 import { pickerNativeName } from '../lib/model-picker';
 
 type Entry = {
-  source: 'gguf' | 'native'; id: string; label: string; at: string;
+  source: 'gguf' | 'native'; id: string; apiModelId?: string; label: string; at: string;
   running: boolean; available: boolean; instance?: string; loadedAt?: string;
 };
 
@@ -22,12 +22,12 @@ export function ServedModels() {
     native?.instances.some(i => ['loading','unloading'].includes(i.status));
   const rows: Entry[] = [];
   for (const i of native?.instances ?? []) if (!i.external && i.status === 'ready') {
-    rows.push({source:'native', id:i.model, label:i.label, at:i.loadedAt, running:true, available:true, instance:i.id, loadedAt:i.loadedAt});
+    rows.push({source:'native', id:i.model, apiModelId:i.apiModelId || i.model, label:i.label, at:i.loadedAt, running:true, available:true, instance:i.id, loadedAt:i.loadedAt});
   }
   for (const item of native?.served ?? []) {
     if (rows.some(row => row.id === item.id)) continue;
     const installed = native?.installed?.models.find(m => m.model === item.id);
-    rows.push({source:'native',id:item.id,at:item.servedAt,label:installed ? pickerNativeName(installed) : item.id,
+    rows.push({source:'native',id:item.id,apiModelId:item.id,at:item.servedAt,label:installed ? pickerNativeName(installed) : item.id,
       running:false,available:!!installed?.ready && !installed.retired});
   }
   for (const item of library?.served ?? []) {
@@ -65,7 +65,7 @@ export function ServedModels() {
       {!rows.length ? <p className="small muted">{tr('Load a model successfully to add it here.')}</p> : null}
       <div className="served-list">
       {rows.map(row => <div className="served-row" key={row.source + ':' + (row.instance ?? row.id)}>
-        <span className="served-row__label" title={row.label}>{row.label}<small>{row.source === 'native' ? 'Strata' : 'GGUF'} · {tr(row.running ? 'Running' : row.available ? 'Stopped' : 'Unavailable')}</small></span>
+        <span className="served-row__label" title={row.apiModelId && row.apiModelId !== row.label ? `${row.label} (API: ${row.apiModelId})` : row.label}>{row.label}<small>{row.source === 'native' ? 'Strata' : 'GGUF'}{row.apiModelId && row.apiModelId !== row.label ? ` · API: ${row.apiModelId}` : ''} · {tr(row.running ? 'Running' : row.available ? 'Stopped' : 'Unavailable')}</small></span>
         <button type="button" className="serve-switch" role="switch" aria-checked={row.running}
           aria-label={tr('Serve {0}',[row.label])} title={tr(row.running ? 'Release RAM and VRAM' : 'Serve again')}
           disabled={busy || !row.available} onClick={() => {

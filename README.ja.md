@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.1
+﻿# Hakua / Strata 0.12.1a
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,7 +8,18 @@
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.1) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.1a) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+
+## 0.12.1a の変更点
+
+- **モデルピッカー・カタログのみ公式 `0.2.31` へ限定追従（`942ad06b4`）**
+  - `ChatModelPicker.tsx` / `model-picker.ts` / `native-catalog.ts` / `qwen4-sources.json` の 4 ファイルのみ上流 `0.2.31`（SC117 abliterated GSQ-RCO・Unsloth UD-Q4_K_M・ModelScope + Hugging Face ソース）へ整合。
+  - CUDA カーネル・光円錐/QSA/HC/GDN ガード・疑似 P2P/SI・`sm_86` 互換層・`Sidebar.tsx`・`store.ts`・`native-control.mjs`・`terminal/serve/server.py` など、その他の Hakua 独自機能は一切変更せず 100% 維持。
+- **Huihui Qwen4-35B-A3B Abliterated JP (`UD-IQ4_NL`) + BF16 n-gram (PLE) 2-GPU 実機サーブ検証済み**
+  - RTX 5060 Ti 16GB (layers `0–25`) + RTX 3080 10GB (layers `26–39`) にて Dantzig 分数ナップサック層分割（`9,603` エキスパート常駐・94% VRAM）、`160,003,584` 行 BF16 n-gram PLE (`--ple-io direct`)、コンテキスト `131,072`、NaN なしの日本語生成を確認。
+- **モデル名と API 名の整合 & VRAM 解放パネル明示（`native-control.mjs`, `ServedModels.tsx`）**
+  - ロード時に表示名 (`resolvedLabel`) も API エイリアスとして自動登録し、表示名・スラッグ (`apiModelId`) のどちらでも API 呼び出し可能にすると同時に、RAM/VRAM 解放トグル横に `API: <id>` を明示しました。
+- **検証結果**: `ruff check` PASS、`tsc --noEmit` 警告 0、`vite build` (605 modules) PASS、Playwright E2E (`E2E_PASS`)、`verify_hakua_assets.py` PASS、`tools/test_hakua_assets.py` 11/11 PASS。
 
 ## 0.12.0 の変更点
 

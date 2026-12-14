@@ -1,12 +1,26 @@
-﻿# Hakua / Strata 0.12.1
+﻿# Hakua / Strata 0.12.1a
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.1) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.1a) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Hakua 0.12.0** merges upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) `main` (**0.2.31 / Control 0.1.80**) — bringing parallel ranged downloads for Engine & Control packages, SC117 abliterated GSQ-RCO & Unsloth UD-Q4_K_M builds, ModelScope + Hugging Face download sources, and MTP/vision/security fixes — while preserving every Hakua feature: Windows-native **Pseudo-P2P/SI** (`267.45 tok/s` on 2-GPU Qwen4-35B-A3B), Ampere `sm_86` Blackwell compatibility, HC/Light-Cone/GDN anti-divergence guards, serve-model routing & `display_name` label fixes (also submitted upstream in [Niko1221/Strata#9765](https://github.com/Niko1221/Strata/pull/9765)), Playwright E2E regression, and verified **Qwen4-35B-A3B BF16 n-gram PLE** (`40.96 GB`) + [win-dual-gpu-orchestrator v0.2.0](https://github.com/zapabob/win-dual-gpu-orchestrator).
+**Hakua 0.12.1a** preserves **100% of Hakua's custom kernel, UI, and terminal features** — Windows-native **Pseudo-P2P/SI** (`267.45 tok/s` on 2-GPU Qwen4-35B-A3B), Ampere `sm_86` Blackwell compatibility, HC 4-stream residual soft-clamp, Light-Cone v2.3 fail-open auto-reset, strict FP32 GDN recurrence, `BtwReplies` / `ServedModels` / `WebSearch` / `ImageSelection` / `RefusalProjection`, and serve-model routing & `display_name` label fixes (also submitted upstream in [Niko1221/Strata#9765](https://github.com/Niko1221/Strata/pull/9765)) — while selectively aligning **only the model picker & native catalog** (`ChatModelPicker.tsx`, `model-picker.ts`, `native-catalog.ts`, `qwen4-sources.json`) with upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) `0.2.31` and verifying live 2-GPU serving of **Huihui Qwen4-35B-A3B Abliterated JP (`UD-IQ4_NL`) + BF16 n-gram PLE (`40.96 GB`)**.
+
+## What changed in 0.12.1a
+
+- **Selective upstream `0.2.31` alignment for model picker & native catalog only (`942ad06b4`).**
+  - Updated `app/host/src/components/ChatModelPicker.tsx`, `app/host/src/lib/model-picker.ts`, `app/host/src/lib/native-catalog.ts`, and `terminal/data/qwen4-sources.json` to upstream `0.2.31` (SC117 abliterated GSQ-RCO, Unsloth UD-Q4_K_M, ModelScope + Hugging Face download sources).
+  - Zero edits to Hakua CUDA kernels, Light-Cone/QSA/HC/GDN guards, Pseudo-P2P/SI, `sm_86` compat, `Sidebar.tsx`, `store.ts`, `native-control.mjs`, or `terminal/serve/server.py`.
+- **Full Hakua kernel & UI restoration (`0.12.1`, `747a88b9a`).**
+  - Restored every Hakua custom kernel and UI module with verified parity (`ENGINE_DIFF_VS_V01123=[]`, `LIGHTCONE_DIFF=[]`, `hp_divergence_guard_test: ALL PASS`, `win_pseudo_p2p_si_test` 4/4 PASS, `sm86_blackwell_compat_test` 4/4 PASS).
+- **Verified 2-GPU Huihui Qwen4-35B-A3B Abliterated JP (`UD-IQ4_NL`) + BF16 n-gram PLE serving.**
+  - Confirmed live 2-GPU serving (`RTX 5060 Ti 16GB` layers `0–25` + `RTX 3080 10GB` layers `26–39`, Dantzig fractional-knapsack `mgpu::placement`, `9,603` resident experts / 94% VRAM, `160,003,584`-row BF16 n-gram PLE via `--ple-io direct`, `131,072` context, finite Japanese generation with zero NaN).
+- **Model name & API model ID alignment (`app/host/server/native-control.mjs`, `app/host/src/components/ServedModels.tsx`).**
+  - Registers the resolved display label as an API alias alongside `apiModelId` so OpenAI/Anthropic clients can address loaded models by either display name or slug, and displays the exact `API: <id>` alongside the RAM/VRAM release toggle.
+- **Verification.**
+  - `ruff check` (`All checks passed!`), `pnpm run typecheck` (0 errors), `pnpm run build` (605 modules), Playwright E2E (`E2E_PASS`), `verify_hakua_assets.py` (PASS), and `tools/test_hakua_assets.py` (11/11 PASS).
 
 ## What changed in 0.12.0
 
