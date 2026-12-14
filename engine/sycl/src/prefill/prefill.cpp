@@ -22,6 +22,11 @@
 #include "strata/core/mtp.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/q4s_expert_sycl.hpp"
+#endif
 
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -930,6 +935,21 @@ struct Prefill::Impl {
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
+#if defined(STRATA_HAVE_Q4S)
+    // Q4S (.strata) prompt scratch & per-layer disjoint batch descriptor buffers
+    float* q4s_xr = nullptr;                  // [T, N] FWHT-128 rotated float input
+    float* q4s_act = nullptr;                 // [T * K, kFF] SwiGLU/S_xd + FWHT-128 scratch
+    const uint8_t** q4s_ptr_dev = nullptr;    // [n_expert]
+    int32_t* q4s_start_dev = nullptr;         // [2 * n_expert + 1]
+    int32_t* q4s_tok_dev = nullptr;           // [T * K]
+    int32_t* q4s_dst_dev = nullptr;           // [T * K]
+    std::vector<const uint8_t*> q4s_h_ptrs;
+    std::vector<int32_t> q4s_h_starts;
+    std::vector<int32_t> q4s_h_toks;
+    std::vector<int32_t> q4s_h_dsts;
+    std::vector<float> q4s_cpu_xr;
+    std::vector<float> q4s_cpu_out;
+#endif
     uint16_t* dq_gu[strata::prefill::xmx::kMaxGroup] = {};
     uint16_t* dq_d[strata::prefill::xmx::kMaxGroup] = {};
     uint8_t* stage_dev[RING_MAX] = {};
@@ -1451,19 +1471,50 @@ BmgWorkspaceReuse bmg_workspace_reuse(bool window_device, size_t rows, int64_t e
     return {true, true, gdn_fits, qsa_fits};
 }
 
+#if defined(STRATA_HAVE_Q4S)
+bool is_q4s_layout() {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (lay.sk) return true;
+    for (const auto& f : lay.fmt)
+        if (f.gu_type == strata::core::kNativeTypeQ4s) return true;
+    return false;
+}
+
 uint64_t moe_set_bytes(bool window_device, size_t T, int64_t n_expert, bool fused, const BmgWorkspaceReuse& reuse) {
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused);
+    const bool q4s = is_q4s_layout();
+    const bool q4s_only = strata::kernels::cpu::expert_layout().sk;
+#else
+uint64_t moe_set_bytes(bool window_device, size_t T, int64_t n_expert, bool fused, const BmgWorkspaceReuse& reuse) {
+    const MmqPlan& mp = mmq_plan();
+    const MoeBufs mb = moe_bufs(T, n_expert, fused);
+#endif
     Alloc a; a.count_only = true; bool ok = true;
     if (!reuse.shared_expert) a.take<float>(T * n_expert, ok);
     a.take<float>(T * K, ok);
     a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
+#if defined(STRATA_HAVE_Q4S)
+    if (!q4s_only && mp.fallback && !share_routed_input(window_device, T, n_expert, fused)) a.take<uint16_t>(T * K * N, ok);
+    if (!share_gate_workspace(window_device, T, n_expert, fused)) a.take<float>(mb.gu, ok);
+    if (!q4s_only && mp.fallback && !reuse.expert_hidden) a.take<uint16_t>(T * K * kFF, ok);
+    a.take<float>(T * K * N, ok);
+    if (q4s) {
+        a.take<float>(T * N, ok);
+        a.take<float>(T * K * kFF, ok);
+        a.take<const uint8_t*>((size_t) n_expert, ok);
+        a.take<int32_t>((size_t) (2 * n_expert + 1), ok);
+        a.take<int32_t>(T * K, ok);
+        a.take<int32_t>(T * K, ok);
+    }
+#else
     if (mp.fallback && !share_routed_input(window_device, T, n_expert, fused)) a.take<uint16_t>(T * K * N, ok);
     if (!share_gate_workspace(window_device, T, n_expert, fused)) a.take<float>(mb.gu, ok);
     if (mp.fallback && !reuse.expert_hidden) a.take<uint16_t>(T * K * kFF, ok);
     a.take<float>(T * K * N, ok);
+#endif
     if (!reuse.shared_expert) {
         a.take<float>(T * kFF, ok);
         a.take<float>(T * kFF, ok);
@@ -1745,6 +1796,12 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
     if (tla_prompt_attn(ss.qsa_states[ss.qsa_primary()], core::qsa_shapes(g), m.cap))
         strata::kernels::qsa_tla_prebuild(stream);
 #endif
+#if defined(STRATA_HAVE_Q4S)
+    if (is_q4s_layout() && !strata::kernels::q4s_init(*m.cs)) {
+        err = "prefill: q4s_init failed";
+        return false;
+    }
+#endif
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -1855,11 +1912,32 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
         const MmqPlan& mp = mmq_plan();
+#if defined(STRATA_HAVE_Q4S)
+        const bool q4s = is_q4s_layout();
+        const bool q4s_only = strata::kernels::cpu::expert_layout().sk;
+        const bool compact_input = share_routed_input(layout_ok, T, m.g->n_expert, fz);
+        m.Xs = (!q4s_only && mp.fallback && !compact_input) ? c.take<uint16_t>(T * K * N, ok) : nullptr;
+        m.GU = share_gate_workspace(layout_ok, T, m.g->n_expert, fz) ? nullptr : c.take<float>(mb.gu, ok);
+        m.Hh = (reuse.expert_hidden) ? m.mixed_bf : ((!q4s_only && mp.fallback) ? c.take<uint16_t>(T * K * kFF, ok) : nullptr);
+        m.Dm = c.take<float>(T * K * N, ok);
+        if (q4s) {
+            m.q4s_xr = c.take<float>(T * N, ok);
+            m.q4s_act = c.take<float>(T * K * kFF, ok);
+            m.q4s_ptr_dev = c.take<const uint8_t*>((size_t) m.g->n_expert, ok);
+            m.q4s_start_dev = c.take<int32_t>((size_t) (2 * m.g->n_expert + 1), ok);
+            m.q4s_tok_dev = c.take<int32_t>(T * K, ok);
+            m.q4s_dst_dev = c.take<int32_t>(T * K, ok);
+        } else {
+            m.q4s_xr = nullptr; m.q4s_act = nullptr; m.q4s_ptr_dev = nullptr;
+            m.q4s_start_dev = nullptr; m.q4s_tok_dev = nullptr; m.q4s_dst_dev = nullptr;
+        }
+#else
         const bool compact_input = share_routed_input(layout_ok, T, m.g->n_expert, fz);
         m.Xs = mp.fallback && !compact_input ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = share_gate_workspace(layout_ok, T, m.g->n_expert, fz) ? nullptr : c.take<float>(mb.gu, ok);
         m.Hh = (reuse.expert_hidden) ? m.mixed_bf : (mp.fallback ? c.take<uint16_t>(T * K * kFF, ok) : nullptr);
         m.Dm = c.take<float>(T * K * N, ok);
+#endif
         if (compact_input) m.Xs = reinterpret_cast<uint16_t*>(m.Dm);
         if (reuse.shared_expert) {
             // The shared projection completes before gather writes any routed input or down result.
@@ -2602,6 +2680,9 @@ catch (sycl::exception const &exc) {
 }
 
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
+#if defined(STRATA_HAVE_Q4S)
+void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
+#endif
 void set_nonresident_share(double share) { g_nonres_share = share; }   // SYCL port (see ring_slots)
 void Prefill::set_ring_override(int slots) { g_ring_override = slots > 0 ? slots : 0; }
 void Prefill::set_ring_budget(int slots, int64_t small_max) {
@@ -3294,7 +3375,11 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 P.s_cp->memcpy(
                     P.pstage[sl], en.blob,
                     (size_t)strata::kernels::cpu::expert_layout().blob_bytes(
+#if defined(STRATA_HAVE_Q4S)
+                        en.l, en.e));
+#else
                         en.l));
+#endif
                 dpct::sync_barrier(P.pcopied[sl], P.s_cp);
                 P.plive[sl] = 1;
                 ++P.p_issued;
@@ -3347,10 +3432,17 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     const uint8_t* b = nullptr;
                     if (gsrc != nullptr) {   // read by the stager's thread when its turn comes (see Stager::Job)
                         job = (int) js.size();
+#if defined(STRATA_HAVE_Q4S)
+                        js.push_back({nullptr, (size_t) lay0.blob_bytes(l, e), nullptr, (int32_t) l, e, gsrc});
+                    } else if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
+                        job = (int) js.size();
+                        js.push_back({nullptr, (size_t) lay0.blob_bytes(l, e), m.src, (int32_t) l, e});
+#else
                         js.push_back({nullptr, (size_t) lay0.blob_bytes(l), nullptr, (int32_t) l, e, gsrc});
                     } else if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
                         job = (int) js.size();
                         js.push_back({nullptr, (size_t) lay0.blob_bytes(l), m.src, (int32_t) l, e});
+#endif
                     } else {
                         b = m.src->blob(l, e);
                         if (!b) { err = "prefill: expert source has no blob"; return false; }
@@ -3365,7 +3457,11 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         }
                         if (!dma_direct(m.src, l, e, b)) {
                             job = (int) js.size();
+#if defined(STRATA_HAVE_Q4S)
+                            js.push_back({b, (size_t) lay0.blob_bytes(l, e)});
+#else
                             js.push_back({b, (size_t) lay0.blob_bytes(l)});
+#endif
                         }
                     }
                     seq.push_back({(int32_t) l, e, b, job});
@@ -3385,7 +3481,11 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 const StreamEntry& en = seq[issued];
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
+#if defined(STRATA_HAVE_Q4S)
+                const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
+#else
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+#endif
                 if (strata::direct_l0_copy_active()) {
                     if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
                     const uint8_t* src_ptr = en.job < 0 ? en.blob : m.stager->wait(en.job);
@@ -3447,7 +3547,11 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
                     const auto th = Clock::now();
+#if defined(STRATA_HAVE_Q4S)
+                    const size_t bytes = (size_t) lay0.blob_bytes(en.l, en.e);
+#else
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+#endif
                     if (strata::direct_l0_copy_active()) {
                         if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
                         const uint8_t* src_ptr = en.job < 0 ? en.blob : m.stager->wait(en.job);
@@ -4423,6 +4527,273 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                          (size_t)T * K * 4);
                         }
                         n_order = order.size();
+#if defined(STRATA_HAVE_Q4S)
+                        const bool is_q4s = lay.native && (size_t) l < lay.fmt.size() &&
+                                            lay.fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
+                        if (is_q4s) {
+                            // Q4S (.strata Section 4) prompt branch: FWHT-128 once per layer + grouped resident &
+                            // Stager-streamed batches via q4s_prefill_grouped (Xe2 XMX / 0-ULP SG32) + STRATA_PREFILL_CPU_SHARE.
+                            pt.mark(kPfGather, cs);
+                            strata::kernels::q4s_fwht128(m.mixed, m.q4s_xr, (int) T, (int) N, m.cs);
+
+                            std::vector<int32_t> res_exps, nonres_exps;
+                            res_exps.reserve(order.size());
+                            nonres_exps.reserve(order.size());
+                            for (int32_t e : order) {
+                                if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0)
+                                    res_exps.push_back(e);
+                                else
+                                    nonres_exps.push_back(e);
+                            }
+
+                            // STRATA_PREFILL_CPU_SHARE: offload a share of low-token non-resident experts to ExpertPool
+                            std::vector<int32_t> cpu_exps;
+                            std::vector<char> on_cpu((size_t) m.g->n_expert, 0);
+                            if (cpu_pool_ != nullptr && !stream_all && !nonres_exps.empty() && m.src != nullptr) {
+                                double share = 0.0;
+                                if (const char* ev = std::getenv("STRATA_PREFILL_CPU_SHARE"); ev != nullptr && ev[0] != '\0') {
+                                    if (std::strcmp(ev, "auto") == 0) share = 0.25;
+                                    else share = std::clamp(std::atof(ev), 0.0, 1.0);
+                                }
+                                if (share > 0.0) {
+                                    std::vector<int32_t> elig;
+                                    for (int32_t e : nonres_exps)
+                                        if (m.cnt[(size_t) e] <= strata::kernels::cpu::MAXT) elig.push_back(e);
+                                    std::sort(elig.begin(), elig.end(), [&](int32_t a, int32_t b) {
+                                        return m.cnt[(size_t) a] < m.cnt[(size_t) b];
+                                    });
+                                    const size_t want_cpu = std::min(elig.size(), (size_t) std::ceil((double) nonres_exps.size() * share));
+                                    for (size_t ci = 0; ci < want_cpu; ++ci) {
+                                        cpu_exps.push_back(elig[ci]);
+                                        on_cpu[(size_t) elig[ci]] = 1;
+                                    }
+                                    if (!cpu_exps.empty()) {
+                                        std::vector<int32_t> gpu_nonres;
+                                        gpu_nonres.reserve(nonres_exps.size() - cpu_exps.size());
+                                        for (int32_t e : nonres_exps)
+                                            if (!on_cpu[(size_t) e]) gpu_nonres.push_back(e);
+                                        nonres_exps.swap(gpu_nonres);
+                                    }
+                                }
+                            }
+
+                            // Prepare disjoint per-layer host descriptor arrays (alive until next layer's m.cs->wait())
+                            m.q4s_h_ptrs.clear();
+                            m.q4s_h_starts.clear();
+                            m.q4s_h_toks.clear();
+                            m.q4s_h_dsts.clear();
+                            m.q4s_h_ptrs.reserve((size_t) m.g->n_expert);
+                            m.q4s_h_starts.reserve((size_t) (2 * m.g->n_expert + 1));
+                            m.q4s_h_toks.reserve((size_t) (T * K));
+                            m.q4s_h_dsts.reserve((size_t) (T * K));
+
+                            auto launch_q4s_batch = [&](const std::vector<int32_t>& exps,
+                                                        const std::vector<const uint8_t*>& ptrs) {
+                                if (exps.empty()) return;
+                                const size_t p0 = m.q4s_h_ptrs.size();
+                                const size_t s0 = m.q4s_h_starts.size();
+                                const size_t e0 = m.q4s_h_toks.size();
+                                int32_t ent_rel = 0;
+                                int max_rows = 0;
+                                for (size_t gi = 0; gi < exps.size(); ++gi) {
+                                    const int32_t e = exps[gi];
+                                    const int32_t o = m.off[(size_t) e], c = m.cnt[(size_t) e];
+                                    m.q4s_h_ptrs.push_back(ptrs[gi]);
+                                    m.q4s_h_starts.push_back(ent_rel);
+                                    for (int32_t r = 0; r < c; ++r) {
+                                        m.q4s_h_toks.push_back(src_h[(size_t) (o + r)]);
+                                        m.q4s_h_dsts.push_back(o + r);
+                                    }
+                                    ent_rel += c;
+                                    if (c > max_rows) max_rows = c;
+                                }
+                                m.q4s_h_starts.push_back(ent_rel);
+                                const size_t ng = exps.size();
+                                const size_t ne = (size_t) ent_rel;
+                                m.cs->memcpy(m.q4s_ptr_dev + p0, m.q4s_h_ptrs.data() + p0, ng * sizeof(const uint8_t*));
+                                m.cs->memcpy(m.q4s_start_dev + s0, m.q4s_h_starts.data() + s0, (ng + 1) * sizeof(int32_t));
+                                m.cs->memcpy(m.q4s_tok_dev + e0, m.q4s_h_toks.data() + e0, ne * sizeof(int32_t));
+                                m.cs->memcpy(m.q4s_dst_dev + e0, m.q4s_h_dsts.data() + e0, ne * sizeof(int32_t));
+                                pt.mark(kPfGemmGU, cs);
+                                strata::kernels::q4s_prefill_grouped(
+                                    m.q4s_ptr_dev + p0, m.q4s_start_dev + s0,
+                                    m.q4s_tok_dev + e0, m.q4s_dst_dev + e0,
+                                    (int) ng, (int) ne, max_rows,
+                                    m.q4s_xr, m.GU, m.q4s_act, m.Dm, N, kFF, m.cs);
+                            };
+
+                            // Launch CPU share concurrently after copying FWHT-rotated activations to host
+                            std::thread cpu_thr;
+                            bool cpu_err = false;
+                            if (!cpu_exps.empty()) {
+                                m.q4s_cpu_xr.resize((size_t) T * (size_t) N);
+                                m.cs->memcpy(m.q4s_cpu_xr.data(), m.q4s_xr, (size_t) T * (size_t) N * sizeof(float)).wait();
+                                int64_t cpu_rows = 0;
+                                for (int32_t e : cpu_exps) cpu_rows += m.cnt[(size_t) e];
+                                m.q4s_cpu_out.resize((size_t) cpu_rows * (size_t) N);
+                                cpu_thr = std::thread([&, l_cur = l] {
+                                    using namespace strata::kernels::cpu;
+                                    std::vector<ExpertJobMulti> jobs;
+                                    jobs.reserve(cpu_exps.size());
+                                    int64_t row_at = 0;
+                                    for (int32_t e : cpu_exps) {
+                                        const int32_t o = m.off[(size_t) e], c = m.cnt[(size_t) e];
+                                        ExpertJobMulti jb{};
+                                        const auto* qh = m.src->q4s_header(l_cur, e);
+                                        const uint8_t* qb = m.src->q4s_body(l_cur, e);
+                                        if (qh != nullptr && qb != nullptr) {
+                                            jb.q4s = qh;
+                                            jb.blob = qb;
+                                        } else {
+                                            jb.q4s = nullptr;
+                                            jb.blob = m.src->blob(l_cur, e);
+                                        }
+                                        if (jb.blob == nullptr) { cpu_err = true; return; }
+                                        jb.nt = c;
+                                        for (int32_t r = 0; r < c; ++r) {
+                                            jb.nact[r] = m.q4s_cpu_xr.data() + (size_t) src_h[(size_t) (o + r)] * (size_t) N;
+                                            jb.out[r] = m.q4s_cpu_out.data() + (size_t) (row_at + r) * (size_t) N;
+                                        }
+                                        row_at += c;
+                                        jobs.push_back(jb);
+                                    }
+                                    const size_t max_b = (size_t) ExpertPool::kMaxSplitMulti;
+                                    for (size_t b0 = 0; b0 < jobs.size(); b0 += max_b) {
+                                        const int nb = (int) std::min(max_b, jobs.size() - b0);
+                                        cpu_pool_->run_split_multi_native(lay.fmt[(size_t) l_cur], jobs.data() + b0, nb);
+                                    }
+                                });
+                            }
+
+                            // 1) All resident VRAM experts in one grouped launch
+                            if (!res_exps.empty()) {
+                                std::vector<const uint8_t*> rptrs;
+                                rptrs.reserve(res_exps.size());
+                                for (int32_t e : res_exps) {
+                                    rptrs.push_back(m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]));
+                                }
+                                stats_.experts_resident += (int64_t) res_exps.size();
+                                launch_q4s_batch(res_exps, rptrs);
+                            }
+
+                            // 2) Streamed non-resident experts
+                            if (!stream_all) {
+                                if (!nonres_exps.empty()) {
+                                    std::vector<Stager::Job> js;
+                                    js.reserve(nonres_exps.size());
+                                    for (int32_t e : nonres_exps) {
+                                        if (m.src->transient(l, e)) {
+                                            js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), m.src, (int32_t) l, e});
+                                        } else {
+                                            const uint8_t* b = m.src->blob(l, e);
+                                            if (!b) { if (cpu_thr.joinable()) cpu_thr.join(); err = "prefill: Q4S source has no blob"; return false; }
+                                            js.push_back({b, (size_t) lay.blob_bytes(l, e)});
+                                        }
+                                    }
+                                    m.stager->start(std::move(js));
+                                    StagerDone q4s_sd{m.stager.get()};
+                                    const size_t batch_cap = (size_t) std::max(1, stage_slots() / 2);
+                                    int stage_next = 0;
+                                    const bool l0_direct = strata::direct_l0_copy_active();
+                                    for (size_t b0 = 0; b0 < nonres_exps.size(); b0 += batch_cap) {
+                                        const size_t b1 = std::min(nonres_exps.size(), b0 + batch_cap);
+                                        std::vector<int32_t> bexps;
+                                        std::vector<const uint8_t*> bptrs;
+                                        std::vector<int> bslots;
+                                        bexps.reserve(b1 - b0);
+                                        bptrs.reserve(b1 - b0);
+                                        bslots.reserve(b1 - b0);
+                                        for (size_t bi = b0; bi < b1; ++bi) {
+                                            const int32_t e = nonres_exps[bi];
+                                            const int sl = stage_next;
+                                            stage_next = (stage_next + 1) % stage_slots();
+                                            const auto th = Clock::now();
+                                            const uint8_t* hb = m.stager->wait((int) bi);
+                                            const size_t bytes = (size_t) lay.blob_bytes(l, e);
+                                            if (l0_direct) {
+                                                if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
+                                                direct_l0_copy_or_queue(m.copy, m.stage_dev[sl], hb, bytes);
+                                                m.stager->completed_direct((int) bi);
+                                            } else {
+                                                if (m.stage_live[sl]) m.copy->ext_oneapi_submit_barrier({*m.used[m.used_of[sl]]});
+                                                m.copy->memcpy(m.stage_dev[sl], hb, bytes);
+                                                m.stager->issued_one((int) bi, m.copy);
+                                                dpct::sync_barrier(m.copied[sl], m.copy);
+                                            }
+                                            m.stage_live[sl] = true;
+                                            stats_.ms_experts_host += ms_since(th);
+                                            ++stats_.experts_streamed;
+                                            bexps.push_back(e);
+                                            bptrs.push_back(m.stage_dev[sl]);
+                                            bslots.push_back(sl);
+                                        }
+                                        if (!l0_direct && !bslots.empty()) {
+                                            pt.mark(kPfWaitCopy, cs);
+                                            m.cs->ext_oneapi_submit_barrier({*m.copied[bslots.back()]});
+                                        }
+                                        launch_q4s_batch(bexps, bptrs);
+                                        if (!bslots.empty()) {
+                                            const int last_sl = bslots.back();
+                                            dpct::sync_barrier(m.used[last_sl], m.cs);
+                                            for (int sl : bslots) m.used_of[sl] = last_sl;
+                                        }
+                                    }
+                                }
+                            } else {
+                                // stream_all: walk seq[seq_start[l] .. seq_start[l+1]) in id order
+                                size_t k = seq_start[(size_t) l];
+                                const size_t kend = seq_start[(size_t) l + 1];
+                                const size_t batch_cap = (size_t) std::max(1, m.ring / 3);
+                                const bool l0_direct = strata::direct_l0_copy_active();
+                                while (k < kend) {
+                                    std::vector<int32_t> bexps;
+                                    std::vector<const uint8_t*> bptrs;
+                                    std::vector<int> bslots;
+                                    const size_t k0 = k;
+                                    while (k < kend && (k - k0) < batch_cap) {
+                                        const int32_t e = seq[k].e;
+                                        const int sl = (int) (k % (size_t) m.ring);
+                                        if (m.cnt[(size_t) e] > 0) {
+                                            bexps.push_back(e);
+                                            bptrs.push_back(m.stage_dev[sl]);
+                                        }
+                                        bslots.push_back(sl);
+                                        ++k;
+                                    }
+                                    if (!bexps.empty()) {
+                                        wait_issued(k - 1);
+                                        if (!l0_direct) {
+                                            pt.mark(kPfWaitCopy, cs);
+                                            m.cs->ext_oneapi_submit_barrier({*m.copied[(k - 1) % (size_t) m.ring]});
+                                        }
+                                        launch_q4s_batch(bexps, bptrs);
+                                    }
+                                    if (!bslots.empty()) {
+                                        const int last_sl = bslots.back();
+                                        dpct::sync_barrier(m.used[last_sl], m.cs);
+                                        for (int sl : bslots) m.used_of[sl] = last_sl;
+                                    }
+                                    consumed = k;
+                                    give_back(consumed);
+                                }
+                            }
+
+                            // 3) Join CPU share and upload CPU-computed expert rows into m.Dm
+                            if (cpu_thr.joinable()) {
+                                cpu_thr.join();
+                                if (cpu_err) { err = "prefill: Q4S CPU share failed to read an expert"; return false; }
+                                int64_t row_at = 0;
+                                for (int32_t e : cpu_exps) {
+                                    const int32_t o = m.off[(size_t) e], c = m.cnt[(size_t) e];
+                                    m.cs->memcpy(m.Dm + (size_t) o * (size_t) N,
+                                                 m.q4s_cpu_out.data() + (size_t) row_at * (size_t) N,
+                                                 (size_t) c * (size_t) N * sizeof(float));
+                                    row_at += c;
+                                }
+                                stats_.experts_cpu += (int64_t) cpu_exps.size();
+                            }
+                        } else {
+#endif
                         const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, kFF2, N) : 0;
                         const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, kFF) : 0;
                         pt.mark(kPfGather, cs);
@@ -4851,16 +5222,28 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 { const uint8_t* pb = m.src->pinned(l, e) ? m.src->blob(l, e) : nullptr; if (dma_direct(m.src, l, e, pb)) continue; }
                                 job_of[j] = (int) js.size();
                                 if (gsrc != nullptr) {   // SYCL port: --stream-experts - the stager's thread reads it from the GGUF
+#if defined(STRATA_HAVE_Q4S)
+                                js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), nullptr, (int32_t) l, e, gsrc});
+                                continue;
+                            }
+                            if (m.src->transient(l, e)) {   // CS-T: copied by the source
+                                    js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), m.src, (int32_t) l, e});
+#else
                                 js.push_back({nullptr, (size_t) lay.blob_bytes(l), nullptr, (int32_t) l, e, gsrc});
                                 continue;
                             }
                             if (m.src->transient(l, e)) {   // CS-T: copied by the source
                                     js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
+#endif
                                     continue;
                                 }
                                 const uint8_t* b = m.src->blob(l, e);
                                 if (!b) { err = "prefill: expert source has no blob"; return false; }
+#if defined(STRATA_HAVE_Q4S)
+                                js.push_back({b, (size_t) lay.blob_bytes(l, e)});
+#else
                                 js.push_back({b, (size_t) lay.blob_bytes(l)});
+#endif
                             }
                             m.stager->start(std::move(js));
                         }
@@ -4913,7 +5296,11 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
                             const uint8_t* source = pinned ? b : m.stager->wait(job_of[j]);
+#if defined(STRATA_HAVE_Q4S)
+                            const size_t bytes = size_t(lay.blob_bytes(l, e));
+#else
                             const size_t bytes = size_t(lay.blob_bytes(l));
+#endif
                             if (l0_direct) {
                                 if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
                                 direct_l0_copy_or_queue(m.copy, m.stage_dev[sl], source, bytes);
@@ -5583,6 +5970,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         }
                         flush_f16();
                         if (stream_all && f16_pairs) give_back(consumed);
+#if defined(STRATA_HAVE_Q4S)
+                        }
+#endif
                     }
                     pt.mark(kPfCombine, cs);
                     if (peer_now && m.pp->ipc()) {

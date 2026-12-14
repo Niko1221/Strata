@@ -666,6 +666,7 @@ def _info_for(result: Result, s: S.LaunchSettings) -> dict:
         pass
     return {"url": result.urls[0] if result.urls else f"http://127.0.0.1:{s.port}", "urls": result.urls, "key": result.key,
             "model": cfg.get("model_name") or "strata", "context": s.context, "name": s.name, "profile": result.profile, "running": True,
+            "lan_url": result.urls[1] if s.access == "lan" and len(result.urls) > 1 else None,
             "tunnel": result.tunnel, "last_run": getattr(result, "last_run", "")}
 
 

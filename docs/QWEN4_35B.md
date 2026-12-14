@@ -374,7 +374,7 @@ An engine without IQ1_S expert kernels can still read the IQ2_S file if `qwen4_s
 IQ1_M with the same values (opt-in, #8498; the shipped engine needs no flag).
 
 **Preparing them** is the steps of section 2: the trunk view (`qwen4_split_gguf.py`, the MTP block `blk.40` is left out), `iq_pack.py --compat-bf16`,
-the uniform 40 x 256 expert profile.  Control does this at install for the builds `GSQ-RCO-IQ2_S`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S`.
+the uniform 40 x 256 expert profile.  Control does this at install for the builds `GSQ-RCO-IQ2_S`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S` (and the abliterated versions below).
 
 **The draft layer is in the file.**  `blk.40` (Q4_K matrices, F32 norms, 0.49 GB) is the MTP block of the base model and is the same in all three files.
 Control packs it with `python terminal/tools/qwen4_mtp_rt.py --gguf <file> --out mtp-rt-blk40 --experts native` and copies `terminal/data/draft_vocab.bin`
@@ -434,6 +434,28 @@ which are worth turning on for these files:
   answers and is slower to read prompts than int8.
 - Not taken from open PRs, see the lane notes: #8517 (SWAR sign decode and sub-16 / sub-8 kernels: int-0176 already carries the sub-16 kernels and it touches every build's default
   kernels), #7353 (HIP wave32 decode: 10 conflicts, default HIP path), #8518 / #8473 / #8401 (CUDA prefill kernels: conflicts, or already in as `iq_down_format`).
+
+### Abliterated (uncensored) versions by SC117
+
+[SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF) (Apache-2.0) is
+ISTA-DASLab's IQ3_XXS and IQ2_S with fewer refusals. Only 78 tensors in layers 8 to 33 are changed. Every other tensor, the draft layer `blk.40`
+included, is byte-identical to ISTA's file, and the files are the same size. So Strata prepares and runs them exactly like the ISTA builds above.
+
+| Build | File | Size |
+| --- | --- | ---: |
+| `GSQ-RCO-IQ3_XXS-abliterated` | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf` | 15.54 GB |
+| `GSQ-RCO-IQ2_S-abliterated` | `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf` | 13.39 GB |
+
+The second file (the PLE table) and the picture reader are the same Unsloth files the ISTA builds use. The app lists them as
+"GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)" and "GSQ-RCO-IQ2_S uncensored (SC117 GGUF)". Pick one by name; Strata never
+recommends it by itself:
+
+```sh
+strata launch --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS-abliterated
+```
+
+**Measured** by a community tester, not by us (issue #9237, RTX 4080 SUPER, IQ3_XXS, set up as a custom build): refusals on 24 gray-area
+prompts went from 14 to 1 with thinking off, a 45-task quality check scored 135/135 like ISTA's file, and the speed was the same.
 
 ## 15. EXACT by default on a Strix Halo and an RX 7900 (the .strata builds)
 

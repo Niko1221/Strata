@@ -37,6 +37,7 @@ KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loo
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
+V2_NOTE = "This is the earlier v2 file. It works as it is; a v3 file is available."
 ROLE_WORDS = {"model": "model", "shard1": "model, part 1", "shard2": "per-layer embeddings (PLE), part 2", "ple": "per-layer embeddings (PLE)", "mtp": "draft layer (MTP)",
               "mmproj": "picture reader", "vision": "picture reader", "loop": "Loop adapter", "other": "other file"}
 
@@ -208,7 +209,8 @@ def build_sets(setup=None) -> list[dict]:
         for build in q4.BUILDS:
             pins = lambda n, role, opt=False: _pin(n, q4.FILES[n][0], q4.FILES[n][1], fam, build, role, opt, "Strata Qwen4-35B-A3B files")
             sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
-                {"role": "model", "pins": [pins(q4.MODEL_FILES[build], "model")], "optional": False},
+                {"role": "model", "pins": [pins(q4.MODEL_FILES[build], "model")] + ([{**_pin(q4.MODEL_FILES[build], q4.FILES_V2[q4.MODEL_FILES[build]][0], q4.FILES_V2[q4.MODEL_FILES[build]][1], fam, build, "model", False, "Strata Qwen4-35B-A3B files (v2)"), "generation": "v2"}]
+                                                                                              if q4.MODEL_FILES[build] in q4.FILES_V2 else []), "optional": False},       # the earlier v2 Compact / Balanced is a published file too: complete, verified, with an update note
                 {"role": "ple", "pins": [pins(q4.PLE_FILES[k], "ple") for k in q4.PLE_KINDS], "optional": False},
                 {"role": "vision", "pins": [pins(q4.VISION_FILE, "vision", True)], "optional": True},
                 {"role": "mtp", "pins": [pins(q4.MTP_FILE, "mtp", True)], "optional": True},
@@ -471,6 +473,9 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             if st.st_size != pin["size"]:
                 row.update(verified="mismatch", note=f"{p.name} is {st.st_size:,} bytes; the published file is {pin['size']:,}. Your file is not changed.")
             else:
+                if pin.get("generation") == "v2":
+                    row["note"] = V2_NOTE
+                    row["update"] = "v3"
                 key = _key(p, st)
                 kept = cache.get(key)
                 if verify == "sha" and pin["sha"]:
