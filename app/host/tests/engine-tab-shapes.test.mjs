@@ -29,7 +29,7 @@ test('one engine (owner 2026-12-14): without a catalog title the q4_lite engine 
     assert.doesNotMatch(title, /q4[-_]lite/i, backend);
   }
   assert.equal(engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [] }, null), 'Qwen4-35B-A3B', 'no engine listed: the model name');
-  assert.equal(engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [eng('hip')] }, null), 'q4_lite', 'AMD: today's text');
+  assert.equal(engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [eng('hip')] }, null), 'q4_lite', 'AMD keeps the shape name');
 });
 
 test('switch and delete take a shape family and pass it to Control; anything else is still refused', async () => {
