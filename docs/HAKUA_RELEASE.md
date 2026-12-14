@@ -1,3 +1,13 @@
+## 0.11.22 Windows
+
+[Hakua 0.11.22](https://github.com/zapabob/Strata/releases/tag/v0.11.22) adds
+three inference-side anti-divergence guards across both the main CUDA 13 engine
+and Q4 Lite: HC 4-stream residual soft-clamp + non-finite guard
+(`STRATA_HP_RESIDUAL_MIX_NUM`), Light-Cone v2.3 consecutive fail-open detection
+and auto-reset, and strict IEEE 754 FP32 GDN recurrence state protection
+(`STRATA_GDN_STRICT_FP32=1`), with full bit-exact parity in the normal regime
+and BF16 n-gram (PLE) / BF16 mmproj support. Q38 Dense stays at 0.11.15.
+
 ## 0.11.21a Windows
 
 [Hakua 0.11.21a](https://github.com/zapabob/Strata/releases/tag/v0.11.21a) integrates

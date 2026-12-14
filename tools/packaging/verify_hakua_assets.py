@@ -17,12 +17,12 @@ from strata_control import engine_component, q38_release, signing  # noqa: E402
 
 PRISM_NAME = "Strata-PrismML-0.4.1-v0.11.15a-windows-x64-cuda13-sm86-sm120.zip"
 PRISM_ROOT = "local-backends/prism-sm86-sm120/"
-SETUP_NAME = "Strata-v0.11.21a-windows-x64-setup.exe"
-DENSE_NAME = "Strata-Dense-v0.11.21a-windows-x64-cuda13.zip"
-Q4_NAME = "Strata-Q4-Lite-v0.11.21a-windows-x64-cuda13.zip"
+SETUP_NAME = "Strata-v0.11.22-windows-x64-setup.exe"
+DENSE_NAME = "Strata-Dense-v0.11.22-windows-x64-cuda13.zip"
+Q4_NAME = "Strata-Q4-Lite-v0.11.22-windows-x64-cuda13.zip"
 Q4_KEY = "1daf8588d50b1049"
-Q4_PAYLOAD_SHA256 = "1fbcb1de158dffa38f94b7e66d27d2b09c32dd94465990fa39e7071f69911b69"
-Q4_EXE_SHA256 = "2cb64ce7c8be1e61a953321b9ff66bdcd28687ca257f3cce1d841ca3a19264f8"
+Q4_PAYLOAD_SHA256 = "7b34bf52f19c6be3fb501f62aaccb3bbaacdb1612787a63aa0cfd27330bb69ed"
+Q4_EXE_SHA256 = "257c9ccb110b8143fa4f7351c13f9bf38d610ea941c39b5edbacf289c5075b23"
 DENSE_DLL = "strata_dense.dll"
 DENSE_DLL_SIZE = 686080
 DENSE_DLL_SHA256 = "9cad987f8d18738518bd50246acc757dc9b967b40370879cc9deefa920f02ab1"
@@ -45,7 +45,7 @@ DENSE_SOURCES = {
         )
     },
 }
-SC_NAME = "Strata-SafeConstellations-v0.11.21a.zip"
+SC_NAME = "Strata-SafeConstellations-v0.11.22.zip"
 SC_FILES = ("strata_sc.py", "README.md", "safe_constellations/__init__.py", "safe_constellations/LICENSE", "safe_constellations/memory_bank.py", "safe_constellations/steering.py")
 SC_SOURCE = Path(__file__).resolve().parents[1] / "safe_constellations"
 
@@ -102,7 +102,7 @@ def verify_q4_lite(path: Path) -> None:
         if any(f.orig_filename != f.filename or f.flag_bits & 1 or stat.S_ISLNK(f.external_attr >> 16) for f in zf.infolist()):
             raise ValueError("Invalid Q4 Lite ZIP entry")
         manifest = json.loads(zf.read(name))
-        expected = {"version": "0.11.21a", "shape": "q4_lite", "backend": "cuda", "variant": "cuda13", "platform": "windows-x86_64", "entrypoint": "strata.exe", "archs": ["sm_86", "sm_120"]}
+        expected = {"version": "0.11.22", "shape": "q4_lite", "backend": "cuda", "variant": "cuda13", "platform": "windows-x86_64", "entrypoint": "strata.exe", "archs": ["sm_86", "sm_120"]}
         if any(manifest.get(k) != value for k, value in expected.items()):
             raise ValueError("Unexpected Q4 Lite build")
         payload = engine_component.signing_payload(manifest)

@@ -1,24 +1,22 @@
-# Hakua / Strata 0.11.15
+# Hakua / Strata 0.11.22
 
-> Cette traduction est un resume. Les changements complets sont dans le [README anglais](README.md).
+![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
-Le fork de Strata oriente Windows pour les chats locaux, l'analyse de fichiers et les taches d'agent.
+![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-Cette version livre l'alignement bias[b] du light-cone dans le moteur - la selection exacte note
-desormais les blocs avec la meme formule que le `qsa_index_kernel` dense (`sum_h ReLU(dot_h) +
-bias[b]`), prouvee au niveau unitaire pour conserver le top-K dense biaise avec zero faux negatifs -
-et l'appuie sur une campagne complete de mesures : l'echelle de profondeur de fresh prefill jusqu'a
-1M sur cette machine (131K 2.790 / 262K 979 / 524K 1.436 / 1M 1.097 tok/s, non monotone avec un
-plateau des 264K), le profil GPU a 27 phases qui a localise le vrai goulot (les lectures de lignes
-PLE a 59,2 %, pas l'indexeur QSA a 0,04 %), la matrice A/B des modes d'E/S et du pipeline (tous plus
-lents que le defaut, aucun retenu), et la reutilisation de prefix mesuree a 89-100x avec son seuil
-de RAM libre trouve dans les journaux. La garde de divergence gr_mix etait deja la. La verification
-formelle PhotonMHC a ete reproduite sur Windows. `releaseQualified` reste false ; pas de signature
-Authenticode Windows - la meme base honnete que chaque release de ce fork.
+> Cette traduction est un résumé. Consultez le [README anglais](README.md) pour tous les détails.
 
-## Installation et mise a jour
+Fork de Strata axé sur Windows pour le chat local, l'analyse de fichiers et les tâches d'agents.
 
-Terminez les requetes en cours, quittez Strata via la zone de notification et comparez l'empreinte
-SHA-256.
+## Nouveautés de la 0.11.22
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.15) - [English](README.md) - [日本語](README.ja.md) - [Guide d'installation](docs/HAKUA_INSTALL.md)
+- **1. Soft-clamp et garde anti-non-finis pour les résiduels HC à 4 voies (`hp_control.hpp`, `kv_stream.cu`, `q4_engine.cu`)** : Préserve l'identité bit à bit dans la plage normale (`|x| <= 32768`), applique un écrêtage lisse C¹ (`< 60000`, sous le max FP16 `65504`), un plafond L2 et filtre immédiatement `NaN/±Inf`. `STRATA_HP_RESIDUAL_MIX_NUM` permet d'ajuster la synchronisation inter-voies contre la dérive.
+- **2. Détection de fail-open consécutifs et réinitialisation automatique Light-Cone v2.3 (`hp_lightcone_qsa_decode_v23.hpp`, `hp_lightcone_bridge.cu`)** : Suivi entièrement sur GPU (zéro synchro D2H, compatible CUDA Graph) réinitialisant `d_has_prev_q` immédiatement sur requête non finie ou après 2 étapes consécutives en fail-open complet.
+- **3. État récurrent GDN strictement FP32 (`fused_gdn.cu`, `q4_gdn.cu`, `q4_batch_bw.cu`)** : Remplace `__expf` approché par `expf(min(gate, 0))` IEEE 754 strict avec protection contre les valeurs non finies dans le moteur principal et Q4 Lite (`STRATA_GDN_STRICT_FP32=1` par défaut).
+- **Pseudo-P2P/SI Windows natif bi-GPU et compatibilité Blackwell sm_86** : **267,45 tok/s** mesurés (`dual_layer_suffix`, 64/64 exact IDs) sur RTX 5060 Ti 16 Go + RTX 3080 10 Go avec PLE sur SSD (`--ple-io direct`, support n-gram BF16 et mmproj BF16).
+
+## Installation et mise à jour
+
+Terminez les requêtes en cours, quittez Strata depuis la zone de notification et vérifiez les empreintes SHA-256.
+
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.22) - [English](README.md) - [日本語](README.ja.md) - [Guide d'installation](docs/HAKUA_INSTALL.md)

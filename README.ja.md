@@ -1,12 +1,36 @@
-# Hakua / Strata 0.11.15
+# Hakua / Strata 0.11.22
+
+![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
+
+![Hakua / Strata v0.11.22 4本残差ピジン化と3つの発散防止ガード図解](docs/images/qwen4-hc-pidgin-guard.jpg)
 
 > この訳は概要です。変更点の全容は [英語版 README](README.md) を参照してください。
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.15) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Francais](README.fr.md) ・ [Espanol](README.es.md) ・ [Portugues](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.22) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
 
-## 0.11.14 の変更点
+## 0.11.22 の変更点
+
+- **① HC 4 本残差のソフトクランプ＋非有限ガード（`hp_control.hpp`, `kv_stream.cu`, `q4_engine.cu`）**
+  - `STRATA_HP_RESIDUAL=1` の 4 レーン二重確率ミキシングを拡張し、通常域（`|x| <= 32768`）は完全ビット同一を保ったまま、FP16 飽和手前（`|x| > 32768`）で C¹ 滑らかソフトクランプ（`< 60000`）・4 レーン L2 ノルム上限・`NaN/±Inf` 即時遮断を適用します。
+  - `STRATA_HP_RESIDUAL_MIX_NUM`（1..256、既定 `1`）でレーン間同期の強さを調整でき、4 本残差のドリフトによるピジン化を推論エンジン側で抑止します。
+- **② 光円錐 v2.3 の fail-open 連続検知＋自動リセット（`hp_lightcone_qsa_decode_v23.hpp`, `hp_lightcone_bridge.cu`）**
+  - `hp23_fp32_ftz_error` の `INFINITY` 振り切れ等による全件 fail-open をデバイス側カウンタ（ゼロ D2H 同期・CUDA Graph 対応）で監視し、非有限クエリ時は即時、2 ステップ連続の全件 fail-open 検知時に `d_has_prev_q` / `d_prev_q` を自動リセットして光円錐をクリーンに再収束させます。
+- **③ GDN 再帰状態の厳密 FP32 保持（`fused_gdn.cu`, `q4_gdn.cu`, `q4_batch_bw.cu`）**
+  - メインエンジンおよび Q4 エンジン双方の GDN 状態更新で、近似 `__expf` を IEEE 754 厳密 `expf(min(gate, 0))` へ置き換え、非有限ゲート・状態汚染を遮断（`STRATA_GDN_STRICT_FP32=1` 既定 ON）。長文の蓄積誤差を根元から抑えます。
+- **検証結果**: `hp_divergence_guard_test.cu`（CPU＋実 GPU）で全項目 `ALL PASS`、`q4_batch_bw.cu` / `q4_gdn.cu` も CUDA 13.5（`sm_86` / `sm_120a`）で警告 0 ビルド確認済み。BF16 n-gram（PLE）および BF16 mmproj にも対応。
+
+## 0.11.21–0.11.21a の変更点（2-GPU 疑似 P2P/SI & sm_86 Blackwell 互換層）
+
+- Windows ネイティブ C++20 疑似 P2P / 疑似 SI（`win_pseudo_p2p_si.hpp`）および Ampere `sm_86` 向け NVFP4/Blackwell 互換層（`sm86_blackwell_compat.hpp`）を搭載。
+- RTX 5060 Ti 16GB (`sm_120`) + RTX 3080 10GB (`sm_86`) による `--layer-split auto` + `--ple-io direct`（`STRATA_PHOTON_KV=1`, `STRATA_HP_LIGHTCONE=1`）実測（64/64 exact IDs 完全一致）：
+  - `dual_layer_base`: **133.44 tok/s**（13.42×）
+  - `dual_layer_suffix`: **267.45 tok/s**（26.91×）
+  - `dual_layer_dflash2`: **167.06 tok/s**（16.81×）
+  - `dual_layer_mtp`: **148.42 tok/s**（14.93×）
+
+## 0.11.14–0.11.19 の履歴
 
 **エンジンに light-cone の bias[b] 整合を搭載**。light-cone の exact 選択が dense
 `qsa_index_kernel` と同一の式 (`sum_h ReLU(dot_h) + bias[b]`) でブロックを評価するように

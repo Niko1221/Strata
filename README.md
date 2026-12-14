@@ -1,10 +1,28 @@
-# Hakua / Strata 0.11.21a
+# Hakua / Strata 0.11.22
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
-**Hakua 0.11.21a** integrates the Windows-native C++20 **Pseudo-P2P / Pseudo-SI** multi-GPU fabric (`engine/include/strata/comm/win_pseudo_p2p_si.hpp`, commit `d5feaa6a4` / `b851f168d`) into the Q4 Lite CUDA 13 engine alongside the Windows `--gpu` PCI-bus environment propagation fix (`SetEnvironmentVariableA` + `_putenv_s`) and verified 2-GPU `--layer-split auto` + `--ple-io direct` measurements on **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`trunk40` + `ngram-IQ4_NL` PLE on SSD, with `STRATA_PHOTON_KV=1` and `STRATA_HP_LIGHTCONE=1`).
+![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-## What changed in 0.11.21
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.22) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+
+**Hakua 0.11.22** adds three inference-side anti-divergence guards across both the main CUDA 13 engine and the Q4 Lite engine (`engine/src/q4lite/`) to keep 4-stream Hyper-Connections (HC), Light-Cone v2.3 QSA, and Gated DeltaNet (GDN) numerically stable over long contexts and quantized weights, while preserving full bit-exact parity in the normal operating regime and 2-GPU **267.45 tok/s** throughput on **Qwen4-35B-A3B** (including BF16 n-gram PLE and BF16 mmproj support).
+
+## What changed in 0.11.22
+
+- **1. HC 4-stream residual soft-clamp + non-finite guard (`engine/include/strata/kernels/hp_control.hpp`, `engine/src/kernels/cuda/kv_stream.cu`, `engine/src/q4lite/q4_engine.cu`).**
+  - Extends the doubly-stochastic 4-stream Hyper-Connections residual mix (`STRATA_HP_RESIDUAL=1`) with non-finite sanitization (`NaN -> 0`, `±Inf -> ±60000`), a C¹ smooth soft-clamp (`|x| > 32768 -> < 60000`, strictly below FP16 max `65504`), and a 4-lane L2 norm cap (`<= 120000`) before values reach Light-Cone / Attention.
+  - Remains **100% bit-identical** to `hp_mix_four` for normal finite activations (`|x| <= 32768`), and adds `STRATA_HP_RESIDUAL_MIX_NUM` (1..256, default `1`) to tune cross-lane synchronization when mitigating 4-stream drift / pidginization.
+- **2. Light-Cone v2.3 consecutive fail-open detection & auto-reset (`engine/include/strata/kernels/hp_lightcone_qsa_decode_v23.hpp`, `engine/src/kernels/cuda/hp_lightcone_bridge.cu`).**
+  - Tracks per-step `INFINITY` / non-finite fail-open L1 groups (`d_failopen_cnt`), consecutive full fail-open streak (`d_failopen_streak`), and cumulative resets (`d_failopen_resets`) purely on-device (zero D2H sync, CUDA Graph compatible).
+  - Immediately resets `d_has_prev_q = 0` on non-finite query input, and automatically resets temporal state (`d_prev_q`, `d_dq`, `d_has_prev_q`, `d_prev_valid_k`) after `kFailOpenResetThreshold = 2` consecutive full fail-open steps so the light-cone cleanly reconverges on the next finite step.
+- **3. Strict FP32 GDN recurrence state protection (`engine/src/kernels/cuda/fused_gdn.cu`, `engine/src/q4lite/q4_gdn.cu`, `engine/src/q4lite/q4_batch_bw.cu`).**
+  - Upgrades GDN decay computation from fast approximate `__expf` to strict IEEE 754 `expf(min(gate, 0))` with non-finite gate/state sanitization (`STRATA_GDN_STRICT_FP32=1`, default ON), eliminating long-context exponential blow-up and reducing cumulative recurrence drift across both main and Q4 Lite kernels.
+- **Verification (`engine/tests/kernels/hp_divergence_guard_test.cu`).**
+  - Unit + live CUDA verification passes (`hp_divergence_guard_test: ALL PASS`) for normal-range bit-exact parity, soft-clamp bounds, `NaN/±Inf` sanitization, Light-Cone immediate NaN reset, 2-step consecutive fail-open auto-reset, and post-reset reconvergence.
+  - `q4_batch_bw.cu` and `q4_gdn.cu` compile cleanly on CUDA 13.5 (`sm_86` / `sm_120a`) with zero warnings.
+
+## What changed in 0.11.21–0.11.21a
 
 - **Windows-native C++20 Pseudo-P2P & Pseudo-SI (`engine/include/strata/comm/win_pseudo_p2p_si.hpp`).** Adds chunk-pipelined async D2H→H2D transfer over portable page-locked host staging rings (`cudaEventRecord` / `cudaStreamWaitEvent`, zero CPU spin-wait) and a unified Single-Image (`PseudoSIFabric`) VRAM/slot/layer mapper for heterogeneous Windows WDDM GPUs. Live CUDA 13.5 verification on RTX 5060 Ti 16GB (`sm_120`) → RTX 3080 10GB (`sm_86`):
   - **32 KiB layer-split activation hand-off:** `0.069 ms` (69 µs), bit-exact OK
