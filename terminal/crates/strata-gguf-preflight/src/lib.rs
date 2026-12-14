@@ -220,8 +220,9 @@ impl<R: Read + Seek> BoundedReader<R> {
             self.used += count;
             return Ok(());
         }
-        let offset = i64::try_from(count)
-            .map_err(|_| PreflightError::new("GGUF metadata exceeds the bounded inspection limit"))?;
+        let offset = i64::try_from(count).map_err(|_| {
+            PreflightError::new("GGUF metadata exceeds the bounded inspection limit")
+        })?;
         self.stream
             .seek(SeekFrom::Current(offset))
             .map_err(|_| PreflightError::new("GGUF metadata could not be read"))?;
@@ -332,7 +333,8 @@ pub fn real_model_file(path: &Path) -> Result<PathBuf, PreflightError> {
             PreflightError::new(format!("{name} is missing"))
         }
     })?;
-    let meta = fs::metadata(&target).map_err(|_| PreflightError::new(format!("{name} is missing")))?;
+    let meta =
+        fs::metadata(&target).map_err(|_| PreflightError::new(format!("{name} is missing")))?;
     if !meta.is_file() {
         return Err(PreflightError::new("GGUF shard must be a regular file"));
     }
@@ -341,7 +343,8 @@ pub fn real_model_file(path: &Path) -> Result<PathBuf, PreflightError> {
 
 pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> {
     let target = real_model_file(path)?;
-    let file = File::open(&target).map_err(|_| PreflightError::new("GGUF metadata could not be read"))?;
+    let file =
+        File::open(&target).map_err(|_| PreflightError::new("GGUF metadata could not be read"))?;
     let details = file
         .metadata()
         .map_err(|_| PreflightError::new("GGUF metadata could not be read"))?;
@@ -354,13 +357,17 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
     let mut magic = [0u8; 4];
     reader.take_exact(&mut magic)?;
     if &magic != b"GGUF" {
-        return Err(PreflightError::new("file does not begin with a GGUF header"));
+        return Err(PreflightError::new(
+            "file does not begin with a GGUF header",
+        ));
     }
     let version = reader.u32()?;
     let tensors = reader.u64()?;
     let keys = reader.u64()?;
     if version != 3 {
-        return Err(PreflightError::new("Strata metadata preflight requires GGUF v3"));
+        return Err(PreflightError::new(
+            "Strata metadata preflight requires GGUF v3",
+        ));
     }
     if tensors > MAX_TENSORS || keys > MAX_METADATA_KEYS {
         return Err(PreflightError::new(
@@ -474,8 +481,10 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         }
         let type_id = reader.u32()?;
         let offset = reader.u64()?;
-        let (type_name, block_elems, block_bytes) = ggml_type_geometry(type_id)
-            .ok_or_else(|| PreflightError::new("GGUF tensor has an unsupported encoding or shape"))?;
+        let (type_name, block_elems, block_bytes) =
+            ggml_type_geometry(type_id).ok_or_else(|| {
+                PreflightError::new("GGUF tensor has an unsupported encoding or shape")
+            })?;
         if elements % block_elems != 0 {
             return Err(PreflightError::new(
                 "GGUF tensor has an unsupported encoding or shape",
@@ -494,7 +503,9 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
         extents.push((offset, needed));
         *tensor_types.entry(type_name.to_string()).or_insert(0) += 1;
         if name.contains("_exps") || name.contains(".experts.") {
-            *expert_tensor_types.entry(type_name.to_string()).or_insert(0) += 1;
+            *expert_tensor_types
+                .entry(type_name.to_string())
+                .or_insert(0) += 1;
         }
     }
 
@@ -513,7 +524,7 @@ pub fn inspect_metadata(path: &Path) -> Result<PreflightReport, PreflightError> 
     if tensors > 0
         && data_start
             .checked_add(required_payload_bytes)
-            .map_or(true, |end| end > file_size)
+            .is_none_or(|end| end > file_size)
     {
         return Err(PreflightError::new(
             "GGUF tensor payload is shorter than its directory requires",
@@ -605,7 +616,10 @@ mod tests {
         let p = temp_path("valid");
         // F32 4 elems = 16 B at off 0; Q4_0 32 elems = 18 B at off 32 -> needed 50 B
         let data = build_gguf(
-            &[("blk.0.norm.weight", &[4], 0, 0), ("blk.0.ffn_gate_exps.weight", &[32], 2, 32)],
+            &[
+                ("blk.0.norm.weight", &[4], 0, 0),
+                ("blk.0.ffn_gate_exps.weight", &[32], 2, 32),
+            ],
             Some("qwen3next"),
             50,
         );

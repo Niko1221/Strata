@@ -23,13 +23,17 @@
 # in docker.io as well as with BuildKit.
 
 ARG BASE_IMAGE=ubuntu:24.04
+# the Rust toolchain the Terminal's launcher (bin/strata, terminal/crates) is built with: 1.85 is the workspace's rust-version
+ARG RUST_IMAGE=rust:1.85-slim-bookworm
 
-# ---- 1. the Terminal: the release archive, built here (pinned CPython 3.12 + hash-locked wheels, installed at build time only)
-FROM ${BASE_IMAGE} AS terminal
+# ---- 1. the Terminal: the release archive, built here (pinned CPython 3.12 + hash-locked wheels, installed at build time only, and the
+#         launcher, a static musl program, so the stage's own distribution does not matter to the archive)
+FROM ${RUST_IMAGE} AS terminal
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup target add x86_64-unknown-linux-musl
 COPY terminal-src/ /src/
 # the sources have no .git here (and the image has no git): build.sh passes the commit they are from, package_terminal.py writes it to COMMIT
 ARG STRATA_COMMIT=

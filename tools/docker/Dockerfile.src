@@ -27,6 +27,8 @@
 
 ARG CUDA_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04
 ARG RUNTIME_BASE=ubuntu:24.04
+# the Rust toolchain the Terminal's launcher (bin/strata, terminal/crates) is built with: 1.85 is the workspace's rust-version
+ARG RUST_IMAGE=rust:1.85-slim-bookworm
 
 # ---- 1. compile the engine and make its component package
 FROM ${CUDA_IMAGE} AS engine-build
@@ -123,12 +125,13 @@ RUN set -e; \
       python3 tools/packaging/binary_deps.py "$d"; \
     done
 
-# ---- 2. the Terminal (the release archive, built here)
-FROM ${RUNTIME_BASE} AS terminal
+# ---- 2. the Terminal (the release archive, built here; its launcher is a static musl program, so the stage's distribution does not matter)
+FROM ${RUST_IMAGE} AS terminal
 ARG STRATA_COMMIT=
 ENV STRATA_BUILD_COMMIT=${STRATA_COMMIT}
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates git && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates git && rm -rf /var/lib/apt/lists/* \
+ && rustup target add x86_64-unknown-linux-musl
 COPY . /src/
 RUN python3 /src/tools/packaging/package_terminal.py --out /out --cache /cache \
  && mkdir -p /opt/strata \

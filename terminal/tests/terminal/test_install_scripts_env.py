@@ -37,10 +37,16 @@ class Text(unittest.TestCase):
     def test_long_paths_junction_and_running_version(self):
         self.assertIn("tar.exe", self.ps1)
         self.assertIn("STRATA_DATA_DIR to a short folder", self.ps1)
-        self.assertIn("$LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $current", self.ps1)
+        self.assertIn("$LASTEXITCODE -ne 0 -or -not (Find-Launcher $current)", self.ps1)
         self.assertIn("a program is using it", self.ps1)
         self.assertIn("Windows did not say where your user folder is", self.ps1)
         self.assertNotIn("is the disk full?", self.ps1)
+
+    def test_the_launcher_of_a_new_and_of_an_older_archive(self):
+        # bin\strata.exe (the Rust launcher) first; bin\strata.cmd still installs an archive of 0.2.31 or earlier
+        self.assertIn("foreach ($name in 'strata.exe', 'strata.cmd')", self.ps1)
+        for fixed in ("Join-Path $incoming 'bin\\strata.cmd'", "Join-Path $dest 'bin\\strata.cmd'"):
+            self.assertNotIn(fixed, self.ps1)                          # the unpacked archive is always asked through Find-Launcher
 
 
 @unittest.skipUnless(shutil.which("powershell"), "no PowerShell")

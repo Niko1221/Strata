@@ -4,6 +4,7 @@
 Runs, each in its own step with its own timeout, in a scratch folder (build trees, temp files, logs):
 
   cmake-cpu       CMake preset `cpu-check` (engine/CMakePresets.json): configure, build, CTest. No GPU, no model, no network.
+  rust            terminal/crates (the Terminal's Rust programs): cargo fmt --check, clippy with warnings as errors, cargo test
   py-tests        pytest tests/   (without terminal/tests/snapshot, which has its own step)
   py-serve        pytest terminal/serve/
   py-tools        pytest terminal/tools/test_*.py
@@ -16,7 +17,7 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   docs            local links in the current pages (tools/check_links.py), the release manifest, the capability table and the bench results index (--check)
 
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
-A step that cannot run because a tool is missing (Node, cmake, a compiler, pytest, torch) is "not run" and says which tool;
+A step that cannot run because a tool is missing (Node, cmake, a compiler, cargo, pytest, torch) is "not run" and says which tool;
 it is never reported as a pass.  The exit code is 1 when anything failed or timed out, and 0 otherwise; --strict makes a
 "not run" step exit 2 too.  Nothing here needs a GPU, a model or the real Strata install.
 
@@ -44,10 +45,11 @@ WIN = os.name == "nt"
 HOST = os.path.join(ROOT, "app", "host")
 TERMINAL = os.path.join(ROOT, "terminal")
 ENGINE = os.path.join(ROOT, "engine")
+CRATES = os.path.join(TERMINAL, "crates")
 NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
-TIMEOUTS = {"cmake-cpu": 1800, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
+TIMEOUTS = {"cmake-cpu": 1800, "rust": 1200, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
             "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
 STEPS = list(TIMEOUTS)
 
@@ -284,6 +286,43 @@ def step_cmake(ctx):
     return finish(r, rc, False, log)
 
 
+def step_rust(ctx):
+    """The Terminal's Rust workspace (terminal/crates): formatting, clippy with warnings as errors, then the tests. The build goes to
+    the scratch folder, not into the checkout. Cargo.lock is used as it is (--locked): a dependency changes only in a reviewed commit."""
+    r = Result("rust")
+    cargo = shutil.which("cargo")
+    if not cargo:
+        r.reason = "cargo is not installed (https://rustup.rs)"
+        return r
+    for tool, component in (("fmt", "rustfmt"), ("clippy", "clippy")):
+        if subprocess.run([cargo, tool, "--version"], capture_output=True).returncode != 0:
+            r.reason = "cargo %s is not installed (rustup component add %s)" % (tool, component)
+            return r
+    log = ctx.scratch.path("rust.log")
+    env = ctx.scratch.env({"CARGO_TARGET_DIR": ctx.scratch.path("cargo-target"), "CARGO_TERM_COLOR": "never"})
+    t = ctx.timeout("rust")
+    t0 = time.time()
+    rc = 0
+    for label, args in (("cargo fmt --check", ["fmt", "--all", "--check"]),
+                        ("cargo clippy", ["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]),
+                        ("cargo test", ["test", "--workspace", "--locked"])):
+        rc, _ = run_cmd([cargo, *args], CRATES, env, max(30, t - (time.time() - t0)), log)
+        if rc != 0:
+            r.failures.append(label + (" (timed out)" if rc is None else ""))
+            r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
+            break
+    r.seconds = time.time() - t0
+    text = open(log, "rb").read().decode("utf-8", "replace")
+    for m in re.finditer(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", text, re.M):
+        r.passed += int(m.group(1))
+        r.failed += int(m.group(2))
+        r.skipped += int(m.group(3))
+    if r.skipped:
+        r.skips["#[ignore] in terminal/crates"] = r.skipped
+    r.failures += [m.group(1) for m in re.finditer(r"^test (\S+) \.\.\. FAILED$", text, re.M)]
+    return finish(r, 1 if rc is None else rc, rc is None, log)
+
+
 def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
     def run(ctx):
         r = Result(name)
@@ -450,6 +489,7 @@ def step_app_gate(ctx):
 STEP_FUNCS = {
     "app-gate": step_app_gate,
     "cmake-cpu": step_cmake,
+    "rust": step_rust,
     "py-tests": step_pytest("py-tests", ["terminal/tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
     "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], cwd=TERMINAL),

@@ -18,21 +18,16 @@ OLD_PS1 = ("# Strata Terminal launcher for PowerShell. It finds a Python in a fi
 
 
 class Layout(unittest.TestCase):
-    def test_no_strata_ps1_is_shipped(self):
-        names = {p.name for p in (ROOT / "bin").iterdir()}
-        self.assertNotIn("strata.ps1", names)
-        self.assertIn("strata.cmd", names)
-        self.assertIn(launcher_heal.RENAMED_TO, names)
+    """After 0.2.31 the archive's only launcher is the Rust program bin\\strata.exe: no PowerShell script at all, so nothing PowerShell would
+    run first. The heal below stays for installs made before (their bin folder keeps strata.cmd)."""
 
-    def test_the_packager_copies_the_renamed_launcher(self):
+    def test_the_archive_ships_the_rust_launcher_and_no_script(self):
+        sys.path.insert(0, str(ROOT.parent / "tools" / "packaging"))
+        import package_terminal  # noqa: PLC0415
+        self.assertEqual(package_terminal.launcher_name("windows-x86_64"), "strata.exe")
         text = (ROOT.parent / "tools" / "packaging" / "package_terminal.py").read_text(encoding="utf-8")
-        self.assertIn('["strata.cmd", "strata-direct.ps1"]', text)
-        self.assertNotIn('"strata.ps1"', text)
-
-    def test_the_direct_launcher_says_why_it_is_not_called_strata_ps1(self):
-        text = (ROOT / "bin" / launcher_heal.RENAMED_TO).read_text(encoding="utf-8")
-        self.assertTrue(text.startswith(launcher_heal.HEADER))
-        self.assertIn("-ExecutionPolicy Bypass -File bin\\strata-direct.ps1", text)
+        for script in ('"strata.ps1"', '"strata.cmd"', f'"{launcher_heal.RENAMED_TO}"'):
+            self.assertNotIn(script, text)
 
 
 class Heal(unittest.TestCase):

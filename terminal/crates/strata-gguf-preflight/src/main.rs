@@ -12,15 +12,30 @@ const PROTOCOL: &str = "1";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.len() != 4 || args[0] != "--strata-protocol" || args[1] != PROTOCOL || args[2] != "inspect" {
+    if args.len() != 4
+        || args[0] != "--strata-protocol"
+        || args[1] != PROTOCOL
+        || args[2] != "inspect"
+    {
         eprintln!("usage: strata-gguf-preflight --strata-protocol 1 inspect <shard.gguf>");
         process::exit(2);
     }
     match inspect_metadata(Path::new(&args[3])) {
-        Ok(report) => println!("{{\"protocol\":1,\"ok\":true,\"result\":{}}}", report.to_json()),
+        Ok(report) => println!(
+            "{{\"protocol\":1,\"ok\":true,\"result\":{}}}",
+            report.to_json()
+        ),
         Err(err) => {
-            let code = if (1..=255).contains(&err.code) { err.code } else { 5 };
-            println!("{{\"protocol\":1,\"ok\":false,\"error\":{{\"code\":{},\"message\":{}}}}}", code, json_escape(&err.message));
+            let code = if (1..=255).contains(&err.code) {
+                err.code
+            } else {
+                5
+            };
+            println!(
+                "{{\"protocol\":1,\"ok\":false,\"error\":{{\"code\":{},\"message\":{}}}}}",
+                code,
+                json_escape(&err.message)
+            );
         }
     }
 }

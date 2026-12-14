@@ -1,5 +1,5 @@
-"""The terminal archive's pins: the interpreter digests, the hash-pinned wheel locks, and the launchers that prefer the
-bundled runtime. Offline: nothing is downloaded (the build and the smoke test do that)."""
+"""The terminal archive's pins: the interpreter digests, the hash-pinned wheel locks, and the launcher built for each target.
+Offline: nothing is downloaded (the build and the smoke test do that)."""
 
 import re
 import sys
@@ -111,15 +111,15 @@ class WheelLocks(unittest.TestCase):
 
 
 class Launchers(unittest.TestCase):
-    def test_wrappers_prefer_the_bundled_runtime(self):
-        cmd = (ROOT / "bin" / "strata.cmd").read_text(encoding="utf-8")
-        ps1 = (ROOT / "bin" / "strata-direct.ps1").read_text(encoding="utf-8")
-        sh = (ROOT / "bin" / "strata").read_text(encoding="utf-8")
-        self.assertLess(cmd.index("python\\python.exe"), cmd.index("py -3"))
-        self.assertLess(ps1.index("python\\python.exe"), ps1.index("'py', '-3'"))
-        self.assertLess(sh.index("python/bin/python3"), sh.index("command -v python3"))
-        for text in (cmd, ps1, sh):
-            self.assertIn("PYTHONNOUSERSITE", text)
+    def test_every_target_builds_the_launcher(self):
+        """bin/strata is terminal/crates/strata-launcher, built for each archive target; its search order (the bundled runtime first, with
+        PYTHONNOUSERSITE) is tested in that crate. Linux builds are static (musl), so the launcher has no glibc floor to keep."""
+        self.assertEqual(set(pt.LAUNCHER_TARGETS), set(pt.PYTHON_PINS))
+        for target, triple in pt.LAUNCHER_TARGETS.items():
+            with self.subTest(target):
+                if target.startswith("linux"):
+                    self.assertTrue(triple.endswith("-unknown-linux-musl"), triple)
+                self.assertEqual(pt.launcher_name(target), "strata.exe" if target.startswith("windows") else "strata")
 
     def test_start_here_setup_and_update_use_it(self):
         bat = (ROOT.parent / "START-HERE.bat").read_text(encoding="utf-8")

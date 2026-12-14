@@ -1,0 +1,20 @@
+[package]
+name = "strata-launcher"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The `strata` command: finds the Python that runs the Terminal and hands it the command line unchanged."
+
+[[bin]]
+name = "strata"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+ctrlc = "3.5"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

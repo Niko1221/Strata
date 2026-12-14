@@ -22,6 +22,14 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 function Die([string]$msg) { [Console]::Error.WriteLine("strata installer: $msg"); throw "strata installer stopped" }
+# The Terminal's start program in a folder: bin\strata.exe, or bin\strata.cmd in an archive from before the Rust launcher (0.2.31 and earlier).
+function Find-Launcher([string]$folder) {
+    foreach ($name in 'strata.exe', 'strata.cmd') {
+        $path = Join-Path $folder "bin\$name"
+        if (Test-Path -LiteralPath $path) { return $path }
+    }
+    return $null
+}
 # older Windows 10 builds offer only TLS 1.0/1.1 to Windows PowerShell 5.1, and GitHub accepts only 1.2; a company proxy may want the Windows sign-in
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 try { if ([Net.WebRequest]::DefaultWebProxy) { [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
@@ -170,8 +178,8 @@ try {
     }
     catch { Remove-Item -Recurse -Force $incoming -ErrorAction SilentlyContinue; Die "the archive could not be unpacked ($($_.Exception.Message)). $tooLong Nothing was installed." }
     # the archive of a release folder is rooted at the bundle itself (control package) or in one folder (terminal archive)
-    if (-not (Test-Path (Join-Path $incoming 'bin\strata.cmd'))) {
-        $inner = Get-ChildItem $incoming -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'bin\strata.cmd') } | Select-Object -First 1
+    if (-not (Find-Launcher $incoming)) {
+        $inner = Get-ChildItem $incoming -Directory | Where-Object { Find-Launcher $_.FullName } | Select-Object -First 1
         if (-not $inner) { Remove-Item -Recurse -Force $incoming; Die 'the archive does not look like a Strata Terminal.' }
         $moved = "$dest.moved"; Move-Item $inner.FullName $moved; Remove-Item -Recurse -Force $incoming; Move-Item $moved $incoming
     }
@@ -182,7 +190,7 @@ try {
         $env:STRATA_UPDATE_TRUSTED_KEYS = $trust
     }
     Write-Host "Checking the release's signature..."
-    $strata = Join-Path $incoming 'bin\strata.cmd'
+    $strata = Find-Launcher $incoming
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'      # a native program's stderr note must not stop the script
     $out = & $strata update --check --no-engine --feed $feed 2>&1 | Out-String
     $code = $LASTEXITCODE
@@ -199,28 +207,30 @@ try {
         catch { Remove-Item -Recurse -Force $incoming -ErrorAction SilentlyContinue; Die "Strata $version is already installed and a program is using it (a Strata window or server is running). Close it (run: strata launch --stop), then run this again. Nothing was changed." }
     }
     Move-Item $incoming $dest
+    $launcher = Find-Launcher $dest
     $current = Join-Path $data 'terminal\current'
     if (Test-Path $current) { cmd /c rmdir "$current" | Out-Null }
     cmd /c mklink /J "$current" "$dest" | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $current 'bin\strata.cmd'))) {
+    if ($LASTEXITCODE -ne 0 -or -not (Find-Launcher $current)) {
         # a drive that cannot hold a junction (not NTFS) or a policy that forbids it: a small launcher in its place does the same job
         try {
             if (Test-Path $current) { Remove-Item -Recurse -Force $current -ErrorAction SilentlyContinue }
             New-Item -ItemType Directory -Force -Path (Join-Path $current 'bin') | Out-Null
-            Set-Content -Encoding Ascii -Path (Join-Path $current 'bin\strata.cmd') -Value @('@echo off', ('"' + (Join-Path $dest 'bin\strata.cmd') + '" %*'))
+            Set-Content -Encoding Ascii -Path (Join-Path $current 'bin\strata.cmd') -Value @('@echo off', ('"' + $launcher + '" %*'))
             Set-Content -Encoding Ascii -Path (Join-Path $current 'current.txt') -Value $dest
             Write-Host '  (this drive could not make a link, so a small launcher was used instead)'
         }
-        catch { Die "Strata was unpacked but its start command could not be set up ($($_.Exception.Message)). Run it directly: $dest\bin\strata.cmd" }
+        catch { Die "Strata was unpacked but its start command could not be set up ($($_.Exception.Message)). Run it directly: $launcher" }
     }
     $bin = Join-Path $current 'bin'
+    $program = Find-Launcher $current
     if ($env:STRATA_NO_PATH -ne '1') {
         try { [void](Add-ToUserPath $bin) }
-        catch { Write-Host "  (your user PATH could not be changed: $($_.Exception.Message). Run $bin\strata.cmd, or add that folder to PATH yourself.)" }
+        catch { Write-Host "  (your user PATH could not be changed: $($_.Exception.Message). Run $program, or add that folder to PATH yourself.)" }
         $env:Path = "$env:Path;$bin"
     }
     Write-Host 'Installed. Run: strata launch'
-    if ($env:STRATA_NO_PATH -eq '1') { Write-Host "  (the program is $bin\strata.cmd)" }
+    if ($env:STRATA_NO_PATH -eq '1') { Write-Host "  (the program is $program)" }
     else { Write-Host '  (open a new terminal window if the command is not found yet)' }
 }
 finally {

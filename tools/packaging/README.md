@@ -120,10 +120,14 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
 - The interpreter is python-build-standalone CPython 3.12.15, digest-checked at build time.
 - Packages come from `packaging/locks/runtime-<target>-cp312.txt` and are installed with
   `pip install --require-hashes --no-deps --only-binary=:all:` at build time only. `lock_wheels.py` makes the lock; review its diff when a pin changes.
-- Wrappers: `bin/strata.cmd` and `bin/strata-direct.ps1` on Windows (never a `strata.ps1`: PowerShell would run it before `strata.cmd`, and the default execution policy refuses it), `bin/strata` on POSIX. `START-HERE.bat`, `SETUP.bat`, `UPDATE.bat`, `setup.sh`
+- The launcher: `bin/strata` (`bin/strata.exe` on Windows), the Rust program of `terminal/crates/strata-launcher`, built with cargo for the target
+  (`LAUNCHER_TARGETS`: static musl on Linux, so it has no glibc floor). The builder needs Rust 1.85 or newer, and on Linux
+  `rustup target add x86_64-unknown-linux-musl` (`aarch64-unknown-linux-musl` on the Spark). The build runs `bin/strata --version` in a clean
+  environment and stops when it does not start the bundled interpreter. Archives up to 0.2.31 carried scripts instead (`bin/strata.cmd`,
+  `bin/strata-direct.ps1`, a sh `bin/strata`); install.ps1 still installs those. `START-HERE.bat`, `SETUP.bat`, `UPDATE.bat`, `setup.sh`
   and `update.sh` use a `python/` folder beside them when there is one.
 - `smoke_terminal.py <archive>` extracts an archive into a clean environment (a path with a space, a PATH with no Python) and runs
-  `--version`, `doctor`, `profile list`, `install` and `serve --engine mock`.
+  `--version`, an argument with `& | < > ^ " %` (it must reach Python unchanged), `doctor`, `profile list`, `install` and `serve --engine mock`.
 - Check each archive's `BUNDLE.json` and lock digests. An old archive is not upgraded when the source lock changes.
 
 ## What a platform must produce before it is qualified

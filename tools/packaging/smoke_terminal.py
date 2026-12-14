@@ -9,6 +9,7 @@ dirname/readlink/cat and nothing else), no PYTHON* variables, a private user pro
 anything reaching for the internet fails loudly. It then checks, through the bundled launcher:
 
     strata --version              must name the interpreter inside the extracted folder
+    strata complete --shell X     X has & | < > ^ " % and spaces in it: it must reach Python unchanged
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -53,7 +54,7 @@ def extract(archive: Path, dest: Path) -> Path:
     return roots[0]
 
 
-def clean_env(sandbox: Path) -> tuple[dict, list[str]]:
+def clean_env(sandbox: Path) -> dict:
     home = sandbox / "home"
     home.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
@@ -63,7 +64,6 @@ def clean_env(sandbox: Path) -> tuple[dict, list[str]]:
                "TEMP": str(sandbox / "tmp"), "TMP": str(sandbox / "tmp"), "USERPROFILE": str(home),
                "APPDATA": str(home / "AppData" / "Roaming"), "LOCALAPPDATA": str(home / "AppData" / "Local"),
                "HOMEDRIVE": "C:", "HOMEPATH": str(home)[2:], "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
-        shell = ["cmd", "/c"]
     else:
         minimal = sandbox / "minbin"
         minimal.mkdir(parents=True, exist_ok=True)
@@ -73,29 +73,24 @@ def clean_env(sandbox: Path) -> tuple[dict, list[str]]:
                 (minimal / tool).symlink_to(found)
         env = {"PATH": str(minimal), "HOME": str(home), "TMPDIR": str(sandbox / "tmp"),
                "XDG_CONFIG_HOME": str(home / ".config"), "LANG": "C.UTF-8"}
-        shell = []
     (sandbox / "tmp").mkdir(parents=True, exist_ok=True)
     # anything that reaches for the internet fails loudly; the loopback server is unaffected
     env.update({"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
                 "NO_PROXY": "127.0.0.1,localhost", "PIP_NO_INDEX": "1"})
-    return env, shell
+    return env
+
+
+#: An argument a shell must not change on its way to Python: cmd.exe re-read these characters in the old strata.cmd launcher.
+AWKWARD_ARGUMENT = 'a & b | c < d > e ^ f "g" %PATH%'
 
 
 def launcher(root: Path) -> list[str]:
-    return [str(root / "bin" / "strata.cmd")] if os.name == "nt" else [str(root / "bin" / "strata")]
-
-
-def as_command(args: list[str]):
-    """What to hand to subprocess. A .cmd launcher in a folder with a space needs cmd's /s rule (strip only the outer
-    pair of quotes), the way a user's shell does it."""
-    if os.name != "nt":
-        return args
-    return 'cmd.exe /d /s /c "' + subprocess.list2cmdline(args) + '"'
+    return [str(root / "bin" / ("strata.exe" if os.name == "nt" else "strata"))]
 
 
 def run(cmd: list[str], env: dict, cwd: Path, timeout: int = 120) -> dict:
     t = time.time()
-    r = subprocess.run(as_command(cmd), env=env, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(cmd, env=env, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
     return {"cmd": " ".join(cmd), "rc": r.returncode, "seconds": round(time.time() - t, 2),
             "stdout": r.stdout, "stderr": r.stderr}
 
@@ -141,7 +136,7 @@ def main() -> int:
     proc = None
     try:
         root = extract(archive, sandbox / "extract")
-        env, _ = clean_env(sandbox)
+        env = clean_env(sandbox)
         results["root"] = str(root)
         strata = launcher(root)
 
@@ -171,12 +166,10 @@ def main() -> int:
         check("version", r["rc"] == 0 and r["stdout"].startswith("strata ") and inside,
               rc=r["rc"], output=r["stdout"].strip(), interpreter_inside_archive=inside)
 
-        if os.name == "nt":
-            ps = Path(env["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-            r = run([str(ps), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(root / "bin" / "strata-direct.ps1"),
-                     "--version"], env, root)
-            check("version (strata-direct.ps1)", r["rc"] == 0 and inside_archive(root, r["stdout"]),
-                  rc=r["rc"], output=r["stdout"].strip(), stderr=r["stderr"].strip()[:200])
+        # argparse names the refused value: it shows what reached Python
+        r = run([*strata, "complete", "--shell", AWKWARD_ARGUMENT], env, root)
+        check("arguments reach Python unchanged", r["rc"] == 2 and f"invalid choice: '{AWKWARD_ARGUMENT}'" in r["stderr"],
+              rc=r["rc"], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)
         check("doctor", r["rc"] == 0, rc=r["rc"], output=r["stdout"].strip()[:600])
@@ -202,8 +195,8 @@ def main() -> int:
         port = free_port()
         log = sandbox / "serve.log"
         with log.open("wb") as lf:
-            proc = subprocess.Popen(as_command([*strata, "serve", "--profile", str(cfg), "--engine", "mock",
-                                                "--port", str(port), "--host", "127.0.0.1"]),
+            proc = subprocess.Popen([*strata, "serve", "--profile", str(cfg), "--engine", "mock",
+                                     "--port", str(port), "--host", "127.0.0.1"],
                                     env=env, cwd=str(root), stdout=lf, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL)
         health = None

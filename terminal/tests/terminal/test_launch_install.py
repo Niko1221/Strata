@@ -21,9 +21,24 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT.parent / "tools" / "packaging"))
 sys.path.insert(0, str(ROOT))
 import make_local_feed as mlf  # noqa: E402
+import package_terminal as pt  # noqa: E402
 
 # the fixture Terminal is built for the machine the test runs on: install.sh picks its archive by uname
 PLAT = "linux-aarch64" if sys.platform.startswith("linux") and platform.machine().lower() in ("aarch64", "arm64") else "linux-x86_64"
+
+
+def real_install_problem() -> str | None:
+    """Why the real install.sh run cannot happen here, or None. Its Terminal starts through bin/strata, the Rust launcher, built the way
+    package_terminal.py builds it (static musl on Linux)."""
+    if os.name == "nt" or not (shutil.which("sh") and shutil.which("curl") and shutil.which("tar")):
+        return "the real install.sh run needs POSIX sh, curl and tar"
+    if not (shutil.which("cargo") and shutil.which("rustc")):
+        return "the fixture's bin/strata is the Rust launcher, and cargo is not installed"
+    triple = pt.LAUNCHER_TARGETS[PLAT]
+    libdir = subprocess.run(["rustc", "--print", "target-libdir", "--target", triple], capture_output=True, text=True).stdout.strip()
+    if not (libdir and Path(libdir).is_dir()):
+        return f"the fixture's bin/strata is built for {triple}, which is not installed (rustup target add {triple})"
+    return None
 
 
 class Scripts(unittest.TestCase):
@@ -60,15 +75,29 @@ class Scripts(unittest.TestCase):
 
 
 class Feed(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.problem = real_install_problem()
+        cls.builds = tempfile.TemporaryDirectory()
+        cls.launcher = None if cls.problem else pt.build_launcher(PLAT, Path(cls.builds.name))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.builds.cleanup()
+
     def make_bundle(self, work: Path) -> Path:
-        """A tiny terminal archive that is a working `strata` (the repo's own source with the system Python)."""
+        """A tiny terminal archive that is a working `strata` (the repo's own source with the system Python). Where the real install run is
+        skipped, its bin/strata is a stand-in file: only the feed files are checked there."""
         top = work / "bundle" / ("strata-terminal-9.9.9-" + PLAT)
         top.mkdir(parents=True)
         for name in ("strata.py", "strata_cli", "strata_control", "serve"):
             src = ROOT / name
             (shutil.copytree(src, top / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")) if src.is_dir() else shutil.copy2(src, top / name))
         (top / "bin").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "bin" / "strata", top / "bin" / "strata")
+        if self.launcher:
+            shutil.copy2(self.launcher, top / "bin" / "strata")
+        else:
+            (top / "bin" / "strata").write_text("not run here: " + self.problem + "\n", encoding="utf-8")
         (top / "bin" / "strata").chmod(0o755)
         (top / "VERSION").write_text("9.9.9\n", encoding="utf-8")
         archive = work / ("strata-terminal-9.9.9-" + PLAT + ".tar.gz")
@@ -100,8 +129,8 @@ class Feed(unittest.TestCase):
             doc = json.loads((feed / "strata-feed.json").read_text())
             self.assertEqual(doc["control"]["packages"][0]["sha256"], line[3])
             self.assertNotIn("seed", (feed / "test-trust.json").read_text())      # only the public key is published
-            if os.name == "nt" or not (shutil.which("sh") and shutil.which("curl") and shutil.which("tar")):
-                self.skipTest("the real install.sh run needs POSIX sh, curl and tar")
+            if self.problem:
+                self.skipTest(self.problem)
             handler = partial(SimpleHTTPRequestHandler, directory=str(feed))
             handler.log_message = lambda *a, **k: None                                   # type: ignore[attr-defined]
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -171,8 +200,8 @@ class Feed(unittest.TestCase):
                     shutil.copy2(release / ("strata-feed.json" + suffix), release / ("strata-feed-linux-aarch64.json" + suffix))
             shutil.copy2(ROOT.parent / "tools" / "packaging" / "install.sh", release / "install.sh")                   # uploaded unchanged
             shutil.copy2(work / "keys" / "feed-key.pub.json", release / "test-trust.json")
-            if os.name == "nt" or not (shutil.which("sh") and shutil.which("curl") and shutil.which("tar")):
-                self.skipTest("the real install.sh run needs POSIX sh, curl and tar")
+            if self.problem:
+                self.skipTest(self.problem)
             handler = partial(SimpleHTTPRequestHandler, directory=str(release))
             handler.log_message = lambda *a, **k: None                                   # type: ignore[attr-defined]
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler)

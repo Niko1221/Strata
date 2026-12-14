@@ -4,6 +4,8 @@
 
 # local Python environment (rebuilt in the image)
 .venv/
+# the Rust build folder (the launcher is built again in the image)
+terminal/crates/target/
 __pycache__/
 *.pyc
 .pytest_cache/

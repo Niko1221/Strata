@@ -45,9 +45,8 @@ class CyrillicFolder(unittest.TestCase):
         self.assertEqual(out[1], "True")
 
     def test_windows_launchers_set_utf8_mode(self):
-        for name in ("../START-HERE.bat", "bin/strata.cmd", "bin/strata-direct.ps1"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            self.assertIn("PYTHONUTF8", text, name)
+        # bin\\strata.exe sets it too: terminal/crates/strata-launcher tests that on Windows
+        self.assertIn("PYTHONUTF8", (ROOT.parent / "START-HERE.bat").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

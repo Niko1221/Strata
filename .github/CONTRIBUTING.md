@@ -79,6 +79,7 @@ passed, failed, skipped and not run. Run the **whole** step set, or at least eve
 | `py-tools` | `pytest terminal/tools/test_*.py tools/test_*.py` |
 | `host-typecheck`, `host-test`, `host-build` | `npm run typecheck`, `npm test`, `npm run build` in `app/host` |
 | `cmake-cpu` | the CPU CMake preset (MSVC on Windows), build and CTest |
+| `rust` | `terminal/crates`: `cargo fmt --check`, clippy with warnings as errors, `cargo test` (needs Rust 1.85 or newer) |
 | `snapshot`, `docs` | the config snapshot (needs Node 24) and the documentation checks |
 
 - Running only the test folder next to the code you changed is not enough. A switch, a default, a model table or a data file
@@ -87,7 +88,7 @@ passed, failed, skipped and not run. Run the **whole** step set, or at least eve
 - A test that is wrong for one platform is fixed for that platform (a fixture that describes the Linux PC pins it, a Windows
   checkout reads its files with CRLF line ends). Never delete or skip a test to get green, and say in the commit why a test changed.
 - Windows: use a checkout with `core.autocrlf=true` (GitHub's runner has it) and the MSVC compiler; `python tools/check --only py-tests --shard 1/4`
-  runs a third of the test files for a machine that only allows short jobs. macOS: `py-tools` and the host steps (Chrome or Edge installed).
+  runs a third of the test files for a machine that only allows short jobs. macOS: `rust`, `py-tools` and the host steps (Chrome or Edge installed).
 - Report what you ran: the command, the platform and the table it printed.
 
 ## Show the validation you actually performed

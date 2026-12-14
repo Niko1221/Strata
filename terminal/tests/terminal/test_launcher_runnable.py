@@ -1,7 +1,8 @@
-"""#4312 / #4309: bin/strata and docker/entrypoint.sh ask the interpreter itself when `test -x` says no (a container runtime's seccomp profile
-can deny access(X_OK) for a file the shell still runs: Docker 19.03.15's default profile in the reporter's case). The helper is taken out of
-each script and run on its own: a directory and a file that does not run are refused, a runnable interpreter is taken. (The seccomp case
-itself needs that Docker; not reproduced here.)"""
+"""#4312 / #4309: docker/entrypoint.sh asks the interpreter itself when `test -x` says no (a container runtime's seccomp profile can deny
+access(X_OK) for a file the shell still runs: Docker 19.03.15's default profile in the reporter's case). The helper is taken out of the
+script and run on its own: a directory and a file that does not run are refused, a runnable interpreter is taken. (The seccomp case itself
+needs that Docker; not reproduced here.) The Terminal's own launcher, bin/strata, reads the file's mode with stat instead of access(X_OK):
+terminal/crates/strata-launcher tests it."""
 
 from __future__ import annotations
 
@@ -30,16 +31,16 @@ class Runnable(unittest.TestCase):
         code = helper(script, name) + f'{name} "$1"\n'
         return subprocess.run(["sh", "-c", code, "sh", path], capture_output=True).returncode == 0
 
-    def test_both_scripts(self):
-        for script, name in (("bin/strata", "is_runnable"), ("../tools/docker/entrypoint.sh", "python_usable")):
-            with self.subTest(script=script), tempfile.TemporaryDirectory() as d:
-                folder = Path(d)
-                self.assertFalse(self.check(script, name, str(folder)))                       # a directory is never a Python
-                plain = folder / "python3"
-                plain.write_text("not a program\n")
-                self.assertFalse(self.check(script, name, str(plain)))                        # not runnable at all
-                self.assertTrue(self.check(script, name, sys.executable))                     # a real interpreter
-                self.assertFalse(self.check(script, name, str(folder / "missing")))
+    def test_the_entrypoint_helper(self):
+        script, name = "../tools/docker/entrypoint.sh", "python_usable"
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            self.assertFalse(self.check(script, name, str(folder)))                       # a directory is never a Python
+            plain = folder / "python3"
+            plain.write_text("not a program\n")
+            self.assertFalse(self.check(script, name, str(plain)))                        # not runnable at all
+            self.assertTrue(self.check(script, name, sys.executable))                     # a real interpreter
+            self.assertFalse(self.check(script, name, str(folder / "missing")))
 
 
 if __name__ == "__main__":

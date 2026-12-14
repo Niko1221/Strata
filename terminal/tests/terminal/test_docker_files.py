@@ -153,6 +153,22 @@ class Dockerfiles(unittest.TestCase):
         self.assertIn("binary_deps.py", text)
         self.assertIn("ldd", text)                       # the finished image resolves every library of the package
 
+    def test_the_terminal_stage_builds_the_launcher(self):
+        """package_terminal.py builds bin/strata with cargo for LAUNCHER_TARGETS["linux-x86_64"] (static musl): the Terminal stage of both
+        Dockerfiles starts from the Rust image of the workspace's rust-version and adds that target, and build.sh puts the workspace into the
+        context."""
+        pt = ast.parse((ROOT.parent / "tools" / "packaging" / "package_terminal.py").read_text(encoding="utf-8"))
+        targets = next(ast.literal_eval(node.value) for node in pt.body
+                       if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "LAUNCHER_TARGETS" for t in node.targets))
+        msrv = re.search(r'(?m)^rust-version = "([^"]+)"', (ROOT / "crates" / "Cargo.toml").read_text(encoding="utf-8")).group(1)
+        for f in self.FILES:
+            text = f.read_text(encoding="utf-8")
+            self.assertRegex(text, r"(?m)^ARG RUST_IMAGE=rust:%s-" % re.escape(msrv), f.name)
+            self.assertRegex(text, r"(?m)^FROM \$\{RUST_IMAGE\} AS terminal$", f.name)
+            self.assertIn("rustup target add " + targets["linux-x86_64"], text, f.name)
+        paths = re.search(r'^paths="([^"]+)"', (DOCKER / "build.sh").read_text(encoding="utf-8"), re.M).group(1).split()
+        self.assertIn("terminal/crates", paths)
+
     def test_source_dockerfile_packages_shape_engines(self):
         text = (DOCKER / "Dockerfile.src").read_text(encoding="utf-8")
         self.assertIn("--shape hy4", text)

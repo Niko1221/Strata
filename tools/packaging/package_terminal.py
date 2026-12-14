@@ -4,7 +4,7 @@
 The requirement this exists for (checklist P04, and the owner's rule that starting or serving never fetches Python
 packages from the internet): a user installs the terminal without Desktop, and needs no development checkout, no
 system Python, no pip run, no compiler. So the archive carries its own Python runtime and its own dependencies, and
-the `strata` launchers prefer them.
+the `strata` launcher prefers them.
 
 What goes in
 ------------
@@ -22,7 +22,10 @@ What goes in
 * the read-only tooling under `tools/` that the terminal paths import. Everything else under `tools/` is engine
   installation and preparation work and is deliberately excluded: the serving import graph must not pull it in
   (tests/terminal/test_no_acquisition.py checks that);
-* launchers: `bin/strata.cmd` and `bin/strata-direct.ps1` (Windows; the PowerShell one is not called strata.ps1, which PowerShell would run before strata.cmd), `bin/strata` (Linux, macOS).
+* the launcher: `bin/strata` (`bin/strata.exe` on Windows), the Rust program of terminal/crates/strata-launcher, built with cargo at
+  BUILD time for the target (Cargo.lock as it is, `--locked`). It replaces the script launchers of earlier archives (strata.cmd,
+  strata-direct.ps1, the sh script). The build then runs `bin/strata --version` in a clean environment: it must start the bundled
+  interpreter.
 
 What does NOT go in
 -------------------
@@ -37,7 +40,9 @@ Usage
     python packaging/package_terminal.py --out /tmp/x --skip-deps                  # layout check only
 
 An archive for a target must be built on that target: the lock is installed with the bundled interpreter, which runs
-only there. `packaging/smoke_terminal.py <archive>` extracts one into a clean environment and runs it.
+only there. The builder needs Rust 1.85 or newer, and on Linux the static musl target of the launcher (LAUNCHER_TARGETS):
+`rustup target add x86_64-unknown-linux-musl` (aarch64-unknown-linux-musl on the Spark).
+`packaging/smoke_terminal.py <archive>` extracts one into a clean environment and runs it.
 """
 
 from __future__ import annotations
@@ -57,8 +62,11 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+import smoke_terminal
+
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "terminal"          # the Terminal's source tree: the same layout as the archive
+CRATES = ROOT / "crates"          # the Rust workspace the launcher is built from
 LOCKS = REPO / "tools" / "packaging" / "locks"
 
 PBS_RELEASE = "20261009"
@@ -94,6 +102,15 @@ for _pin in PYTHON_PINS.values():
 
 #: Kept for callers of the Mac-only script: the macOS pin.
 PYTHON_PIN = {**PYTHON_PINS["darwin-arm64"], "target": "darwin-arm64"}
+
+#: The Rust target the launcher is built for, per archive target. Linux is static (musl): the launcher needs no glibc, so it stays under
+#: every glibc floor of a release (the plan's `glibc_floor`, release/scan_tar_abi.py) whatever the builder's own glibc is.
+LAUNCHER_TARGETS = {
+    "windows-x86_64": "x86_64-pc-windows-msvc",
+    "linux-x86_64": "x86_64-unknown-linux-musl",
+    "linux-aarch64": "aarch64-unknown-linux-musl",
+    "darwin-arm64": "aarch64-apple-darwin",
+}
 
 #: The application, as paths relative to ROOT (copied to the same place in the archive).
 PAYLOAD = (
@@ -167,6 +184,37 @@ def host_target() -> str:
     if sys.platform == "darwin" and machine in ("arm64", "aarch64"):
         return "darwin-arm64"
     raise SystemExit(f"no terminal target for {sys.platform}/{machine}")
+
+
+def launcher_name(target: str) -> str:
+    return "strata.exe" if target.startswith("windows") else "strata"
+
+
+def build_launcher(target: str, work: Path) -> Path:
+    """Build the launcher for `target` with cargo into the folder `work`; the program's path."""
+    cargo = shutil.which("cargo")
+    if not cargo:
+        raise SystemExit("cargo was not found: bin/strata is built from terminal/crates with Rust 1.85 or newer (https://rustup.rs)")
+    triple = LAUNCHER_TARGETS[target]
+    print(f"building the launcher for {triple}")
+    done = subprocess.run([cargo, "build", "--release", "--locked", "-p", "strata-launcher", "--target", triple],
+                          cwd=str(CRATES), env={**os.environ, "CARGO_TARGET_DIR": str(work)})
+    if done.returncode != 0:
+        raise SystemExit(f"the launcher did not build for {triple} (exit {done.returncode}). "
+                         f"A Rust target that is not installed yet is added with: rustup target add {triple}")
+    return work / triple / "release" / launcher_name(target)
+
+
+def check_launcher(root: Path, launcher: Path, scratch: Path) -> str:
+    """`strata --version` through the bundle's launcher, in smoke_terminal.py's clean environment (no other Python, a private home, so the
+    builder's own Strata settings and a newer Control it has installed stay out). It must start the bundled interpreter; its first line."""
+    env = smoke_terminal.clean_env(scratch)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"             # nothing the check imports may leave compiled files in the bundle
+    done = subprocess.run([str(launcher), "--version"], env=env, cwd=str(root), capture_output=True, text=True, timeout=120)
+    if done.returncode != 0 or not smoke_terminal.inside_archive(root, done.stdout):
+        raise SystemExit(f"bin/{launcher.name} --version did not start the bundled interpreter (exit {done.returncode}): "
+                         f"{(done.stdout + done.stderr).strip()[:400]}")
+    return done.stdout.strip().splitlines()[0]
 
 
 def sha256(path: Path) -> str:
@@ -296,7 +344,7 @@ def install_locked(py: Path, lock: Path, root: Path, wheelhouse: Path | None = N
 
 def drop_build_path_launchers(root: Path, staging: Path, target: str) -> list[str]:
     """pip writes console-script launchers that name the build-time interpreter by absolute path: they break the
-    moment the archive is extracted elsewhere. `python -m <module>` and the `strata` launchers replace them."""
+    moment the archive is extracted elsewhere. `python -m <module>` and the `strata` launcher replace them."""
     gone = []
     if target.startswith("windows"):
         scripts = root / "python" / "Scripts"
@@ -572,11 +620,9 @@ def main() -> int:
 
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
-        launchers = ["strata.cmd", "strata-direct.ps1"] if target.startswith("windows") else ["strata"]
-        for launcher in launchers:
-            shutil.copy2(ROOT / "bin" / launcher, bin_dir / launcher)
-            if launcher == "strata":
-                (bin_dir / launcher).chmod(0o755)
+        launcher = bin_dir / launcher_name(target)
+        shutil.copy2(build_launcher(target, staging / "cargo-target"), launcher)
+        launcher.chmod(0o755)
 
         installed: dict[str, str] = {}
         removed: list[str] = []
@@ -600,6 +646,10 @@ def main() -> int:
         print("  " + (probe.stdout.strip() or probe.stderr.strip()[:200]))
         if not args.skip_deps and probe.returncode != 0:
             raise SystemExit("the bundled interpreter cannot import the runtime packages")
+        launcher_version = None
+        if target == host_target():
+            launcher_version = check_launcher(root, launcher, staging / "launcher-check")
+            print(f"  bin/{launcher.name} --version: {launcher_version}")
 
         (root / "README.txt").write_text(_readme(version, target), encoding="utf-8")
 
@@ -623,6 +673,8 @@ def main() -> int:
             "lock": {"file": lock.relative_to(REPO).as_posix(), "sha256": sha256(lock),
                      "install": "pip install --require-hashes --no-deps --only-binary=:all: (build time only)"},
             "installed": installed,
+            "launcher": {"file": f"bin/{launcher.name}", "sha256": sha256(launcher), "rust_target": LAUNCHER_TARGETS[target],
+                         "source": "terminal/crates/strata-launcher (cargo build --release --locked)", "version_check": launcher_version},
             "launchers_removed": removed,
             "pip_removed": pip_removed,
             "payload": list(PAYLOAD),
@@ -651,12 +703,11 @@ def _source_version() -> str:
 
 def _readme(version: str, target: str) -> str:
     win = target.startswith("windows")
-    ext = "zip" if win else "tar.gz"
     stem = f"strata-terminal-{version}-{target}"
     if win:
         install = f"""    Expand-Archive {stem}.zip .
     cd {stem}
-    .\\bin\\strata.cmd --help
+    .\\bin\\strata.exe --help
 
 Put `bin\\` on your PATH to get the `strata` command everywhere (cmd.exe and PowerShell):
 
