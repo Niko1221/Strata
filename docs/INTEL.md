@@ -419,6 +419,19 @@ prefill path (`moe_mmq.cu`) is not built. `--peer-device` (a second GPU as an ex
 message. The sm_90 thread-block-cluster sampler and QSA top-k have no SYCL counterpart. Images on the llama.cpp config are not wired;
 on the SYCL port they are ([Pictures](#pictures-on-an-arc)).
 
+## Qwen4-35B-A3B GGUF on Battlemage
+
+The engine can keep the entire expert cache resident and use owned prompt buffers when both fit on a single Battlemage GPU. Explicit `--prefill-borrow` and `--no-prefill-borrow` remain available. The resident kernel groups require separate prompt buffers and a single request slot.
+
+| Setting | Effect |
+|---|---|
+| `STRATA_SYCL_QWEN4_VERIFY=0` | Disable the resident Qwen4 kernel groups. |
+| `STRATA_SYCL_QWEN4_EXPERTS=0` | Disable the resident Qwen4 expert dequantization path. |
+| `STRATA_SYCL_QWEN4_IQ4=0` | Disable the resident IQ4_XS expert specialization. |
+| `STRATA_SYCL_QWEN4_MOE_DOWN=0` | Disable fused router planning, resident Q8_0 shared projection and ordered fused combine. |
+
+Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.
@@ -602,7 +615,7 @@ decimals. Prompt speed is unchanged.
 | `STRATA_IQ3S_GU_SLM` | no | Stage native IQ3_S gate/up activations (unreachable while the IQ3_S row reuse is on) |
 | `STRATA_IQ4NL_DOWN_SLM` | no | Stage native IQ4_NL down activations |
 | `STRATA_EXPERT_ROW_E3` | no | Three-entry tails in the IQ2_S / IQ3_XXS row-reuse path |
-| `STRATA_RESIDENT_PLAN_COMPACT` | no | Size the resident routing work-group for the entry count |
+| `STRATA_RESIDENT_PLAN_COMPACT` | no; yes for Qwen4 resident serving on Battlemage | Size the resident routing work-group for the entry count |
 | `STRATA_GR_CACHED_NORM` | no | Reuse the hyper-connection normalized input on supported layouts |
 | `STRATA_GR_REDUCE_ILP` | no | Keep partial loads in flight in the cached-lo hyper-connection reduce |
 | `STRATA_Q6_SHAPE_GRF` | no | Large GRF for bounded Q6_K projection shapes |

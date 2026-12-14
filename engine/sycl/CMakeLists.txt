@@ -795,6 +795,13 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_test(NAME bmg_native_dequant_parity COMMAND ${CMAKE_COMMAND} -E env
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS $<TARGET_FILE:iq2xxs_fused_parity> --native)
   set_tests_properties(bmg_native_dequant_parity PROPERTIES SKIP_RETURN_CODE 77)
+  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_executable(qwen4_moe_down_parity src/kernels/qwen4_moe_down_parity.cpp)
+    target_link_libraries(qwen4_moe_down_parity PRIVATE strata_kernels)
+    add_test(NAME qwen4_moe_down_parity COMMAND qwen4_moe_down_parity)
+    set_tests_properties(qwen4_moe_down_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
   add_executable(mmvq_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_bench.cpp)   # dense mmvq timing
   target_link_libraries(mmvq_bench PRIVATE strata_kernels)
   add_executable(dflash2_ring_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/dflash2_ring_test.cpp)   # DF2-SYCL: the ring log: rebuilt K/V rows are the original ones

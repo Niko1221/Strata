@@ -62,6 +62,7 @@ engine/sycl/src/kernels/cuda/native_qsa_indexer.dp.cpp
 engine/sycl/src/kernels/cuda/native_qsa_score.dp.cpp
 engine/sycl/src/kernels/cuda/native_rope.dp.cpp
 engine/sycl/src/kernels/cuda/native_router.dp.cpp
+engine/sycl/src/kernels/cuda/qwen4_route_device.hpp
 engine/sycl/src/kernels/cuda/s_gemv.dp.cpp
 engine/sycl/src/kernels/dequant_s2_parity.cpp
 engine/sycl/src/kernels/native_expert_parity.cpp
