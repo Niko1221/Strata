@@ -877,6 +877,17 @@ int main(int argc, char** argv) {
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
+        {   // slot files (SAVE / RESTORE): the model, its size, the PLE table and the KV format name what a file may be read back into
+            auto base_size = [](const std::string& path) {
+                std::error_code ec;
+                const auto sz = std::filesystem::file_size(std::filesystem::u8path(path), ec);
+                const size_t cut = path.find_last_of("/\\");
+                return (cut == std::string::npos ? path : path.substr(cut + 1)) + "/" + (ec ? std::string("?") : std::to_string(sz));
+            };
+            sc.slot_sig = "q4slot model=" + base_size(o.model) + " ple=" + (o.ple.empty() ? std::string("none") : base_size(o.ple)) +
+                          " kv=" + std::to_string(o.kv_format) + " layers=" + std::to_string(model.cfg.n_layers);
+            for (char& ch : sc.slot_sig) if (ch == '\n' || ch == '\r') ch = ' ';
+        }
         if (use_mtp) {
             sc.mtp = &mtp;
             // owner/gpu-rdna23: STRATA_RDNA23 spec-K / lookup overrides (HIP RX 7900 XT / RX 6700 XT only);

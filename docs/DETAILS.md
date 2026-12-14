@@ -953,12 +953,21 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
   rope configuration, a loaded control vector and the arithmetic switches). Sampling, seeds, draft tuning and the expert
   tier are not in it. Do not change model files while their sessions are kept. The hash detects accidental corruption and does
   not authenticate a file: restore only files this engine wrote.
-- Errors: `501` without `--slot-save-path` or with parallel requests; `400` for a slot other than 0, an unknown action, a refused
+- **Qwen4 (`strata-q4-lite`, CUDA build)** has its own file format and also saves with parallel requests (`--parallel N`): `/slots/0` to
+  `/slots/N-1`, or `/slots/auto`. `auto` saves the slot of the last request of any client, and restores into slot 0 when it is free,
+  else into a free slot; `id_slot` in the answer says which one. With several clients, name the slot. Only an idle slot is saved or
+  replaced (`503` when a request is using it); answers in other slots go on afterwards. A request that runs alone is waited for first.
+  Measured on an RTX 4070 SUPER, Compact, `--kv int8`, two slots, the file still in the system's file cache: 122,174 tokens are
+  1.51 GB, saved in 0.66 s and restored in 0.41 s; reading them the first time took 67 s. Such a file is bound to the name and size of the
+  model and PLE files, the KV format and the number of layers. It has an end mark but no hash, so a changed byte inside it is not
+  noticed, and `--session-min-free-mib` is not checked. A conversation with pictures, the Loop, `--qsa-lsa` and the paged or
+  sealed KV layouts are refused.
+- Errors: `501` without `--slot-save-path`, with parallel requests (other than Qwen4 above) or on an engine without session files; `400` for a slot that does not exist, an unknown action, a refused
   file name or an invalid file; `404` for a missing file; `503` when the model is not loaded or RAM is short; `507` when the disk has
   no room; `500` for other I/O failures or an engine that ended. `error.published: true` means a save failed after its new
   file had replaced the old one. Requests must be `application/json` (else `415`) and come from no browser page, Strata's own
   page or a trusted origin.
-- Not supported with `--layer-split`, `--peer-device`, `--batch` or `--prompt-cache 0`. The engine has been run on Linux and CUDA
+- Not supported with `--layer-split`, `--peer-device`, `--batch` (other than Qwen4 above) or `--prompt-cache 0`. The engine has been run on Linux and CUDA
   only for this feature. Exact token replay across restarts is not guaranteed: expert residency and CPU/GPU rounding can
   change later output.
 
