@@ -10741,7 +10741,7 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(_WIN32)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
         // ---- AUTO NO-BORROW (0.2.10).  With batch slots on one NVIDIA card the prompt path lent cache slots to its own
         // buffers, and every lent slot's expert was read again from the host during each chunk.  When the card holds EVERY
         // expert of the profile and still has room for the path's own buffers (the chunk the loan would have used, 8192)
@@ -10752,8 +10752,14 @@ int main(int argc, char** argv) {
         // ONE-ENG: the .strata (Q4S) main route as well, one user and its --prefill N chunk kept: with the loan, every lent slot's
         // expert was streamed from the mapped file during each chunk (Q4S has no pinned arena) - RTX 5090, Compact v2 / v3 on
         // the whole card, 4K prompt 5.3K / 6.0K tok/s with the loan, 11.3K / 11.5K without; decode unchanged.
+        // Windows: the .strata single-user case only (the batch case was never measured there; 0.2.10 left it Linux-only).
         const bool q4s_solo = strata::kernels::cpu::expert_layout().sk && o.serve && o.batch < 2;
-        if (auto_cache && pf_borrow && (o.prefill_auto || q4s_solo) && (o.batch >= 2 || q4s_solo) && !multi_gpu && stages.empty() && !profile.empty() &&
+#if defined(_WIN32)
+        const bool nb_batch = false;
+#else
+        const bool nb_batch = o.prefill_auto && o.batch >= 2;
+#endif
+        if (auto_cache && pf_borrow && (nb_batch || q4s_solo) && !multi_gpu && stages.empty() && !profile.empty() &&
             sized_slots.size() == profile.size() && std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
             const char* e1 = std::getenv("STRATA_AUTO_NOBORROW");
             const char* e2 = std::getenv("STRATA_PREFILL_BORROW");
