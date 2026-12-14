@@ -11499,13 +11499,15 @@ int main(int argc, char** argv) {
         size_t fb_pf = 0, tb_pf = 0;
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
         const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
-        const bool want_static = want_pf || (st_env != nullptr && std::atoi(st_env) != 0);
+        // Allow STRATA_POOL_STATIC=0 to decouple shared-L3 prefetch from static slices (keeps dynamic STRATA_POOL_DEP on heterogeneous P+E CPUs).
+        const bool static_explicit_off = st_env != nullptr && std::atoi(st_env) == 0;
+        const bool want_static = !static_explicit_off && (want_pf || (st_env != nullptr && std::atoi(st_env) != 0));
         if (want_static && !o.no_pool && strata::kernels::cpu::expert_layout().native) {
             pool.set_static_slices(true);
             std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
                          pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
         }
-        if (want_pf && pool.static_slices()) {
+        if (want_pf && (pool.static_slices() || (static_explicit_off && !o.no_pool && strata::kernels::cpu::expert_layout().native))) {
             auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
             auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
@@ -24806,25 +24808,32 @@ int main(int argc, char** argv) {
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
                 if (!flush_solo_df2(p)) return false;
+                // Overlap anchor token PLE NVMe prefetch with DFlash2 GPU pass (anchor is already known).
+                int32_t pf_prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                const bool ple_pf_on = ss.ple.ready() && ss.ple.table != nullptr;
+                auto pf_one = [&](int32_t tok) {
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&tok, pf_prev, 1, ss.ple.consts, rows16);
+                    pf_prev[0] = pf_prev[1];
+                    pf_prev[1] = tok;
+                    ss.ple.table->prefetch_rows(rows16);
+                };
+                if (ple_pf_on) pf_one(outv[(size_t) a_]);
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
-                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
+                if (ple_pf_on) {   // match choose_window() (draft_conf product, not req_spec_min_p) so gather_batch hits exact_match
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
-                    for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                    double chain = 1.0;
+                    for (int t = 1; t < cap; ++t) {
+                        if (o.draft_conf > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < o.draft_conf) break; }
+                        else if (req_spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) req_spec_min_p) break;
+                        ++n_pf;
+                    }
+                    for (int i = 0; i < n_pf; ++i) pf_one(drafts[(size_t) i]);
                 }
                 return true;
             };
@@ -27437,6 +27446,17 @@ int main(int argc, char** argv) {
                 }
                 static const bool wait_commit_first = std::getenv("STRATA_DF2_WAITCOMMIT") != nullptr;   // measurement: no overlap with the async commit
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
+                int32_t pf_prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                const bool ple_pf_on = ss.ple.ready() && ss.ple.table != nullptr;
+                auto pf_one = [&](int32_t tok) {
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&tok, pf_prev, 1, ss.ple.consts, rows16);
+                    pf_prev[0] = pf_prev[1];
+                    pf_prev[1] = tok;
+                    ss.ple.table->prefetch_rows(rows16);
+                };
+                const bool overlap_anchor_pf = ple_pf_on && ubtree_mode <= 0;
+                if (overlap_anchor_pf) pf_one(outv[(size_t) a_]);
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
@@ -27447,7 +27467,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
                 // (the window's gather would otherwise wait for them: 1.8 ms a round on strix)
-                if (ss.ple.ready() && ss.ple.table != nullptr) {
+                if (ple_pf_on) {
                     if (ubtree_mode > 0 && have_tree && cur_tree.T >= 1) {
                         for (int u = 0; u < cur_tree.T; ++u) {
                             const int p1 = cur_tree.parent[u];
@@ -27473,16 +27493,8 @@ int main(int argc, char** argv) {
                             else if (o.spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) o.spec_min_p) break;
                             ++n_pf;
                         }
-                        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                        auto pf = [&](int32_t tok) {
-                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                            prev[0] = prev[1];
-                            prev[1] = tok;
-                            ss.ple.table->prefetch_rows(rows16);
-                        };
-                        pf(outv[(size_t) a_]);
-                        for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                        if (!overlap_anchor_pf) pf_one(outv[(size_t) a_]);
+                        for (int i = 0; i < n_pf; ++i) pf_one(drafts[(size_t) i]);
                     }
                 }
                 return true;
