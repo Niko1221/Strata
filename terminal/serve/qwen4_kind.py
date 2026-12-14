@@ -339,6 +339,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if gguf or main_conv:                                       # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
+            if gguf:
+                from strata_control import user_args
+                # Only an explicit depth overrides the sidecar. The generated plain --spec 2 is not a choice.
+                for group in user_args.groups(user_args.capture(cfg)):
+                    if group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
+                        spec_k = int(group[1])
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv)
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
