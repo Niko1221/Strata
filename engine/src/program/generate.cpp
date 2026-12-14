@@ -6668,6 +6668,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
+    mem_mark("the native dense projections");   // ONE-ENG VRAM census (STRATA_TRACE=1)
     // ---- THE LAYER SPLIT'S SPILL WALK, STEP 1: THE TRIM.  CUDA0 holds the whole dense set now; every later card is about to load a copy of it (3.5 GiB for IQ3_S), which on a
     // card that is short (two 8 GB cards: 6 of 6 starts failed in 0.2.10) is what leaves its expert cache and its prompt path no room.  A card that cannot afford the copy
     // beside its session, its head, its drafter and a working cache loads only the dense weights of its own layers instead (--trim-stage-weights, bit-exact in itself:
@@ -7250,6 +7251,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: the parts buffer failed\n");
         return 1;
     }
+    mem_mark("the PLE and parts buffers");   // ONE-ENG VRAM census (STRATA_TRACE=1)
 
     // ---- --split-skip-if-fits: before any later stage loads, does CUDA0 alone hold every profiled pair?  What it
     // still has to allocate on one GPU is the whole session (the KV of every layer), the drafter and the head
@@ -8674,6 +8676,10 @@ int main(int argc, char** argv) {
             main_skv_cfg.arena = shared_kv_arenas[0];
             main_skv_ptr = &main_skv_cfg;
         }
+        mem_mark("everything before the session carve");   // ONE-ENG VRAM census (STRATA_TRACE=1)
+        if (std::getenv("STRATA_TRACE") != nullptr)
+            std::fprintf(stderr, "strata trace: the session carve is %.1f MiB (context %lld, window %d)\n",
+                         (double) strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr) / 1048576.0, (long long) o.max_context, (int) K);
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
