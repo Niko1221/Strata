@@ -255,6 +255,18 @@ bool group_dirs(const fs::path& root, const std::string& group, std::vector<fs::
     return true;
 }
 
+bool meminfo_has_lxcfs_mount(const std::string& mountinfo) {
+    std::ifstream mounts(mountinfo);
+    for (std::string line; std::getline(mounts, line);) {
+        if (line.find(" - fuse.lxcfs ") == std::string::npos) continue;
+        std::istringstream fields(line);
+        std::string id, parent, device, root, point;
+        if (fields >> id >> parent >> device >> root >> point && point == "/proc/meminfo")
+            return true;
+    }
+    return false;
+}
+
 bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
     std::optional<std::string> v2_group, v1_group;
     std::ifstream groups(paths.self_cgroup);
@@ -380,8 +392,13 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     if (!avail_file) return {};
     std::optional<uint64_t> available = conversation_mem_available(avail_file);
     if (!available) return {};
-    if (const uint64_t arc = zfs_arc_reclaimable_bytes(paths.zfs_arcstats); arc > 0)   // #5519: the ZFS ARC gives its share back
+    // #5519: host MemAvailable leaves out reclaimable ZFS ARC. LXCFS reports room in the container's own
+    // memory budget, so the globally visible host ARC cannot add to it, even when the limiting cgroup is hidden.
+    std::error_code arc_probe_error;
+    if (fs::exists(paths.zfs_arcstats, arc_probe_error) && !meminfo_has_lxcfs_mount(paths.mountinfo)) {
+        const uint64_t arc = zfs_arc_reclaimable_bytes(paths.zfs_arcstats);
         available = *available > std::numeric_limits<uint64_t>::max() - arc ? std::numeric_limits<uint64_t>::max() : *available + arc;
+    }
     std::ifstream total_file(paths.meminfo);
     std::optional<uint64_t> total;
     if (total_file) total = meminfo_kb_bytes(total_file, "MemTotal:");

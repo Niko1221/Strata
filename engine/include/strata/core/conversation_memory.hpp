@@ -57,6 +57,7 @@ struct MemoryProbePaths {
     std::string cgroup_root = "/sys/fs/cgroup";
     std::string self_status = "/proc/self/status";
     std::string zfs_arcstats = "/proc/spl/kstat/zfs/arcstats";   ///< #5519 (absent without ZFS)
+    std::string mountinfo = "/proc/self/mountinfo";
 };
 
 /// #5519: the ZFS ARC is kernel memory outside the page cache, so MemAvailable does not count it, yet it shrinks when programs
