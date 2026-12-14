@@ -46,6 +46,10 @@ struct ShadowCodec {
 
 /// Escape raw UTF-8 text as a JSON string body (without enclosing quotes): ", \, \n, \r, \t, and C0 < 0x20.
 std::string shadow_json_escape(const std::string& raw);
+/// Strip contiguous monotonic line-number prefixes (>= 5 consecutive lines with n_{i+1} == n_i + 1 and identical
+/// delimiter ':', '|', '\t', or '→', excluding pure-numeric YAML port maps / timestamps / switch cases).
+/// Returns true iff at least one valid run was stripped into `out`.
+bool shadow_strip_line_numbers(const std::string& raw, std::string& out);
 
 class SuffixDrafter {
 public:
@@ -59,6 +63,14 @@ public:
     /// SYCL keep the released index.  STRATA_SUFFIX_V2=0 / 1 wins over it.  Unset (tests, tools): true.
     static void set_v2_default(bool on);
     static bool v2_default();
+    /// Opt-in Stage 3A editing generalization (STRATA_SUFFIX_V3=0/1; unset defaults to false / nv8211 on supported CUDA cards):
+    /// forward-cursor proximity re-lock (+16 bonus in [cursor, cursor+512], partial-accept cursor retention), yield-based
+    /// SilenceTracker (<0.25 yield AND <2.0 mean accepted), longest-continuation ShadowSam endpos, reverse-chunked 128K
+    /// prompt coverage, monotonic line-number stripping, and <think>/reply shadow indexing.
+    static void set_v3_default(bool on);
+    static bool v3_default();
+    void set_v3(bool on) { v3_ = on; }
+    bool v3_enabled() const { return v3_; }
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -81,18 +93,21 @@ public:
     /// Mark where the prompt ends and the reply begins (cue scanning inspects only indices >= prompt_len).
     void set_prompt_len(size_t prompt_len);
     /// Feed verification outcome for the last proposal into per-shadow silence trackers.
-    void observe(int proposed, int accepted);
+    /// `source_override >= 0` attributes to that specific source (useful for pipelined windows).
+    void observe(int proposed, int accepted, int source_override = -1);
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
 
     /// --lookup-chain: as propose(), for the history followed by `extra` (the draft head's proposal for the next
-    /// tokens), so the lookup continues where those drafts end.
-    int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out);
+    /// tokens), so the lookup continues where those drafts end. Preserves committed cursor, last_match/last_source,
+    /// cue scanners and silence trackers; pass `match_out` / `src_out` to read this probe's match length / source.
+    int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
+                      int* match_out = nullptr, int* src_out = nullptr);
 
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
-    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow
+    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow, 5 = line_shadow
     int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
@@ -110,10 +125,11 @@ private:
     uint64_t key6_at(size_t end) const;
     int propose_plain(int max_k, int32_t* out);
     int propose_consensus(int max_k, int32_t* out);
-    int propose_impl(size_t committed_len, int max_k, int32_t* out);
+    int propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence);
 
     int min_match_, max_match_;
     bool v2_ = true;                  // the #8211 index (v2_default() when made)
+    bool v3_ = false;                 // opt-in Stage 3A generalization (v3_default() when made)
     int ways_ = WAYS;                 // WAYS, or 4 (the released index)
     int cons_single_ = 0;
     int digit0_ = -1;
@@ -125,7 +141,10 @@ private:
     int last_source_ = 0;
     size_t last_hit_end_ = 0;
     size_t last_hit_cur_ = 0;
+    size_t confirmed_end_ = 0;
+    size_t confirmed_cur_ = 0;
     bool has_cursor_ = false;
+    bool cursor_confirmed_ = false;
     std::unique_ptr<ShadowState> shadow_;
 };
 

@@ -453,36 +453,46 @@ int mmvf_block_size(int64_t n_in) {
 // ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the shared expert's gate row (w_aux -> y_aux) rides in the router GEMV launch of a 1..8 row window, one extra CTA
 // (STRATA_LFUSE; before, only the rows kernels took it, opt-in STRATA_MMVF_ROWS).  Each CTA is the plain / multi kernel's: bitwise the separate launches.
 template <int BLOCK_SIZE>
-__global__ void bf16_f32_mmvf_aux1_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
-                                          float* __restrict__ y, const uint16_t* __restrict__ w_aux,
-                                          float* __restrict__ y_aux, int n_in, int n_out, int fast) {
+__global__ void bf16_f32_mmvf_aux1_kernel(const float* x_, const uint16_t* __restrict__ w,
+                                          float* y_, const uint16_t* __restrict__ w_aux,
+                                          float* y_aux_, int n_in, int n_out, int fast) {
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    float* STRATA_PDL_RESTRICT y_aux = y_aux_;
     const int t = threadIdx.x;
     const bool is_aux = (int) blockIdx.x >= n_out;
     const uint16_t* row = is_aux ? w_aux : (w + (size_t) blockIdx.x * n_in);
     static_assert(BLOCK_SIZE >= 32 && BLOCK_SIZE % 32 == 0 && BLOCK_SIZE <= 1024,
                   "BLOCK_SIZE must be a warp multiple in [32, 1024]");
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
-    const float2* inputs2 = reinterpret_cast<const float2*>(x);
     constexpr int NWARPS = BLOCK_SIZE / 32;
     __shared__ float partials[NWARPS];
     float acc = 0.0f;
     if (BLOCK_SIZE == 256 && STRATA_MMVF_Q4W(fast) && n_in == 2048) {
         uint32_t wv[4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) wv[qq] = __ldg(weights2 + t + qq * BLOCK_SIZE);
+        pdl_wait();
+        const float2* inputs2 = reinterpret_cast<const float2*>(x);
         float2 xv[4];
 #pragma unroll
-        for (int qq = 0; qq < 4; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
+        for (int qq = 0; qq < 4; ++qq) xv[qq] = inputs2[t + qq * BLOCK_SIZE];
 #pragma unroll
         for (int qq = 0; qq < 4; ++qq) {
             acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
             acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv[qq] >> 16)), xv[qq].y, acc);
         }
-    } else
-    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
-        const uint32_t weight = weights2[pair];
-        const float2 input = inputs2[pair];
-        acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
-        acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);
+    } else {
+        pdl_wait();
+        const float2* inputs2 = reinterpret_cast<const float2*>(x);
+        for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+            const uint32_t weight = weights2[pair];
+            const float2 input = inputs2[pair];
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);
+        }
     }
+    pdl_trigger();
     acc = mmvf_warp_sum(acc);
     if constexpr (BLOCK_SIZE > 32) {
         if ((t & 31) == 0) partials[t / 32] = acc;
@@ -496,9 +506,12 @@ __global__ void bf16_f32_mmvf_aux1_kernel(const float* __restrict__ x, const uin
 }
 
 template <int BLOCK_SIZE, int NT>
-__global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
-                                                   float* __restrict__ y, int64_t ldy, const uint16_t* __restrict__ w_aux,
-                                                   float* __restrict__ y_aux, int64_t ldy_aux, int n_in, int n_out, int fast) {
+__global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
+                                                   float* y_, int64_t ldy, const uint16_t* __restrict__ w_aux,
+                                                   float* y_aux_, int64_t ldy_aux, int n_in, int n_out, int fast) {
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    float* STRATA_PDL_RESTRICT y_aux = y_aux_;
     const int t = threadIdx.x;
     const bool is_aux = (int) blockIdx.x >= n_out;
     static_assert(BLOCK_SIZE >= 32 && BLOCK_SIZE % 32 == 0 && BLOCK_SIZE <= 1024,
@@ -511,17 +524,20 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
     if (BLOCK_SIZE == 256 && STRATA_MMVF_Q4W(fast) && n_in == 2048) {
+        uint32_t wv[4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) wv[qq] = __ldg(weights2 + t + qq * BLOCK_SIZE);
+        pdl_wait();
         if constexpr (NT <= 4) {
             float2 xin[NT][4];
 #pragma unroll
             for (int qq = 0; qq < 4; ++qq)
 #pragma unroll
                 for (int k = 0; k < NT; ++k)
-                    xin[k][qq] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
+                    xin[k][qq] = *(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
 #pragma unroll
             for (int qq = 0; qq < 4; ++qq) {
-                const uint32_t weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
-                const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+                const float w0 = f32_from_bf16((uint16_t) wv[qq]), w1 = f32_from_bf16((uint16_t) (wv[qq] >> 16));
 #pragma unroll
                 for (int k = 0; k < NT; ++k) {
                     acc[k] = __fmaf_rn(w0, xin[k][qq].x, acc[k]);
@@ -531,28 +547,29 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
         } else {
 #pragma unroll
             for (int qq = 0; qq < 4; ++qq) {
-                const uint32_t weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
-                const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+                const float w0 = f32_from_bf16((uint16_t) wv[qq]), w1 = f32_from_bf16((uint16_t) (wv[qq] >> 16));
 #pragma unroll
                 for (int k = 0; k < NT; ++k) {
-                    const float2 input = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
+                    const float2 input = *(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
                     acc[k] = __fmaf_rn(w0, input.x, acc[k]);
                     acc[k] = __fmaf_rn(w1, input.y, acc[k]);
                 }
             }
         }
     } else {
+        pdl_wait();
         for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
             const uint32_t weight = __ldg(weights2 + pair);
             const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
-                const float2 input = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+                const float2 input = *(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
                 acc[k] = __fmaf_rn(w0, input.x, acc[k]);
                 acc[k] = __fmaf_rn(w1, input.y, acc[k]);
             }
         }
     }
+    pdl_trigger();
 #pragma unroll
     for (int k = 0; k < NT; ++k) {
         acc[k] = mmvf_warp_sum(acc[k]);
@@ -585,15 +602,29 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
         const cudaStream_t st = (cudaStream_t) stream;
         const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
-        switch (mmvf_block_size(n_in)) {
-            case 32:  bf16_f32_mmvf_aux1_kernel<32> <<<(unsigned)(no + 1), 32,  0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 64:  bf16_f32_mmvf_aux1_kernel<64> <<<(unsigned)(no + 1), 64,  0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 96:  bf16_f32_mmvf_aux1_kernel<96> <<<(unsigned)(no + 1), 96,  0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 128: bf16_f32_mmvf_aux1_kernel<128><<<(unsigned)(no + 1), 128, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 160: bf16_f32_mmvf_aux1_kernel<160><<<(unsigned)(no + 1), 160, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 192: bf16_f32_mmvf_aux1_kernel<192><<<(unsigned)(no + 1), 192, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 224: bf16_f32_mmvf_aux1_kernel<224><<<(unsigned)(no + 1), 224, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
-            default:  bf16_f32_mmvf_aux1_kernel<256><<<(unsigned)(no + 1), 256, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+        const bool use_pdl = strata::nv8211_sm120_current();
+        if (use_pdl) {
+            switch (mmvf_block_size(n_in)) {
+                case 32:  launch_pdl(bf16_f32_mmvf_aux1_kernel<32>,  dim3((unsigned)(no + 1)), dim3(32),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 64:  launch_pdl(bf16_f32_mmvf_aux1_kernel<64>,  dim3((unsigned)(no + 1)), dim3(64),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 96:  launch_pdl(bf16_f32_mmvf_aux1_kernel<96>,  dim3((unsigned)(no + 1)), dim3(96),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 128: launch_pdl(bf16_f32_mmvf_aux1_kernel<128>, dim3((unsigned)(no + 1)), dim3(128), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 160: launch_pdl(bf16_f32_mmvf_aux1_kernel<160>, dim3((unsigned)(no + 1)), dim3(160), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 192: launch_pdl(bf16_f32_mmvf_aux1_kernel<192>, dim3((unsigned)(no + 1)), dim3(192), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 224: launch_pdl(bf16_f32_mmvf_aux1_kernel<224>, dim3((unsigned)(no + 1)), dim3(224), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                default:  launch_pdl(bf16_f32_mmvf_aux1_kernel<256>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+            }
+        } else {
+            switch (mmvf_block_size(n_in)) {
+                case 32:  bf16_f32_mmvf_aux1_kernel<32><<<(unsigned)(no + 1), 32, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 64:  bf16_f32_mmvf_aux1_kernel<64><<<(unsigned)(no + 1), 64, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 96:  bf16_f32_mmvf_aux1_kernel<96><<<(unsigned)(no + 1), 96, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 128: bf16_f32_mmvf_aux1_kernel<128><<<(unsigned)(no + 1), 128, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 160: bf16_f32_mmvf_aux1_kernel<160><<<(unsigned)(no + 1), 160, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 192: bf16_f32_mmvf_aux1_kernel<192><<<(unsigned)(no + 1), 192, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 224: bf16_f32_mmvf_aux1_kernel<224><<<(unsigned)(no + 1), 224, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                default:  bf16_f32_mmvf_aux1_kernel<256><<<(unsigned)(no + 1), 256, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            }
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)
@@ -609,14 +640,27 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         // the multi kernel's layout with n_out + 1 CTAs: block n_out computes w_aux -> y_aux
         const cudaStream_t st = (cudaStream_t) stream;
         const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
-        switch (n_tok) {
-            case 2: bf16_f32_mmvf_multi_aux_cta_kernel<256, 2><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 3: bf16_f32_mmvf_multi_aux_cta_kernel<256, 3><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 4: bf16_f32_mmvf_multi_aux_cta_kernel<256, 4><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 5: bf16_f32_mmvf_multi_aux_cta_kernel<256, 5><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 6: bf16_f32_mmvf_multi_aux_cta_kernel<256, 6><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 7: bf16_f32_mmvf_multi_aux_cta_kernel<256, 7><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 8: bf16_f32_mmvf_multi_aux_cta_kernel<256, 8><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+        const bool use_pdl = strata::nv8211_sm120_current();
+        if (use_pdl) {
+            switch (n_tok) {
+                case 2: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 2>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 3: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 3>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 4: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 4>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 5: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 5>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 6: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 6>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 7: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 7>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 8: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 8>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            }
+        } else {
+            switch (n_tok) {
+                case 2: bf16_f32_mmvf_multi_aux_cta_kernel<256, 2><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 3: bf16_f32_mmvf_multi_aux_cta_kernel<256, 3><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 4: bf16_f32_mmvf_multi_aux_cta_kernel<256, 4><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 5: bf16_f32_mmvf_multi_aux_cta_kernel<256, 5><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 6: bf16_f32_mmvf_multi_aux_cta_kernel<256, 6><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 7: bf16_f32_mmvf_multi_aux_cta_kernel<256, 7><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 8: bf16_f32_mmvf_multi_aux_cta_kernel<256, 8><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            }
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)

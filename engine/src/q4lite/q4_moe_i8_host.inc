@@ -13,6 +13,7 @@ bool tc8_available(int dev) {
 bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaStream_t s) {
     const size_t elems = n_rows * static_cast<size_t>(K);
     if (elems > w.x_cap || !w.xh || !w.xl || !w.xs) {
+        scratch_epoch_bump();
         cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
         w.xh = w.xl = w.xm = nullptr;
         w.xs = nullptr;
