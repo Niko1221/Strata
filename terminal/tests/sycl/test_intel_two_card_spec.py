@@ -212,6 +212,9 @@ def test_server_wrapper_applies_the_rule_at_start(monkeypatch):
     assert spec_of(S.engine_args({**cfg, "gpu": 0})) == "4"   # one card
     assert spec_of(S.engine_args({**cfg, "backend": "hip"})) == "4"
     assert spec_of(S.engine_args({**cfg, "args": ARGS + ["--peer-device", "1"]})) == "4"   # not a layer split
+    assert spec_of(S.engine_args({**cfg, "args": ARGS + ["--expert-parallel-device", "1"]})) == "4"   # not a layer split (#3273)
+    assert not S.layer_split_of({**cfg, "args": ARGS + ["--expert-parallel-device", "1"]})
+    assert not S.layer_split_of({**cfg, "user_args": ["--expert-parallel-device", "1"]})
     assert spec_of(S.engine_args({**cfg, "mtp": False})) == "4"
 
 

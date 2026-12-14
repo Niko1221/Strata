@@ -47,5 +47,8 @@
  "ui46": "Ignorer cette question et laisser l’assistant continuer",
  "ui47": "Passage en cours…",
  "ui48": "Envoi en cours…",
- "ui49": "Répondez à la question ci-dessus pour continuer…"
+ "ui49": "Répondez à la question ci-dessus pour continuer…",
+ "ui50": "Question en attente de votre réponse",
+ "ui51": "Développer la question",
+ "ui52": "Réduire la question"
 }

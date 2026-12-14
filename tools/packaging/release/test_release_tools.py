@@ -683,6 +683,31 @@ class PublishStages(unittest.TestCase):
         with self.assertRaises(SystemExit):
             p.run("upload")                                                               # no uploads into a public release
 
+    def test_the_verify_stage_defaults_its_key_file_to_the_shipped_update_keys(self):
+        """W1-10: feed_tool verify-feed requires --pub; without one the live verify died on a usage error.  The default is the release worktree's terminal/strata_control/update_keys.json."""
+        class Stop(Exception):
+            pass
+        seen = []
+
+        def record(cmd, label, ok=(0,)):
+            seen.append(list(cmd))
+            raise Stop()
+        for given, want in ((None, self.work / "terminal" / "strata_control" / "update_keys.json"), (self.d / "test.pub.json", self.d / "test.pub.json")):
+            seen.clear()
+            p = self.pub()
+            p.pub = given
+            p.sh = record
+            with self.assertRaises(Stop):
+                p.stage_verify()
+            cmd = seen[0]
+            self.assertEqual(cmd[cmd.index("--pub") + 1], str(want))
+            self.assertEqual(cmd[3], "verify-feed")
+
+    def test_the_shipped_key_file_is_what_feed_tool_reads(self):
+        keys = Path(__file__).resolve().parents[3] / "terminal" / "strata_control" / "update_keys.json"
+        self.assertTrue(keys.is_file(), keys)
+        self.assertTrue(json.loads(keys.read_text(encoding="utf-8-sig")))
+
     def test_a_moved_main_stops_the_git_stage(self):
         git(self.work, "push", "-q", "--force", str(self.remote), "%s:refs/heads/other" % self.new)
         other = self.d / "other"

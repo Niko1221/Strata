@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -255,6 +256,7 @@ struct MtpEngine::Impl {
     cudaStream_t s = nullptr;
     int device = 0;
     int max_n = 0, max_ctx = 0;
+    int mtp_vocab = 65536;
 
     AttnShape as{};
     AttnOptions attn_opt{};
@@ -347,8 +349,11 @@ struct MtpEngine::Impl {
         gpu::hc_down_act(d_t, 1, c.hc_rank, c.hc, s);
         gpu::gemv_bf16(W.fhc_up, HD, c.hc_rank, d_t, 1, d_u, s);
         gpu::hc_mix_rot(d_u, d_hn, 1, c.hc, D, d_x, d_xr, d_q8_in, true, s);
-        gemv_dense(main.head, d_q8_in, true, 1, d_lg, c.V, s);
-        gpu::argmax_rows(d_lg, 1, c.V, d_top1, s);
+        const int v_draft = (mtp_vocab > 0 && mtp_vocab < c.V) ? mtp_vocab : c.V;
+        DevMat head_sub = main.head;
+        head_sub.rows = v_draft;
+        gemv_dense(head_sub, d_q8_in, true, 1, d_lg, v_draft, s);
+        gpu::argmax_rows(d_lg, 1, v_draft, d_top1, s);
         if (!cu_ok(cudaMemcpyAsync(h_top1, d_top1, sizeof(int), cudaMemcpyDeviceToHost, s), "MTP top1 D2H", err)) return false;
         if (!cu_ok(cudaStreamSynchronize(s), "MTP step sync", err)) return false;
         return true;
@@ -358,7 +363,27 @@ struct MtpEngine::Impl {
 MtpEngine::MtpEngine() : p_(new Impl) {}
 MtpEngine::~MtpEngine() { destroy(); delete p_; p_ = nullptr; }
 
-bool MtpEngine::init(const GpuModel& main_model, const MtpModel& mtp_model, int max_tokens, int max_ctx, int device, std::string& err) {
+void MtpEngine::set_mtp_vocab(int v) { if (p_) p_->mtp_vocab = v; }
+int MtpEngine::mtp_vocab() const { return p_ ? p_->mtp_vocab : 65536; }
+const float* MtpEngine::device_last_r39() const { return p_ ? p_->d_r39_cur : nullptr; }
+
+size_t MtpEngine::estimate_vram_bytes(const Q4Cfg& c, int max_tokens, int max_ctx) {
+    auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
+    const int mn = std::max(max_tokens, 16);
+    const int mc = ((max_ctx + 3) / 4) * 4;
+    AttnShape as{};
+    as.nh = c.n_head; as.nkv = c.n_kv; as.hd = c.head_dim; as.n_rot = c.rope_dim;
+    as.ixh = c.ix_heads; as.ixd = c.ix_dim; as.ixb = c.ix_group; as.ix_budget = c.ix_budget;
+    const size_t attn_b = al(attn_scratch_bytes(as, mn, mc)) + al(attn_state_bytes(as, mc)) +
+                          al(static_cast<size_t>(2 * as.hd + 2 * as.ixd) * 4) + al(attn_verify_bytes(as));
+    const size_t M = static_cast<size_t>(mn), D = c.D, HD = c.hcD();
+    const size_t sc_b = M * (6 * D + 3 * HD + c.hc_rank + c.hc + 2 * c.q_dim() + 2 * c.kv_dim() + as.ix_width() + c.q_dim() +
+                             c.n_exp + c.top_k + 3 * c.I_shared + 1 + c.top_k * (3 * c.I_moe + D)) * 4 +
+                        (33 * HD + static_cast<size_t>(c.V)) * 4 + (32ull << 20);
+    return attn_b + sc_b;
+}
+
+bool MtpEngine::init(const GpuModel& main_model, const MtpModel& mtp_model, int max_tokens, int max_ctx, int device, std::string& err, int mtp_vocab) {
     destroy();
     main_ = &main_model;
     mtp_  = &mtp_model;
@@ -366,6 +391,7 @@ bool MtpEngine::init(const GpuModel& main_model, const MtpModel& mtp_model, int 
     p_->device = device;
     p_->max_n = std::max(max_tokens, 16);
     p_->max_ctx = ((max_ctx + 3) / 4) * 4;
+    p_->mtp_vocab = mtp_vocab;
     if (!cu_ok(cudaSetDevice(device), "MTP init setDevice", err)) return false;
     if (!cu_ok(cudaStreamCreateWithFlags(&p_->s, cudaStreamNonBlocking), "MTP stream", err)) return false;
 
@@ -618,6 +644,324 @@ bool MtpEngine::generate_greedy(Q4Engine& main_eng, int first_tok, const float* 
             pos_ += 1;
         }
         cur_tok = next_tok;
+    }
+    return true;
+}
+
+namespace {
+
+bool mtp_finite_row(const float* lg, int V) {
+    for (int i = 0; i < V; i += 97) {
+        if (!std::isfinite(lg[i])) return false;
+    }
+    return true;
+}
+
+void mtp_apply_penalties(float* lg, int V, const MtpSampleParams& sp, const std::vector<int>& seq, std::vector<int>& cnt_scratch) {
+    if (!sp.has_penalty() || sp.pen_last_n == 0) return;
+    const int n = static_cast<int>(seq.size());
+    int lo = sp.pen_last_n < 0 ? 0 : std::max(0, n - sp.pen_last_n);
+    if (sp.pen_from >= 0) lo = std::max(lo, std::min(sp.pen_from, n));
+    cnt_scratch.clear();
+    for (int i = lo; i < n; ++i) {
+        if (seq[i] >= 0 && seq[i] < V) cnt_scratch.push_back(seq[i]);
+    }
+    std::sort(cnt_scratch.begin(), cnt_scratch.end());
+    for (size_t a = 0; a < cnt_scratch.size();) {
+        size_t b = a;
+        while (b < cnt_scratch.size() && cnt_scratch[b] == cnt_scratch[a]) ++b;
+        float& x = lg[cnt_scratch[a]];
+        if (sp.pen_repeat != 1.0f) x = x > 0 ? x / sp.pen_repeat : x * sp.pen_repeat;
+        x -= sp.pen_freq * static_cast<float>(b - a) + sp.pen_present;
+        a = b;
+    }
+}
+
+// Exact speculative rejection against deterministic draft token `draft_id` (Q(draft_id) = 1.0, Q(other) = 0.0):
+//   - Accept `draft_id` with probability P(draft_id) -> Pr[emit draft_id] = P(draft_id)
+//   - On reject (prob 1 - P(draft_id)), sample from {P(x) : x != draft_id} / (1 - P(draft_id)) -> Pr[emit y] = P(y).
+// When draft_id < 0, simply draws one sample from P.
+int mtp_sample_or_verify(const float* lg, int V, const MtpSampleParams& sp, int draft_id, bool& accepted, std::mt19937_64& rng) {
+    accepted = false;
+    if (sp.temperature <= 0.0f) {
+        int best = 0;
+        for (int i = 1; i < V; ++i) {
+            if (lg[i] > lg[best]) best = i;
+        }
+        if (draft_id >= 0 && best == draft_id) accepted = true;
+        return best;
+    }
+    const int K = std::min(std::max(1, sp.top_k), 64);
+    int idx[64];
+    float val[64];
+    int n = 0;
+    for (int i = 0; i < V; ++i) {
+        const float x = lg[i];
+        if (n == K && !(x > val[n - 1])) continue;
+        int p = n < K ? n++ : n - 1;
+        while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
+        val[p] = x;
+        idx[p] = i;
+    }
+    double pr[64], z = 0.0;
+    for (int i = 0; i < n; ++i) {
+        pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / sp.temperature);
+        z += pr[i];
+    }
+    int cut = n;
+    if (sp.min_p > 0.0f) {
+        int c2 = 1;
+        while (c2 < n && pr[c2] >= sp.min_p) ++c2;
+        cut = std::min(cut, c2);
+    }
+    if (sp.top_p < 1.0f) {
+        double acc = 0.0;
+        for (int i = 0; i < cut; ++i) {
+            acc += pr[i] / z;
+            if (acc >= sp.top_p) { cut = i + 1; break; }
+        }
+    }
+    double zc = 0.0;
+    for (int i = 0; i < cut; ++i) zc += pr[i];
+    double prob[64];
+    int j_draft = -1;
+    for (int i = 0; i < cut; ++i) {
+        prob[i] = pr[i] / std::max(1e-30, zc);
+        if (idx[i] == draft_id) j_draft = i;
+    }
+    if (draft_id >= 0) {
+        const double p_d = (j_draft >= 0) ? prob[j_draft] : 0.0;
+        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+        if (u < p_d) {
+            accepted = true;
+            return draft_id;
+        }
+        double rem_mass = 0.0;
+        for (int i = 0; i < cut; ++i) {
+            if (i != j_draft) rem_mass += prob[i];
+        }
+        if (rem_mass <= 1e-12) {
+            accepted = true;
+            return draft_id;
+        }
+        double r = std::uniform_real_distribution<double>(0.0, rem_mass)(rng);
+        for (int i = 0; i < cut; ++i) {
+            if (i == j_draft) continue;
+            r -= prob[i];
+            if (r <= 0.0) return idx[i];
+        }
+        for (int i = cut - 1; i >= 0; --i) {
+            if (i != j_draft) return idx[i];
+        }
+        return draft_id;
+    }
+    double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    for (int i = 0; i < cut; ++i) {
+        r -= prob[i];
+        if (r <= 0.0) return idx[i];
+    }
+    return idx[cut - 1];
+}
+
+}  // namespace
+
+bool MtpEngine::generate_serve(Q4Engine& main_eng, int first_tok, const float* d_last_r39,
+                               int max_more_tokens, int draft_k, const MtpSampleParams& sp, std::mt19937_64& rng,
+                               std::vector<int>& seq_tokens,
+                               const std::function<bool(int)>& on_token,
+                               const std::function<bool()>& should_stop,
+                               bool& hit_nonfinite, MtpStats& stats, std::string& err) {
+    hit_nonfinite = false;
+    if (max_more_tokens <= 0) return true;
+
+    const int V = main_->cfg.V;
+    const size_t HD = main_->cfg.hcD();
+    if (!cu_ok(cudaMemcpyAsync(p_->d_r39_cur, d_last_r39, HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "MTP serve init r39", err))
+        return false;
+
+    static const bool use_pld = (!std::getenv("STRATA_Q4_PLD") || std::atoi(std::getenv("STRATA_Q4_PLD")) != 0);
+    const bool greedy_plain = sp.is_greedy_plain();
+
+    int cur_tok = first_tok;
+    int emitted = 0;
+    int draft_tok[8] = {};
+    std::vector<int> win, v_top1, cnt_scratch;
+    std::vector<float> v_logits;
+
+    while (emitted < max_more_tokens) {
+        if (should_stop && should_stop()) break;
+        const int rem = max_more_tokens - emitted;
+        const int ctx_room = main_eng.opt.max_ctx - main_eng.pos();
+        if (ctx_room <= 0) break;
+        int K = std::max(0, std::min({draft_k, rem - 1, ctx_room - 1, 6}));
+        bool used_pld = false;
+
+        if (use_pld && K >= 2 && seq_tokens.size() >= 8) {
+            const int H = static_cast<int>(seq_tokens.size());
+            const int s_lo = std::max(0, H - 8192);
+            int m_end = -1;
+            for (int ng = 4; ng >= 3 && m_end < 0; --ng) {
+                const int a0 = H - ng;
+                for (int i = H - 3; i >= s_lo + ng - 1; --i) {
+                    bool eq = true;
+                    for (int j = 0; j < ng; ++j) {
+                        if (seq_tokens[static_cast<size_t>(i - ng + 1 + j)] != seq_tokens[static_cast<size_t>(a0 + j)]) { eq = false; break; }
+                    }
+                    if (eq && (H - 1 - i) >= 2) { m_end = i; break; }
+                }
+            }
+            if (m_end >= 0) {
+                const int k_pld = std::min({rem - 1, ctx_room - 1, 6, H - 1 - m_end});
+                if (k_pld >= 2) {
+                    K = k_pld;
+                    used_pld = true;
+                    for (int k = 0; k < K; ++k) draft_tok[k] = seq_tokens[static_cast<size_t>(m_end + 1 + k)];
+                    stats.draft_proposed += K;
+                    for (int k = 0; k < K; ++k) stats.step_proposed[k]++;
+                }
+            }
+        }
+
+        const auto td0 = std::chrono::steady_clock::now();
+        if (!used_pld) {
+            for (int k = 0; k < K; ++k) {
+                const float* r_in = (k == 0) ? p_->d_r39_cur : ((k & 1) ? p_->d_Rm : p_->d_Rnext);
+                float* r_out      = (k & 1) ? p_->d_Rnext : p_->d_Rm;
+                const int tok_in  = (k == 0) ? cur_tok : draft_tok[k - 1];
+                AttnVerifyBuf* vb = (k == 0) ? &p_->attn_vb : nullptr;
+                if (!p_->step_batch(*main_, *mtp_, r_in, &tok_in, 1, pos_ + k, r_out, &draft_tok[k], vb, err)) return false;
+                stats.draft_proposed++;
+                stats.step_proposed[k]++;
+            }
+        }
+        stats.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+        win.resize(static_cast<size_t>(1 + K));
+        win[0] = cur_tok;
+        for (int k = 0; k < K; ++k) win[static_cast<size_t>(1 + k)] = draft_tok[k];
+
+        const auto tv0 = std::chrono::steady_clock::now();
+        if (K > 0) main_eng.checkpoint();
+        if (greedy_plain) {
+            if (!main_eng.forward_top1(win.data(), 1 + K, v_top1, err)) return false;
+        } else {
+            if (!main_eng.forward(win.data(), 1 + K, 1 + K, &v_logits, err)) return false;
+        }
+
+        int acc = 0;
+        int next_tok = 0;
+        int pushed_round = 0;
+        bool stop_cb = false;
+
+        if (greedy_plain) {
+            while (acc < K && v_top1[static_cast<size_t>(acc)] == draft_tok[acc]) {
+                stats.draft_accepted++;
+                stats.step_accepted[acc]++;
+                ++acc;
+            }
+            next_tok = v_top1[static_cast<size_t>(acc)];
+            for (int j = 0; j < acc && emitted < max_more_tokens; ++j) {
+                seq_tokens.push_back(draft_tok[j]);
+                ++emitted;
+                ++pushed_round;
+                if (on_token && !on_token(draft_tok[j])) { stop_cb = true; break; }
+            }
+            if (!stop_cb && emitted < max_more_tokens) {
+                seq_tokens.push_back(next_tok);
+                ++emitted;
+                ++pushed_round;
+                if (on_token && !on_token(next_tok)) stop_cb = true;
+            }
+        } else {
+            for (int j = 0; j <= K; ++j) {
+                float* row_lg = v_logits.data() + static_cast<size_t>(j) * V;
+                if (!mtp_finite_row(row_lg, V)) {
+                    hit_nonfinite = true;
+                    if (K > 0) (void)main_eng.rollback(0, err);
+                    return true;
+                }
+                mtp_apply_penalties(row_lg, V, sp, seq_tokens, cnt_scratch);
+                if (j < K) {
+                    bool ok_acc = false;
+                    const int picked = mtp_sample_or_verify(row_lg, V, sp, draft_tok[j], ok_acc, rng);
+                    if (ok_acc) {
+                        stats.draft_accepted++;
+                        stats.step_accepted[j]++;
+                        ++acc;
+                        seq_tokens.push_back(draft_tok[j]);
+                        ++emitted;
+                        ++pushed_round;
+                        if (on_token && !on_token(draft_tok[j])) { stop_cb = true; break; }
+                        if (emitted >= max_more_tokens) { stop_cb = true; break; }
+                    } else {
+                        next_tok = picked;
+                        seq_tokens.push_back(next_tok);
+                        ++emitted;
+                        ++pushed_round;
+                        if (on_token && !on_token(next_tok)) stop_cb = true;
+                        break;
+                    }
+                } else {
+                    bool dummy = false;
+                    next_tok = mtp_sample_or_verify(row_lg, V, sp, -1, dummy, rng);
+                    seq_tokens.push_back(next_tok);
+                    ++emitted;
+                    ++pushed_round;
+                    if (on_token && !on_token(next_tok)) stop_cb = true;
+                }
+            }
+        }
+        stats.verify_cycles++;
+
+        // Maintain invariant: main_eng.pos() == seq_tokens.size() - 1 (last emitted token stays unfed for next turn RESUME)
+        const int commit_n = std::max(0, std::min(1 + K, pushed_round));
+        const bool more = !stop_cb && (emitted < max_more_tokens);
+
+        if (commit_n > 0) {
+            const int r39_idx = commit_n - 1;
+            if (used_pld) {
+                if (!cu_ok(cudaMemcpyAsync(p_->d_r39_win, p_->d_r39_cur, HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "PLD r39[0]", err))
+                    return false;
+                if (r39_idx > 0) {
+                    if (!cu_ok(cudaMemcpyAsync(p_->d_r39_win + HD, main_eng.device_last_streams(), static_cast<size_t>(r39_idx) * HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "PLD r39[1..acc]", err))
+                        return false;
+                }
+                if (!cu_ok(cudaMemcpyAsync(p_->d_r39_cur, main_eng.device_last_streams() + static_cast<size_t>(r39_idx) * HD, HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "PLD next r39", err))
+                    return false;
+            } else {
+                if (!cu_ok(cudaMemcpyAsync(p_->d_r39_win, main_eng.device_last_streams(), static_cast<size_t>(r39_idx + 1) * HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "MTP save win R39", err))
+                    return false;
+                if (!cu_ok(cudaMemcpyAsync(p_->d_r39_cur, p_->d_r39_win + static_cast<size_t>(r39_idx) * HD, HD * sizeof(float), cudaMemcpyDeviceToDevice, p_->s), "MTP set next R39", err))
+                    return false;
+            }
+        }
+
+        if (K > 0) {
+            if (!main_eng.rollback(commit_n, err)) return false;
+        }
+        stats.verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+
+        if (commit_n > 0) {
+            if (used_pld) {
+                if (!p_->step_batch(*main_, *mtp_, p_->d_r39_win, win.data(), commit_n, pos_, p_->d_Rm, nullptr, nullptr, err)) return false;
+                pos_ += commit_n;
+            } else if (K > 0) {
+                if (!attn_rollback(p_->as, p_->attn_w, p_->attn_st, p_->attn_sc, p_->attn_vb, 1, p_->s, err, p_->attn_opt)) return false;
+                pos_ += 1;
+                if (commit_n > 1) {
+                    if (!p_->step_batch(*main_, *mtp_, p_->d_r39_win, draft_tok, commit_n - 1, pos_, p_->d_Rm, nullptr, nullptr, err)) return false;
+                    pos_ += commit_n - 1;
+                }
+            } else {
+                if (!p_->step_batch(*main_, *mtp_, p_->d_r39_cur, &cur_tok, 1, pos_, p_->d_Rm, nullptr, nullptr, err)) return false;
+                pos_ += 1;
+            }
+        } else if (K > 0 && !used_pld) {
+            if (!attn_rollback(p_->as, p_->attn_w, p_->attn_st, p_->attn_sc, p_->attn_vb, 0, p_->s, err, p_->attn_opt)) return false;
+        }
+
+        if (!more) break;
+        cur_tok = seq_tokens.back();
     }
     return true;
 }

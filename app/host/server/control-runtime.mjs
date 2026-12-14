@@ -476,6 +476,26 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) return result.json;
       throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The draft layer could not be updated.'), { exitCode: result.code, output: result.json }), { code: 'refresh_failed' });
     },
+    /**
+     * An installed Qwen4-35B-A3B Compact or Balanced that is still the v2 file is offered the v3 file (`strata models update --check`): resolves { name, from, to, old_bytes, new_bytes, converted } or null (nothing to update,
+     * an older Control without the command, or any failure: no offer). The v2 file is a valid install; nothing changes or downloads here.
+     */
+    async modelUpdateAvailable({ configPath } = {}) {
+      try {
+        const result = await call(['models', 'update', '--config', configPath, '--check', '--output', 'json'], { timeoutMs: 30_000 });
+        return result.json?.ok === true ? (result.json.update ?? null) : null;
+      } catch { return null; }
+    },
+    /**
+     * The v2 -> v3 update of that model (`strata models update`): the new file is downloaded beside the old one, checked, swapped in, the main-route conversion made again for it, and only then the old file is deleted; any failure
+     * leaves the old file running (a result with updated false and the reason in `note`, not an error). `onEvent` gets {event: 'progress', step, done, total} and {event: 'line', text}. An abort (the person's Stop) rejects;
+     * the half-way state is put back at the next call. Resolves { updated, needed, failed, rebuilt, route_changed, note }.
+     */
+    async modelUpdate({ configPath, onEvent = null, signal = null } = {}) {
+      const result = await call(['models', 'update', '--config', configPath, '--output', 'jsonl'], { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      if (result.json?.ok) return result.json;
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The model could not be updated.'), { exitCode: result.code, output: result.json }), { code: 'update_failed' });
+    },
     /** Fetch and pack the drafter when the choice would use it and it is not here (`strata drafting fetch --if-needed`); `onEvent` gets {step, done, total}. */
     async draftingFetch({ configPath, mode = null, noSplit = false, unloading = false, throttle = false, onEvent = null, signal = null } = {}) {
       const args = ['drafting', 'fetch', '--config', configPath, ...(mode ? ['--mode', mode] : []), ...(noSplit ? ['--no-split'] : []), ...(unloading ? ['--engines-unloading'] : []), '--if-needed', ...(throttle ? ['--throttle'] : []), '--output', 'jsonl'];

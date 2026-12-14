@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include "strata/core/green_ctx.hpp"
 #include <array>
 #include <cstdio>
 
@@ -44,6 +45,7 @@
 #include <map>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -98,6 +100,7 @@ struct VerifyHits {
     const uint64_t* slot_off = nullptr;   ///< E-6: host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;                  ///< E-6: how many (for the device copy)
     int64_t blob = 0;
+    bool leaves = false;                  ///< experts all in VRAM now can leave it on KV growth (#8782): keep device_hits armed
 };
 
 class Verifier {
@@ -343,6 +346,12 @@ public:
     // a window in flight from one thread (batch_poll does not block).  Stage k can then run group g while stage k+1
     // runs group g-1.  Rows of group `base` use hand-off rows [base, base + S), so groups never share a hand-off row.
     bool batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
+    /// As batch_launch, but slot IDs need not be contiguous. Handoff rows still start at hbase.
+    bool batch_launch_selected(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
+                               std::string& err);
+    /// Drained pipeline only: retain a subsequence of an already produced window before the next stage runs.
+    bool batch_repack_rows(const int* rows, int S, int hbase, const int* source, int old_S,
+                           bool handoff, bool deferred, std::string& err);
     /// 1 = this stage's window and commit are done (the last stage's picks are in batch_out), 0 = still running,
     /// -1 = an error (err).  Serves every layer that has rung so far.
     int batch_poll(PoolMultiFn pool, void* user, std::string& err);
@@ -414,6 +423,8 @@ public:
     // queues the commit.  Nothing chains to `next_`: the caller drives every stage.
     /// The compute stream to use instead of a private one (the two verifiers of one stage share it).  Before `init`.
     void set_stream(cudaStream_t s) { ext_stream_ = s; }
+    /// Opt-in G2 disjoint Green Context partition (#8962): decode streams and graphs bind to decode_ctx. Before `init`.
+    void set_green_ctx(const GreenPartition* gp) { green_ = gp; }
     /// Every layer copies the token rows to the host (doorbell_publish), not only the layers with a routed expert
     /// outside the VRAM tier by the device's residency table: with windows in flight the adaptive tier marks an
     /// expert evicted on the host (the pool then computes it on the CPU) before the device table follows.  Also turns
@@ -476,6 +487,13 @@ public:
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
     bool tap_block_input() const { return tap_block_; }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    /// Opt-in (STRATA_DF2_OVERLAP_CTX=1): record an external CUDA event inside single-stage solo verify graphs
+    /// right after the final transformer layer and before lm_head, and fire `cb(T, pos0)` after cudaGraphLaunch().
+    bool enable_taps_ready_event(std::string& err);
+    cudaEvent_t taps_ready_event() const { return taps_ready_ev_; }
+    void set_taps_launch_cb(std::function<void(int T, int64_t pos0)> cb) { taps_launch_cb_ = std::move(cb); }
+#endif
     /// Batch windows tap too (default off: the graphs of --batch windows carry no tap kernels): the slot drafters of DFlash2 read rows of tap_dev().  Before init.
     void set_batch_taps(bool on) { tap_batch_ = on; }
     /// Layer split (DFlash2): every stage of this chain keeps the requested layers inside its own range (set_taps on each stage before init).
@@ -490,6 +508,10 @@ public:
     /// The same into pinned HOST memory ([rows][tap_total()][n_embd] floats at `dst`): the rows are final when this returns (the stages' tap streams are synchronised).
     bool gather_taps_host(float* dst, int row0, int rows, std::string& err);
     bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err);
+    /// STRATA_SPLIT_DFLASH2 (opt-in, off by default): arm earlier stages of a layer split to forward their tap rows
+    /// asynchronously into the final (head) stage's DFlash2 landing buffer right at stage boundary handoff, overlapping
+    /// the tap copies with later stages' compute.  Propagates along the verifier chain; nullptr disables.
+    void set_split_tap_forward(float* landing, int landing_device);
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -537,6 +559,7 @@ public:
     std::string route_stats_report();
 
 private:
+    const GreenPartition* green_ = nullptr;
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
@@ -686,8 +709,10 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
-    void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_
+    bool head_bitplane_used_[strata::kernels::kVerifyLongT + 1] = {};   ///< per-T: captured graph ran vhead_bitplane_argmax into m_out_ (head_logits_ lazy)
+    int last_rec_bitplane_ = -1;                                        ///< transient capture result from record_window(): -1 no head, 0 full, 1 bitplane
+    mutable bool bitplane_logits_materialized_ = false;                 ///< current window's head_logits_ already materialized from head_mixed_
+    void ensure_head_logits(int T, bool sync = false) const;            ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_[T]
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned* qcnt_ = nullptr;             ///< S26 STRATA_QFUSE: the HC read's q8_1 group counters (n_embd / 32)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -844,6 +869,15 @@ private:
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
     cudaStream_t tap_cs_ = nullptr;               ///< gather_taps: this stage's copies of its taps (lazily created on device_)
     cudaEvent_t tap_ev_ = nullptr;
+    cudaEvent_t tap_ready_ev_ = nullptr;          ///< STRATA_SPLIT_DFLASH2: cs_ -> tap_cs_ handoff event on overlapped chain
+    float* tap_fwd_landing_ = nullptr;            ///< STRATA_SPLIT_DFLASH2: head-stage DFlash2 landing (nullptr = off)
+    int tap_fwd_dev_ = -1;
+    int tap_fwd_rows_ = 0;                        ///< rows already forwarded eagerly for the current window
+    void forward_stage_taps(int rows, bool wait_cs);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    cudaEvent_t taps_ready_ev_ = nullptr;         ///< STRATA_DF2_OVERLAP_CTX=1: external event recorded after taps, before lm_head
+    std::function<void(int T, int64_t pos0)> taps_launch_cb_;
+#endif
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
     std::FILE* tap_file_ = nullptr;
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host

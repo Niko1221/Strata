@@ -175,18 +175,17 @@ Two cards on `xe` (2x Arc Pro B70, IQ3_S, 0.1.44): `--layer-split auto` picked a
 `--layer-split 30` ran about 54. The auto choice now prefers the split with the most VRAM headroom (above).
 
 **Not tested by anyone:** `engine/sycl` (`strata` Qwen engine) natively on Windows, Arc on WSL2 with the current engine, integrated Intel GPUs other than
-the Arc B390 (see [Integrated Arc GPUs](#integrated-arc-gpus-the-b390-panther-lake)), and pictures on a Battlemage card with a GPU
+the Arc B390 (see [Integrated Arc GPUs](#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3)), and pictures on a Battlemage card with a GPU
 reader. Pictures work on the A750 (on by default, read on the CPU). See [INTEL.md](INTEL.md#pictures-on-an-arc).
 
-## Integrated Arc GPUs: the B390 (Panther Lake)
+## Integrated Arc GPUs: Lunar Lake (Xe2) and Panther Lake (Xe3)
 
-A GPU built into the processor, such as Panther Lake's Arc B390, has no memory of its own: what the engine calls VRAM is the PC's
-RAM. On Linux the engine plans such a GPU as one pool of memory with the system (#6448). Discrete cards are not affected.
+A GPU built into the processor, such as Lunar Lake's Arc 140V / 130V (Xe2) or Panther Lake's Arc B390 (Xe3), has no memory of its own: what the engine calls VRAM is the PC's
+RAM. On both Linux (#6448) and Windows (#4712) the engine plans such a GPU as one pool of memory with the system. Discrete cards are not affected.
 
-- **The cache is sized from the RAM.** The room is `MemAvailable`, plus the pages the GPU driver keeps pooled from an earlier
+- **The cache is sized from the RAM.** On Linux the room is `MemAvailable`, plus the pages the GPU driver keeps pooled from an earlier
   load (`GPUReclaim` in `/proc/meminfo`; a kernel that reports 0 there, as 7.0 did in #2412, adds nothing), less a headroom left
-  for the rest of the system (`STRATA_UMA_HEADROOM_GIB`, 6 GiB unless set). The start prints these figures in one line. Level
-  Zero's own free figure is not used on such a GPU.
+  for the rest of the system (`STRATA_UMA_HEADROOM_GIB`, 6 GiB unless set). On Windows (`GlobalMemoryStatusEx`), the engine sizes the UMA budget from physical RAM and available physical memory with an 8 GiB OS headroom floor (`STRATA_UMA_HEADROOM_GIB` overrides), keeps prefill on exact owned buffers (`STRATA_UMA_PREFILL_BORROW=1` overrides), and runs the MTP drafter on the single main stream. Level Zero's own static free figure is not used on such a GPU.
 - **No second copy in the same RAM.** With `--expert-cache auto` there is no pinned mirror: the experts the cache cannot hold
   are read from the file by the host (or, with `STRATA_VERIFY_NO_HOST`, refused, below). The prompt loan's mirror is off
   (`STRATA_LEND_MIRROR=N` turns it on, with `STRATA_MIRROR_MIB` for its room when the cache is automatic). With a cache size
@@ -237,7 +236,7 @@ Running on Windows:
     - **Lossless Default (`dflash2`):** `1,780.9–1,817.6 tok/s` prompt / `174.4–175.8 tok/s` gen at 4K; `1,546.4–1,588.9` / `151.0 tok/s` prose (`96.1` synthetic) at 32K; `1,383.9` / `149.1 tok/s` at 64K; `994.4–1,006.4` / `122.9 tok/s` prose (`86.2–86.4` synthetic) at 128K (`0-ULP` `--spec-check 64`, `--ring-check 128` `ok`, `25.68 GiB` peak VRAM, `0.07 GiB` shared).
     - **Opt-in `--turbo` (`dflash2`):** `2,536.7 tok/s` prompt / `198.9 tok/s` gen at 4K; `2,335.4` (`2,306.0` prose) / `188.1 tok/s` prose (`118.1` synthetic) at 32K; `2,315.9` / `202.2 tok/s` at 64K; `2,035.7` (`1,977.6` prose) / `186.2 tok/s` prose (`92.5` synthetic) at 128K (`20.86 GiB` peak VRAM, `10.3 GiB` free headroom, `0.08 GiB` shared).
 
-Note: `setup --backend sycl` and the older `engine/sycl` (`strata`) target still only support Linux. WSL2 with an Arc was used by one tester (the B580 row above), though `setup` cannot detect `/sys/class/drm` inside WSL2.
+Note: `windows-x86_64-sycl` packages both `strata-engine.exe` (`tools/packaging/build_sycl_windows.py`) and `strata-inkling.exe` natively on Windows 11 without Docker or WSL2. WSL2 with an Arc was also used by an earlier Linux tester, though Linux `setup_intel.py` cannot read `/sys/class/drm` inside WSL2.
 
 ## Reporting a problem
 

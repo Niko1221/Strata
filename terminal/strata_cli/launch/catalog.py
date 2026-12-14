@@ -127,6 +127,7 @@ class ModelRow:
     mem_words: str = ""
     offered: bool = True          # False: a quant 0.2.23 no longer offers (Inkling-2-Mini); it is listed only because it is installed, never recommended, never downloaded
     update: bool = False          # installed, and the installed file is an older one than the one offered now (SQ-20 of 0.2.22 against SQv2-20): never deleted, offered on request
+    update_hint: str = ""         # a Qwen4 Compact / Balanced v2 on an AMD card the v3 file no longer fits: "v3 may run slower on this PC." (qwen4_family.tier_update_hint)
     credit: str = ""              # the line of credit shown with the model (GSQ-RCO: "GSQ + RCO by IST Austria DASLab, Apache-2.0")
     custom: bool = False          # a custom build: the person's own compatible .strata / .gguf files; `id` is its run config's id, `model` its base model
     display_name: str = ""        # ... and the name they gave it
@@ -300,7 +301,8 @@ def _arc_entry(did: str) -> tuple[str, float] | None:
 #: Files under /sys/class/drm/cardN that hold an Intel card's own memory size in bytes, where the kernel lets an ordinary user read them
 #: (xe: the tile's physical VRAM; i915: the local memory total). A card's PCI BAR is not used: it is a power of two (a 24 GB card has a
 #: 32 GiB BAR) or a 256 MiB window.
-ARC_VRAM_FILES = ("device/tile0/physical_vram_size_bytes", "lmem_total_bytes", "device/lmem_total_bytes")
+ARC_VRAM_FILES = ("device/tile0/physical_vram_size_bytes", "device/tile0/gt0/lmem_total_bytes",
+                  "lmem_total_bytes", "device/lmem_total_bytes")
 _PCI_ADDRESS = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 _SYSMAN_TOTAL: dict[str, int | None] = {}
 
@@ -410,13 +412,19 @@ class Catalog:
         hw["gpus"] = self._admit_old_nvidia(list(hw.get("gpus") or []))
         if not str(hw.get("os", "")).startswith("Windows"):
             arc = intel_arc_cards()
-            have = list(hw.get("gpus") or [])
-            if arc and not any(g.get("vendor") == "intel" for g in have):
-                # the shared hardware reader adds the Arc only on a PC with no usable NVIDIA / AMD card and the Intel engine
-                # (strata_control/intel_app.py cards_to_add, the same reader); the rest get it here, also beside other makes (the plan
-                # then says the Intel cards exist and how to use them: --backend intel); their numbers are the Intel engine's own
-                # (0, 1, ...). Added once: an A750 with the Intel engine was listed twice ("Arc A750 8 GB x2", p1006 11-16).
-                hw["gpus"] = have + arc
+        else:
+            try:
+                from strata_control import intel_app
+                arc = intel_app.windows_arc_cards()
+            except Exception:                                # noqa: BLE001
+                arc = []
+        have = list(hw.get("gpus") or [])
+        if arc and not any(g.get("vendor") == "intel" for g in have):
+            # the shared hardware reader adds the Arc only on a PC with no usable NVIDIA / AMD card and the Intel engine
+            # (strata_control/intel_app.py cards_to_add, the same reader); the rest get it here, also beside other makes (the plan
+            # then says the Intel cards exist and how to use them: --backend intel); their numbers are the Intel engine's own
+            # (0, 1, ...). Added once: an A750 with the Intel engine was listed twice ("Arc A750 8 GB x2", p1006 11-16).
+            hw["gpus"] = have + arc
         return hw
 
     @staticmethod
@@ -528,7 +536,8 @@ class Catalog:
                     installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
-                    offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available"))))
+                    offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available")),
+                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else ""))
         self.apply_disk(out, hw, own)
         for row in self.custom_rows(out, hw):                  # under the family of their base model, after its official builds
             at = max((i for i, r in enumerate(out) if r.family == row.family), default=len(out) - 1)

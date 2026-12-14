@@ -8,6 +8,8 @@
  */
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { copyTree } from './copy-tree.mjs';
 
 /** The note a skill's agent folder keeps of the files it copied from the skill's own folder, so a file taken out there is taken out here too (#6245). */
 const COPIED = '.strata-copied.json';
@@ -76,9 +78,17 @@ export function parseSkillFile(text) {
   const raw = String(text ?? '').replace(/^﻿/, '').replace(/\r\n/g, '\n');
   const m = /^---\n([\s\S]*?)\n---\n?/.exec(raw);
   if (!m) return { name: null, title: null, description: null, body: raw.trim() };
+  const lines = m[1].split('\n');
   const field = key => {
-    const line = new RegExp(`^${key}:\\s*(.*)$`, 'mi').exec(m[1])?.[1]?.trim();
-    if (line === undefined) return null;
+    const at = lines.findIndex(l => new RegExp(`^${key}:`, 'i').test(l));
+    if (at < 0) return null;
+    const head = lines[at].slice(key.length + 1).trim();
+    // The value runs on under its key while the lines are indented (#7484): a plain or quoted value wrapped over lines, or a `>` / `|` block.
+    const more = [];
+    for (let j = at + 1; j < lines.length && (lines[j] === '' || /^\s/.test(lines[j])); j++) more.push(lines[j].trim());
+    while (more.length && more[more.length - 1] === '') more.pop();
+    if (/^[|>][-+]?$/.test(head)) return head.startsWith('|') ? more.join('\n') : more.filter(Boolean).join(' ');
+    const line = [head, ...more].filter(Boolean).join(' ');
     try { if (/^["']/.test(line)) return typeof JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) === 'string' ? JSON.parse(line.replace(/^'(.*)'$/, '"$1"')) : line; } catch { /* plain scalar */ }
     return line;
   };
@@ -112,8 +122,9 @@ export function materializeSkills(root, skills, folders = {}) {
   const manifest = readOwned(root);
   const keep = new Set();
   for (const s of skills) {
-    const slug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
-    if (!slug || !s.body?.trim()) continue;
+    if (!s.body?.trim()) continue;
+    const naturalSlug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
+    const slug = naturalSlug || `skill-${createHash('sha256').update(s.id).digest('hex').slice(0, 16)}`;
     let unique = slug, n = 2;
     // A folder the person put here by hand is theirs: a skill with the same name goes under another name instead of over it (#6857).
     while (keep.has(unique) || isForeign(root, unique, manifest)) unique = `${slug}-${n++}`;
@@ -124,7 +135,8 @@ export function materializeSkills(root, skills, folders = {}) {
     const baseDesc = `${s.name}. ${s.description ?? ''}`.trim();
     const extraTriggers = triggerList.filter(t => !baseDesc.toLowerCase().includes(t.toLowerCase()));
     const fullDesc = extraTriggers.length ? `${baseDesc} (Triggers: ${extraTriggers.join(', ')})` : baseDesc;
-    const text = skillFileText({ name: unique, description: fullDesc, body: s.body, hidden: s.enabled === false });
+    const text = skillFileText({ name: unique, title: naturalSlug ? null : s.name,
+      description: fullDesc, body: s.body, hidden: s.enabled === false });
     const file = join(dir, 'SKILL.md');
     // Only a changed skill is rewritten: the agent watches this folder and treats every write as a change to its list.
     let same = false; try { same = readFileSync(file, 'utf8') === text; } catch { /* not there yet */ }
@@ -204,7 +216,7 @@ export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REM
   mkdirSync(removedRoot, { recursive: true });
   const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
   try { renameSync(sourceDir, to); } catch {
-    cpSync(sourceDir, to, { recursive: true });
+    copyTree(sourceDir, to);      // (not cpSync: #8466, copy-tree.mjs)
     rmSync(sourceDir, { recursive: true, force: true });
   }
   try {

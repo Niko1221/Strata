@@ -10,12 +10,20 @@
 #   MSVC:   /Z7 (the information lives in the .obj files, so parallel cl.exe and nvcc runs never share a .pdb), and the
 #           linker's /DEBUG with /OPT:REF /OPT:ICF given again, because /DEBUG alone turns the default folding off
 #           (that WOULD change the code).  /PDBALTPATH keeps the build folder out of the exe.
+#   icx on Windows: the host pass only, `/clang:-Xarch_host /clang:-g1` (CodeView line tables), and the MSVC linker options above; never /Z7 there (it would reach the device compile).
 #   others: -g on gcc and clang C/C++ files and on nvcc's host compiler; icpx: -Xarch_host -g1; AppleClang: -gline-tables-only; HIP-language files: nothing (a flag there changed the
 #           code).  Each is shown with a same-build-directory control (tools/packaging/keep_symbols.py check) by the release scripts' owners.
 include_guard(GLOBAL)
 option(STRATA_KEEP_SYMBOLS "compile host code with debug information so a symbol file can be kept per release build (same machine code)" OFF)
 if(STRATA_KEEP_SYMBOLS)
-  if(MSVC)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM" AND WIN32)
+    # icx on Windows (the SYCL engine, tools/packaging/build_sycl_windows.py).  Tested before the MSVC branch because icx's cl-style driver sets MSVC too, and /Z7 there would reach
+    # the SYCL device compile like -g does on Linux (see the icpx branch below).  The host pass only, line tables (CodeView), through the driver's own options:
+    # `-Xarch_host -g1` is the Linux icpx recipe; /clang: hands each argument to the clang driver unchanged.  The link options are the MSVC ones: /DEBUG makes the PDB and turns the
+    # default reference removal and folding off, so they are given again, and /PDBALTPATH keeps the build folder out of the exe.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:/clang:-Xarch_host /clang:-g1>")
+    add_link_options("LINKER:/DEBUG" "LINKER:/OPT:REF" "LINKER:/OPT:ICF" "LINKER:/INCREMENTAL:NO" "LINKER:/PDBALTPATH:%_PDB%")
+  elseif(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/Z7>" "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler /Z7>")
     add_link_options("LINKER:/DEBUG" "LINKER:/OPT:REF" "LINKER:/OPT:ICF" "LINKER:/INCREMENTAL:NO" "LINKER:/PDBALTPATH:%_PDB%")
   elseif(WIN32)

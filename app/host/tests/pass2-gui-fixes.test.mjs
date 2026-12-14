@@ -101,6 +101,11 @@ test('#6668 QuestionCard data layer supports >4 questions, string/numeric multiS
   assert.match(cardSrc, /Select all that apply/, 'multi-select helper text present');
   assert.match(cardSrc, /askq__indicator--radio/, 'radio affordance present');
   assert.match(cardSrc, /askq__indicator--check/, 'checkbox affordance present');
+  assert.match(cardSrc, /data-minimized=\{minimized \|\| undefined\}/, 'QuestionCard can be minimized to reveal the conversation (#7654)');
+  assert.match(cardSrc, /askq__toggle/, 'QuestionCard has a minimize toggle button (#7654)');
+  assert.match(cardSrc, /askq__bar/, 'QuestionCard renders a compact bar when minimized (#7654)');
+  const cssSrc = readFileSync(new URL('../src/styles/app.css', import.meta.url), 'utf8');
+  assert.match(cssSrc, /\.askq\[data-minimized\]/, 'minimized QuestionCard style is defined');
   const chatSrc = readFileSync(new URL('../src/screens/Chat.tsx', import.meta.url), 'utf8');
   assert.match(chatSrc, /data-awaiting-answer=\{awaitingQuestion \|\| undefined\}/, 'main composer dims/disables while a QuestionCard is active');
 });

@@ -14,7 +14,9 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/window_wait.hpp"
 #include "strata/kernels/resident_plan_mirror.hpp"
+#include "strata/kernels/ep_kernels.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -309,7 +311,8 @@ __dpct_inline__ void gdn_step_commit_kernel(
 }
 
 // S26 (STRATA_QFUSE=1): the q8_1 image of a 32-column block, written by the warp that holds those columns with
-// native_quantize_q8_1_kernel's quantizer (the same XOR-tree max and sum, d = amax / 127, roundf(x / d), ds = (d, sum)).
+// native_quantize_q8_1_kernel's quantizer (the same XOR-tree max and sum, d = amax / 127, roundf(x / d), ds = (d, sum),
+// and #606's finite scale and sum from q8_1_finite.hpp, as the CUDA gdn_q8_1_store; #7297).
 struct GdnQ81 { sycl::half2 ds; int8_t qs[32]; };
 __dpct_inline__ void gdn_q8_1_store(GdnQ81 *__restrict__ xq, size_t idx,
                                     float xi) {
@@ -337,10 +340,10 @@ __dpct_inline__ void gdn_q8_1_store(GdnQ81 *__restrict__ xq, size_t idx,
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             sum, o);
-    const float d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : sycl::round(xi / d);
+    const float d = q8_1_finite(amax / 127.0f);   // #606 / #7297, as native_quantize_q8_1_kernel: finite blocks bit for bit
+    const int8_t q = q8_1_quant(xi, d, amax);
     xq[idx / 32].qs[idx % 32] = q;
-    if (idx % 32 == 0) xq[idx / 32].ds = sycl::half2(d, sum);
+    if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);
 }
 
 template <bool ALL_OUT, bool Q, bool QK_REG = false>
@@ -1770,13 +1773,13 @@ runtimes. You may need to adjust the code.
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), s,
             o);
-    if ((item_ct1.get_local_id(2) & 31) == 0) parts[vt >> 5] = s;
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
-    sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+    // Work-item 0 writes this work-group's parts, then fences and counts, as in argmax_rows: its release before the
+    // count covers its own writes, so parts written by the other sub-groups would not be guaranteed to reach the last
+    // work-group (#7542). The sub-groups' sums go to work-item 0 through local memory.
+    constexpr int kSubs = 1024 / kTopBlocks / 32;   // sub-groups per work-group
+    auto &sub = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSubs]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    if ((item_ct1.get_local_id(2) & 31) == 0) sub[item_ct1.get_local_id(2) >> 5] = s;
     /*
     DPCT1065: Consider replacing sycl::nd_item::barrier() with
     sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
@@ -1785,10 +1788,13 @@ runtimes. You may need to adjust the code.
     item_ct1.barrier();
     auto &last = *sycl::ext::oneapi::group_local_memory_for_overwrite<bool>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    if (item_ct1.get_local_id(2) == 0) last =
-        dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
-            &rows[row].counter, 1u) ==
-        (unsigned)(item_ct1.get_group_range(2) - 1);
+    if (item_ct1.get_local_id(2) == 0) {
+        const int first = (int) item_ct1.get_group(2) * kSubs;   // vt >> 5 of this work-group's work-item 0
+        for (int w = 0; w < kSubs; ++w) parts[first + w] = sub[w];
+        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+        last = dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(&rows[row].counter, 1u) ==
+               (unsigned)(item_ct1.get_group_range(2) - 1);
+    }
     /*
     DPCT1065: Consider replacing sycl::nd_item::barrier() with
     sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
@@ -2482,7 +2488,13 @@ resident_plan_kernel(const int32_t *__restrict__ ids, int n, int k,
                      const unsigned long long *slot_off, long long blob,
                      int32_t *__restrict__ pl, long long capx, uint32_t *skip,
                      uint32_t ring, const unsigned long long *__restrict__ mir,
-                     volatile uint32_t *plan_err, int32_t *usage) {
+                     volatile uint32_t *plan_err, int32_t *usage,
+                     uint32_t *__restrict__ stats = nullptr,
+                     const int32_t *__restrict__ res_other = nullptr, int ep_role = 0) {
+    // STRATA_MIRROR_STATS: `stats` is this layer's four counters (resident_plan_set_stats) or null: routed entries
+    // served from a VRAM slot, from the host mirror, from neither, and the groups the plan formed
+    using stat_ref = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                      sycl::access::address_space::global_space>;
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &s_ids = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     int32_t[kResidentPlanMax]>(
@@ -2502,17 +2514,23 @@ auto &s_ids = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     int32_t eid = -1;
     int32_t slot = -1;
     unsigned long long maddr = 0;   // SYCL port: a host-mirrored expert (not in VRAM): its pinned mirror, read over PCIe
+    bool foreign = false;           // expert parallelism (ep_kernels.hpp): the other card computes this entry
     if (tid < n) {
         eid = ids[tid];
         s_ids[tid] = eid;
-        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
-        if (slot < 0 && eid >= 0 && eid < n_expert && mir != nullptr) maddr = mir[eid];
-        if (usage != nullptr && eid >= 0 && eid < n_expert)   // the adaptive tier's routing counts (device side)
+        const bool in_range = eid >= 0 && eid < n_expert;
+        slot = in_range ? res[eid] : -1;
+        if (usage != nullptr && in_range)   // the adaptive tier's routing counts (device side)
             sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                              sycl::access::address_space::global_space>(usage[eid]).fetch_add(1);
-        if (slot < 0 && maddr == 0)
+        // card 0 owns what it holds; card 1 owns what card 0 does not hold (`res` is the planning card's own table)
+        if (ep_role == 1 && slot < 0 && in_range) foreign = res_other[eid] >= 0;
+        if (ep_role == 2 && in_range && res_other[eid] >= 0) { foreign = true; slot = -1; }
+        if (slot < 0 && in_range && mir != nullptr && !foreign) maddr = mir[eid];
+        if (slot < 0 && maddr == 0 && !foreign)
             dpct::atomic_fetch_or<sycl::access::address_space::generic_space>(
                 &s_bad, 1);
+        if (stats != nullptr && !foreign) stat_ref(stats[slot >= 0 ? 0 : maddr != 0 ? 1 : 2]).fetch_add(1u);
     }
     item_ct1.barrier(sycl::access::fence_space::local_space);
     if (s_bad) {
@@ -2596,7 +2614,7 @@ auto &s_ids = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                                  : maddr;
         start[grp_idx] = ent_start;
     }
-    if (tid < n) {
+    if (tid < n && !foreign) {
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
@@ -2608,14 +2626,16 @@ auto &s_ids = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        int groups = 0;
-        for (int w = 0; w < n_warps; ++w) groups += s_wsum[w];
-        groups &= 0xffff;
-        start[groups] = n;
-        start2[0] = n;
+        int packed = 0;
+        for (int w = 0; w < n_warps; ++w) packed += s_wsum[w];
+        const int groups = packed & 0xffff;
+        const int ents = ep_role != 0 ? (packed >> 16) : n;   // without a peer every entry is in a group
+        start[groups] = ents;
+        start2[0] = ents;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = ents;
         counts[2] = 0;
+        if (stats != nullptr) stat_ref(stats[3]).fetch_add((uint32_t) groups);
         if (skip != nullptr) {
             /*
             DPCT1078: Consider replacing memory_order::acq_rel with
@@ -2773,12 +2793,23 @@ bool in_mirror_table(const int32_t* res_layer) {
     if (g_mirror_res == nullptr || res_layer < g_mirror_res) return false;
     return g_mirror_entries <= 0 || res_layer - g_mirror_res < g_mirror_entries;
 }
+// STRATA_MIRROR_STATS: the [n_layers][4] counter buffer and the residency table its layers are found from
+const int32_t* g_stats_res = nullptr;
+uint32_t* g_stats = nullptr;
+long long g_stats_layers = 0;
+long long g_stats_expert = 0;
 }
 void resident_plan_set_mirror(const int32_t* d_res, const unsigned long long* mirror_table, int32_t* usage, long long entries) {
     g_mirror_entries = entries;
     g_usage = usage;
     g_mirror_res = d_res;
     g_mirror_table = mirror_table;
+}
+void resident_plan_set_stats(const int32_t* d_res, uint32_t* stats, long long n_layers, long long n_expert) {
+    g_stats_res = d_res;
+    g_stats = stats;
+    g_stats_layers = n_layers;
+    g_stats_expert = n_expert;
 }
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
@@ -2789,6 +2820,11 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     if (g_usage != nullptr && in_mirror_table(res_layer)) use = g_usage + (res_layer - g_mirror_res);
     static const bool compact = strata::bm_default_on("STRATA_RESIDENT_PLAN_COMPACT", strata::q_of(stream)->get_device(), false);
     const int threads = compact ? std::max(32, ((n_entries + 31) / 32) * 32) : kResidentPlanMax;
+    uint32_t* stats = nullptr;   // STRATA_MIRROR_STATS: this layer's four counters (a fixed address, so baked at capture)
+    if (g_stats != nullptr && g_stats_res != nullptr && g_stats_expert > 0 && res_layer >= g_stats_res) {
+        const long long layer = (long long) (res_layer - g_stats_res) / g_stats_expert;
+        if (layer < g_stats_layers) stats = g_stats + layer * 4;
+    }
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
@@ -2801,10 +2837,32 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                     [[sycl::reqd_sub_group_size(32)]] {
                         resident_plan_kernel(
                             ids, n_entries, k, res_layer, n_expert, cache_base,
-                            slot_off, blob, plan, capx, skip, ring, mir, plan_err, use);
+                            slot_off, blob, plan, capx, skip, ring, mir, plan_err, use, stats);
                     });
     }
     check("resident_plan");
+}
+void resident_plan_ep(const int32_t* ids, int n_entries, int k, const int32_t* res0, const int32_t* res1, int role,
+                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                      int32_t* plan, long long capx, void* stream, uint32_t* plan_err) {
+    const int32_t* own = role == 1 ? res0 : res1;
+    const int32_t* other = role == 1 ? res1 : res0;
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{};
+
+        strata::q_of(stream)
+            ->parallel_for<dpct_kernel_name<class resident_plan_ep_kernel>>(
+                sycl::nd_range<3>(sycl::range(1, 1, kResidentPlanMax),
+                                  sycl::range(1, 1, kResidentPlanMax)),
+                exp_props,
+                [=](sycl::nd_item<3> item_ct1)
+                    [[sycl::reqd_sub_group_size(32)]] {
+                        resident_plan_kernel(
+                            ids, n_entries, k, own, n_expert, cache_base,
+                            slot_off, blob, plan, capx, nullptr, 0, nullptr, plan_err, nullptr, nullptr, other, role);
+                    });
+    }
+    check("resident_plan_ep");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or(flag, value, skip, stream, nullptr, 0);
