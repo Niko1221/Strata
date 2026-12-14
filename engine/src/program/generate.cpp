@@ -11283,6 +11283,20 @@ int main(int argc, char** argv) {
                 std::string terr;
                 const uint64_t got = budget > 0 ? q4s_src.pin_tier(rest, budget, terr) : 0;
                 if (got > 0) {
+                    // RAM pressure: what the tier does not hold (and every VRAM-held expert, whose pages were handed back) must stay in the
+                    // page cache beside ~2 GiB the engine allocates later, or an evicted expert comes back from the drive: then the adaptive
+                    // swaps evict only tier-held experts (Q4sExpertSource::evict_skipped).
+                    uint64_t all_b = 0;
+                    {
+                        const auto& tl = strata::kernels::cpu::expert_layout();
+                        for (const auto& pr : profile) all_b += (uint64_t) tl.blob_bytes(pr.first, pr.second);
+                    }
+                    const uint64_t free_after = avail > got ? avail - got : 0;
+                    const uint64_t cache_need = (all_b > got ? all_b - got : 0) + (2ull << 30);
+                    q4s_src.set_tier_tight(free_after < cache_need);
+                    std::fprintf(stderr, "strata generate: Q4S page-locked tier: %.2f GiB of RAM left beside it, %.2f GiB of experts outside it%s\n",
+                                 (double) free_after / 1073741824.0, (double) (cache_need - (2ull << 30)) / 1073741824.0,
+                                 q4s_src.tier_tight() ? ": RAM pressure, the adaptive swaps evict only experts the tier holds (STRATA_Q4S_SWAP_FILE=1 lets them evict any)" : "");
                     std::fprintf(stderr, "strata generate: Q4S page-locked tier: %lld experts (%lld without a slot, then the coldest the prompt path "
                                          "borrows; %zu asked), %.2f GiB of RAM, %.1f s; the decode window reads the misses over PCIe and the prompt "
                                          "path DMAs them (STRATA_Q4S_PCIE_TIER=0 turns it off)\n",
@@ -17465,7 +17479,7 @@ int main(int argc, char** argv) {
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
-                        else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                        else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) && !srcp->evict_skipped(l, e)) vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
                     std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -17495,7 +17509,7 @@ int main(int argc, char** argv) {
                         if (r[e] < 0) {
                             if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e))
                                 gcands.push_back({u[e], (int32_t) l, e});
-                        } else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) {
+                        } else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) && !srcp->evict_skipped(l, e)) {
                             gvicts.push_back({u[e], (int32_t) l, e, r[e], stn, c->slot_capacity(r[e])});
                         }
                     }
@@ -17540,7 +17554,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                    else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) && !srcp->evict_skipped(l, e)) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -29397,7 +29411,7 @@ int main(int argc, char** argv) {
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
-                        else vict.emplace_back(u[e], e);
+                        else if (!srcp->evict_skipped(l, e)) vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
                     std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -29423,7 +29437,7 @@ int main(int argc, char** argv) {
                         if (r[e] < 0) {
                             if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e))
                                 gcands.push_back({u[e], (int32_t) l, e});
-                        } else {
+                        } else if (!srcp->evict_skipped(l, e)) {
                             gvicts.push_back({u[e], (int32_t) l, e, r[e], xcache.slot_capacity(r[e])});
                         }
                     }

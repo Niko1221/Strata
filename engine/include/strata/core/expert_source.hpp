@@ -266,6 +266,9 @@ public:
     /// ONE-ENG: true when the adaptive tier should not swap this expert in because its copy would come from a source that is
     /// costly under RAM pressure (Q4S with a page-locked tier: an expert the tier does not hold is read from the mapped file).
     virtual bool swap_skipped(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+    /// ONE-ENG: true when the adaptive tier should not evict this expert from VRAM: under RAM pressure (a page-locked tier that leaves
+    /// too little page cache for what it does not hold) an evicted expert the tier does not hold would come back from the drive.
+    virtual bool evict_skipped(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
 
     /// CS-T: whether `blob(layer, expert)` would be assembled into a short-lived buffer (a native pack read from its
     /// GGUF shards in place, where an expert's gate, up and down rows are three separate slices).  Such a pointer
@@ -1531,6 +1534,10 @@ public:
     bool pcie_layer(int64_t layer) const override;
     bool pcie_pinned(int64_t layer, int64_t expert) const override;
     bool swap_skipped(int64_t layer, int64_t expert) const override;
+    bool evict_skipped(int64_t layer, int64_t expert) const override;
+    /// Under RAM pressure (set by the caller after pin_tier): the adaptive swaps evict only experts the tier holds.
+    void set_tier_tight(bool on) { tier_tight_ = on; }
+    bool tier_tight() const { return tier_tight_; }
     /// Copies the blobs of `pairs` (layer, expert) into one page-locked, mapped host buffer, up to `budget` bytes, in the given
     /// order.  Returns the bytes pinned (0 when nothing was, with the reason in `err`).  Called once, before the first window.
     uint64_t pin_tier(const std::vector<std::pair<int32_t, int32_t>>& pairs, uint64_t budget, std::string& err);
@@ -1566,6 +1573,7 @@ private:
     uint8_t* tier_host_ = nullptr;
     uint8_t* tier_dev_ = nullptr;
     uint64_t tier_bytes_ = 0;
+    bool tier_tight_ = false;
     int64_t tier_blobs_ = 0;
     std::vector<int64_t> tier_off_;
     std::vector<uint8_t> tier_layer_;

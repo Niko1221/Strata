@@ -7802,6 +7802,15 @@ bool Q4sExpertSource::swap_skipped(int64_t layer, int64_t expert) const {
     return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] < 0;
 }
 
+bool Q4sExpertSource::evict_skipped(int64_t layer, int64_t expert) const {
+    // RAM pressure (tier_tight_): an expert the tier does not hold had its file pages handed back when it went to VRAM; evicted, it would
+    // be read from the drive by the CPU pool (32 GB PC emulation, Balanced v3, 12 GB card: decode 30.6 / 28.8 tok/s with the swaps,
+    // 79.4 / 110.5 with --adapt-swaps 0).  The swaps then exchange tier-held experts only.  STRATA_Q4S_SWAP_FILE=1 keeps every victim.
+    static const bool keep_all = [] { const char* v = std::getenv(STRATA_Q4S_SWAP_FILE); return v != nullptr && v[0] == '1'; }();
+    if (keep_all || !tier_tight_ || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] < 0;
+}
+
 const uint8_t* Q4sExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (!pcie_pinned(layer, expert) || tier_dev_ == nullptr) return nullptr;
     return tier_dev_ + (size_t) tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
