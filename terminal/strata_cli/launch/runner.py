@@ -964,7 +964,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg.pop("mtp", None)
         q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
         asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
-        mtp_word = asked_mtp if qwen4_family.mtp_ready(q4_build, cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
+        mtp_word = asked_mtp if qwen4_family.mtp_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
         if mtp_word == "off":
             cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
             cfg.pop(qwen4_family.MTP_MODE_KEY, None)
@@ -1677,6 +1677,12 @@ class Runner:
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
         if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air and Qwen4-35B-A3B: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
             mtp_word = s.mtp
+            if self.is_qwen4() and mtp_word is None and (layer_fetch or self.qwen4_first_install()):
+                # Qwen4's drafter IS its MTP layer, so at a FIRST install `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is setup's --mtp
+                # question, the same mapping derive_config uses for the run config. Without it setup got no word, read "auto", and a model whose main files were already on
+                # the disk deferred the draft layer: the start said "Drafting: MTP" and ran with no drafter. An installed model is left alone here (a named layer that is
+                # gone is mac_qwen4_layer_needed's case below; one that is present must not send setup a new word, or every start would run setup again).
+                mtp_word = "on" if layer_fetch else {"off": "off", "mtp": "on", "on": "on"}.get(str(s.drafting or "").strip().lower())
             if self.is_qwen4() and self.mac_qwen4_layer_needed():
                 mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
         if self.is_qwen4() and s.ple:
@@ -1700,6 +1706,8 @@ class Runner:
                 args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
+        elif self.is_qwen4():
+            args += self.installed_gguf_args(model)
         if s.custom_label:                                # the person's own files, named: setup writes a run config of its own (strata-<family>custom-<name>.json), never the official one
             args += ["--custom-label", s.custom_label]
         if self.feed:                                     # --feed / STRATA_UPDATE_FEED: setup reads the signed feed from there too
@@ -1712,7 +1720,7 @@ class Runner:
             args += self.installed_card_args()
         if sys.platform == "darwin":
             # a Mac's setup (Control mode, strata_control/mac_fit.py) takes fewer options (no --kv, --gpu, speed projection)
-            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--move-data",
+            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--gguf-file", "--move-data",
                     "--set-default-data-dir", "--feed", "--drafter", "--mtp", "--draft-vocab", "--custom-label"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
                                                                                   # start runs the MTP, and not after a Drafting Off (`--mtp off`)
             flags = ("--yes", "--no-start", "--move-data", "--set-default-data-dir")
@@ -1727,6 +1735,30 @@ class Runner:
                     i += 2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1
             args = out
         return args
+
+    def installed_gguf_args(self, model: str | None) -> list[str]:
+        """A Qwen4 GGUF install can keep the prepared view and pack in Strata's data folder while the original shards live elsewhere.
+        When setup runs again, give it the source folder and file names it recorded, just as on the first install."""
+        from strata_control import qwen4_family
+        if not qwen4_family.is_gguf_build(model):
+            return []
+        try:
+            path = self.catalog.installed_config(self.catalog.tag_of(self.s.family, model, self.s.custom_id))
+            if path is None or not self.installed_serves_request(path):
+                return []
+            cfg = read_config(path)
+            folder = cfg.get("own_gguf_dir")
+            if not isinstance(folder, str) or not folder or not Path(folder).is_dir() or qwen4_family.build_of_config(cfg) != model:
+                return []
+            args = ["--gguf-dir", folder]
+            files = cfg.get("own_gguf_files")
+            if isinstance(files, dict):
+                for role in ("shard1", "shard2", "mmproj", "mtp"):
+                    if isinstance(files.get(role), str) and files[role]:
+                        args += ["--gguf-file", f"{role}={files[role]}"]
+            return args
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return []
 
     def installed_card_args(self) -> list[str]:
         """--gpu-roles / --gpus of the installed config when the launch names no cards itself. A change of context or pictures runs setup again;
@@ -1758,6 +1790,14 @@ class Runner:
             return None, None
         desc = self.catalog.strata.describe_config(path)
         return path, desc
+
+    def qwen4_first_install(self) -> bool:
+        """No run config of this Qwen4 model yet: the start that follows is its first install (setup decides what to fetch and build from the words it is given)."""
+        s = self.s
+        try:
+            return self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None))) is None
+        except Exception:                                    # noqa: BLE001 - an unreadable catalog is setup's to report; nothing changes here
+            return False
 
     def mac_qwen4_layer_needed(self, path: Path | None = None) -> bool:
         """A UD GGUF build (any backend) whose person NAMED the draft layer (`--mtp on`, `--drafting mtp|on`) while the installed model has none for this backend (no key; on CUDA / HIP its mtp-rt / dense.bin is

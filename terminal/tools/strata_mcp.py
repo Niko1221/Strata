@@ -1278,6 +1278,21 @@ class Strata:
         except Exception:                               # noqa: BLE001 - no engine, an unknown component, a damaged folder: missing
             return False
 
+    @staticmethod
+    def context_arg(cfg: dict, val) -> str | None:
+        """The context word of a run config by the ONE table of strata_control.models.context_flags (the Qwen4 .strata tiers spell it --max-ctx; the page compares it with its own choice, and a context it
+        cannot read made every Load model of an installed tier run the setup again).  An older strata_control without the table: the flags this reader always knew."""
+        try:
+            from strata_control import models as control_models
+            flags = control_models.context_flags(cfg.get("arch"))
+        except Exception:                               # noqa: BLE001
+            flags = ("--context",) if cfg.get("arch") == "hy4-flash" else ("--ctx",) if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else ()
+        for flag in flags:
+            word = val(flag)
+            if word is not None:
+                return word
+        return None
+
     def describe_config(self, path: Path, usage: dict | None = None) -> dict:
         cfg = self.read_config(path)
         a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
@@ -1300,7 +1315,7 @@ class Strata:
         own_usage = (usage or self.disk_usage())["models"].get(tag) or {"gb": 0.0, "bytes": 0, "shared_bytes": 0}
         plan = self.removal_plan(path)
         return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
-                "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or (val("--context") if cfg.get("arch") == "hy4-flash" else None) or (val("--ctx") if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else None)),
+                "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or self.context_arg(cfg, val)),
                 "kv": val("--kv") or (cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
                 else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
@@ -1321,7 +1336,10 @@ class Strata:
     def tier_update_of(cfg: dict) -> dict | None:
         try:
             from strata_control import qwen4_update
-            return qwen4_update.update_for_config(cfg)
+            info = qwen4_update.update_for_config(cfg)
+            if info is not None and hasattr(qwen4_update, "engine_plan"):          # W1-13: the engine step of the same Update (None: the engine here is good enough); cheap, no network
+                info = {**info, "engine": qwen4_update.engine_plan(cfg)}
+            return info
         except Exception:                               # noqa: BLE001 - an older strata_control without the module: no update to offer
             return None
 
