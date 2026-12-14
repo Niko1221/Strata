@@ -12,8 +12,12 @@
 
 namespace strata::kernels {
 
-// `stream` may be null, in which case the call synchronises before returning.  `ids` is (n_tokens, k) int32 and
-// `weights` is (n_tokens, k) f32, both device pointers.  k must be <= 64.
+// `stream` may be null, in which case the call synchronises before returning. `ids` is (n_tokens, k) int32 and
+// `weights` is (n_tokens, k) f32, both device pointers. The generic router supports k <= 64.
+// token_alpha keeps the model's training K (1..32) and writes Top-r weights divided by the training Top-K mass.
+void router_top10_set_token_alpha(bool enabled, int k_train);
+bool router_top10_token_alpha_active(int k);
+
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream);
 

@@ -1174,9 +1174,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME native_moe_gated_test COMMAND native_moe_gated_test)
   set_tests_properties(native_moe_gated_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+  # Host-only mathematical contract: default-off mode, identity K, Top-r mass and the 2^-14 floor.
+  add_executable(watch_your_norms_test tests/core/watch_your_norms_test.cpp)
+  target_include_directories(watch_your_norms_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${_strata_gpu_include_directories}
+  )
+  target_compile_features(watch_your_norms_test PRIVATE cxx_std_17)
+  add_test(NAME watch_your_norms_test COMMAND watch_your_norms_test)
+
   add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
   target_include_directories(router_top10_parity PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(router_top10_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  target_link_libraries(router_top10_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME router_top10_parity COMMAND router_top10_parity --selftest)
   if(STRATA_ENABLE_CUDA)
     add_executable(cuda_router_fast tests/cuda/router_fast.cpp)

@@ -100,6 +100,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -789,7 +790,9 @@ struct Options {
     int64_t max_context = 4096;
     bool greedy = true;
     uint64_t seed = 0;
-    int top_k = 20;
+    int top_k = 20;                 // sampler Top-K; not the MoE expert count
+    int moe_top_k = 0;              // runtime experts per token; 0 = model training value
+    std::string moe_topk_norm_calibration = "none"; // none | token_alpha
     float top_p = 0.95f;
     float temperature = 1.0f;
     std::string dump_logits;          // one line of logits per generated position
@@ -1338,6 +1341,8 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
+                 "  --moe-top-k N       runtime MoE experts per token (default: model training K)\n"
+                 "  --moe-topk-norm-calibration none|token_alpha (default: none)\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -4099,6 +4104,8 @@ int main(int argc, char** argv) {
         else if (a == "--greedy") o.greedy = true;
         else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
+        else if (a == "--moe-top-k") o.moe_top_k = std::atoi(next("--moe-top-k"));
+        else if (a == "--moe-topk-norm-calibration") o.moe_topk_norm_calibration = next("--moe-topk-norm-calibration");
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
@@ -5718,7 +5725,9 @@ int main(int argc, char** argv) {
         }
     }
     if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
-        o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
+        o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.moe_top_k < 0 || o.moe_top_k > 32 ||
+        (o.moe_topk_norm_calibration != "none" && o.moe_topk_norm_calibration != "token_alpha") ||
+        o.expert_cache < -1 ||
         o.pool_workers < 0 || std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                            [](int slots) { return slots < 0; }) ||
         (o.expert_cache_remote[1] > 0 && o.expert_cache_remote[0] == 0) ||
@@ -6109,6 +6118,7 @@ int main(int argc, char** argv) {
     strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
     strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();   // the model file's PLE hash constants when it has them
     int64_t K = g.n_expert_used;
+    int64_t K_train = K;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -6249,6 +6259,30 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
+    // Preserve the model's original MoE K before applying a runtime expert-count override.
+    K_train = K;
+    if (o.moe_top_k > 0) K = o.moe_top_k;
+    if (K < 1 || K > 32 || K > g.n_expert || K_train < 1 || K_train > 32 || K_train > g.n_expert) {
+        std::fprintf(stderr, "strata generate: invalid MoE K (runtime=%lld, training=%lld, experts=%lld; supported K is 1..32)\n",
+                     (long long) K, (long long) K_train, (long long) g.n_expert);
+        return 2;
+    }
+    if (K != K_train && std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
+                                       [](int slots) { return slots > 0; })) {
+        std::fprintf(stderr, "strata generate: runtime MoE K overrides are not yet supported with remote expert caches\n");
+        return 2;
+    }
+    if (o.moe_topk_norm_calibration == "token_alpha" && (g.n_expert != 256 || K_train != 8)) {
+        std::fprintf(stderr, "strata generate: initial token_alpha implementation supports Qwen4 256-expert models trained with K=8 only\n");
+        return 2;
+    }
+    if (o.moe_topk_norm_calibration == "token_alpha" && K != K_train)
+        std::fprintf(stderr, "strata generate: Watch Your Norms token_alpha enabled (runtime K=%lld, training K=%lld)\n",
+                     (long long) K, (long long) K_train);
+    else if (o.moe_topk_norm_calibration == "token_alpha")
+        std::fprintf(stderr, "strata generate: Watch Your Norms token_alpha is identity at K=%lld (training K=%lld)\n",
+                     (long long) K, (long long) K_train);
+
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -6616,6 +6650,7 @@ int main(int argc, char** argv) {
     strata::kernels::native_moe_combine_set_enabled(o.native_moe_combine);
     strata::kernels::native_gdn_set_enabled(o.native_gdn);
     strata::kernels::native_router_set_enabled(o.native_router);
+    strata::kernels::router_top10_set_token_alpha(o.moe_topk_norm_calibration == "token_alpha", (int) K_train);
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
     strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
     strata::kernels::native_rope_set_enabled(o.native_rope);
@@ -6654,6 +6689,7 @@ int main(int argc, char** argv) {
     }
 
     strata::core::SessionState ss;
+    ss.k = K; ss.k_train = K_train; ss.moe_token_alpha = o.moe_topk_norm_calibration == "token_alpha";
     void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
     // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
     // calls - `session_capture`, `session_replay`, `session_token` and `session_loop` - were handed `nullptr`,
@@ -7788,6 +7824,7 @@ int main(int argc, char** argv) {
                 qs[(size_t) j].kv_hybrid = hyb;
             }
             strata::core::SessionState ss{};
+            ss.k = K; ss.k_train = K_train; ss.moe_token_alpha = o.moe_topk_norm_calibration == "token_alpha";
             ss.max_cells = o.max_context;
             ss.qsa_states = qs.data();
             const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
@@ -8414,6 +8451,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
+        ss.k_train = K_train;
+        ss.moe_token_alpha = o.moe_topk_norm_calibration == "token_alpha";
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM\n",
@@ -8447,6 +8486,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
         }
+        st.ss.k_train = K_train;
+        st.ss.moe_token_alpha = o.moe_topk_norm_calibration == "token_alpha";
         const bool last = i + 1 == stages.size();
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
@@ -8780,6 +8821,8 @@ int main(int argc, char** argv) {
                     fit = b;
                     break;
                 }
+                u->k_train = K_train;
+                u->moe_token_alpha = o.moe_topk_norm_calibration == "token_alpha";
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
             }
