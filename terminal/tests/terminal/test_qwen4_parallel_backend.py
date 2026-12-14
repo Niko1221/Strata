@@ -44,10 +44,10 @@ class FitNumber(unittest.TestCase):
         s = S.LaunchSettings(family="qwen4-35b-a3b", model=model, context=32768, loop=loop)
         return fit_parallel_for(catalog(HW_NVIDIA), s, vram, backend)
 
-    def test_cuda_keeps_the_measured_number(self):
+    def test_cuda_asks_for_one_request_by_default_on_the_main_route(self):          # one engine (owner 2026-12-14): every NVIDIA tier is on the main route, whose default is one request (the person asks for more); strata-q4-lite's fitted number is gone with the program
         with ready():
             want = F.parallel_for("Compact", 24.0, 32768, False, backend="cuda")
-            self.assertGreater(want, 1, "the 24 GB card runs more than one request: the test would prove nothing otherwise")
+            self.assertEqual(want, 1)
             self.assertEqual(self.fit("cuda"), want)
             self.assertEqual(self.fit(None), want, "no backend named: cuda, as before")
             self.assertEqual(self.fit("CUDA"), want)
@@ -86,10 +86,10 @@ class LaunchProfile(unittest.TestCase):
         prof, _rev = profiles.load(r.profile)
         return dict(prof.get("overrides") or {})
 
-    def test_cuda_writes_the_fitted_number_as_before(self):
+    def test_cuda_writes_one_request_by_default_on_the_main_route(self):
         ov = self.overrides(None, hw=HW_NVIDIA, detected="cuda")
         self.assertEqual(ov.get("parallel"), F.parallel_for("Compact", 24.0, 32768, False, backend="cuda"))
-        self.assertGreater(ov["parallel"], 1)
+        self.assertEqual(ov["parallel"], 1)
 
     def test_hip_run_config_writes_no_more_than_one(self):
         ov = self.overrides("hip", hw=HW_HALO, detected="hip")
@@ -97,7 +97,7 @@ class LaunchProfile(unittest.TestCase):
 
     def test_the_run_configs_backend_decides_before_the_detected_one(self):
         self.assertIn(self.overrides("hip", hw=HW_HALO, detected="cuda").get("parallel"), (None, 1))
-        self.assertGreater(self.overrides(None, hw=HW_NVIDIA, detected="cuda").get("parallel"), 1)
+        self.assertEqual(self.overrides(None, hw=HW_NVIDIA, detected="cuda").get("parallel"), 1)          # (NVIDIA: the main route's default of one request)
 
     def test_no_saved_backend_uses_the_detected_one(self):
         self.assertIn(self.overrides(None, hw=HW_HALO, detected="hip").get("parallel"), (None, 1))
@@ -105,6 +105,9 @@ class LaunchProfile(unittest.TestCase):
     def test_metal_and_sycl_run_configs_write_no_more_than_one(self):
         for backend in ("metal", "sycl"):
             self.assertIn(self.overrides(backend, hw=HW_HALO, detected=backend).get("parallel"), (None, 1), backend)
+
+    def test_an_explicit_parallel_still_wins_on_nvidia(self):
+        self.assertEqual(self.overrides(None, hw=HW_NVIDIA, parallel=4, detected="cuda").get("parallel"), 4)
 
     def test_an_explicit_parallel_still_wins_on_hip(self):
         self.assertEqual(self.overrides("hip", hw=HW_HALO, parallel=4, detected="hip").get("parallel"), 4)

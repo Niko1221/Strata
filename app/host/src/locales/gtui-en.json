@@ -133,7 +133,7 @@
  "q474": "Reasoning level",
  "q475": "Graphics memory kept free",
  "q476": "Use main strata engine",
- "q477": "Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel).",
+ "q477": "Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Only AMD needs it: on NVIDIA, Intel and Mac every tier runs on the main strata engine (one engine, 0.2.32).",
  "q478": "Update available: v3",
  "q479": "A newer file (v3) of this model is available. Your current file keeps working. The update downloads {0} and replaces it only when the new file is whole and checked.",
  "q480": "Later",

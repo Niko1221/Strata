@@ -160,17 +160,20 @@ class WhoMoves(Fixture):
             for vram in (8.0, 12.0, 16.0, 24.0, 32.0):
                 self.assertIsNotNone(self.info(vram_gib=vram), vram)
 
-    def test_an_engine_without_the_word_keeps_v2_on_q4_lite(self):
+    def test_an_engine_without_the_main_route_word_keeps_the_config_as_it_is_until_the_engine_is_updated(self):
+        # one engine (owner 2026-12-14): the route is main on NVIDIA whatever the card, the file or the strata_q4s_tier word; only an engine OLDER than the main route (no strata_on_main) holds the move back
         with declares("strata_on_main"):
-            self.assertIsNone(self.info())
+            self.assertIsNotNone(self.info())
         with declares():
             self.assertIsNone(self.info())
 
-    def test_amd_and_intel_v2_are_not_moved(self):
+    def test_amd_and_mac_are_not_moved_and_intel_moves_with_its_pictures_off(self):
         with declares(*TIER_ENGINE):
             self.assertIsNone(self.info(self.config(backend="hip")))
-            self.assertIsNone(self.info(self.config(backend="sycl")))
             self.assertIsNone(self.info(self.config(backend="metal")))
+            got = self.info(self.config(backend="sycl"))        # Intel Arc: no q4-lite left in its package, the main route has no picture reader yet (MAIN_ROUTE_PICTURES): the move drops the pictures and says so
+        self.assertIsNotNone(got)
+        self.assertEqual((got["needed"], got["ok"], got["pictures"], got["pictures_dropped"]), (True, True, False, True))
 
     def test_already_on_the_main_route_a_fitting_v3_and_the_switch_off_do_not_move(self):
         mp = F.main_paths(self.folder, "Compact")
@@ -180,10 +183,10 @@ class WhoMoves(Fixture):
             self.assertIsNone(self.info(main))
             self.assertIsNotNone(self.info(self.config(parallel=2)))          # several requests at once run on the main route on NVIDIA (ONE-ENG/PAR): they move like one
             self.assertIsNone(self.info(self.config(parallel=2, backend="hip")))      # AMD keeps strata-q4-lite for several
-            self.assertIsNone(self.info(env={F.QWEN4_ON_MAIN_ENV: "0"}))
+            self.assertIsNotNone(self.info(env={F.QWEN4_ON_MAIN_ENV: "0"}))     # the switch cannot keep a tier on a q4-lite that the package no longer has
             self.assertIsNone(self.info(self.config(own_gguf_dir=str(self.folder))))
-            self.strata.write_bytes(V3_BYTES)                       # a v3 file of a tier that fits the card: stays on q4-lite
-            self.assertIsNone(self.info(vram_gib=48.0))
+            self.strata.write_bytes(V3_BYTES)                       # a v3 file of a tier that fits the card: moves too (no fit rule any more)
+            self.assertIsNotNone(self.info(vram_gib=48.0))
 
     def test_a_missing_ple_table_or_model_file_is_nothing_to_move(self):
         with declares(*TIER_ENGINE):
@@ -388,13 +391,13 @@ class TheMove(Fixture):
         self.assertEqual(self.cfg_path.read_bytes(), moved)
         self.assertEqual(self.prepared, [])
 
-    def test_an_engine_without_the_word_and_amd_and_intel_configs_are_left_alone(self):
+    def test_an_engine_without_the_word_and_amd_configs_are_left_alone(self):
         before = self.cfg_path.read_bytes()
         with self.fake_prepare():
-            with declares("strata_on_main"):
+            with declares():
                 self.assertFalse(self.move()["needed"])
             with declares(*TIER_ENGINE):
-                for be in ("hip", "sycl"):
+                for be in ("hip",):
                     self.write(self.config(backend=be))
                     one = self.cfg_path.read_bytes()
                     self.assertFalse(self.move()["needed"], be)
