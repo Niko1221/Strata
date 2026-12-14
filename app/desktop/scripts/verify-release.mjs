@@ -143,7 +143,7 @@ if(process.platform==='win32') {
  const nodeProbe=spawnSync(node,['--version'],{encoding:'utf8',timeout:15000,windowsHide:true});
  if(nodeProbe.status!==0||nodeProbe.stdout.trim()!=='v24.22.3')throw new Error('Bundled Node runtime version mismatch');
  const release=json(join(root,'docs/data/release.json'));
- if(product==='0.11.18'||release.assets?.some(name=>name.startsWith('Strata-Dense-'))){
+ if(product==='0.11.19'||release.assets?.some(name=>name.startsWith('Strata-Dense-'))){
   verifySeparateWindowsRuntimes(release);
  } else {
  const runtimes=Object.keys(LOCAL_BACKENDS).map(choice=>({choice}));

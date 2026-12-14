@@ -23,8 +23,6 @@ import sys
 import time
 from typing import Any
 
-from tqdm import tqdm
-
 LOGGER = logging.getLogger("qwen4_serve_evolve")
 
 SEARCH_SPACE: dict[str, list[Any]] = {
@@ -180,6 +178,10 @@ def build_serve_args(
         args.extend(["--logit-bias-file", str(bias_file)])
 
     env = {
+        # CUDA may enumerate devices before the native --gpu parser runs.
+        # Pass the same PCI order at process creation, scoped to this candidate.
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+        "CUDA_VISIBLE_DEVICES": g.gpu_order,
         "STRATA_HC_Q8": g.hc_q8,
         "STRATA_SPEC_COST": g.spec_cost,
         "STRATA_SMALL_UNR": g.small_unr,
@@ -280,9 +282,9 @@ def eval_serve_genome(
             res.error = res.error or f"not_ready(rc={proc.poll()}): {stderr_tail}"
             return res
 
-        # Warmup + measured request through Strata's native GEN protocol.
+        # Native GEN defaults to greedy. A positional zero would be an extra prompt ID.
         t_req = time.perf_counter()
-        proc.stdin.write(f"GEN {max_new} 0 {prompt_ids_csv}\n")
+        proc.stdin.write(f"GEN {max_new} {prompt_ids_csv}\n")
         proc.stdin.flush()
 
         gen_ids: list[int] = []
@@ -295,15 +297,26 @@ def eval_serve_genome(
                 parts = s.split()
                 if len(parts) >= 2 and parts[1].isdigit():
                     gen_ids.append(int(parts[1]))
+                    if len(gen_ids) == 1:
+                        res.ttft_ms = (time.perf_counter() - t_req) * 1000
             elif s.startswith("DONE"):
                 # DONE <n_gen> <n_prompt> <prefill_ms> <decode_ms> ...
                 parts = s.split()
-                if len(parts) >= 5:
+                if len(parts) >= 9:
                     n_gen = int(parts[1])
                     n_pr = int(parts[2])
                     pre_ms = float(parts[3])
                     dec_ms = float(parts[4])
-                    res.ttft_ms = round(pre_ms, 1)
+                    if not (
+                        n_pr == n_prompt
+                        and 0 < n_gen == len(gen_ids) <= max_new
+                        and (parts[5] == "stop" or (parts[5] == "length" and n_gen == max_new))
+                        and parts[8] == "0"
+                        and math.isfinite(pre_ms) and pre_ms > 0
+                        and math.isfinite(dec_ms) and dec_ms > 0
+                    ):
+                        res.error = "invalid counts, finish, prefix reuse or timings in DONE"
+                        break
                     res.prefill_tok_s = round(n_pr / max(pre_ms / 1000.0, 1e-6), 2)
                     res.decode_tok_s = round(n_gen / max(dec_ms / 1000.0, 1e-6), 2)
                 res.generated_ids = gen_ids
@@ -312,14 +325,19 @@ def eval_serve_genome(
                     res.fitness = round(
                         0.75 * res.decode_tok_s + 0.25 * (res.prefill_tok_s / 7.0), 4
                     )
+                else:
+                    res.error = "incomplete DONE"
                 break
             elif s.startswith("ERR "):
                 res.error = s
                 break
 
+        if not res.ok and not res.error:
+            res.error = "no completed generation"
         try:
             proc.stdin.write("QUIT\n")
             proc.stdin.flush()
+            proc.wait(timeout=10)
         except Exception:
             pass
     except Exception as exc:
@@ -340,6 +358,8 @@ def eval_serve_genome(
 
 
 def run_serve_evolution(args: argparse.Namespace) -> int:
+    from tqdm import tqdm
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(args.seed)

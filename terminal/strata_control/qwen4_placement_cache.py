@@ -122,9 +122,15 @@ def _prepare(args, env, cwd):
     budget = _option(args, "--expert-cache", "auto")
     if not (native and pack and profile) or budget == "auto":
         return args, "skipped"
-    if any(a in args for a in ("--ssd-experts", "--ram-experts-gb", "--expert-cache-per-layer")):
-        return args, "skipped"
     # Only the measured single-GPU, zero extra guard layout is supported.
+    if any(a in args for a in ("--ssd-experts", "--ram-experts-gb", "--expert-cache-per-layer",
+                               "--layer-split", "--split-device", "--peer-device", "--remote-expert-opt",
+                               "--expert-cache-device1", "--expert-cache-device2", "--expert-cache-device3",
+                               "--expert-cache-remote-placement")):
+        return args, "skipped"
+    # The native --gpu option replaces inherited visibility before CUDA/HIP starts.
+    if "--gpu" not in args and any("," in env.get(k, "") for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")):
+        return args, "skipped"
     gpu = _option(args, "--gpu", "0")
     if not gpu.isdecimal() or env.get("STRATA_MMQ_DIRECT", "0") != "0":
         return args, "skipped"

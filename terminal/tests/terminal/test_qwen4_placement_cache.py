@@ -110,6 +110,44 @@ def test_disabled_unsupported_and_no_aliasing(pack):
     assert not calls
 
 
+@pytest.mark.parametrize("extra", [
+    ["--layer-split", "auto"], ["--layer-split", "20"], ["--split-device", "1"],
+    ["--peer-device", "1"], ["--expert-cache-device1", "auto"],
+    ["--expert-cache-device2", "128"], ["--expert-cache-device3", "128"],
+    ["--remote-expert-opt"], ["--expert-cache-remote-placement", "layer"],
+])
+def test_split_and_peer_layouts_leave_ranking_untouched(pack, extra):
+    cwd, args, env, calls = pack
+    args += extra
+    assert cache.prepare(args, env, cwd) == (args, "skipped")
+    assert not calls and not (cwd / "cache").exists()
+
+
+@pytest.mark.parametrize("selection, visible", [
+    (["--gpu", "1,0"], {}),
+    ([], {"CUDA_VISIBLE_DEVICES": "1,0"}),
+    ([], {"CUDA_VISIBLE_DEVICES": "GPU-first,GPU-second"}),
+    ([], {"HIP_VISIBLE_DEVICES": "0,1"}),
+])
+def test_multiple_selected_devices_skip_single_gpu_solver(pack, selection, visible):
+    cwd, args, env, calls = pack
+    index = args.index("--gpu")
+    args[index:index + 2] = selection
+    assert cache.prepare(args, {**env, **visible}, cwd) == (args, "skipped")
+    assert not calls and not (cwd / "cache").exists()
+
+
+def test_single_device_or_explicit_gpu_overriding_visibility_still_solves(pack):
+    cwd, args, env, calls = pack
+    env["CUDA_VISIBLE_DEVICES"] = "1,0"
+    assert cache.prepare(args, env, cwd)[1] == "solved"
+    index = args.index("--gpu")
+    del args[index:index + 2]
+    env["CUDA_VISIBLE_DEVICES"] = "GPU-first"
+    assert cache.prepare(args, env, cwd)[1] == "solved"
+    assert len(calls) == 2
+
+
 def test_concurrent_first_load_only_solves_once(pack):
     cwd, args, env, calls = pack
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
