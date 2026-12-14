@@ -5724,7 +5724,7 @@ void Verifier::raise_flag_b_ordered(uint32_t want) {
 // Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
 // GPU its VRAM experts; a host function raises flag B when they have landed (the graph waits for it before the PCIe
 // groups).  Staging is split between the two token groups of a split window.
-void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
+void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes, ExpertSource* source) {
     Verifier* v = (Verifier*) ctx;
     const uint32_t want = v->cur_layer_ + 1;
     if (n <= 0) { v->raise_flag_b_ordered(want); return; }   // an empty plan stays behind the copies already queued
@@ -5741,6 +5741,8 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
         v->release_gpu_waits(5000);
         std::abort();
     }
+    if (source != nullptr)
+        for (int q = 0; q < n; ++q) source->note_async_read(src[q], v->copy_);
     uint64_t dst2_submitted = 0;
     if (v->sink_.dst2 != nullptr)
         for (int q = 0; q < n; ++q) dst2_submitted += v->sink_.dst2[q] != 0;
