@@ -1329,8 +1329,20 @@ class Strata:
                 # what Delete would remove (files in Strata's own folders that no other model uses); the person's own GGUF folders stay
                 "removable_gb": plan["gb"], "kept_files": len(plan["keep"]),
                 "update": self.tier_update_of(cfg),      # Qwen4-35B-A3B Compact / Balanced still the v2 file: {from, to, old_bytes, new_bytes, ...}; the v3 file is offered, the v2 one stays valid and runs
+                "move": self.route_move_of(cfg),         # a Qwen4 .strata config that runs on strata-q4-lite and that the route rule now sends to the main engine: {build, minutes, ok, reason, note, ...}; the app's first Load runs the move
                 "last_used": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)),
                 **self.custom_fields(cfg)}
+
+    @staticmethod
+    def route_move_of(cfg: dict) -> dict | None:
+        """strata_control/qwen4_move.of_config for the run config, without the paths: whether the model needs the one-time move to the main engine, whether the disk and the picture reader allow it now (`ok`), and the plain
+        sentence for the Models page when they do not (`note`).  None for every other model."""
+        try:
+            from strata_control import qwen4_move
+            info = qwen4_move.of_config(cfg)
+            return None if info is None else {k: info[k] for k in ("build", "minutes", "pictures", "need_gb", "free_gb", "ok", "reason", "note", "converted")}
+        except Exception:                               # noqa: BLE001 - an older strata_control without the module: nothing to move
+            return None
 
     @staticmethod
     def tier_update_of(cfg: dict) -> dict | None:

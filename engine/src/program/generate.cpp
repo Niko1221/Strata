@@ -1098,6 +1098,7 @@ struct Options {
     /// Plan v0.3 P6: a draft enters the verify window only while every draft before it (and itself) has at least
     /// this probability under the draft layer; 0 = always --spec-1 drafts.
     double spec_min_p = 0.0;
+    int64_t spec_long_ctx = 0;   ///< ONE-ENG: a request whose prompt has this many tokens or more drafts one token (a window of 2) whatever --spec K says; 0 = off
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -1416,6 +1417,8 @@ void usage() {
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
                  "                       (setup writes 0.5; --calibrate measures it on this PC, see docs/DETAILS.md)\n"
+                 "  --spec-long-ctx N    a request whose prompt has N tokens or more drafts one token per check whatever\n"
+                 "                       --spec says (a deeper window pays at a short context, costs at a long one); 0 = off\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
@@ -4207,6 +4210,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-ple-prefetch") o.no_ple_prefetch = true;
         else if (a == "--coupled-draft") o.coupled_draft = true;
         else if (a == "--no-coupled-draft") o.coupled_draft = false;
+        else if (a == "--spec-long-ctx") o.spec_long_ctx = std::max<int64_t>(0, std::atoll(next("--spec-long-ctx")));   // (in this first chain: the second one is at MSVC's C1061 limit)
         else parsed = false;
         // The chain continues here in a second statement: one chain of 120+ `else if` passed MSVC's limit of 128
         // nested blocks (C1061).  The order of the tests and what each does are unchanged.
@@ -11279,6 +11283,20 @@ int main(int argc, char** argv) {
                 std::string terr;
                 const uint64_t got = budget > 0 ? q4s_src.pin_tier(rest, budget, terr) : 0;
                 if (got > 0) {
+                    // RAM pressure: what the tier does not hold (and every VRAM-held expert, whose pages were handed back) must stay in the
+                    // page cache beside ~2 GiB the engine allocates later, or an evicted expert comes back from the drive: then the adaptive
+                    // swaps evict only tier-held experts (Q4sExpertSource::evict_skipped).
+                    uint64_t all_b = 0;
+                    {
+                        const auto& tl = strata::kernels::cpu::expert_layout();
+                        for (const auto& pr : profile) all_b += (uint64_t) tl.blob_bytes(pr.first, pr.second);
+                    }
+                    const uint64_t free_after = avail > got ? avail - got : 0;
+                    const uint64_t cache_need = (all_b > got ? all_b - got : 0) + (2ull << 30);
+                    q4s_src.set_tier_tight(free_after < cache_need);
+                    std::fprintf(stderr, "strata generate: Q4S page-locked tier: %.2f GiB of RAM left beside it, %.2f GiB of experts outside it%s\n",
+                                 (double) free_after / 1073741824.0, (double) (cache_need - (2ull << 30)) / 1073741824.0,
+                                 q4s_src.tier_tight() ? ": RAM pressure, the adaptive swaps evict only experts the tier holds (STRATA_Q4S_SWAP_FILE=1 lets them evict any)" : "");
                     std::fprintf(stderr, "strata generate: Q4S page-locked tier: %lld experts (%lld without a slot, then the coldest the prompt path "
                                          "borrows; %zu asked), %.2f GiB of RAM, %.1f s; the decode window reads the misses over PCIe and the prompt "
                                          "path DMAs them (STRATA_Q4S_PCIE_TIER=0 turns it off)\n",
@@ -17461,7 +17479,7 @@ int main(int argc, char** argv) {
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
-                        else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                        else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) && !srcp->evict_skipped(l, e)) vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
                     std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -17491,7 +17509,7 @@ int main(int argc, char** argv) {
                         if (r[e] < 0) {
                             if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e))
                                 gcands.push_back({u[e], (int32_t) l, e});
-                        } else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) {
+                        } else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) && !srcp->evict_skipped(l, e)) {
                             gvicts.push_back({u[e], (int32_t) l, e, r[e], stn, c->slot_capacity(r[e])});
                         }
                     }
@@ -17536,7 +17554,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                    else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) && !srcp->evict_skipped(l, e)) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -18687,6 +18705,7 @@ int main(int argc, char** argv) {
         // --draft auto: a request that drafts with the MTP layer has its own widest window (the MTP loses to itself above 4 on Blackwell), the DFlash2 requests S_mtp_wide
         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
+        int S_mtp_uncapped = -1;  // --spec-long-ctx: the window before a long prompt capped it
         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
         int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
@@ -22668,6 +22687,17 @@ int main(int argc, char** argv) {
                 S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
                 S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+            }
+            // ONE-ENG --spec-long-ctx N: a deeper MTP window pays at a short context and costs at a long one; a request whose prompt has N
+            // tokens or more drafts one MTP token, as --spec 2 does.  The drafts are only proposals: the verified tokens are the same as
+            // with --spec 2 (P100, v3 Compact: 14 of 14 cases x 200 ids).  One draft policy (MTP or lookup window) for both regimes: a policy
+            // of their own for the long requests started cold at the first one and lost on a lookup-heavy 3K prompt (P100 -14 % against
+            // --spec 2, shared -6 %); on the RTX 5070 (v2 Compact, 4 rounds) the shared policy was within -1 % of --spec 2 from 3K up and
+            // +6..+17 % below.  Not with the DFlash2 drafter loaded (its own window rule).
+            if (o.spec_long_ctx > 0 && use_mtp && !use_df2) {
+                if (S_mtp_uncapped < 0) S_mtp_uncapped = S_mtp;
+                S_mtp = (n >= o.spec_long_ctx && S_mtp_uncapped > 2) ? 2 : S_mtp_uncapped;
+                mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
@@ -29381,7 +29411,7 @@ int main(int argc, char** argv) {
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
-                        else vict.emplace_back(u[e], e);
+                        else if (!srcp->evict_skipped(l, e)) vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
                     std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -29407,7 +29437,7 @@ int main(int argc, char** argv) {
                         if (r[e] < 0) {
                             if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e))
                                 gcands.push_back({u[e], (int32_t) l, e});
-                        } else {
+                        } else if (!srcp->evict_skipped(l, e)) {
                             gvicts.push_back({u[e], (int32_t) l, e, r[e], xcache.slot_capacity(r[e])});
                         }
                     }

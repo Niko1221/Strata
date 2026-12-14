@@ -252,7 +252,7 @@ class EngineDeclares(unittest.TestCase):
     def test_a_q4_lite_package_on_cuda_declares_strata_on_main(self):
         with mock.patch.object(sys.modules["package_engine"] if "package_engine" in sys.modules else __import__("package_engine"), "_build_machine_runpaths", return_value=[]):
             m = self.build("cuda", "q4_lite")
-        self.assertEqual(m["features"], ["strata_on_main", "strata_q4s_tier"])   # + the page-locked tier word (CUDA only)
+        self.assertEqual(m["features"], ["strata_on_main", "strata_q4s_tier", "strata_spec_long_ctx"])   # + the page-locked tier word and --spec-long-ctx (CUDA only)
         self.assertEqual(m["shape"], "q4_lite")
 
     def test_other_packages_declare_nothing(self):
@@ -260,12 +260,13 @@ class EngineDeclares(unittest.TestCase):
         with mock.patch.object(package_engine, "_build_machine_runpaths", return_value=[]):
             self.assertNotIn("features", self.build("cuda", ""))                         # the Strata engine itself
             self.assertEqual(self.build("sycl", "q4_lite", variant="port")["features"], ["strata_on_main"])   # 0.2.30: the SYCL port package declares the main route too (its `strata` is the q4_lite engine with the Q4S route); build_sycl_port_* add strata_tiers
-            self.assertEqual(self.build("cuda", "q4_lite", features=["x"])["features"], ["strata_on_main", "strata_q4s_tier", "x"])
+            self.assertEqual(self.build("cuda", "q4_lite", features=["x"])["features"], ["strata_on_main", "strata_q4s_tier", "strata_spec_long_ctx", "x"])
 
     def test_the_manifest_word_is_the_one_the_control_reads(self):
         import package_engine
         self.assertEqual(package_engine.MAIN_ROUTE_FEATURE, F.ENGINE_CAPABILITY_FLAGS["strata_on_main"])
         self.assertEqual(package_engine.Q4S_TIER_FEATURE, F.ENGINE_CAPABILITY_FLAGS["q4s_tier"])
+        self.assertEqual(package_engine.SPEC_LONG_FEATURE, F.ENGINE_CAPABILITY_FLAGS["spec_long_ctx"])
         self.assertEqual(package_engine.Q4_LITE_SHAPE, F.SHAPE)
 
 
