@@ -232,6 +232,9 @@ struct SessionReadLimits {
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
     SessionProgress progress;
+    // v2 restore: a non-streaming step (state read) announces its phase/bytes before it starts, like a write's
+    // `SessionPhase`; K/V page reads use `progress`.
+    SessionPhase phase;
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);

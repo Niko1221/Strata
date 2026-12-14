@@ -234,6 +234,11 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  # Route A v2 S1 delta store: page-major immutable segments + branch log + dual-slot head (format layer only).
+  add_executable(conversation_delta_test src/core/conversation_delta_test.cpp src/core/conversation_delta.cpp
+                 src/core/conversation_file.cpp)
+  target_include_directories(conversation_delta_test PRIVATE include)
+  add_test(NAME conversation_delta_test COMMAND conversation_delta_test)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
