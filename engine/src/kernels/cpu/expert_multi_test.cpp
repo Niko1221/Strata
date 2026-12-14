@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -71,6 +72,13 @@ int main(int argc, char** argv) {
     static c::ExpertScratch ws;
 
     if (!bench) {
+        // Poison only the row path's unused down chunks. A missing tail mask
+        // then leaks NaNs into its result even if both paths use the same dot.
+        static c::ExpertScratchMulti rows_ws;
+        for (auto& a : rows_ws.a2)
+            for (int k = c::FF / c::QKA; k < c::MAXC; ++k)
+                a.scale[k] = a.hx[k] = std::numeric_limits<float>::quiet_NaN();
+
         int fail = 0;
         for (int e = 0; e < E; ++e) {
             const uint8_t* blob = &blobs[(size_t) e * c::BLOB];
@@ -86,7 +94,7 @@ int main(int argc, char** argv) {
                 static float out_rows[c::MAXT][c::H];
                 float* orow[c::MAXT];
                 for (int t = 0; t < c::MAXT; ++t) orow[t] = out_rows[t];
-                rows_path(blob, a1, n, orow, wsm);
+                rows_path(blob, a1, n, orow, rows_ws);
                 for (int t = 0; t < n; ++t)
                     if (std::memcmp(out_rows[t], out_multi[t], sizeof out_rows[t]) != 0) {
                         std::fprintf(stderr, "FAIL expert %d n=%d token %d: rows path differs from the multi kernel\n", e, n, t);

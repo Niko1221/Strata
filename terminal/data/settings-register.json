@@ -60921,6 +60921,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q2_FIXED40",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/expert.cpp",
+     "line": 165,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1294"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Experimental planar S2 Q2_0 rows for 1–4 tokens. Requires STRATA_BUILD_Q2_FIXED40=ON and AVX-512 VNNI and VBMI. Set to 1 before launch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q2_WARP",
    "backends": [
     "cuda-hip"

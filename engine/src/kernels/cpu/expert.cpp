@@ -130,6 +130,13 @@ inline __m512i unpack64_q2_0_sw(const uint8_t* codes) {
         unpack_round<3>(words, shift, three), 3);
 }
 
+#if defined(STRATA_BUILD_Q2_FIXED40) && STRATA_BUILD_Q2_FIXED40
+// Keep this vector return in the caller on MinGW GCC: an out-of-line
+// return can use a misaligned stack slot on Windows (GCC 10.3).
+#if defined(__MINGW32__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((always_inline))
+#endif
+#endif
 inline __m512i unpack64_q2_0(const uint8_t* codes) {
     static const bool vbmi = cpu_vbmi_ok();          // VPMULTISHIFTQB, or the substitute (bit-shifting) one here
     return vbmi ? unpack64_q2_0_ms(codes) : unpack64_q2_0_sw(codes);
@@ -150,7 +157,71 @@ inline void scales8(const uint8_t* wscales, const ActQ& a, int b0, int nb, __m51
     p = _mm512_mul_ps(dd, _mm512_maskz_loadu_ps(m16, a.scale + 2 * b0));
 }
 
+#if defined(STRATA_BUILD_Q2_FIXED40) && STRATA_BUILD_Q2_FIXED40
+// Opt-in fixed-size S2 rows. Keep 256-bit, non-VBMI, oracle and native GGUF
+// dispatch unchanged. As with STRATA_CPU_YMM, set the flag before launch.
+inline bool s2_fixed_enabled() {
+    static const bool enabled = [] {
+        const char* flag = std::getenv("STRATA_Q2_FIXED40");
+        return flag && std::strcmp(flag, "1") == 0 && cpu_vbmi_ok() && cpu_vnni_ok();
+    }();
+    return enabled;
+}
+
+// A full group or the final two blocks of down. scales8 masks both scale
+// arrays. Keep the full-width correction FMA, including the twelve zero lanes.
+template<int NT, int NB>
+inline void s2_fixed_group(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a,
+                           int b0, __m512* acc, __m512* corr) {
+    static_assert(NB == 8 || NB == 2);
+    constexpr __mmask16 live = NB == 8 ? 0xffff : 0x000f;
+    const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    __m512 p[NT], dd;
+    scales8(scales, *a[0], b0, NB, p[0], dd);
+    for (int t = 0; t < NT; ++t) {
+        if (t > 0) p[t] = _mm512_mul_ps(dd, _mm512_maskz_loadu_ps(live, a[t]->scale + 2 * b0));
+        corr[t] = _mm512_fmadd_ps(dd, _mm512_maskz_loadu_ps(live, a[t]->hx + 2 * b0), corr[t]);
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
+    for (int i = 0; i < NB; ++i) {
+        const int b = b0 + i;
+        const __m512i w = unpack64_q2_0_ms(codes + 16 * b);
+        const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
+        for (int t = 0; t < NT; ++t) {
+            const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w,
+                _mm512_load_si512((const void*) (a[t]->q + b * QK)));
+            acc[t] = _mm512_fmadd_ps(_mm512_permutexvar_ps(idx, p[t]), _mm512_cvtepi32_ps(dot), acc[t]);
+        }
+    }
+}
+
+template<int NT, int Blocks>
+inline void s2_fixed_dot(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, float* out) {
+    static_assert(Blocks == 40 || Blocks == 10);
+    __m512 acc[NT] = {}, corr[NT] = {};
+    for (int b = 0; b < (Blocks / 8) * 8; b += 8)
+        s2_fixed_group<NT, 8>(codes, scales, a, b, acc, corr);
+    if constexpr (Blocks == 10)
+        s2_fixed_group<NT, 2>(codes, scales, a, 8, acc, corr);
+    for (int t = 0; t < NT; ++t)
+        out[t] = _mm512_reduce_add_ps(acc[t]) - _mm512_reduce_add_ps(corr[t]);
+}
+
+#endif
 inline float row_dot_z(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
+#if defined(STRATA_BUILD_Q2_FIXED40) && STRATA_BUILD_Q2_FIXED40
+    if constexpr (SC_GU == 40 && SC_D == 10) {
+        if ((nblocks == 40 || nblocks == 10) && s2_fixed_enabled()) {
+            const ActQ* args[] = {&a};
+            float out;
+            if (nblocks == 40) s2_fixed_dot<1, 40>(codes, scales, args, &out);
+            else s2_fixed_dot<1, 10>(codes, scales, args, &out);
+            return out;
+        }
+    }
+#endif
     __m512 acc = _mm512_setzero_ps(), corr = _mm512_setzero_ps();
     const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
     for (int b0 = 0; b0 < nblocks; b0 += 8) {
@@ -173,6 +244,15 @@ inline float row_dot_z(const uint8_t* codes, const uint8_t* scales, const ActQ& 
 template<int NT>
 inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
                             float* res) {
+#if defined(STRATA_BUILD_Q2_FIXED40) && STRATA_BUILD_Q2_FIXED40
+    if constexpr (SC_GU == 40 && SC_D == 10 && NT <= 4) {
+        if ((nblocks == 40 || nblocks == 10) && s2_fixed_enabled()) {
+            if (nblocks == 40) s2_fixed_dot<NT, 40>(codes, scales, a, res);
+            else s2_fixed_dot<NT, 10>(codes, scales, a, res);
+            return;
+        }
+    }
+#endif
     __m512 acc[NT], corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_ps(); corr[t] = _mm512_setzero_ps(); }
     const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
