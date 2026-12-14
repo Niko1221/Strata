@@ -162,6 +162,7 @@
 #include "strata/program/context_boundary.hpp"
 #include "strata/program/joined_prefetch.hpp"
 #include "strata/program/reply_branch.hpp"
+#include "strata/spec/adaptive_window.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
@@ -1658,6 +1659,95 @@ std::string size_list(uint64_t m, int max_t, uint64_t m_hi = 0) {
     }
     return r;
 }
+
+// Q4 Lite: prepare the actual verifier stages without running a dummy prompt. In particular
+// the graph recording after prefill must leave the indexer tail and the accepted prefix intact.
+struct Q4Precapture {
+    bool active = false;
+    bool fallback = false;
+    std::vector<int> widths;
+    uint64_t decode_start = 0;
+
+    Q4Precapture(const Options& o, bool pipeline, bool remote, const std::vector<int>* cycle = nullptr,
+                 bool changing_residency = false) {
+        const char* value = std::getenv("STRATA_Q4_PRECAPTURE");
+        if (!value || std::strcmp(value, "1") != 0) return;
+#if defined(STRATA_Q4_PRECAPTURE_CUDA)
+        const char* skip = o.batch > 0 ? "batch layouts" : pipeline ? "pipelined windows" :
+                           remote ? "remote experts" : changing_residency ? "elastic KV borrows expert slots" :
+                           o.spec < 2 ? "no verify window" : nullptr;
+#ifdef STRATA_WITH_LOOP
+        if (!o.loop_adapter.empty()) skip = "loop adapter";
+#endif
+        if (!skip) {
+            auto mask = lookup_size_mask(o);
+            if (cycle) for (int t : *cycle) mask.set(t);
+            // A clipped final window need not be a policy size. A fixed lookup chain can
+            // also end between policy sizes. This changes no runtime choice of width.
+            if (!o.serve || o.exact_context_boundary || o.lookup_chain > 0) {
+                int cap = o.spec;
+                if (o.lookup_chain == 0) while (cap > 1 && !mask.has(cap)) --cap;
+                for (int t = 1; t <= cap; ++t) mask.set(t);
+            }
+            for (int t = 1; t <= o.spec; ++t) if (mask.has(t)) widths.push_back(t);
+            active = true;
+            std::fprintf(stderr, "strata verify: STRATA_Q4_PRECAPTURE=1 linear=%s (capture only)\n",
+                         size_list(mask.lo, o.spec, mask.hi).c_str());
+            return;
+        }
+#else
+        (void) o; (void) pipeline; (void) remote; (void) cycle; (void) changing_residency;
+        const char* skip = "requires the Q4 Lite CUDA build";
+#endif
+        std::fprintf(stderr, "strata verify: STRATA_Q4_PRECAPTURE=1 skipped (%s), keeping normal capture policy\n", skip);
+    }
+
+    template <typename Stage>
+    bool record(const char* phase, int count, Stage stage, const strata::core::NativeHead& head, int tree_max = 0) {
+#if defined(STRATA_Q4_PRECAPTURE_CUDA)
+        if (!active || fallback) return true;
+        // This head's lazy-logit flag describes the last recorded width. Recording all
+        // widths ahead of sampling would make the flag ambiguous on a graph replay.
+        if (head.bitplane() != nullptr) {
+            std::fprintf(stderr, "strata verify: Q4 precapture skipped (bit-plane head), keeping normal capture policy\n");
+            active = false;
+            return true;
+        }
+        const auto start = Clock::now();
+        const uint64_t before = strata::core::Verifier::graphs_made();
+        bool ok = true;
+        for (int st = 0; st < count; ++st) {
+            auto& v = stage(st);
+            std::string why;
+            bool no_vram = false;
+            if (!v.precapture_q4(widths, tree_max, no_vram, why)) {
+                fallback = no_vram;
+                ok = no_vram;
+                std::fprintf(stderr, "strata verify: Q4 precapture %s stage=%d CUDA%d: %s%s\n",
+                             phase, st, v.device(), why.c_str(), fallback ? ", using first-use capture" : "");
+                break;
+            }
+        }
+        std::fprintf(stderr, "strata verify: Q4 precapture phase=%s stages=%d tree_max=%d prepare_ms=%.3f "
+                             "prepare_instantiations=%llu status=%s\n",
+                     phase, count, tree_max, std::chrono::duration<double, std::milli>(Clock::now() - start).count(),
+                     (unsigned long long) (strata::core::Verifier::graphs_made() - before),
+                     fallback ? "fallback" : ok ? "ready" : "failed");
+        return ok;
+#else
+        (void) phase; (void) count; (void) stage; (void) head; (void) tree_max;
+        return true;
+#endif
+    }
+
+    void begin_decode() {
+        if (active) decode_start = strata::core::Verifier::graphs_made();
+    }
+    void end_decode() const {
+        if (active) std::fprintf(stderr, "strata verify: Q4 precapture decode_instantiations=%llu fallback=%d\n",
+                                (unsigned long long) (strata::core::Verifier::graphs_made() - decode_start), (int) fallback);
+    }
+};
 
 int chain_tail(const strata::spec::SuffixDrafter& sfx, const int32_t* pending, int n_pending, std::vector<int32_t>& tail) {
     const std::vector<int32_t>& h = sfx.history();
@@ -13568,6 +13658,44 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+    // Bound only the serial Q4 Lite verifier. No new probe, cache reservation or drafter.
+    const bool spec_adapt_requested = strata::spec::AdaptiveWindow::requested(std::getenv("STRATA_SPEC_ADAPT"));
+    auto make_adaptive_window = [&](int max_t, const char* skip) {
+        if (std::strcmp(strata::core::kGeometryName, "q4_lite") != 0) skip = "geometry";
+        if (!spec_adapt_requested || skip) {
+            if (spec_adapt_requested) std::fprintf(stderr, "strata spec adapt: inactive (%s)\n", skip);
+            return strata::spec::AdaptiveWindow(false, max_t, 0, 0, 0, true);
+        }
+        // Count the populated local slots after placement, once per request. A split
+        // needs the weakest link of the stages that actually have misses.
+        const int64_t total = (int64_t) g.n_layers * g.n_expert;
+        int64_t resident = 0;
+        int mbps = -1;
+        bool mtp_safe = o.mtp.empty();
+        auto count_stage = [&](int64_t lb, int64_t le, int dev, double link) {
+            const int64_t begin = lb * g.n_expert, end = le * g.n_expert;
+            int64_t hits = 0;
+            if (begin >= 0 && end >= begin && end <= (int64_t) host_res.size())
+                for (int64_t i = begin; i < end; ++i) hits += host_res[(size_t) i] >= 0;
+            resident += hits;
+            if (!o.mtp.empty() && mtp.device() == dev) mtp_safe = hits == end - begin;
+            if (hits < end - begin) {
+                const int rate = link > 0.0 && link < 1.0e6 ? (int) (1000.0 * link) : 0;
+                mbps = mbps < 0 ? rate : std::min(mbps, rate);
+            }
+        };
+        count_stage(0, stages.empty() ? g.n_layers : stages.front()->lb, primary_device, o.pcie_probe_gbps);
+        for (const auto& st : stages) count_stage(st->lb, st->le, st->dev, st->link_gbps);
+        strata::spec::AdaptiveWindow w(true, max_t, resident, total, mbps, mtp_safe);
+        std::fprintf(stderr, "strata spec adapt: active resident=%lld/%lld offload_MBps=%d max_T=%d mtp_allowed=%d\n",
+                     (long long) resident, (long long) total, std::max(0, mbps), w.ceiling(), (int) mtp_safe);
+        return w;
+    };
+    auto report_adaptive_window = [](const strata::spec::AdaptiveWindow& w) {
+        if (w.enabled())
+            std::fprintf(stderr, "strata spec adapt: observations=%lld ema_q12=%d paused=%lld probes=%lld next_T=%d\n",
+                         (long long) w.observations(), w.ema_q12(), (long long) w.paused(), (long long) w.probes(), w.width());
+    };
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -17967,6 +18095,14 @@ int main(int argc, char** argv) {
 #endif
         strata::core::kfd_settle::settle_before_ready();   // integrated gfx11 under Linux: until the kernel has stopped moving the registered arena (nothing elsewhere)
         strata::core::manifest::instance().write("ready");   // STRATA_MANIFEST (a no-op unless it is set)
+        // Elastic growth can evict the first expert during decode, switching
+        // between the resident and offload graph families after preparation.
+        const bool q4_dynamic_slots = kvg.on && kvg.from_cache;
+        Q4Precapture q4_capture(o, pipe, remote_opt != nullptr, nullptr, q4_dynamic_slots);
+        const auto& q4_capture_head = last_st ? last_st->head : native_head;
+        if (q4_capture.active && o.prefill_head_alias) {
+            std::fprintf(stderr, "strata verify: Q4 precapture deferred until head restore\n");
+        } else if (!q4_capture.record("serve-ready", n_stages, stage_ver, q4_capture_head)) return 1;
         // ---- window warm-up (lane DRAFT-COSTS): the first run of a window width builds its graph / pipeline (srv118 CUDA: a capture; Metal: the first execution), so a
         // width that the policy first picks inside a long request pays it there (M5 Max, IQ3_S: +60 ms on the first five-row lookup round, in the timed code request in 5 of 8 launches
         // with a table, because the release and the live costs happen to pay it in request 1).  One dummy window per allowed width 1..S, once, before the first request is read; it
@@ -17979,7 +18115,7 @@ int main(int argc, char** argv) {
                 const float prior = strata::route_prior_resolve(std::getenv("STRATA_ROUTE_PRIOR"), false, false, 0.0);
                 return !strata::window_warm_on(std::getenv("STRATA_WINDOW_WARM"), prior);
             }();
-            if (!warm_off && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
+            if (!q4_capture.active && !warm_off && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
                 const Clock::time_point w0 = Clock::now();
                 std::vector<int32_t> wtok((size_t) o.spec, 1), wout((size_t) o.spec + 1, 0);
                 std::string werr, wlist;
@@ -24100,6 +24236,13 @@ int main(int argc, char** argv) {
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
+            // A loan, refill or elastic resize may have changed the graph variant on one stage.
+            const bool q4_measure_decode = q4_capture.active && !cancelled;
+            if (q4_measure_decode && !q4_capture.record("serve-after-prefill", n_stages, stage_ver, q4_capture_head)) {
+                std::printf("ERR Q4 verify precapture failed after prefill\n");
+                return 1;
+            }
+            if (q4_measure_decode) q4_capture.begin_decode();
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
@@ -24943,6 +25086,11 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata pipeline gate table (on-path share by p_on decile, then lookups):%s\n", cal.c_str());
                 }
             }
+            auto window_ctl = make_adaptive_window(S_look,
+                q4_dynamic_slots ? "elastic KV borrows expert slots" :
+                o.batch > 0 ? "batch" : pipe || pl_ran ? "pipeline" : !req_sp.greedy ? "sampling" :
+                gated_proposal || (use_mtp && !req_df2 && mtp.prob()) ? "probabilistic proposal" :
+                dc_learning || fol != nullptr || trace_nopick ? "forced diagnostic" : nullptr);
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
@@ -24956,9 +25104,11 @@ int main(int argc, char** argv) {
             int32_t dfr_anchor = 0;
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min): the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
-                if (o.suffix_draft <= 0 || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2) return false;
+                if (o.suffix_draft <= 0 || !req_df2 || (window_ctl.enabled() ? window_ctl.width() == 1 :
+                    (df2_skip_min <= 0 && shadow_skip_min == 0))) return false;
                 const int ks = sfx.propose(S_look - 1, sbuf.data());
-                if (!strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) return false;
+                if (window_ctl.enabled() ? ks <= 0 :
+                    !strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
@@ -24985,6 +25135,8 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
+                if (window_ctl.enabled() && window_ctl.width() == 1)
+                    return tp != nullptr && df2.context(tp, a_ + 1, p, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
@@ -25029,7 +25181,9 @@ int main(int argc, char** argv) {
                     df2_deferred = false;
                     const int kd = sfx.propose(S_look - 1, sbuf.data());
                     const int md = sfx.last_match();
-                    const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
+                    const strata::spec::DraftPolicy::Pick pk = kd > 0
+                        ? policy.choose(window_ctl.enabled() ? 1 : S_mtp, window_ctl.lookup_k(kd), md)
+                        : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
                         if (solo_df2_defer && n_stages == 1) {
@@ -25045,13 +25199,15 @@ int main(int argc, char** argv) {
                             solo_dfr_cnt += dfr_n;
                         } else {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const float* tp = window_ctl.enabled() ? df2_win_taps(dfr_n, err) : ver.tap_dev();
+                            if (!tp || !df2.context(tp, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         }
                     } else {
                         if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        const float* tp = window_ctl.enabled() ? df2_win_taps(dfr_n, err) : ver.tap_dev();
+                        if (!tp || !df2.draft(tp, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
@@ -25067,12 +25223,13 @@ int main(int argc, char** argv) {
                     T = proposal.T; from_sfx = proposal.from_sfx;
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
                 } else {
-                    T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
+                    const int draft_cap = window_ctl.draft_width(S_mtp, req_df2);
+                    T = draft_on ? draft_cap : 1;   // no drafter: one token a round unless a lookup draft fires
                     {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
                         // and probabilities do not govern DFlash2's candidates, though the MTP may stay loaded beside it
                         strata::spec::WindowRuleIn wr;
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
-                        wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
+                        wr.chain_rows = chain_rows; wr.cap = draft_cap; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
                     }
@@ -25090,11 +25247,13 @@ int main(int argc, char** argv) {
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
                         const bool probabilistic = use_mtp && !req_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
-                        if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                        // Prefer a suffix that pays against one anchor, retaining the policy's size and cost veto.
+                        if (k > 0 && (window_ctl.enabled() || probabilistic || !draft_on || sbuf[0] == drafts[0])) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
-                                ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match, dc_learning ? S_look - 1 : 0);
+                                ? source_policy.choose(S_mtp, k, sfx_match)
+                                : policy.choose(window_ctl.enabled() ? 1 : T, window_ctl.lookup_k(k), sfx_match, dc_learning ? S_look - 1 : 0);
                             if (pk.lookup && !trace_nopick && pk.t - 1 <= (int) sbuf.size()) {
                                 T = pk.t; from_sfx = true;
                                 if (pk.pad > 0) {
@@ -25135,6 +25294,7 @@ int main(int argc, char** argv) {
                 if (dfr_lookup) {   // the lookup window chosen before the draft (the draft was skipped)
                     sfx.propose(S_look - 1, sbuf.data());
                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
+                    if (window_ctl.enabled() && o.exact_context_boundary) T = (int) std::min<int64_t>(T, context_room);
                     if (o.lookup_max_t > 0) {
                         const int t = graph_fits(T);
                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -25154,6 +25314,7 @@ int main(int argc, char** argv) {
                                                                      ? (int) std::min<int64_t>(std::min(o.lookup_chain, S_look - T), context_room - T)
                                                                      : std::min(o.lookup_chain, S_look - T), o.lookup_chain_min,
                                                                  cbuf.data(), &cm, &csrc);
+                    chain_n = window_ctl.chain_k(T, chain_n);
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
                     if (chain_n > 0 && !chain_fixed) {
                         double p_mtp = 1.0;
@@ -25533,6 +25694,10 @@ int main(int argc, char** argv) {
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
+                // Commit and output succeeded. Prompt rows, a dropped STOP window and truncated
+                // endings never train the next decision. K excludes the anchor at row zero.
+                if (window_ctl.enabled() && !initial_round && !eos && produced_n < cap_now() && !stop_req.load())
+                    window_ctl.observe_committed(T, a);
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
@@ -25548,10 +25713,15 @@ int main(int argc, char** argv) {
                     if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
-                const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+                const bool limit_mtp = window_ctl.enabled() && use_mtp && !req_df2 && !merged;
+                const int mtp_t = window_ctl.draft_width(S_mtp, false);
+                const GatedDraftLimit draft_limit(mtp, gated_proposal || limit_mtp, S_mtp, p + a + 1,
+                    limit_mtp ? std::min<int64_t>(o.max_context, p + a + 1 + mtp_t) : o.max_context);
                 const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                                                               nullptr, gated_proposal ? &generation : nullptr));
+                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) :
+                                      limit_mtp && mtp_t == 1 ? mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err) :
+                                      mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                                     nullptr, gated_proposal ? &generation : nullptr));
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -25641,11 +25811,13 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+            report_adaptive_window(window_ctl);
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+            if (q4_measure_decode) q4_capture.end_decode();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
                 DraftBandit& b = bandit[bandit_key];
@@ -27521,6 +27693,10 @@ int main(int argc, char** argv) {
                                   spec_cost || spec_uses_df2 || !t_cycle.empty() || o.spec_corrupt > 0, o.spec, o.spec_min_p);
         if (gated_proposal && !follow.empty())
             std::fprintf(stderr, "strata generate: --spec-follow replaces outputs before acceptance (teacher-forced diagnostic, not sampling-law evidence)\n");
+        auto window_ctl = make_adaptive_window(o.spec,
+            !sp.greedy && sp.temperature > 0.0f ? "sampling" : ubtree_mode ? "tree" :
+            gated_proposal || (use_mtp && !spec_uses_df2 && mtp.prob()) ? "probabilistic proposal" :
+            !follow.empty() || !o.spec_oracle.empty() || !t_cycle.empty() || o.spec_corrupt > 0 ? "forced diagnostic" : nullptr);
         strata::core::MtpDrafter::DraftResult generation;
         strata::core::gated::Packet proposal;
         {   // Non-native prefill already emitted x; draft_first(cell=p-1) samples at p.
@@ -27641,9 +27817,12 @@ int main(int argc, char** argv) {
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
-                if (o.suffix_draft > 0 && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (spec/window_rule.hpp); the next round decides
+                if (window_ctl.enabled() && window_ctl.width() == 1)
+                    return df2.context(ver.tap_dev(), a_ + 1, p, err);
+                if (o.suffix_draft > 0 && (window_ctl.enabled() || df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {
                     const int ks = sfx.propose(o.spec - 1, sbuf.data());
-                    if (strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) {
+                    if (window_ctl.enabled() ? ks > 0 :
+                        strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) {
                         df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                         return true;
                     }
@@ -27701,9 +27880,22 @@ int main(int argc, char** argv) {
                 return true;
             }
 #endif
+            if (window_ctl.enabled() && window_ctl.draft_width(S_mtp, false) == 1)
+                return mtp.prefill(ver.final_R_all(), outv.data(), a_ + 1, p, err);
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
+        Q4Precapture q4_cli_capture(o, false, remote_opt != nullptr, &t_cycle);
+        int q4_tree_max = 0;
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_Q4_PRECAPTURE_CUDA)
+        if (use_df2 && ubtree_mode > 0) {
+            const int cap = ubtree_mode == 4 && !t_cycle.empty() ? o.spec : S_mtp;
+            q4_tree_max = std::min<int>(cap, strata::spec::TreePlan::kMaxT);
+        }
+#endif
+        if (!q4_cli_capture.record("cli-after-prefill", 1, [&](int) -> strata::core::Verifier& { return ver; },
+                                   native_head, q4_tree_max)) return 1;
+        q4_cli_capture.begin_decode();
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
@@ -27714,7 +27906,9 @@ int main(int argc, char** argv) {
                 df2_deferred = false;
                 const int kd = sfx.propose(o.spec - 1, sbuf.data());
                 const int md = sfx.last_match();
-                const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
+                const strata::spec::DraftPolicy::Pick pk = kd > 0
+                    ? policy.choose(window_ctl.enabled() ? 1 : S_mtp, window_ctl.lookup_k(kd), md)
+                    : strata::spec::DraftPolicy::Pick{};
                 if (kd > 0 && pk.lookup) {
                     dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
                     if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
@@ -27732,7 +27926,8 @@ int main(int argc, char** argv) {
 #endif
         retry_round:
             strata::core::progress_at("spec loop: choosing the window", (int64_t) produced.size());
-            int T = S_mtp;
+            const int draft_cap = window_ctl.draft_width(S_mtp, spec_uses_df2);
+            int T = window_ctl.enabled() && !draft_on ? 1 : draft_cap;
             policy.set_context(p);
             bool from_sfx = false;
             int sfx_match = 0;
@@ -27751,7 +27946,7 @@ int main(int argc, char** argv) {
                 // govern DFlash2's candidates, though the MTP may stay loaded beside it as the fallback (use_mtp)
                 strata::spec::WindowRuleIn wr;
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
-                wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
+                wr.chain_rows = chain_rows; wr.cap = draft_cap; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }
@@ -27768,9 +27963,10 @@ int main(int argc, char** argv) {
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
                 // lookup is taken without asking whether the MTP's first guess agrees
                 const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
-                if (k > 0 && (probabilistic || !draft_on || sbuf[0] == drafts[0])) {
+                if (k > 0 && (window_ctl.enabled() || probabilistic || !draft_on || sbuf[0] == drafts[0])) {
                     const strata::spec::DraftPolicy::Pick pk = probabilistic
-                        ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
+                        ? source_policy.choose(S_mtp, k, sfx_match)
+                        : policy.choose(window_ctl.enabled() ? 1 : T, window_ctl.lookup_k(k), sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
                 }
             }
@@ -27792,6 +27988,7 @@ int main(int argc, char** argv) {
                 chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
                                                              std::min(o.lookup_chain, room - T), o.lookup_chain_min,
                                                              cbuf.data(), &cm, &csrc);
+                chain_n = window_ctl.chain_k(T, chain_n);
                 if (chain_n > 0 && std::getenv("STRATA_LOOKUP_CHAIN_FIXED") == nullptr) {
                     double p_mtp = 1.0;
                     for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
@@ -28004,8 +28201,12 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
+            if (window_ctl.enabled() && !initial_round && (int64_t) produced.size() < max_new)
+                window_ctl.observe_committed(T, a);
             generation = {};
-            const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
+            const bool limit_mtp = window_ctl.enabled() && use_mtp && !spec_uses_df2;
+            const GatedDraftLimit draft_limit(mtp, gated_proposal || limit_mtp, S_mtp, p + a + 1,
+                limit_mtp ? std::min<int64_t>(o.max_context, p + a + 1 + window_ctl.draft_width(S_mtp, false)) : o.max_context);
             const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (ubtree_mode > 0 && ubtree_mode != 4 && use_df2 && initial_round && drafted && draft_on) {
@@ -28062,8 +28263,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        q4_cli_capture.end_decode();
         if (hashes != nullptr) std::fclose(hashes);
         if (spec_trace != nullptr) std::fclose(spec_trace);
+        report_adaptive_window(window_ctl);
         std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,

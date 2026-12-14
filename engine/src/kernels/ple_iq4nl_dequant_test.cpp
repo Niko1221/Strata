@@ -1,8 +1,8 @@
 // src/kernels/ple_iq4nl_dequant_test.cpp - STRATA_PLE_COMPACT: ple_iq4nl_dequant (raw IQ4_NL PLE rows to floats on the
 // device) against iq4nl_dequant_row (the host decode the prompt path used before), bit for bit.  Synthetic bytes, no model.
 //
-//   - every one of the 65,536 fp16 scale patterns (infinities and NaNs included: those are compared as "both NaN") in
-//     every block position, with random codes;
+//   - every one of the 65,536 fp16 scale patterns (infinities and NaNs included: those are compared as "both NaN")
+//     with random codes;
 //   - rows of random bytes;
 //   - the row the table gives for an index past its end (scale 0, code 8 in every nibble: +0.0f, what PleTable::read_row
 //     writes for such a row);
@@ -10,6 +10,7 @@
 // Exit 77 without a CUDA device.
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/elementwise.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,22 +24,37 @@
 namespace {
 using namespace strata::kernels;
 
-int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
+int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what, bool mapped = false) {
     float* dout = nullptr;
     uint8_t* draw = nullptr;
+    void* host = nullptr;
+    void* alias = nullptr;
+    auto release = [&] {
+        if (draw) cudaFree(draw);
+        if (dout) cudaFree(dout);
+        if (host) cudaFreeHost(host);
+    };
     if (cudaMalloc((void**) &dout, (size_t) rows * PLE_HEAD_DIM * 4) != cudaSuccess ||
         cudaMalloc((void**) &draw, raw.size()) != cudaSuccess ||
-        cudaMemcpy(draw, raw.data(), raw.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (mapped && (raw.size() % 16 != 0 || cudaHostAlloc(&host, raw.size(), cudaHostAllocMapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer(&alias, host, 0) != cudaSuccess)) ||
+        (!mapped && cudaMemcpy(draw, raw.data(), raw.size(), cudaMemcpyHostToDevice) != cudaSuccess)) {
         std::printf("CUDA setup failed for %s\n", what);
+        release();
         return 1;
+    }
+    if (mapped) {
+        // The verifier copies the packed rows through a mapped buffer before dequantizing.
+        std::memcpy(host, raw.data(), raw.size());
+        copy_from_mapped(reinterpret_cast<float*>(draw), static_cast<const float*>(alias), raw.size() / sizeof(float), nullptr);
     }
     cudaMemset(dout, 0xff, (size_t) rows * PLE_HEAD_DIM * 4);
     ple_iq4nl_dequant(draw, rows, dout, nullptr);
-    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error for %s: %s\n", what, cudaGetErrorString(cudaGetLastError())); return 1; }
     std::vector<float> got((size_t) rows * PLE_HEAD_DIM), want(got.size());
-    cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
-    cudaFree(dout);
-    cudaFree(draw);
+    cudaError_t status = cudaDeviceSynchronize();
+    if (status == cudaSuccess) status = cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+    release();
+    if (status != cudaSuccess) { std::printf("CUDA error for %s: %s\n", what, cudaGetErrorString(status)); return 1; }
     for (int64_t r = 0; r < rows; ++r) iq4nl_dequant_row(raw.data() + (size_t) r * PLE_ROW_BYTES, want.data() + (size_t) r * PLE_HEAD_DIM);
     long long diff = 0, first = -1;
     for (size_t i = 0; i < got.size(); ++i) {
@@ -59,8 +75,9 @@ int main() {
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) { std::printf("no CUDA device (skipped)\n"); return 77; }
     int bad = 0;
     std::mt19937 rng(20261026u);
-    {   // all fp16 patterns: 65,536 scales over 5 blocks a row = 13,108 rows (the last row pads with 0)
-        const int64_t rows = (65536 + 4) / 5;
+    {   // Four blocks per Qwen4 Lite row, five per Flash-Next row.
+        constexpr int blocks = PLE_HEAD_DIM / 32;
+        const int64_t rows = (65536 + blocks - 1) / blocks;
         std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES);
         for (auto& b : raw) b = (uint8_t) (rng() & 0xff);
         uint32_t d = 0;
@@ -71,6 +88,24 @@ int main() {
             }
         bad += check(raw, rows, "every fp16 scale pattern, random codes");
     }
+#if defined(STRATA_Q4_PLE_BATCH_BUILD) && defined(STRATA_Q4_OPT) && defined(CUDART_VERSION) && \
+    !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    for (const int tokens : {1, 3, 8, 16}) {
+        const int64_t rows = (int64_t) tokens * PLE_N_HEADS;
+        std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES);
+        for (auto& b : raw) b = (uint8_t) (rng() & 0xff);
+        // Mix the +0.0f sentinel with real rows, including at the end of the window.
+        for (int64_t r = PLE_N_HEADS - 1; r < rows; r += PLE_N_HEADS) {
+            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+                uint8_t* blk = raw.data() + (size_t) r * PLE_ROW_BYTES + (size_t) b * 18;
+                std::memset(blk, 0, 2);
+                std::memset(blk + 2, 0x88, 16);
+            }
+        }
+        std::printf("  compact verify, %d token(s)\n", tokens);
+        bad += check(raw, rows, "mapped IQ4_NL rows with +0.0 sentinel", true);
+    }
+#endif
     {   // random rows
         const int64_t rows = 4096 + 37;
         std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES);

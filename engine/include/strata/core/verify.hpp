@@ -46,6 +46,11 @@
 #include <string>
 #include <vector>
 
+#if defined(STRATA_Q4_PLE_BATCH_BUILD) && defined(STRATA_Q4_OPT) && defined(CUDART_VERSION) && \
+    !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#define STRATA_Q4_PRECAPTURE_CUDA 1
+#endif
+
 namespace strata::core {
 
 class PeerExperts;
@@ -152,6 +157,10 @@ public:
     /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
     /// keep the capture on first use (true, nothing done).
     bool prepare(int T, bool& no_vram, std::string& err);
+#if defined(STRATA_Q4_PRECAPTURE_CUDA)
+    /// Record this stage's requested verify and commit graphs without replaying a token.
+    bool precapture_q4(const std::vector<int>& widths, int tree_max, bool& no_vram, std::string& err);
+#endif
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
@@ -543,6 +552,7 @@ public:
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
+    bool capture_variant(int T, bool is_tree, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
@@ -751,8 +761,10 @@ private:
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    bool stage_ple_rows(const uint32_t* rows, int tokens, std::string& err);
     bool staged_ = false;
     bool copy_used_ = false;
+    bool compact_ple_ = false;   ///< Fixed before capture. The host and every graph must agree on the PLE row format.
     bool capture_commit(std::string& err);
     bool capture_commit_tree(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
@@ -832,7 +844,7 @@ private:
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
-    float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
+    float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd floats, or T * PLE_N_HEADS packed IQ4_NL rows
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     // STRATA_TAP_FILE (off by default; nothing is allocated or captured without it): the DFlash2 experiment's hook.
     // After each layer in STRATA_TAP_LAYERS (default 5,15,25,35,45) the window copies the layer's completed output
