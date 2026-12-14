@@ -504,16 +504,16 @@ inline bool sub_fast_on(int dev, const char* env_name, bool default_in_fast = tr
 }
 
 // Stage 1 switches
-inline bool vhead_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", true); }
+inline bool vhead_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", device_profile(dev).sku != BwSku::VoltaV100); }
 inline bool vhead_forced(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", false); }
 inline bool pdl_on(int dev = -1)       { return device_profile(dev).has_pdl_sm90 && sub_lossless_on(dev, "STRATA_BW_Q4_PDL", true); }
 inline bool l2_on(int dev = -1)        { return device_profile(dev).l2_persist_pin_bytes > 0 && sub_lossless_on(dev, "STRATA_BW_Q4_L2", true); }
 inline bool elastic_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_ELASTIC", true); }
 inline bool lru_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_LRU", true); }         // FAST only so EXACT N=1 and N=64 stay 100% identical on partial-VRAM!
-inline bool wave_exact_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_WAVE", true); }   // bit-exact grid sizing (e.g. k_fused)
-inline bool wave_fast_on(int dev = -1) { return sub_fast_on(dev, "STRATA_BW_Q4_WAVE", true); }       // dense_gemm nz/tn wave sizing
+inline bool wave_exact_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_WAVE", device_profile(dev).sku != BwSku::VoltaV100); }   // bit-exact grid sizing (e.g. k_fused)
+inline bool wave_fast_on(int dev = -1) { return sub_fast_on(dev, "STRATA_BW_Q4_WAVE", device_profile(dev).sku != BwSku::VoltaV100); }       // dense_gemm nz/tn wave sizing
 inline bool act_q8_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_ACT_Q8", true); }     // Q8Blk __dp4a routed MoE decode
-inline bool s8f_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_S8F", true); }        // remove gdn.qkv/gdn.z from s8f_skip + N=1..16 fused HC4 S8F
+inline bool s8f_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_S8F", device_profile(dev).sku != BwSku::VoltaV100); }        // remove gdn.qkv/gdn.z from s8f_skip + N=1..16 fused HC4 S8F
 
 // Stage 2 switches (prefill TC, WY GDN, 256K QSA, SealKV)
 // NOTE: PF_I8 (2-stage cp.async + 0x4B400000 exact I2F + qp reuse) and GDN_WY (<=49 KiB compact SMEM
@@ -524,7 +524,7 @@ inline bool gdn_wy_on(int dev = -1)    { return device_profile(dev).has_tc_sm80 
 inline bool gdn_bf16_on(int dev = -1)  { const auto& p = device_profile(dev); return p.has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", p.vram_bytes >= 14ULL * kGiB); }    // 1-pass FP16 TC GDN scan in FAST (>=14 GiB default; opt-in on <=12 GiB so Ultra FAST passes 4/4 Golden)
 inline bool qsa_256k_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_QSA_256K", true); } // TK_PER_MAX=66 register top-k
 inline bool qsa_fp8_on(int dev = -1)   { return device_profile(dev).has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_QSA_FP8", false); }    // opt-in FP8 E4M3 two-pass scorer (TC qsa_block_scores_tc wins <=64K!)
-inline bool sealkv_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_SEALKV", true); }     // Seal4 / Seal2 KV codec
+inline bool sealkv_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_SEALKV", device_profile(dev).sku != BwSku::VoltaV100); }     // Seal4 / Seal2 KV codec
 
 // Stage 3 switches (Zero-Doorbell MTP/Tree, graphed C32/C64)
 // NOTE: Speculative drafter quantization (Q8_G64 trunk + Q4_G64 shortlist head) is 100% lossless for
@@ -534,7 +534,7 @@ inline bool mtp_tree_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_
 inline bool batch_graph_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_BATCH_GRAPH", true); } // single-stream batched GDN/QSA + bucketed C8..C64 graphs
 
 // Stage 5B / 6 switches (100% Strata-native kernels)
-inline bool gdn_split_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_SPLIT", true); } // 16-way split-CTA GDN decode/verify/commit (bitwise identical)
+inline bool gdn_split_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_SPLIT", device_profile(dev).sku != BwSku::VoltaV100); } // 16-way split-CTA GDN decode/verify/commit (bitwise identical)
 inline bool qsa_tc_on(int dev = -1)    { return device_profile(dev).has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_QSA_TC", false); }       // Opt-in GQA-16 TC QSA prompt attention (sm_80+)
 inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", false); }        // Opt-in global-scale cublasLt INT8 (lossless FP16 cublasLt passes KL!)
 inline bool mtp_bpe_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_BPE", true); }   // 49,472-row BPE-frequency + special-token Q4_G64 MTP draft head (~51 MiB, lossless)
@@ -553,7 +553,7 @@ inline int  rtx30_stage_mib_override()  { return env_int_val("STRATA_RTX30_Q4_ST
 // Stage 9 switches (1,000+ tok/s C1: native DFlash2, m=16 Hybrid Tree verify, m16n8k32 verify dense/MoE, Zero-Doorbell WHILE graph)
 inline bool df2_on(int dev = -1) {
     const auto& p = device_profile(dev);
-    const bool arch_ok = (p.cc_major > 7) || (p.cc_major == 7 && p.cc_minor >= 5);   // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell
+    const bool arch_ok = (p.cc_major >= 7);   // sm_70+ Volta/Turing/Ampere/Ada/Hopper/Blackwell
     return arch_ok && sub_lossless_on(dev, "STRATA_BW_Q4_DF2", true);
 }
 inline bool tree16_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_TREE16", false); }    // Opt-in m=16 Hybrid Tree (default off, matching Engine A; --tree 16 or STRATA_BW_Q4_TREE16=1 enables)

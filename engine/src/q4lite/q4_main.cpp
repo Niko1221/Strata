@@ -994,7 +994,8 @@ int main(int argc, char** argv) {
             const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (eo.profile) {
                 const std::string pr = eng.profile_report(true);
-                if (r9700_pf != 0 || std::getenv("STRATA_Q4_PROFILE") != nullptr) std::printf("prefill profile:\n%s", pr.c_str());
+                if ((plist.size() == 1 && !use_mtp && !use_df2) || r9700_pf != 0 || std::getenv("STRATA_Q4_PROFILE") != nullptr)
+                    std::printf("prefill profile:\n%s", pr.c_str());
             }
             auto t1 = std::chrono::steady_clock::now();
             for (int g = 0; g < o.gen; ++g) {

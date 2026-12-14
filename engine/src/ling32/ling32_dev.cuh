@@ -351,7 +351,7 @@ inline size_t volta_extra_smem() {   // extra shared memory of the tensor-core k
 #if defined(L32_VOLTA_PATH)
 // Wrow0: the warp's 16 weight rows of the tile (fp16, row stride ldw, 32-byte aligned); Xh / Xl / Xm: [token][k] activation tiles of the group (stride ldw), NT16 x 16 tokens; Cw: this warp's 16 x kVoltaCwLd floats
 template <int MODE, int NT16>
-__device__ __forceinline__ void volta_group_step(const __half* Wrow0, const __half* Xh, const __half* Xl, const __half* Xm, int ldw, float* Cw, int lane, float (&cg)[NT16 * 2][4]) {
+__device__ __forceinline__ void volta_group_step(const __half* Wrow0, const __half* Xh, const __half* Xl, const __half* Xm, int ldw, float* Cw, int lane, float (&cg)[NT16 * 2][4], int nt = NT16 * 16) {
     using namespace nvcuda;
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NT16];
 #pragma unroll
@@ -362,31 +362,40 @@ __device__ __forceinline__ void volta_group_step(const __half* Wrow0, const __ha
         wmma::load_matrix_sync(fa, Wrow0 + k16 * 16, ldw);
 #pragma unroll
         for (int q = 0; q < NT16; ++q) {
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-            wmma::load_matrix_sync(fb, Xh + q * 16 * ldw + k16 * 16, ldw);
-            wmma::mma_sync(acc[q], fa, fb, acc[q]);
-            if (MODE & 1) {
-                wmma::load_matrix_sync(fb, Xm + q * 16 * ldw + k16 * 16, ldw);
+            if (q * 16 < nt) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, Xh + q * 16 * ldw + k16 * 16, ldw);
                 wmma::mma_sync(acc[q], fa, fb, acc[q]);
+                if constexpr ((MODE & 1) != 0) {
+                    wmma::load_matrix_sync(fb, Xm + q * 16 * ldw + k16 * 16, ldw);
+                    wmma::mma_sync(acc[q], fa, fb, acc[q]);
+                }
+                if constexpr ((MODE & 4) == 0) {
+                    wmma::load_matrix_sync(fb, Xl + q * 16 * ldw + k16 * 16, ldw);
+                    wmma::mma_sync(acc[q], fa, fb, acc[q]);
+                }
             }
-            wmma::load_matrix_sync(fb, Xl + q * 16 * ldw + k16 * 16, ldw);
-            wmma::mma_sync(acc[q], fa, fb, acc[q]);
         }
     }
     const int gq = lane >> 2, tq = lane & 3;
 #pragma unroll
     for (int q = 0; q < NT16; ++q) {
-        __syncwarp();
-        wmma::store_matrix_sync(Cw, acc[q], kVoltaCwLd, wmma::mem_row_major);   // Cw[row][token]
-        __syncwarp();
-        cg[2 * q][0] = Cw[gq * kVoltaCwLd + 2 * tq];
-        cg[2 * q][1] = Cw[gq * kVoltaCwLd + 2 * tq + 1];
-        cg[2 * q][2] = Cw[(gq + 8) * kVoltaCwLd + 2 * tq];
-        cg[2 * q][3] = Cw[(gq + 8) * kVoltaCwLd + 2 * tq + 1];
-        cg[2 * q + 1][0] = Cw[gq * kVoltaCwLd + 8 + 2 * tq];
-        cg[2 * q + 1][1] = Cw[gq * kVoltaCwLd + 8 + 2 * tq + 1];
-        cg[2 * q + 1][2] = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq];
-        cg[2 * q + 1][3] = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq + 1];
+        if (q * 16 < nt) {
+            __syncwarp();
+            wmma::store_matrix_sync(Cw, acc[q], kVoltaCwLd, wmma::mem_row_major);   // Cw[row][token]
+            __syncwarp();
+            cg[2 * q][0] = Cw[gq * kVoltaCwLd + 2 * tq];
+            cg[2 * q][1] = Cw[gq * kVoltaCwLd + 2 * tq + 1];
+            cg[2 * q][2] = Cw[(gq + 8) * kVoltaCwLd + 2 * tq];
+            cg[2 * q][3] = Cw[(gq + 8) * kVoltaCwLd + 2 * tq + 1];
+            cg[2 * q + 1][0] = Cw[gq * kVoltaCwLd + 8 + 2 * tq];
+            cg[2 * q + 1][1] = Cw[gq * kVoltaCwLd + 8 + 2 * tq + 1];
+            cg[2 * q + 1][2] = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq];
+            cg[2 * q + 1][3] = Cw[(gq + 8) * kVoltaCwLd + 8 + 2 * tq + 1];
+        } else {
+            cg[2 * q][0] = cg[2 * q][1] = cg[2 * q][2] = cg[2 * q][3] = 0.0f;
+            cg[2 * q + 1][0] = cg[2 * q + 1][1] = cg[2 * q + 1][2] = cg[2 * q + 1][3] = 0.0f;
+        }
     }
     __syncwarp();
 }
