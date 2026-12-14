@@ -41,6 +41,7 @@
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
 #endif
 #include "per_device_cache.hpp"
+#include "split_prompt_attention.hpp"
 #include "mmq_resident_sort.hpp"
 #include "wmma_gemm.h"
 #include "strata/core/kv_host_dma.hpp"
@@ -1636,6 +1637,7 @@ struct PrefillWarmer {
 };
 
 struct Prefill::Impl {
+    SplitPromptAttention split_attention;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
@@ -1857,7 +1859,7 @@ bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != n
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1 && !q0.kv_external) return;
+    if ((q0.kv_mode != 1 && !q0.kv_external) || SplitPromptAttention::enabled(q0)) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
@@ -2841,7 +2843,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         (void) cudaGetLastError();
         std::fprintf(stderr, "prefill: STRATA_PLE_COPY_STREAM=1: the upload stream could not be created, the PLE rows go up on the compute stream\n");
     }
-    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1 || ss.qsa_states[ss.qsa_primary()].kv_external) {   // KV streaming or EP2 split-KV: staging pool identity page table
+    const auto& primary_kv = ss.qsa_states[ss.qsa_primary()];
+    if ((primary_kv.kv_mode == 1 || primary_kv.kv_external) && !SplitPromptAttention::enabled(primary_kv)) {
         const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
@@ -5874,10 +5877,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
                         rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
                     }
-                    // KV streaming or EP2 split-KV: stage [0, p0) into the 1-layer staging pool, append T, and pack back.
+                    // Split INT8 without peer access writes each rank directly. Other split caches use the staging pool.
                     const bool ep2_staged = st.kv_external;
                     const bool staged = st.kv_mode == 1 || ep2_staged;
-                    if (ep2_staged) {
+                    const bool rank_local = SplitPromptAttention::enabled(st);
+                    if (rank_local) {
+                        if (!m.split_attention.append(st, g, m, T, err)) return false;
+                    } else if (ep2_staged) {
                         if (st.ep2_kv == nullptr || st.ep2_kv->stage_in == nullptr || st.ep2_kv->stage_out == nullptr ||
                             !m.stage.present() || m.ident_table == nullptr) {
                             err = "prefill: EP2 split-KV staging pool or rank hooks not initialized";
@@ -6208,7 +6214,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                    if (rank_local && !m.split_attention.attend(st, g, m, T, p0, old_attn, err)) return false;
+                    const bool gated = !rank_local && !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                        strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                                     m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
                     {
@@ -6222,7 +6229,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
                     // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                    if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                    if (!rank_local && !gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                         if (!(strata::kernels::pattn_mode() != 0 &&
@@ -10567,7 +10574,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                         const bool ep2_staged = st.kv_external;
                         const bool staged = st.kv_mode == 1 || ep2_staged;
-                        if (ep2_staged) {
+                        const bool rank_local = SplitPromptAttention::enabled(st);
+                        if (rank_local) {
+                            if (!m.split_attention.append(st, g, m, T, err)) return false;
+                        } else if (ep2_staged) {
                             if (st.ep2_kv == nullptr || st.ep2_kv->stage_in == nullptr || st.ep2_kv->stage_out == nullptr ||
                                 !m.stage.present() || m.ident_table == nullptr) {
                                 err = "prefill: EP2 split-KV staging pool or rank hooks not initialized";
@@ -10696,10 +10706,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
-                        const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                        if (rank_local && !m.split_attention.attend(st, g, m, T, p0, old_attn, err)) return false;
+                        const bool gated = !rank_local && !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.Qf, m.attn_h, ZV, T, cs);
-                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                        if (!rank_local && !gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, cs)))
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
                                 const int64_t nb = std::min(m.attn_batch, T - q0);
