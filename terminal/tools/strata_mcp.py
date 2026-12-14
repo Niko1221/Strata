@@ -850,14 +850,15 @@ class Strata:
 
     @staticmethod
     def qwen4_program_row(build, backend=None) -> dict:
-        """{"engine_has_program": bool} on the size row of a Qwen4 .strata build: does the installed q4_lite engine folder hold `strata-q4-lite` (the host those builds run on)?  False makes the
-        app say "needs a newer engine" and offer the update (app/host/server/engine-version.mjs markEngine).  Nothing for the GGUF build, and nothing when no engine is installed yet (the install fetches it)."""
+        """{"engine_has_program": bool} on the size row of a Qwen4 .strata build: does the installed q4_lite engine hold what the tier runs on?  AMD: the `strata-q4-lite` program in the folder; NVIDIA and Intel Arc (one
+        engine, owner 2026-12-14): the capability word `strata_on_main` of the main route (qwen4_family.tier_engine_ready).  False makes the app say "needs a newer engine" and offer the update
+        (app/host/server/engine-version.mjs markEngine).  Nothing for the GGUF build and a Mac, and nothing when no engine is installed yet (the install fetches it)."""
         try:
             from strata_control import qwen4_family
             if backend is None and sys.platform == "darwin":                                              # no fit row (RAM unknown) on a Mac: still the Mac's engine, not cuda's
                 backend = "metal"
-            if build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, backend):        # a Mac runs the .strata tiers on `strata`: no second program needed
-                has = qwen4_family.engine_has_program()
+            if build in qwen4_family.BUILDS:
+                has = qwen4_family.tier_engine_ready(build, backend)
                 if has is not None:
                     return {"engine_has_program": has}
         except Exception:                               # noqa: BLE001 - the catalog never fails on this
@@ -1016,7 +1017,7 @@ class Strata:
             return {"about": d["models"][model]["about"], "download_gb": round(S.qwen4_gguf_download_gb(qwen4_family.DEFAULT_VISION, qwen4_family.DEFAULT_MTP, build=model), 1), "ram_gb": d["models"][model]["ram_gb"],
                     "arena_gb": round(qwen4_fit.gguf_trunk_bytes(model) / 1e9, 1), "vision": qwen4_family.DEFAULT_VISION, "engine": None, "families": (family,), "context_fit": None, "qwen4": True,
                     "footprint_gb": round((qwen4_fit.gguf_trunk_bytes(model) + qwen4_fit.gguf_ple_bytes(model)) / 1e9, 1), "format": "gguf", "label": qwen4_family.gguf_title(model)}
-        be4 = "metal" if sys.platform == "darwin" else ("sycl" if getattr(self, "_q4_row_backend", None) == "sycl" else None)         # the engine this computer runs: a Mac reads pictures and runs the draft layer on every tier, the standalone host does not yet; an Intel Arc PC's rows are judged on the SYCL engine (strata-q4-lite reads pictures itself, with `--vision <file>`: asking the CUDA default said "not available for this model yet" on a PC with no engine installed)
+        be4 = "metal" if sys.platform == "darwin" else (getattr(self, "_q4_row_backend", None) if getattr(self, "_q4_row_backend", None) in ("sycl", "hip") else None)         # the engine this computer runs: a Mac reads pictures and runs the draft layer on every tier, the standalone host does not yet; an Intel Arc PC's rows are judged on the SYCL engine (strata-q4-lite reads pictures itself, with `--vision <file>`: asking the CUDA default said "not available for this model yet" on a PC with no engine installed)
         vis4, mtp4 = qwen4_family.DEFAULT_VISION and qwen4_family.vision_ready(model, be4), qwen4_family.DEFAULT_MTP and qwen4_family.mtp_ready(model, be4)      # a .strata build: no Vision shard or MTP sidecar where the engine takes none
         names = qwen4_family.files_of(model, vision=vis4, mtp=mtp4, ple=qwen4_family.DEFAULT_PLE)
         foot = round(qwen4_fit.vram_need_gib(model) * qwen4_fit.GIB_TO_GB + qwen4_fit.PLE_BYTES["Q4"] / 1e9, 1)
@@ -1340,7 +1341,7 @@ class Strata:
         try:
             from strata_control import qwen4_move
             info = qwen4_move.of_config(cfg)
-            return None if info is None else {k: info[k] for k in ("build", "minutes", "pictures", "need_gb", "free_gb", "ok", "reason", "note", "converted")}
+            return None if info is None else {k: info[k] for k in ("build", "minutes", "pictures", "need_gb", "free_gb", "ok", "reason", "note", "converted", "pictures_dropped")}
         except Exception:                               # noqa: BLE001 - an older strata_control without the module: nothing to move
             return None
 

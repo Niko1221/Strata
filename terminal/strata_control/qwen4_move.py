@@ -1,7 +1,8 @@
 """The move of an installed Qwen4-35B-A3B .strata config from `strata-q4-lite` to the main `strata` route (owner, 2026-12-14: one engine).
 
-A run config that was written for strata-q4-lite (an installed v2 or v3 Compact / Balanced / Ultra) runs there until the route rule says main for it.  The rule now says main for an installed v2 file on NVIDIA
-once the installed engine declares `strata_q4s_tier` (qwen4_family.MAIN_ROUTE_FOR_LEGACY_BACKENDS).  The move makes the main route's one-time conversion of the files that are on the disk already (nothing is
+A run config that was written for strata-q4-lite (an installed v2 or v3 Compact / Balanced / Ultra) runs there until the route rule says main for it.  The rule says main for every tier on NVIDIA and Intel Arc
+(qwen4_family.uses_main_converter: one engine, no fit / RAM / v2 / picture carve-out, those packages hold no strata-q4-lite); only AMD keeps q4-lite, so a config there needs no move.  On Intel Arc a tier that read pictures
+moves with pictures off (the main route has no reader there yet: `pictures_dropped`).  The move makes the main route's one-time conversion of the files that are on the disk already (nothing is
 downloaded: setup.qwen4_main_prepare_if_needed) and writes the run config for it.  This module holds the part that needs no conversion tool: whether a config needs the move, whether the disk and the engine
 package allow it, the plain words for the Models page, and the one-time minutes.  setup.py (`--move-to-main CONFIG`) does the work; `strata models move` (strata_cli/route_move_cmd.py) and the app's Load call it.
 
@@ -104,7 +105,8 @@ def of_config(cfg, *, env: dict | None = None, components=None, vram_gib=None, r
             ctx_n = int(ctx_word) if ctx_word is not None else None
         except ValueError:
             ctx_n = None
-        pictures = F.config_pictures(cfg, args)
+        wants_pictures = F.config_pictures(cfg, args)
+        pictures = wants_pictures and bool(F.MAIN_ROUTE_PICTURES.get(be, True))          # Intel Arc: no picture reader on the main route yet (MAIN_ROUTE_PICTURES): the tier moves with pictures OFF (owner 2026-12-14: no q4-lite left to keep them)
         if not F.uses_main_converter(build, be, env=env, components=components, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=strata.stat().st_size, ram_gib=ram_gib, pictures=pictures):
             return None
         ple_word = _flag(args, "--ple-gguf")
@@ -143,7 +145,7 @@ def of_config(cfg, *, env: dict | None = None, components=None, vram_gib=None, r
             note = "The faster engine needs the picture reader and the picture file, and one of them is not here. The model keeps running as it is; update the engine in Settings, then press Load again."
         return {"needed": True, "build": build, "minutes": minutes(build), "pictures": bool(pictures), "need_gb": round(need / 1e9, 1),
                 "free_gb": None if free_bytes is None else round(int(free_bytes) / 1e9, 1), "disk_ok": bool(disk_ok), "reader_ok": bool(reader_ok),
-                "ok": reason is None, "reason": reason, "note": note, "converted": bool(done)}
+                "ok": reason is None, "reason": reason, "note": note, "converted": bool(done), "pictures_dropped": bool(wants_pictures and not pictures)}
     except Exception:                                        # noqa: BLE001 - a config that cannot be judged needs nothing
         return None
 

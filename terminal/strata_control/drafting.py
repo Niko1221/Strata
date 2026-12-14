@@ -927,7 +927,7 @@ def is_qwen4_model(model_name: str | None = None, family: str | None = None, *,
 
 def is_qwen4_strata_tier(model_name: str | None = None, *, args: list[Any] | None = None,
                          cfg: dict[str, Any] | None = None, backend: str | None = None) -> bool:
-    """Does this Qwen4 start run on the standalone `strata-q4-lite` engine (.strata Compact/Balanced/Ultra on CUDA/HIP)?"""
+    """Does this Qwen4 start run on the standalone `strata-q4-lite` engine (.strata Compact/Balanced/Ultra on AMD, or a saved NVIDIA / Intel config that still names it and is not moved yet)?"""
     try:
         from strata_control import qwen4_family
         be = str(backend or (cfg or {}).get("backend") or "cuda").strip().lower()

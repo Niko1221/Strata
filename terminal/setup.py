@@ -12654,7 +12654,9 @@ def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None
         warn(note)
         return {**res, "failed": True, "reason": "write", "note": note}
     ok(f"{build} now runs on the faster engine (took {res['seconds']:.0f} s)")
-    return {**res, "moved": True}
+    if info.get("pictures_dropped"):                                                 # Intel Arc: the main route has no picture reader yet (qwen4_family.MAIN_ROUTE_PICTURES), and strata-q4-lite is gone from that package: pictures are off, said once
+        warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
+    return {**res, "moved": True, "pictures_dropped": bool(info.get("pictures_dropped"))}
 
 
 def route_move_main(cfg_path: Path) -> int:
@@ -13525,7 +13527,7 @@ def qwen4_main_prepare_if_needed(
     vram_gib: float | None = None,
 ) -> dict:
     """Lazy preparation of an already-downloaded `.strata` tier config for the main `strata` engine, when the route says so (STRATA_QWEN4_ON_MAIN=1, or the default rule: the engine declares
-    `strata_on_main` and the tier does not fit the card, qwen4_family.main_route_default; `vram_gib` is the card when the caller knows it): converts dense GGUF + Q4S v6 pack + calibrated profile + MTP rt +
+    `strata_on_main`, and on every backend but AMD that is always: qwen4_family.uses_main_converter; `vram_gib` is kept for the callers): converts dense GGUF + Q4S v6 pack + calibrated profile + MTP rt +
     mmproj without re-downloading any `.strata` file.  `rebuild`: the config already runs on the main route and its conversion is made again for a new `.strata` (the v2 -> v3 update): the tier file is
     found beside the PLE table.
     If free disk is short or conversion fails, prints a plain warning and returns `cfg` unchanged (staying on its route)."""
@@ -13621,7 +13623,7 @@ def qwen4_main_prepare_if_needed(
         res = qwen4_main_prepare(mp, strata, ple, tok, mtp_strata, vision_strata, build=build, free_bytes=free_bytes)
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
         qwen4_require_sidecar(requested, False, e)
-        warn(f"could not prepare {build} for the main strata engine ({e}); staying on {qwen4_family.STRATA_PROGRAM}")
+        warn(f"could not prepare {build} for the main strata engine ({e}); " + (f"staying on {qwen4_family.STRATA_PROGRAM}" if qwen4_family.has_q4lite(be) else "the saved settings are not changed"))
         return cfg
     qwen4_require_sidecar(requested, res["ok"] and res["mtp_ok"], res.get("message"))
     if not res["ok"] or (preserve_draft and not res["mtp_ok"]):
@@ -13656,8 +13658,8 @@ def qwen4_main_prepare_if_needed(
 
 def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, mtp_mode, effort, ple_asked, kv, vision=False, loop_on=False):
     """Steps 2-7 for a `.strata` tier (Compact / Balanced / Ultra) on the main `strata` engine on CUDA / HIP / SYCL
-    (active when `STRATA_QWEN4_ON_MAIN=1` or engine capability `strata_on_main`).
-    Checks free disk (`need + 5 GB`) first: if free disk is short, prints one plain sentence and returns None so `install_qwen4`
+    (always on NVIDIA and Intel Arc since 0.2.32, one engine; on AMD only with `STRATA_QWEN4_ON_MAIN=1`).
+    Checks free disk (`need + 5 GB`) first: if free disk is short, prints one plain sentence and returns None: `install_qwen4` ends the install on NVIDIA and Intel Arc, and on AMD
     stays cleanly on `strata-q4-lite`."""
     adv = qwen4_fit.advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, build=model, ple=ple_asked, vision=vision, mtp=mtp_mode != "off", loop=loop_on, backend=backend, kv=kv,
                            kv_auto=not getattr(a, "kv", None), on_main=True)
@@ -13735,7 +13737,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(6, "preparing the model for the main engine")
     tok = qwen4_tokenizer_raw(strata, data / "packs" / tag.lower() / "tokenizer", folder, data, own)
     if tok is None:
-        warn("the tokenizer files were not found beside the model: staying on strata-q4-lite")
+        warn("the tokenizer files were not found beside the model: " + ("staying on strata-q4-lite" if qwen4_family.has_q4lite(backend) else "setup cannot prepare the model for the engine"))
         return None
     prep = qwen4_main_prepare(mp, strata, ple_path, tok, mtp_strata, vision_strata if vision else None, build=model, free_bytes=free_bytes)
     if not prep["ok"]:
@@ -13823,7 +13825,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     effort = qwen4_effort(a)
     ple_asked = qwen4_ple_choice(a)
     rec = qwen4_fit.recommend(vram_gib, ram_gib, unified=unified, backend=backend)
-    offered = qwen4_family.offered_builds(backend, ram_gb=ram_gib)        # the builds this backend's engine package can run: the .strata tiers only where it holds strata-q4-lite (not on Intel Arc until a SYCL one ships)
+    offered = qwen4_family.offered_builds(backend, ram_gb=ram_gib)        # the builds this backend's engine package can run: the .strata tiers where it holds their program (`strata` on cuda / sycl / metal, `strata-q4-lite` on hip)
     if rec["build"] not in offered or backend == "sycl":                  # Intel Arc: UD-Q4_K_XL is the recommendation even when the tiers are offered (they are an option)
         rec = {**rec, "build": qwen4_family.default_build_for(backend)}
     model = a.model
@@ -13894,6 +13896,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
                                      unified=unified, mtp_mode=mtp_mode, effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on)
         if rc_main is not None:
             return rc_main
+        if not qwen4_family.has_q4lite(backend):          # one engine (owner 2026-12-14): NVIDIA and Intel Arc have no strata-q4-lite to fall back to, so a main route that could not be prepared ends the install, with the line above saying why
+            fail(f"{fam['title']} {model} could not be prepared for the engine", "make the room or fix the file the line above names, then run setup again (nothing is downloaded twice)")
     local_native = None
     if own and Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".strata" and Path(a.gguf_dir).name not in qwen4_family.FILES:
         local_native = Path(a.gguf_dir)                # the person's own .strata (a fine-tune or another build): used as it is, never hash-checked
