@@ -6302,7 +6302,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
                     // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input
                     // rotated inside experts_native (fused::set_down_rotation); every other folded layer keeps MMQ
-                    const bool fold_ok = had_block == 128 && ((mmq_gt == 145 && mmq_dt == 146) || (mmq_gt == 144 && mmq_dt == 144)) &&
+                    const bool fold_ok = had_block == 128 && ((mmq_gt == 145 && mmq_dt == 146) || (mmq_gt == 144 && mmq_dt == 144) || (mmq_gt == 148 && mmq_dt == 149)) &&
                                          (!had_gu || m.Xr != nullptr);
                     const bool fp8_supported = lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
                     const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native &&

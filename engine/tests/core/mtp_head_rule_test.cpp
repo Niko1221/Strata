@@ -20,10 +20,13 @@ int main() {
     CHECK(106299 * (mtp_draft_head_row_cap(iq4_xs, n, true) - iq4_xs) == 106299 * 80);
     // --mtp-q4 off: the head's own row, as before
     CHECK(mtp_draft_head_row_cap(iq4_xs, n, false) == iq4_xs);
-    // formats at least as wide as Q4_0: unchanged
-    CHECK(mtp_draft_head_row_cap(q6_k, n, true) == q6_k);
-    CHECK(mtp_draft_head_row_cap(q8_0, n, true) == q8_0);
+    // wider formats: the buffer holds only the Q4_0 rows (make_q4_head converts a chunk at a time)
+    CHECK(mtp_draft_head_row_cap(q6_k, n, true) == q4_0);
+    CHECK(mtp_draft_head_row_cap(q8_0, n, true) == q4_0);
     CHECK(mtp_draft_head_row_cap(q4_0, n, true) == q4_0);
+    CHECK(mtp_draft_head_row_cap(q8_0, n, false) == q8_0);
+    // Qwen4-35B-A3B (n_embd 2048, Q8_0 head, 106,299-token subset): 108,850,176 bytes (103.8 MiB) less than the Q8_0 rows
+    CHECK(106299 * (2048 / 32 * 34 - mtp_draft_head_row_cap(2048 / 32 * 34, 2048, true)) == 108850176);
     // an n_embd that is no multiple of 32 has no Q4_0 row: the head's own
     CHECK(mtp_draft_head_row_cap(iq4_xs, 2564, true) == iq4_xs);
     if (failed) { std::fprintf(stderr, "mtp_head_rule_test: %d failed\n", failed); return 1; }

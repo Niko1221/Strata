@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -145,6 +146,11 @@ public:
     /// accepted row) for T-1 drafts at cells p+a+1 ...  `drafts` gets T-1 tokens.
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, DraftResult* result = nullptr);
+    /// draft() (greedy: min_p 0, no chain rule) in two halves, so several slot drafters' graphs run at once:
+    /// draft_launch queues the round and its steps on this drafter's stream, draft_finish waits and fills `drafts`
+    /// as draft() would.  draft_launch returns false with err empty when the greedy path does not apply (use draft()).
+    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err);
+    bool draft_finish(int32_t* drafts, std::string& err);
 
     /// --lookup-max-t: draft() for a window of up to kVerifyLongT rows (T may pass max_t()).  When the last accepted
     /// row is past max_t() rows, rows 0..a-1 are caught up as prefill() does and row a runs as a one-row round, so the
@@ -228,6 +234,10 @@ public:
     const float* chain_prob() const { return chain_prob_; }
 
     double ms_draft = 0, ms_prefill = 0;
+    bool dl_pending_ = false;   // draft_launch queued, draft_finish not yet run
+    int dl_steps_ = 0;
+    int32_t dl_tok_ = -1;
+    std::chrono::steady_clock::time_point dl_t0_{};
     double ms_src = 0;      ///< the host time spent staging the source rows (a cross-card copy when the drafter is on another card)
     int64_t n_src = 0;
     int64_t rounds = 0;
@@ -329,7 +339,7 @@ private:
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
-    bool make_q4_head(std::string& err);
+    bool make_q4_head(const int32_t* ids, int head_dev, std::string& err);
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;
     std::vector<float> lg_host_;
