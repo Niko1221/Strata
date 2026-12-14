@@ -972,9 +972,9 @@ bool Ep2Decode::init(const Config& cfg,
             return false;
         }
         strata::kernels::fused_gr_check();
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, r_[rk].dev) == cudaSuccess && prop.clockRate > 0) {
-            r_[rk].clock_khz = (double) prop.clockRate;
+        int clock_khz = 0;
+        if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, r_[rk].dev) == cudaSuccess && clock_khz > 0) {
+            r_[rk].clock_khz = (double) clock_khz;
         } else {
             r_[rk].clock_khz = 1500000.0;
         }
