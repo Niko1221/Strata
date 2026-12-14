@@ -82,6 +82,8 @@ public:
     /// products are the serial form's, bit for bit.  nullptr: the serial form.  Called after init_external and
     /// after every rebind (the "scratch free" events are re-armed on the compute stream).  CUDA only.
     bool set_dequant_side(uint16_t* scratch2, std::string& err);
+    bool stage_split(const strata::core::Ep2WeightSplit& next);
+    void drain_split();
 
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
@@ -102,6 +104,9 @@ private:
     void* side_ready_[2] = {};
     void* side_free_[2] = {};
     int side_cur_ = 0;
+    const uint8_t* staged_layer_ = nullptr;
+    int64_t staged_offset_ = 0;
+    bool staged_pending_ = false;
     // STRATA_PF_W16_CACHE_MIB=N (CUDA, opt-in): native() keeps the FP16 dequantization of up to N MiB of weights, so a
     // repeat product skips the dequant kernel; the FP16 values and the product are the uncached form's, bit for bit.
     // A weight is keyed by its device pointer and shape (the engine's dense weights never move).

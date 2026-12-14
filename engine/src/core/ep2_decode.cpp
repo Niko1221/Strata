@@ -1883,6 +1883,7 @@ bool Ep2Decode::init_weights(WeightTable& wt0, NativeDense* native_dense0, const
         const NativeSlice* s1 = nullptr;
         std::vector<std::pair<int64_t, int64_t>> r0_ranges;
         std::vector<std::pair<int64_t, int64_t>> r1_ranges;
+        int64_t layer = -1;
     };
     std::vector<PendingSplit> pending_splits;
     pending_splits.reserve((size_t) NL * 7);
@@ -1932,6 +1933,7 @@ bool Ep2Decode::init_weights(WeightTable& wt0, NativeDense* native_dense0, const
         {N / 2, N / 2}, {N + N / 2, N / 2}, {2 * N + N / 2, N / 2}, {3 * N + N / 2, N / 2}};
 
     for (int64_t l = 0; l < NL; ++l) {
+        const size_t first_split = pending_splits.size();
         const LayerView v(wt0, l);
         LayerShard& ls0 = r_[0].layers[(size_t) l];
         LayerShard& ls1 = r_[1].layers[(size_t) l];
@@ -2201,6 +2203,7 @@ bool Ep2Decode::init_weights(WeightTable& wt0, NativeDense* native_dense0, const
                 !dup1(wiqn->data, (size_t) wiqn->bytes, ls1.idx_q_norm, "idx_q_norm"))
                 return false;
         }
+        for (size_t i = first_split; i < pending_splits.size(); ++i) pending_splits[i].layer = l;
     }
 
     // Layer 1 PLE weights on rank 1 (rank 0 aliases ss0.ple.w).
@@ -2344,6 +2347,7 @@ bool Ep2Decode::init_weights(WeightTable& wt0, NativeDense* native_dense0, const
     for (const auto& ps : pending_splits) {
         Ep2WeightSplit sp{};
         sp.type = ps.type;
+        sp.layer = ps.layer;
         sp.split_axis = ps.split_axis;
         sp.dev0 = d0;
         sp.dev1 = d1;
@@ -2405,6 +2409,16 @@ bool Ep2Decode::prepare_prefill_weights(uint64_t keep_ram, std::string& err) {
         // while decode continues to read the weight arena directly on rank 1.
         sp.rank_data[1] = dst;
         dst += sp.rank_bytes[1];
+    }
+    for (size_t i = 0; i < split_specs_.size();) {
+        const size_t first = i;
+        size_t n = 0;
+        while (i < split_specs_.size() && split_specs_[i].layer == split_specs_[first].layer)
+            n += split_specs_[i++].rank_bytes[1];
+        for (size_t j = first; j < i; ++j) {
+            split_specs_[j].layer_start = static_cast<const uint8_t*>(split_specs_[first].rank_data[1]);
+            split_specs_[j].layer_bytes = n;
+        }
     }
     std::fprintf(stderr, "strata ep2: pinned %.1f MiB of remote prompt weights in RAM\n", (double) bytes / (1 << 20));
     return true;

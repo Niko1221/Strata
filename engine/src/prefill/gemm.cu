@@ -825,6 +825,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 }
 
 bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
+    staged_layer_ = nullptr;
     side_scratch_ = scratch2;
     side_cur_ = 0;
     if (scratch2 == nullptr) return true;
@@ -1670,6 +1671,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // the serial form had it - the same kernels, the same bits - and the dequant runs while the kernels queued
         // ahead of this GEMM do.
         uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
+        if (side_cur_ && N * K > staged_offset_) staged_layer_ = nullptr;
         (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
         strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
         (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
@@ -1681,6 +1683,27 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+// Upload the next layer while this layer runs its experts. A GEMM may need
+// the entire second scratch: invalidate the staged copy before such a write.
+bool Gemm::stage_split(const strata::core::Ep2WeightSplit& next) {
+    if (!side_scratch_ || !next.layer_start || !next.layer_bytes ||
+        next.layer_bytes > (size_t) scratch_elems_ * sizeof(uint16_t)) return true;
+    staged_offset_ = (scratch_elems_ - (int64_t) ((next.layer_bytes + 1) / 2)) & ~127ll;
+    const auto s = (cudaStream_t) side_stream_;
+    if (cudaStreamWaitEvent(s, (cudaEvent_t) side_free_[1], 0) != cudaSuccess ||
+        cudaMemcpyAsync(side_scratch_ + staged_offset_, next.layer_start, next.layer_bytes,
+                        cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    staged_layer_ = next.layer_start;
+    staged_pending_ = true;
+    return true;
+}
+
+void Gemm::drain_split() {
+    if (staged_pending_) (void) cudaStreamSynchronize((cudaStream_t) side_stream_);
+    staged_pending_ = false;
+    staged_layer_ = nullptr;
 }
 
 void Gemm::native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& sp, float* Y,
@@ -1724,13 +1747,20 @@ void Gemm::native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& s
         tmp1 = dst_w + off;
         off += align128(N * sp.rank_cols);
     }
-    uint8_t* const stage1 = reinterpret_cast<uint8_t*>(dst_w + off);
-    const cudaError_t cp_err = sp.p2p
-        ? cudaMemcpyPeerAsync(stage1, sp.dev0, sp.rank_data[1], sp.dev1, (size_t) sp.rank_bytes[1], stage_stream)
-        : cudaMemcpyAsync(stage1, sp.rank_data[1], (size_t) sp.rank_bytes[1], cudaMemcpyDefault, stage_stream);
-    if (cp_err != cudaSuccess) {
-        std::fprintf(stderr, "prefill gemm: native_split rank1 copy failed (%s)\n", cudaGetErrorString(cp_err));
-        std::exit(1);
+    uint8_t* stage1 = reinterpret_cast<uint8_t*>(dst_w + off);
+    if (dst_w == side_scratch_ && off > staged_offset_) staged_layer_ = nullptr;
+    if (staged_layer_ && staged_layer_ == sp.layer_start) {
+        const auto delta = static_cast<const uint8_t*>(sp.rank_data[1]) - staged_layer_;
+        stage1 = reinterpret_cast<uint8_t*>(side_scratch_ + staged_offset_) + delta;
+    } else {
+        if (dst_w == side_scratch_ && need > staged_offset_) staged_layer_ = nullptr;
+        const cudaError_t cp_err = sp.p2p
+            ? cudaMemcpyPeerAsync(stage1, sp.dev0, sp.rank_data[1], sp.dev1, (size_t) sp.rank_bytes[1], stage_stream)
+            : cudaMemcpyAsync(stage1, sp.rank_data[1], (size_t) sp.rank_bytes[1], cudaMemcpyDefault, stage_stream);
+        if (cp_err != cudaSuccess) {
+            std::fprintf(stderr, "prefill gemm: native_split rank1 copy failed (%s)\n", cudaGetErrorString(cp_err));
+            std::exit(1);
+        }
     }
     if (sp.split_axis == 0) {
         for (int i = 0; i < sp.n_pieces; ++i) {

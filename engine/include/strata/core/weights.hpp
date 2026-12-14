@@ -65,6 +65,10 @@ struct Ep2WeightSplit {
     bool p2p = false;
     int n_pieces = 0;
     Piece pieces[8];
+    // Contiguous immutable rank-one projections in the pinned prefill mirror.
+    int64_t layer = -1;
+    const uint8_t* layer_start = nullptr;
+    size_t layer_bytes = 0;
 };
 
 struct WeightRef {
