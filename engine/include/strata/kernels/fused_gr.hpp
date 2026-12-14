@@ -77,6 +77,15 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.
 void fused_gr_set_fast(int on);
+/// STRATA_HC_Q8_WIDE=1 (opt-in, CUDA): the Q8_0 read's default down projection (STRATA_HC_Q8, the kernel a card below
+/// sm_80 runs) with its weights staged into shared memory by 16-byte loads; every output is bitwise the default read's.
+/// The test only: on (1) / off (0) for every read, -1 = the environment; `fused_gr_q8_wide_built` says whether this
+/// build has the kernel (CUDA, and a geometry whose row chunks start on 16 bytes: q4_lite yes, Flash-Next no).
+/// Windows wider than kFusedGrQ8WideMaxT keep the default kernel.
+constexpr int kFusedGrQ8WideMaxT = 5;
+void fused_gr_set_q8_wide(int on);
+bool fused_gr_q8_wide_built();
+long long fused_gr_q8_wide_count();   ///< reads launched on those kernels so far
 /// The bench only: the v3 read's weight-prefetch kernels (STRATA_GR_V3_PF, bit 0 down / bit 1 up) for every read; -1 = the environment.
 void fused_gr_v3_pf(int mask);
 /// The bench only: registers / spills / shared memory / resident blocks a multiprocessor of the v3 kernels (T = 4), one line each.
