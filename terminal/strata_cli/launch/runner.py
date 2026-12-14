@@ -383,7 +383,8 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             put("--kv", s.kv)
         cfg["args"] = args
         return cfg
-    kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
+    from strata_control.kv_default import kv_value
+    kv = kv_value("", s.context or 32768, s.kv)   # a preview of the installed config: the engine is not known here, so the format is named (q4u32w -> q4u32)
     if cfg.get("arch") == "hy4-flash":                         # the engine reads its format from STRATA_HY4_FLASH_KV
         if s.kv:
             from strata_control.hy4_flash import KV_FORMATS

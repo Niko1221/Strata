@@ -48,7 +48,7 @@ TURBO_SSD_NOTE = "--turbo-ssd: faster, may change answers. It only acts in tier 
 DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
 DRAFT_VOCAB_MODES = ("cjk", "en", "cyrillic", "fr", "latin", "arabic")
-KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8")
+KV_MODES = ("int8", "q4_0", "q4u32", "k8v4", "fp16", "fp8", "k8v8")
 INKLING_KV_MODES_CUDA = ("fp16", "fp8", "k8v8", "k8v4")
 INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support fp16 and fp8 only (k8v4/k8v8 OOM on HIP)
 
@@ -85,6 +85,8 @@ def inkling_kv_note(kv: str | None, backend: str | None = None) -> str | None:
     if clamped:
         return f"Inkling-2-Mini on {backend or 'this card'} does not support --kv {val} (it takes {allowed}); using --kv {eff} instead."
     return None
+
+
 DEFAULT_PORT = 8080
 
 #: How many requests the card can answer at once (the spec's "fit to card" default): by graphics memory.

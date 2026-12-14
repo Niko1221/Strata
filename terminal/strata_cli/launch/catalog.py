@@ -736,6 +736,10 @@ class Catalog:
             from strata_control import qwen4_fit
             return tokens * qwen4_fit.kv_bytes_per_token(kv) / 1e9           # the 10 full-attention layers' K/V by format; the 30 GDN layers keep a fixed state
         mod = self.strata.setup_module()
+        if kv in ("q4u32w", "q4lm8v"):          # the window's ring is resident, so bytes/cell fall with the context
+            eff = getattr(mod, "kv_cell_bytes", None)
+            if callable(eff):
+                return tokens * 13 * eff(kv, tokens) / 1e9
         table = getattr(mod, "UD_FIT_KV_BYTES", None) or {"fp16": 2112, "int8": 1056, "q4_0": 576, "k8v4": 816}
         return tokens * 13 * table.get(kv, 1056) / 1e9
 

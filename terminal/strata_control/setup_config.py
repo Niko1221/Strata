@@ -35,6 +35,7 @@ class SetupInputs:
     draft_vocab: Any = None
     eng: Any = None
     engine_ver: Any = None
+    engine_flavor: Any = None
     esp: Any = None
     fam: Any = None
     family: Any = None
@@ -120,6 +121,7 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     draft_vocab = inp.draft_vocab
     eng = inp.eng
     engine_ver = inp.engine_ver
+    engine_flavor = str(inp.engine_flavor or "")   # the engine's own variant ("q4u32", a fork's build); empty for an upstream engine
     esp = inp.esp
     fam = inp.fam
     family = inp.family
@@ -221,8 +223,28 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             "--max-context", str(ctx)]
     if scaling is not None:     # the resolved config: explicit flags as given, or the automatic yarn+factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
-    if ctx > 8192 or (kv and kv != "fp16"):
-        args += ["--kv", kv]
+    # The KV format in the config. `kv` here is setup.py's computed default (inp.kv: the person's --kv, else the
+    # Track 6A VRAM/context rule); it is kept everywhere - except above 8K on gfx12 with a q4u32 engine, where the
+    # engine picks the measured q4u32 itself and the flag is left out (kv_default). A named format is kept as
+    # named (q4u32w names q4u32 + the window env below).
+    from strata_control.kv_default import kv_flag, kv_value, engine_picks_kv
+    _arch = str((gpu or {}).get("arch") or "")
+    if a.kv:
+        _kv = kv_flag(engine_flavor, ctx, a.kv, hip=bool(hip), arch=_arch)
+        kv = kv_value(engine_flavor, ctx, a.kv, hip=bool(hip), arch=_arch)   # the format the engine will run with: the estimates below need one
+    elif ctx > 8192 and engine_picks_kv(engine_flavor, hip=bool(hip), arch=_arch):
+        _kv = None
+        kv = "q4u32"
+    else:
+        _kv = kv if (ctx > 8192 or (kv and kv != "fp16")) else None
+    if _kv:
+        args += ["--kv", _kv]
+    # the exact-cell window's choices (setup's 4th = q4u32w, and the Lloyd arm q4lm8v): its 152 MiB ring is always
+    # resident, so the estimates below use the windowed variant's bytes per cell
+    window = a.kv in ("q4u32w", "q4lm8v")
+    window_kv = "q4lm8v" if a.kv == "q4lm8v" else "q4u32"   # the format the window runs on (the messages name it)
+    if window and kv == "q4u32":
+        kv = "q4u32w"
     if resident and a.low_ram != "resident" and engine_ver < RESIDENT_ENGINE:
         resident = False                               # an engine from before --resident-experts would refuse it
         ok(f"low-RAM mode: engine {meta.get('version')} has no resident variant yet; the experts are read through "
@@ -302,6 +324,13 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
     # --kv-streaming on|off overrides the RAM test (the owner's rule); WSL stays off - it cannot stream.
     stream_need = kv_streaming_need_gb(model, ctx, kv)
     stream_fits = ram >= stream_need
+    # The exact-cell window (setup's 4th choice: --kv q4u32 with the env; also --kv q4lm8v) and KV streaming do not
+    # combine: the window's recent cells live in an always-resident side pool, which a streamed KV does not have, and
+    # the engine refuses the pair loudly (so a hand-edited config holding both does not start). The window is a memory
+    # plan of its own, so it wins when it is chosen: no --kv-resident beside it, the window's KV stays in VRAM (the
+    # measured 5.29 bit at 128K).
+    if window:
+        stream_fits = False
     if is_wsl() and ctx >= 65536:
         ok("WSL: KV streaming off (the driver pins only about 1 GB of RAM); the KV cache stays in VRAM")
         if a.kv_streaming == "on":
@@ -309,6 +338,17 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
                  "only about 1 GB there): off")
     elif ctx >= 65536 and a.kv_streaming == "off":
         ok("KV streaming off, as you chose (--kv-streaming off): the KV cache stays in VRAM")
+    elif ctx >= 65536 and window:   # before the streaming branches: streaming never pairs with the window
+        if a.kv_streaming == "on":
+            warn("--kv-streaming on: kept as you chose, but it is ignored beside the exact-cell window "
+                 f"(--kv {window_kv}): streamed cells have no resident side pool for the window's exact cells, and the "
+                 "engine refuses the pair. The window stays and streams nothing; to stream, drop the window "
+                 "(--kv int8/q4_0/k8v4)")
+        else:
+            ok(f"KV streaming off: the exact-cell window (--kv {window_kv}) and streaming do not combine (the window's "
+               "cells must stay resident, the engine refuses the pair), so the window's KV stays in VRAM "
+               f"(~{kv_ram_gb:.1f} GB at {ctx // 1024}K, the measured 5.29 bit). To stream instead, drop the window "
+               "(--kv int8/q4_0/k8v4)")
     elif ctx >= 65536 and (stream_fits or a.kv_streaming == "on"):
         args += ["--kv-resident", "32768"]
         ok(f"KV streaming on: the context's KV cache lives in RAM ({kv_ram_gb:.1f} GB), more experts fit in VRAM")
@@ -473,6 +513,9 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             ok(f"rocBLAS tuning tables for {gpu['arch']}: {', '.join(rocblas_tables)} (the engine takes the one of its rocBLAS build)")
         if resident:   # ROCm: large page-locked host allocations can fail or be slow for the CPU; keep the copy pageable
             cfg.setdefault("env", {})["STRATA_RESIDENT_PIN"] = "0"
+    if window:                                         # the window's S/R travel in the engine env (server.py passes it)
+        cfg.setdefault("env", {}).update({"STRATA_KV_WINDOW": "1", "STRATA_KV_WINDOW_S": "256",
+                                          "STRATA_KV_WINDOW_R": "64"})
     if gpu["count"] > 1 or a.gpu is not None:
         cfg["gpu"] = gpu["index"]                      # the engine is told this card (issue #51)
         cfg["gpus_asked"] = True                       # chosen at setup: not asked again at start

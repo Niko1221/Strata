@@ -1,6 +1,8 @@
 # AGENTS.md
 
-Version 0.2.31, engine 0.1.74. The public model families are
+Version 0.2.31, engine 0.1.74. This tree's own engine builds as 0.1.80-q4u32: the Strata source version
+it was changed from, plus the suffix of what it adds - the measured `q4u32` KV default, so a fork build is never mistaken
+for an upstream one. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
 
@@ -16,10 +18,10 @@ Strata has three parts:
   `Strata-0.2.31-windows-x64-setup.exe`, `Strata-0.2.31-linux-x86_64.AppImage`, `Strata-0.2.31-macos-arm64.dmg`.
   The Windows and Linux installers carry no engine: the app downloads the engine for the graphics card on first
   start, or installs a file the user already has. The Mac dmg keeps its small Metal engine inside.
-- **The Terminal** (`strata.py`, `strata_cli/`, `strata_control/`): the `strata` command. It sets up a model, serves
+- **The Terminal** (`terminal/strata.py`, `terminal/strata_cli/`, `terminal/strata_control/`): the `strata` command. It sets up a model, serves
   it and watches it. Agents use this part.
-- **The engine and the server** (`src/`, `include/`, `metal/`, `sycl/` for the C++/CUDA/HIP/SYCL/Metal engine;
-  `serve/` for the Python server with an OpenAI- and Anthropic-compatible API and a web page). `setup.py`, started by
+- **The engine and the server** (`engine/src/`, `engine/include/`, `engine/metal/`, `engine/sycl/` for the C++/CUDA/HIP/SYCL/Metal engine;
+  `terminal/serve/` for the Python server with an OpenAI- and Anthropic-compatible API and a web page). `terminal/setup.py`, started by
   `START-HERE.bat` or `setup.sh`, is setup from a source checkout, for developers. The release paths are the
   installer and `strata launch`.
 
