@@ -84,7 +84,7 @@ void attention_prepare(sycl::queue* q, const float* qg, const float* kx,
             });
     });
     q->submit([&](sycl::handler& h) {
-        sycl::local_accessor<float,1> sh(sycl::range<1>(256),h);
+        sycl::local_accessor<float,1> sh(sycl::range<1>(264),h);
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>(1,T,HKV),sycl::range<3>(1,1,256)),
             [=](sycl::nd_item<3>) {
                 k_kv_q8(lshk,lshv,pos,HKV,ctx,256,RowSel{},lck,lcks,lcv,lcvs,
@@ -117,7 +117,7 @@ void attention_split(sycl::queue* q, const float* query, const sycl::half* keys,
     sycl::half* const lcks = cks; sycl::half* const lcvs = cvs;
     const int32_t* const lz = z;
     q->submit([&](sycl::handler& h) {
-        sycl::local_accessor<float,1> sh(sycl::range<1>(256),h);
+        sycl::local_accessor<float,1> sh(sycl::range<1>(264),h);
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>(1,ctx,HKV),sycl::range<3>(1,1,256)),
             [=](sycl::nd_item<3>) {
                 k_kv_q8(keys,values,lz,HKV,ctx,256,RowSel{},lck,lcks,lcv,lcvs,

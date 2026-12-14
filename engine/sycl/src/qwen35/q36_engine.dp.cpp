@@ -451,9 +451,9 @@ void k_kv_q8(const sycl::half* ksh, const sycl::half* vsh, const int32_t* pos0, 
         ksc = rs.ksc[rs.slot[t]];
         vsc = rs.vsc[rs.slot[t]];
     }
-    const int ng = HD / 64;
+    const int ng = HD / 32;
     const size_t s = same_src ? ((size_t) kh * ctx + cell) * HD : ((size_t) t * HKV + kh) * HD;
-    const size_t d = ((size_t) kh * ctx + cell) * HD;
+    const size_t d = ((size_t) kh * ctx + cell) * (HD / 2);
     const size_t si = ((size_t) kh * ctx + cell) * ng;
     for (int pass = 0; pass < 2; ++pass) {
         const sycl::half* src = pass ? vsh : ksh;
@@ -464,13 +464,20 @@ void k_kv_q8(const sycl::half* ksh, const sycl::half* vsh, const int32_t* pos0, 
         it.barrier(sycl::access::fence_space::local_space);
         if (j < ng) {
             float m = 0.f;
-            for (int q = 0; q < 64; ++q) m = sycl::fmax(m, sh[j * 64 + q]);
-            sh[j] = m > 0.f ? m / 127.f : 1.f;
+            for (int q = 0; q < 32; ++q) m = sycl::fmax(m, sh[j * 32 + q]);
+            const float scj = m > 0.f ? m / 7.f : 1.f;
+            sh[256 + j] = scj;
+            sc[si + j] = sycl::half(scj);
         }
         it.barrier(sycl::access::fence_space::local_space);
-        const float sca = sh[j / 64];
-        dst[d + j] = (int8_t) sycl::max(-127.f, sycl::min(127.f, sycl::round(x / sca)));
-        if (j < ng) sc[si + j] = sycl::half(sh[j]);
+        const float sca = sh[256 + j / 32];
+        float qv = sycl::max(-7.f, sycl::min(7.f, sycl::round(x / sca)));
+        sh[j] = qv;
+        it.barrier(sycl::access::fence_space::local_space);
+        if (j < HD / 2) {
+            const int lo = (int) sh[2 * j], hi = (int) sh[2 * j + 1];
+            dst[d + j] = (int8_t) ((lo & 15) | ((hi & 15) << 4));
+        }
         it.barrier(sycl::access::fence_space::local_space);
     }
 }
@@ -508,10 +515,14 @@ void k_attn_part(const float* q, const int8_t* kq, const sycl::half* ksc, const 
     float s = -INFINITY;
     if (p < npos) {
         const size_t krow = (size_t) kvh * ctx + p;
-        const int8_t* kp = kq + krow * HD;
-        const sycl::half* sp = ksc + krow * (HD / 64);
+        const int8_t* kp = kq + krow * (HD / 2);
+        const sycl::half* sp = ksc + krow * (HD / 32);
         float a = 0.f;
-        for (int i = 0; i < HD; ++i) a += qs[i] * ((float) kp[i] * (float) sp[i / 64]);
+        for (int i = 0; i < HD; ++i) {
+            int nib = (kp[i >> 1] >> (4 * (i & 1))) & 15;
+            if (nib >= 8) nib -= 16;
+            a += qs[i] * ((float) nib * (float) sp[i >> 5]);
+        }
         s = a * scale;
     }
     const float m = block_max(s, sh);
@@ -520,10 +531,13 @@ void k_attn_part(const float* q, const int8_t* kq, const sycl::half* ksc, const 
     const float l = block_sum(e, sh);
     const int n = sycl::min(kChunkCells, npos - p0);
     float acc = 0.f;
-    const int8_t* vp = vq + ((size_t) kvh * ctx + p0) * HD + j;
-    const sycl::half* vsp = vsc + ((size_t) kvh * ctx + p0) * (HD / 64) + j / 64;
-    for (int k = 0; k < n; ++k)
-        acc += sc[k] * ((float) vp[(size_t) k * HD] * (float) vsp[(size_t) k * (HD / 64)]);
+    const int8_t* vp = vq + ((size_t) kvh * ctx + p0) * (HD / 2) + (j >> 1);
+    const sycl::half* vsp = vsc + ((size_t) kvh * ctx + p0) * (HD / 32) + (j >> 5);
+    for (int k = 0; k < n; ++k) {
+        int nib = (vp[(size_t) k * (HD / 2)] >> (4 * (j & 1))) & 15;
+        if (nib >= 8) nib -= 16;
+        acc += sc[k] * ((float) nib * (float) vsp[(size_t) k * (HD / 32)]);
+    }
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
     if (j == 0) {
@@ -558,8 +572,12 @@ void k_attn_part_gqa(const float* q, const int8_t* kq, const sycl::half* ksc, co
             const int p = p0 + t0 + k;
             const bool ok = k < tn;
             const size_t krow = (size_t) kvh * ctx + p;
-            ks[i] = ok ? (float) kq[krow * HD + d] * (float) ksc[krow * (HD / 64) + d / 64] : 0.f;
-            vs[i] = ok ? (float) vq[krow * HD + d] * (float) vsc[krow * (HD / 64) + d / 64] : 0.f;
+            int kb = (kq[krow * (HD / 2) + (d >> 1)] >> (4 * (d & 1))) & 15;
+            int vb = (vq[krow * (HD / 2) + (d >> 1)] >> (4 * (d & 1))) & 15;
+            if (kb >= 8) kb -= 16;
+            if (vb >= 8) vb -= 16;
+            ks[i] = ok ? (float) kb * (float) ksc[krow * (HD / 32) + (d >> 5)] : 0.f;
+            vs[i] = ok ? (float) vb * (float) vsc[krow * (HD / 32) + (d >> 5)] : 0.f;
         }
         item_ct1.barrier();
         for (int k = 0; k < tn; ++k) {
@@ -698,8 +716,12 @@ void k_kv_f16(const int8_t *kq, const sycl::half *ksc, const int8_t *vq, const s
     const int64_t per = (int64_t) P * HD;
     const int64_t kvh = i / per, rest = i % per;
     const size_t src = (size_t) kvh * ctx * HD + rest;
-    k16[i] = sycl::half((float) kq[src] * (float) ksc[src >> 6]);
-    v16[i] = sycl::half((float) vq[src] * (float) vsc[src >> 6]);
+    int kb = (kq[src >> 1] >> (4 * (src & 1))) & 15;
+    int vb = (vq[src >> 1] >> (4 * (src & 1))) & 15;
+    if (kb >= 8) kb -= 16;
+    if (vb >= 8) vb -= 16;
+    k16[i] = sycl::half((float) kb * (float) ksc[src >> 5]);
+    v16[i] = sycl::half((float) vb * (float) vsc[src >> 5]);
 }
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
@@ -1895,10 +1917,10 @@ struct Engine {
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
-                ss.kq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * g.head_dim));
-                ss.vq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * g.head_dim));
-                ss.ksc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 64)));
-                ss.vsc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 64)));
+                ss.kq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * (g.head_dim / 2)));
+                ss.vq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * (g.head_dim / 2)));
+                ss.ksc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 32)));
+                ss.vsc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 32)));
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
@@ -1911,10 +1933,10 @@ struct Engine {
         if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
-            ss.kq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * g.head_dim));
-            ss.vq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * g.head_dim));
-            ss.ksc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 64)));
-            ss.vsc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 64)));
+            ss.kq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * (g.head_dim / 2)));
+            ss.vq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * (g.head_dim / 2)));
+            ss.ksc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 32)));
+            ss.vsc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 32)));
         }
         ss.hlast = dalloc((size_t) g.n_embd);
     }
@@ -2098,7 +2120,7 @@ struct Engine {
             // the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t kv_row = (size_t) g.n_head_kv * g.head_dim + (size_t) g.n_head_kv * (g.head_dim / 64) * 2;
+            const size_t kv_row = (size_t) g.n_head_kv * (g.head_dim / 2) + (size_t) g.n_head_kv * (g.head_dim / 32) * 2;
             const size_t per = kv_row * (size_t) ctx * n_attn +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
@@ -3615,7 +3637,7 @@ work-group size if needed.
             });
             {   // the half scratch -> the sessions' S8 cache (cells *pos0 + t, or a batch's own cells)
                 ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
-                    sycl::local_accessor<float, 1> sh_q8(sycl::range<1>(256), cgh);
+                    sycl::local_accessor<float, 1> sh_q8(sycl::range<1>(264), cgh);   // 256 values + 8 group scales
                     auto ksh_ct0 = kscrat;
                     auto vsh_ct1 = vscrat;
                     auto kq_ct2 = kq8[li];
@@ -5889,8 +5911,8 @@ work-group size if needed.
         const Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t row = (size_t) ctx * g.head_dim;
-        const size_t srow = (size_t) ctx * (g.head_dim / 64) * 2;
+        const size_t row = (size_t) ctx * (g.head_dim / 2);
+        const size_t srow = (size_t) ctx * (g.head_dim / 32) * 2;
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 /*
@@ -5921,10 +5943,10 @@ work-group size if needed.
                 behavior.
                 */
                 CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
-                    b.kq8[l], row, a.kq8[l], row, (size_t)a.pos * g.head_dim,
+                    b.kq8[l], row, a.kq8[l], row, (size_t)a.pos * (g.head_dim / 2),
                     (size_t)g.n_head_kv, dpct::device_to_device, *(st))));
                 CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
-                    b.ksc8[l], srow, a.ksc8[l], srow, (size_t)a.pos * (g.head_dim / 64) * 2,
+                    b.ksc8[l], srow, a.ksc8[l], srow, (size_t)a.pos * (g.head_dim / 32) * 2,
                     (size_t)g.n_head_kv, dpct::device_to_device, *(st))));
                 /*
                 DPCT1124:129: cudaMemcpy2DAsync is migrated to asynchronous
@@ -5934,10 +5956,10 @@ work-group size if needed.
                 behavior.
                 */
                 CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
-                    b.vq8[l], row, a.vq8[l], row, (size_t)a.pos * g.head_dim,
+                    b.vq8[l], row, a.vq8[l], row, (size_t)a.pos * (g.head_dim / 2),
                     (size_t)g.n_head_kv, dpct::device_to_device, *(st))));
                 CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
-                    b.vsc8[l], srow, a.vsc8[l], srow, (size_t)a.pos * (g.head_dim / 64) * 2,
+                    b.vsc8[l], srow, a.vsc8[l], srow, (size_t)a.pos * (g.head_dim / 32) * 2,
                     (size_t)g.n_head_kv, dpct::device_to_device, *(st))));
             }
         }
