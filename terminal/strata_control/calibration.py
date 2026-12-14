@@ -124,6 +124,41 @@ def _resolved(raw: str, cfg: dict, path: Path) -> Path:
     return (Path(cwd) if isinstance(cwd, str) and cwd else path.parent) / value
 
 
+OLDER_ENGINE_WORDS = "the tuning saved for this PC was measured on {old}; this engine is {new}"
+
+
+def engine_key(cfg: dict, exe: str | os.PathLike | None = None) -> dict | None:
+    """{"version", "tuning_epoch"} of the engine a run config starts, from its manifest (strata_control/tune_machine.engine_identity); None when it cannot be read.
+    A saved calibration carries it, so a measurement made on one engine is not applied to another (see stale_words)."""
+    try:
+        from strata_control import engine_component, tune_machine
+        path = exe
+        if path is None:
+            raw = cfg.get("exe")
+            path = engine_component.expand(raw, cfg, full=False) if engine_component.is_reference(raw) else raw
+        if not path:
+            return None
+        ident = tune_machine.engine_identity(path)
+        if not ident.get("version"):
+            return None
+        return {"version": str(ident["version"]), "tuning_epoch": int(ident.get("tuning_epoch") or 0)}
+    except Exception:                                  # noqa: BLE001 - an unreadable engine is "unknown", never a failure of setup
+        return None
+
+
+def stale_words(entry: dict | None, current: dict | None) -> str | None:
+    """Why a saved calibration `entry` must not be applied on its own to an engine `current` (engine_key), or None when it may be.
+    An entry that names no engine was measured on an unknown (older) one; with an engine that cannot be read nothing is judged."""
+    if not entry or not current:
+        return None
+    mine = entry.get("engine") if isinstance(entry.get("engine"), dict) else None
+    if mine is None:
+        return OLDER_ENGINE_WORDS.format(old="an earlier engine", new=f"{current['version']}")
+    if str(mine.get("version")) != str(current["version"]) or int(mine.get("tuning_epoch") or 0) != int(current.get("tuning_epoch") or 0):
+        return OLDER_ENGINE_WORDS.format(old=f"engine {mine.get('version')}", new=f"{current['version']}")
+    return None
+
+
 def _runtime_cfg(cfg: dict, profile: dict | None) -> dict:
     """Apply the saved engine concurrency settings without changing setup's config."""
     effective = copy.deepcopy(cfg)
@@ -426,7 +461,7 @@ def _replace_bytes(path: Path, payload: bytes) -> None:
             os.unlink(temp)
 
 
-def _settings_candidate(hardware_key: str, result: dict) -> tuple[Path, bytes | None, bytes]:
+def _settings_candidate(hardware_key: str, result: dict, engine: dict | None = None) -> tuple[Path, bytes | None, bytes]:
     """Prepare setup's remembered calibration without accepting a corrupt store."""
     target = _full_folder("setup").settings_path()
     try:
@@ -447,7 +482,7 @@ def _settings_candidate(hardware_key: str, result: dict) -> tuple[Path, bytes | 
     if not isinstance(cal, dict):
         raise ProfileError("setup calibration store is invalid; config unchanged", 5)
     cal[hardware_key] = {"settings": result["settings"], "tok_s": result["measurements"].get("tok_s"),
-                         "date": time.strftime("%Y-%m-%d")}
+                         "date": time.strftime("%Y-%m-%d"), **({"engine": engine} if engine else {})}
     try:
         proposed = (json.dumps(settings, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
     except (TypeError, ValueError):
@@ -550,7 +585,7 @@ def _apply_locked(ref: str, path: Path, profile: dict | None, revision: str | No
     report = load_report(report_path)
     if expected_report_sha256 is not None and report["body_sha256"] != expected_report_sha256:
         raise ProfileError("calibration report changed after review; review again", 6)
-    settings_path, previous_settings, new_settings = _settings_candidate(report["identity"]["hardware_key"], report)
+    settings_path, previous_settings, new_settings = _settings_candidate(report["identity"]["hardware_key"], report, engine_key(cfg))
     source = path.read_bytes()
     if hashlib.sha256(source).hexdigest() != report["identity"]["source_sha256"]:
         raise ProfileError("run config changed before calibration apply", 6)

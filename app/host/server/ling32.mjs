@@ -89,3 +89,21 @@ export const ling32EffortWord = level => {
   const key = String(level ?? 'off').toLowerCase();
   return key === 'off' || key === 'none' || key === 'undefined' || key === '' ? 'none' : 'high';
 };
+
+/** Computer use for Ling-3.2-Air (0.2.28): the engine has budgets, not reserves (`--vram-budget-gib N`: use at most N GiB of the card, default what is free; `--ram-budget-gib N`: pin at most N GiB of RAM).
+ *  "Leave room for my work" turns the reserve into budgets: the card's memory less LING32_VRAM_RESERVE_WORK_GIB and 80 % of the RAM; "Full performance" passes nothing (today's defaults). A budget already in the
+ *  args (the person's own, from the Terminal or the run config) stays. CUDA and HIP only (a Mac's engine has no tiers and no budgets). */
+export const LING32_VRAM_RESERVE_WORK_GIB = 2;
+export const LING32_RAM_BUDGET_WORK_FRACTION = 0.8;
+export const LING32_BUDGET_FLAGS = Object.freeze({ vram: '--vram-budget-gib', ram: '--ram-budget-gib' });
+export function ling32ReserveArgs(config, profile, hardware) {
+  const list = (Array.isArray(config?.args) ? config.args : []).map(String);
+  if (String(profile ?? '').toLowerCase() !== 'work' || String(config?.backend ?? '').toLowerCase() === 'metal') return list;
+  const cards = (hardware?.gpus ?? []).map(g => Number(g.vram_gb)).filter(n => Number.isFinite(n) && n > 0), ram = Number(hardware?.ram_gb);
+  const out = list.slice();
+  const vram = cards.length ? Math.max(...cards) - LING32_VRAM_RESERVE_WORK_GIB : 0;
+  if (vram >= 4 && !out.includes(LING32_BUDGET_FLAGS.vram)) out.push(LING32_BUDGET_FLAGS.vram, String(Math.floor(vram * 10) / 10));
+  const ramBudget = Number.isFinite(ram) && ram > 0 ? ram * LING32_RAM_BUDGET_WORK_FRACTION : 0;
+  if (ramBudget >= 8 && !out.includes(LING32_BUDGET_FLAGS.ram)) out.push(LING32_BUDGET_FLAGS.ram, String(Math.floor(ramBudget * 10) / 10));
+  return out;
+}

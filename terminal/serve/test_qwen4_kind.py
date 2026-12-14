@@ -213,6 +213,56 @@ class Effort(unittest.TestCase):
         self.assertEqual(K.effort_default({"thinking": "off"}), "none")
         self.assertIsNone(K.effort_default({}))
 
+    def test_thinking_off_beats_a_leftover_effort(self):
+        # the 0.2.28 check "run D": effort "high" (the install's) + thinking "off" (the person's edit) thought on every request that named nothing.
+        # The person's edit is told from the install's own pair by `ui_thinking_written` (what setup wrote): it was "on" and the switch is off now.
+        W = F.THINKING_WRITTEN_KEY
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", W: "on"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "off", W: "on"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "low", "thinking": False, W: "on"}), "none")      # a JSON false is off too
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "false", W: "on"}), "none")
+        self.assertEqual(K.effort_default({"thinking": "off"}), "none")                    # no effort beside it: the switch alone says off
+        # ... but only Off is stronger: `thinking: on` (the install's word beside any level) never overrides an effort
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "off", "thinking": "on"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "on"}), "xhigh")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": True}), "high")
+        self.assertIsNone(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", "reasoning_effort": "low"}))      # reasoning_effort still wins over both
+
+    def test_an_app_that_saves_effort_alone_cannot_leave_thinking_stuck_off(self):
+        # 0.2.28's app host saves `effort` only.  A config whose `thinking: "off"` is the one setup wrote (or an older install's, with no `ui_thinking_written`) must follow the effort chosen later.
+        W = F.THINKING_WRITTEN_KEY
+        off_install = F.effort_keys("off")                                                    # `strata install --effort off`, or an install of 0.2.26 / 0.2.27 (the default was Off then)
+        self.assertEqual(off_install, {"effort": "off", "thinking": "off", W: "off"})
+        self.assertEqual(K.effort_default(off_install), "none")
+        for picked in ("low", "high", "xhigh"):
+            self.assertEqual(K.effort_default({**off_install, "effort": picked}), picked, picked)    # the app's menu saves the new level only
+        legacy = {"effort": "off", "thinking": "off"}                                         # no ui_thinking_written: an install older than the marker
+        for picked in ("low", "high", "xhigh"):
+            self.assertEqual(K.effort_default({**legacy, "effort": picked}), picked, picked)
+        on_install = F.effort_keys("high")                                                    # an app-only user: Off, then High again
+        self.assertEqual(K.effort_default({**on_install, "effort": "off"}), "none")
+        self.assertEqual(K.effort_default({**on_install, "effort": "high"}), "high")
+        self.assertEqual(K.effort_default({**on_install, "thinking": "off"}), "none")          # ... and the person's own `thinking: off` after setup still wins
+
+    def test_the_source_of_the_level_is_named(self):
+        W = F.THINKING_WRITTEN_KEY
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", W: "on"}), 'thinking "off" in the config, which wins over effort "high"')
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", W: "off"}), 'effort "high" in the config')
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "off", "thinking": "off"}), 'effort "off" in the config')
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "on"}), 'effort "xhigh" in the config')
+        self.assertEqual(K.effort_source({"thinking": "off"}), 'thinking "off" in the config')
+        self.assertEqual(K.effort_source({"thinking": "on"}), 'thinking "on" in the config')
+        self.assertEqual(K.effort_source({"reasoning_effort": "none", F.EFFORT_CONFIG_KEY: "high"}), "reasoning_effort in the config")
+        self.assertIsNone(K.effort_source({}))
+
+    def test_the_start_line_names_the_level_and_where_it_came_from(self):
+        from serve.server import thinking_level_line
+        cfg = {F.EFFORT_CONFIG_KEY: "high", "thinking": "off", F.THINKING_WRITTEN_KEY: "on"}
+        line = thinking_level_line(K.effort_default(cfg), False, K.effort_source(cfg))
+        self.assertIn("thinking level: none", line)
+        self.assertIn('thinking "off" in the config, which wins over effort "high"', line)
+        self.assertIn("reasoning_effort in the config", thinking_level_line("none", False))        # no source given: the old wording
+
     def test_the_configs_own_reasoning_effort_wins(self):
         self.assertIsNone(K.effort_default({"reasoning_effort": "low", F.EFFORT_CONFIG_KEY: "high"}))
 
@@ -276,7 +326,7 @@ class StrataFlagsComing(unittest.TestCase):
     """A .strata build while the engine takes no --mtp, --vision or --loop: serve never passes them (the engine exits 2 on an unknown flag), with one line each."""
 
     def test_the_sidecar_key_and_the_vision_flag_are_ignored(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False}):      # (an engine package from before the draft layer: the older behaviour)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": False}):      # (an engine package from before the draft layer and the picture reader: the older behaviour)
             mtp = Path(d) / F.MTP_FILE
             mtp.write_bytes(b"m")
             cfg = dict(CFG, **{F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"})
@@ -324,6 +374,11 @@ class StrataServe(unittest.TestCase):
     CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact",
            "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768"]}
 
+    def setUp(self):
+        patcher = mock.patch.object(F, "wddm_card", return_value=False)      # the argument lists below are the engine's default start: whatever card this computer has (WddmReserve has its own tests)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_program_and_the_build(self):
         self.assertTrue(K.is_strata_q4_exe("C:/engine/shapes/q4_lite/strata-q4-lite.exe"))
         self.assertTrue(K.is_strata_q4_exe("/opt/strata-q4-lite"))
@@ -334,7 +389,7 @@ class StrataServe(unittest.TestCase):
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
 
     def test_only_the_flags_the_engine_takes_go_to_it(self):
-        cfg = {**self.CFG, "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
+        cfg = {**self.CFG, F.LOOP_CONFIG_KEY: "C:/m/L", "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
         with mock.patch("builtins.print") as pr:
             args = server.engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=True)
         self.assertEqual(args, ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768", "--mtp", "C:/m/M.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2",
@@ -407,7 +462,7 @@ class StrataServe(unittest.TestCase):
         self.assertEqual(server.StrataEngine.sampling_keys({"temperature": 0, "top_p": 1.0, "repetition_penalty": 1.0, "presence_penalty": 0.0}, q4s=True), "")
         keys = server.StrataEngine.sampling_keys({"repetition_penalty": 1.1, "frequency_penalty": 0.2, "penalty_last_n": 128}, q4s=True)
         self.assertEqual(keys, " penalty_repeat=1.1 penalty_freq=0.2 penalty_last_n=128")
-        noisy = {"temperature": 1.0, "logprobs": 3, "logit_bias": {"1": 2}, "strata_hy4_images": ["/x.png"], "strata_checkpoint": False, "strata_prefix": {"tokens": 4},
+        noisy = {"temperature": 1.0, "logprobs": 3, "logit_bias": {"1": 2}, "strata_checkpoint": False, "strata_prefix": {"tokens": 4},
                  "experimental_speed_projection": True, "strata_img_keys": ["ab"]}
         keys = server.StrataEngine.sampling_keys(noisy, q4s=True)
         for banned in ("hold", "logprobs", "image", "loop", "pin=", "ckpt", "img_keys", "cvec", "bias"):
@@ -428,6 +483,71 @@ class StrataServe(unittest.TestCase):
         K.refuse(eng, {"min_p": 0.1, "presence_penalty": 1.5})                     # these pass
         other = mock.Mock(q4s_engine=False)
         K.refuse(other, {"logprobs": True, "top_logprobs": 2})                       # not this engine: the others' own rules apply
+
+
+class WddmReserve(unittest.TestCase):
+    """ELASTIC's RTX 5070 run: the engine's default reserve of 640 MB lets the display driver page when another app takes about 1.4 GB (prompt reading 3.5 s -> 29-44 s).  On a Windows display card
+    (WDDM) the .strata builds start with `--vram-reserve 1536` (MB, the engine's existing flag); Linux, a Mac and a TCC / headless card keep the engine's default."""
+
+    CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "backend": "cuda",
+           "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768"]}
+
+    def start(self, cfg=None, *, windows, models):
+        real = F.wddm_card                                                    # the real rule, with this computer's OS and cards stood in
+        with mock.patch.object(F, "wddm_card", side_effect=lambda device=None, **kw: real(device, windows=windows, models=models)):
+            return K.strata_engine_args(cfg or self.CFG, None, announce=False)
+
+    def test_windows_display_card_gets_1536(self):
+        args = self.start(windows=True, models=["WDDM"])
+        self.assertEqual(args[-2:], ["--vram-reserve", "1536"])
+        self.assertEqual(args.count("--vram-reserve"), 1)
+
+    def test_linux_gets_the_engines_default(self):
+        args = self.start(windows=False, models=["N/A"])
+        self.assertNotIn("--vram-reserve", args)
+        self.assertNotIn("--vram-reserve", self.start(windows=False, models=["WDDM"]))      # (a WDDM answer cannot come from Linux, and would still not be used)
+
+    def test_a_tcc_or_headless_card_keeps_the_default(self):
+        for kind in ("TCC", "MCDM", "[N/A]", ""):
+            self.assertNotIn("--vram-reserve", self.start(windows=True, models=[kind]), kind)
+        self.assertNotIn("--vram-reserve", self.start(windows=True, models=[]))             # nvidia-smi cannot say: the default
+
+    def test_a_mac_and_amd_keep_the_default(self):
+        self.assertEqual(F.vram_reserve_args("metal", None, windows=True, models=["WDDM"]), [])
+        self.assertEqual(F.vram_reserve_args("hip", None, windows=True, models=["WDDM"]), [])
+        self.assertEqual(F.vram_reserve_args("cuda", None, windows=True, models=["WDDM"]), ["--vram-reserve", "1536"])
+        self.assertEqual(F.vram_reserve_args("cuda", None, windows=False, models=["WDDM"]), [])
+
+    def test_the_card_the_start_uses_decides(self):
+        self.assertEqual(F.vram_reserve_args("cuda", 1, windows=True, models=["TCC", "WDDM"]), ["--vram-reserve", "1536"])
+        self.assertEqual(F.vram_reserve_args("cuda", 0, windows=True, models=["TCC", "WDDM"]), [])
+        cfg = {**self.CFG, "args": [*self.CFG["args"], "--device", "0"]}
+        self.assertNotIn("--vram-reserve", self.start(cfg, windows=True, models=["TCC", "WDDM"]))
+
+    def test_the_persons_own_reserve_stays(self):
+        cfg = {**self.CFG, "args": [*self.CFG["args"], "--vram-reserve", "2048"]}
+        args = self.start(cfg, windows=True, models=["WDDM"])
+        self.assertEqual(args.count("--vram-reserve"), 1)
+        self.assertEqual(args[args.index("--vram-reserve") + 1], "2048")
+
+    def test_the_engine_takes_the_flag(self):
+        self.assertIn("--vram-reserve", F.STRATA_SERVE_FLAGS)                                 # (the existing flag, MB; not the -mib alias)
+        self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
+
+
+_PATCHES = []
+
+
+def setUpModule():
+    # the fixtures name files that are not on this disk (C:/m/...): the optional parts and the prepared files count as whole here; test_qwen4_missing_files.py covers the missing case
+    for p in (mock.patch.object(F, "mtp_files_missing", return_value=None), mock.patch.object(K, "mmproj_gone", return_value=False), mock.patch.object(F, "required_files_missing", return_value=[])):
+        p.start()
+        _PATCHES.append(p)
+
+
+def tearDownModule():
+    for p in _PATCHES:
+        p.stop()
 
 
 if __name__ == "__main__":

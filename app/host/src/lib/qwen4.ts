@@ -8,14 +8,17 @@ export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 export const QWEN4_LOOP_READY: Readonly<Record<string, boolean>> = Object.freeze({ 'strata/cuda': true, 'strata/hip': true, 'strata/metal': true, 'gguf/cuda': true, 'gguf/hip': false, 'gguf/metal': true });
 /** Does the engine support Loop for this build on this backend (no backend means cuda; an unknown build or backend is false)? */
 export const qwen4LoopReady = (build?: string | null, backend?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_LOOP_READY): boolean => {
-  const b = String(build ?? '').toLowerCase();
-  return (['compact', 'balanced', 'ultra'].includes(b) || isQwen4GgufBuild(b)) && table[`${isQwen4GgufBuild(b) ? 'gguf' : 'strata'}/${String(backend || 'cuda').toLowerCase()}`] === true;
+  const b = String(build ?? '').toLowerCase(), be = String(backend || 'cuda').toLowerCase();
+  if (['compact', 'balanced', 'ultra'].includes(b) && be === 'sycl') return QWEN4_STRATA_SYCL_READY.loop === true;
+  return (['compact', 'balanced', 'ultra'].includes(b) || isQwen4GgufBuild(b)) && table[`${isQwen4GgufBuild(b) ? 'gguf' : 'strata'}/${be}`] === true;
 };
 /** What the standalone strata-q4-lite engine (the .strata builds) takes today (qwen4_family.py STRATA_BUILD_FLAG_READY; server/qwen4.mjs mirrors it too; the host test pins the three together): false = "coming with the engine". The GGUF build has them all. */
-export const QWEN4_STRATA_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: false, loop: true });
+export const QWEN4_STRATA_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: false, loop: true, parallel: false });
 /** What a .strata tier takes on a Mac (Metal): converted at install and run on `strata`, so the draft layer and pictures work; Loop is coming (qwen4_family.py STRATA_METAL_READY; server/qwen4.mjs mirrors it too; the host test pins the three). */
 export const QWEN4_STRATA_METAL_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: true, loop: true });
-const qwen4StrataTable = (backend: string | null | undefined, table: Readonly<Record<string, boolean>>, metalTable: Readonly<Record<string, boolean>>) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : table;
+/** A .strata tier on Intel Arc: Drafting, Loop and pictures ON for the serving SYCL strata-q4-lite port (qwen4_family.py STRATA_SYCL_READY; server/qwen4.mjs mirrors it too; the host test pins the three). */
+export const QWEN4_STRATA_SYCL_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: true, loop: true });
+const qwen4StrataTable = (backend: string | null | undefined, table: Readonly<Record<string, boolean>>, metalTable: Readonly<Record<string, boolean>>) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : String(backend ?? '').toLowerCase() === 'sycl' ? QWEN4_STRATA_SYCL_READY : table;
 export const qwen4MtpReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY, backend?: string | null, metalTable: Readonly<Record<string, boolean>> = QWEN4_STRATA_METAL_READY): boolean => { const b = String(build ?? '').toLowerCase(); return isQwen4GgufBuild(b) ? true : ['compact', 'balanced', 'ultra'].includes(b) && qwen4StrataTable(backend, table, metalTable).mtp === true; };
 export const qwen4VisionReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY, backend?: string | null, metalTable: Readonly<Record<string, boolean>> = QWEN4_STRATA_METAL_READY): boolean => { const b = String(build ?? '').toLowerCase(); return isQwen4GgufBuild(b) ? true : ['compact', 'balanced', 'ultra'].includes(b) && qwen4StrataTable(backend, table, metalTable).vision === true; };
 /** The K/V cache format (qwen4_family.py KV_CHOICES / KV_DEFAULT / KV_READY / KV_BACKENDS; server/qwen4.mjs mirrors it too; the host test parses the Python and pins the three together): the GGUF build (UD-Q4_K_XL) takes
@@ -40,15 +43,15 @@ export const QWEN4_KV_LABELS: Readonly<Record<string, string>> = Object.freeze({
 export const QWEN4_KV_HINTS: Readonly<Record<string, string>> = Object.freeze({ int8: 'int8: same quality as fp16, faster prompt reading.', k8v4: 'k8v4 and q4_0: less memory for long context.', q4_0: 'k8v4 and q4_0: less memory for long context.', fp16: 'fp16: the reference, most memory.', fp8: 'fp8: like int8, slightly less exact; NVIDIA first.' });
 /** The model's own context menu (qwen4_fit.py CONTEXTS: 8K to 1M, the model is natively 1,048,576 tokens; the host test pins this to the Python list): the app's table offers it for every Qwen4 build, the global list stops at 512K. */
 export const QWEN4_CONTEXTS: readonly number[] = Object.freeze([8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
-/** One maximum per source (qwen4_fit.py CONTEXTS_STRATA, contexts_for): the .strata builds go up to 512K, the three UD GGUF builds up to 1M. The host test pins both lists to Python. */
-export const QWEN4_CONTEXTS_STRATA: readonly number[] = Object.freeze(QWEN4_CONTEXTS.filter(c => c <= 524288));
+/** One maximum per source (qwen4_fit.py CONTEXTS_STRATA, contexts_for): both sources go up to 1M since 0.2.27 (in 0.2.26 the .strata builds stopped at 512K). The host test pins both lists to Python. */
+export const QWEN4_CONTEXTS_STRATA: readonly number[] = Object.freeze(QWEN4_CONTEXTS.slice(0, -1));   // the released .strata engines take up to 512K; the Control's list (q4.contexts) follows the installed engine
 export const qwen4Contexts = (build?: string | null): number[] => [...(isQwen4GgufBuild(build) ? QWEN4_CONTEXTS : QWEN4_CONTEXTS_STRATA)];
 export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
 export type Qwen4Build = typeof QWEN4_BUILDS[number];
 /** Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD): listed after the three, never recommended, no PLE choice of their own; the same flow for every quant. */
-export const QWEN4_GGUF_BUILDS = ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS'] as const;
+export const QWEN4_GGUF_BUILDS = ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S'] as const;
 export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
-export const QWEN4_GGUF_TITLES: Readonly<Record<string, string>> = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)' });
+export const QWEN4_GGUF_TITLES: Readonly<Record<string, string>> = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'UD-Q4_K_M': 'UD-Q4_K_M (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS-abliterated': 'GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)', 'GSQ-RCO-IQ2_S-abliterated': 'GSQ-RCO-IQ2_S uncensored (SC117 GGUF)', 'UkisAI-GSQ-RCO-IQ2_S': 'UkisAI-GSQ-RCO-IQ2_S (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-Q2_K_XL': 'UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_XXS': 'UkisAI-GSQ-RCO-IQ3_XXS (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_S': 'UkisAI-GSQ-RCO-IQ3_S (Swift, UkisAI GGUF)' });
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
 export const qwen4GgufBuildOf = (model?: string | null): string | null => { const w = String(model ?? '').toLowerCase().replace(/^qwen4-35b-a3b-/, ''); return QWEN4_GGUF_BUILDS.find(b => b.toLowerCase() === w) ?? null; };
@@ -86,3 +89,34 @@ export function nativeFieldShown(id: string, who: { isLing: boolean; isQwen4: bo
 }
 /** Is this model (arch or id) Qwen4-35B-A3B. */
 export const isQwen4Model = (arch?: string | null, model?: string | null) => arch === 'qwen4exp_q4_lite' || /^qwen4-35b-a3b/i.test(String(model ?? ''));
+/** Parallel requests on the .strata builds (strata-q4-lite --parallel N; mirrors qwen4_family.PARALLEL_* and server/qwen4.mjs; the engine takes it since 0.2.27; the default is the catalog row's parallel_default, Q4-CORE's measured rule). Loop on = one request at a time. */
+export const QWEN4_PARALLEL_CHOICES: readonly number[] = Object.freeze([1, 2, 4, 8, 16, 32, 64]);
+export const QWEN4_PARALLEL_MAX = 64;
+export const qwen4ParallelOffered = (build?: string | null, backend?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY): boolean => ['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) && String(backend ?? 'cuda').toLowerCase() !== 'metal' && table.parallel === true;
+
+/** The RAM the system keeps while a Qwen4 model runs (owner rule, 0.2.26): the words under the two Computer use buttons (server/qwen4.mjs and qwen4_family.py have the numbers; the host test pins the three). */
+export const QWEN4_RAM_RESERVE_WORK_HINT = 'Keeps 20% of memory free for other programs.';
+export const QWEN4_RAM_RESERVE_PERFORMANCE_HINT = 'Keeps 2 GB of memory free for the system.';
+export const qwen4RamReserveHint = (profile?: string | null): string => String(profile ?? '').toLowerCase() === 'performance' ? QWEN4_RAM_RESERVE_PERFORMANCE_HINT : QWEN4_RAM_RESERVE_WORK_HINT;
+
+/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors server/qwen4.mjs and terminal/strata_control/qwen4_family.py). Unset: the Control chooses (the main engine when the model does not fit the card, NVIDIA and Intel, and the engine declares it); 1 forces it, 0 forces strata-q4-lite. */
+export const QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN';
+export const QWEN4_ON_MAIN_CAPABILITY = 'strata_on_main';
+export const QWEN4_ON_MAIN_SWITCH = Object.freeze({
+  id: 'qwen4_on_main',
+  label: 'Use main strata engine',
+  group: 'Serving',
+  hint: 'Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel).',
+  default: 'off' as const,
+  env: Object.freeze({ [QWEN4_ON_MAIN_ENV]: '1' }),
+});
+export const qwen4OnMainChoice = (env?: Record<string, string> | null): boolean => {
+  const raw = env?.[QWEN4_ON_MAIN_ENV];
+  return raw !== undefined && raw !== null && String(raw).trim() !== '' && !['0', 'false', 'off', 'no'].includes(String(raw).trim().toLowerCase());
+};
+export function qwen4OnMainPatch(on: boolean, prevEnv?: Record<string, string> | null): Record<string, string> {
+  const next = { ...(prevEnv ?? {}) };
+  if (on) next[QWEN4_ON_MAIN_ENV] = '1';
+  else delete next[QWEN4_ON_MAIN_ENV];
+  return next;
+}

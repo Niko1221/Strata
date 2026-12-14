@@ -44,6 +44,8 @@ inline MslLib lib_prompt(const std::string& kq) {
 }
 inline MslLib lib_prompt_gdn() { return {{"gdn.metal", "gdn_prompt.metal"}, kNoQuantHeader}; }
 inline MslLib lib_prompt_qsa() { return {{"qsa.metal", "qsa_prompt.metal"}, geo::prelude() + kNoQuantHeader}; }
+// the .strata experts of a prompt chunk on the matrix units: an MPP kernel (macOS 26); compiled only in pc_setup behind b.k4, like lib_prompt
+inline MslLib lib_q4m_mm() { return {{"sk_codes.metal", "q4m_moe.metal", "q4m_mm.metal"}, ""}; }
 inline MslLib lib_coop_probe() { return {{"mm_bench.metal"}, kNoQuantHeader}; }
 
 }  // namespace strata_metal

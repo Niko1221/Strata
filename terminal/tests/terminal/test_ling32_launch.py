@@ -413,11 +413,9 @@ class Notices(unittest.TestCase):
         a = S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=96, ram_gb=128)
         self.assertEqual(a, [])
         c = S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=8, ram_gb=16)
-        self.assertEqual(len(c), 1)
-        self.assertIn("Memory tier C", c[0].text)
-        self.assertIn("slow", c[0].text)
+        self.assertEqual([n for n in c if "Memory tier" in n.text], [])                          # 0.2.26.1: no tier / speed paragraph, whatever the memory
         b = S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96)
-        self.assertIn("Memory tier B", b[0].text)
+        self.assertEqual([n for n in b if "Memory tier" in n.text], [])
 
     def test_turbo_ssd_says_faster_may_change_answers(self):
         out = S.check_ling32(S.LaunchSettings(family="ling-3.2-air", turbo_ssd=True), vram_gb=8, ram_gb=16)
@@ -433,11 +431,11 @@ class Notices(unittest.TestCase):
     def test_other_makes_of_card_are_told(self):
         def words(vendor):
             return " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=24, ram_gb=96, vendor=vendor))
-        self.assertIn("tested on Radeon RX 9070 and Strix Halo", words("amd"))                  # AMD has an engine now: tested cards named, the rest "unverified"
+        self.assertEqual(words("amd"), "")                                                      # AMD has an engine: nothing is said (0.2.26.1: no platform paragraph)
         self.assertNotIn("will not start", words("amd"))
         self.assertIn("Ling-3.2-Air on Intel Arc", words("intel"))                              # Intel has an engine now (the switch is on): the card words
         self.assertNotIn("no Intel engine yet", words("intel"))
-        self.assertIn("128 GB or more", words("apple"))                                         # a Mac keeps the whole model in memory: the recommendation, never a refusal
+        self.assertEqual(words("apple"), "")                                                    # a Mac: nothing is said (0.2.26.1: no memory paragraph; the model starts, never a refusal)
         self.assertIn("none of them", words("someone-else"))
         for vendor in ("nvidia", "cuda", None):
             self.assertNotIn("Ling-3.2-Air on", words(vendor))
@@ -559,9 +557,7 @@ class FamilyData(unittest.TestCase):
         with mock.patch.object(ling32_family, "METAL_MIN_RAM_GIB", 96.0):
             self.assertEqual(ling32_family.metal_min_ram_words(), "96 GB")
             apple = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=None, ram_gb=96, vendor="apple"))
-            self.assertIn("96 GB", apple)
-        apple = " ".join(n.text for n in S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=None, ram_gb=128, vendor="apple"))
-        self.assertIn("128 GB", apple)
+            self.assertEqual(apple, "")                                                         # the engine's own loading-failure note carries the constant; the launcher says nothing
 
     def test_a_small_mac_gets_a_warning_and_is_started_anyway(self):
         want = "Ling runs best on a Mac with 128 GB or more; with less memory it may not load or be very slow."
@@ -569,10 +565,7 @@ class FamilyData(unittest.TestCase):
         for ram, low in ((64, True), (96, True), (119.9, True), (120, False), (128, False), (None, False), (0, False)):
             self.assertEqual(ling32_family.metal_ram_below_advice(ram), low, ram)
             notes = S.check_ling32(S.LaunchSettings(family="ling-3.2-air"), vram_gb=None, ram_gb=ram, vendor="apple")
-            apple = [n for n in notes if "on a Mac" in n.text]
-            self.assertEqual(len(apple), 1)
-            self.assertIn(want, apple[0].text)
-            self.assertEqual("started anyway" in apple[0].next, low, ram)
+            self.assertEqual([n for n in notes if "on a Mac" in n.text or want in n.text], [], ram)             # 0.2.26.1: no Mac paragraph in the launcher
             self.assertEqual([n for n in notes if "Memory tier" in n.text or "cannot" in n.text.lower()], [], ram)       # none of the PC tier notices, no refusal
 
     def test_the_mac_engine_says_it_in_plain_words_and_the_text_follows_the_constant(self):
@@ -682,13 +675,7 @@ class FamilyData(unittest.TestCase):
         pascal = {"name": "GeForce GTX 1070 Ti", "arch": 61, "vendor": "nvidia"}
         volta = {"name": "Tesla V100-SXM2-32GB", "arch": "sm_70", "vendor": "nvidia"}
         for cards in ([pascal], [volta], [pascal, volta], [{"name": "Tesla P100", "arch": "6.0"}]):
-            lines = [n for n in notes(cards) if "tensor cores" in n.text]
-            self.assertEqual(len(lines), 1, cards)
-            self.assertIn("plain kernels", lines[0].text)
-            self.assertNotIn("experimental", lines[0].text.lower() + lines[0].next.lower())             # no opt-in word: it starts as it is
-            self.assertEqual(lines[0].level, "warn")                                                    # a line, never an error
-            self.assertNotRegex(lines[0].text + lines[0].next, r"\d+(\.\d+)? ?tok")                      # no speed number in the text
-        self.assertIn("GTX 1070 Ti", [n for n in notes([pascal, volta]) if "tensor cores" in n.text][0].text)
+            self.assertEqual([n for n in notes(cards) if "tensor cores" in n.text], [], cards)          # 0.2.26.1: the card paragraph is gone; the card starts as it is, never an error
         for cards in ([], None, [{"name": "RTX 3060", "arch": 86}], [{"name": "RTX 2080 Ti", "arch": 75}], [{"name": "Radeon", "arch": 61, "vendor": "amd"}]):
             self.assertEqual([n for n in notes(cards) if "tensor cores" in n.text], [], cards)
         self.assertEqual([n for n in notes([pascal], vendor="amd") if "tensor cores" in n.text], [])

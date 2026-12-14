@@ -7,6 +7,8 @@
 //   - rdna_q80_wmma_t8_kernel: T=8..16 Q8_0 x q8_1 direct Wave32 INT8 WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/rdna23_opt.hpp"
+#include "strata/core/halo_q4.hpp"
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -32,6 +34,7 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
@@ -349,6 +352,51 @@ __global__ void __launch_bounds__(128) rdna_q80_wmma_t8_kernel(const Q80* __rest
 #endif
 }
 
+typedef uint32_t u32_a2_t __attribute__((aligned(2), may_alias));
+
+__device__ __forceinline__ uint32_t ld32_a2(const void* p) {
+    return *reinterpret_cast<const u32_a2_t*>(p);
+}
+
+// Strix Halo (gfx1151, STRATA_HALO_Q4=1 fast mode): Wave32 DPP Q8_0 x Q8_1 decode GEMV (8 rows/CTA, 0 LDS, 0 extra VRAM).
+// Replaces 248,320 separate 4-warp LDS CTAs on UD-Q8_K_XL lm_head with 31,040 single-wave-per-row CTAs.
+template <int NC>
+__global__ void __launch_bounds__(256) rdna_q80_dpp_kernel(const Q80* __restrict__ w, const Q81* __restrict__ x,
+                                                           float* __restrict__ y, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int nb = n_in / 32;
+    const int b_lane = lane >> 2;      // 0..7 blocks processed in parallel per wave step
+    const int q_off = (lane & 3) * 8;  // 8 int8s (2 int32 words) per lane within a 32-element block
+    const Q80* wr = w + (size_t) row * nb;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int blk = b0 + b_lane;
+        if (blk < nb) {
+            const Q80* wb = wr + blk;
+            const float wd = __half2float(wb->d);
+            const int w0 = (int) ld32_a2(wb->qs + q_off);
+            const int w1 = (int) ld32_a2(wb->qs + q_off + 4);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const Q81* xb = x + (size_t) c * nb + blk;
+                const int* qp = reinterpret_cast<const int*>(xb->qs + q_off);
+                int s = dot4_s8(w0, qp[0], 0);
+                s = dot4_s8(w1, qp[1], s);
+                acc[c] = fmaf(wd * __low2float(xb->ds), (float) s, acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
 bool arch_is_rdna3_or_4() {
     static int ok[64] = {};
     int dev = 0;
@@ -376,12 +424,14 @@ bool arch_is_gfx11_wmma() {
 
 bool rdna_q6k_enabled() {
     static const int env = [] {
-        if (const char* v = std::getenv("STRATA_RDNA_Q6K")) return v[0] == '1' ? 1 : 0;
-        if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
-        return 0;
+        if (const char* v = std::getenv("STRATA_RDNA_Q6K"); v != nullptr && v[0] != '\0') return v[0] == '1' ? 1 : 0;
+        if (const char* f = std::getenv("STRATA_HIP_FAST_DEC"); f != nullptr && f[0] != '\0') return f[0] == '1' ? 2 : 0;
+        return -1;
     }();
     if (env == 0) return false;
-    return env == 1 ? true : arch_is_rdna3_or_4();
+    if (env == 1) return true;
+    if (env == 2) return arch_is_rdna3_or_4();
+    return strata::core::rdna23_active() && !strata::core::rdna23_exact();
 }
 
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -404,11 +454,13 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
         switch (type) {
             case 12:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr &&
+                    !(strata::core::rdna23_active() && !strata::core::rdna23_exact()) && !strata::core::halo_q4_fast()) return false;   // RDNA23 (not exact) or the Strix Halo fast form
                 kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 13:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr &&
+                    !(strata::core::rdna23_active() && !strata::core::rdna23_exact()) && !strata::core::halo_q4_fast()) return false;
                 kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 23:
@@ -481,6 +533,24 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
     return true;
 }
 
+bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!rdna_q6k_enabled() || ncols < 1 || ncols > 7 || (n_in % 32) != 0 || n_out <= 0) return false;
+    const auto* wb = static_cast<const Q80*>(w);
+    const auto* x = static_cast<const Q81*>(xq);
+    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
+    cudaStream_t s = (cudaStream_t) stream;
+    switch (ncols) {
+        case 1: rdna_q80_dpp_kernel<1><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 2: rdna_q80_dpp_kernel<2><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 3: rdna_q80_dpp_kernel<3><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 4: rdna_q80_dpp_kernel<4><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 5: rdna_q80_dpp_kernel<5><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        case 6: rdna_q80_dpp_kernel<6><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+        default: rdna_q80_dpp_kernel<7><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out); break;
+    }
+    return true;
+}
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -489,6 +559,7 @@ bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, cons
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_q80_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 
 #endif
 

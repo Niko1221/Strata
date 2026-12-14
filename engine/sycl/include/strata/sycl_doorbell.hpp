@@ -141,22 +141,29 @@ inline void spin_drafts_need_long_bound(bool on) { spin_long_drafts_flag() = on;
 // layer's plan.  The verifier says so before its first launch, and xe gets 1,000,000 reads.
 inline std::atomic<bool>& spin_host_waits_flag() { static std::atomic<bool> f{false}; return f; }
 inline void spin_host_waits_expected(bool on) { if (on) spin_host_waits_flag() = true; }
+// #5160 / #5219 / #5370: real CPU host-arena handshakes (STRATA_VERIFY_NO_HOST=0 without device plan, including on Windows where
+// driver.empty()) and 2-GPU --pipeline-windows 2 inter-GPU stage handoffs must never expire at 20,000 reads (~2-4 ms).
+inline std::atomic<bool>& spin_cpu_or_pipe_waits_flag() { static std::atomic<bool> f{false}; return f; }
+inline void spin_cpu_or_pipe_waits_expected(bool on) { if (on) spin_cpu_or_pipe_waits_flag() = true; }
 // The bound is NOT cached for the xe/Battlemage cases that depend on a process-wide flag: the verifier raises the flag when its
 // constructor finds non-resident experts, and a launch of an earlier component (prefill, a warm-up) on the same device used to
 // freeze the short 20,000-read bound for the rest of the process (a --layer-split run: stage 1's waits on the host expired at
 // --max-context 65536 although the flag was set by then). A change of the bound for a device is logged once.
 // The choice itself, a pure function of what it depends on (spin_bound_test.cpp tests it without a queue or a device):
-//   env_override  STRATA_SPIN_MAX when it is a positive number, else 0
-//   driver        intel_gpu_driver(): "xe", "i915" or "" (no sysfs driver: Windows, OpenCL)
-//   battlemage    the device is a B-series card (only asked when there is no driver name)
-//   host_waits    spin_host_waits_flag(): a stage waits for the host (CPU-served experts, device plan with non-resident experts)
-//   long_drafts   spin_long_drafts_flag(): a --spec run without the MTP layer
-inline uint32_t spin_bound_for(long env_override, const std::string& driver, bool battlemage, bool host_waits, bool long_drafts) {
+//   env_override      STRATA_SPIN_MAX when it is a positive number, else 0
+//   driver            intel_gpu_driver(): "xe", "i915" or "" (no sysfs driver: Windows, OpenCL)
+//   battlemage        the device is a B-series card (only asked when there is no driver name)
+//   host_waits        spin_host_waits_flag(): a stage has non-resident experts or an active host residency table
+//   long_drafts       spin_long_drafts_flag(): a --spec run without the MTP layer
+//   cpu_or_pipe_waits spin_cpu_or_pipe_waits_flag(): CPU host-arena handshakes (#5160) or --pipeline-windows >= 2 (#5219/#5370)
+inline uint32_t spin_bound_for(long env_override, const std::string& driver, bool battlemage, bool host_waits, bool long_drafts,
+                               bool cpu_or_pipe_waits = false) {
     if (env_override > 0) return (uint32_t) env_override;
 #ifdef STRATA_SYCL_SPIN_MAX
-    (void) driver; (void) battlemage; (void) host_waits; (void) long_drafts;
+    (void) driver; (void) battlemage; (void) host_waits; (void) long_drafts; (void) cpu_or_pipe_waits;
     return STRATA_SYCL_SPIN_MAX;
 #else
+    if (cpu_or_pipe_waits) return 2000000u;
     if (driver == "xe") return host_waits ? 1000000u : 20000u;
     if (driver.empty() && battlemage) return long_drafts ? 2000000u : 20000u;
     return 2000000u;
@@ -171,7 +178,8 @@ inline uint32_t spin_max(const sycl::queue& q) {
     const std::string drv = intel_gpu_driver();
     const long def_ov = (drv.empty() && strata::core::kCompiledGeometry.n_embd != 2560) ? 500000L : 0L;
     const uint32_t v = spin_bound_for(e ? std::atol(e) : def_ov, drv, drv.empty() && intel_gpu_gen(d) == IntelGpuGen::Battlemage,
-                                      spin_host_waits_flag().load(), spin_long_drafts_flag().load());
+                                      spin_host_waits_flag().load(), spin_long_drafts_flag().load(),
+                                      spin_cpu_or_pipe_waits_flag().load());
     auto it = cache.find(d);
     if (it == cache.end() || it->second != v) {
         if (it != cache.end() || std::getenv("STRATA_SPIN_LOG") != nullptr)

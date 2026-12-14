@@ -73,7 +73,7 @@ def main(argv=None) -> int:
     ap.add_argument("--feed", type=Path, default=None)
     a = ap.parse_args(argv)
     plan = rp.load_plan(a.plan, a.manifest)
-    v, p, commit = plan["control_version"], plan["app_version"], plan["commit"]
+    v, p, commit = plan["control_version"], plan["app_version"], rp.mac_commit(plan)       # the Mac Terminal / app Control carry the plan's mac_control_commit when it differs from the release commit
     ev = plan["engine_version"]
     vdir = a.verify_dir
     fails = []

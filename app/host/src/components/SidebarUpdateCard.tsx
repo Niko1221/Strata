@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { tr } from '../lib/i18n';
 import { api } from '../lib/client';
-import { nativeAction, useNative, type NativeJob } from '../lib/native';
+import { useNative } from '../lib/native';
+import { startSeamlessUpdate } from '../lib/start-update';
 import { resumeAfterUpdate } from '../lib/agent-pause';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck, useStrataUpdateWaiting } from '../lib/update-check';
-import { flushSessions, getState, pushToast } from '../lib/store';
+import { pushToast } from '../lib/store';
 import { plainFailureText } from '../lib/plain-errors';
-import { saveUiResumeSnapshot } from '../lib/ui-resume';
 import { Icon } from './ui';
 
 /**
@@ -39,6 +39,11 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
 
   const runningJob = native?.jobs?.find(j => j.kind === 'update-strata' && j.state === 'running') ?? null;
 
+  // An update started from Settings is followed here too: its end (reload, toast with the reason) is handled by the effect below.
+  useEffect(() => {
+    if (runningJob && !watchedJobId.current) watchedJobId.current = runningJob.id;
+  }, [runningJob?.id]);
+
   useEffect(() => {
     const id = watchedJobId.current;
     if (!id || !native?.jobs) return;
@@ -47,7 +52,8 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     watchedJobId.current = null;
     if (job.state === 'done') {
       void fetchUpdateCheck().then(res => publishUpdateCheck(res, installedVersions)).catch(() => undefined);
-      if (job.result?.reloadWindow === true) {
+      // The host stores what the job returned ({ summary, result }) as job.result, so the flag sits one level down; it was only read at the top, and the page never reloaded onto the new Control.
+      if (job.result?.reloadWindow === true || job.result?.result?.reloadWindow === true) {
         window.location.reload();
         return;
       }
@@ -69,16 +75,7 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     if (busy) return;
     setStarting(true);
     try {
-      const snap = getState();
-      const active = snap.sessions.find(s => s.id === snap.activeSession);
-      saveUiResumeSnapshot({
-        activeSession: snap.activeSession,
-        remoteModel: snap.remoteModel,
-        previewOpen: active?.previewOpen ?? null,
-        fromUpdate: true,
-      });
-      await flushSessions().catch(() => undefined);
-      const job = await nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true } });
+      const job = await startSeamlessUpdate();
       if (job?.id) watchedJobId.current = job.id;
     } catch (err) {
       pushToast('error', plainFailureText(err instanceof Error ? err.message : String(err)).message);

@@ -10,6 +10,7 @@ on:
     paths:
       - .github/workflows/check.yml
       - tools/check
+      - tools/release/**
       - requirements*.txt
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
@@ -35,6 +36,7 @@ on:
     paths:
       - .github/workflows/check.yml
       - tools/check
+      - tools/release/**
       - requirements*.txt
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
@@ -78,6 +80,8 @@ jobs:
           - { name: Python tests/, only: py-tests }
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }
+          # the desktop app's install mode for every family and machine profile (tools/release/app_mode_install_gate.py); a release runs it too (tools/packaging/release/README.md)
+          - { name: app-mode install gate, only: app-gate }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
     steps:
       - uses: actions/checkout@v4
@@ -124,6 +128,7 @@ jobs:
           - { name: Python tests/ (4 of 4), only: py-tests, shard: "4/4" }
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }
+          - { name: app-mode install gate, only: app-gate }
           - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
     steps:
       - uses: actions/checkout@v4

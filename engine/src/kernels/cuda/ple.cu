@@ -404,12 +404,30 @@ __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_
     const uint8_t q = blk[2 + (j & 15)];
     out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
+
+// one thread a value: row r, block b (34 bytes: fp16 d, 32 int8 codes), element j of 32 (bitwise identical to
+// strata::dequantize_q8_0: (float)(int8_t)qs[j] * d).
+__global__ void ple_q8_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / PLE_HEAD_DIM;
+    const int e = (int) (i - r * PLE_HEAD_DIM), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * PLE_ROW_BYTES_Q8_0 + b * 34;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    out[i] = (float) (int8_t) blk[2 + j] * d;
+}
 }  // namespace
 
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
     const int64_t n = rows * PLE_HEAD_DIM;
     if (n <= 0) return;
     ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+}
+
+void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
+    const int64_t n = rows * PLE_HEAD_DIM;
+    if (n <= 0) return;
+    ple_q8_0_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
 }
 
 }  // namespace strata::kernels

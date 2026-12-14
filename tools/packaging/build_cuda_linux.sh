@@ -56,10 +56,12 @@ cmake --build "$build" --target $targets -j "$(nproc)"
 # owner's .strata files, engine/src/q4lite: its own CMake project, the main engine CMake does not build it).  Its arch lists are Q4-CORE's.
 q4lite_bin=""
 if [ "${SHAPE:-}" = q4_lite ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
-  case "$variant" in cuda12) q4a="60;61;70;75;80;86;89" ;; *) q4a="75;86;89;120" ;; esac
+  # cuda13: -DQ4LITE_BW_Q4=ON compiles in the NVIDIA paths an RTX 50 owner can opt in to (STRATA_NV_Q4=1 / STRATA_BW_Q4=1) and adds an
+  # sm_120a image to the sm_120 one.  With neither switch set the program is the stock one (same kernels, same start): REVIEW-NV, 0.1.76.
+  case "$variant" in cuda12) q4a="60;61;70;75;80;86;89;120"; q4bw="" ;; *) q4a="75;86;89;120"; q4bw="-DQ4LITE_BW_Q4=ON" ;; esac
   q4build=${Q4LITE_BUILD:-$repo/build-q4lite-$variant}
   # shellcheck disable=SC2086
-  cmake -G Ninja -S engine/src/q4lite -B "$q4build" -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$q4a" -DQ4LITE_VENDORED_ZSTD=ON $shape_rpath
+  cmake -G Ninja -S engine/src/q4lite -B "$q4build" -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$q4a" -DQ4LITE_VENDORED_ZSTD=ON -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 $q4bw $shape_rpath
   cmake --build "$q4build" --target strata-q4-lite -j "$(nproc)"
   q4lite_bin="$q4build/strata-q4-lite"
 fi

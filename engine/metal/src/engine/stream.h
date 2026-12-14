@@ -71,6 +71,8 @@ public:
                     const std::function<bool(uint64_t)>& grow = {});
     uint64_t shrink_to() const { return shrink_to_; }
     uint64_t arena_used_bytes() const { return arena_live_; }   // the arena's bytes in use (its retired slots left out)
+    // the bytes of the arena's wrapped chunk buffers the fill has not reached yet (arena_grow: macOS has already given them up, they are not external pressure)
+    uint64_t arena_unfilled() const { return arena_bytes_ > fill_progress_ ? arena_bytes_ - fill_progress_ : 0; }
     bool ready() const { return !chunks_.empty(); }
     // the arena's buffers (at most 4, each within the device's maxBufferLength): chunk(i) for i >= count is chunk 0
     const mtl::Buffer& chunk(int i) const { return chunks_[(size_t) i < chunks_.size() ? (size_t) i : 0]; }
@@ -222,6 +224,7 @@ private:
     std::vector<uint8_t*> host_;      // slot -> its CPU address
     mtl::Buffer smap_;
     uint64_t arena_bytes_ = 0;
+    uint64_t fill_progress_ = 0;   // the stepped fill's bytes so far
     uint64_t arena_live_ = 0;
     // the I/O threads
     std::vector<std::thread> io_;

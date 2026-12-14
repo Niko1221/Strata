@@ -1,0 +1,6 @@
+start {'--prefill': '2048', '--kv-resident': '16384'}: 460 tok/s
+--prefill=1024: 460 tok/s
+--prefill=4096: 459 tok/s
+--kv-resident=8192: 452 tok/s
+--kv-resident=32768: 457 tok/s
+best {'--prefill': '2048', '--kv-resident': '16384'}: 460 tok/s vs start 460 (879 s)

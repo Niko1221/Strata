@@ -10,11 +10,12 @@ import { nativeCatalogModels, catalogVersionLabel } from '../lib/native-catalog'
 import { sizeGb } from '../lib/format';
 import { NativeProgress } from './NativeModels';
 import { ownFilesVision } from '../lib/own-files-vision';
+import { UseModelFiles } from './UseModelFiles';
 
 import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/custom-models';
 
 /** `custom`: the files are not a build Strata publishes (a fine-tune, a merge, another maker's quantization) but have the layout of a model its engines run: they are used in place under a name the person chooses. */
-interface Preview { path: string; preview: { model_dir?: string; file_kind?: 'gguf' | 'strata'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
+interface Preview { path: string; preview: { model_dir?: string; setup_path?: string; file_kind?: 'gguf' | 'strata'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
 
 /** The model families Strata's own engines run, in the words of the unsupported-variant message. */
 export const SUPPORTED_FAMILIES_TEXT = 'Strata runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini, and compatible fine-tunes and quantizations of them. Download one from Models, or choose its .strata or .gguf files.';
@@ -35,7 +36,7 @@ export function problem(issues: string[]): { message: string; next: string } {
 
 /** "Use local model files": choose the folder of a model you already have, or one .strata or .gguf file, Strata checks it, and prepares and loads it without copying
  *  or downloading the model files. The same page layout and cards as the optimized models page. */
-export function NativeLocalModel({ onBack }: { onBack: () => void }) {
+export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => void; initialPath?: string }) {
     const native = useNative(), ime = useImeKeys();
     const [typed, setTyped] = useState(''), [checked, setChecked] = useState<Preview | null>(null), [pending, setPending] = useState(false), [error, setError] = useState(''), [jobId, setJobId] = useState('');
     const job = native?.jobs.find(j => j.id === jobId);
@@ -64,7 +65,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
         finally { setPending(false); }
     }
     /* The first-run page hands over the folder the person chose (#3507): it is checked at once, as if they had pressed Check files. */
-    useEffect(() => { const path = parseLocation(window.location.hash).query.get('path'); if (path) { setTyped(path); void check(path); } }, []);
+    useEffect(() => { const path = initialPath || parseLocation(window.location.hash).query.get('path'); if (path) { setTyped(path); void check(path); } }, []);
     /* Files that sit in a Strata data folder (<data>/models/<tag>) with their prepared model data beside them: that folder is used as the data
      * folder, so the prepared data is not made a second time. A folder the installer would not accept as a data folder is not passed. */
     const ownDataFolder = (() => { const d = checked?.preview.already_set_up?.pack ? checked.preview.already_set_up.data_dir : null; return d && /strata/i.test(d.split(/[\\/]/).filter(Boolean).pop() ?? '') ? d : null; })();
@@ -76,7 +77,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
         try {
             const isInkling = selection.family === 'inkling-2-mini';
             // A custom build is used from the very file that was picked (the folder can hold the official files too); it is saved under the name the person chose, never over the official build of the same size.
-            const localTarget = isCustom ? customTarget(checked.path, checked.preview.model_dir, true) : isInkling && /\.(gguf|strata)$/i.test(checked.path) ? checked.path : (checked.preview.model_dir ?? checked.path);
+            const localTarget = checked.preview.setup_path ?? (isCustom ? customTarget(checked.path, checked.preview.model_dir, true) : isInkling && /\.(gguf|strata)$/i.test(checked.path) ? checked.path : (checked.preview.model_dir ?? checked.path));
             const customName = isCustom ? cleanDisplayName(label) : '';
             if (isCustom && !customName)
                 throw new Error('Give this model a name.');
@@ -112,6 +113,21 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     {tr(active ? <NativeProgress job={active}/> : job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} detail={job.details}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null)}
     {tr(error ? <ErrorNotice message={error}/> : null)}
    </div>
+   <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(native?.hardware?.ram_gb || '—')}{tr(" GB RAM")}</p>{tr(native?.hardware?.gpus.length ? native.hardware.gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(g.vram_gb)}{tr(" GB")}</p>) : null)}</section></aside>
+  </div>
+ </Screen>;
+}
+
+/** "Use model files I have" (the picker: Control scans by content) and, from it, "Use as my own build" for files Strata has no published build of (the page above). */
+export function NativeLocalModel({ onBack }: { onBack: () => void }) {
+    const native = useNative();
+    const [custom, setCustom] = useState<string | null>(null);
+    if (custom !== null)
+        return <CustomLocalModel onBack={() => setCustom(null)} initialPath={custom}/>;
+    const initial = parseLocation(window.location.hash).query.get('path') ?? '';
+    return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
+  <div className="native-model-layout">
+   <UseModelFiles onBack={onBack} onCustom={setCustom} initialPath={initial}/>
    <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(native?.hardware?.ram_gb || '—')}{tr(" GB RAM")}</p>{tr(native?.hardware?.gpus.length ? native.hardware.gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(g.vram_gb)}{tr(" GB")}</p>) : null)}</section></aside>
   </div>
  </Screen>;

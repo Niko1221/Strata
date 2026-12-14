@@ -269,7 +269,7 @@ uint64_t Context::max_buffer_length() const { return [impl_->dev maxBufferLength
 const char* deterministic_env_violation() {
     if (const char* m = std::getenv("STRATA_METAL_MATH"))
         if (std::string(m) == "fast") return "STRATA_METAL_MATH=fast";
-    if (std::getenv("STRATA_METAL_F16")) return "STRATA_METAL_F16";
+    if (const char* v = std::getenv("STRATA_METAL_F16"); v != nullptr && v[0] == '1' && v[1] == '\0') return "STRATA_METAL_F16";
     if (std::getenv("STRATA_METAL_SKIP")) return "STRATA_METAL_SKIP";
     if (std::getenv("STRATA_METAL_GEMV_NR")) return "STRATA_METAL_GEMV_NR";
     return nullptr;
@@ -307,6 +307,11 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     for (const auto& f : files) {
         std::string p = (f.size() && f[0] == '/') ? f : kernel_dir + "/" + f;
         src += "#line 1 \"" + f + "\"\n" + read_file(p) + "\n";
+    }
+    if (const char* e = std::getenv("STRATA_METAL_EMULATE_PRE26"); e && std::atoi(e) != 0 && src.find("MetalPerformancePrimitives/") != std::string::npos) {
+        // test hook: a Mac below macOS 26 has no MetalPerformancePrimitives header; a library that includes it does not build there (test_mac_pre26_metal_env)
+        if (why) *why = "emulated macOS below 26: <MetalPerformancePrimitives/MetalPerformancePrimitives.h> is not available (STRATA_METAL_EMULATE_PRE26)";
+        return -1;
     }
     if (const char* dump = std::getenv("STRATA_METAL_MSL_DUMP")) {   // research: the full text of every library, as the compiler gets it
         static int ndump = 0;

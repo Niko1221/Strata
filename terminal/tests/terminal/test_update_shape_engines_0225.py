@@ -172,6 +172,34 @@ class Notice(Case):
         self.assertNotIn("strata-engine", note)
         self.assertIn("update available", ec.cached_notice(self.comp))
 
+    def test_the_app_sees_a_newer_shape_engine_as_its_engine_offer_and_the_terminal_notice_is_unchanged(self):
+        # 0.2.28: Control moved on, q4-lite stayed; the app reads only update_available.engine (its card, its forced engine step), so the shape's offer was invisible to it
+        self.with_old_engine_and_newer_in_feed()
+        updater.check(self.ctx())
+        plain = ec.cached_offers(self.comp)
+        self.assertIsNone(plain["engine"], "the Terminal's own reading is untouched")
+        app = ec.app_offers(self.comp)
+        self.assertEqual(app["engine"], "0.1.60")
+        self.assertEqual(app["shapes"][SHAPE]["version"], "0.1.60", "the shapes row stays")
+        self.assertEqual(ec.status(self.comp)["update_available"]["engine"], "0.1.60", "`strata components engine`, which the app's host reads")
+        self.assertEqual(engine_update.notice(self.comp)["line"].count("0.1.60"), 1, "the start screen and the monitor do not name it twice")
+
+    def test_a_strata_engine_offer_of_its_own_is_not_replaced_by_the_shape_version(self):
+        self.with_old_engine_and_newer_in_feed()
+        updater.check(self.ctx())
+        with mock.patch.object(ec, "cached_offers", return_value={"engine": "0.1.70", "app": None, "shapes": {SHAPE: {"version": "0.1.60", "title": "t", "installed": "0.1.59", "bytes": 1}}}):
+            self.assertEqual(ec.app_offers(self.comp)["engine"], "0.1.70")
+        with mock.patch.object(ec, "cached_offers", return_value={"engine": None, "app": None, "shapes": {}}):
+            self.assertIsNone(ec.app_offers(self.comp)["engine"])
+
+    def test_the_app_offer_goes_away_with_the_shape_update(self):
+        self.with_old_engine_and_newer_in_feed()
+        updater.check(self.ctx())
+        self.assertEqual(ec.app_offers(self.comp)["engine"], "0.1.60")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            updater.run_update(self.ctx(), control=False)
+        self.assertIsNone(ec.app_offers(self.comp)["engine"])
+
     def test_the_notice_goes_away_when_the_engine_is_current(self):
         self.with_old_engine_and_newer_in_feed()
         updater.check(self.ctx())

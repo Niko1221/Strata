@@ -591,6 +591,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         if (wire_steps)   // this step's slots, just read: wired before the next step writes more
             for (size_t c = 0; c < cls_.size(); ++c) wire_slots(cls_[c], first_free[c], next_free[c]);
         filled += sb;
+        fill_progress_ = filled;
         done = j;
     }
     uint64_t retired_bytes = 0;

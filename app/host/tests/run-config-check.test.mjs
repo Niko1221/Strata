@@ -37,6 +37,12 @@ test('the checked configuration is parsed from the same captured text', () => {
   assert.equal(refused.issues[0].code, 'whole-range');
 });
 
+test('state_epoch, the generation of defaults setup stamps on every run config, is a known key (no "ignored" warning in the settings file panel)', () => {
+  assert.ok(KNOWN_KEYS.has('state_epoch'));
+  const text = JSON.stringify({ exe: 'e', args: ['--native', 'm'], state_epoch: 1, port: 8080 });
+  assert.deepEqual(checkRunConfig(text), { ok: true, issues: [] });
+});
+
 test('every key the app edits is a known key', () => {
   for (const field of NATIVE_FIELDS) assert.ok(KNOWN_KEYS.has(field.id), field.id);
 });

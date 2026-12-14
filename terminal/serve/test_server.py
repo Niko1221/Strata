@@ -1859,6 +1859,33 @@ class SharedPrefix(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.svc.prepare(self.MSGS, None, {}, 16, req={"strata_prefix": bad})
 
+    def test_a_head_the_template_refuses_alone_is_ignored_not_refused(self):
+        """#8183 / #8370 / #8420: the app marks the leading system message as the prefix of a first agent turn; Qwen's template raises "No user query found in messages." for a head with no user turn, which
+        made every new chat a 400.  The request must go on, with no pin."""
+        with tempfile.TemporaryDirectory() as d:
+            tpl = Path(d) / "chat_template.jinja"
+            tpl.write_text("{% set ns = namespace(user=false) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.user = true %}{% endif %}{% endfor %}"
+                           "{% if not ns.user %}{{ raise_exception('No user query found in messages.') }}{% endif %}"
+                           "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}", encoding="utf-8")
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok, ChatTemplate(tpl))
+            msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
+            for spec in ({"messages": 1}, {"message": 0, "chars": 3}):
+                req = {"strata_prefix": spec}
+                if "chars" in spec:
+                    msgs_c = [{"role": "user", "content": "Hello there, friend"}]
+                else:
+                    msgs_c = msgs
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    ids, _, _ = svc.prepare(msgs_c, None, {}, 16, req=req)
+                self.assertTrue(ids, spec)
+                if "chars" not in spec:
+                    self.assertEqual(req["strata_prefix"], {}, spec)
+                    self.assertIn("ignored", said.getvalue())
+                    self.assertIn("No user query found", said.getvalue())
+            # the whole conversation still refuses a template that finds no user turn: the 400 of #365 is unchanged
+            with self.assertRaises(ValueError):
+                svc.prepare([{"role": "system", "content": "Only a system."}], None, {}, 16)
+
     def test_chars_end_inside_a_message(self):
         # a document and its question in ONE message: the prefix is the first 160 characters of it
         text = "DOC " * 40 + "Which word repeats?"

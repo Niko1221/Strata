@@ -301,14 +301,73 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
             progress.lock().unwrap().state = "done";
             app.exit(0);
         }
-        Err(first) => match staged_update.update.install(&staged_update.bytes) {
-            Ok(()) => {
-                progress.lock().unwrap().state = "done";
-                app.restart();
-            }
-            Err(e) => fail(format!("{first}; {e}")),
-        },
+        Err(first) => install_fallback(&app, &staged_update, &progress, first, &fail),
     }
+}
+
+/// Windows: the installer could not be started, and the App Host was stopped above, so the window in front of the person has nothing behind it any more.
+/// The plugin's own install is not tried here: it starts the installer inside this app's job and exits, which ends the installer half way through its files.
+/// The reason goes into the run log and the state, and the app starts again (a new host), so the person has a working Strata and the host can say that the update
+/// did not finish (its saved job names the version it started from).
+#[cfg(windows)]
+fn install_fallback(app: &AppHandle, _staged: &StagedUpdate, _progress: &Arc<Mutex<Progress>>, first: String, fail: &dyn Fn(String)) {
+    if let Some(log) = crate::desktoplog::run_log() {
+        log.line("shell", &format!("app update: {first}; starting Strata again"));
+    }
+    fail(first);
+    app.restart();
+}
+
+/// Elsewhere the host is still running: the plugin's own install replaces the app in place and restarts it; a failure is the job's error.
+#[cfg(not(windows))]
+fn install_fallback(app: &AppHandle, staged: &StagedUpdate, progress: &Arc<Mutex<Progress>>, first: String, fail: &dyn Fn(String)) {
+    match staged.update.install(&staged.bytes) {
+        Ok(()) => {
+            progress.lock().unwrap().state = "done";
+            app.restart();
+        }
+        Err(e) => fail(format!("{first}; {e}")),
+    }
+}
+
+/// How long the download may go without receiving a single byte before it is ended. `update.download` has no timeout of its own: a connection that
+/// stalls (a proxy that holds it open, a link that dropped) kept the state at "downloading" for good, and every later press of Update got
+/// "An app update is already running." until the app was restarted.
+const DOWNLOAD_STALL: Duration = Duration::from_secs(120);
+const STALL_POLL: Duration = Duration::from_secs(5);
+
+/// Record `downloaded` and say whether it has stood still for `limit`. `seen` holds the last count and when it last changed.
+pub(crate) fn download_stalled(seen: &mut (u64, std::time::Instant), downloaded: u64, now: std::time::Instant, limit: Duration) -> bool {
+    if downloaded != seen.0 {
+        *seen = (downloaded, now);
+        return false;
+    }
+    now.saturating_duration_since(seen.1) >= limit
+}
+
+/// Run the download task and end it when it stalls: the state becomes "error" with a sentence the person can act on.
+fn spawn_watched<F>(progress: &Arc<Mutex<Progress>>, task: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let handle = tauri::async_runtime::spawn(task);
+    let progress = progress.clone();
+    std::thread::spawn(move || {
+        let mut seen = (0u64, std::time::Instant::now());
+        loop {
+            std::thread::sleep(STALL_POLL);
+            let mut p = progress.lock().unwrap();
+            if p.state != "downloading" {
+                return;
+            }
+            if download_stalled(&mut seen, p.downloaded, std::time::Instant::now(), DOWNLOAD_STALL) {
+                handle.abort();
+                p.state = "error";
+                p.error = Some("The app update stopped downloading (no data for two minutes). Check the connection and press Update again.".into());
+                return;
+            }
+        }
+    });
 }
 
 async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
@@ -353,21 +412,34 @@ fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
     let temp = std::env::temp_dir();
     let dir = temp.join(format!("strata-app-update-{version}"));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let installer = dir.join("installer.exe");
+    // A new file name for every try: an installer.exe that an earlier try left running (or that a scanner still holds) cannot be written again,
+    // and the second press of Update then failed at once with "being used by another process" while the host was already stopped.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let installer = dir.join(format!("installer-{stamp}.exe"));
     std::fs::write(&installer, bytes).map_err(|e| e.to_string())?;
     let running = running_install_dir();
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let (base_args, d_arg) = installer_cli_args(running.as_deref(), Some(&temp), local_app_data.as_deref());
-    let mut cmd = std::process::Command::new(&installer);
-    cmd.args(&base_args);
-    if let Some(d) = d_arg {
-        // NSIS requires `/D=...` to be the final unquoted argument even when the path contains spaces.
-        cmd.raw_arg(d);
+    let start = |flags: u32| {
+        let mut cmd = std::process::Command::new(&installer);
+        cmd.args(&base_args);
+        if let Some(d) = &d_arg {
+            // NSIS requires `/D=...` to be the final unquoted argument even when the path contains spaces.
+            cmd.raw_arg(d);
+        }
+        cmd.creation_flags(flags).spawn().map(|_| ())
+    };
+    match start(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            // A job around this app that does not allow breakaway (a launcher, a scheduled task) refuses the flag. The installer then starts inside
+            // this app's own job, and the job is told not to end it when the app exits (the installer must outlive the app, or it is cut off half way).
+            if !crate::disarm_app_job() {
+                return Err(format!("could not start the installer outside the app: {first}"));
+            }
+            start(DETACHED_PROCESS).map_err(|second| format!("could not start the installer outside the app: {first}; and without leaving the job: {second}"))
+        }
     }
-    cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("could not start the installer outside the app: {e}"))
 }
 
 /// Elsewhere the plugin's own install is used (the installer replaces the app in place).
@@ -454,7 +526,7 @@ fn handle(
                 }
                 *p = Progress { state: "downloading", ..Default::default() };
             }
-            tauri::async_runtime::spawn(download_only(app.clone(), progress.clone(), staged.clone()));
+            spawn_watched(progress, download_only(app.clone(), progress.clone(), staged.clone()));
             respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
         }
         ("POST", "/app-update/apply") => {
@@ -482,7 +554,7 @@ fn handle(
                 }
                 *p = Progress { state: "downloading", ..Default::default() };
             }
-            tauri::async_runtime::spawn(install(app.clone(), progress.clone(), staged.clone()));
+            spawn_watched(progress, install(app.clone(), progress.clone(), staged.clone()));
             respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
         }
         ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &progress.lock().unwrap().json()),
@@ -660,6 +732,22 @@ mod tests {
         let stop_at = section.find("!insertmacro StrataStopOwnProcesses \"$INSTDIR\"").expect("StrataStopOwnProcesses missing in Section Install");
         let copy_at = section.find("File \"${MAINBINARYSRCPATH}\"").expect("MAINBINARYSRCPATH missing in Section Install");
         assert!(stop_at < copy_at, "StrataStopOwnProcesses must run before extracting files");
+    }
+
+    #[test]
+    fn a_download_that_receives_nothing_for_the_limit_is_stalled_one_that_moves_is_not() {
+        let t0 = std::time::Instant::now();
+        let limit = Duration::from_secs(120);
+        let mut seen = (0u64, t0);
+        assert!(!download_stalled(&mut seen, 0, t0 + Duration::from_secs(119), limit), "just under the limit");
+        assert!(download_stalled(&mut seen, 0, t0 + Duration::from_secs(120), limit), "no byte at all for the limit");
+        // bytes arriving restart the clock, however long the whole download takes
+        let mut seen = (0u64, t0);
+        for step in 1..=10u64 {
+            assert!(!download_stalled(&mut seen, step * 1000, t0 + Duration::from_secs(step * 100), limit));
+        }
+        assert!(!download_stalled(&mut seen, 10_000, t0 + Duration::from_secs(1100), limit));
+        assert!(download_stalled(&mut seen, 10_000, t0 + Duration::from_secs(1120), limit), "stopped after moving");
     }
 
     #[test]

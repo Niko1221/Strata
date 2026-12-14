@@ -848,7 +848,11 @@ int check_load(const char* pack, const char* gguf) {
     int failures = 0;
     std::string err;
     auto fail = [&](const std::string& m) { std::printf("  FAIL %s\n", m.c_str()); ++failures; };
-    if (!cpu::expert_layout_load(pack, 48, 512, err)) { fail("expert_layout_load: " + err); return failures; }
+    // the compiled shape's layers and experts (Flash-Next 48 / 512, q4_lite 40 / 256), as the engine's own start passes them
+    if (!cpu::expert_layout_load(pack, strata::core::kCompiledGeometry.n_layers, strata::core::kCompiledGeometry.n_expert, err)) {
+        fail("expert_layout_load: " + err);
+        return failures;
+    }
     const auto& lay = cpu::expert_layout();
     const auto& hs = cpu::hadamard_spec();
     int folded = 0;

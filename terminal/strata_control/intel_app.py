@@ -13,6 +13,7 @@ Strata Control itself would pick (strata_control/engine_component.py detect_back
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 #: What the install says when an Arc card is chosen and the model's files are not on the computer (the Terminal's own sentence, "Intel cards do not
 #: download models yet", in the app's words: the picker's entry is "Use your own GGUF…").
@@ -26,9 +27,9 @@ def families() -> tuple:
 
 
 def can_set_up(family: str, family_def: dict | None = None) -> bool:
-    """An Arc run config can be written for this family: one of families(), a native .strata family (Hy4-Flash, Inkling-2-Mini), or a model of the signed feed."""
+    """An Arc run config can be written for this family: one of families(), a native .strata family (Hy4-Flash, Inkling-2-Mini, Qwen4-35B-A3B), or a model of the signed feed."""
     fd = family_def or {}
-    return family in families() or family in ("hy4-flash", "inkling-2-mini") or bool(fd.get("feed") or fd.get("hy4") or fd.get("inkling"))
+    return family in families() or family in ("hy4-flash", "inkling-2-mini", "qwen4-35b-a3b") or bool(fd.get("feed") or fd.get("hy4") or fd.get("inkling") or fd.get("qwen4"))
 
 
 def model_files_in(folder, family: str, family_def: dict | None = None) -> list:
@@ -42,14 +43,14 @@ def model_files_in(folder, family: str, family_def: dict | None = None) -> list:
 
 
 def can_download(family: str, model: str | None = None, family_def: dict | None = None, platform: str | None = None) -> bool:
-    """Does Strata download this model's files for an Intel Arc card on this PC.  Ling-3.2-Air, Inkling-2-Mini and Hy4-Flash download through their own installs (setup.py install_ling32_air / install_inkling2 /
-    install_hy4_flash, the same steps as for NVIDIA and AMD) wherever their Arc route runs.  The GGUF families (Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth) download from the pinned sources of setup.py
+    """Does Strata download this model's files for an Intel Arc card on this PC.  Ling-3.2-Air, Inkling-2-Mini, Hy4-Flash and Qwen4-35B-A3B download through their own installs (setup.py install_ling32_air / install_inkling2 /
+    install_hy4_flash / install_qwen4, the same steps as for NVIDIA and AMD) wherever their Arc route runs.  The GGUF families (Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth) download from the pinned sources of setup.py
     (fetch_gguf_shards) where their Arc route runs for this pack: Linux every pack, Windows the gated ones (QWEN_SYCL_WINDOWS_PACKS, only the qwen and coder families); a model of the signed feed has no such
     source here and stays on "use your own files".  Never raises."""
     try:
         fd = family_def or {}
         kind = ("ling32" if family == "ling-3.2-air" or fd.get("ling32") else "inkling" if family == "inkling-2-mini" or fd.get("inkling")
-                else "hy4" if family == "hy4-flash" or fd.get("hy4") else "qwen")
+                else "hy4" if family == "hy4-flash" or fd.get("hy4") else "qwen4" if family == "qwen4-35b-a3b" or fd.get("qwen4") else "qwen")
         if kind != "qwen":
             return route_here(kind, platform)
         if fd.get("feed"):
@@ -69,6 +70,7 @@ def supported_here(platform: str | None = None) -> bool:
 INKLING_SYCL_WINDOWS_SHIPPED = True
 QWEN_SYCL_WINDOWS_SHIPPED = True
 HY4_SYCL_WINDOWS_SHIPPED = False
+QWEN4_SYCL_WINDOWS_SHIPPED = True
 #: The Qwen packs that ship on Windows Intel, each with its drafting (QFN-B70's gates on the B70 with the shipping package, coordinator decision 2026-12-03): Coder IQ1_M is bit-identical to the first Windows build on
 #: 7 of 7 prompts with --spec 2 and with spec off, so it runs with --spec 2 and the suffix drafter on (True; 64 tok/s decode).  IQ2_XS and IQ3_S are deterministic (45-51 and 39-45 tok/s) but --spec 2 with the drafter
 #: is not bit-equal to plain decode on them (near-tie flips from token 56 to 185), so they run plain: False = `--spec 2 --suffix-draft 0` (the engine refuses a native pack without a spec window, T >= 2; with the suffix drafter
@@ -80,7 +82,70 @@ QWEN_SYCL_WINDOWS_PACKS = {"IQ1_M": True, "IQ2_XS": False, "IQ3_S": False}
 QWEN_SYCL_WINDOWS_FAMILIES = ("qwen", "coder")
 
 
-def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None) -> bool:
+#: The Intel card's architecture by PCI device id, as the Windows SYCL packages name it (the feed's `archs`: bmg-g31 = Arc Pro B70 / B65, bmg-g21 = B580 / B570 / B50 / B60, acm-g10 / acm-g11 = the A-series; INTEL_ARC of
+#: strata_cli/launch/catalog.py lists the same ids).  Any other Intel display adapter (a processor's graphics, a part this table does not know) is "intel-other".  Control 0.1.78 (the Intel engine update): the Windows
+#: SYCL packages are built ahead of time for bmg-g31 only (no SPIR-V fallback), so Windows Intel Qwen4 and a Windows SYCL package of 0.1.78 or newer need one of these cards (engine_fit_reasons, route_here).
+INTEL_DEVICE_ARCH = {0xe223: "bmg-g31", 0xe222: "bmg-g31",
+                     0xe20b: "bmg-g21", 0xe20c: "bmg-g21", 0xe212: "bmg-g21", 0xe221: "bmg-g21", 0xe211: "bmg-g21",
+                     0x56a0: "acm-g10", 0x56a1: "acm-g10", 0x56a2: "acm-g10", 0x5690: "acm-g10", 0x56a5: "acm-g11", 0x56a6: "acm-g11"}
+
+
+def intel_arch_of(device) -> str:
+    """The architecture token of an Intel display adapter's PCI device id (int or "0xe223"): see INTEL_DEVICE_ARCH.  Never raises."""
+    try:
+        did = device if isinstance(device, int) else int(str(device), 16)
+    except (TypeError, ValueError):
+        return "intel-other"
+    if did in INTEL_DEVICE_ARCH:
+        return INTEL_DEVICE_ARCH[did]
+    if 0xe200 <= did <= 0xe2ff:
+        return "bmg-g21"                                       # an unknown Battlemage id: not the G31 the package is built for
+    if 0x5690 <= did <= 0x56c1:
+        return "acm-g10"
+    return "intel-other"
+
+
+def windows_intel_archs(adapters=None) -> list[str]:
+    """The architecture tokens of every Intel (vendor 8086) display adapter of this Windows PC, in adapter order, duplicates kept out; [] when there is none or the probe fails.  `adapters`: a mocked list (tests)."""
+    try:
+        if adapters is None:
+            from strata_control import engine_component as ec
+            adapters = ec.windows_display_adapters()
+        out: list[str] = []
+        for ad in adapters:
+            if str(ad.get("vendor")) == "8086":
+                arch = intel_arch_of(ad.get("device"))
+                if arch not in out:
+                    out.append(arch)
+        return out
+    except Exception:                                          # noqa: BLE001
+        return []
+
+
+def linux_intel_archs(root: str = "/sys/class/drm") -> list[str]:
+    """The architecture tokens (INTEL_DEVICE_ARCH) of every Intel (vendor 0x8086) graphics card of this Linux PC, in card order, duplicates kept out: the PCI vendor and device id files of
+    /sys/class/drm/cardN/device (a connector entry like card0-DP-1 is not a card).  A card whose id cannot be read is left out; [] when there is none or the probe fails (the caller treats [] as
+    "unknown": engine_fit_reasons fails closed for a package built ahead of time).  Read only; the same table as the Windows probe.  Never raises."""
+    try:
+        out: list[str] = []
+        for card in sorted(Path(root).glob("card[0-9]*"), key=lambda p: (len(p.name), p.name)):
+            if "-" in card.name:
+                continue
+            try:
+                if (card / "device" / "vendor").read_text().strip().lower() != "0x8086":
+                    continue
+                did = (card / "device" / "device").read_text().strip()
+            except OSError:
+                continue
+            arch = intel_arch_of(did)
+            if arch not in out:
+                out.append(arch)
+        return out
+    except Exception:                                          # noqa: BLE001
+        return []
+
+
+def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None, adapters=None) -> bool:
     """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
     plat = platform or sys.platform
     if plat.startswith("linux"):
@@ -90,9 +155,11 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
     try:
         if kind == "qwen" and model and (str(model) not in QWEN_SYCL_WINDOWS_PACKS or (family and str(family) not in QWEN_SYCL_WINDOWS_FAMILIES)):     # Windows: the packs QFN-B70 gated, no others
             return False
+        if kind == "qwen4" and "bmg-g31" not in windows_intel_archs(adapters):          # Windows Qwen4 runs on the engine built for bmg-g31 (B70 / B65) only: any other Intel card sees what 0.2.29 said
+            return False
         from strata_control import ling32_family
         return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),
-                "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
+                "qwen4": bool(QWEN4_SYCL_WINDOWS_SHIPPED), "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
     except Exception:                                          # noqa: BLE001
         return False
 
@@ -106,9 +173,9 @@ def cards_supported_here(platform: str | None = None) -> bool:
 
 
 def family_kind(md: dict | None) -> str:
-    """The route kind of a model-table entry (strata_mcp): "ling32", "inkling", "hy4" or "qwen" (every other family)."""
+    """The route kind of a model-table entry (strata_mcp): "ling32", "inkling", "hy4", "qwen4" or "qwen" (every other family)."""
     md = md or {}
-    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen"
+    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen4" if md.get("qwen4") else "qwen"
 
 
 def windows_arc_cards(adapters=None) -> list[dict]:

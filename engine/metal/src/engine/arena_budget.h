@@ -44,6 +44,7 @@ struct ArenaMem {
     double keep_gb = -1;      // STRATA_METAL_KEEP_FREE_GB (< 0: unset)
     double arena_gb = -1;     // STRATA_METAL_ARENA_GB (< 0: unset)
     double leave_share = -1;  // STRATA_METAL_LEAVE_SHARE: the share of the RAM a big Mac leaves to macOS (< 0: kLeaveShare)
+    bool from_avail = false;  // STRATA_METAL_ARENA_FROM_AVAIL=1: a Mac under kBigMac plans from the free memory too (the old rule)
 };
 
 constexpr double kGB = 1e9;
@@ -112,9 +113,14 @@ inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m
 inline double arena_budget(const ArenaMem& m) {
     if (m.arena_gb >= 0) return m.arena_gb * kGB;
     const double gpu = m.working_set - footprint_base(m) - 1.0 * kGB;
-    const double ram = m.available - arena_keep(m) - arena_ple_reserve(m);
     const double foot = footprint_cap(m) - footprint_base(m) - arena_ple_reserve(m);   // the whole footprint under the cap
-    return std::max(1.0 * kGB, std::min(std::min(gpu, ram), foot));
+    // A Mac under kBigMac plans from the footprint cap alone (#7849: 'available now' moves 4.8-14 GB run to run with the file cache of the
+    // model's own pages, and a 32 GB M1 Max planned 4.84 GB of a 19.2 GB cap: decode 13.5 tok/s against 41.3 with every expert resident).  The
+    // fill still checks the free memory before every step (arena_grow), and arena_shrink at the commit.  STRATA_METAL_ARENA_FROM_AVAIL=1 (from_avail)
+    // brings the old rule back.  A big Mac keeps it: there the cap is far from what the RAM can give.
+    const bool use_ram = m.phys >= kBigMac || m.from_avail;
+    const double ram = m.available - arena_keep(m) - arena_ple_reserve(m);
+    return std::max(1.0 * kGB, std::min(std::min(gpu, use_ram ? ram : gpu), foot));
 }
 
 /// The plan as numbers, for the log line and the tests: what the engine will hold with `arena` bytes of arena.
@@ -152,22 +158,29 @@ inline double arena_shrink(const ArenaMem& m, double planned, double available_n
 
 /// The stepped fill: may the next `step` bytes of the arena be filled while macOS has `available_now` free + purgeable?
 /// (the explicit STRATA_METAL_ARENA_GB always fills)
-inline bool arena_grow(const ArenaMem& m, double available_now, double step) {
+/// unfilled = the bytes of the arena's own chunk buffers the fill has not reached.  Wrapping a chunk (up to 8 GB) takes its pages from macOS
+/// at once or as the GPU first touches it, so available_now has dropped by up to the whole chunk before a byte of it is filled; that is the
+/// arena's memory, not another program's, and it is added back (#7849: the fill stopped 8 GB short of its plan, 4.84 GB of a 19.2 GB arena).
+/// A Mac under kBigMac also keeps only a floor free (the cap already leaves keep of the RAM to macOS); the free memory before the step must
+/// stay above 1 GB (below it macOS compresses).
+inline bool arena_grow(const ArenaMem& m, double available_now, double step, double unfilled = 0) {
     if (m.arena_gb >= 0) return true;
-    return available_now - step >= arena_keep(m) + arena_ple_reserve(m);
+    if (m.phys >= kBigMac || m.from_avail) return available_now + unfilled - step >= arena_keep(m) + arena_ple_reserve(m);
+    const double floor = std::max(2.0 * kGB, 0.0625 * m.phys) + arena_ple_reserve(m);
+    return available_now + unfilled - step >= floor && available_now >= 1.0 * kGB;
 }
 
 /// The fill as a plan, for the test: the pairs' bytes in rank order, steps of `step` bytes, `avail(filled)` the free
 /// memory once `filled` bytes are in.  Returns how many pairs are filled.
 template <class Avail>
-inline size_t arena_fill_plan(const ArenaMem& m, const double* cost, size_t n, double step, Avail avail) {
+inline size_t arena_fill_plan(const ArenaMem& m, const double* cost, size_t n, double step, Avail avail, double reserved = 0) {
     size_t i = 0;
     double filled = 0;
     while (i < n) {
         double s = 0;
         size_t j = i;
         while (j < n && (s < step || j == i)) s += cost[j++];
-        if (!arena_grow(m, avail(filled), s)) break;
+        if (!arena_grow(m, avail(filled), s, std::max(0.0, reserved - filled))) break;
         filled += s;
         i = j;
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,9 +19,9 @@ from strata_control import qwen4_fit as T
 #: the owner's SHA256SUMS.txt of 2026-12-04 (the files at the model folder), as the brief lists them
 SUMS = {
     "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
-    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
-    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
-    "Qwen4-35B-A3B-MTP.strata": (375_226_368, "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"),
+    "Qwen4-35B-A3B-Balanced.strata": (24_869_666_816, "ee776ee9d5603d0c61d8242e536235c908ba99a582a9f1a7527a0044216a8044"),       # .strata v3 (2026-12-10); the v2 file is F.FILES_V2
+    "Qwen4-35B-A3B-Compact.strata": (15_262_613_504, "8719b8a8062958b26345759020c6f72317ef1a1acd83df2387ca032cf226cbf7"),        # .strata v3 (2026-12-10); the v2 file is F.FILES_V2
+    "Qwen4-35B-A3B-MTP.strata": (375_226_368, "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"),       # 2026-12-07: the sidecar of Qwen new draft layer (the 2026-12-04 one was a88c15d2..., F.FILES_EARLIER)
     "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
     "Qwen4-35B-A3B-Loop.safetensors": (147_355_424, "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"),
     "Qwen4-35B-A3B-PLE-Q8_0.gguf": (21_760_423_792, "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"),
@@ -75,15 +76,17 @@ class Files(unittest.TestCase):
 
 
 class Sources(unittest.TestCase):
-    def test_the_shipped_list_is_the_public_hugging_face_repo_and_released(self):
+    def test_the_shipped_list_is_the_public_hugging_face_repo_and_its_modelscope_copies_and_released(self):
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
         self.assertIs(data["released"], True)                                      # 0.2.26: the file in the repository is released
-        self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"])
+        self.assertEqual([s["base"] for s in data["sources"]], ["https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main",          # 0.2.31: ModelScope holds every file too (W1-12)
+                                                                "https://www.modelscope.cn/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master",
+                                                                "https://www.modelscope.ai/models/strata-engine/Qwen4-35B-A3B-Strata/resolve/master"])
         for s in data["sources"]:                                                   # never the internal bucket
-            self.assertTrue(s["base"].startswith("https://huggingface.co/"))
+            self.assertTrue(s["base"].startswith(("https://huggingface.co/", "https://www.modelscope.ai/", "https://www.modelscope.cn/")))
             self.assertNotIn("r2", s["base"].lower().replace("strata-engine", ""))
         self.assertTrue(F.released())
-        self.assertEqual([s["base"] for s in F.sources(env={}, cfg={})], [data["sources"][0]["base"]])      # so the shipped source is offered by default
+        self.assertEqual([s["base"] for s in F.sources(env={}, cfg={})], [s["base"] for s in data["sources"]])      # so the shipped sources are offered by default
 
     def test_unreleased_means_no_shipped_source_and_no_listing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -101,7 +104,9 @@ class Sources(unittest.TestCase):
             got = F.sources(env={}, cfg={}, shipped=p)
             self.assertEqual(got[0]["base"], "https://example.invalid/m")
             self.assertTrue(F.released(p))
-            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Compact.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Compact.strata"])
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Compact.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Compact-v3.strata"])        # v3 has new names on the repo, the v2 files stay there
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Balanced.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Balanced-v3.strata"])
+            self.assertEqual(F.urls_for("Qwen4-35B-A3B-Ultra.strata", got[0]), ["https://example.invalid/m/Qwen4-35B-A3B-Ultra.strata"])         # Ultra stays v2
 
     def test_a_source_set_by_hand_the_show_switch_or_a_file_list_the_family(self):
         self.assertTrue(F.offered(None, env={F.SOURCE_ENV: "https://example.invalid/x"}, cfg={}))
@@ -154,12 +159,28 @@ class Rule(unittest.TestCase):
         self.assertEqual(T.recommend(107.7, 64.0, unified=True, gpu_cap_gib=107.7), {"build": "Ultra", "ple": "Q8"})
         # Smaller 32 GiB cap (card budget 28 GiB, PLE on SSD): Balanced fits (22.6 GiB + work + KV <= 28 GiB), Ultra does not
         self.assertEqual(T.recommend(32.0, 64.0, unified=True, gpu_cap_gib=32.0)["build"], "Balanced")
-        # Pinned UD-Q4_K_XL revision, byte sizes and SHA-256 hashes in qwen4_family
-        self.assertEqual(F.GGUF_REVISION, "85a51187d937d87d799be9a10fa30732ee31432c")
-        self.assertEqual(F.GGUF_FILES["shard1"][1:], (24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"))
+        # Pinned UD-Q4_K_XL revision (2026-12-07 Unsloth MTP update), byte sizes, SHA-256 hashes, and earlier 2026-12-04 fallback hashes
+        self.assertEqual(F.GGUF_REVISION, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c")
+        self.assertEqual(F.GGUF_FILES["shard1"][1:], (24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"))
         self.assertEqual(F.GGUF_FILES["shard2"][1:], (11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"))
-        self.assertEqual(F.GGUF_FILES["mtp"][1:], (2_006_805_984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"))
+        self.assertEqual(F.GGUF_FILES["mtp"][1:], (2_006_805_984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"))
         self.assertEqual(F.GGUF_FILES["mmproj"][1:], (902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"))
+        expected_unsloth = {
+            "UD-Q4_K_XL": ("df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6", "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+            "UD-IQ4_XS": ("9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832", "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
+            "UD-IQ3_XXS": ("baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30", "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
+            "UD-Q5_K_XL": ("22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3", "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"),
+            "UD-Q6_K_XL": ("106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33", "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"),
+            "UD-Q8_K_XL": ("30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8", "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"),
+        }
+        for b, (new_sha, old_sha) in expected_unsloth.items():
+            self.assertEqual(F.GGUF_QUANTS[b]["shard1"][2], new_sha, b)
+            self.assertEqual(F.gguf_earlier_shas(b, "shard1"), (old_sha,), b)
+            self.assertEqual(F.gguf_earlier_shas(b, "shard2"), (), b)
+            self.assertEqual(F.gguf_earlier_shas(b, "mmproj"), (), b)
+        self.assertEqual(F.gguf_earlier_shas("UD-Q4_K_XL", "mtp"), ("397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",))
+        for b in F.GSQ_BUILDS:
+            self.assertEqual(F.gguf_earlier_shas(b, "shard1"), (), b)
 
     def test_advise_names_files_download_and_warnings(self):
         a = T.advise(24, 64, disk_free_gb=200)
@@ -301,22 +322,36 @@ class MillionContext(unittest.TestCase):
         self.assertFalse([n for n in dir(F) if "yarn" in n.lower() or "rope" in n.lower()], "Qwen4 never gets YaRN or rope scaling")
 
     def test_one_maximum_per_source(self):
-        """0.2.26: the .strata builds (strata-q4-lite, elastic K/V) go up to 512K; the three UD GGUF builds up to 1M.  One table: fit, setup, the TUI, the catalog row, the MCP row and the app read it."""
+        """One maximum per source, one table (fit, setup, the TUI, the catalog row, the MCP row and the app read it): 0.2.27 lifted the .strata cap (512K in 0.2.26) because the engine's elastic K/V grows to 1M (kvgrow:
+        Compact and Ultra 3/3 at 1M), so every build goes up to 1M; a source with a smaller maximum only has to say so in CONTEXTS_STRATA."""
         from strata_control import qwen4_family as F
-        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288])
-        for b in F.BUILDS:
-            self.assertEqual(QF.contexts_for(b), QF.CONTEXTS_STRATA, b)
-            self.assertEqual(QF.max_context_for(b), 524288, b)
-            self.assertEqual(QF.clamp_context(b, 1048576), 524288, b)
-            self.assertEqual(QF.clamp_context(b, 262144), 262144, b)
+        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288])          # the released strata-q4-lite (0.1.74) stops at 512K; 1M comes with F.ENGINE_FEATURE_MIN["context_1m"]
+        self.assertEqual(QF.MAX_CONTEXT_STRATA, 524288)
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
+            for b in F.BUILDS:
+                self.assertEqual(QF.contexts_for(b), QF.CONTEXTS_STRATA, b)
+                self.assertEqual(QF.max_context_for(b), 524288, b)
+                self.assertEqual(QF.clamp_context(b, 1048576), 524288, b)
+                self.assertEqual(QF.clamp_context(b, 262144), 262144, b)
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "524288")
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: F.ENGINE_FEATURE_MIN["context_1m"]):
+            for b in F.BUILDS:
+                self.assertEqual(QF.contexts_for(b), QF.CONTEXTS, b)
+                self.assertEqual(QF.max_context_for(b), 1048576, b)
+                self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
+                self.assertEqual(QF.clamp_context(b, 2097152), 1048576, b)
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
         for b in F.GGUF_BUILDS:
             self.assertEqual(QF.contexts_for(b), QF.CONTEXTS, b)
             self.assertEqual(QF.max_context_for(b), 1048576, b)
             self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
         self.assertIsNone(QF.clamp_context("Compact", None))
-        # the engine's flags carry the clamp (a saved or typed 1M never reaches strata-q4-lite)
-        args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
-        self.assertEqual(args[args.index("--max-ctx") + 1], "524288")
+        # the engine's flags carry the clamp: more than the maximum does not reach the engine
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: F.ENGINE_FEATURE_MIN["context_1m"]):
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=4194304, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
         gguf = F.gguf_engine_args("t.gguf", "s2.gguf", ctx=1048576, kv="int8", backend="cuda")
         self.assertEqual(gguf[gguf.index("--max-context") + 1], "1048576")
 
@@ -474,7 +509,7 @@ class MtpSpecK(unittest.TestCase):
         self.assertEqual(g[g.index("--spec") + 1], "3")
         self.assertEqual(F.MTP_SPEC_CONFIG_KEY, "qwen4_mtp_spec")
         self.assertEqual(F.MTP_REPO, "Qwen/Qwen4-35B-A3B")                                       # the host name is only in setup.py
-        self.assertEqual(F.HF_REVISION, "849378c8db0d4537b7c6731738147378729d8920")
+        self.assertEqual(F.HF_REVISION, "e45bb9529f2e6c3f4c2c91984926a3e1619f296d")
         self.assertEqual(F.GGUF_MTP_CHAIN, ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py"))
         self.assertEqual(QF.MTP_AUTO_MIN_VRAM_GIB, 6.0)
 
@@ -506,7 +541,9 @@ class StrataFloors(unittest.TestCase):
         self.assertEqual(QF.mode_of("Compact", 6.0, 64.0), "hybrid")
         a = QF.advise(12.0, 16.0, build="Balanced")
         self.assertEqual(a["mode"], "drive")
-        self.assertTrue(any("read from the drive" in w and "never wrong" in w for w in a["warnings"]), a["warnings"])
+        self.assertTrue(any(re.fullmatch(r"Balanced needs about \d+ GB; this PC has \d+ GB\.", w) for w in a["warnings"]), a["warnings"])        # one short factual line
+        self.assertFalse(any("never wrong" in w or "least-used" in w for w in a["warnings"]), a["warnings"])
+        self.assertNotIn("never wrong", QF.MODE_WORDS["drive"])
         self.assertIn("drive", QF.MODE_WORDS)
 
     def test_a_small_card_is_a_hint_not_a_block(self):
@@ -525,6 +562,73 @@ class StrataFloors(unittest.TestCase):
         self.assertFalse(QF.strata_below_floor("Compact", 8.0))
         self.assertTrue(QF.strata_below_floor("Compact", 12.0, backend="hip"))
         self.assertEqual(QF.recommend(12.0, 64.0)["build"], "Compact")                              # recommend() is unchanged
+
+
+class MtpSidecarSelectionAndValidation(unittest.TestCase):
+    """Explicit standalone MTP sidecar precedence, validation, and packing flags (#8644)."""
+
+    def test_precedence_cli_over_env_over_gguf_file(self):
+        p, src = F.mtp_sidecar_choice("/cli/mtp.gguf", env={F.MTP_SIDECAR_ENV: "/env/mtp.gguf"}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((p, src), (Path("/cli/mtp.gguf"), "cli"))
+        p, src = F.mtp_sidecar_choice(None, env={F.MTP_SIDECAR_ENV: "/env/mtp.gguf"}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((p, src), (Path("/env/mtp.gguf"), "env"))
+        p, src = F.mtp_sidecar_choice("   ", env={F.MTP_SIDECAR_ENV: "  "}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((p, src), (Path("/own/mtp.gguf"), "gguf-file"))
+        self.assertEqual(F.mtp_sidecar_choice(None, env={}, own_mtp=None), (None, None))
+
+    def test_validate_supported_and_invalid_sidecars(self):
+        import json
+        import struct
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            good_gguf = d / "mtp-1207.gguf"
+            good_gguf.write_bytes(b"GGUF\x03\x00\x00\x00rest")
+            self.assertEqual(F.validate_mtp_sidecar(good_gguf, gguf=True, metal=False), ("gguf", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_gguf, gguf=False, metal=False)[1])
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_gguf, gguf=True, metal=True)[1])
+            bad_gguf = d / "bad.gguf"
+            bad_gguf.write_bytes(b"NOPE1234")
+            self.assertIn("GGUF magic", F.validate_mtp_sidecar(bad_gguf, gguf=True)[1])
+            empty_gguf = d / "empty.gguf"
+            empty_gguf.write_bytes(b"")
+            self.assertIn("empty", F.validate_mtp_sidecar(empty_gguf, gguf=True)[1])
+            good_sf = d / "mtp-head.safetensors"
+            hdr = json.dumps({"mtp.fc_embedding.weight": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}).encode("utf-8")
+            good_sf.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 4)
+            self.assertEqual(F.validate_mtp_sidecar(good_sf, gguf=True, metal=False), ("safetensors", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_sf, gguf=False, metal=False)[1])
+            bad_sf = d / "bad.safetensors"
+            bad_sf.write_bytes(struct.pack("<Q", 9999) + b"{}")
+            self.assertIn("invalid header length", F.validate_mtp_sidecar(bad_sf, gguf=True)[1])
+            empty_hdr_sf = d / "empty_hdr.safetensors"
+            empty_hdr_sf.write_bytes(struct.pack("<Q", 2) + b"{}")
+            self.assertIn("empty tensor header", F.validate_mtp_sidecar(empty_hdr_sf, gguf=True)[1])
+            rt = d / "custom-rt"
+            rt.mkdir()
+            self.assertIn("dense.bin", F.validate_mtp_sidecar(rt, gguf=True)[1])
+            (rt / "dense.bin").write_bytes(b"rt")
+            self.assertEqual(F.validate_mtp_sidecar(rt, gguf=True, metal=False), ("rt", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(rt, gguf=False, metal=False)[1])
+            self.assertIn(F.METAL_MTP_GGUF, F.validate_mtp_sidecar(rt, gguf=True, metal=True)[1])
+            (d / F.METAL_MTP_GGUF).write_bytes(b"m")
+            self.assertEqual(F.validate_mtp_sidecar(rt, gguf=True, metal=True), ("rt", None))
+            strata = d / "custom-mtp.strata"
+            strata.write_bytes(b"STRATA\x00\x01")
+            self.assertEqual(F.validate_mtp_sidecar(strata, gguf=False, metal=False), ("strata", None))
+            self.assertEqual(F.validate_mtp_sidecar(strata, gguf=True, metal=True), ("strata", None))
+            self.assertIn("not a .strata file", F.validate_mtp_sidecar(strata, gguf=True, metal=False)[1])
+            self.assertIn("does not exist", F.validate_mtp_sidecar(d / "missing.gguf", gguf=True)[1])
+            txt = d / "notes.txt"
+            txt.write_bytes(b"hello")
+            self.assertIn("unsupported", F.validate_mtp_sidecar(txt, gguf=True)[1])
+
+    def test_pack_args_select_native_for_gguf_and_q8_for_safetensors(self):
+        self.assertEqual(F.mtp_sidecar_pack_args("/a/mtp.gguf", "/o/rt", "gguf"), ["--gguf", "/a/mtp.gguf", "--out", "/o/rt", "--experts", "native"])
+        self.assertEqual(F.mtp_sidecar_pack_args("/a/mtp.safetensors", "/o/rt", "safetensors"), ["--safetensors", "/a/mtp.safetensors", "--out", "/o/rt", "--experts", "q8_0"])
+        with self.assertRaises(ValueError):
+            F.mtp_sidecar_pack_args("/a/rt", "/o/rt", "rt")
 
 
 if __name__ == "__main__":

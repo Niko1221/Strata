@@ -177,29 +177,29 @@ class EngineReading(unittest.TestCase):
     def read(self, rel):
         return (self.metal / rel).read_text(encoding="utf-8", errors="replace")
 
-    def test_the_mpp_kernel_files_are_the_known_six(self):
+    def test_the_mpp_kernel_files_are_the_known_seven(self):
         got = sorted(p.name for p in (self.metal / "kernels").glob("*.metal")
                      if "MetalPerformancePrimitives/MetalPerformancePrimitives.h" in p.read_text(encoding="utf-8", errors="replace").replace("\r", "")
                      and re.search(r"(?m)^\s*#\s*include\s*<MetalPerformancePrimitives/", p.read_text(encoding="utf-8", errors="replace")))
-        self.assertEqual(got, ["dense_mm.metal", "gdn_tprobe.metal", "mm_bench.metal", "mm_i8.metal", "moe_mm.metal", "qsa_prompt.metal"])
+        self.assertEqual(got, ["dense_mm.metal", "gdn_tprobe.metal", "mm_bench.metal", "mm_i8.metal", "moe_mm.metal", "q4m_mm.metal", "qsa_prompt.metal"])
         eng = [p.name for p in (self.metal / "src" / "engine" / "msl").glob("*.metal") if "MetalPerformancePrimitives" in p.read_text(encoding="utf-8", errors="replace")]
         self.assertEqual(eng, [])
 
-    def test_only_three_libraries_hold_them(self):
+    def test_only_four_libraries_hold_them(self):
         libs = self.read("src/engine/msl_libs.h")
         holders = []
         for chunk in libs.split("inline MslLib ")[1:]:
             name = re.match(r"(lib_\w+)\(", chunk).group(1)
             code = "\n".join(ln.split("//")[0] for ln in chunk.splitlines())
-            if re.search(r"dense_mm|moe_mm|qsa_prompt|mm_bench|mm_i8|gdn_tprobe", code.split("inline", 1)[0]):
+            if re.search(r"dense_mm|moe_mm|qsa_prompt|mm_bench|mm_i8|gdn_tprobe|q4m_mm", code.split("inline", 1)[0]):
                 holders.append(name)
-        self.assertEqual(sorted(holders), ["lib_coop_probe", "lib_prompt", "lib_prompt_qsa"])
+        self.assertEqual(sorted(holders), ["lib_coop_probe", "lib_prompt", "lib_prompt_qsa", "lib_q4m_mm"])
 
     def test_those_libraries_and_the_probe_are_compiled_at_the_known_sites_only(self):
         sites = {}
         for p in list((self.metal / "src").rglob("*.cpp")) + list((self.metal / "src").rglob("*.inc")) + list((self.metal / "src").rglob("*.mm")):
             txt = p.read_text(encoding="utf-8", errors="replace")
-            for pat in (r"lib_prompt\(", r"lib_prompt_qsa\(", r"lib_coop_probe\(", r"mm_bench\.metal", r"dense_mm\.metal|moe_mm\.metal|qsa_prompt\.metal"):
+            for pat in (r"lib_prompt\(", r"lib_prompt_qsa\(", r"lib_coop_probe\(", r"lib_q4m_mm\(", r"mm_bench\.metal", r"dense_mm\.metal|moe_mm\.metal|qsa_prompt\.metal|q4m_mm\.metal"):
                 for m in re.finditer(pat, txt):
                     line = txt.count("\n", 0, m.start())
                     # a comment names kernels without compiling them
@@ -227,6 +227,15 @@ class EngineReading(unittest.TestCase):
         self.assertIn('if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;', (self.metal / "tests" / "coop_probe.h").read_text(encoding="utf-8"))
         self.assertEqual(len(re.findall(r"\bm5_layout\(\)", window)), 3)   # the definition and the two decode callers
         self.assertEqual(len(re.findall(r"[^:\w]coop_k4\(", chain + window)), 3)   # b.k4 in pc_setup, the declaration, m5_layout
+        # (4) the .strata experts of a chunk on the matrix units (q4m_mm.metal, an MPP kernel): its library is compiled in pc_setup only, inside the
+        # b.k4 block (the M5 layout needs macOS 26), and nowhere else; the other .strata chunk kernels (q4m_unrot_f16) are in a library without MPP
+        self.assertEqual(len(re.findall(r"lib_q4m_mm\(", chain + window)), 1)
+        i = chain.index("lib_q4m_mm()")
+        self.assertIn("sx_on_ && b.k4", chain[max(0, i - 2500):i])
+        self.assertNotIn("q4m_mm.metal", "\n".join(ln.split("//")[0] for ln in (chain + window).splitlines()))
+        self.assertNotIn("MetalPerformancePrimitives", (self.metal / "kernels" / "q4m_moe.metal").read_text(encoding="utf-8"))
+        # (5) the emulation the proof of all this runs on: STRATA_METAL_EMULATE_PRE26=1 makes the compile of any library that includes MPP fail
+        self.assertIn("STRATA_METAL_EMULATE_PRE26", self.read("src/mtl_rt.mm"))
 
 
 if __name__ == "__main__":

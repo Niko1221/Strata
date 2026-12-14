@@ -90,6 +90,35 @@ def decode_sk(raw, code: str, e8p_table: np.ndarray | None = None) -> np.ndarray
     return (qf * eff).reshape(n * QK_S)
 
 
+def decode_sk_parts(raw, code: str):
+    """The same weights as decode_sk, as (qi, dd): integer codes qi int8 [n, 256] and the scale of each 64-group dd float32 [n, 4], with
+    weight = qi * dd exactly (the half-integer codes S2_K..S6_K are doubled: qi = 2 (q - half), dd = eff / 2).  S1.5 and S8_K: qi = the trit / the int8, dd = eff.
+    Not for S2_E8P (magnitudes from a table)."""
+    sb = SB_BYTES[code]
+    b = np.frombuffer(raw, dtype=np.uint8) if not isinstance(raw, np.ndarray) else raw.reshape(-1)
+    b = b.reshape(-1, sb)
+    n = b.shape[0]
+    D = np.ascontiguousarray(b[:, :2]).view(np.float16).reshape(n).astype(np.float32)
+    u = b[:, 2:6].astype(np.float32)
+    eff = D[:, None] * (u / 255.0)   # [n, 4]
+    pl = b[:, 6:]
+    if code == "S1.5":
+        tr = _T5[pl.astype(np.int64)].reshape(n, 260)[:, :256]
+        return tr.astype(np.int8), eff.astype(np.float32)
+    if code == "S8_K":
+        return pl.view(np.int8).reshape(n, 256).copy(), eff.astype(np.float32)
+    if code == "S2_E8P":
+        raise ValueError(code)
+    bits = int(code[1])
+    full = decode_sk(raw, code, None).reshape(n, 4, 64)
+    # recover the integer codes from the float weights' own scale: q2 = 2 (q - half) = round(2 w / eff)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q2 = np.where(eff[:, :, None] > 0, np.rint(2.0 * full / eff[:, :, None]), 0.0)
+    if np.abs(q2).max() > 127:
+        raise ValueError("%s: code out of the int8 range" % code)
+    return q2.reshape(n, 256).astype(np.int8), (eff / 2.0).astype(np.float32)
+
+
 def fwht128_cols(x: np.ndarray) -> np.ndarray:
     """Normalised Walsh-Hadamard (Sylvester order) on every consecutive 128 block of the last axis."""
     shp = x.shape
