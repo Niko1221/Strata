@@ -70173,7 +70173,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 5187,
+     "line": 5191,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -70192,9 +70192,9 @@
    "since": null,
    "last_commit": "546b6321db",
    "last_date": "2026-12-13",
-   "status": "opt-in",
+   "status": "default",
    "owner": "program/generate",
-   "note": "#9688: =1 on a discrete gfx103x card sets ten decode defaults (STRATA_HIP_EXP8, GR_RDNA, ADAPT_OVERLAP, SH_STREAM, SIDE_MIXER=2, ROUTE_WIN, B6_MMVQ_ROWS, Q80_ROWS1, FUSE_WAIT, FUSE_HITS); a value the person set wins. HIP only.",
+   "note": "#9688: on a discrete gfx103x card. Unset: nine decode settings are the default (STRATA_HIP_EXP8, ADAPT_OVERLAP, SH_STREAM, SIDE_MIXER=2, ROUTE_WIN, B6_MMVQ_ROWS, Q80_ROWS1, FUSE_WAIT, FUSE_HITS; same tokens on an RX 6700 XT gfx1031). =1 adds STRATA_GR_RDNA=1 (changes the answer: opt-in). =0 or STRATA_DEFAULTS=026: none. A value the person set wins. HIP only.",
    "retire_after": "",
    "retired_in": ""
   },

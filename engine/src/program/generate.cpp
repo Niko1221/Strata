@@ -5199,11 +5199,18 @@ int main(int argc, char** argv) {
 #endif
     }
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (const char* v = std::getenv("STRATA_RDNA2_PERF"); v != nullptr && std::atoi(v) != 0) {
+    // STRATA_RDNA2_PERF (#9688) on a discrete RDNA2 card (gfx103x).  Unset: the preset without STRATA_GR_RDNA is the default there, measured
+    // on an RX 6700 XT (gfx1031, Qwen4-35B-A3B GSQ-RCO-IQ2_S): each of its 9 settings alone and all 9 together give the same greedy tokens
+    // as without them.  =1: the whole preset, STRATA_GR_RDNA=1 included (it changes the answer: opt-in).  =0 (or STRATA_DEFAULTS=026): none.
+    // A setting already in the environment is left as it is.
+    const char* rdna2_perf = std::getenv("STRATA_RDNA2_PERF");
+    const bool rdna2_full = rdna2_perf != nullptr && rdna2_perf[0] != '\0' && std::atoi(rdna2_perf) != 0;
+    const bool rdna2_default = (rdna2_perf == nullptr || rdna2_perf[0] == '\0') && !strata::qwen_defaults_026();
+    if (rdna2_full || rdna2_default) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, primary_device) == cudaSuccess &&
             !p.integrated && p.warpSize == 32 &&
-            std::strstr(p.gcnArchName, "gfx103") != nullptr) {
+            strata::kernels::gfx_arch_is_gfx103x(p.gcnArchName)) {
             auto set_rdna2_default = [](const char* name, const char* val) {
                 if (std::getenv(name) != nullptr) return;
 #if defined(_WIN32)
@@ -5224,8 +5231,13 @@ int main(int argc, char** argv) {
                 {"STRATA_FUSE_WAIT", "1"},
                 {"STRATA_FUSE_HITS", "1"},
             };
-            for (const auto& kv : kRdna2Perf) set_rdna2_default(kv[0], kv[1]);
-            std::fprintf(stderr, "strata: RDNA2 perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", p.gcnArchName);
+            for (const auto& kv : kRdna2Perf)
+                if (rdna2_full || std::strcmp(kv[0], "STRATA_GR_RDNA") != 0) set_rdna2_default(kv[0], kv[1]);
+            if (rdna2_full)
+                std::fprintf(stderr, "strata: RDNA2 perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", p.gcnArchName);
+            else
+                std::fprintf(stderr, "strata: RDNA2 perf preset ON without STRATA_GR_RDNA (the %s default; STRATA_RDNA2_PERF=0 turns it off, =1 adds "
+                                     "STRATA_GR_RDNA)\n", p.gcnArchName);
         }
     }
 #endif
