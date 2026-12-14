@@ -13,6 +13,7 @@ export interface LoadInstalled {
   lowRamMode?: string | null;
   draftLayer?: boolean | null;
   q4Loop?: string | null;
+  q4Ple?: string | null;
 }
 export interface LoadChoices {
   context: number;
@@ -28,6 +29,7 @@ export interface LoadChoices {
   q4Own: boolean;                 // a Qwen4 .strata tier (it has the Loop choice)
   tunedKv?: string;
   tunedLowRam?: string;
+  q4Ple?: string;                 // the word table (PLE) the page shows for a kquants build or GSQ-RCO-IQ3_S (absent elsewhere): another table than the saved one prepares again (setup fetches only the missing table)
 }
 export function loadsAsIs(installed: LoadInstalled | undefined, c: LoadChoices): boolean {
   return !!installed?.ready && !installed.settings_epoch?.refresh && c.context === installed.context
@@ -35,5 +37,6 @@ export function loadsAsIs(installed: LoadInstalled | undefined, c: LoadChoices):
     && (!installed.kv || c.kv === installed.kv || c.kv === c.tunedKv)
     && (c.lowRam === (installed.lowRamMode ?? 'auto') || c.lowRam === c.tunedLowRam)
     && !((c.isLingSelected || c.isQ4Selected) && c.lingMtp === 'on' && installed.draftLayer === false)
-    && !(c.q4Own && c.q4Loop === 'on' && installed.q4Loop !== 'on');
+    && !(c.q4Own && c.q4Loop === 'on' && installed.q4Loop !== 'on')
+    && !(c.q4Ple !== undefined && c.q4Ple !== (installed.q4Ple ?? 'default'));
 }

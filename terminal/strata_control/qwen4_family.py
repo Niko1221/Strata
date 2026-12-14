@@ -231,7 +231,7 @@ def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
         return False
 
 
-def gsq_hidden(build, backend=None, components=None) -> str | None:
+def gsq_hidden(build, backend=None, components=None, *, public: bool | None = None) -> str | None:
     """Why a GSQ-RCO build (ISTA-DASLab's GGUFs, GSQ_BUILDS) is not offered here, one plain sentence, or None when it is (and for every other build: never hidden by this).  The engine holds the types of these files on
     NVIDIA, AMD and Intel Arc only (GGUF_QUANTS[...]["backends"]; GSQ-RCO-Q2_K_XL: Intel Arc only); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
     is not judged (the install fetches the current one).  UD-Q4_K_M is not a GSQ-RCO build but is hidden here too from an app whose tables do not name it (APP_FEATURE_MIN["ud_q4_k_m"])."""
@@ -240,7 +240,7 @@ def gsq_hidden(build, backend=None, components=None) -> str | None:
     if build not in GSQ_BUILDS:
         return None
     be = str(backend or "cuda").lower()
-    if build in KQ_BUILDS and not KQ_PUBLIC:                 # the kquants' repo is private until its makers publish it: never offered (setup takes them only from files on the disk)
+    if build in KQ_BUILDS and not (KQ_PUBLIC if public is None else public):      # the kquants' repo is private until its makers publish it: never offered (setup takes them only from files on the disk: public=True judges the rest)
         return f"{GGUF_QUANTS[build]['title']}: {KQ_NOT_PUBLIC}"
     if be not in kq_backends(build, components):
         return f"{GGUF_QUANTS[build]['title']} is not offered on {_BACKEND_WORDS.get(be, be)}: its engine has no kernels for these files' expert types yet"

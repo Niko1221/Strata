@@ -114,6 +114,12 @@ class Offer(unittest.TestCase):
         """The Terminal's --gguf-dir with the private files a tester already has: not refused for being unpublished (nothing is downloaded)."""
         src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
         self.assertIn("model in qwen4_family.KQ_BUILDS and not qwen4_family.KQ_PUBLIC and getattr(a, \"gguf_dir\", None)", src)
+        self.assertIn("qwen4_family.gsq_hidden(model, backend, public=True)", src)          # the files on the disk skip only the "not published" reason: engine, app and backend still decide
+        with engine(None):
+            self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", "cuda", public=True))
+            self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal", public=True))
+        with engine("0.1.80"):
+            self.assertIn("needs engine", F.gsq_hidden("GSQ-RCO-Q4_K_S", "hip", public=True))
 
 
 class PleChoice(unittest.TestCase):

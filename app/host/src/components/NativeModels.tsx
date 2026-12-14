@@ -86,7 +86,6 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const lingNoEngine = !!ling && ling.engine_exists === false;        // this make of card has no Ling engine yet (Intel until SYCL exists): the download would be for nothing
     const isGgufSelected = selectedFamily?.family === HY4_FAMILY && selectedSize?.format === 'gguf';        // AngelSlim's Hy4-Flash GGUF build (NVIDIA): its own Context-memory choice (INT8 or FP16)
     const installed = native?.installed?.models.find(m => m.model === selectedSize?.id), listPending = installedListPending(native);
-    const q4PleChanged = q4PleOptions.length > 0 && q4Ple !== (installed?.q4Ple ?? 'default');      // a word table other than the saved one: the Load goes through setup (it fetches the missing table, checks it, then points the model at it)
     // The sizes this model offers for the conversation context; it opens at 128K (or its largest size when that is smaller).
     const contextList = (isQ4Selected ? (q4?.contexts?.length ? q4.contexts : qwen4Contexts(selectedSize?.model)) : null) ?? native?.catalog?.contexts ?? [8192, 32768, 65536, 131072, 262144];        // Qwen4: its own menu, one maximum per source (qwen4_fit.contexts_for: UD GGUF up to 1M, .strata up to 512K)
     useEffect(() => { const top = isQ4Selected && contextList.length ? Math.max(...contextList) : 0; if (top && context > top) setContext(top); }, [isQ4Selected, contextList, context]);        // a build with a smaller maximum takes the largest context it has
@@ -227,7 +226,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
             if (!contextPicked)    // a context the person picked stays; otherwise 128K
                 setContext(defaultContext(contextList));
         }
-    }, [selectedSize?.id, installed?.model, installed?.ready, installed?.context, installed?.contextChosen, installed?.kv, installed?.lowRamMode, installed?.drafting, installed?.lingMtp, installed?.q4Loop, installed?.q4Ple, installed?.resourceProfile]);    // drafting too: the saved choice that arrives after the page opened (an app restart) is the one shown, not Auto (0.2.15 release test)
+    }, [selectedSize?.id, installed?.model, installed?.ready, installed?.context, installed?.contextChosen, installed?.kv, installed?.lowRamMode, installed?.q4Ple, installed?.drafting, installed?.lingMtp, installed?.q4Loop, installed?.resourceProfile]);    // drafting too: the saved choice that arrives after the page opened (an app restart) is the one shown, not Auto (0.2.15 release test)
     const pickVision = (next: string) => { if (selectedSize) visionPicks.current.set(selectedSize.id, next); setVision(next); };
     useEffect(() => { if (jobId && job?.state === 'done' && job.id !== toastedJob && (job.kind === 'load' || job.kind === 'install')) {
         setToastedJob(job.id);
@@ -253,7 +252,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     // The model is on this computer and only its picture files are missing: the Load fetches those files itself (about 0.9 GB, once) and goes on; it does not run the installer again.
     const picturesByLoad = fetchesPictures(selectedSize, native?.packaged);
     async function load() { if (!selectedSize)
-        return; setPlan(null); setDrafterGb(null); await perform(async () => { if (installed && !q4PleChanged && loadsAsIs(installed, { context, vision, kv, lowRam, lingMtp, q4Loop, imagesOffered: !!selectedSize?.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow?.fields.kv, tunedLowRam: tunedNow?.fields.lowRam })) {
+        return; setPlan(null); setDrafterGb(null); await perform(async () => { if (installed && loadsAsIs(installed, { context, vision, kv, lowRam, lingMtp, q4Loop, imagesOffered: !!selectedSize?.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow?.fields.kv, tunedLowRam: tunedNow?.fields.lowRam, ...(q4PleOptions.length ? { q4Ple } : {}) })) {
         const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: expert && multiple, ...(draftingChoices ? { values: { drafting } } : isLingSelected && (lingMtp !== (installed?.lingMtp ?? 'auto') || lingSkip !== (installed?.lingSkip ?? 'off')) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { ling_mtp: lingMtp } : {}), ...(lingSkip !== (installed?.lingSkip ?? 'off') ? { ling_skip: lingSkip } : {}) } } : isQ4Selected && (lingMtp !== (installed?.lingMtp ?? 'auto') || (q4Own && q4Loop !== (installed?.q4Loop ?? 'off'))) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { q4_mtp: lingMtp } : {}), ...(q4LoopReady && q4Loop !== (installed?.q4Loop ?? 'off') ? { q4_loop: q4Loop } : {}) } } : {}), ...(roleCards.length > 1 ? (roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : cardsGpus.length ? { gpus: cardsGpus, gpusFromRecommendation: true, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : {}) : {}) } });
         setJobId(result.id);
     }
@@ -425,12 +424,10 @@ function LoopInfo() {
 }
 function Qwen4Plan({ selectedModel, q4, loop, onLoop, loopOffered, pleOptions, ple, onPle, disabled }: { q4: NonNullable<CatalogVersion['qwen4']>; loop: string; onLoop: (v: string) => void; loopOffered: boolean; pleOptions: NonNullable<NonNullable<CatalogVersion['qwen4']>['ple_options']>; ple: string; onPle: (v: string) => void; selectedModel?: string; disabled: boolean }) {
     const loopReady = qwen4LoopReady(selectedModel, q4.backend);        // Loop (2 steps) per build and backend: qwen4_family.LOOP_READY, mirrored in lib/qwen4.ts
-    if (!loopOffered || q4.engine_exists === false)
-        return null;
     // The word table (PLE) of a kquants build or GSQ-RCO-IQ3_S: Standard by default, Full precision (BF16) on request. No paragraph under the card (owner rule): the size is in the option, and the one
     // line when this computer reads the table from the drive is the option's own text and tooltip (Control's ple_options[].note); what the table is goes in the tooltip (ple_hint).
     const picked = pleOptions.find(o => o.id === ple) ?? pleOptions[0];
     const pleRow = pleOptions.length ? <div className="native-choice__col"><span className="native-choice__label" title={q4.ple_hint ? tr(q4.ple_hint) : undefined}>{tr("Word table")}</span><Select ariaLabel={tr("Word table")} value={picked?.id ?? 'default'} disabled={disabled} options={pleOptions.map(o => ({ value: o.id, label: o.note ? tr("{0} · {1} GB · streams from the drive here", [tr(o.label), o.gb.toFixed(1)]) : tr("{0} · {1} GB", [tr(o.label), o.gb.toFixed(1)]), title: o.note ? tr(o.note) : q4.ple_hint ? tr(q4.ple_hint) : undefined }))} onChange={v => onPle(String(v))}/></div> : null;
     const loopRow = <div className="native-choice__col"><span className="native-choice__label">{tr("Loop (2 steps)")}<LoopInfo/></span><Select ariaLabel={tr("Loop (2 steps)")} value={loopReady ? loop : 'off'} disabled={disabled || !loopReady} options={[{ value: 'off', label: tr("Off") }, { value: 'on', label: tr("On") }]} onChange={v => onLoop(String(v))}/></div>;
-    return <div className="native-qwen4-plan"><div className="native-choice__row">{loopRow}{pleRow}</div></div>;
+    return loopOffered && q4.engine_exists !== false ? <div className="native-qwen4-plan"><div className="native-choice__row">{loopRow}{pleRow}</div></div> : null;
 }

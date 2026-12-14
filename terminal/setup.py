@@ -13780,7 +13780,10 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if model and model not in qwen4_family.ALL_BUILDS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
     if model in qwen4_family.KQ_BUILDS and not qwen4_family.KQ_PUBLIC and getattr(a, "gguf_dir", None):
-        say(f"  {model}: not published yet; using the files in {a.gguf_dir} (checked by size and SHA-256).")       # testers: the private files already on the disk; nothing is downloaded
+        why = qwen4_family.gsq_hidden(model, backend, public=True)                 # testers: the private files already on the disk (nothing is downloaded); the engine, the app and this backend still decide
+        if why:
+            fail(why, "choose another build")
+        say(f"  {model}: not published yet; using the files in {a.gguf_dir} (checked by size and SHA-256).")
     elif model in qwen4_family.GSQ_BUILDS and qwen4_family.gsq_hidden(model, backend):
         fail(qwen4_family.gsq_hidden(model, backend), "choose another build" + (", or give the files you have with --gguf-dir" if model in qwen4_family.KQ_BUILDS else ""))
     if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes

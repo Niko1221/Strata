@@ -138,5 +138,13 @@
  "q479": "Für dieses Modell ist eine neuere Datei (v3) verfügbar. Ihre aktuelle Datei funktioniert weiter. Das Update lädt {0} herunter und ersetzt sie erst, wenn die neue Datei vollständig und geprüft ist.",
  "q480": "Später",
  "q481": "v3 läuft auf diesem PC möglicherweise langsamer.",
- "q482": "Das Update installiert zuerst die neuere Qwen4-Engine und lädt dann die neue Datei herunter. Lässt sich die Engine nicht installieren, bleibt alles andere unverändert."
+ "q482": "Das Update installiert zuerst die neuere Qwen4-Engine und lädt dann die neue Datei herunter. Lässt sich die Engine nicht installieren, bleibt alles andere unverändert.",
+ "q483": "Worttabelle",
+ "q484": "{0} · {1} GB",
+ "q485": "{0} · {1} GB · wird hier vom Laufwerk gelesen",
+ "q486": "Standard",
+ "q487": "Volle Genauigkeit (BF16)",
+ "q488": "Die Worttabelle, in der das Modell Wörter nachschlägt. Volle Genauigkeit behält sie genau so, wie Qwen sie erstellt hat; sie ist ein größerer Download und braucht mehr Speicher, um im RAM zu bleiben. Die Standardtabelle ist kleiner und wird von den meisten verwendet.",
+ "q489": "Belegt etwa 41 GB mehr Speicherplatz; auf diesem PC wird sie von der SSD gelesen und kann langsamer sein.",
+ "q490": "Belegt etwa 41 GB mehr Speicherplatz; auf diesem Mac wird sie von der SSD gelesen und kann langsamer sein."
 }
