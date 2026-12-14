@@ -14359,6 +14359,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GR_DOWN_HIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5178,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "HIP: the Q8_0 hyper-connection down projection runs gr_down_q8_hip_kernel (low register use, w_norm read once): 1 = rows per warp from STRATA_GR_DOWN_RPW (default 1), 2 = 1 row per warp up to 4 tokens and 2 above. Not proven bitwise; prints a LOSSY line the first time. Off unless 1 or more.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GR_DOWN_MAX4",
    "backends": [
     "cuda-hip",
@@ -14399,6 +14427,34 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[reviewed] Code says opt-in, bitwise; only a combined-flags slowdown, no explicit not-shipped verdict. [src/kernels/cuda/fused_gr.cu:1641]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GR_DOWN_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 1491,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "The staged hyper-connection down projection keeps 2 or 3 weight tiles in flight (gr_down_staged_pf_kernel) for the launches of 1 to 6 tokens that are not split into token groups. Same sums in the same order as the staged kernel; checked bit for bit by gr_parity_down_pf2 / gr_parity_down_pf3. Off unless 2 or 3; prints one line.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -15271,6 +15327,34 @@
    "status": "research",
    "owner": "sycl/kernels",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GR_UP_HIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5184,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "HIP: the Q8_0 hyper-connection up projection of a multi-token read runs gr_up_q8_hip_q32_kernel where the q8_mixed output is wanted: 1 = 256 threads, 2 = 512 threads, 3 = 512 threads for 1 to 2 and 5 or more tokens. Not proven bitwise; prints a LOSSY line the first time. Off unless 1 to 3.",
    "retire_after": "",
    "retired_in": ""
   },
