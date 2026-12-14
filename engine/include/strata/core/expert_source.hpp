@@ -1203,8 +1203,7 @@ private:
     // Bounded CUDA file-backed DMA pinning: one contiguous experts.bin layer at a time.
     // The range remains registered until the copy-stream event completes; never used for GGUF roles or staging.
     mutable std::mutex adaptive_file_pin_mu_;
-    uintptr_t adaptive_file_pin_begin_ = 0;
-    size_t adaptive_file_pin_bytes_ = 0;
+    std::vector<std::pair<uintptr_t, size_t>> adaptive_file_pin_ranges_;  // merged, page-aligned registered ranges
     int64_t adaptive_file_pin_layer_ = -1;
     void* adaptive_file_pin_event_ = nullptr;  // cudaEvent_t, kept untyped in this public header
     bool adaptive_file_pin_event_live_ = false;
