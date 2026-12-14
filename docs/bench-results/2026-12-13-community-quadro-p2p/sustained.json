@@ -1,0 +1,98 @@
+{
+  "measurement": {
+    "ok": true,
+    "err": null,
+    "ttft_s": 81.172,
+    "total_s": 186.628,
+    "prompt_tokens": 130015,
+    "reused_tokens": 0,
+    "read_tokens": 130015,
+    "generated_tokens": 4000,
+    "prompt_tps": 1606.0,
+    "prompt_tps_source": "engine",
+    "decode_tps": 37.9,
+    "decode_tps_source": "engine",
+    "prompt_ms": 80953.9,
+    "decode_ms": 105484.9,
+    "drafts_offered": 3153,
+    "drafts_accepted": 2510
+  },
+  "checks": {
+    "KX-013": true,
+    "MR-029": true,
+    "VT-042": true,
+    "JL-057": true,
+    "QN-086": true
+  },
+  "response": {
+    "first": 81.17208977799964,
+    "total": 186.62833082199995,
+    "usage": {
+      "prompt_tokens": 130015,
+      "completion_tokens": 4000,
+      "total_tokens": 134015,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 130015,
+      "prompt_ms": 80953.9,
+      "prompt_per_token_ms": 0.623,
+      "prompt_per_second": 1606.0,
+      "predicted_n": 4000,
+      "predicted_ms": 105484.9,
+      "predicted_per_token_ms": 26.371,
+      "predicted_per_second": 37.9,
+      "draft_n": 3153,
+      "draft_n_accepted": 2510
+    },
+    "err": null,
+    "pieces": 3604
+  },
+  "finish_reason": "length",
+  "configuration": "stock_p2p",
+  "settings": {
+    "gpu": [
+      0,
+      1
+    ],
+    "gpu_order": "as_given",
+    "layer_split": "28",
+    "parallel": 1,
+    "qwen4_mtp_spec": 3,
+    "model_name": "qwen4-35b-a3b-gsq-rco-iq3_s",
+    "arch": "qwen4exp_q4_lite",
+    "args": [
+      "--pack",
+      "<pack>",
+      "--native",
+      "<trunk40-GSQ-RCO-IQ3_S.gguf>",
+      "--native-dense-gguf",
+      "<trunk40-GSQ-RCO-IQ3_S.gguf>",
+      "--ple-gguf",
+      "<Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf>",
+      "--expert-profile",
+      "<expert-profile-40x256.bin>",
+      "--expert-cache",
+      "auto",
+      "--prefill",
+      "4096",
+      "--vram-reserve-mib",
+      "512",
+      "--max-context",
+      "135168",
+      "--kv",
+      "int8",
+      "--spec",
+      "3",
+      "--ple-io",
+      "mmap",
+      "--mmap-experts"
+    ]
+  }
+}

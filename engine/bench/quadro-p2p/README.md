@@ -1,6 +1,8 @@
 # Qwen4 on two Quadro GPUs with a 16 MiB peer buffer
 
 **Experimental CUDA build, December 13, 2026.** The base is Strata `68d642db54d4e41054f74ff09d9d173dbcaa446d` (engine 0.1.79). Normal builds remain unchanged. [The patch](handoff.patch) and [window.hpp](window.hpp) contain the tested changes. [Results](results.json) and [100 measured requests](requests.csv) accompany this report.
+See the [4,000-token follow-up and replay scripts](../../../docs/bench-results/2026-12-13-community-quadro-p2p/README.md) for sustained generation on stock NVIDIA at 37.9 tokens/s.
+
 
 With the same peer build, nvdriver generated chat responses faster at the median. Stock NVIDIA processed prompts faster and saved 51.475 seconds on the source archive.
 

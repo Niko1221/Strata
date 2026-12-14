@@ -1,0 +1,48 @@
+stock_p2p short
+transfer check: 16 MiB on CUDA1 mapped for CUDA0 and CUDA1
+transfer check: decode 0 -> 1, 327808 bytes, peer VRAM
+transfer check: prefill 0 -> 1, 8716288 bytes, peer VRAM
+strata serve: prompt 45 tokens = 0 reused + 45 read in 947 ms (47.5 tok/s), 24 generated in 1082 ms (22.2 tok/s), drafts accepted 12 of 21, 1 checkpoints
+strata serve: file tier I/O this request: the OS read 3.6 MB from storage (0 major faults) for 13122.1 MB of expert reads
+
+stock_p2p retrieval
+transfer check: 16 MiB on CUDA1 mapped for CUDA0 and CUDA1
+transfer check: decode 0 -> 1, 327808 bytes, peer VRAM
+transfer check: prefill 0 -> 1, 134217728 bytes, peer VRAM
+strata serve: prompt 129923 tokens = 0 reused + 129923 read in 57037 ms (2277.9 tok/s), 102 generated in 2767 ms (36.9 tok/s), drafts accepted 65 of 71, 6 checkpoints
+strata serve: file tier I/O this request: the OS read 17463.2 MB from storage (296 major faults) for 58670.0 MB of expert reads
+
+stock_p2p long-code
+transfer check: 16 MiB on CUDA1 mapped for CUDA0 and CUDA1
+transfer check: decode 0 -> 1, 327808 bytes, peer VRAM
+transfer check: prefill 0 -> 1, 134217728 bytes, peer VRAM
+strata serve: prompt 130082 tokens = 0 reused + 130082 read in 473345 ms (274.8 tok/s), 102 generated in 1165 ms (87.6 tok/s), drafts accepted 64 of 71, 6 checkpoints
+strata serve: file tier I/O this request: the OS read 3598.6 MB from storage (161 major faults) for 59012.7 MB of expert reads
+
+stock_p2p sustained
+transfer check: 16 MiB on CUDA1 mapped for CUDA0 and CUDA1
+transfer check: decode 0 -> 1, 327808 bytes, peer VRAM
+transfer check: prefill 0 -> 1, 134217728 bytes, peer VRAM
+strata serve: prompt 130015 tokens = 0 reused + 130015 read in 80954 ms (1606.0 tok/s), 4000 generated in 105485 ms (37.9 tok/s), drafts accepted 2510 of 3153, 6 checkpoints
+strata serve: file tier I/O this request: the OS read 1836.6 MB from storage (5 major faults) for 58955.2 MB of expert reads
+
+experimental_p2p short
+transfer check: 16 MiB on CUDA1 mapped for CUDA0 and CUDA1
+transfer check: decode 0 -> 1, 327808 bytes, peer VRAM
+transfer check: prefill 0 -> 1, 8716288 bytes, peer VRAM
+strata serve: prompt 45 tokens = 0 reused + 45 read in 1534 ms (29.3 tok/s), 24 generated in 2043 ms (11.7 tok/s), drafts accepted 12 of 21, 1 checkpoints
+strata serve: file tier I/O this request: the OS read 559.4 MB from storage (0 major faults) for 13122.1 MB of expert reads
+
+experimental_p2p retrieval
+transfer check: 16 MiB on CUDA1 mapped for CUDA0 and CUDA1
+transfer check: decode 0 -> 1, 327808 bytes, peer VRAM
+transfer check: prefill 0 -> 1, 134217728 bytes, peer VRAM
+strata serve: prompt 129923 tokens = 0 reused + 129923 read in 58664 ms (2214.7 tok/s), 102 generated in 2361 ms (43.2 tok/s), drafts accepted 65 of 71, 6 checkpoints
+strata serve: file tier I/O this request: the OS read 5877.1 MB from storage (3 major faults) for 58670.0 MB of expert reads
+
+experimental_p2p long-code-3
+transfer check: 16 MiB on CUDA1 mapped for CUDA0 and CUDA1
+transfer check: decode 0 -> 1, 327808 bytes, peer VRAM
+transfer check: prefill 0 -> 1, 134217728 bytes, peer VRAM
+strata serve: prompt 130082 tokens = 0 reused + 130082 read in 523925 ms (248.3 tok/s), 102 generated in 2182 ms (46.8 tok/s), drafts accepted 64 of 73, 6 checkpoints
+strata serve: file tier I/O this request: the OS read 2728.0 MB from storage (135 major faults) for 59012.7 MB of expert reads
