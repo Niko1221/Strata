@@ -7852,6 +7852,9 @@ uint64_t Q4sExpertSource::pin_tier(const std::vector<std::pair<int32_t, int32_t>
         std::memcpy(p, &headers_[idx], kQ4sHeaderBytes);
         std::memcpy(p + kQ4sHeaderBytes, sec4_base_ + body_off_[idx], body_bytes_[idx]);
         layer_has[idx / (size_t) n_expert_] = 1;
+        // the copy is what the GPU reads from now on: hand the mapped pages back (Linux; the file stays in the page cache, so a
+        // CPU-pool read of the same expert still finds it), so the tier does not count twice in this process's memory
+        (void) release((int64_t) (idx / (size_t) n_expert_), (int64_t) (idx % (size_t) n_expert_));
     }
     tier_host_ = h;
     tier_dev_ = static_cast<uint8_t*>(dev);
