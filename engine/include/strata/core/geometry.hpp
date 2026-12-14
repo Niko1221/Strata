@@ -65,6 +65,12 @@ struct ModelGeometry {
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
     constexpr int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
+
+    /// The blocks at [n_layers, n_layers + n_mtp_layers) are an in-file MTP tail (q4_lite's blk.40): the drafter's own
+    /// tensors, served by NativeHead (`--native-head` / `--mtp`), never as native dense projections - so a 41-block file
+    /// read against its trunk pack must not have blk.40 looked up in the canonical table. A build with no compiled tail
+    /// (n_mtp_layers == 0) has none, and every block is served as before.
+    constexpr bool in_mtp_tail(int64_t layer) const { return n_mtp_layers > 0 && layer >= n_layers && layer < n_layers + n_mtp_layers; }
 };
 
 }  // namespace strata::core

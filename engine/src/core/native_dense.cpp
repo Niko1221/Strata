@@ -1,5 +1,6 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/core/gfx11_extra.hpp"
+#include "strata/core/native_merged.hpp"   // the merged->separate row ranges for serving a llama.cpp-fused qwen4exp GGUF natively (Weg B)
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
@@ -177,6 +178,10 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     for (auto& th : pool) th.join();
     return out;
 }
+// The layer index a "blk.<l>." tensor belongs to; -1 for every other name (token_embd, output_hc_*, ...). Parsed from the
+// leading number exactly as `load`'s own filters do, so an in-MTP-tail block is recognised identically everywhere.
+int64_t blk_layer(const std::string& name) { return name.rfind("blk.", 0) == 0 ? std::strtoll(name.c_str() + 4, nullptr, 10) : -1; }
+
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -194,6 +199,9 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
         ".hc_attn_fn.weight", ".hc_ffn_fn.weight",
         ".indexer.attn_q_b.weight", ".indexer.attn_k.weight", ".indexer.proj.weight",
         ".indexer_compressor_gate.weight", ".indexer_compressor_value.weight",
+        // Weg B: the one llama.cpp-fused qwen4exp tensor whose separate targets (attn_qkv, attn_gate) are native-MMVQ-served; it is sliced on load.
+        // ssm_beta/alpha and hc_*_down_inject fuse too but their targets are arena/hyper-connection tensors, not MMVQ - they stay on the pack path.
+        ".attn_qkv_gate.weight",
         ".engram_kv.weight", ".nextn.eh_proj.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
@@ -207,6 +215,10 @@ bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
            ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX && ref.ne0 % 32 == 0 &&
            tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
 }
+// Weg B: the llama.cpp-fused qwen4exp attn tensor kept BF16 in the pack file has no MMVQ kernel, so - exactly like a
+// standalone BF16 projection (#4741) - each separate target (attn_qkv/attn_gate) is served as Q8_0 requantized from that
+// part's whole source rows.  Restricted to this one fused name; other fused tensors stay on the arena/hyper-connection path.
+bool fused_bf16_as_q8_0(const strata::TensorInfo& tensor) { return tensor.type == 30 && tensor.name.ends_with(".attn_qkv_gate.weight"); }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
 struct Pending {
@@ -224,10 +236,16 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
-                    out.insert(tensor.name);
+            for (const auto& tensor : gguf.tensors()) {
+                if (kCompiledGeometry.in_mtp_tail(blk_layer(tensor.name))) continue;   // the drafter's block: NativeHead serves it, not native dense
+                if (!eligible(tensor, include_ple_key) || tensor.shape.size() != 2) continue;
+                MergedSlice parts[2];
+                // a llama.cpp-fused qwen4exp tensor is served under its two separate names (MMVQ when the file's type has a native kernel; BF16 -> Q8_0 like #4741), never under its own.
+                if (merged_slices(kCompiledGeometry, tensor.name, parts)) {
+                    if (!strata::kernels::native_mmvq_supported(tensor.type) && !fused_bf16_as_q8_0(tensor)) continue;   // arena keeps it otherwise
+                    out.insert(parts[0].target); out.insert(parts[1].target);
+                } else if (strata::kernels::native_mmvq_supported(tensor.type)) out.insert(tensor.name);
+            }
         }
         return true;
     } catch (const std::exception& error) {
@@ -255,6 +273,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
+                if (kCompiledGeometry.in_mtp_tail(blk_layer(tensor.name))) continue;   // the drafter's block: not native dense, so never priced here
                 // STRATA_HC_Q8: `load` copies the GGUF's Q8_0 hyper-connection rows of its layers (and the final mixer's)
                 // to the card, one cudaMalloc each, and the pack's bf16 rows get a Q8_0 copy below: priced as `load` makes them
                 if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
@@ -273,6 +292,28 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     if (l < lb || l >= le) continue;
                 }
                 if (!seen.insert(tensor.name).second) continue;
+                {   // Weg B: a fused qwen4exp tensor prices its two separate targets exactly as `load` slices them - whole source rows, no re-quant.
+                    MergedSlice parts[2];
+                    if (merged_slices(kCompiledGeometry, tensor.name, parts)) {
+                        const bool mmvq = strata::kernels::native_mmvq_supported(tensor.type);
+                        const bool bf16 = fused_bf16_as_q8_0(tensor) && tensor.shape.size() == 2;   // served as Q8_0 like #4741
+                        if (!mmvq && !bf16) continue;   // not native-served: the arena keeps it, priced elsewhere
+                        if (tensor.shape.size() != 2 ||
+                            (int64_t) tensor.shape[1] != merged_source_rows(kCompiledGeometry, tensor.name.c_str())) {
+                            err = "native dense: fused matrix has unexpected output rows " + tensor.name; return false; }
+                        for (const MergedSlice& p : parts) {
+                            const auto it = table.table_.find(p.target);
+                            if (it == table.table_.end()) { err = "native dense: merged target absent from canonical table: " + p.target; return false; }
+                            const int64_t rows = p.end_rows - p.first_row;
+                            if ((bf16 ? it->second.ne0 % 32 != 0 : !it->second.quantized()) ||
+                                it->second.ne0 != (int64_t) tensor.shape[0] || it->second.ne1 != rows) {
+                                err = "native dense: incompatible merged target " + p.target; return false; }
+                            total += alloc_bytes(bf16 ? ((uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) rows)
+                                                     : strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) it->second.ne0, (int) rows));
+                        }
+                        continue;
+                    }
+                }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
                     err = "native dense: tensor absent from canonical table: " + tensor.name;
@@ -350,6 +391,21 @@ uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
     return n;
 }
 
+// One BF16 source region -> a Q8_0 device buffer plus the shared accounting/queueing every such upload needs (#4741).  Used by a standalone BF16 projection and by each part of a fused Weg B tensor, so cudaMalloc/cudaMemcpy/account/push live in exactly one place (the merged branch used to mirror it verbatim - shotgun surgery on any change here).
+static bool upload_bf16_as_q8_0(WeightRef& ref, const uint16_t* src, uint64_t n, const char* label,
+                                int& max_in, uint64_t& total, uint64_t& allocated, std::vector<Pending>& pending, std::string& err) {
+    const std::vector<uint8_t> q8 = q8_0_of_bf16(src, n);
+    void* allocation = nullptr;
+    auto status = cudaMalloc(&allocation, q8.size());
+    DevicePtr data(allocation);
+    if (status == cudaSuccess) status = cudaMemcpy(data.get(), q8.data(), q8.size(), cudaMemcpyHostToDevice);
+    if (status != cudaSuccess) { err = std::string("native dense upload ") + label + ": " + cudaGetErrorString(status); return false; }
+    max_in = (std::max)(max_in, (int) ref.ne0); total += q8.size(); allocated += alloc_bytes(q8.size());
+    std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n", label);
+    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
+    return true;
+}
+
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key, int64_t layer_lo, int64_t layer_hi) {
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
@@ -372,6 +428,55 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+        // Upload one native matrix into its canonical ref and queue it for publication. `src` points at `n_out` whole source rows of the given GGML type:
+        // the non-fused path passes the full tensor (n_out == ref.ne1); a fused qwen4exp tensor calls this once per part with that part's row slice - a
+        // quantized row blocks along ne0 only, so a contiguous whole-row sub-range is byte-exact and needs no re-quantization. One code path for both.
+        auto upload = [&](WeightRef& ref, const std::string& source_name, int type, const void* src, int n_out) -> bool {
+            const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes(type, (int) ref.ne0, n_out);
+            const bool not_ple = source_name != "blk.1.ple_key.weight";
+            const bool do_inplace = type == 8 && not_ple && strata::kernels::native_q8_0_inplace_enabled() &&
+                                    strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, n_out);
+            void* allocation = nullptr;
+            auto status = cudaMalloc(&allocation, bytes);
+            DevicePtr data(allocation);
+            if (status == cudaSuccess) {
+                if (do_inplace) {
+                    std::vector<uint8_t> host(bytes);
+                    strata::kernels::native_q8_0_pack_host(src, host.data(), (int) ref.ne0, n_out);
+                    status = cudaMemcpy(data.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                } else {
+                    status = cudaMemcpy(data.get(), src, bytes, cudaMemcpyHostToDevice);
+                }
+            }
+            if (status != cudaSuccess) { err = "native dense upload " + source_name + ": " + cudaGetErrorString(status); return false; }
+            max_in = (std::max)(max_in, (int) ref.ne0);
+            total += bytes;
+            allocated += alloc_bytes(bytes);
+            const int64_t layer = layer_of(source_name);
+            if (layer >= 0) {
+                if (per_layer.size() <= (size_t) layer) per_layer.resize((size_t) layer + 1, 0);
+                per_layer[(size_t) layer] += bytes;
+            }
+            // STRATA_Q8_PACKED=1: a second packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF copy stays for the prompt GEMMs).
+            DevicePtr packed;
+            if (!do_inplace && type == 8 && not_ple && strata::kernels::native_q8_0_packed_enabled() &&
+                strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, n_out)) {
+                std::vector<uint8_t> host(bytes);
+                strata::kernels::native_q8_0_pack_host(src, host.data(), (int) ref.ne0, n_out);
+                void* packed_allocation = nullptr;
+                auto packed_status = cudaMalloc(&packed_allocation, bytes);
+                packed.reset(packed_allocation);
+                if (packed_status == cudaSuccess)
+                    packed_status = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                if (packed_status != cudaSuccess) { err = "native dense packed upload " + source_name + ": " + cudaGetErrorString(packed_status); return false; }
+            }
+            if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense format as held, and any packed copy
+                strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) type), 1, bytes);
+                if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
+            }
+            pending.push_back(Pending{&ref, type, bytes, std::move(data), std::move(packed), do_inplace});
+            return true;
+        };
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const auto* count = gguf.get("split.count");
@@ -436,10 +541,43 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
             for (const auto& tensor : gguf.tensors()) {
+                if (kCompiledGeometry.in_mtp_tail(blk_layer(tensor.name))) continue;   // the drafter's block: NativeHead serves it, never native dense
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
+                }
+                {   // Weg B: a llama.cpp-fused qwen4exp tensor is served as its two separate names, each ref filled byte-exactly from that part's whole source rows.
+                    MergedSlice parts[2];
+                    if (merged_slices(kCompiledGeometry, tensor.name, parts)) {
+                        const bool mmvq = strata::kernels::native_mmvq_supported(tensor.type);
+                        const bool bf16 = fused_bf16_as_q8_0(tensor) && tensor.shape.size() == 2;   // served as Q8_0 like #4741
+                        if (!mmvq && !bf16) continue;   // not native-served: the arena keeps it
+                        if (tensor.shape.size() != 2 ||
+                            (int64_t) tensor.shape[1] != merged_source_rows(kCompiledGeometry, tensor.name.c_str())) {
+                            err = "native dense: fused matrix has unexpected output rows " + tensor.name; return false; }
+                        // one whole source row's bytes: linear in ne0 for a quant block, or 2 * ne0 for BF16.
+                        const uint64_t row_bytes = bf16 ? (uint64_t) tensor.shape[0] * 2
+                                                       : strata::kernels::native_mmvq_weight_bytes((int) tensor.type, (int) tensor.shape[0], 1);
+                        for (const MergedSlice& p : parts) {
+                            auto it = table.table_.find(p.target);
+                            if (it == table.table_.end()) { err = "native dense: merged target absent from canonical table: " + p.target; return false; }
+                            WeightRef& tr = it->second;
+                            const int64_t rows = p.end_rows - p.first_row;
+                            const uint8_t* slice = (const uint8_t*) gguf.tensor_data(tensor) + (uint64_t) p.first_row * row_bytes;
+                            if (bf16) {   // requantize this part's BF16 rows to Q8_0, exactly as a standalone BF16 projection (#4741); the upload is shared with #4741 below.
+                                const uint64_t n = (uint64_t) tensor.shape[0] * (uint64_t) rows;
+                                if (tr.ne0 % 32 != 0 || tr.ne0 != (int64_t) tensor.shape[0] || tr.ne1 != rows) {
+                                    err = "native dense: incompatible merged target " + p.target; return false; }
+                                if (!upload_bf16_as_q8_0(tr, (const uint16_t*) slice, n, p.target.c_str(), max_in, total, allocated, pending, err)) return false;
+                            } else {
+                                if (!tr.quantized() || tr.ne0 != (int64_t) tensor.shape[0] || tr.ne1 != rows) {
+                                    err = "native dense: incompatible merged target " + p.target; return false; }
+                                if (!upload(tr, tensor.name, (int) tensor.type, slice, (int) rows)) return false;
+                            }
+                        }
+                        continue;   // the source name has no canonical table entry of its own: it was served via its two targets above
+                    }
                 }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
@@ -447,22 +585,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
-                    const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
-                    const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(tensor), n);
-                    void* allocation = nullptr;
-                    auto status = cudaMalloc(&allocation, q8.size());
-                    DevicePtr data(allocation);
-                    if (status == cudaSuccess) status = cudaMemcpy(data.get(), q8.data(), q8.size(), cudaMemcpyHostToDevice);
-                    if (status != cudaSuccess) {
-                        err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
-                    }
-                    max_in = (std::max)(max_in, (int) ref.ne0);
-                    total += q8.size();
-                    allocated += alloc_bytes(q8.size());
-                    std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
-                                 tensor.name.c_str());
-                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
+                if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0 through the shared helper.
+                    if (!upload_bf16_as_q8_0(ref, (const uint16_t*) gguf.tensor_data(tensor),
+                                             (uint64_t) ref.ne0 * (uint64_t) ref.ne1, tensor.name.c_str(),
+                                             max_in, total, allocated, pending, err)) return false;
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
@@ -473,61 +599,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = strata::kernels::native_mmvq_weight_bytes(
-                    tensor.type, (int) ref.ne0, (int) ref.ne1);
-                const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
-                                        strata::kernels::native_q8_0_inplace_enabled() &&
-                                        strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
-                void* allocation = nullptr;
-                auto status = cudaMalloc(&allocation, bytes);
-                DevicePtr data(allocation);
-                if (status == cudaSuccess) {
-                    if (do_inplace) {
-                        std::vector<uint8_t> host(bytes);
-                        strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
-                                                               (int) ref.ne1);
-                        status = cudaMemcpy(data.get(), host.data(), bytes, cudaMemcpyHostToDevice);
-                    } else {
-                        status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
-                    }
-                }
-                if (status != cudaSuccess) {
-                    err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
-                }
-                max_in = (std::max)(max_in, (int) ref.ne0);
-                total += bytes;
-                allocated += alloc_bytes(bytes);
-                {
-                    const int64_t layer = layer_of(tensor.name);
-                    if (layer >= 0) {
-                        if (per_layer.size() <= (size_t) layer) per_layer.resize((size_t) layer + 1, 0);
-                        per_layer[(size_t) layer] += bytes;
-                    }
-                }
-                // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
-                // copy stays: the prompt path's GEMMs read it).
-                DevicePtr packed;
-                if (!do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
-                    strata::kernels::native_q8_0_packed_enabled() &&
-                    strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
-                    std::vector<uint8_t> host(bytes);
-                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
-                                                           (int) ref.ne1);
-                    void* packed_allocation = nullptr;
-                    auto packed_status = cudaMalloc(&packed_allocation, bytes);
-                    packed.reset(packed_allocation);
-                    if (packed_status == cudaSuccess)
-                        packed_status = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
-                    if (packed_status != cudaSuccess) {
-                        err = "native dense packed upload " + tensor.name + ": " + cudaGetErrorString(packed_status);
-                        return false;
-                    }
-                }
-                if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense formats as held, and the packed copies
-                    strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
-                    if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
-                }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
+                if (!upload(ref, tensor.name, (int) tensor.type, gguf.tensor_data(tensor), (int) ref.ne1)) return false;
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
