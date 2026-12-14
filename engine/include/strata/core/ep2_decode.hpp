@@ -484,6 +484,8 @@ private:
     int64_t kv_resident_cells_ = 0;
     uint64_t vram_ss0_qsa_ = 0;
     const char* kv_fmt_ = "fp16";
+    bool transfer_gdn(float* full, int stride, bool split, std::string& err);
+    float* mapped_stage0_ = nullptr;
     uint8_t* h_kv_stage_ = nullptr;
     size_t h_kv_stage_bytes_ = 0;
     int64_t attn_scratch_floats_ = 0;

@@ -4,6 +4,19 @@
 
 namespace strata::kernels {
 
+// Each half row has up to two V ranges, plus Q and K in the conv history.
+// Offsets map local columns to the corresponding full-state columns.
+struct Ep2GdnTransfer {
+    struct Row {
+        int end[4], offset[4];
+    } state[2], conv[2];
+    int state_size, pitch, stride;
+};
+
+void ep2_transfer_gdn(float* full, float* local, float* staged, int layers,
+                      Ep2GdnTransfer layout, bool split, void* stream);
+
+
 void ep2_window_prologue(uint32_t* d_win_gen, uint32_t* d_miss_seq, uint32_t* d_has_miss, void* stream);
 
 void ep2_prologue_copy(uint32_t* d_win_gen, uint32_t* d_miss_seq, uint32_t* d_has_miss,

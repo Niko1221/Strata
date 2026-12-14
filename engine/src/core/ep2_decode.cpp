@@ -869,6 +869,7 @@ void Ep2Decode::close() {
     free_host(h_head_idx_);
     free_host(h_head_flag_);
     free_host(h_kv_stage_);
+    mapped_stage0_ = nullptr;
     free_host(host_logits1_);
     h_kv_stage_bytes_ = 0;
     kv_streamed_ = false;
@@ -2621,10 +2622,15 @@ bool Ep2Decode::init_decode_state(SessionState& ss0, std::string& err) {
             return false;
         }
         constexpr size_t kStageBounceBytes = 8ull << 20;
-        if (!ck(cudaHostAlloc((void**) &h_kv_stage_, kStageBounceBytes, cudaHostAllocPortable), "h_kv_stage", err)) {
+        if (!ck(cudaHostAlloc((void**) &h_kv_stage_, kStageBounceBytes, cudaHostAllocPortable | cudaHostAllocMapped), "h_kv_stage", err)) {
             return false;
         }
         h_kv_stage_bytes_ = kStageBounceBytes;
+        if (!p2p_active_) {
+            OnDevice on0(r_[0].dev);
+            if (!ck(cudaHostGetDevicePointer((void**) &mapped_stage0_, h_kv_stage_, 0),
+                    "map KV stage for GDN", err)) return false;
+        }
         std::fprintf(stderr,
                      "strata ep2: KV streaming active: %lld of %lld cells/layer in VRAM per card (%lld slots), "
                      "host KV %.2f + %.2f = %.2f GiB pinned\n",
@@ -2837,6 +2843,58 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
     return true;
 }
 
+// Commit and prefill have finished, so the streamed KV bounce buffer is idle.
+// Move contiguous batches across cards instead of staging every strided row.
+bool Ep2Decode::transfer_gdn(float* full, int stride, bool split, std::string& err) {
+    strata::kernels::Ep2GdnTransfer layout{};
+    const int S = (int) g_.ssm_state_size;
+    const int K = (int) g_.ssm_k_heads;
+    const int hist = S * (int) (g_.ssm_d_conv - 1);
+    layout.state_size = S;
+    layout.pitch = S * (int) g_half_.ssm_v_heads;
+    layout.stride = stride;
+    for (int rk = 0; rk < 2; ++rk) {
+        const auto sl = ep2_gdn_slices(rk, gdn_grouped_);
+        auto add = [](auto& row, int i, Ep2HeadRange heads, int first, int width) {
+            const int start = i ? row.end[i - 1] : 0;
+            row.offset[i] = (first + (int) heads.begin) * width - start;
+            for (; i < 4; ++i) row.end[i] = start + (int) heads.count * width;
+        };
+        add(layout.conv[rk], 0, sl.q, 0, hist);
+        add(layout.conv[rk], 1, sl.k, K, hist);
+        for (int v = 0; v < sl.n_v_ranges; ++v) {
+            add(layout.state[rk], v, sl.v[v], 0, S);
+            add(layout.conv[rk], v + 2, sl.v[v], 2 * K, hist);
+        }
+    }
+
+    const int batch = (int) (h_kv_stage_bytes_ / (stride * sizeof(float)));
+    const int layers = (int) g_.n_gdn_layers();
+    for (int gi = 0; gi < layers; gi += batch) {
+        const int count = std::min(batch, layers - gi);
+        const size_t offset = (size_t) gi * stride;
+        auto remote = [&] {
+            OnDevice on(r_[1].dev);
+            float* p = r_[1].gdn_state + offset;
+            float* h = (float*) h_kv_stage_;
+            return ck(cudaMemcpyAsync(split ? p : h, split ? h : p, count * stride * sizeof(float),
+                                      split ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, r_[1].cs),
+                      "GDN batch copy", err) &&
+                   ck(cudaStreamSynchronize(r_[1].cs), "GDN batch copy sync", err);
+        };
+        if (!split && !remote()) return false;
+        {
+            OnDevice on(r_[0].dev);
+            strata::kernels::ep2_transfer_gdn(full + 2 * offset, r_[0].gdn_state + offset,
+                                              mapped_stage0_, count, layout, split, r_[0].cs);
+            if (!ck(cudaGetLastError(), "GDN batch transform", err) ||
+                !ck(cudaStreamSynchronize(r_[0].cs), "GDN batch transform sync", err)) return false;
+        }
+        if (split && !remote()) return false;
+    }
+    return true;
+}
+
 bool Ep2Decode::sync_from_prefill(const SessionState& ss0, int64_t n_ctx, std::string& err) {
     if (!active_) { err = "ep2: not initialized"; return false; }
     if (!wait_commit(err) || !wait_adapt(err)) return false;
@@ -2866,7 +2924,10 @@ bool Ep2Decode::sync_from_prefill(const SessionState& ss0, int64_t n_ctx, std::s
     // 1. GDN recurrent state [S, h_v, S] + conv history [C, d_conv - 1].
     const size_t spitch_gdn = ep2_gdn_state_row_stride_bytes(g_.ssm_v_heads, S);
     const size_t dpitch_gdn = ep2_gdn_state_row_stride_bytes(g_half_.ssm_v_heads, S);
-    for (int64_t gi = 0; gi < nG; ++gi) {
+    if (mapped_stage0_ && ss0.gdn_ord0 == 0 && gdn_full_floats == 2 * gdn_half_floats &&
+        h_kv_stage_bytes_ >= gdn_half_floats * sizeof(float)) {
+        if (!transfer_gdn(ss0.gdn_state, (int) gdn_half_floats, true, err)) return false;
+    } else for (int64_t gi = 0; gi < nG; ++gi) {
         const float* src_st = ss0.gdn_state + (size_t) (gi - ss0.gdn_ord0) * gdn_full_floats;
         const float* src_cv = src_st + full_conv_off;
         for (int rk = 0; rk < 2; ++rk) {
@@ -3041,7 +3102,10 @@ bool Ep2Decode::sync_to_prefill(SessionState& ss0, int64_t n_ctx, std::string& e
 
     const size_t dpitch_gdn = ep2_gdn_state_row_stride_bytes(g_.ssm_v_heads, S);
     const size_t spitch_gdn = ep2_gdn_state_row_stride_bytes(g_half_.ssm_v_heads, S);
-    for (int64_t gi = 0; gi < nG; ++gi) {
+    if (mapped_stage0_ && ss0.gdn_ord0 == 0 && gdn_full_floats == 2 * gdn_half_floats &&
+        h_kv_stage_bytes_ >= gdn_half_floats * sizeof(float)) {
+        if (!transfer_gdn(ss0.gdn_state, (int) gdn_half_floats, false, err)) return false;
+    } else for (int64_t gi = 0; gi < nG; ++gi) {
         float* dst_st = ss0.gdn_state + (size_t) (gi - ss0.gdn_ord0) * gdn_full_floats;
         float* dst_cv = dst_st + full_conv_off;
         for (int rk = 0; rk < 2; ++rk) {

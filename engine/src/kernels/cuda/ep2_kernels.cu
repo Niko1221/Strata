@@ -11,6 +11,31 @@
 #include <cstdlib>
 
 namespace strata::kernels {
+
+// The second rank uses mapped host memory. Keep adjacent threads on adjacent
+// columns for coalesced PCIe reads and writes, including tiled V heads.
+static __global__ void ep2_transfer_gdn_kernel(float* full, float* local, float* staged,
+                                               Ep2GdnTransfer layout, bool split) {
+    const int rk = blockIdx.z;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= layout.stride) return;
+    const int row = min(i / layout.pitch, layout.state_size);
+    const int col = i - row * layout.pitch;
+    const auto& map = row == layout.state_size ? layout.conv[rk] : layout.state[rk];
+    const int range = (col >= map.end[0]) + (col >= map.end[1]) + (col >= map.end[2]);
+    const int base = blockIdx.y * layout.stride;
+    float& a = full[2 * (base + row * layout.pitch) + col + map.offset[range]];
+    float& b = (rk ? staged : local)[base + i];
+    if (split) b = a;
+    else a = b;
+}
+
+void ep2_transfer_gdn(float* full, float* local, float* staged, int layers,
+                      Ep2GdnTransfer layout, bool split, void* stream) {
+    const dim3 grid((layout.stride + 255) / 256, layers, 2);
+    ep2_transfer_gdn_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(full, local, staged, layout, split);
+}
+
 namespace {
 
 void check(const char* what) {
