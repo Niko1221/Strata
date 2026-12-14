@@ -1,27 +1,39 @@
 # strata launch preview: q asks: keep serving or stop
 # (text of the screen as drawn at the size named in tests/terminal/launch_previews.py)
 
+ STRATA  Connect   http://127.0.0.1:8080
+ Esc back to the monitor   1-6 a monitor view   q quit
+ ────────────────────────────────────────────────────────────────────────────────────────────────────
+ Connect an app     URL http://127.0.0.1:8080/v1    model qwen3.8-flash-next-iq3_xxs    key sk-strata-••••  (k show)
+      Claude Code and other Anthropic apps use http://127.0.0.1:8080 (no /v1)
+      also reachable at http://192.168.88.21:8080/v1
 
-
-
-
-
-
-
-
-
-
-
-
-                         ┌────────────────────────────────────────────────────────────────────┐
-                         │                                                                    │
-                         │  Leave the monitor?                                                │
-                         │  Keeping it serving lets your apps go on using the model.          │
-                         │  Stopping unloads the model and frees the graphics memory.         │
-                         │                                                                    │
+    App              Works with        Vendor tested           This server
+     OpenCode         chat + tools      opencode 2.2.3          Not checked
+     Codex CLI        responses + tools codex-cli 0.163.0       Not checked
+     Claude Code      messages + tools  Claude Code 2.1.302     Not checked
+     Cline            chat + tools      Cline 3.17              Not checked
+     oh-my-pi (omp)   cha┌────────────────────────────────────────────────────────────────────┐
+     pi (pi.dev)      cha│                                                                    │
+   › Hermes Agent     cha│  Leave the monitor?                                                │
+     OpenClaw         cha│  Keeping it serving lets your apps go on using the model.          │
+     DeepSeek Harness the│  Stopping unloads the model and frees the graphics memory.         │
+ Vendor tested = the app │                                                                    │erver answered the app'…
                          │  › Keep serving in the background                                  │
-                         │    Stop serving and free the memory                                │
-                         │    Stay in the monitor                                             │
-                         │  Up/Down choose   Enter confirm   Esc cancel                       │
-                         │                                                                    │
-                         └────────────────────────────────────────────────────────────────────┘
+ Hermes Agent setup   ~/.│    Stop serving and free the memory                                │
+   model:                │    Stay here                                                       │
+     default: qwen3.8-fla│  Up/Down choose   Enter confirm   Esc cancel                       │
+     provider: lmstudio  │                                                                    │
+   ... 9 more lines (c co└────────────────────────────────────────────────────────────────────┘
+ Good to know
+   - WARNING: Hermes is built for 64K or more. At 32K it works only through the workaround above.
+   - Hermes refuses a window under 64,000 tokens unless the provider is lmstudio with an explicit context_length: the
+     config uses that, and auxiliary.compression.context_length 65536 for its summariser (the same floor).
+   - Its system prompt and 20 tools take about 12.9K tokens (40% of a 32K window): about 19K is left for the
+     conversation.
+   - Its own 64K minimum floors the compaction threshold, so it compacts later than the value above (around 20K on a
+
+
+
+
+ c copy  w write it for me (keeps a backup)  h check it  k key  Esc back  1-6 monitor views  q quit

@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import socket
 import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from rich.console import Console
 
-from strata_cli import overview, render
 from strata_cli.launch import cmd, runner, screens, settings as S
 from strata_cli.launch.app import Ctx, LaunchApp
 from strata_cli.launch.runner import Runner
@@ -20,7 +17,6 @@ from strata_control import drafting, drafting_fetch
 from tests.terminal.launch_support import HW_12, Home, catalog, run_cli, text_of
 from tests.terminal.test_fix_tui_0216 import MAC
 from tests.terminal.test_launch_tui import Base, flat, make_ctx, press, typed
-from tests.terminal.test_overview import metrics
 
 
 def keyed(rows):
@@ -228,31 +224,6 @@ class S2Nothing80ColumnsCut(Base):
             line = next(l for l in text_of(app).splitlines() if "›" in l and "IQ3_S" in l)
             self.assertRegex(line, r"fits \((recommended|rec\.)\)$")
         small(self, case, make_ctx(), size=(78, 24))
-
-    def draw(self, width, **over):
-        m = metrics("idle")
-        m["engine"] = {**m["engine"], "model": "qwen3.8-flash-next-q2_0", "max_context": 65536}
-        c = Console(width=width + 2, record=True, file=io.StringIO(), force_terminal=False, legacy_windows=False)
-        c.print(overview.render(overview.build(m), width=width, height=30, connection="http://127.0.0.1:19883", **over))
-        return c.export_text().splitlines()
-
-    def test_the_monitors_top_line_keeps_the_state_and_its_marker(self):
-        for width in (78, 80, 70):
-            first = self.draw(width)[0]
-            self.assertIn("[LIVE]", first, width)
-            self.assertIn("Idle", first, width)
-            self.assertLessEqual(len(first.rstrip()), width + 2, first)
-            self.assertIn("19883", first)
-
-    def test_the_wide_top_line_is_as_before(self):
-        first = self.draw(110)[0]
-        self.assertIn("Waiting for a request", first)
-        self.assertIn("qwen3.8-flash-next-q2_0 64K", first)
-
-    def test_the_ascii_top_line_fits_too(self):
-        first = self.draw(78, glyphs="ascii")[0]
-        self.assertIn("[LIVE]", first)
-
 
 # ------------------------------------------------------------------------------------------------ S3
 
@@ -483,34 +454,6 @@ RTX = {"index": 0, "name": "NVIDIA GeForce RTX 5070", "mem_used": 6 * 2 ** 30, "
        "pcie_gen": 4, "pcie_width": 16, "pcie_width_max": 16}
 
 
-class S8HardwareTab(unittest.TestCase):
-    def test_a_chip_with_shared_memory_has_no_placeholder_pair_and_no_link(self):
-        for width in (60, 80, 110):
-            line = render._device(GB10, width)
-            self.assertNotIn("--/--", line, width)
-            self.assertNotIn("Gen1", line, width)
-            self.assertIn("shared", line, width)
-
-    def test_the_detail_pane_says_it_too(self):
-        text = "\n".join(render._device_detail(GB10, {}, 100))
-        self.assertIn("Memory shared with the computer", text)
-        self.assertIn("PCIe not used (memory is shared)", text)
-        self.assertNotIn("VRAM", text)
-        self.assertNotIn("Gen1", text)
-
-    def test_a_card_with_its_own_memory_is_as_before(self):
-        line = render._device(RTX, 110)
-        self.assertIn("6.0/12.0 GiB", line)
-        self.assertIn("Gen4 x16", line)
-        self.assertIn("VRAM 6.0 GiB / 12.0 GiB", "\n".join(render._device_detail(RTX, {}, 100)))
-
-    def test_the_cards_strip_of_the_overview_has_no_dashes_either(self):
-        card = {"index": 0, "name": "NVIDIA GB10", "util": 40, "mem_used": None, "mem_total": None, "temp": 51, "power": 30,
-                "pcie_gen": 1, "pcie_width": 1, "pcie_width_max": 16, "pcie_gen_max": 1}
-        text = overview._cards_strip([card], "unicode", "green", False, 110).plain
-        self.assertIn("shared memory", text)
-        self.assertNotIn("-- GB", text)
-        self.assertNotIn("Gen1", text)
 
 
 # ------------------------------------------------------------------------------------------------ S9

@@ -187,7 +187,9 @@ STRATA_PROGRAMS = {
     "strata_cli/topo_cmd.py": 1,          # `strata topo`: the engine package's strata-topo probe (quiet_crash_env on its environment)
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)
     "strata_cli/launch/params.py": 2,     # engine --help (inherits)
-    "strata_cli/cli.py": 2,               # setup.py, the revise command
+    "strata_cli/cli.py": 4,               # setup.py, the revise command, bin/strata for the server client commands (exec on POSIX, a child on
+                                          # Windows: Rust, no ggml; inherits main's environment)
+    "strata_cli/launch/app.py": 1,        # bin/strata monitor after a launch (Rust, no ggml; inherits)
     "strata_cli/drafting_cmd.py": 1,      # setup.py --refresh-draft-layer (main sets the quiet env)
     "strata_cli/tier_update_cmd.py": 1,   # setup.py --update-tier (main sets the quiet env)
     "setup.py": 21,                      # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the

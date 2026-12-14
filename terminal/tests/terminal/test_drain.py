@@ -1,6 +1,7 @@
 """Opt-in serving drain: reject new work, finish owned calls, cancel on deadline."""
 
 import json
+import subprocess
 import threading
 import time
 import unittest
@@ -11,7 +12,7 @@ from pathlib import Path
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 from strata_cli.client import Endpoint
-from strata_cli.render import render_view
+from strata_control import native_helpers
 
 
 class DrainTests(unittest.TestCase):
@@ -36,7 +37,8 @@ class DrainTests(unittest.TestCase):
             self.assertEqual(json.loads(response.read())["error"]["code"], "server_draining")
         snapshot = Endpoint(self.url).snapshot()
         self.assertEqual(snapshot["instance"]["state"], "draining")
-        self.assertIn("DRAINING", render_view(snapshot, "overview", 80, 24))
+        shown = subprocess.run([str(native_helpers.launcher()), "status", "--url", self.url], capture_output=True, text=True, timeout=30)
+        self.assertIn("DRAINING", shown.stdout)
         self.assertEqual(self.svc.admission_rejected, 0)
 
     def test_drain_waits_for_reserved_call_then_releases(self):

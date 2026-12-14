@@ -157,7 +157,7 @@ The monitor has seven views. Press `1` to `7` or use the arrow keys.
 
 In Connect, `c` copies a setup, `w` writes it after a backup and `h` checks it by sending one prompt and one tool call the way that
 app sends them. The list keeps two columns apart. **Vendor tested** is the app version its maker tested the setup with.
-**This server** is Not checked, Passed or Failed for your server after `h`.
+**This server** is Not checked, Passed or Failed for your server after `h`. `Esc` goes back to the monitor, `1` to `6` to that view.
 
 `q` asks whether to keep serving in the background or stop. Stopping unloads the model and frees graphics memory.
 
@@ -169,9 +169,9 @@ looks like. The Power tile says whose power the number is (`2 cards · limit 360
 ceiling (`Power 180 W of 300 W`).
 The CPU tile shows sockets and cores.
 
-**Windows console.** In the classic Windows 10 console the monitor switches that window's font to Cascadia Mono when it is installed
-and draws the full look. Otherwise it draws a solid-block look and shows one line suggesting Windows Terminal. Nothing is saved and
-Windows Terminal, Linux and macOS are never touched. `STRATA_GLYPHS=unicode|ascii|solid` forces a look.
+**Windows console.** In the classic Windows 10 console the monitor draws a solid-block look and shows one line suggesting Windows
+Terminal; it no longer changes that window's font. Windows Terminal, Linux and macOS get the full look.
+`STRATA_GLYPHS=unicode|ascii|solid` forces a look.
 
 ## Connect your apps: `strata connect`
 

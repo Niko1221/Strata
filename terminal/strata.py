@@ -1,7 +1,7 @@
 """Strata's small, dependency-free terminal entry point.
 
 Run ``python strata.py --help`` from a source checkout. Optional terminal UI
-dependencies are imported only by ``monitor``.
+dependencies are imported only by ``launch``.
 """
 import sys
 if sys.platform == "win32":

@@ -21,10 +21,19 @@ ROOT = Path(__file__).resolve().parents[1]
 #: Backend families, as the engine package manifest records them. Kept here so the argument parsers
 #: stay declarative without importing the tuning module on every CLI start.
 BACKENDS = ("metal", "cuda", "hip", "sycl", "cpu")
+
+#: The server client commands bin/strata runs itself (terminal/crates/strata-launcher). This entry point hands them over unchanged.
+NATIVE = {
+    "status": "one read-only telemetry snapshot",
+    "monitor": "read-only terminal monitor: six views (Overview ... Logs), the same as the one strata launch opens",
+    "logs": "bounded redacted request activity (read only)",
+    "connection": "save monitor endpoints without storing credential values",
+    "config": "inspect effective client connection settings",
+}
 from strata_control.doctor import inspect as inspect_components
 from strata_control.profiles import ProfileError
 from strata_cli.client import ClientError, Endpoint
-from strata_cli import monitor_commands, tune_commands
+from strata_cli import tune_commands
 
 
 class _VersionAction(argparse.Action):
@@ -534,10 +543,8 @@ def parser() -> argparse.ArgumentParser:
     tune_commands.add_presets(sp)
     from strata_cli.launch import cmd as launch_cmd
     launch_cmd.add_parsers(sp)
-    monitor_commands.add_status(sp)
-    monitor_commands.add_monitor(sp)
-    monitor_commands.add_logs(sp)
-    monitor_commands.add_connections(sp)
+    for name, words in NATIVE.items():                   # run by bin/strata itself; listed here so `strata --help` names them
+        sp.add_parser(name, help=words, add_help=False)
     code = sp.add_parser("code", help="coding client for the shared Desktop harness")
     code.add_argument("--workspace")
     code.add_argument("--resume")
@@ -629,17 +636,14 @@ def _models(a: argparse.Namespace) -> int:
         if a.served:
             if a.install_dir:
                 return _error("--install-dir applies only to local installed models", 2, a.output == "json")
-            from strata_cli import connections
-            resolved = connections.resolve(url=a.url, connection=a.connection,
-                                           credential_env=a.credential_env, timeout=a.timeout)
-            endpoint = Endpoint(resolved["url"], _usable_key(os.environ.get(resolved["credential_env"])),
-                                resolved["timeout_s"], resolved["prefix"])
-            snapshot = endpoint.snapshot()
+            from strata_cli import client
+            base_url, snapshot = client.snapshot(url=a.url, connection=a.connection, credential_env=a.credential_env,
+                                                 timeout=a.timeout)
             model = snapshot["model"]
             rows = ([{"id": model["id"], "loaded": model["loaded"],
                       "instance_id": snapshot["instance"]["id"], "execution_compatibility": "unverified"}]
                     if model["id"] else [])
-            result = {"scope": "served_current_instance", "server": endpoint.base_url,
+            result = {"scope": "served_current_instance", "server": base_url,
                       "models": rows, "model_count": len(rows),
                       "note": "current instance only; not an installed-model inventory"}
             return _success(result, machine=a.output == "json",
@@ -2356,10 +2360,8 @@ def _run(a: argparse.Namespace) -> int:
             return _runtime(a)
         if a.command == "ops":
             return _ops(a)
-        if a.command == "code":
-            return _error("the shared Desktop harness component is not installed; coding sessions are unavailable", 5,
-                          getattr(a, "output", None) in ("json", "jsonl"))
-        return monitor_commands.run(a)
+        return _error("the shared Desktop harness component is not installed; coding sessions are unavailable", 5,
+                      getattr(a, "output", None) in ("json", "jsonl"))
     except ValueError as e:
         retried = _access_retry(a, e)
         if retried is not None:
@@ -2426,6 +2428,25 @@ def _install_argv(argv: list[str]) -> list[str]:
     return ["install", *(["--update"] if update else []), "--", *rest]
 
 
+def _native(raw: list[str]) -> int:
+    """Hands a server client command (NATIVE) to bin/strata unchanged: on POSIX it replaces this process."""
+    from strata_control import native_helpers
+    program = native_helpers.launcher()
+    if not program.is_file():
+        print(f"strata: {program} is missing. Reinstall Strata; in a source checkout run ./setup.sh (it builds terminal/crates).",
+              file=sys.stderr)
+        return 5
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.name == "nt":
+        return subprocess.call([str(program), *raw])
+    try:
+        os.execv(program, [str(program), *raw])
+    except OSError as exc:
+        print(f"strata: {program} could not be started: {exc}", file=sys.stderr)
+    return 5
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         from strata_control.childenv import quiet_crash_env
@@ -2437,8 +2458,10 @@ def main(argv: list[str] | None = None) -> int:
         private_files.adopt_user_defaults()      # what this process creates belongs to the user even when it runs as administrator
     except ImportError:                          # a thin bundle ships without strata_control
         pass
-    ap = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] in NATIVE:
+        return _native(raw)
+    ap = parser()
     a, extras = ap.parse_known_args(_install_argv(raw))
     a.raw_argv = raw
     if extras:
@@ -2447,14 +2470,13 @@ def main(argv: list[str] | None = None) -> int:
             print("strata: " + launch_cmd.unknown_option_message(a.command, extras, ap), file=sys.stderr)
             return 2
         ap.error("unrecognized arguments: " + " ".join(extras))
-    if getattr(a, "json", False) and a.command not in ("status", "monitor", "logs", "connection", "config"):
+    if getattr(a, "json", False):
         if a.output == "jsonl":
             return _serve_error(a, "--json is one-shot only; use --output jsonl for foreground events")
         a.output = "json"
     if not getattr(a, "quiet", False) or getattr(a, "output", "human") in ("json", "jsonl"):
         return _run(a)
-    if a.command in ("status", "monitor", "logs", "connection", "config") or \
-            (a.command == "serve" and not a.plan):
+    if a.command == "serve" and not a.plan:
         return _run(a)
     captured = _QuietCapture()
     with contextlib.redirect_stdout(captured):

@@ -14,7 +14,7 @@ fn answer(command: &str, path: &Path) -> Option<Reply> {
         "identity" => strata_gguf::identity(path).map(|identity| json!(identity)),
         _ => return None,
     };
-    Some(result.map_err(|error| error.to_string()))
+    Some(result.map_err(|error| error.to_string().into()))
 }
 
 fn main() {

@@ -4,14 +4,18 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The `strata` command: finds the Python that runs the Terminal and hands it the command line unchanged."
+description = "The `strata` command: runs the server client commands itself and hands every other command line to the Python Terminal."
 
 [[bin]]
 name = "strata"
 path = "src/main.rs"
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
+clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 ctrlc = "3.5"
+serde_json = { version = "1.0", features = ["preserve_order"] }
+strata-client = { path = "../strata-client" }
+strata-monitor = { path = "../strata-monitor" }
 
 [dev-dependencies]
 tempfile = "3.27"

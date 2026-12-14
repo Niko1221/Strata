@@ -7,38 +7,31 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from strata_cli.cli import main
+from strata_cli.launch import running
 
 
 class StatusLogsDiscoveryTests(unittest.TestCase):
-    """#7 (F02): status and logs find the running launch without --url."""
+    """#7 (F02): status and logs find the running launch without --url. bin/strata asks `python -m strata_cli.launch.running` for its
+    address and key (terminal/crates/strata-launcher), and uses neither when an address is given."""
 
-    def _run(self, *argv):
-        info = {"running": True, "url": "http://127.0.0.1:8080", "key": "k-launch"}
-        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_URL", "STRATA_CONNECTION")}
+    def _found(self, info):
         out = io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), \
-             mock.patch("strata_cli.launch.cmd.launch_info", return_value=info), \
-             mock.patch("strata_cli.monitor_commands.Endpoint") as endpoint, redirect_stdout(out):
-            endpoint.return_value.snapshot.return_value = {"schema_version": 1}
-            code = main(list(argv))
-        return code, endpoint
+        with mock.patch("strata_cli.launch.cmd.launch_info", return_value=info), redirect_stdout(out):
+            self.assertEqual(running.main(), 0)
+        return json.loads(out.getvalue())
 
-    def test_status_uses_the_running_launch(self):
-        code, endpoint = self._run("status", "--json")
-        self.assertEqual(code, 0)
-        self.assertEqual(endpoint.call_args[0][0], "http://127.0.0.1:8080")
-        self.assertEqual(endpoint.call_args[0][1], "k-launch")
+    def test_the_running_launch_gives_its_address_and_key(self):
+        found = self._found({"running": True, "url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080"], "key": "k-launch",
+                             "lan_url": None, "model": "m", "profile": "launch-x"})
+        self.assertEqual(found, {"url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080"], "lan_url": None, "key": "k-launch"})
 
-    def test_logs_use_the_running_launch(self):
-        with mock.patch("strata_cli.logs.run", return_value=0) as run:
-            code, endpoint = self._run("logs")
-        self.assertEqual(code, 0)
-        self.assertEqual(endpoint.call_args[0][0], "http://127.0.0.1:8080")
-
-    def test_explicit_url_wins(self):
-        code, endpoint = self._run("status", "--json", "--url", "http://127.0.0.1:9999")
-        self.assertEqual(endpoint.call_args[0][0], "http://127.0.0.1:9999")
+    def test_no_running_launch_is_null(self):
+        self.assertIsNone(self._found({"running": False, "url": "http://127.0.0.1:8080"}))
+        self.assertIsNone(self._found(None))
+        out = io.StringIO()
+        with mock.patch("strata_cli.launch.cmd.launch_info", side_effect=OSError("no profiles")), redirect_stdout(out):
+            running.main()
+        self.assertIsNone(json.loads(out.getvalue()))
 
 
 class KeptKeyTests(unittest.TestCase):

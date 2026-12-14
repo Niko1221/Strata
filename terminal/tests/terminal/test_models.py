@@ -130,7 +130,7 @@ class ModelInventoryTests(unittest.TestCase):
         snapshot = {"model": {"id": "served-demo", "loaded": True},
                     "instance": {"id": "instance-123"}}
         output = io.StringIO()
-        with mock.patch("strata_cli.client.Endpoint.snapshot", return_value=snapshot) as fetch, \
+        with mock.patch("strata_cli.client.snapshot", return_value=("http://127.0.0.1:8095", snapshot)) as fetch, \
                 redirect_stdout(output):
             code = main(["models", "list", "--served", "--url", "http://127.0.0.1:8095",
                          "--output", "json"])
@@ -140,10 +140,10 @@ class ModelInventoryTests(unittest.TestCase):
         self.assertEqual(result["models"], [{"id": "served-demo", "loaded": True,
                                               "instance_id": "instance-123",
                                               "execution_compatibility": "unverified"}])
-        fetch.assert_called_once_with()
+        fetch.assert_called_once_with(url="http://127.0.0.1:8095", connection=None, credential_env=None, timeout=None)
         output = io.StringIO()
-        with mock.patch("strata_cli.client.Endpoint.snapshot", return_value={
-                "model": {"id": None, "loaded": None}, "instance": {"id": "i"}}), \
+        with mock.patch("strata_cli.client.snapshot", return_value=("http://127.0.0.1:8095", {
+                "model": {"id": None, "loaded": None}, "instance": {"id": "i"}})), \
                 redirect_stdout(output):
             code = main(["models", "list", "--served", "--url", "http://127.0.0.1:8095",
                          "--output", "json"])

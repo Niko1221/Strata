@@ -95,11 +95,10 @@ Run against the resulting binary and the matching model config. Use the build in
 [HIP](AMD_HIP.md), [SYCL](INTEL_ARC.md) or [Metal](MAC.md) when changing those backends.
 Follow [contribution validation requirements](../.github/CONTRIBUTING.md) before requesting review.
 
-For the Terminal monitor from a checkout:
+For the Terminal monitor from a checkout (`setup.sh` builds it into `terminal/bin`; it needs no Python package):
 
 ```bash
-.venv/bin/pip install -r terminal/requirements-monitor.txt
-.venv/bin/python3 terminal/strata.py monitor --url http://127.0.0.1:8080
+terminal/bin/strata monitor --url http://127.0.0.1:8080
 ```
 
 ## From source: Mac

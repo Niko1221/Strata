@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import datetime as dt
 import io
@@ -27,13 +26,11 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from strata_cli.launch import app as launch_app  # noqa: E402
-from strata_cli.launch.monitor_ext import LaunchMonitor  # noqa: E402
 from strata_control import engine_component as ec, engine_update, updater  # noqa: E402
 from tests.terminal import update_fixture as fx  # noqa: E402
 from tests.terminal.launch_support import text_of  # noqa: E402
-from tests.terminal.test_launch_monitor import INFO, flat  # noqa: E402
+from tests.terminal.test_launch_monitor import INFO  # noqa: E402
 from tests.terminal.test_launch_tui import Base as TuiBase, make_ctx  # noqa: E402
-from tests.terminal.test_overview import Source, metrics  # noqa: E402
 from tests.terminal.test_updater import UpdaterCase  # noqa: E402
 
 
@@ -241,49 +238,40 @@ class OnTheScreens(TuiBase):
 
 
 class Monitor(unittest.TestCase):
-    def run_app(self, coro, info=None, note=None):
-        async def go():
-            app = LaunchMonitor(Source(metrics("idle")), None, info=info or dict(INFO), interval=30)
-            async with app.run_test(size=(120, 40)) as pilot:
-                await pilot.pause(0.5)
-                app.quiet_note = note
-                app._paint()
-                await pilot.pause(0.2)
-                return await coro(app, pilot)
-        return asyncio.run(go())
+    """The launch monitor (bin/strata monitor) reads the line from a file launch keeps current; u ends it with "update", and launch runs
+    the update on the plain terminal (strata_cli/launch/app.py)."""
 
-    def test_the_line_and_the_key(self):
-        async def case(app, pilot):
-            t = flat(app)
-            self.assertIn("New engine 0.1.56 is available. Press u to update.", t)
-            self.assertEqual(t.count("is available"), 1)
-        self.run_app(case, note="New engine 0.1.56 is available. Press u to update.")
+    def run_loop(self, actions=({"action": "keep"},), info=None):
+        calls = []
+        actions = list(actions)
+
+        def fake_call(argv, env=None):
+            note = Path(argv[argv.index("--note-file") + 1])
+            calls.append((argv, note.read_text(encoding="utf-8")))
+            Path(argv[argv.index("--launch-result") + 1]).write_text(json.dumps(actions.pop(0)))
+            return 0
+
+        with mock.patch("subprocess.call", fake_call), \
+                mock.patch("strata_control.native_helpers.launcher", return_value=Path(__file__)):
+            launch_app.run_monitor(info or dict(INFO))
+        return calls
+
+    def test_the_line_reaches_the_monitor(self):
+        with mock.patch.object(engine_update, "monitor_note", return_value="New engine 0.1.56 is available. Press u to update."), \
+                mock.patch.object(engine_update, "start_daily_check"):
+            calls = self.run_loop()
+        self.assertEqual(calls[0][1], "New engine 0.1.56 is available. Press u to update.")
 
     def test_no_line_when_nothing_is_new(self):
-        async def case(app, pilot):
-            self.assertNotIn("Press u", flat(app))
-        self.run_app(case)
-
-    def test_the_daily_check_is_started_by_the_launch_monitor_only(self):
-        with mock.patch.object(engine_update, "start_daily_check") as start:
-            self.run_app(lambda app, pilot: asyncio.sleep(0))
-            start.assert_not_called()                                        # (plain monitors, tests, `strata monitor --url`)
-            self.run_app(lambda app, pilot: asyncio.sleep(0), info={**INFO, "daily_check": True})
-            start.assert_called_once()
+        with mock.patch.object(engine_update, "monitor_note", return_value=None), \
+                mock.patch.object(engine_update, "start_daily_check"):
+            calls = self.run_loop()
+        self.assertEqual(calls[0][1], "")
 
     def test_run_monitor_asks_for_the_check(self):
-        seen = {}
-
-        class Stub:
-            def __init__(self, endpoint, snapshot, info, **kw):
-                seen.update(info)
-                self.stop_requested = False
-
-            def run(self):
-                return None
-        with mock.patch("strata_cli.launch.monitor_ext.LaunchMonitor", Stub):
-            launch_app.run_monitor({"url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080"], "key": "", "profile": "launch-x"})
-        self.assertTrue(seen.get("daily_check"))
+        with mock.patch.object(engine_update, "start_daily_check") as start:
+            self.run_loop()
+        start.assert_called_once()
 
     def test_a_monitor_beside_a_hanging_feed_is_not_slowed(self):
         hang = socket.socket()
@@ -294,12 +282,10 @@ class Monitor(unittest.TestCase):
             env = {"STRATA_COMPONENTS_DIR": home, "STRATA_UPDATE_FEED": f"http://127.0.0.1:{hang.getsockname()[1]}/strata-feed.json"}
             with mock.patch.dict(os.environ, env):
                 started = time.monotonic()
-
-                async def case(app, pilot):
-                    self.assertNotIn("Press u", flat(app))
-                    return time.monotonic() - started
-                took = self.run_app(case, info={**INFO, "daily_check": True})
-        self.assertLess(took, 5.0, "the monitor drew and ran while the check was still waiting")
+                calls = self.run_loop()
+                took = time.monotonic() - started
+        self.assertEqual(calls[0][1], "")
+        self.assertLess(took, 5.0, "the monitor opened while the check was still waiting")
 
     def test_u_asks_names_the_model_and_shows_what_happened(self):
         def flow(*, ask, say, **kw):
@@ -309,19 +295,13 @@ class Monitor(unittest.TestCase):
             return {"results": [{"component": "engine", "status": "updated", "installed_after": "0.1.56"}],
                     "models": {"restarts": [{"name": "Demo model", "restarted": True, "message": "Demo model is serving again with the same settings."}]}}
 
-        async def case(app, pilot):
-            await pilot.press("u")
-            await pilot.pause(0.6)
-            t = flat(app)
-            self.assertIn("Stop Demo model (port 8080) for the update?", t)
-            await pilot.press("enter")                                       # Yes
-            await pilot.pause(0.8)
-            t = flat(app)
-            self.assertIn("Engine is now 0.1.56", t)
-            self.assertIn("serving again", t)
-            self.assertFalse(app.updating)
-        with mock.patch.object(engine_update, "run_flow", side_effect=flow):
-            self.run_app(case, note="New engine 0.1.56 is available. Press u to update.")
+        out = io.StringIO()
+        with mock.patch.object(engine_update, "run_flow", side_effect=flow), mock.patch("builtins.input", return_value="y"), \
+                contextlib.redirect_stdout(out):
+            text = launch_app._engine_update("auto")
+        self.assertIn("Stop Demo model (port 8080) for the update?", out.getvalue())
+        self.assertIn("Engine is now 0.1.56", text)
+        self.assertIn("serving again", text)
 
     def test_u_and_no_changes_nothing(self):
         def flow(*, ask, say, **kw):
@@ -329,23 +309,20 @@ class Monitor(unittest.TestCase):
                 raise engine_update.Declined("Nothing was changed. The model keeps running.")
             raise AssertionError("must not get here")
 
-        async def case(app, pilot):
-            await pilot.press("u")
-            await pilot.pause(0.6)
-            await pilot.press("down", "enter")                               # No
-            await pilot.pause(0.8)
-            self.assertIn("Nothing was changed. The model keeps running.", flat(app))
-        with mock.patch.object(engine_update, "run_flow", side_effect=flow):
-            self.run_app(case)
+        with mock.patch.object(engine_update, "run_flow", side_effect=flow), mock.patch("builtins.input", return_value=""), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(launch_app._engine_update("auto"), "Nothing was changed. The model keeps running.")
 
     def test_a_flow_that_breaks_is_a_sentence_not_a_trace(self):
-        async def case(app, pilot):
-            await pilot.press("u")
-            await pilot.pause(0.8)
-            self.assertIn("The update did not run: boom", flat(app))
-            self.assertTrue(app.is_running)
-        with mock.patch.object(engine_update, "run_flow", side_effect=RuntimeError("boom")):
-            self.run_app(case)
+        with mock.patch.object(engine_update, "run_flow", side_effect=RuntimeError("boom")), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(launch_app._engine_update("auto"), "The update did not run: boom")
+
+    def test_u_in_the_monitor_runs_the_update_then_opens_it_again_with_the_result(self):
+        with mock.patch.object(launch_app, "_engine_update", return_value="Engine is now 0.1.56.") as update, \
+                mock.patch.object(engine_update, "start_daily_check"):
+            calls = self.run_loop([{"action": "update"}, {"action": "keep"}])
+        update.assert_called_once()
+        self.assertEqual(calls[1][0][calls[1][0].index("--notice") + 1], "Engine is now 0.1.56.")
 
 
 @contextlib.contextmanager

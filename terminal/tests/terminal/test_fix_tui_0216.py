@@ -12,7 +12,6 @@ from unittest import mock
 
 from rich.console import Console
 
-from strata_cli import overview
 from strata_cli.launch import catalog as catalog_mod, cmd, modelstate, runner, screens, settings as S
 from strata_cli.launch.app import Ctx, LaunchApp
 from strata_cli.launch.runner import DownloadPace, LaunchError, Result
@@ -20,7 +19,6 @@ from strata_cli.launch.widgets import Glyphs, Item, Menu
 from strata_control import engine_update, runtime
 from tests.terminal.launch_support import HW_12, HW_2X16, Home, catalog, text_of
 from tests.terminal.test_launch_tui import Base, FakeRunner, flat, make_ctx, press
-from tests.terminal.test_overview import draw, metrics
 
 MAC = {**HW_12, "os": "macOS", "mac": True, "ram_gb": 128.0,
        "gpus": [{"index": 0, "name": "Apple M5 Max", "vendor": "apple", "unified_gb": 128.0, "usable": True}]}
@@ -371,27 +369,6 @@ class T18NoScreens(unittest.TestCase):
             self.assertIn(app, text)
 
 
-class T19UnifiedMemory(unittest.TestCase):
-    def test_a_gb10_shows_the_system_memory_and_no_pcie_link(self):
-        m = metrics("idle")
-        m["hardware_static"] = {"gpu_name": "NVIDIA GB10", "gpu_count": 1, "cores": 20, "threads": 20}
-        m["hardware"] = {**m["hardware"], "gpu_mem_used": None, "gpu_mem_total": None, "gpu_pcie_gen": 1, "gpu_pcie_width": 1, "gpu_pcie_width_max": 16}
-        text = draw(overview.build(m))
-        self.assertNotIn("-- / -- GB", text)
-        self.assertNotIn("Gen1 x1 of x16", text)
-        self.assertIn("shared with graphics", text)
-        self.assertIn("not used", text)
-
-    def test_a_card_with_memory_of_its_own_is_unchanged(self):
-        text = draw(overview.build(metrics("idle")))
-        self.assertIn("VRAM", text)
-        self.assertIn("Gen4 x16", text)
-
-    def test_which_chips_share_memory(self):
-        for name in ("Apple M5 Max", "NVIDIA GB10", "AMD Radeon 8060S"):
-            self.assertTrue(overview.shares_memory(name), name)
-        for name in ("RTX 5070", "RX 7900 XTX", None):
-            self.assertFalse(overview.shares_memory(name), name)
 
 
 class T21HelperGone(unittest.TestCase):

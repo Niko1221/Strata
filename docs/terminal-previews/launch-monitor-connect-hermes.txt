@@ -1,39 +1,39 @@
 # strata launch preview: the Connect view, Hermes selected (its limits in plain words)
 # (text of the screen as drawn at the size named in tests/terminal/launch_previews.py)
 
- STRATA  Connect   http://127.0.0.1:8080                                                                         [LIVE]
- 1 Overview  2 Serving  3 Requests  4 Engine  5 Hardware  6 Logs  [7 Connect]
- ----------------------------------------------------------------------------------------------------
- Connect an app     URL http://127.0.0.1:8080/v1    model qwen3.8-flash-next-iq3_xxs    key sk-strata-****  (k show)
+ STRATA  Connect   http://127.0.0.1:8080
+ Esc back to the monitor   1-6 a monitor view   q quit
+ ────────────────────────────────────────────────────────────────────────────────────────────────────
+ Connect an app     URL http://127.0.0.1:8080/v1    model qwen3.8-flash-next-iq3_xxs    key sk-strata-••••  (k show)
+      Claude Code and other Anthropic apps use http://127.0.0.1:8080 (no /v1)
       also reachable at http://192.168.88.21:8080/v1
 
-    App                 Works with            Status
-     OpenCode            chat + tools          tested ok
-     Codex CLI           responses + tools     tested ok
-     Claude Code         messages + tools      tested ok
-     oh-my-pi (omp)      chat + tools          tested ok
-     pi (pi.dev)         chat + tools          tested ok
-   > Hermes Agent        chat + tools          tested ok
-     OpenClaw            chat + tools          tested ok
-     DeepSeek Harness    the Strata app        tested ok
+    App              Works with        Vendor tested           This server
+     OpenCode         chat + tools      opencode 2.2.3          Not checked
+     Codex CLI        responses + tools codex-cli 0.163.0       Not checked
+     Claude Code      messages + tools  Claude Code 2.1.302     Not checked
+     Cline            chat + tools      Cline 3.17              Not checked
+     oh-my-pi (omp)   chat + tools      omp 18.11.2             Not checked
+     pi (pi.dev)      chat + tools      pi 0.74.2               Not checked
+   › Hermes Agent     chat + tools      Hermes Agent 2026.9.24  Not checked
+     OpenClaw         chat + tools      OpenClaw 2026.10.4      Not checked
+     DeepSeek Harness the Strata app    built into Strata       Not checked
+ Vendor tested = the app version its maker tested this setup with. This server = whether YOUR server answered the app'…
 
  Hermes Agent setup   ~/.hermes/config.yaml
    model:
      default: qwen3.8-flash-next-iq3_xxs
      provider: lmstudio
-     base_url: http://127.0.0.1:8080/v1
-     context_length: 32768
-   compression:
-     enabled: true
-   ... 5 more lines (c copies all)
+   ... 9 more lines (c copies all)
  Good to know
    - WARNING: Hermes is built for 64K or more. At 32K it works only through the workaround above.
    - Hermes refuses a window under 64,000 tokens unless the provider is lmstudio with an explicit context_length: the
      config uses that, and auxiliary.compression.context_length 65536 for its summariser (the same floor).
    - Its system prompt and 20 tools take about 12.9K tokens (40% of a 32K window): about 19K is left for the
      conversation.
-   - Its compaction threshold is floored at its own 64K minimum, so it compacts later than 15K (around 20K); it still
+   - Its own 64K minimum floors the compaction threshold, so it compacts later than the value above (around 20K on a
 
 
 
- c copy   w write it for me (keeps a backup)   h check it   1-7 views   q quit (asks: keep serving / stop)
+
+ c copy  w write it for me (keeps a backup)  h check it  k key  Esc back  1-6 monitor views  q quit

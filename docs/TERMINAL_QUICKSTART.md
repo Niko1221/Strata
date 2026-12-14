@@ -21,7 +21,7 @@ The interactive monitor comes with the installed Terminal. Open the one-screen O
 strata monitor --url http://127.0.0.1:8080
 ```
 
-The Overview puts serving state, prompt and answer speed, batch/queue pressure, four selected GPU rows, requests and activity on one screen. Press `1`–`7` for the views (`7` is Connect), `Space` to freeze the display, `r` to refresh, and `q` to detach. Detach leaves the server running. On a machine without a terminal, use `status --json` or `monitor --once --json`.
+The Overview puts serving state, prompt and answer speed, batch/queue pressure, four selected GPU rows, requests and activity on one screen. Press `1`–`6` for the views (the monitor `strata launch` opens adds `7`, Connect), `Space` to freeze the display, `r` to refresh, and `q` to detach. Detach leaves the server running. On a machine without a terminal, use `status --json` or `monitor --once --json`.
 
 For a remote server, use HTTPS or a local SSH tunnel. A saved connection stores only the credential environment variable's **name**:
 

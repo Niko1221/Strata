@@ -6,7 +6,9 @@ back to.
 
 | Crate | Program | What it does |
 |---|---|---|
-| `strata-launcher` | `strata` | Finds the Python that runs the Terminal and hands it the command line unchanged. |
+| `strata-launcher` | `strata` | Runs `status`, `monitor`, `logs`, `connection` and `config` itself; finds the Python that runs the Terminal and hands it every other command line unchanged. |
+| `strata-client` | `strata-client` | Reads a Strata server: the address rules (plain HTTP only to this computer), `/v1/telemetry` bounded and sanitized, saved connections. The library of `strata` and `strata-monitor`; the program is the helper behind `strata_cli/client.py` (`models list --served`, `bench`, `launch`). |
+| `strata-monitor` | (library) | The monitor's screens in a terminal (ratatui): Overview, Serving, Requests, Engine, Hardware and Logs, and the plain text of `strata status`. |
 | `strata-gguf` | `strata-gguf` | Reads GGUF headers in bounded memory: `inspect` (import preview), `general-name`, `tensor-types`, `identity` (`strata scan`). Its ggml type table is `terminal/data/ggml_types.json`, which `tools/gguf_reader.py` reads too. |
 | `strata-machine` | `strata-machine` | Reads this computer: `memory` gives the total and available RAM in bytes, and the limit of a Linux container (cgroup v1 or v2), whose clean file cache counts as available. On macOS available is vm_stat's free, inactive and speculative pages; on Windows it comes from the system through `sysinfo`. Setup, `strata tune` and the split engine read the RAM only here (`strata_control/machine.py`). |
 | `strata-helper` | (library) | The helper contract below, shared by every helper program. |
@@ -15,7 +17,8 @@ back to.
 
 - In a Terminal archive (and the desktop app's Control, which is one): `bin/`, built by `tools/packaging/package_terminal.py`
   for the target (`RUST_TARGETS`: static musl on Linux, so no glibc floor). A Linux builder adds that target once:
-  `rustup target add x86_64-unknown-linux-musl`.
+  `rustup target add x86_64-unknown-linux-musl`. TLS is the system's on Windows and macOS, and rustls with ring on Linux: ring has
+  C parts, so a Linux build needs a C compiler (`CC_<target>`, else `cc`).
 - In a source checkout, `setup.sh` and `START-HERE.bat` build them into `terminal/bin` before they start `setup.py`, every time (an
   unchanged build takes about a second), and again after `--update` pulls new code. By hand, from `terminal`:
 
@@ -31,7 +34,15 @@ back to.
 
 ## The launcher
 
-`strata` looks for `strata.py` in its own folder, then in the parent folder (`<root>/bin/strata`). It follows a link on PATH into
+`status`, `monitor`, `logs`, `connection` and `config` never reach Python: the launcher runs them, and their options, messages, exit
+codes and JSON are those of the Python commands they replace. The one exception is a command with no `--url`, `--connection`,
+`STRATA_URL` or `STRATA_CONNECTION`: it asks `python -m strata_cli.launch.running` once for the address and key of a running
+`strata launch`, and reads the default address when there is none (or no Python). `strata launch` runs `strata monitor` with hidden
+options (`--launch-result FILE`, `--view N`, `--note-file FILE`, `--last-run TEXT`, `--notice TEXT`): the monitor writes what it
+ended with (`keep`, `stop`, `connect` and its view, `update`) to the file, and launch shows the Connect view or runs the update
+before it opens the monitor again.
+
+For every other command, `strata` looks for `strata.py` in its own folder, then in the parent folder (`<root>/bin/strata`). It follows a link on PATH into
 the installation. It takes the first usable Python in this order:
 
 1. `STRATA_PYTHON`. It always wins. It must be a file that can run, or the launcher stops.

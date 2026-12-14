@@ -670,16 +670,111 @@ def _info_for(result: Result, s: S.LaunchSettings) -> dict:
             "tunnel": result.tunnel, "last_run": getattr(result, "last_run", "")}
 
 
+#: The environment variable that carries the launch's API key to the monitor program (never its command line).
+MONITOR_KEY_ENV = "STRATA_LAUNCH_MONITOR_KEY"
+
+
+def _engine_update(color: str) -> str:
+    """u in the monitor: the opt-in engine update on the plain terminal (a model must be stopped first: it asks). One sentence back."""
+    from strata_control import engine_update, updater
+
+    def ask(question: str, default: bool) -> bool:
+        print(question + " An engine update needs the model stopped first. Nothing is changed unless you answer y.")
+        try:
+            answer = input("[y/N] ").strip().lower()
+        except EOFError:
+            return default
+        return answer in ("y", "yes")
+
+    try:
+        print("Checking for a newer engine...", flush=True)
+        return engine_update.summary(engine_update.run_flow(ask=ask, say=lambda text: print(text, flush=True)))
+    except updater.UpdateError as exc:
+        return str(exc)
+    except Exception as exc:                                 # noqa: BLE001 - a sentence, never a trace
+        return f"The update did not run: {exc}"
+
+
+def _monitor_note(path: Path) -> None:
+    """The monitor's one quiet line (a newer engine), in the file it reads on every poll."""
+    try:
+        from strata_control import engine_update
+        note = engine_update.monitor_note() or ""
+    except Exception:                                        # noqa: BLE001 - never a message
+        note = ""
+    try:
+        path.write_text(note, encoding="utf-8")
+    except OSError:
+        pass
+
+
 def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -> int:
-    """Open the monitor for a running launch. q asks whether to keep serving or stop."""
-    from strata_cli.client import Endpoint
-    from strata_cli.launch.monitor_ext import LaunchMonitor
+    """Open the monitor (bin/strata monitor) for a running launch. q there asks whether to keep serving or stop. The Connect view
+    (key 7) and an engine update (u) are this module's: the monitor ends with that action, it is done here, and the monitor opens
+    again on the view it left."""
+    import json
+    import os
+    import subprocess
+    import tempfile
+    from strata_control import native_helpers
     local = next((u for u in info.get("urls", []) if "127.0.0.1" in u), None) or \
         (info.get("urls") or [None])[0] or f"http://127.0.0.1:{info.get('port', S.DEFAULT_PORT)}"    # (One address only: its own URL, #5917)
-    endpoint = Endpoint(local, info.get("key"), 3.0, "")
-    app = LaunchMonitor(endpoint, None, info={**info, "daily_check": True}, color=color)     # (the quiet once-a-day check for a newer engine: this monitor only)
-    app.run()
-    if app.stop_requested:
+    program = native_helpers.launcher()
+    if not program.is_file():
+        print(f"strata: {program} is missing. Reinstall Strata; in a source checkout run ./setup.sh (it builds terminal/crates).",
+              file=sys.stderr)
+        return 5
+    work = Path(tempfile.mkdtemp(prefix="strata-monitor-"))
+    note, result = work / "note.txt", work / "result.json"
+    _monitor_note(note)
+    try:                                                     # the quiet once-a-day check for a newer engine: this monitor only
+        from strata_control import engine_update
+        engine_update.start_daily_check(on_done=lambda: _monitor_note(note))
+    except Exception:                                        # noqa: BLE001 - offline it ends without a word
+        pass
+    view, notice, last_run = 1, None, info.get("last_run") or None
+    try:
+        while True:
+            result.unlink(missing_ok=True)
+            argv = [str(program), "monitor", "--url", local, "--credential-env", MONITOR_KEY_ENV, "--color", color,
+                    "--launch-result", str(result), "--view", str(view), "--note-file", str(note)]
+            argv += ["--last-run", last_run] if last_run else []
+            argv += ["--notice", notice] if notice else []
+            code = subprocess.call(argv, env={**os.environ, MONITOR_KEY_ENV: info.get("key") or ""})
+            if code != 0:
+                return code
+            try:
+                action = json.loads(result.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                action = {"action": "keep"}
+            last_run, notice = None, None
+            if action.get("action") == "connect":
+                from strata_cli.launch.connect_view import ConnectApp
+                snapshot = None
+                try:
+                    from strata_cli.client import Endpoint
+                    snapshot = Endpoint(local, info.get("key"), 3.0).snapshot()
+                except Exception:                            # noqa: BLE001 - the Connect view works without the server's model facts
+                    pass
+                connect = ConnectApp(info, back=int(action.get("view") or 1), color=color, snapshot=snapshot)
+                connect.run()
+                action = {"action": connect.result[0], "view": connect.result[1] if len(connect.result) > 1 else view}
+            if action.get("action") == "view":
+                view = int(action["view"])
+                continue
+            if action.get("action") == "update":
+                notice = _engine_update(color)
+                _monitor_note(note)
+                continue
+            break
+    finally:
+        for leftover in (note, result):
+            leftover.unlink(missing_ok=True)
+        try:
+            work.rmdir()
+        except OSError:
+            pass
+    if action.get("action") == "stop":
         from strata_control import runtime
         try:
             runtime.stop(info["profile"], timeout=180)

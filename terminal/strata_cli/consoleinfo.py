@@ -1,24 +1,16 @@
-"""What kind of terminal this is, for the few places that must change what they draw.
+"""What kind of terminal this is, for the launch screens (`strata launch`), which must change what they draw in one place.
 
 The classic Windows console window (conhost: the default window of Windows PowerShell and cmd on Windows 10) uses Consolas or Lucida Console,
-which have no glyphs for the eighth-block sparkline characters or the check mark: they show as empty boxes (Consolas has the full, half and
-shade blocks, the box-drawing set and the rounded corners; Lucida Console has no rounded corners and no filled circle).
-Windows Terminal, VS Code's terminal, ConEmu and every Linux/macOS terminal with a modern font have them. `STRATA_GLYPHS=ascii|unicode`
-overrides the guess (`solid` draws the classic console's solid look without touching the window's font).
-
-In the classic console only, `classic_style()` does the best it can with no admin rights and no registry change:
-* Cascadia Mono installed: this window's font is switched to it (the console font API) and the full Unicode look is drawn;
-* otherwise the "solid" look: solid block bars with a thin track, ▄ / █ sparklines, square boxes, the 16 palette colours conhost really has,
-  and `•` instead of `●` when the font is not Consolas (Lucida has no `●`).
-Windows Terminal, Linux and macOS never get either: `legacy_console()` is False there.
+which have no glyphs for arrows, check marks or eighth blocks. Windows Terminal, VS Code's terminal, ConEmu and every Linux/macOS terminal with a
+modern font have them. `STRATA_GLYPHS=ascii|unicode` overrides the guess. In the classic console only, `cascadia_look()` switches this window's
+font to Cascadia Mono when it is installed (the console font API: no admin rights, no registry change), so the screens can draw the full look;
+otherwise they draw ASCII. The monitor (bin/strata, terminal/crates/strata-monitor) makes the same guess itself.
 """
 
 from __future__ import annotations
 
 import os
 import sys
-
-TIP = "For the full look, use Windows Terminal (built into Windows 11)"
 
 
 def legacy_console() -> bool:
@@ -33,32 +25,6 @@ def legacy_console() -> bool:
     env = os.environ
     return not (env.get("WT_SESSION") or env.get("TERM_PROGRAM") or env.get("ConEmuANSI") or env.get("ANSICON")
                 or env.get("TERM", "").startswith(("xterm", "screen", "tmux", "vt")))
-
-
-def console_columns() -> int | None:
-    """The visible width of the Windows console window in columns (not its buffer), or None when it cannot be read."""
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class COORD(ctypes.Structure):
-            _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
-
-        class RECT(ctypes.Structure):
-            _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short), ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
-
-        class INFO(ctypes.Structure):
-            _fields_ = [("size", COORD), ("cursor", COORD), ("attr", wintypes.WORD), ("window", RECT), ("maxsize", COORD)]
-
-        handle = ctypes.windll.kernel32.GetStdHandle(-11)
-        info = INFO()
-        if not ctypes.windll.kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
-            return None
-        return int(info.window.Right - info.window.Left + 1)
-    except Exception:                                        # noqa: BLE001
-        return None
 
 
 # ------------------------------------------------------------------------------------------------ the font of the classic console
@@ -140,45 +106,23 @@ def switch_font(face: str = "Cascadia Mono") -> bool:
         return False
 
 
-def decide_style(*, legacy: bool, cascadia_ok: bool, font: str | None) -> dict:
-    """The look for this console (pure: the tests give it the facts).
-
-    {"mode": "none"}                                      not the classic console: nothing here changes
-    {"mode": "full", "font": "Cascadia Mono", ...}        the font was switched to Cascadia Mono: the full Unicode look
-    {"mode": "solid", "font": face, "bullet": "●"|"•"}    solid blocks and palette colours; the bullet depends on the font
-    `tip` is the one line every classic console shows."""
-    if not legacy:
-        return {"mode": "none", "bullet": "●", "tip": None, "font": font}
-    if cascadia_ok:
-        return {"mode": "full", "bullet": "●", "tip": TIP, "font": "Cascadia Mono"}
-    bullet = "●" if (font or "").lower().startswith("consolas") else "•"       # Lucida Console (and unknown fonts) have no ●
-    return {"mode": "solid", "bullet": bullet, "tip": TIP, "font": font}
+_cached: bool | None = None
 
 
-_cached: dict | None = None
-
-
-def classic_style() -> dict:
-    """decide_style for this process, switching the font to Cascadia Mono once when that is possible. Cheap after the first call."""
+def cascadia_look() -> bool:
+    """True in the classic console when this window's font is Cascadia Mono, switching it once when it is installed. Cheap after the first
+    call; False outside the classic console and when STRATA_GLYPHS forces a look."""
     global _cached
-    if _cached is not None:
-        return _cached
-    legacy = legacy_console()
-    forced = os.environ.get("STRATA_GLYPHS", "").strip().lower() in ("ascii", "legacy", "solid")
-    switched = False
-    font = console_font() if (legacy and forced) else None
-    if legacy and not forced and os.name == "nt":
-        font = console_font()
-        if font and font.lower().startswith("cascadia mono"):
-            switched = True
-        elif cascadia_installed():
-            switched = switch_font("Cascadia Mono")
-            font = console_font() if switched else font
-    _cached = decide_style(legacy=legacy, cascadia_ok=switched, font=font)
+    if _cached is None:
+        forced = os.environ.get("STRATA_GLYPHS", "").strip().lower() in ("ascii", "legacy", "solid")
+        _cached = False
+        if legacy_console() and not forced and os.name == "nt":
+            font = console_font()
+            _cached = bool(font and font.lower().startswith("cascadia mono")) or (cascadia_installed() and switch_font("Cascadia Mono"))
     return _cached
 
 
-def forget_style() -> None:
+def forget() -> None:
     """For the tests: decide again."""
     global _cached
     _cached = None

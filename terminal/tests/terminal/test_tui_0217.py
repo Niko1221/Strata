@@ -321,28 +321,6 @@ class LastRunNote(Base):
         FakeRunner.behaviour = "wait"
         small(self, case, make_ctx())
 
-    def test_the_monitor_shows_it_in_its_first_minute_and_question_mark_puts_it_away(self):
-        import asyncio
-        from strata_cli.launch.monitor_ext import LaunchMonitor
-        from tests.terminal.test_overview import Source, metrics
-        info = {"url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080"], "key": "k", "model": "m", "context": 32768, "profile": "launch-x", "name": "Demo",
-                "last_run": "Last time, Strata did not end normally (the window was closed hard). Your files are fine and this start goes on as usual."}
-
-        async def go():
-            app = LaunchMonitor(Source(metrics("idle")), None, info=info, interval=30)
-            async with app.run_test(size=(80, 24)) as pilot:
-                await pilot.pause(0.6)
-                t = flat_text(text_of(app))
-                self.assertIn("Last time, Strata did not end normally", t)
-                self.assertIn("goes on as usual", t)
-                await pilot.press("?")
-                await pilot.pause(0.3)
-                self.assertNotIn("Last time, Strata", text_of(app))
-                await pilot.press("?")
-                await pilot.pause(0.3)
-                self.assertIn("Space freeze", flat_text(text_of(app)))          # the key list, as before
-        asyncio.run(go())
-
     def test_the_result_carries_it_to_the_monitor(self):
         from strata_cli.launch import app as launch_app
         from strata_cli.launch.runner import Result
@@ -446,91 +424,7 @@ class OfflineProbe(unittest.TestCase):
 
 # ------------------------------------------------------------------------------------------------ items 11, 16, 18: the 80-column cuts
 
-class At80Columns(unittest.TestCase):
-    def draw(self, raw, width=78, height=22, **kw):
-        from strata_cli import overview
-        from tests.terminal.test_overview import draw
-        return draw(overview.build(raw), width=width, height=height, connect=True, **kw)
-
-    def test_the_request_table_has_whole_headers_and_cells(self):
-        from tests.terminal.test_overview import metrics
-        text = self.draw(metrics("generating"))
-        for head in ("TIME", "STATE", "TOK/S", "TOOK"):
-            self.assertIn(head, text)
-        self.assertNotIn("…", text.split("Recent requests")[1])                      # no cut cell, no cut header
-        self.assertIn("429.8 s", text)
-        self.assertIn("17,183", text)
-
-    def test_a_wide_window_keeps_the_full_headers(self):
-        from tests.terminal.test_overview import metrics
-        text = self.draw(metrics("generating"), width=110, height=30)
-        for head in ("STATUS", "PROMPT", "REUSED", "OUTPUT", "DURATION"):
-            self.assertIn(head, text)
-
-    def test_the_help_line_is_there_in_the_22_rows_the_window_gives(self):
-        from tests.terminal.test_overview import metrics
-        text = self.draw(metrics("generating"), width=78, height=22).rstrip("\n").split("\n")
-        self.assertLessEqual(len(text), 22)
-        self.assertIn("? help   q quit", text[-1])
-        self.assertIn("7 views", text[-1])
-
-    def test_two_cards_keep_the_help_line_too(self):
-        from tests.terminal.test_overview import metrics
-        gib = 2 ** 30
-        card = lambda i: {"index": i, "name": "NVIDIA RTX A4000", "util": 3, "mem_used": gib, "mem_total": 16 * gib, "temp": 40, "power": 20,  # noqa: E731
-                          "power_limit": 140, "pcie_gen": 1, "pcie_gen_max": 4, "pcie_width": 16, "pcie_width_max": 16}
-        m = metrics("idle")
-        m["hardware"] = {**m["hardware"], "gpus": [card(0), card(1)]}
-        lines = self.draw(m).rstrip("\n").split("\n")
-        self.assertLessEqual(len(lines), 22)
-        self.assertIn("? help   q quit", lines[-1])
-        tall = self.draw(m, width=110, height=36)
-        self.assertIn("Cards", tall)                                                   # the strip is there where the window has the room
-        self.assertIn("idle, max Gen4", tall)
-
-    def test_nothing_in_the_state_line_is_cut(self):
-        from tests.terminal.test_overview import metrics
-        line = next(ln for ln in self.draw(metrics("generating")).split("\n") if ln.startswith("Model state"))
-        self.assertTrue(line.rstrip().endswith("3%"), line)
-
-    def test_the_tiles_of_a_mac_say_whole_words(self):
-        from tests.terminal.test_overview import metrics
-        m = metrics("generating")
-        m["hardware_static"] = {"gpu_name": "Apple M5 Max", "gpu_count": 1, "cores": 18, "threads": 18}
-        m["hardware"] = {**m["hardware"], "gpu_mem_used": None, "gpu_mem_total": None, "gpu_pcie_gen": None, "gpu_pcie_width": None, "ram_total": 128 * 2 ** 30}
-        text = self.draw(m)
-        for whole in ("shared memory", "memory shared", "18 cores"):
-            self.assertIn(whole, text)
-        for cut in ("shar ", "cac ", "18 cores · 18 "):
-            self.assertNotIn(cut, text)
-
-    def test_the_experts_tile_never_ends_in_half_a_word(self):
-        from tests.terminal.test_overview import metrics
-        text = self.draw(metrics("generating"))
-        self.assertIn("1,644 experts", text)
-        self.assertNotIn("experts cac", text)
-
-    def test_an_idle_card_says_its_link_is_resting(self):
-        from tests.terminal.test_overview import metrics
-        m = metrics("idle")
-        m["hardware"] = {**m["hardware"], "gpu_pcie_gen": 1, "gpu_pcie_gen_max": 4}
-        text = self.draw(m, width=110, height=30)
-        self.assertIn("Gen1 x16", text)
-        self.assertIn("idle, max Gen4", text)
-        busy = metrics("generating")
-        busy["hardware"] = {**busy["hardware"], "gpu_pcie_gen": 4, "gpu_pcie_gen_max": 4}
-        self.assertNotIn("idle, max", self.draw(busy, width=110, height=30))
-
-    def test_the_text_views_use_the_same_rule_as_the_other_screens(self):
-        from strata_cli.render import render_view
-        snap = {"source": "x", "sampled_at": __import__("time").time(), "model": {"id": "m", "loaded": True}, "work": {}, "rates": {}, "devices": [], "recent": [], "totals": {},
-                "topology": {}, "quality": {}, "instance": {}}
-        out = render_view(snap, "hardware", width=100, height=24, glyphs="unicode")
-        self.assertIn("─" * 40, out)
-        self.assertNotIn("-" * 20, out)
-        plain = render_view(snap, "hardware", width=100, height=24, glyphs="ascii")
-        self.assertIn("-" * 40, plain)
-
+class ComputerLine(unittest.TestCase):
     def test_the_header_keeps_free_and_shortens_the_cards_name(self):
         hw = copy.deepcopy(HW_12)                                                    # (the fixture is shared: a changed name would leak into other tests)
         with Home():

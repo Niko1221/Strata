@@ -332,7 +332,7 @@ class OperatorProfileTests(unittest.TestCase):
         with mock.patch.object(doctor, "_monitor_component", return_value=changed), redirect_stdout(output):
             code = main(["doctor"])
         self.assertEqual(code, 0)  # an optional version does not stop serving
-        self.assertIn("interactive monitor was qualified with Textual 8.2.8", output.getvalue())
+        self.assertIn("the launch screens were qualified with Textual 8.2.8", output.getvalue())
 
     def test_live_doctor_checks_four_selected_nvidia_cards_without_starting_engine(self):
         config = json.loads(self.config.read_text(encoding="utf-8"))

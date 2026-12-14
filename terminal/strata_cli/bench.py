@@ -31,10 +31,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
-from strata_cli.client import ClientError, Endpoint, _NoRedirect
+from strata_cli.client import ClientError, Endpoint
 from strata_control.profiles import ProfileError
 from strata_control import atomic as _atomic_mod
 from strata_control import posix_owner
+
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A benchmark request never follows a redirect: the measured server is the one named."""
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
 
 
 SCHEMA = 1

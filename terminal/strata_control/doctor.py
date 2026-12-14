@@ -515,7 +515,7 @@ def _monitor_component() -> dict:
         found = None
     if found is None:
         return {**component, "status": "optional_missing",
-                "reason": "install the optional monitor dependency from requirements-monitor.txt"}
+                "reason": "install the optional launch screens' dependency from requirements-monitor.txt"}
     try:
         version = metadata.version("textual")
     except metadata.PackageNotFoundError:
@@ -523,6 +523,6 @@ def _monitor_component() -> dict:
                 "reason": "Textual module is present but its installed version is unavailable"}
     if version != MONITOR_TEXTUAL_VERSION:
         return {**component, "status": "unverified", "version": version,
-                "reason": f"interactive monitor was qualified with Textual {MONITOR_TEXTUAL_VERSION}"}
+                "reason": f"the launch screens were qualified with Textual {MONITOR_TEXTUAL_VERSION}"}
     return {**component, "status": "ok", "version": version,
             "check": "package_version_only"}

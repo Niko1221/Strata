@@ -1,2 +1,2 @@
-# Optional terminal monitor only. The core server and `strata status` use stdlib.
+# Optional: the launch screens (`strata launch`) only. `strata status`, `monitor` and `logs` are bin/strata's own (terminal/crates).
 textual==8.2.8

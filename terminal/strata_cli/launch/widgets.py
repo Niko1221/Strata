@@ -1,6 +1,6 @@
 """The look of the launch screens: the monitor's colours, rules and key hints, and the one list widget they share.
 
-Colours are the monitor's own (strata_cli/monitor.py: background #0e1113, panel #161a1d, text #eef1f3, muted #8e979f, accent
+Colours are the monitor's own (terminal/crates/strata-monitor: background #0e1113, panel #161a1d, text #eef1f3, muted #8e979f, accent
 #34d399, warning yellow); the launch mock-up adds a selection tint (#1f2a27), a warning amber and a soft red. Everything is plain
 text in a column of lines, as the monitor's text views are: a heading in the accent colour, a dim rule, the content, a dim
 explanation line and a dim line of key hints.
@@ -47,7 +47,7 @@ def unicode_ok() -> bool:
     if consoleinfo.legacy_console():          # the classic Windows console's font has no arrows, check marks or block glyphs ...
         if os.environ.get("STRATA_GLYPHS", "").strip().lower() in ("ascii", "legacy"):
             return False
-        if consoleinfo.classic_style()["mode"] != "full":         # ... unless the window's font could be switched to Cascadia Mono
+        if not consoleinfo.cascadia_look():                         # ... unless the window's font could be switched to Cascadia Mono
             return False
     enc = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:

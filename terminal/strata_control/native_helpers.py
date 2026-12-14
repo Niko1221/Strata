@@ -36,12 +36,21 @@ class HelperError(Exception):
         self.code = code
 
 
-def program(name: str, environ=None) -> Path:
-    """Where the helper `name` is: STRATA_NATIVE_HELPER_DIR, else the Terminal's bin folder."""
+def folder(environ=None) -> Path:
+    """Where the programs are: STRATA_NATIVE_HELPER_DIR, else the Terminal's bin folder."""
     env = os.environ if environ is None else environ
-    folder = str(env.get(DIR_ENV, "")).strip()
-    base = Path(folder) if folder else Path(__file__).resolve().parents[1] / "bin"
-    return base / (f"strata-{name}.exe" if os.name == "nt" else f"strata-{name}")
+    chosen = str(env.get(DIR_ENV, "")).strip()
+    return Path(chosen) if chosen else Path(__file__).resolve().parents[1] / "bin"
+
+
+def program(name: str, environ=None) -> Path:
+    """Where the helper `name` is."""
+    return folder(environ) / (f"strata-{name}.exe" if os.name == "nt" else f"strata-{name}")
+
+
+def launcher(environ=None) -> Path:
+    """Where `strata` itself is: it runs the server client commands (status, monitor, logs, connection, config) without Python."""
+    return folder(environ) / ("strata.exe" if os.name == "nt" else "strata")
 
 
 def _strict_object(pairs):
@@ -66,8 +75,9 @@ def parse(text: str) -> dict:
 
 
 def call(name: str, command: str, args: list[str], *, validate: Callable[[object], bool], timeout: float | None = None,
-         environ=None) -> dict:
-    """Run one helper command under the contract and return its validated `result`; HelperError otherwise."""
+         environ=None, env: dict[str, str] | None = None) -> dict:
+    """Run one helper command under the contract and return its validated `result`; HelperError otherwise. `env` adds variables
+    to the helper's environment (a credential goes there, never on its command line)."""
     exe = program(name, environ)
     try:
         regular = stat.S_ISREG(exe.stat().st_mode)
@@ -79,7 +89,8 @@ def call(name: str, command: str, args: list[str], *, validate: Callable[[object
     argv = [str(exe), "--strata-protocol", str(PROTOCOL), command, *map(str, args)]
     try:
         done = subprocess.run(argv, capture_output=True, timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
-                              stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                              env=None if env is None else {**os.environ, **env})
     except subprocess.TimeoutExpired:
         raise HelperError(f"{exe.name} did not answer in time") from None
     except OSError as exc:

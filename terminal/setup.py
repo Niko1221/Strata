@@ -4704,7 +4704,7 @@ MONITOR_REQUIREMENTS = ROOT / "requirements-monitor.txt"
 
 def runtime_packages() -> list[str]:
     """The packages setup installs for a run: the pinned runtime ones, plus the Terminal's screens (textual, which brings rich: `strata launch`
-    and `strata monitor` need them; the packaged Terminal bundles them, a source install gets them here)."""
+    needs them; the packaged Terminal bundles them, a source install gets them here)."""
     base = requirement_lines() if REQUIREMENTS.exists() else list(PY_PACKAGES)
     if MONITOR_REQUIREMENTS.exists():
         base += [r for r in requirement_lines(MONITOR_REQUIREMENTS) if r not in base]

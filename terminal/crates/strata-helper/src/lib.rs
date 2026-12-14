@@ -7,8 +7,33 @@ use serde_json::{Value, json};
 /// The protocol version in the command line and in every answer.
 pub const PROTOCOL: u32 = 1;
 
-/// What a command gives back: its `result`, or the message of a refusal.
-pub type Reply = Result<Value, String>;
+/// A refusal: the exit code the caller maps it to, and its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// 1 to 255; 5 when nothing more precise applies.
+    pub code: u8,
+    /// One sentence for the person.
+    pub message: String,
+}
+
+impl Refusal {
+    /// A refusal with its own code.
+    pub fn new(code: u8, message: impl Into<String>) -> Self {
+        Self {
+            code: code.max(1),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self::new(5, message)
+    }
+}
+
+/// What a command gives back: its `result`, or a refusal.
+pub type Reply = Result<Value, Refusal>;
 
 /// Runs the command line `--strata-protocol 1 <command> <args...>` through `answer` and prints exactly one JSON object.
 /// `answer` returns None for a command or arguments it does not know; that, and any other command line, is a usage error:
@@ -37,10 +62,10 @@ fn envelope(
     }
     Some(match answer(command.to_str()?, rest)? {
         Ok(result) => json!({ "protocol": PROTOCOL, "ok": true, "result": result }),
-        Err(message) => json!({
+        Err(refusal) => json!({
             "protocol": PROTOCOL,
             "ok": false,
-            "error": { "code": 5, "message": message },
+            "error": { "code": refusal.code, "message": refusal.message },
         }),
     })
 }
@@ -53,7 +78,8 @@ mod tests {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         envelope(&args, |command, rest| match (command, rest) {
             ("echo", [word]) => Some(Ok(json!({ "word": word.to_str() }))),
-            ("refuse", []) => Some(Err("not a GGUF file".to_owned())),
+            ("refuse", []) => Some(Err("not a GGUF file".to_owned().into())),
+            ("deny", []) => Some(Err(Refusal::new(4, "credential rejected"))),
             _ => None,
         })
     }
@@ -70,6 +96,14 @@ mod tests {
                 "protocol": 1,
                 "ok": false,
                 "error": { "code": 5, "message": "not a GGUF file" },
+            }))
+        );
+        assert_eq!(
+            line(&["--strata-protocol", "1", "deny"]),
+            Some(json!({
+                "protocol": 1,
+                "ok": false,
+                "error": { "code": 4, "message": "credential rejected" },
             }))
         );
     }

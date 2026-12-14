@@ -2,14 +2,13 @@
 
     python tests/terminal/launch_previews.py
 
-They are what the screens draw at 110 x 34 (the monitor views at 120 x 36), as text, so the design can be read without running anything.
+They are what the screens draw at 110 x 34 (the Connect view at 120 x 36), as text, so the design can be read without running anything. The
+monitor's own views are drawn by bin/strata (terminal/crates/strata-monitor), whose tests check them.
 """
 
 from __future__ import annotations
 
 import asyncio
-import io
-import os
 import sys
 import time
 from pathlib import Path
@@ -18,12 +17,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from rich.console import Console  # noqa: E402
 
 from strata_cli.launch import access, settings as S, store  # noqa: E402
 from strata_cli.launch.app import Ctx, LaunchApp  # noqa: E402
 from strata_cli.launch.widgets import Glyphs  # noqa: E402
-from tests.terminal import test_overview as ov  # noqa: E402
 from tests.terminal.launch_support import HW_12, HW_2X16, Home, catalog, text_of  # noqa: E402
 
 OUT = ROOT.parent / "docs" / "terminal-previews"
@@ -123,30 +120,23 @@ def run() -> None:
 
         asyncio.run(run_screen())
 
-        # the monitor: Overview, Connect, quit question
-        from strata_cli.launch.monitor_ext import LaunchMonitor
+        from strata_cli.launch.connect_view import ConnectApp
 
-        async def monitor():
-            src = ov.Source(ov.metrics("reading"))
+        async def connect():
             info = {"url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080", "http://192.168.88.21:8080"], "key": "sk-strata-abcdefghijklmn",
                     "model": "qwen3.8-flash-next-iq3_xxs", "context": 32768, "profile": "launch-x", "name": "Demo"}
-            app = LaunchMonitor(src, None, info=info, interval=30)
+            app = ConnectApp(info)
             async with app.run_test(size=(120, 36)) as pilot:
                 await pilot.pause(0.6)
-                write("monitor-overview", text_of(app), "the monitor's new Overview (view 1)")
-                await keys(pilot, "7")
                 write("monitor-connect-opencode", text_of(app), "the monitor's Connect view (key 7), OpenCode selected")
-                await keys(pilot, "down", "down", "down", "down", "down")
+                await keys(pilot, "down", "down", "down", "down", "down", "down")
                 write("monitor-connect-hermes", text_of(app), "the Connect view, Hermes selected (its limits in plain words)")
-                await keys(pilot, "7", "q")
+                await keys(pilot, "q")
                 write("monitor-quit", text_of(app), "q asks: keep serving or stop")
 
-        asyncio.run(monitor())
+        asyncio.run(connect())
         for p in patches:
             p.stop()
-    Path(OUT / "launch-overview-ascii.txt").write_text(
-        "# strata monitor Overview in the classic Windows console mode (--glyphs ascii, or detected): no characters Consolas lacks\n\n"
-        + ov.draw(ov.overview.build(ov.metrics("generating")), glyphs="ascii", color=False, connect=True), encoding="utf-8")
 
 
 if __name__ == "__main__":

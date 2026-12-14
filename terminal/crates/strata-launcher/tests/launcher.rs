@@ -115,12 +115,12 @@ fn a_link_on_path_finds_its_installation() {
     let elsewhere = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let link = elsewhere.path().join("strata");
     symlink(install.launcher(), &link).unwrap();
-    let output = install.run(&link, &["status"], &[("PATH", "/nowhere")]);
+    let output = install.run(&link, &["doctor"], &[("PATH", "/nowhere")]);
     let lines = report(&output);
     assert_eq!(lines[0], line("interpreter", &python));
     assert_eq!(
         lines[4..],
-        [line("arg", install.entry_point()), line("arg", "status")]
+        [line("arg", install.entry_point()), line("arg", "doctor")]
     );
 }
 
