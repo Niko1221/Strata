@@ -252,6 +252,23 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg["args"], ["--native", "a.strata"])
 
 
+    def test_written_config_keeps_custom_gguf_vision_unless_disabled(self):
+        from tests.terminal.launch_support import Home, catalog
+
+        base = {**BASE, "backend": "hip", "model_name": "qwen4-35b-a3b-custom-local", "custom": True,
+                "base_model": "UD-Q4_K_XL", "args": ["--native", "/models/trunk40.gguf", "--vision", "/models/mmproj.gguf"]}
+        with Home() as home:
+            installed = home.base / "installed.json"
+            installed.write_text(json.dumps(base), encoding="utf-8")
+            for choice, expected in ((None, "/models/mmproj.gguf"), ("off", None)):
+                with self.subTest(vision=choice):
+                    settings = S.LaunchSettings(family=FAM, name="custom", vision=choice)
+                    runner = R.Runner(settings, catalog=catalog())
+                    cfg = json.loads(runner.build_config(installed).read_text(encoding="utf-8"))
+                    for key in ("args", "args_written", "args_derived"):
+                        self.assertEqual(value(cfg[key], "--vision"), expected, key)
+
+
 class Sidecars(unittest.TestCase):
     """The MTP sidecar and the Loop file are run config keys (serve makes the engine flags at the start), never kept in the arguments; Loop is off unless asked."""
 
