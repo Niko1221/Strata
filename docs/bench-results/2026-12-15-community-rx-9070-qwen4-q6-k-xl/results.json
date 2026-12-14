@@ -1,0 +1,1650 @@
+{
+  "format": "community-optimization-report-v1",
+  "protocol": {
+    "name": "custom A/B tuning protocol, not the Strata standard benchmark",
+    "standard_protocol": false,
+    "source_report": "OPTIMIZATION-NOTES.md",
+    "measured": "2026-12-13/2026-12-15",
+    "ab_dates": "2026-12-15",
+    "note": "No strata bench run. Speed measurements use the local scripts/bench.py; quality uses the 41-item battery summarized in the report."
+  },
+  "environment": {
+    "gpu": "AMD Radeon RX 9070 16 GB (gfx1201, non-XT)",
+    "gpu_driver": "32.0.32029.2010",
+    "cpu": "Ryzen 7 7700 (8C/16T)",
+    "ram": "32 GB DDR5-6000",
+    "os": "Windows 11",
+    "storage": "NVMe",
+    "pcie_host_to_device_probe_gb_s": 28.4,
+    "background": "Clean background; DWM restarted before each cold start; admin process for memory pinning. Not a normal desktop session.",
+    "gpu_power_limit": "not recorded"
+  },
+  "software": {
+    "strata": "0.2.30 / Control package 0.1.79",
+    "engine": "strata-q4-lite 0.1.79",
+    "backend": "HIP",
+    "configuration_file": "config-sanitized.json",
+    "strata_commit": "not recorded",
+    "engine_package": "0.1.79-windows-x86_64-hip-rx9070",
+    "rocm_runtime": "not recorded",
+    "install_kind": "release install"
+  },
+  "model": {
+    "name": "Qwen4-35B-A3B abliterated UD-Q6_K_XL (SC117)",
+    "quantization": "UD-Q6_K_XL",
+    "revision": "not recorded",
+    "ple": "original model shard 2, kept on SSD, --ple-io direct",
+    "mtp_draft": "chain-v5 (zjj1993/Qwen4-35B-A3B-MTP-ChainTuned, strata-v5)",
+    "vision": "enabled; not exercised",
+    "source_hashes": "not recorded",
+    "custom_pack_hashes": "not recorded"
+  },
+  "sampling_speed_bench": {
+    "source": "bench.py defaults and server config",
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "repetition_penalty": 1.05,
+    "seed": "not set",
+    "thinking": "on",
+    "effort": "high",
+    "stream": false
+  },
+  "sampling_quality_battery": {
+    "temperature": 0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "battery": "quality_v2.py, 41 items",
+    "thinking": false
+  },
+  "raw_ab_tests": [
+    {
+      "id": "suffix-draft-8-vs-4",
+      "date": "2026-12-15",
+      "label": "suffix-draft 4 vs 8 A/B",
+      "settings": {
+        "A": "--suffix-draft 4",
+        "B": "--suffix-draft 8"
+      },
+      "order": [
+        "A1",
+        "B1",
+        "B2",
+        "A2"
+      ],
+      "conclusion": "No general speed gain; copy-style tasks slightly slower with 8. Keep --suffix-draft 4.",
+      "raw_per_start": [
+        {
+          "run": "A1",
+          "arm": "A",
+          "cold_start": 1,
+          "metrics": {
+            "version": "0.1.79",
+            "expert_slots": 3848,
+            "arena_mib": 18429,
+            "vram_free_mib": 417,
+            "kv_resident": 32768,
+            "prefill_cap": 16384,
+            "lookup": 4,
+            "spec": 16,
+            "spec_min_p": "0.50"
+          },
+          "cases": {
+            "short": {
+              "mode": null,
+              "repeats_per_start": 4,
+              "prompt_tokens_last": 63,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                101.6,
+                102.5,
+                102.7,
+                105.4
+              ],
+              "decode_tok_s_median": 102.7,
+              "prefill_tok_s_runs": [
+                1693.5,
+                1938.5,
+                1666.7,
+                1993.7
+              ],
+              "prefill_tok_s_median": 1816.0,
+              "prefill_ms_last": 31.6,
+              "first_engine_token_s_last": 0.05,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "222/311",
+              "expert_slots": 3848,
+              "ram_blobs": 14196
+            },
+            "32k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 32164,
+              "output_tokens": 256,
+              "decode_tok_s_runs": [
+                81.8,
+                83.0
+              ],
+              "decode_tok_s_median": 83.0,
+              "prefill_tok_s_runs": [
+                3041.3,
+                3154.8
+              ],
+              "prefill_tok_s_median": 3098.05,
+              "prefill_ms_last": 10195.4,
+              "first_engine_token_s_last": 10.22,
+              "vram_hit_rate": 0.94,
+              "file_mb": 0.0,
+              "drafts": "124/203",
+              "expert_slots": 3848,
+              "ram_blobs": 6461
+            },
+            "70k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 70649,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                82.0,
+                84.8
+              ],
+              "decode_tok_s_median": 84.8,
+              "prefill_tok_s_runs": [
+                3230.7,
+                3215.2
+              ],
+              "prefill_tok_s_median": 3222.95,
+              "prefill_ms_last": 21973.4,
+              "first_engine_token_s_last": 22.0,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "245/362",
+              "expert_slots": 3848,
+              "ram_blobs": 14740
+            }
+          },
+          "copy_tasks": {
+            "rename": {
+              "prompt_tokens": 1452,
+              "completion_tokens": 1388,
+              "decode_tok_s": 149.9,
+              "prompt_ms": 1608.9,
+              "wall_s": 10.88,
+              "drafts": "1239/1354",
+              "check_ok": true
+            },
+            "json": {
+              "prompt_tokens": 204,
+              "completion_tokens": 165,
+              "decode_tok_s": 135.2,
+              "prompt_ms": 494.6,
+              "wall_s": 1.72,
+              "drafts": "129/136",
+              "check_ok": true
+            },
+            "zh": {
+              "prompt_tokens": 163,
+              "completion_tokens": 122,
+              "decode_tok_s": 84.3,
+              "prompt_ms": 472.2,
+              "wall_s": 1.94,
+              "drafts": "79/100",
+              "check_ok": true
+            }
+          },
+          "prompt_reuse_events": [
+            {
+              "prompt_tokens": 63,
+              "reused": 0,
+              "read": 63,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 32164,
+              "reused": 0,
+              "read": 32164,
+              "generated": 256
+            },
+            {
+              "prompt_tokens": 32164,
+              "reused": 0,
+              "read": 32164,
+              "generated": 256
+            },
+            {
+              "prompt_tokens": 70650,
+              "reused": 0,
+              "read": 70650,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 70649,
+              "reused": 0,
+              "read": 70649,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 1452,
+              "reused": 0,
+              "read": 1452,
+              "generated": 1388
+            },
+            {
+              "prompt_tokens": 204,
+              "reused": 0,
+              "read": 204,
+              "generated": 165
+            },
+            {
+              "prompt_tokens": 163,
+              "reused": 0,
+              "read": 163,
+              "generated": 122
+            }
+          ]
+        },
+        {
+          "run": "A2",
+          "arm": "A",
+          "cold_start": 2,
+          "metrics": {
+            "version": "0.1.79",
+            "expert_slots": 3818,
+            "arena_mib": 18429,
+            "vram_free_mib": 443,
+            "kv_resident": 32768,
+            "prefill_cap": 16384,
+            "lookup": 4,
+            "spec": 16,
+            "spec_min_p": "0.50"
+          },
+          "cases": {
+            "short": {
+              "mode": null,
+              "repeats_per_start": 4,
+              "prompt_tokens_last": 63,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                99.2,
+                99.8,
+                103.5,
+                105.6
+              ],
+              "decode_tok_s_median": 103.5,
+              "prefill_tok_s_runs": [
+                2012.8,
+                1914.9,
+                2019.2,
+                1875.0
+              ],
+              "prefill_tok_s_median": 1963.85,
+              "prefill_ms_last": 33.6,
+              "first_engine_token_s_last": 0.05,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "205/299",
+              "expert_slots": 3818,
+              "ram_blobs": 14394
+            },
+            "32k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 32162,
+              "output_tokens": 256,
+              "decode_tok_s_runs": [
+                87.0,
+                92.6
+              ],
+              "decode_tok_s_median": 92.6,
+              "prefill_tok_s_runs": [
+                3048.0,
+                3172.2
+              ],
+              "prefill_tok_s_median": 3110.1,
+              "prefill_ms_last": 10138.7,
+              "first_engine_token_s_last": 10.16,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "164/224",
+              "expert_slots": 3818,
+              "ram_blobs": 9274
+            },
+            "70k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 70649,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                81.8,
+                89.3
+              ],
+              "decode_tok_s_median": 89.3,
+              "prefill_tok_s_runs": [
+                3262.8,
+                3249.6
+              ],
+              "prefill_tok_s_median": 3256.2,
+              "prefill_ms_last": 21741.1,
+              "first_engine_token_s_last": 21.77,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "242/338",
+              "expert_slots": 3818,
+              "ram_blobs": 13618
+            }
+          },
+          "copy_tasks": {
+            "rename": {
+              "prompt_tokens": 1452,
+              "completion_tokens": 1388,
+              "decode_tok_s": 147.7,
+              "prompt_ms": 1619.5,
+              "wall_s": 11.04,
+              "drafts": "1214/1287",
+              "check_ok": true
+            },
+            "json": {
+              "prompt_tokens": 204,
+              "completion_tokens": 160,
+              "decode_tok_s": 134.6,
+              "prompt_ms": 493.8,
+              "wall_s": 1.67,
+              "drafts": "126/132",
+              "check_ok": true
+            },
+            "zh": {
+              "prompt_tokens": 163,
+              "completion_tokens": 122,
+              "decode_tok_s": 85.9,
+              "prompt_ms": 480.4,
+              "wall_s": 1.92,
+              "drafts": "80/101",
+              "check_ok": true
+            }
+          },
+          "prompt_reuse_events": [
+            {
+              "prompt_tokens": 63,
+              "reused": 0,
+              "read": 63,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 32164,
+              "reused": 0,
+              "read": 32164,
+              "generated": 256
+            },
+            {
+              "prompt_tokens": 32162,
+              "reused": 0,
+              "read": 32162,
+              "generated": 256
+            },
+            {
+              "prompt_tokens": 70649,
+              "reused": 0,
+              "read": 70649,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 70649,
+              "reused": 0,
+              "read": 70649,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 1452,
+              "reused": 0,
+              "read": 1452,
+              "generated": 1388
+            },
+            {
+              "prompt_tokens": 204,
+              "reused": 0,
+              "read": 204,
+              "generated": 160
+            },
+            {
+              "prompt_tokens": 163,
+              "reused": 0,
+              "read": 163,
+              "generated": 122
+            }
+          ]
+        },
+        {
+          "run": "B1",
+          "arm": "B",
+          "cold_start": 1,
+          "metrics": {
+            "version": "0.1.79",
+            "expert_slots": 3846,
+            "arena_mib": 18429,
+            "vram_free_mib": 423,
+            "kv_resident": 32768,
+            "prefill_cap": 16384,
+            "lookup": 8,
+            "spec": 16,
+            "spec_min_p": "0.50"
+          },
+          "cases": {
+            "short": {
+              "mode": null,
+              "repeats_per_start": 4,
+              "prompt_tokens_last": 63,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                100.9,
+                105.1,
+                108.1,
+                109.7
+              ],
+              "decode_tok_s_median": 108.1,
+              "prefill_tok_s_runs": [
+                2135.6,
+                1875.0,
+                1938.5,
+                1636.4
+              ],
+              "prefill_tok_s_median": 1906.75,
+              "prefill_ms_last": 38.5,
+              "first_engine_token_s_last": 0.05,
+              "vram_hit_rate": 0.92,
+              "file_mb": 0.0,
+              "drafts": "212/284",
+              "expert_slots": 3846,
+              "ram_blobs": 11758
+            },
+            "32k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 32165,
+              "output_tokens": 256,
+              "decode_tok_s_runs": [
+                88.5,
+                89.0
+              ],
+              "decode_tok_s_median": 89.0,
+              "prefill_tok_s_runs": [
+                3038.4,
+                3147.7
+              ],
+              "prefill_tok_s_median": 3093.05,
+              "prefill_ms_last": 10218.7,
+              "first_engine_token_s_last": 10.24,
+              "vram_hit_rate": 0.94,
+              "file_mb": 0.0,
+              "drafts": "134/182",
+              "expert_slots": 3846,
+              "ram_blobs": 6042
+            },
+            "70k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 70648,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                82.0,
+                86.1
+              ],
+              "decode_tok_s_median": 86.1,
+              "prefill_tok_s_runs": [
+                3222.9,
+                3219.2
+              ],
+              "prefill_tok_s_median": 3221.05,
+              "prefill_ms_last": 21945.7,
+              "first_engine_token_s_last": 21.97,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "228/351",
+              "expert_slots": 3846,
+              "ram_blobs": 14761
+            }
+          },
+          "copy_tasks": {
+            "rename": {
+              "prompt_tokens": 1452,
+              "completion_tokens": 1388,
+              "decode_tok_s": 138.6,
+              "prompt_ms": 1578.8,
+              "wall_s": 11.62,
+              "drafts": "1160/1232",
+              "check_ok": true
+            },
+            "json": {
+              "prompt_tokens": 204,
+              "completion_tokens": 160,
+              "decode_tok_s": 132.8,
+              "prompt_ms": 509.8,
+              "wall_s": 1.71,
+              "drafts": "125/135",
+              "check_ok": true
+            },
+            "zh": {
+              "prompt_tokens": 163,
+              "completion_tokens": 122,
+              "decode_tok_s": 86.8,
+              "prompt_ms": 490.1,
+              "wall_s": 1.91,
+              "drafts": "79/100",
+              "check_ok": true
+            }
+          },
+          "prompt_reuse_events": [
+            {
+              "prompt_tokens": 63,
+              "reused": 0,
+              "read": 63,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 32165,
+              "reused": 0,
+              "read": 32165,
+              "generated": 256
+            },
+            {
+              "prompt_tokens": 32165,
+              "reused": 0,
+              "read": 32165,
+              "generated": 256
+            },
+            {
+              "prompt_tokens": 70650,
+              "reused": 0,
+              "read": 70650,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 70648,
+              "reused": 0,
+              "read": 70648,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 1452,
+              "reused": 0,
+              "read": 1452,
+              "generated": 1388
+            },
+            {
+              "prompt_tokens": 204,
+              "reused": 0,
+              "read": 204,
+              "generated": 160
+            },
+            {
+              "prompt_tokens": 163,
+              "reused": 0,
+              "read": 163,
+              "generated": 122
+            }
+          ]
+        },
+        {
+          "run": "B2",
+          "arm": "B",
+          "cold_start": 2,
+          "metrics": {
+            "version": "0.1.79",
+            "expert_slots": 3848,
+            "arena_mib": 18429,
+            "vram_free_mib": 424,
+            "kv_resident": 32768,
+            "prefill_cap": 16384,
+            "lookup": 8,
+            "spec": 16,
+            "spec_min_p": "0.50"
+          },
+          "cases": {
+            "short": {
+              "mode": null,
+              "repeats_per_start": 4,
+              "prompt_tokens_last": 63,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                98.7,
+                98.8,
+                98.9,
+                101.7
+              ],
+              "decode_tok_s_median": 98.9,
+              "prefill_tok_s_runs": [
+                2195.1,
+                1680.0,
+                2202.8,
+                1914.9
+              ],
+              "prefill_tok_s_median": 2055.0,
+              "prefill_ms_last": 32.9,
+              "first_engine_token_s_last": 0.05,
+              "vram_hit_rate": 0.93,
+              "file_mb": 0.0,
+              "drafts": "196/304",
+              "expert_slots": 3848,
+              "ram_blobs": 11864
+            },
+            "32k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 32163,
+              "output_tokens": 256,
+              "decode_tok_s_runs": [
+                77.0,
+                81.3
+              ],
+              "decode_tok_s_median": 81.3,
+              "prefill_tok_s_runs": [
+                2960.4,
+                3078.9
+              ],
+              "prefill_tok_s_median": 3019.65,
+              "prefill_ms_last": 10446.1,
+              "first_engine_token_s_last": 10.47,
+              "vram_hit_rate": 0.94,
+              "file_mb": 0.0,
+              "drafts": "120/188",
+              "expert_slots": 3848,
+              "ram_blobs": 6513
+            },
+            "70k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 70650,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                79.4,
+                84.6
+              ],
+              "decode_tok_s_median": 84.6,
+              "prefill_tok_s_runs": [
+                3136.3,
+                3130.3
+              ],
+              "prefill_tok_s_median": 3133.3,
+              "prefill_ms_last": 22569.9,
+              "first_engine_token_s_last": 22.6,
+              "vram_hit_rate": 0.92,
+              "file_mb": 0.0,
+              "drafts": "210/336",
+              "expert_slots": 3848,
+              "ram_blobs": 13165
+            }
+          },
+          "copy_tasks": {
+            "rename": {
+              "prompt_tokens": 1452,
+              "completion_tokens": 1383,
+              "decode_tok_s": 144.7,
+              "prompt_ms": 1637.0,
+              "wall_s": 11.23,
+              "drafts": "1205/1287",
+              "check_ok": true
+            },
+            "json": {
+              "prompt_tokens": 204,
+              "completion_tokens": 160,
+              "decode_tok_s": 128.7,
+              "prompt_ms": 524.7,
+              "wall_s": 1.77,
+              "drafts": "125/131",
+              "check_ok": true
+            },
+            "zh": {
+              "prompt_tokens": 163,
+              "completion_tokens": 122,
+              "decode_tok_s": 85.9,
+              "prompt_ms": 503.3,
+              "wall_s": 1.93,
+              "drafts": "79/96",
+              "check_ok": true
+            }
+          },
+          "prompt_reuse_events": [
+            {
+              "prompt_tokens": 63,
+              "reused": 0,
+              "read": 63,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 63,
+              "reused": 59,
+              "read": 4,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 32164,
+              "reused": 0,
+              "read": 32164,
+              "generated": 256
+            },
+            {
+              "prompt_tokens": 32163,
+              "reused": 0,
+              "read": 32163,
+              "generated": 256
+            },
+            {
+              "prompt_tokens": 70650,
+              "reused": 0,
+              "read": 70650,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 70650,
+              "reused": 0,
+              "read": 70650,
+              "generated": 400
+            },
+            {
+              "prompt_tokens": 1452,
+              "reused": 0,
+              "read": 1452,
+              "generated": 1383
+            },
+            {
+              "prompt_tokens": 204,
+              "reused": 0,
+              "read": 204,
+              "generated": 160
+            },
+            {
+              "prompt_tokens": 163,
+              "reused": 0,
+              "read": 163,
+              "generated": 122
+            }
+          ]
+        }
+      ],
+      "aggregates": {
+        "A": {
+          "short": {
+            "arms": [
+              "A1",
+              "A2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 8,
+            "decode_tok_s_median": 102.6,
+            "decode_tok_s_min": 99.2,
+            "decode_tok_s_max": 105.6,
+            "prompt_samples": 8,
+            "prefill_tok_s_median": 1926.7,
+            "prefill_tok_s_min": 1666.7,
+            "prefill_tok_s_max": 2019.2,
+            "prompt_tokens_min": 63,
+            "prompt_tokens_max": 63,
+            "output_tokens": [
+              400
+            ],
+            "reused_tokens": 59,
+            "setting": "--suffix-draft 4",
+            "note": "The short prompt is repeated after a warm-up; engine log (suffix test) shows 59 reused and 4 newly read tokens per measured request. Prefill rates for these 4-token reads are dominated by fixed overhead."
+          },
+          "32k": {
+            "arms": [
+              "A1",
+              "A2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 4,
+            "decode_tok_s_median": 85.0,
+            "decode_tok_s_min": 81.8,
+            "decode_tok_s_max": 92.6,
+            "prompt_samples": 4,
+            "prefill_tok_s_median": 3101.4,
+            "prefill_tok_s_min": 3041.3,
+            "prefill_tok_s_max": 3172.2,
+            "prompt_tokens_min": 32162,
+            "prompt_tokens_max": 32164,
+            "output_tokens": [
+              256
+            ],
+            "reused_tokens": 0,
+            "setting": "--suffix-draft 4",
+            "note": "Fresh long prompt per request; the engine log shows 0 reused tokens for the suffix test."
+          },
+          "70k": {
+            "arms": [
+              "A1",
+              "A2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 4,
+            "decode_tok_s_median": 83.4,
+            "decode_tok_s_min": 81.8,
+            "decode_tok_s_max": 89.3,
+            "prompt_samples": 4,
+            "prefill_tok_s_median": 3240.15,
+            "prefill_tok_s_min": 3215.2,
+            "prefill_tok_s_max": 3262.8,
+            "prompt_tokens_min": 70649,
+            "prompt_tokens_max": 70649,
+            "output_tokens": [
+              400
+            ],
+            "reused_tokens": 0,
+            "setting": "--suffix-draft 4",
+            "note": "Fresh long prompt per request; the engine log shows 0 reused tokens for the suffix test."
+          },
+          "copy_tasks": {
+            "rename": {
+              "values": [
+                149.9,
+                147.7
+              ],
+              "median": 148.8,
+              "min": 147.7,
+              "max": 149.9,
+              "source_runs": [
+                "A1",
+                "A2"
+              ]
+            },
+            "json": {
+              "values": [
+                135.2,
+                134.6
+              ],
+              "median": 134.9,
+              "min": 134.6,
+              "max": 135.2,
+              "source_runs": [
+                "A1",
+                "A2"
+              ]
+            },
+            "zh": {
+              "values": [
+                84.3,
+                85.9
+              ],
+              "median": 85.1,
+              "min": 84.3,
+              "max": 85.9,
+              "source_runs": [
+                "A1",
+                "A2"
+              ]
+            }
+          }
+        },
+        "B": {
+          "short": {
+            "arms": [
+              "B1",
+              "B2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 8,
+            "decode_tok_s_median": 101.3,
+            "decode_tok_s_min": 98.7,
+            "decode_tok_s_max": 109.7,
+            "prompt_samples": 8,
+            "prefill_tok_s_median": 1926.7,
+            "prefill_tok_s_min": 1636.4,
+            "prefill_tok_s_max": 2202.8,
+            "prompt_tokens_min": 63,
+            "prompt_tokens_max": 63,
+            "output_tokens": [
+              400
+            ],
+            "reused_tokens": 59,
+            "setting": "--suffix-draft 8",
+            "note": "The short prompt is repeated after a warm-up; engine log (suffix test) shows 59 reused and 4 newly read tokens per measured request. Prefill rates for these 4-token reads are dominated by fixed overhead."
+          },
+          "32k": {
+            "arms": [
+              "B1",
+              "B2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 4,
+            "decode_tok_s_median": 84.9,
+            "decode_tok_s_min": 77.0,
+            "decode_tok_s_max": 89.0,
+            "prompt_samples": 4,
+            "prefill_tok_s_median": 3058.65,
+            "prefill_tok_s_min": 2960.4,
+            "prefill_tok_s_max": 3147.7,
+            "prompt_tokens_min": 32163,
+            "prompt_tokens_max": 32165,
+            "output_tokens": [
+              256
+            ],
+            "reused_tokens": 0,
+            "setting": "--suffix-draft 8",
+            "note": "Fresh long prompt per request; the engine log shows 0 reused tokens for the suffix test."
+          },
+          "70k": {
+            "arms": [
+              "B1",
+              "B2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 4,
+            "decode_tok_s_median": 83.3,
+            "decode_tok_s_min": 79.4,
+            "decode_tok_s_max": 86.1,
+            "prompt_samples": 4,
+            "prefill_tok_s_median": 3177.75,
+            "prefill_tok_s_min": 3130.3,
+            "prefill_tok_s_max": 3222.9,
+            "prompt_tokens_min": 70648,
+            "prompt_tokens_max": 70650,
+            "output_tokens": [
+              400
+            ],
+            "reused_tokens": 0,
+            "setting": "--suffix-draft 8",
+            "note": "Fresh long prompt per request; the engine log shows 0 reused tokens for the suffix test."
+          },
+          "copy_tasks": {
+            "rename": {
+              "values": [
+                138.6,
+                144.7
+              ],
+              "median": 141.65,
+              "min": 138.6,
+              "max": 144.7,
+              "source_runs": [
+                "B1",
+                "B2"
+              ]
+            },
+            "json": {
+              "values": [
+                132.8,
+                128.7
+              ],
+              "median": 130.75,
+              "min": 128.7,
+              "max": 132.8,
+              "source_runs": [
+                "B1",
+                "B2"
+              ]
+            },
+            "zh": {
+              "values": [
+                86.8,
+                85.9
+              ],
+              "median": 86.35,
+              "min": 85.9,
+              "max": 86.8,
+              "source_runs": [
+                "B1",
+                "B2"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "kv-resident-20480-vs-32768",
+      "date": "2026-12-15",
+      "label": "kv-resident 20480 vs 32768 A/B",
+      "settings": {
+        "A": "--kv-resident 32768",
+        "B": "--kv-resident 20480"
+      },
+      "order": [
+        "A1",
+        "B1",
+        "B2",
+        "A2"
+      ],
+      "conclusion": "No reliable speed gain from 20480; 70K decode slightly lower and startup RAM variance confounded one run. Keep --kv-resident 32768.",
+      "raw_per_start": [
+        {
+          "run": "A1",
+          "arm": "A",
+          "cold_start": 1,
+          "metrics": {
+            "version": "0.1.79",
+            "expert_slots": 3850,
+            "arena_mib": 17937,
+            "vram_free_mib": 423,
+            "kv_resident": 32768,
+            "prefill_cap": 16384,
+            "lookup": 4,
+            "spec": 16,
+            "spec_min_p": "0.50"
+          },
+          "cases": {
+            "short": {
+              "mode": null,
+              "repeats_per_start": 4,
+              "prompt_tokens_last": 63,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                98.1,
+                98.1,
+                98.7,
+                101.4
+              ],
+              "decode_tok_s_median": 98.7,
+              "prefill_tok_s_runs": [
+                1914.9,
+                2019.2,
+                2121.2,
+                2079.2
+              ],
+              "prefill_tok_s_median": 2049.2,
+              "prefill_ms_last": 30.3,
+              "first_engine_token_s_last": 0.04,
+              "vram_hit_rate": 0.92,
+              "file_mb": 0.0,
+              "drafts": "199/290",
+              "expert_slots": 3850,
+              "ram_blobs": 12537
+            },
+            "32k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 32163,
+              "output_tokens": 256,
+              "decode_tok_s_runs": [
+                86.6,
+                88.5
+              ],
+              "decode_tok_s_median": 88.5,
+              "prefill_tok_s_runs": [
+                2954.1,
+                3076.7
+              ],
+              "prefill_tok_s_median": 3015.4,
+              "prefill_ms_last": 10453.9,
+              "first_engine_token_s_last": 10.48,
+              "vram_hit_rate": 0.92,
+              "file_mb": 0.0,
+              "drafts": "156/242",
+              "expert_slots": 3850,
+              "ram_blobs": 9208
+            },
+            "70k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 70650,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                84.6,
+                87.9
+              ],
+              "decode_tok_s_median": 87.9,
+              "prefill_tok_s_runs": [
+                3150.1,
+                3150.1
+              ],
+              "prefill_tok_s_median": 3150.1,
+              "prefill_ms_last": 22427.6,
+              "first_engine_token_s_last": 22.45,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "235/319",
+              "expert_slots": 3850,
+              "ram_blobs": 14227
+            }
+          }
+        },
+        {
+          "run": "A2",
+          "arm": "A",
+          "cold_start": 2,
+          "metrics": {
+            "version": "0.1.79",
+            "expert_slots": 3844,
+            "arena_mib": 18429,
+            "vram_free_mib": 445,
+            "kv_resident": 32768,
+            "prefill_cap": 16384,
+            "lookup": 4,
+            "spec": 16,
+            "spec_min_p": "0.50"
+          },
+          "cases": {
+            "short": {
+              "mode": null,
+              "repeats_per_start": 4,
+              "prompt_tokens_last": 63,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                100.0,
+                103.6,
+                103.8,
+                108.8
+              ],
+              "decode_tok_s_median": 103.8,
+              "prefill_tok_s_runs": [
+                1974.9,
+                1950.5,
+                2093.0,
+                1826.1
+              ],
+              "prefill_tok_s_median": 1962.7,
+              "prefill_ms_last": 34.5,
+              "first_engine_token_s_last": 0.05,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "217/280",
+              "expert_slots": 3844,
+              "ram_blobs": 13984
+            },
+            "32k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 32164,
+              "output_tokens": 256,
+              "decode_tok_s_runs": [
+                85.3,
+                91.2
+              ],
+              "decode_tok_s_median": 91.2,
+              "prefill_tok_s_runs": [
+                3026.2,
+                3126.7
+              ],
+              "prefill_tok_s_median": 3076.45,
+              "prefill_ms_last": 10287.0,
+              "first_engine_token_s_last": 10.31,
+              "vram_hit_rate": 0.94,
+              "file_mb": 0.0,
+              "drafts": "136/183",
+              "expert_slots": 3844,
+              "ram_blobs": 5904
+            },
+            "70k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 70649,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                86.0,
+                86.0
+              ],
+              "decode_tok_s_median": 86.0,
+              "prefill_tok_s_runs": [
+                3206.5,
+                3203.7
+              ],
+              "prefill_tok_s_median": 3205.1,
+              "prefill_ms_last": 22052.2,
+              "first_engine_token_s_last": 22.08,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "234/340",
+              "expert_slots": 3844,
+              "ram_blobs": 13795
+            }
+          }
+        },
+        {
+          "run": "B1",
+          "arm": "B",
+          "cold_start": 1,
+          "metrics": {
+            "version": "0.1.79",
+            "expert_slots": 3902,
+            "arena_mib": 18429,
+            "vram_free_mib": 423,
+            "kv_resident": 20480,
+            "prefill_cap": 16384,
+            "lookup": 4,
+            "spec": 16,
+            "spec_min_p": "0.50"
+          },
+          "cases": {
+            "short": {
+              "mode": null,
+              "repeats_per_start": 4,
+              "prompt_tokens_last": 63,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                103.7,
+                104.7,
+                104.9,
+                105.7
+              ],
+              "decode_tok_s_median": 104.9,
+              "prefill_tok_s_runs": [
+                2234.0,
+                1993.7,
+                1956.5,
+                1810.3
+              ],
+              "prefill_tok_s_median": 1975.1,
+              "prefill_ms_last": 34.8,
+              "first_engine_token_s_last": 0.05,
+              "vram_hit_rate": 0.93,
+              "file_mb": 0.0,
+              "drafts": "211/304",
+              "expert_slots": 3902,
+              "ram_blobs": 11483
+            },
+            "32k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 32165,
+              "output_tokens": 256,
+              "decode_tok_s_runs": [
+                86.9,
+                88.2
+              ],
+              "decode_tok_s_median": 88.2,
+              "prefill_tok_s_runs": [
+                3070.0,
+                3183.4
+              ],
+              "prefill_tok_s_median": 3126.7,
+              "prefill_ms_last": 10104.1,
+              "first_engine_token_s_last": 10.13,
+              "vram_hit_rate": 0.95,
+              "file_mb": 0.0,
+              "drafts": "129/196",
+              "expert_slots": 3902,
+              "ram_blobs": 5670
+            },
+            "70k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 70649,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                84.4,
+                85.5
+              ],
+              "decode_tok_s_median": 85.5,
+              "prefill_tok_s_runs": [
+                3264.1,
+                3256.3
+              ],
+              "prefill_tok_s_median": 3260.2,
+              "prefill_ms_last": 21696.0,
+              "first_engine_token_s_last": 21.72,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "238/363",
+              "expert_slots": 3902,
+              "ram_blobs": 14737
+            }
+          }
+        },
+        {
+          "run": "B2",
+          "arm": "B",
+          "cold_start": 2,
+          "metrics": {
+            "version": "0.1.79",
+            "expert_slots": 3901,
+            "arena_mib": 18429,
+            "vram_free_mib": 434,
+            "kv_resident": 20480,
+            "prefill_cap": 16384,
+            "lookup": 4,
+            "spec": 16,
+            "spec_min_p": "0.50"
+          },
+          "cases": {
+            "short": {
+              "mode": null,
+              "repeats_per_start": 4,
+              "prompt_tokens_last": 63,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                98.4,
+                103.0,
+                105.8,
+                106.9
+              ],
+              "decode_tok_s_median": 105.8,
+              "prefill_tok_s_runs": [
+                2210.5,
+                2072.4,
+                2006.4,
+                1909.1
+              ],
+              "prefill_tok_s_median": 2039.4,
+              "prefill_ms_last": 33.0,
+              "first_engine_token_s_last": 0.05,
+              "vram_hit_rate": 0.91,
+              "file_mb": 0.0,
+              "drafts": "209/312",
+              "expert_slots": 3901,
+              "ram_blobs": 15012
+            },
+            "32k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 32164,
+              "output_tokens": 256,
+              "decode_tok_s_runs": [
+                82.4,
+                92.3
+              ],
+              "decode_tok_s_median": 92.3,
+              "prefill_tok_s_runs": [
+                3090.5,
+                3203.6
+              ],
+              "prefill_tok_s_median": 3147.05,
+              "prefill_ms_last": 10040.1,
+              "first_engine_token_s_last": 10.06,
+              "vram_hit_rate": 0.92,
+              "file_mb": 0.0,
+              "drafts": "156/222",
+              "expert_slots": 3901,
+              "ram_blobs": 8396
+            },
+            "70k": {
+              "mode": null,
+              "repeats_per_start": 2,
+              "prompt_tokens_last": 70649,
+              "output_tokens": 400,
+              "decode_tok_s_runs": [
+                83.3,
+                84.3
+              ],
+              "decode_tok_s_median": 84.3,
+              "prefill_tok_s_runs": [
+                3261.8,
+                3262.8
+              ],
+              "prefill_tok_s_median": 3262.3,
+              "prefill_ms_last": 21653.2,
+              "first_engine_token_s_last": 21.68,
+              "vram_hit_rate": 0.92,
+              "file_mb": 0.0,
+              "drafts": "221/324",
+              "expert_slots": 3901,
+              "ram_blobs": 12832
+            }
+          }
+        }
+      ],
+      "aggregates": {
+        "A": {
+          "short": {
+            "arms": [
+              "A1",
+              "A2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 8,
+            "decode_tok_s_median": 100.7,
+            "decode_tok_s_min": 98.1,
+            "decode_tok_s_max": 108.8,
+            "prompt_samples": 8,
+            "prefill_tok_s_median": 1997.05,
+            "prefill_tok_s_min": 1826.1,
+            "prefill_tok_s_max": 2121.2,
+            "prompt_tokens_min": 63,
+            "prompt_tokens_max": 63,
+            "output_tokens": [
+              400
+            ],
+            "reused_tokens": null,
+            "setting": "--kv-resident 32768",
+            "note": "The short prompt is repeated after a warm-up; engine log (suffix test) shows 59 reused and 4 newly read tokens per measured request. Prefill rates for these 4-token reads are dominated by fixed overhead."
+          },
+          "32k": {
+            "arms": [
+              "A1",
+              "A2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 4,
+            "decode_tok_s_median": 87.55,
+            "decode_tok_s_min": 85.3,
+            "decode_tok_s_max": 91.2,
+            "prompt_samples": 4,
+            "prefill_tok_s_median": 3051.45,
+            "prefill_tok_s_min": 2954.1,
+            "prefill_tok_s_max": 3126.7,
+            "prompt_tokens_min": 32163,
+            "prompt_tokens_max": 32164,
+            "output_tokens": [
+              256
+            ],
+            "reused_tokens": null,
+            "setting": "--kv-resident 32768",
+            "note": "Fresh long prompt per request; the engine log shows 0 reused tokens for the suffix test."
+          },
+          "70k": {
+            "arms": [
+              "A1",
+              "A2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 4,
+            "decode_tok_s_median": 86.0,
+            "decode_tok_s_min": 84.6,
+            "decode_tok_s_max": 87.9,
+            "prompt_samples": 4,
+            "prefill_tok_s_median": 3176.9,
+            "prefill_tok_s_min": 3150.1,
+            "prefill_tok_s_max": 3206.5,
+            "prompt_tokens_min": 70649,
+            "prompt_tokens_max": 70650,
+            "output_tokens": [
+              400
+            ],
+            "reused_tokens": null,
+            "setting": "--kv-resident 32768",
+            "note": "Fresh long prompt per request; the engine log shows 0 reused tokens for the suffix test."
+          }
+        },
+        "B": {
+          "short": {
+            "arms": [
+              "B1",
+              "B2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 8,
+            "decode_tok_s_median": 104.8,
+            "decode_tok_s_min": 98.4,
+            "decode_tok_s_max": 106.9,
+            "prompt_samples": 8,
+            "prefill_tok_s_median": 2000.05,
+            "prefill_tok_s_min": 1810.3,
+            "prefill_tok_s_max": 2234.0,
+            "prompt_tokens_min": 63,
+            "prompt_tokens_max": 63,
+            "output_tokens": [
+              400
+            ],
+            "reused_tokens": null,
+            "setting": "--kv-resident 20480",
+            "note": "The short prompt is repeated after a warm-up; engine log (suffix test) shows 59 reused and 4 newly read tokens per measured request. Prefill rates for these 4-token reads are dominated by fixed overhead."
+          },
+          "32k": {
+            "arms": [
+              "B1",
+              "B2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 4,
+            "decode_tok_s_median": 87.55,
+            "decode_tok_s_min": 82.4,
+            "decode_tok_s_max": 92.3,
+            "prompt_samples": 4,
+            "prefill_tok_s_median": 3136.95,
+            "prefill_tok_s_min": 3070.0,
+            "prefill_tok_s_max": 3203.6,
+            "prompt_tokens_min": 32164,
+            "prompt_tokens_max": 32165,
+            "output_tokens": [
+              256
+            ],
+            "reused_tokens": null,
+            "setting": "--kv-resident 20480",
+            "note": "Fresh long prompt per request; the engine log shows 0 reused tokens for the suffix test."
+          },
+          "70k": {
+            "arms": [
+              "B1",
+              "B2"
+            ],
+            "cold_starts": 2,
+            "decode_samples": 4,
+            "decode_tok_s_median": 84.35,
+            "decode_tok_s_min": 83.3,
+            "decode_tok_s_max": 85.5,
+            "prompt_samples": 4,
+            "prefill_tok_s_median": 3262.3,
+            "prefill_tok_s_min": 3256.3,
+            "prefill_tok_s_max": 3264.1,
+            "prompt_tokens_min": 70649,
+            "prompt_tokens_max": 70649,
+            "output_tokens": [
+              400
+            ],
+            "reused_tokens": null,
+            "setting": "--kv-resident 20480",
+            "note": "Fresh long prompt per request; the engine log shows 0 reused tokens for the suffix test."
+          }
+        }
+      }
+    }
+  ],
+  "headline_results": {
+    "source": "OPTIMIZATION-NOTES.md section 4.1; single clean end-to-end summary run",
+    "short_decode_tok_s": 105.1,
+    "prefill_tok_s": {
+      "16K_target": 2593.5,
+      "32K_target": 2948.9,
+      "96K_target": 3103.6
+    },
+    "decode_tok_s": {
+      "80K_target": 84.9
+    },
+    "expert_slots": 3817,
+    "quality": "38/41",
+    "note": "Per-run raw data for this end-to-end summary was not retained; the raw per-run data in this folder covers the two 2026-12-15 A/B tests."
+  },
+  "quality": {
+    "battery": "41 items: 8 code-execution, 18 exact/constraint, 15 retrieval at 4K/16K/32K",
+    "passed": 38,
+    "total": 41,
+    "fixed_failures": [
+      "math-mod",
+      "math-work",
+      "instr-short"
+    ],
+    "adopted_candidates_checked": "WMMA, prefill 16384, lookup windows, chain-v5/suffix; same 38/41 and same failure set where tested",
+    "not_done": [
+      "quality A/B for the 2026-12-15 negative-speed tests",
+      "kv int8 vs fp16 quality",
+      "vision quality",
+      "Q5 vs Q6",
+      ">128K contexts"
+    ]
+  },
+  "limitations": [
+    "Custom protocol, not the draft standard benchmark; no strata bench run, no client TTFT.",
+    "One machine; one cold-start sequence per arm for each A/B; clean background and DWM restart are not a normal desktop session.",
+    "GPU power, clocks, temperatures, and full system memory peaks were not sampled.",
+    "Per-run raw data retained for the 2026-12-15 A/B tests; earlier experiments are summary-only in OPTIMIZATION-NOTES.md.",
+    "No A/B of --kv-resident off; another RX 9070 16 GB report (issue #9032) found it better at 96K on Linux/RADV with UD-IQ3_XXS; not retested here.",
+    "The copy-style C++ source used for the lookup benchmark is private and is not included; only its numeric results are recorded.",
+    "Quality battery per-item outputs were not retained; only pass counts and failure names."
+  ]
+}
