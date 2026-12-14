@@ -461,6 +461,7 @@ private:
     uint16_t* bm_x_bf16_ = nullptr;
     float* bm_dummy_inj_ = nullptr;
     float* bm_attn_scratch_ = nullptr;   // optional (<= 32 MiB or STRATA_BATCH_MTP_ATTN_SLOTS=1)
+    uint8_t* bm_xq_ = nullptr;           // batch-sized Q8_1 staging for M > 8 (R9700 fused batch MTP)
     int32_t *h_bm_tok_ = nullptr, *m_bm_tok_ = nullptr;
     int32_t *h_bm_step_ = nullptr, *m_bm_step_ = nullptr;
     int32_t *h_bm_pos_ = nullptr, *m_bm_pos_ = nullptr;

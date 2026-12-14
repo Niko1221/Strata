@@ -8640,6 +8640,16 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         if (n_tok <= 32) {
             bool q8_r97 = false;
             if (fused_gr_q8_r97_coop(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
+        } else {
+            bool all_ok = true, all_q8 = true;
+            for (int t0 = 0; t0 < n_tok && all_ok; t0 += 32) {
+                const int nt = (n_tok - t0 > 32) ? 32 : (n_tok - t0);
+                bool q8_s = false;
+                all_ok = fused_gr_q8_r97_coop(a + t0, nt, xn_scratch + (size_t) t0 * HC * N, stream,
+                                              (t0 == 0) ? stamp_buf : nullptr, stamp_i0, &q8_s);
+                all_q8 = all_q8 && q8_s;
+            }
+            if (all_ok) return all_q8;
         }
         if (n_tok <= 16) {
             bool q8_r97 = false;

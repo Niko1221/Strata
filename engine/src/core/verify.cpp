@@ -64,7 +64,9 @@ namespace {
 // STRATA_BATCH_GDN_GROUPS / STRATA_BATCH_ATTN_ROWS by default), Metal and SYCL keep the 0.1.75.1 limits (8 rows; the commit groups one-row
 // runs only).
 bool nv8211_batch_wide() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    return strata::core::r9700_q4_active();
+#elif defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
     return false;
 #else
     return strata::nv8211_current();
@@ -397,19 +399,24 @@ const bool g_no_batch_kv = env_on("STRATA_NO_BATCH_KV_STEP");   // #783 PR-d: pe
 // same rows, the PLE histories are put back to the window's own snapshot.
 // Read at the first use, not at program start: the engine sets the Windows gfx1151 parallel-request defaults (arch_defaults.cpp) in main(),
 // after namespace-scope constants are initialised, so a constant here would never see them.
-bool batch_self_commit_on() { static const bool v = env_on("STRATA_BATCH_SELF_COMMIT"); return v; }
+bool r9700_batch_env(const char* name) {
+    const char* v = std::getenv(name);
+    if (v != nullptr && v[0] != '\0') return v[0] != '0';
+    return strata::core::r9700_q4_active();
+}
+bool batch_self_commit_on() { static const bool v = r9700_batch_env("STRATA_BATCH_SELF_COMMIT"); return v; }
 #define g_batch_self_commit (batch_self_commit_on())
-// STRATA_QSA_SLOTS=1 (opt-in): in a batch window, a QSA layer's block scores, top-k and attention run as one launch
+// STRATA_QSA_SLOTS=1 (opt-in; default ON under STRATA_R9700_Q4=1): in a batch window, a QSA layer's block scores, top-k and attention run as one launch
 // each over the window's rows (up to 8 per launch, each row reading its own slot's indexer keys and K/V) instead of
 // one call per row; every row is computed by the same kernel with the same arithmetic as its own call.  Not with a
 // streamed KV cache (a row's block resolve could evict the blocks an earlier row of the same slot selected).
-bool qsa_slots_on() { static const bool v = env_on("STRATA_QSA_SLOTS"); return v; }
+bool qsa_slots_on() { static const bool v = r9700_batch_env("STRATA_QSA_SLOTS"); return v; }
 #define g_qsa_slots (qsa_slots_on())
-// STRATA_BATCH_QSA_STREAM_OPT=1 (opt-in, default OFF): in a batch window (both kv_mode==1 streamed KV and
+// STRATA_BATCH_QSA_STREAM_OPT=1 (opt-in; default ON under STRATA_R9700_Q4=1): in a batch window (both kv_mode==1 streamed KV and
 // kv_mode==0 resident KV), group contiguous rows of the same slot so scores read idx_pooled once per slot, run top-k
 // once across all rows, resolve distinct streamed slots in parallel in a single epoch per slot (falling back to the
 // per-slot/per-row loop if any slot's ntok*max_pages_per_q exceeds its n_slots), and run batched multi-slot attention.
-bool batch_qsa_stream_opt_on() { static const bool v = env_on("STRATA_BATCH_QSA_STREAM_OPT"); return v; }
+bool batch_qsa_stream_opt_on() { static const bool v = r9700_batch_env("STRATA_BATCH_QSA_STREAM_OPT"); return v; }
 // STRATA_BATCH_SIDE_MIXER=1 (opt-in, default OFF): enable STRATA_SIDE_MIXER=1/2 branches in batch windows
 // (GDN gates + wg on side_/side2_; QSA indexer + scores + top-k on side_, q_chain on side2_).
 bool batch_side_mixer_on() { static const bool v = env_on("STRATA_BATCH_SIDE_MIXER"); return v; }
@@ -432,7 +439,7 @@ bool g_megakernel() {
 #endif
 }
 bool batch_attn_rows_on() { static const bool v = env_nonzero("STRATA_BATCH_ATTN_ROWS"); return v; }
-bool batch_gdn_groups_on() { static const bool v = env_nonzero("STRATA_BATCH_GDN_GROUPS"); return v; }
+bool batch_gdn_groups_on() { static const bool v = r9700_batch_env("STRATA_BATCH_GDN_GROUPS"); return v; }
 #define g_batch_attn_rows (batch_attn_rows_on())
 #define g_batch_gdn_groups (batch_gdn_groups_on())
 bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
@@ -2508,8 +2515,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
 #endif
                 if (!gdn_coop_done) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                if (batch_rec_ && g_batch_gdn_groups && te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
+#if !defined(STRATA_GPU_METAL)
+                if (batch_rec_ && g_batch_gdn_groups &&
+#if defined(STRATA_USE_HIP)
+                    strata::core::r9700_q4_active() &&
+#endif
+                    te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
                     strata::kernels::GdnConvGroups cg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -2658,9 +2669,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
 #else
 #if !defined(STRATA_GPU_METAL)
-                    if (g_qfuse() && !keep_rows && tb == 0) {
+                    if ((g_qfuse() || strata::core::r9700_q4_gdn_fuse_q8()) && tb == 0 &&
+                        (!keep_rows || strata::core::r9700_q4_active())) {
                         strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                                 y_, (int) HK, (int) HV, false, cs, false, (void*) xq_);
+                                                                 y_, (int) HK, (int) HV, keep_rows, cs, false, (void*) xq_);
                         gdn_q_done = true;
                     } else
 #endif
@@ -2822,32 +2834,50 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (tree_rec_) return;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                    if (batch_rec_ && !g_no_batch_kv && te - tb <= QsaIndexerAppendGroups::kMax) {
-                        QsaIndexerAppendGroups groups{};
+#if !defined(STRATA_GPU_METAL)
+                    if (batch_rec_ && !g_no_batch_kv
+#if defined(STRATA_USE_HIP)
+                        && strata::core::r9700_q4_active()
+#endif
+                        && (te - tb <= QsaIndexerAppendGroups::kMax || strata::core::r9700_q4_active())) {
+                        // Validate distinct slots & non-aliasing buffers across all runs in [tb, te), then launch in chunks of kMax (16).
+                        int run_first[strata::kernels::kWindowMaxT];
+                        int run_ntok[strata::kernels::kWindowMaxT];
+                        int n_runs = 0;
                         bool ok = true;
                         for (int t = tb; t < te && ok;) {
                             const int first = t;
                             while (t < te && brow_[t] == brow_[first]) ++t;
-                            for (int j = 0; j < groups.ng; ++j)
-                                if (brow_[tb + groups.group[j].first] == brow_[first]) ok = false;
-                            if (!ok) break;
+                            if (n_runs >= strata::kernels::kWindowMaxT) { ok = false; break; }
                             const auto& sx = slot_ss(first).qsa_states[qi];
-                            for (int j = 0; j < groups.ng; ++j) {
-                                const auto& prev = groups.group[j].buffers;
-                                if (prev.tail == sx.idx_tail || prev.dead == sx.idx_dead || prev.pooled == sx.idx_pooled ||
-                                    prev.block_pos == sx.idx_block_pos) ok = false;
+                            for (int j = 0; j < n_runs; ++j) {
+                                if (brow_[run_first[j]] == brow_[first]) { ok = false; break; }
+                                const auto& prev = slot_ss(run_first[j]).qsa_states[qi];
+                                if (prev.idx_tail == sx.idx_tail || prev.idx_dead == sx.idx_dead ||
+                                    prev.idx_pooled == sx.idx_pooled || prev.idx_block_pos == sx.idx_block_pos) {
+                                    ok = false; break;
+                                }
                             }
                             if (!ok) break;
-                            auto& g = groups.group[groups.ng++];
-                            g.buffers = {sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
-                            g.max_cells = sx.max_cells;
-                            g.first = first - tb;
-                            g.ntok = t - first;
+                            run_first[n_runs] = first;
+                            run_ntok[n_runs] = t - first;
+                            ++n_runs;
                         }
-                        if (ok) {
-                            native_qsa_indexer_append_groups(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos,
-                                kStepCount, (const float*) wikn->data, EPS, groups, s, rope_scaling(), ns);
+                        if (ok && n_runs > 0) {
+                            for (int r0 = 0; r0 < n_runs; r0 += QsaIndexerAppendGroups::kMax) {
+                                QsaIndexerAppendGroups groups{};
+                                const int r1 = std::min(n_runs, r0 + QsaIndexerAppendGroups::kMax);
+                                for (int r = r0; r < r1; ++r) {
+                                    const auto& sx = slot_ss(run_first[r]).qsa_states[qi];
+                                    auto& gg = groups.group[groups.ng++];
+                                    gg.buffers = {sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                                    gg.max_cells = sx.max_cells;
+                                    gg.first = run_first[r] - tb;
+                                    gg.ntok = run_ntok[r];
+                                }
+                                native_qsa_indexer_append_groups(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos,
+                                    kStepCount, (const float*) wikn->data, EPS, groups, s, rope_scaling(), ns);
+                            }
                             return;
                         }
                     }
@@ -2947,7 +2977,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 static const bool split_attn_env = [] { const char* ev = std::getenv("STRATA_QSA_SPLIT_ATTN"); return ev != nullptr && std::atoi(ev) != 0; }();
                 const bool prefer_slot_split = batch_rec_ && slot_runs && split_attn_env && !stream_opt_ok;
                 bool rows_ok = batch_rec_ && !stream_opt_ok && !prefer_slot_split && g_batch_attn_rows &&
-                               te - tb <= (nv8211_batch_wide() ? strata::kernels::kAttnRowsMax : std::min(8, strata::kernels::kAttnRowsMax));
+                               te - tb <= std::min(8, strata::kernels::kAttnRowsMax);
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
@@ -3172,33 +3202,54 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sidem) idx_snap(cs);
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                if (batch_rec_ && !g_no_batch_kv && te - tb <= kKvAppendMaxGroups) {
-                    KvAppendQ8Groups groups{};
+#if !defined(STRATA_GPU_METAL)
+                if (batch_rec_ && !g_no_batch_kv
+#if defined(STRATA_USE_HIP)
+                    && strata::core::r9700_q4_active()
+#endif
+                    && (te - tb <= kKvAppendMaxGroups || strata::core::r9700_q4_active())) {
+                    int run_first[strata::kernels::kWindowMaxT];
+                    int run_ntok[strata::kernels::kWindowMaxT];
+                    int n_runs = 0;
                     bool ok = true;
                     for (int t = tb; t < te && ok;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
-                        for (int j = 0; j < groups.ng; ++j)
-                            if (brow_[tb + groups.group[j].first] == brow_[first]) ok = false;
+                        if (n_runs >= strata::kernels::kWindowMaxT) { ok = false; break; }
                         const auto& sx = slot_ss(first).qsa_states[qi];
-                        if (!ok || !sx.kv_int8 || sx.kv_q4 || sx.kv_hybrid) { ok = false; break; }
-                        for (int j = 0; j < groups.ng; ++j)
-                            if (groups.group[j].page_table == sx.page_table || groups.group[j].k_q == sx.k_q ||
-                                groups.group[j].v_q == sx.v_q || groups.group[j].k_scale == sx.k_scale ||
-                                groups.group[j].v_scale == sx.v_scale ||
-                                (sx.host.k_q && groups.group[j].host.k_q == sx.host.k_q) ||
-                                (sx.host.v_q && groups.group[j].host.v_q == sx.host.v_q) ||
-                                (sx.host.k_scale && groups.group[j].host.k_scale == sx.host.k_scale) ||
-                                (sx.host.v_scale && groups.group[j].host.v_scale == sx.host.v_scale)) ok = false;
+                        if (!sx.kv_int8 || sx.kv_q4 || sx.kv_hybrid) { ok = false; break; }
+                        for (int j = 0; j < n_runs; ++j) {
+                            if (brow_[run_first[j]] == brow_[first]) { ok = false; break; }
+                            const auto& prev = slot_ss(run_first[j]).qsa_states[qi];
+                            if (prev.page_table == sx.page_table || prev.k_q == sx.k_q ||
+                                prev.v_q == sx.v_q || prev.k_scale == sx.k_scale ||
+                                prev.v_scale == sx.v_scale ||
+                                (sx.host.k_q && prev.host.k_q == sx.host.k_q) ||
+                                (sx.host.v_q && prev.host.v_q == sx.host.v_q) ||
+                                (sx.host.k_scale && prev.host.k_scale == sx.host.k_scale) ||
+                                (sx.host.v_scale && prev.host.v_scale == sx.host.v_scale)) { ok = false; break; }
+                        }
                         if (!ok) break;
-                        auto& g = groups.group[groups.ng++];
-                        g.k_q = sx.k_q; g.v_q = sx.v_q; g.k_scale = sx.k_scale; g.v_scale = sx.v_scale;
-                        g.page_table = sx.page_table; g.host = sx.host; g.first = first - tb; g.ntok = t - first;
+                        run_first[n_runs] = first;
+                        run_ntok[n_runs] = t - first;
+                        ++n_runs;
                     }
-                    if (ok) {
-                        kv_append_q8_groups(groups, step_ + tb * kStepCount, kStepCount, kcur_ + tb * NKV * HD,
-                                            vcur_ + tb * NKV * HD, (int) (NKV * HD), te - tb, s, cs);
+                    if (ok && n_runs > 0) {
+                        for (int r0 = 0; r0 < n_runs; r0 += kKvAppendMaxGroups) {
+                            KvAppendQ8Groups groups{};
+                            const int r1 = std::min(n_runs, r0 + kKvAppendMaxGroups);
+                            const int c_tb = run_first[r0];
+                            const int c_te = run_first[r1 - 1] + run_ntok[r1 - 1];
+                            for (int r = r0; r < r1; ++r) {
+                                const auto& sx = slot_ss(run_first[r]).qsa_states[qi];
+                                auto& gg = groups.group[groups.ng++];
+                                gg.k_q = sx.k_q; gg.v_q = sx.v_q; gg.k_scale = sx.k_scale; gg.v_scale = sx.v_scale;
+                                gg.page_table = sx.page_table; gg.host = sx.host;
+                                gg.first = run_first[r] - c_tb; gg.ntok = run_ntok[r];
+                            }
+                            kv_append_q8_groups(groups, step_ + c_tb * kStepCount, kStepCount, kcur_ + c_tb * NKV * HD,
+                                                vcur_ + c_tb * NKV * HD, (int) (NKV * HD), c_te - c_tb, s, cs);
+                        }
                         appended_q8_groups = true;
                     }
                 }
@@ -3384,8 +3435,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
-                        const char* wide_attn = std::getenv("STRATA_QSA_ATTN_BATCH64");
-                        const int attn_group = wide_attn && wide_attn[0] == '1' && wide_attn[1] == '\0' ? kQsaAttnMaxSlots : 8;
+                        static const bool wide_attn_on = [] {
+                            const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
+                            if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
+                            return strata::core::r9700_q4_active();
+                        }();
+                        const int attn_group = wide_attn_on ? kQsaAttnMaxSlots : 8;
                         for (int t0 = tb; t0 < te; t0 += attn_group) {
                             const int m = std::min(te - t0, attn_group);
                             const float* pooled[kQsaAttnMaxSlots];

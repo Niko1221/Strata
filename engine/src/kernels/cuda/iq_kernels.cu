@@ -7307,7 +7307,7 @@ __global__ void __launch_bounds__(256, 2) native_gu_iq3_r97_kernel(
 
 // Addition 2 Milestone 5: 4-CTA/CU (LNT=16) R9700 DOWN kernel for IQ3_S (21), IQ3_XXS (18), IQ2_S (22)
 // with zero-weight-reread L1/L2 fast path for hot experts (cnt = 17..32) and fused atomic weighted combine into bo_!
-template<int TD, int LNT = 16, bool ATOMIC_COMBINE = false>
+template<int TD, int LNT = 16, bool ATOMIC_COMBINE = false, int MIN_CNT = 1, int MAX_CNT = 99999>
 __global__ void __launch_bounds__(256, (TD != 22) ? 4 : 2) native_down_iq_r97_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
@@ -7347,6 +7347,7 @@ __global__ void __launch_bounds__(256, (TD != 22) ? 4 : 2) native_down_iq_r97_ke
     for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         const int cnt = e1 - e0;
+        if (cnt < MIN_CNT || cnt > MAX_CNT) continue;
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         if (cnt <= LNT) {
             const int cn = cnt;
@@ -7460,7 +7461,7 @@ __global__ void __launch_bounds__(256, (TD != 22) ? 4 : 2) native_down_iq_r97_ke
 // Addition 2 Milestone 5: 3-CTA/CU (LNT=6 -> 19.5 KB LDS!) GU kernel with ZERO-weight-reread L1/L2 single-pass
 // for ALL hot experts cnt = 7..32! Eliminates 540-900 MB wasted GU weight re-reads at T=24..32 AND lifts cold
 // expert occupancy from 2 -> 3 CTAs/CU (+50% waves/CU)!
-template<int TG, int LNT = 6>
+template<int TG, int LNT = 6, int MIN_CNT = 1, int MAX_CNT = 99999>
 __global__ void __launch_bounds__(256, (TG == 22) ? 2 : 3) native_gu_iq_compact_r97_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
@@ -7508,6 +7509,7 @@ __global__ void __launch_bounds__(256, (TG == 22) ? 2 : 3) native_gu_iq_compact_
     for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         const int cnt = e1 - e0;
+        if (cnt < MIN_CNT || cnt > MAX_CNT) continue;
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         if (cnt <= LNT) {
             const int cn = cnt;
@@ -8597,7 +8599,7 @@ __global__ void __launch_bounds__(128) native_gu_wmma_iq3s_r97_kernel(
 #endif
 }
 
-template<int MIN_CNT = 1, int MAX_CNT = 99999>
+template<int MIN_CNT = 1, int MAX_CNT = 99999, bool ATOMIC_COMBINE = false>
 __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
     const unsigned long long* __restrict__ grp_ptr,
     const int32_t* __restrict__ grp_start,
@@ -8605,7 +8607,9 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
     const int32_t* __restrict__ ent_dst,
     const block_q8_1* __restrict__ hq,
     NativeExpertLayout L,
-    float* __restrict__ out) {
+    float* __restrict__ out,
+    const int32_t* __restrict__ ent_tok = nullptr,
+    const float* __restrict__ ent_w = nullptr) {
 #if R97_MOE_HAS_WMMA
     const int g = (int) blockIdx.y;
     if (g >= *n_groups) return;
@@ -8714,10 +8718,21 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
         }
 
         if (l16 < cn) {
-            float* dst = out + (size_t) ent_dst[c0 + l16] * L.n_embd + row_w + hi * 8;
+            if constexpr (ATOMIC_COMBINE) {
+                const int d_idx = ent_dst[c0 + l16];
+                const int tk_out = ent_tok[c0 + l16];
+                const float wt = ent_w[d_idx];
+                float* bo = out + (size_t) tk_out * L.n_embd + row_w + hi * 8;
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                if (row_w + hi * 8 + k < (int) L.n_embd) dst[k] = acc[k];
+                for (int k = 0; k < 8; ++k) {
+                    if (row_w + hi * 8 + k < (int) L.n_embd) atomicAdd(bo + k, acc[k] * wt);
+                }
+            } else {
+                float* dst = out + (size_t) ent_dst[c0 + l16] * L.n_embd + row_w + hi * 8;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (row_w + hi * 8 + k < (int) L.n_embd) dst[k] = acc[k];
+                }
             }
         }
         __syncthreads();
@@ -8947,8 +8962,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 native_gu_fused_kernel<18, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 21:
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-                if (strata::core::r9700_q4_moe_wmma() && L.had_block == 0 && L.tail_off == 0 &&
-                    (L.n_embd % 256) == 0 && (L.n_ff % 32) == 0 && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) {
+                if (((strata::core::r9700_q4_moe_wmma() && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) ||
+                     (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+                      strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_WMMA_T64", true) && cap_entries >= 320)) &&
+                    L.had_block == 0 && L.tail_off == 0 && (L.n_embd % 256) == 0 && (L.n_ff % 32) == 0) {
                     native_gu_wmma_iq3s_r97_kernel<1, 99999><<<gl, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
                 } else if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
                            strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_HYBRID", false) &&
@@ -8980,8 +8997,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 20: native_gu_fused_kernel<20, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 21:
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-                if (strata::core::r9700_q4_moe_wmma() && L.had_block == 0 && L.tail_off == 0 &&
-                    (L.n_embd % 256) == 0 && (L.n_ff % 32) == 0 && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) {
+                if (((strata::core::r9700_q4_moe_wmma() && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) ||
+                     (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+                      strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_WMMA_T64", true) && cap_entries >= 320)) &&
+                    L.had_block == 0 && L.tail_off == 0 && (L.n_embd % 256) == 0 && (L.n_ff % 32) == 0) {
                     native_gu_wmma_iq3s_r97_kernel<1, 99999><<<gl, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
                 } else
 #endif
@@ -9206,8 +9225,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 20: STRATA_DOWN_LDS_PDL(20); break;
             case 21:
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-                if (strata::core::r9700_q4_moe_wmma() && L.had_block == 0 && L.tail_off == 0 &&
-                    (L.n_ff % 256) == 0 && (L.n_embd % 64) == 0 && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) {
+                if (((strata::core::r9700_q4_moe_wmma() && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) ||
+                     (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+                      strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_WMMA_T64", true) && cap_entries >= 320)) &&
+                    L.had_block == 0 && L.tail_off == 0 && (L.n_ff % 256) == 0 && (L.n_embd % 64) == 0) {
                     const dim3 gdn((unsigned) ((L.n_embd + 63) / 64), (unsigned) cap_groups);
                     native_down_wmma_iq3s_r97_kernel<1, 99999><<<gdn, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 } else if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
@@ -9285,8 +9306,18 @@ bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigne
     const unsigned gy_c = (unsigned) cap_groups;
     const dim3 gl_gu((unsigned) (L.n_ff / 32), gy_c);
     const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), gy_c);
+    static const int atomic_wmma_min_e = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_ATOMIC_WMMA_MIN_E", 320);
+    static const bool atomic_wmma_hybrid = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_ATOMIC_HYBRID", true);
+    const bool use_iq3s_wmma = (atomic_wmma_min_e > 0 && cap_entries >= atomic_wmma_min_e);
     const bool use_compact_gu = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_COMPACT_GU", true);
-    if (use_compact_gu && (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22)) {
+    if (L.gu_type == 21 && use_iq3s_wmma) {
+        if (atomic_wmma_hybrid) {
+            native_gu_iq_compact_r97_kernel<21, 6, 1, 3><<<gl_gu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            native_gu_wmma_iq3s_r97_kernel<4, 99999><<<gl_gu, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        } else {
+            native_gu_wmma_iq3s_r97_kernel<1, 99999><<<gl_gu, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        }
+    } else if (use_compact_gu && (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22)) {
         switch (L.gu_type) {
             case 16: native_gu_iq_compact_r97_kernel<16, 6><<<gl_gu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 17: native_gu_iq_compact_r97_kernel<17, 6><<<gl_gu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -9305,11 +9336,21 @@ bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigne
             default: return false;
         }
     }
-    switch (L.d_type) {
-        case 21: native_down_iq_r97_kernel<21, 16, true><<<gl_dn, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, ent_w, hq, L, bo_out); break;
-        case 18: native_down_iq_r97_kernel<18, 16, true><<<gl_dn, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, ent_w, hq, L, bo_out); break;
-        case 22: native_down_iq_r97_kernel<22, 16, true><<<gl_dn, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, ent_w, hq, L, bo_out); break;
-        default: return false;
+    if (L.d_type == 21 && use_iq3s_wmma) {
+        const dim3 gdn_w((unsigned) ((L.n_embd + 63) / 64), gy_c);
+        if (atomic_wmma_hybrid) {
+            native_down_iq_r97_kernel<21, 16, true, 1, 3><<<gl_dn, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, ent_w, hq, L, bo_out);
+            native_down_wmma_iq3s_r97_kernel<4, 99999, true><<<gdn_w, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, bo_out, ent_tok, ent_w);
+        } else {
+            native_down_wmma_iq3s_r97_kernel<1, 99999, true><<<gdn_w, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, bo_out, ent_tok, ent_w);
+        }
+    } else {
+        switch (L.d_type) {
+            case 21: native_down_iq_r97_kernel<21, 16, true><<<gl_dn, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, ent_w, hq, L, bo_out); break;
+            case 18: native_down_iq_r97_kernel<18, 16, true><<<gl_dn, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, ent_w, hq, L, bo_out); break;
+            case 22: native_down_iq_r97_kernel<22, 16, true><<<gl_dn, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, ent_w, hq, L, bo_out); break;
+            default: return false;
+        }
     }
     check("native_expert_grouped_atomic_r97");
     return true;

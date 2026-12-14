@@ -3335,6 +3335,21 @@ static bool dispatch_type(const uint8_t* w, const Q81Block* xq, float* y,
     static const bool use_t32 = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_DENSE_T32", true);
     static const bool use_ks8 = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_DENSE_KS8", true);
     static const bool use_ks4 = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_DENSE_KS4", true);
+    static const bool use_t64 = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_DENSE_T64", true);
+    if (T > 32) {
+        if (use_t64 && use_ks8 && n_out >= 1024 && n_out <= 2048 && nchunks >= 8 && T <= 64) {
+            const unsigned nb = (unsigned) ((n_out + 15) / 16);
+            dense_i8_wmma_ks8_r97_kernel<GTYPE, 4><<<nb, 256u, 0, s>>>(w, xq, y, n_in, n_out, T);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        for (int t0 = 0; t0 < T; t0 += 32) {
+            const int nt = (T - t0 > 32) ? 32 : (T - t0);
+            if (!dispatch_type<GTYPE>(w, xq + (size_t) t0 * x_col_blk, y + (size_t) t0 * (size_t) n_out, n_in, n_out, nt, s))
+                return false;
+        }
+        return true;
+    }
+
     if (use_ks8 && n_out >= 1024 && n_out <= 2048 && nchunks >= 8 && T >= 1 && T <= 32) {
         const unsigned nb = (unsigned) ((n_out + 15) / 16);
         if (T <= 16) dense_i8_wmma_ks8_r97_kernel<GTYPE, 1><<<nb, 256u, 0, s>>>(w, xq, y, n_in, n_out, T);
@@ -5105,8 +5120,24 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
     static const bool on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_DENSE_HFUSE", true);
     if (!on) return false;
     if (segs == nullptr || n_segs < 2 || n_segs > 3 || x_q8_1 == nullptr || stream == nullptr) return false;
-    if (T < strata::core::r9700_q4_dense_wmma_min_t() || T > 32) return false;
+    if (T < strata::core::r9700_q4_dense_wmma_min_t() || T > 64) return false;
     if (n_in < 256 || (n_in & 255) != 0) return false;
+    static const bool use_t64 = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_DENSE_T64", true);
+    if (T > 32 && !use_t64) {
+        const auto* xq_all = reinterpret_cast<const Q81Block*>(x_q8_1);
+        const size_t x_col_blk = (size_t) (n_in >> 5);
+        for (int t0 = 0; t0 < T; t0 += 32) {
+            const int nt = (T - t0 > 32) ? 32 : (T - t0);
+            DenseI8SegR97 sub[3];
+            for (int i = 0; i < n_segs; ++i) {
+                sub[i] = segs[i];
+                sub[i].out = segs[i].out + (size_t) t0 * (size_t) segs[i].n_out;
+            }
+            if (!dense_i8_tc_mmvq_multi_r97(sub, n_segs, xq_all + (size_t) t0 * x_col_blk, n_in, nt, stream))
+                return false;
+        }
+        return true;
+    }
     r97_dense::MultiSegParamR97 p{};
     p.n_segs = n_segs;
     int total_blk = 0;
@@ -5136,7 +5167,7 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
                 case kTypeIQ4_XS: r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeIQ4_XS, 1><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
                 default:                     r97_dense::dense_i8_wmma_multi_r97_kernel<1><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
             }
-        } else {
+        } else if (T <= 32) {
             switch (p.type[0]) {
                 case kTypeQ8_0:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ8_0, 2>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
                 case kTypeQ4_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ4_K, 2>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
@@ -5145,11 +5176,22 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
                 case kTypeIQ4_XS: r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeIQ4_XS, 2><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
                 default:                     r97_dense::dense_i8_wmma_multi_r97_kernel<2><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
             }
+        } else {
+            switch (p.type[0]) {
+                case kTypeQ8_0:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ8_0, 4>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ4_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ4_K, 4>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ5_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ5_K, 4>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ6_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ6_K, 4>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeIQ4_XS: r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeIQ4_XS, 4><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                default:                     r97_dense::dense_i8_wmma_multi_r97_kernel<4><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+            }
         }
     } else if (T <= 16)
         r97_dense::dense_i8_wmma_multi_r97_kernel<1><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T);
-    else
+    else if (T <= 32)
         r97_dense::dense_i8_wmma_multi_r97_kernel<2><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T);
+    else
+        r97_dense::dense_i8_wmma_multi_r97_kernel<4><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T);
     return cudaGetLastError() == cudaSuccess;
 #else
     (void) segs; (void) n_segs; (void) x_q8_1; (void) n_in; (void) T; (void) stream;

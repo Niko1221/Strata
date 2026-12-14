@@ -2673,9 +2673,9 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
 #else
     if (items == nullptr || n_items < 2 || g_ == nullptr || head_ == nullptr || wt_ == nullptr) return false;
 #if defined(STRATA_HAVE_Q4S)
-    if (native_experts_ || q4s_experts_ || experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
+    if (q4s_experts_ || experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
 #else
-    if (native_experts_ || experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
+    if (experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
 #endif
     if (rr_res_ != nullptr) return false;
     for (int i = 0; i < n_items; ++i) {
@@ -2689,11 +2689,11 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
         if (sl->max_t_ < 2 || std::min(sl->max_t_ - 1, sl->max_drafts_) != 1) return false;
         if (sl->coupled_active_ || sl->cell_floor_enabled() || sl->chain_live_ || sl->experts_lent_) return false;
         if (sl->rr_res_ != nullptr) return false;
-        if (sl->hnorm_stream_ != hnorm_stream_ || sl->q4_ != q4_ || sl->q4_head_ != q4_head_) return false;
+        if (sl->hnorm_stream_ != hnorm_stream_ || (sl->owns_weights_ && sl->q4_ != q4_) || (sl->owns_draft_head_ && sl->q4_head_ != q4_head_)) return false;
 #if defined(STRATA_HAVE_Q4S)
-        if (sl->native_experts_ || sl->q4s_experts_) return false;
+        if (sl->native_experts_ != native_experts_ || sl->q4s_experts_) return false;
 #else
-        if (sl->native_experts_) return false;
+        if (sl->native_experts_ != native_experts_) return false;
 #endif
         if (sl->head_ != head_ || sl->dhead_ != dhead_ || sl->dhead_type_ != dhead_type_ ||
             sl->dvocab_ != dvocab_ || sl->n_dvocab_ != n_dvocab_) return false;
@@ -2708,8 +2708,8 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
 
 bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     if (bm_ready_) return true;
-    const int cap_m = std::min(std::min(max_t_, strata::kernels::kFusedGrMaxT),
-                               std::min(strata::kernels::kQsaAttnMaxSlots, 8));
+    const int max_m = strata::core::r9700_q4_active() ? 32 : std::min(strata::kernels::kFusedGrMaxT, 8);
+    const int cap_m = std::min(max_t_, std::min(strata::kernels::kQsaAttnMaxSlots, max_m));
     if (cap_m < 2) { err = "mtp batch: max_t < 2"; return false; }
     const ModelGeometry& g = *g_;
     const uint64_t M = (uint64_t) cap_m, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
@@ -2719,7 +2719,8 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
         const char* v = std::getenv("STRATA_BATCH_MTP_ATTN_SLOTS");
         return v == nullptr || v[0] == '\0' ? -1 : (std::atoi(v) != 0 ? 1 : 0);
     }();
-    const bool want_attn_slots = attn_slots_env > 0 || (attn_slots_env < 0 && attn_bytes <= 32ull * 1024ull * 1024ull);
+    const uint64_t attn_lim = strata::core::r9700_q4_active() ? (96ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull);
+    const bool want_attn_slots = attn_slots_env > 0 || (attn_slots_env < 0 && attn_bytes <= attn_lim);
 
     auto cleanup = [&]() {
         if (bm_arena_) { cudaFree(bm_arena_); bm_arena_ = nullptr; }
@@ -2736,6 +2737,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
         bm_x_bf16_ = nullptr;
         bm_dummy_inj_ = nullptr;
         bm_attn_scratch_ = nullptr;
+        bm_xq_ = nullptr;
     };
 
     const bool ok_map = mapped((size_t) (2 * M * 4 + 64), (void**) &h_bm_tok_, (void**) &m_bm_tok_) &&
@@ -2761,6 +2763,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
         bm_x_bf16_ = b.take<uint16_t>(M * N);
         bm_dummy_inj_ = b.take<float>(M * HC);
         bm_attn_scratch_ = want_attn_slots ? b.take<float>(M * (uint64_t) attn_scratch_floats_) : nullptr;
+        bm_xq_ = (cap_m > 8) ? b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) (NH * g.head_dim), cap_m)) : nullptr;
     };
     Bump count;
     carve(count);
@@ -2805,23 +2808,25 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             embedding_gather_dev(codes, scales, offsets, tok_d, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
+        uint8_t* const xq = bm_xq_ ? bm_xq_ : xq_;
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
-        native_quantize_q8_1(en_, xq_, (int) N, T, cs);
-        native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
+        native_quantize_q8_1(en_, xq, (int) N, T, cs);
+        native_mmvq(wt_fc_embedding, wp_fc_embedding, xq, e2_, (int) N, (int) N, T, cs);
         if (hnorm_stream_)
             native_qsa_rms_norm_grouped(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
             native_qsa_rms_norm_weighted(Rin_d, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
-        for (int c0 = 0; c0 < T * HC; c0 += 8) {
-            const int nc = (int) std::min<int64_t>(8, T * HC - c0);
-            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
-            native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        const int hc_step = (bm_xq_ != nullptr) ? std::max(8, bm_max_t_) : 8;
+        for (int c0 = 0; c0 < T * HC; c0 += hc_step) {
+            const int nc = (int) std::min<int64_t>(hc_step, T * HC - c0);
+            native_quantize_q8_1(hn_ + (size_t) c0 * N, xq, (int) N, nc, cs);
+            native_mmvq(wt_fc_hidden, wp_fc_hidden, xq, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
         {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[32];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
@@ -2830,13 +2835,13 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc) fa[t].q8_mixed = xq + (size_t) t * (N / 32) * 36;
             }
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
         }
-        if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        if (!q8_attn) native_quantize_q8_1(mixed_, xq, (int) N, T, cs);
+        native_mmvq(wt_k_proj, wp_k_proj, xq, kcur_, (int) N, (int) (NKV * HD), T, cs);
+        native_mmvq(wt_v_proj, wp_v_proj, xq, vcur_, (int) N, (int) (NKV * HD), T, cs);
         const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
         if (T == 1 && fuse_nr) {
             native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
@@ -2856,18 +2861,36 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
-        // Each row appends into its own slot's QsaState
-        for (int t = 0; t < T; ++t) {
-            QsaState& st = *states[t];
-            if (st.kv_q4)
-                kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
-                                  vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
-            else if (st.kv_int8)
-                kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_d + t * 4,
-                                  kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
-            else
-                kv_append_step(st.k_pool, st.v_pool, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
-                               vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+        bool all_q8_res = (T >= 2 && strata::core::r9700_q4_active());
+        for (int t = 0; all_q8_res && t < T; ++t) {
+            const QsaState& st = *states[t];
+            if (st.kv_q4 || !st.kv_int8) all_q8_res = false;
+        }
+        if (all_q8_res) {
+            for (int t0 = 0; t0 < T; t0 += kKvAppendMaxGroups) {
+                const int m = std::min(T - t0, kKvAppendMaxGroups);
+                KvAppendQ8Groups gq{};
+                gq.ng = m;
+                for (int i = 0; i < m; ++i) {
+                    const QsaState& st = *states[t0 + i];
+                    gq.group[i] = {st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.host, i, 1};
+                }
+                kv_append_q8_groups(gq, step_d + t0 * 4, 4, kcur_ + (size_t) t0 * NKV * HD,
+                                    vcur_ + (size_t) t0 * NKV * HD, (int) (NKV * HD), m, s, cs);
+            }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                QsaState& st = *states[t];
+                if (st.kv_q4)
+                    kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
+                                      vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+                else if (st.kv_int8)
+                    kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_d + t * 4,
+                                      kcur_ + (size_t) t * NKV * HD, vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+                else
+                    kv_append_step(st.k_pool, st.v_pool, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
+                                   vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+            }
         }
     } catch (const std::exception& e) {
         err = std::string("mtp batch front: ") + e.what();
@@ -2890,8 +2913,9 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
     const void* wp_o_proj = wq("self_attn.o_proj.weight", wt_o_proj);
     const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
     try {
-        // ---- batched Q projection + Q norm + RoPE (xq_ already holds mixed_[0..T-1] from Pass 2 record_front_slots)
-        native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+        uint8_t* const xq = bm_xq_ ? bm_xq_ : xq_;
+        // ---- batched Q projection + Q norm + RoPE (xq already holds mixed_[0..T-1] from Pass 2 record_front_slots)
+        native_mmvq(wt_q_proj, wp_q_proj, xq, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         if (fuse_nr) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
                                      (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos_d, cs);
@@ -2934,14 +2958,13 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         }
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
-        native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        native_quantize_q8_1(attn32_, xq, (int) (NH * HD), T, cs);
+        native_mmvq(wt_o_proj, wp_o_proj, xq, bo_, (int) (NH * HD), (int) N, T, cs);
 
-        // ---- MLP hyper-connection (attention residual write folded in)
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_mlp = false;
         {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[32];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
@@ -2951,17 +2974,16 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc) fa[t].q8_mixed = xq + (size_t) t * (N / 32) * 36;
             }
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
         }
 
-        // ---- MoE: batched shared expert on side_ + batched router + grouped 512 resident experts across all T*K entries
         NativeSharedWeights nsw;
         nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
         nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
         nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
-        nsw.q8_1 = xq_;
+        nsw.q8_1 = xq;
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
         const bool fuse_head_gr = mtp_fuse_head_gr_on() && strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr);
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
@@ -2986,7 +3008,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             if (need_bf16_x) f32_to_bf16_bulk(mixed_, bm_x_bf16_, (int64_t) T * N, sh_cs);
             shared_expert_multi(T, mixed_, bm_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"),
                                 bm_sh_gate_, bm_sh_up_, bm_sh_g_, shared_, N, g.n_ff, sh_cs,
-                                q8_mlp ? (const void*) xq_ : nullptr, 0);
+                                q8_mlp ? (const void*) xq : nullptr, 0);
         };
         if (use_branch) {
             shared_rows();
@@ -3014,11 +3036,19 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
-                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+        if (native_experts_) {
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+                                  (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
+        } else {
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                           hit_xs_, hit_scratch_, parts_, cs);
+        }
         if (use_branch) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
                 err = "mtp batch: shared expert join wait failed";
@@ -3053,7 +3083,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         // ---- final mixer + batched draft head (1x lm_head weight read for all T slots)
         bool q8_head = false;
         if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[32];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = y_ + t * N; fa[t].inj_prev = inj2_ + t * HC;
@@ -3063,18 +3093,18 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = bm_dummy_inj_ + t * HC; fa[t].mixed = sample_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc) fa[t].q8_mixed = xq + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[32];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
                 fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
                 fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
-                if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
+                if (qfuse_hc) fa[t].q8_mixed = xq + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
@@ -3084,10 +3114,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                         bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
                         sample_ + t * N, bm_dummy_inj_ + t * HC, cs);
         }
-        if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        if (!q8_head) native_quantize_q8_1(sample_, xq, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq, head_logits_, (int) N,
                     (int) nv, T, cs);
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
@@ -3200,11 +3230,12 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         for (int64_t h = 0; h < NH; ++h) h_bm_pos_[row * NH + h] = (int32_t) cell;
     };
 
+    static const bool direct_r97 = strata::core::r9700_q4_env_sub("STRATA_BATCH_MTP_NOGRAPH", true);
     for (int base = 0; base < n_items; base += M) {
         const int chunk = std::min(M, n_items - base);
-        QsaState* states_cu[8] = {};
-        QsaState* states_acc[8] = {};
-        int cu_items[8] = {};
+        QsaState* states_cu[32] = {};
+        QsaState* states_acc[32] = {};
+        int cu_items[32] = {};
         int n_cu = 0;
         for (int i = 0; i < chunk; ++i) {
             const int idx = order[(size_t) (base + i)];
@@ -3216,15 +3247,17 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 ++n_cu;
             }
         }
-        std::vector<uintptr_t> key;
-        key.reserve((size_t) (2 + n_cu + chunk));
-        key.push_back((uintptr_t) n_cu);
-        key.push_back((uintptr_t) chunk);
-        for (int c = 0; c < n_cu; ++c) key.push_back((uintptr_t) states_cu[c]);
-        for (int i = 0; i < chunk; ++i) key.push_back((uintptr_t) states_acc[i]);
-
+        const bool use_direct = strata::core::r9700_q4_active() && direct_r97;
         cudaGraphExec_t exec = nullptr;
-        if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err)) return false;
+        if (!use_direct) {
+            std::vector<uintptr_t> key;
+            key.reserve((size_t) (2 + n_cu + chunk));
+            key.push_back((uintptr_t) n_cu);
+            key.push_back((uintptr_t) chunk);
+            for (int c = 0; c < n_cu; ++c) key.push_back((uintptr_t) states_cu[c]);
+            for (int i = 0; i < chunk; ++i) key.push_back((uintptr_t) states_acc[i]);
+            if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err)) return false;
+        }
 
         const Clock::time_point t0 = Clock::now();
         for (int c = 0; c < n_cu; ++c) {
@@ -3257,15 +3290,40 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 return false;
             }
         }
-        if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
-            err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+        if (use_direct) {
+            using namespace strata::kernels;
+            if (n_cu > 0) {
+                const MappedCopy in[6] = {
+                    {bm_tok_, m_bm_tok_, n_cu},
+                    {bm_step_, m_bm_step_, (int64_t) n_cu * 4},
+                    {bm_pos_, m_bm_pos_, (int64_t) n_cu * NH},
+                    {bm_tok_ + M, m_bm_tok_ + M, chunk},
+                    {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) chunk * 4},
+                    {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) chunk * NH},
+                };
+                copy_from_mapped_multi(in, 6, cs_);
+            } else {
+                const MappedCopy in[3] = {
+                    {bm_tok_ + M, m_bm_tok_ + M, chunk},
+                    {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) chunk * 4},
+                    {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) chunk * NH},
+                };
+                copy_from_mapped_multi(in, 3, cs_);
+            }
+            if (n_cu > 0 && !record_front_slots(n_cu, bm_tok_, bm_step_, bm_pos_, bm_Rin_cu_, states_cu, cs_, err)) return false;
+            if (!record_front_slots(chunk, bm_tok_ + M, bm_step_ + M * 4, bm_pos_ + M * NH, bm_Rin_acc_, states_acc, cs_, err)) return false;
+            if (!record_rest_slots(chunk, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err)) return false;
+        } else {
+            if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
+                err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
         }
         (void) cudaStreamQuery(cs_);
 
-        // Overlap per-slot NVMe PLE prefetch with the batched MTP graph on the GPU
-        int32_t ple_prev[8][2] = {};
-        SessionState* ple_ss_arr[8] = {};
+        // Overlap per-slot NVMe PLE prefetch with the batched MTP forward on the GPU
+        int32_t ple_prev[32][2] = {};
+        SessionState* ple_ss_arr[32] = {};
         auto prefetch_slot_ple = [&](int i, int32_t tok) {
             SessionState* pss = ple_ss_arr[i];
             if (pss == nullptr || tok < 0) return;

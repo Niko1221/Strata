@@ -1170,13 +1170,34 @@ static bool launch(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1,
     if (n_tok < strata::core::r9700_q4_dense_wmma_min_t() || n_tok > 64 || n_embd != 2048 || n_ff != 512) return false;
     if (nw.gate_type != 8 || nw.up_type != 8 || nw.down_type != 8) return false;
     const auto* xq_all = static_cast<const ShQ81Block*>(x_q8_1);
-    if (n_tok > 16 && n_tok <= 32) {
-        shared_gu_wmma_t32_r97_kernel<<<dim3(32u, 2u), 256u, 0, cs>>>(
-            static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
-            xq_all, gate, up, n_tok);
-        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, 512, n_tok, cs);
-        shared_down_wmma_t32_r97_kernel<<<128u, 128u, 0, cs>>>(
-            static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), out, n_tok);
+    if (n_tok > 16 && n_tok <= 64) {
+        for (int t0 = 0; t0 < n_tok; t0 += 32) {
+            const int nt = (n_tok - t0 > 32) ? 32 : (n_tok - t0);
+            const ShQ81Block* xq_sub = xq_all + (size_t) t0 * (2048u / 32u);
+            float* g_sub = gate + (size_t) t0 * 512u;
+            float* u_sub = up + (size_t) t0 * 512u;
+            float* o_sub = out + (size_t) t0 * 2048u;
+            if (nt > 16) {
+                shared_gu_wmma_t32_r97_kernel<<<dim3(32u, 2u), 256u, 0, cs>>>(
+                    static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
+                    xq_sub, g_sub, u_sub, nt);
+                native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512, nt, cs);
+                shared_down_wmma_t32_r97_kernel<<<128u, 128u, 0, cs>>>(
+                    static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), o_sub, nt);
+            } else {
+                shared_gu_wmma_r97_kernel<<<dim3(32u, 2u), 256u, 0, cs>>>(
+                    static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
+                    xq_sub, g_sub, u_sub, nt);
+                if (strata::core::r9700_q4_sh_fuse_swiglu()) {
+                    shared_down_swiglu_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
+                        static_cast<const uint8_t*>(nw.down_data), g_sub, u_sub, o_sub, nt);
+                } else {
+                    native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512, nt, cs);
+                    shared_down_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
+                        static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), o_sub, nt);
+                }
+            }
+        }
         return cudaGetLastError() == cudaSuccess;
     }
     for (int t0 = 0; t0 < n_tok; t0 += 16) {
