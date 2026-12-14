@@ -5726,13 +5726,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
-                // Under STRATA_PF_R16=1, on half == 0 (GDN / QSA) without a looped adapter or DFlash2 hidden-state tap,
-                // every consumer reads m.mixed_h or m.mixed_bf; skip the dead FP32 m.mixed write (unset keeps m.mixed).
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-                bool need_mixed_f32 = (!r16_live || half == 1);
-#else
-                bool need_mixed_f32 = true;
-#endif
+                // On half == 0 (GDN / QSA) without a looped adapter or DFlash2 hidden-state tap on this layer, every
+                // consumer reads m.mixed_h or m.mixed_bf; skipping the dead FP32 m.mixed write is 100% bit-exact
+                // (v0.2.31's rule on every backend; it holds with and without STRATA_PF_R16).
+                bool need_mixed_f32 = (half == 1);
 #ifdef STRATA_WITH_LOOP
                 if (loop_on) need_mixed_f32 = true;
 #endif
