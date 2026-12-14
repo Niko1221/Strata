@@ -17460,7 +17460,7 @@ int main(int argc, char** argv) {
                     const float* u = usage_snap.data() + l * g.n_expert;
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                        if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                        if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
                         else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
@@ -17489,7 +17489,7 @@ int main(int argc, char** argv) {
                     strata::core::ExpertCache* c = cache_for_layer(l);
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) {
-                            if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)))
+                            if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e))
                                 gcands.push_back({u[e], (int32_t) l, e});
                         } else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) {
                             gvicts.push_back({u[e], (int32_t) l, e, r[e], stn, c->slot_capacity(r[e])});
@@ -17535,7 +17535,7 @@ int main(int argc, char** argv) {
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
                     else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -29380,7 +29380,7 @@ int main(int argc, char** argv) {
                     const float* u = usage_snap.data() + l * g.n_expert;
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                        if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                        if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
                         else vict.emplace_back(u[e], e);
                     }
                     if (cand.empty() || vict.empty()) continue;
@@ -29405,7 +29405,7 @@ int main(int argc, char** argv) {
                     const int32_t* r = host_res.data() + l * g.n_expert;
                     for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                         if (r[e] < 0) {
-                            if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)))
+                            if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e))
                                 gcands.push_back({u[e], (int32_t) l, e});
                         } else {
                             gvicts.push_back({u[e], (int32_t) l, e, r[e], xcache.slot_capacity(r[e])});
@@ -29448,7 +29448,7 @@ int main(int argc, char** argv) {
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;

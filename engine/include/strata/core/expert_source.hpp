@@ -263,6 +263,9 @@ public:
     /// page-locked bytes).  `pinned` for every source but the Q4S one, whose page-locked tier serves the decode misses only
     /// (the prompt path keeps its own reads of the mapped file).
     virtual bool pcie_pinned(int64_t layer, int64_t expert) const { return pinned(layer, expert); }
+    /// ONE-ENG: true when the adaptive tier should not swap this expert in because its copy would come from a source that is
+    /// costly under RAM pressure (Q4S with a page-locked tier: an expert the tier does not hold is read from the mapped file).
+    virtual bool swap_skipped(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
 
     /// CS-T: whether `blob(layer, expert)` would be assembled into a short-lived buffer (a native pack read from its
     /// GGUF shards in place, where an expert's gate, up and down rows are three separate slices).  Such a pointer
@@ -1527,6 +1530,7 @@ public:
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
     bool pcie_pinned(int64_t layer, int64_t expert) const override;
+    bool swap_skipped(int64_t layer, int64_t expert) const override;
     /// Copies the blobs of `pairs` (layer, expert) into one page-locked, mapped host buffer, up to `budget` bytes, in the given
     /// order.  Returns the bytes pinned (0 when nothing was, with the reason in `err`).  Called once, before the first window.
     uint64_t pin_tier(const std::vector<std::pair<int32_t, int32_t>>& pairs, uint64_t budget, std::string& err);

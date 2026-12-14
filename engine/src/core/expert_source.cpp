@@ -7794,6 +7794,14 @@ bool Q4sExpertSource::pcie_pinned(int64_t layer, int64_t expert) const {
     return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] >= 0;
 }
 
+bool Q4sExpertSource::swap_skipped(int64_t layer, int64_t expert) const {
+    // a page-locked tier exists but does not hold this expert: its copy would be read from the mapped file (a drive read under RAM
+    // pressure, 24 GB PC emulation: "adapt join" 12.8 ms of a 27 ms window).  STRATA_Q4S_SWAP_FILE=1 keeps every candidate.
+    static const bool keep_all = [] { const char* v = std::getenv("STRATA_Q4S_SWAP_FILE"); return v != nullptr && v[0] == '1'; }();
+    if (keep_all || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] < 0;
+}
+
 const uint8_t* Q4sExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (!pcie_pinned(layer, expert) || tier_dev_ == nullptr) return nullptr;
     return tier_dev_ + (size_t) tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
