@@ -515,9 +515,12 @@ class TheControlCommand(Fixture):
                  "\n", setup.MOVE_RESULT_PREFIX + json.dumps({"needed": True, "moved": True, "failed": False, "minutes": 3}) + "\n"]
         proc = SimpleNamespace(stdout=iter(lines), wait=lambda: 0)
         events = []
-        with mock.patch.object(route_move_cmd.subprocess, "Popen", return_value=proc) as popen:
+        with mock.patch.object(route_move_cmd.subprocess, "Popen", return_value=proc) as popen, mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": "1"}):
             res = route_move_cmd.run_move(self.cfg_path, events.append)
         self.assertTrue(res["moved"])
+        env = popen.call_args.kwargs["env"]
+        self.assertNotIn("STRATA_NO_ACQUIRE", env, "the app's Control runs with the switch on; the conversion tools (run() steps) would be refused; the move refuses every download itself")
+        self.assertEqual(env["STRATA_EXIT_WITH_PARENT"], "1")
         self.assertEqual(popen.call_args.args[0][1:], [str(TERMINAL / "setup.py"), "--move-to-main", str(self.cfg_path)])
         self.assertEqual([e["event"] for e in events], ["line", "line", "progress"])
         self.assertEqual((events[2]["done"], events[2]["total"]), (1_500_000_000, 3_600_000_000))

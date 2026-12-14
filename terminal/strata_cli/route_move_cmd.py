@@ -55,7 +55,7 @@ def run_move(cfg_path: Path, on_event=None, proc_holder: list | None = None) -> 
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ)
     env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(Path(cfg_path).resolve().parent), PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1", STRATA_EXIT_WITH_PARENT="1")          # the conversion ends with the Control (or the app) that asked for it: nothing is written to the run config before it is whole
-    for k in ("STRATA_NEED_ENGINE", "PYTHONHOME", "VIRTUAL_ENV"):
+    for k in ("STRATA_NEED_ENGINE", "PYTHONHOME", "VIRTUAL_ENV", "STRATA_NO_ACQUIRE"):          # (the conversion tools are run() steps, which the switch would refuse; the move itself refuses every download and pip entry of setup.py: qwen4_move_no_network)
         env.pop(k, None)
     env["PYTHONPATH"] = str(root)
     emit = on_event or (lambda _e: None)

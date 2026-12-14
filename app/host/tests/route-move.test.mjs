@@ -11,6 +11,7 @@ import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir as osTmpdir } from 'node:os';
+import { build } from 'esbuild';
 import { createNativeControl } from '../server/native-control.mjs';
 import { MOVE_TIMEOUT_MS, createControl } from '../server/control-runtime.mjs';
 
@@ -112,6 +113,33 @@ test('the installed row carries Control\'s move: needs it, how long it takes, an
     await g.native.refresh(true);
     assert.equal(rowOf(g.native).move.ok, false);
     assert.match(rowOf(g.native).move.note, /free some space, then press Load again/);
+  } finally { await g.native.close(); g.cleanup(); }
+});
+
+const bundle = async entry => {
+  const out = await build({ stdin: { contents: `export * from '${entry}';`, resolveDir: root0, loader: 'ts' }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' }, logLevel: 'silent' });
+  return import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`);
+};
+
+test('a strata-q4-lite config that names its picture file (--vision <Vision.strata>) has a picture setting: its row says images yes, so the page decides install only because of the move, with the move\'s own job', async () => {
+  const { loadsAsIs, movesOnly } = await bundle('./src/lib/load-decision');
+  const f = fixture();
+  try {
+    await f.native.refresh(true);
+    const row = rowOf(f.native);
+    assert.equal(row.images, 'yes');
+    assert.equal(row.visionPrepared, true);
+    const choices = { context: row.context, vision: 'yes', kv: row.kv ?? 'int8', lowRam: row.lowRamMode ?? 'auto', lingMtp: 'auto', q4Loop: 'off', imagesOffered: true, picturesByLoad: true, isLingSelected: false, isQ4Selected: true, q4Own: true };
+    assert.equal(loadsAsIs(row, choices), false, 'the first Load: install');
+    assert.equal(movesOnly(row, choices), true, 'because of the move alone: the move job, not the whole setup');
+    assert.equal(loadsAsIs({ ...row, move: undefined }, choices), true, 'without the move it is a plain load (the picture file is the picture setting)');
+  } finally { await f.native.close(); f.cleanup(); }
+  const g = fixture({ move: null });
+  try {
+    await g.native.refresh(true);
+    const row = rowOf(g.native);
+    assert.equal(row.images, 'yes');
+    assert.equal(loadsAsIs(row, { context: row.context, vision: 'yes', kv: row.kv ?? 'int8', lowRam: row.lowRamMode ?? 'auto', lingMtp: 'auto', q4Loop: 'off', imagesOffered: true, picturesByLoad: true, isLingSelected: false, isQ4Selected: true, q4Own: true }), true, 'a q4-lite model with pictures just loads');
   } finally { await g.native.close(); g.cleanup(); }
 });
 
