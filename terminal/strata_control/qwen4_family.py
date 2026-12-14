@@ -52,28 +52,120 @@ PROGRAM_BY_SOURCE_BACKEND = {("strata", "cuda"): STRATA_PROGRAM, ("strata", "hip
                              ("gguf", "cuda"): GGUF_PROGRAM, ("gguf", "hip"): GGUF_PROGRAM, ("gguf", "metal"): GGUF_PROGRAM, ("gguf", "sycl"): GGUF_PROGRAM}
 
 
-#: Opt-in switch to run Qwen4-35B-A3B `.strata` builds (Compact / Balanced / Ultra) on the main `strata` engine on CUDA / HIP / SYCL
-#: (converting the small dense half to a GGUF while reading Section 4 experts in place from the `.strata` file).  Unset = `strata-q4-lite`
-#: unless the installed engine manifest explicitly declares ENGINE_CAPABILITY_FLAGS["strata_on_main"] ("strata_on_main"); explicit 0/false/off/no
-#: always stays on `strata-q4-lite`.
+#: THE ROUTE of a Qwen4-35B-A3B `.strata` tier (Compact / Balanced / Ultra) on CUDA / HIP / SYCL: the main `strata` engine (converting the small dense half to a GGUF while reading Section 4 experts in
+#: place from the `.strata` file) or the standalone `strata-q4-lite`.  The DEFAULT (owner, 2026-12-10), when STRATA_QWEN4_ON_MAIN is not set: the main route when ALL of these hold
+#:   - the backend is CUDA or SYCL (MAIN_DEFAULT_BACKENDS; never AMD / HIP: the main route loses decode there, x0.65 - 0.79; a Mac is unchanged),
+#:   - the tier does not fit the card by the Control's own fit numbers (qwen4_fit.fits_card, judged with the size of the file that is installed: v2 or v3; Ultra included),
+#:   - the installed engine declares ENGINE_CAPABILITY_FLAGS["strata_on_main"];
+#: otherwise `strata-q4-lite` (a tier that fits, every AMD card, a card or an engine that cannot be judged).  STRATA_QWEN4_ON_MAIN=1 / true / on / yes forces the main route on every backend of MAIN_BACKENDS and 0 / false /
+#: off / no forces `strata-q4-lite`, whatever the card.
 QWEN4_ON_MAIN_ENV = "STRATA_QWEN4_ON_MAIN"
 MAIN_BACKENDS = ("cuda", "hip", "sycl")
+MAIN_DEFAULT_BACKENDS = ("cuda", "sycl")
+#: An installed .strata v2 Compact or Balanced keeps its route (strata-q4-lite) by default: what a v2 install ran on before is what it runs on, until the person updates it to v3 (the update then judges the v3 file: it spills a 12 GB card, so it
+#: goes to the main route).  Measured 2026-12-10 on the owner PC (RTX 5070 12 GB, Windows, the app's own 9.8K-token prompt, one run each): v2 Compact answers at 77.3 and 74.3 tok/s on strata-q4-lite and at 45.8 and 27.7 tok/s on the main route,
+#: because q4-lite streams the 15 % of v2 that does not fit well, while the Control's fit numbers call v2 Compact "not fitting" on every card under 16 GB.  True = judge a v2 file like any other (the rule of the brief, literally).
+MAIN_ROUTE_FOR_LEGACY = False
 
 
-def qwen4_on_main_enabled(env: dict | None = None, components=None) -> bool:
-    """Is the Qwen4 `.strata`-on-main-`strata` route active?
-    True when STRATA_QWEN4_ON_MAIN is truthy (1/true/on/yes), OR when the installed q4_lite engine declares
-    ENGINE_CAPABILITY_FLAGS["strata_on_main"] ("strata_on_main") and STRATA_QWEN4_ON_MAIN is not explicitly falsy (0/false/off/no).
-    With released 0.2.29 / 0.1.78 manifests (which do not declare "strata_on_main") and STRATA_QWEN4_ON_MAIN unset, returns False."""
+def qwen4_on_main_forced(env: dict | None = None) -> bool | None:
+    """What the switch STRATA_QWEN4_ON_MAIN says: True (1/true/on/yes), False (0/false/off/no), None (unset or empty: the rule decides)."""
     src = os.environ if env is None else env
     raw = src.get(QWEN4_ON_MAIN_ENV)
     if raw is not None and str(raw).strip() != "":
         return str(raw).strip().lower() not in ("0", "false", "off", "no")
-    return engine_declares(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components)
+    return None
 
 
-def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> bool:
-    """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?
+_ARC_VRAM: dict = {}
+
+
+def arc_vram_gib() -> float | None:
+    """The video memory (GiB) of the Intel Arc card Qwen4 runs on, for the route rule: the largest usable discrete Arc card of this PC (intel_app.arc_cards: Linux from the kernel's device list, Windows from the display
+    adapters); asked once per 30 s; None when none is found or the probe fails."""
+    import time
+    now = time.monotonic()
+    hit = _ARC_VRAM.get("v")
+    if hit is not None and now - hit[0] < 30.0:
+        return hit[1]
+    value = None
+    try:
+        from strata_control import intel_app
+        sizes = [float(c.get("vram_gb") or 0.0) for c in intel_app.arc_cards() if c.get("usable", True)]
+        value = max(sizes) if sizes and max(sizes) > 0 else None
+    except Exception:                                        # noqa: BLE001 - not judged
+        value = None
+    _ARC_VRAM["v"] = (now, value)
+    return value
+
+
+def route_vram_gib(backend=None, device=None) -> float | None:
+    """The video memory (GiB) of the card a start uses, for the route rule: NVIDIA by nvidia-smi (card_vram_gib), Intel Arc by its own card list (arc_vram_gib; the install passes the card it chose, every caller that does
+    not - the update, Load, the app's and the TUI's previews - reads it here); None for any other backend or when it cannot be read."""
+    be = str(backend or "cuda").strip().lower()
+    if be == "sycl":
+        return arc_vram_gib()
+    if be != "cuda":
+        return None
+    return card_vram_gib(device)
+
+
+def route_ram_gib() -> float | None:
+    """The physical RAM (GiB) of this PC for the route rule (psutil); None when it cannot be read (the RAM is then not judged)."""
+    try:
+        import psutil
+        return float(psutil.virtual_memory().total) / (1 << 30)
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+#: Does the main `strata` route read pictures on this backend?  NVIDIA and AMD: yes (strata-vision runs beside it).  Intel Arc: NO - the SYCL package holds `strata` and `strata-q4-lite` only, and strata-q4-lite reads
+#: pictures itself, so on Intel a tier with Read pictures on stays on strata-q4-lite (main_route_default) and vision_ready says no for the main route (a forced STRATA_QWEN4_ON_MAIN=1 starts without pictures, with its note).
+MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": False}
+
+
+def config_pictures(cfg, args=None) -> bool:
+    """Does this saved run config read pictures (`--vision` in its arguments or a "vision" section)?  What the route rule asks on Intel Arc."""
+    if not isinstance(cfg, dict):
+        return DEFAULT_VISION
+    arg_list = [str(a) for a in (args if args is not None else (cfg.get("args") or []))]
+    return "--vision" in arg_list or bool(cfg.get("vision"))
+
+
+def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, env: dict | None = None, components=None, pictures: bool | None = None) -> bool:
+    """The default route rule (see QWEN4_ON_MAIN_ENV above), WITHOUT the switch: True when the backend is CUDA or SYCL, the installed engine declares `strata_on_main`, the tier does not fit `vram_gib`
+    (None: read from the card where that is possible) with the file at hand (`model_bytes`: v2 or v3 size; None: the current pin), and this PC's RAM (`ram_gib`, None: read) covers the main route's own need
+    (qwen4_fit.main_ram_need_gib: the spilled experts stay in RAM and the engine holds its own working memory too; short of that the standalone `strata-q4-lite`, which needs less, stays).
+    A card that cannot be read is not judged: False."""
+    if build not in BUILDS:
+        return False
+    be = str(backend or "cuda").strip().lower()
+    if be not in MAIN_DEFAULT_BACKENDS or not engine_declares_for(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components, be):
+        return False
+    if not MAIN_ROUTE_PICTURES.get(be, True) and (DEFAULT_VISION if pictures is None else bool(pictures)):
+        return False                                          # Intel Arc: the main route has no picture reader, so a tier that reads pictures (the default: `pictures` None) stays on strata-q4-lite
+    if not MAIN_ROUTE_FOR_LEGACY and model_bytes and generation_of(MODEL_FILES[build], model_bytes) == TIER_V2_NAME:
+        return False                                          # an installed v2 file stays on strata-q4-lite until it is updated (MAIN_ROUTE_FOR_LEGACY)
+    vram = vram_gib if vram_gib is not None else route_vram_gib(be)
+    if qwen4_fit.fits_card(build, vram, ctx, model_bytes=model_bytes) is not False:
+        return False
+    ram = ram_gib if ram_gib is not None else route_ram_gib()
+    return ram is None or float(ram) >= qwen4_fit.main_ram_need_gib(build, vram, ctx, model_bytes=model_bytes)
+
+
+def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=None, backend=None, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
+    """Is the Qwen4 `.strata`-on-main-`strata` route active?  STRATA_QWEN4_ON_MAIN says it when it is set (1/true/on/yes: yes, 0/false/off/no: no).  Unset: the rule main_route_default decides, for the
+    build and backend named (without them there is nothing to judge: False, `strata-q4-lite`).  A manifest that does not declare "strata_on_main" (the released 0.1.78 engine) never gets the main route
+    by default."""
+    forced = qwen4_on_main_forced(env)
+    if forced is not None:
+        return forced
+    return main_route_default(build, backend, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, env=env, components=components, pictures=pictures)
+
+
+def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
+    """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?  By the switch, else by the default rule (qwen4_on_main_enabled).
+    `vram_gib`, `ctx` and `model_bytes` (the installed file's size) are what the rule judges the fit with; a caller that does not know them gets the card read where possible and the current pin.
     Per plan §8 Q1, multi-request runs (`parallel > 1`) stay on `strata-q4-lite` until continuous batching is enabled on the main Qwen4 route."""
     if build not in BUILDS:
         return False
@@ -86,12 +178,13 @@ def uses_main_converter(build=None, backend=None, *, env: dict | None = None, co
         par = 1
     if par > 1:
         return False
-    return qwen4_on_main_enabled(env=env, components=components)
+    return qwen4_on_main_enabled(env=env, components=components, build=build, backend=be, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, pictures=pictures)
 
 
-def program_for(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1) -> str:
-    """The program of the component this build runs on for this backend (no backend means cuda; an unknown build is the GGUF build's `strata`)."""
-    if uses_main_converter(build, backend, env=env, components=components, parallel=parallel):
+def program_for(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> str:
+    """The program of the component this build runs on for this backend (no backend means cuda; an unknown build is the GGUF build's `strata`).  The route rule's inputs (vram_gib, ctx, model_bytes, ram_gib) are
+    uses_main_converter's."""
+    if uses_main_converter(build, backend, env=env, components=components, parallel=parallel, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, pictures=pictures):
         return GGUF_PROGRAM
     src = "strata" if build in BUILDS else "gguf"
     return PROGRAM_BY_SOURCE_BACKEND.get((src, str(backend or "cuda").lower()), GGUF_PROGRAM)
@@ -114,6 +207,8 @@ def package_has_program(program: str, backend=None, components=None) -> bool:
     if program != GGUF_PROGRAM and engine_has_program(components, program) is True:       # an installed engine that holds it: offered whatever the table says (a SYCL strata-q4-lite shows its tiers by itself)
         if str(backend or "").lower() != "sycl" or (sycl_tiers_platform() and engine_declares(ENGINE_CAPABILITY_FLAGS["sycl_tiers"], components)):
             return True
+    if program != GGUF_PROGRAM and str(backend or "").lower() == "sycl" and sycl_tiers_platform() and installed_engine_version(components) is None and ENGINE_CAPABILITY_FLAGS["sycl_tiers"] in planned_features(components, "sycl"):
+        return True                                           # a PC with no Qwen4 engine yet: the SYCL package the feed offers it declares strata_tiers, so the tiers are listed and choosing one installs that engine
     return program in PACKAGE_PROGRAMS.get(str(backend or "cuda").lower(), (GGUF_PROGRAM,))        # an old engine without it keeps the tiers listed: the Models page says "needs a newer engine" and updates
 
 
@@ -139,7 +234,9 @@ def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
 def gsq_hidden(build, backend=None, components=None) -> str | None:
     """Why a GSQ-RCO build (ISTA-DASLab's GGUFs, GSQ_BUILDS) is not offered here, one plain sentence, or None when it is (and for every other build: never hidden by this).  The engine holds the types of these files on
     NVIDIA, AMD and Intel Arc only (GGUF_QUANTS[...]["backends"]; GSQ-RCO-Q2_K_XL: Intel Arc only); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
-    is not judged (the install fetches the current one)."""
+    is not judged (the install fetches the current one).  UD-Q4_K_M is not a GSQ-RCO build but is hidden here too from an app whose tables do not name it (APP_FEATURE_MIN["ud_q4_k_m"])."""
+    if build == "UD-Q4_K_M" and app_too_old("ud_q4_k_m"):
+        return f"UD-Q4_K_M needs Strata app {APP_FEATURE_MIN['ud_q4_k_m']} or newer"
     if build not in GSQ_BUILDS:
         return None
     be = str(backend or "cuda").lower()
@@ -147,6 +244,10 @@ def gsq_hidden(build, backend=None, components=None) -> str | None:
         return f"{GGUF_QUANTS[build]['title']} is not offered on {_BACKEND_WORDS.get(be, be)}: its engine has no kernels for these files' expert types yet"
     if app_too_old("gsq_rco"):                               # the 0.2.28 app: Terminal only (APP_FEATURE_MIN)
         return f"GSQ-RCO builds need Strata app {APP_FEATURE_MIN['gsq_rco']} or newer"
+    if build in ABL_BUILDS and app_too_old("gsq_abl"):                          # SC117's abliterated builds (#9579): in the app's tables from 0.2.31, the Terminal has them with Control
+        return f"{GGUF_QUANTS[build]['title']} needs Strata app {APP_FEATURE_MIN['gsq_abl']} or newer"
+    if build in UKIS_BUILDS and app_too_old("gsq_ukis"):                        # UkisAI's Swift builds (#9455): in the app's tables from 0.2.31, the Terminal has them with Control
+        return f"{GGUF_QUANTS[build]['title']} needs Strata app {APP_FEATURE_MIN['gsq_ukis']} or newer"
     if build == "GSQ-RCO-Q2_K_XL" and app_too_old("gsq_rco_q2kxl"):          # the 0.2.29 app does not know this build (its tables name three GSQ-RCO builds): Terminal only until app 0.2.30
         return f"GSQ-RCO-Q2_K_XL needs Strata app {APP_FEATURE_MIN['gsq_rco_q2kxl']} or newer"
     try:
@@ -346,13 +447,76 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main"}
 
 
+#: WHAT THE ENGINE OF THIS CONTROL DECLARES, for a decision taken BEFORE that engine is on the disk (a fresh install: the Pictures screen, the model list, the route preview; the install itself installs the engine first and then
+#: reads the real manifest).  package_engine.py writes `strata_on_main` into every q4_lite package of this generation (cuda / hip / sycl); `strata_tiers` is the SYCL port's own word (only a port that serves) and is NEVER assumed.
+#: Used only while no q4_lite engine is installed; an installed engine always speaks for itself.
+PLANNED_ENGINE_FEATURES = ("strata_on_main",)
+#: ... per backend, what THIS release's packages declare (package_engine.py writes strata_on_main into every q4_lite package of cuda / hip / sycl; the 0.1.79 SYCL port, the only SYCL package that serves the tiers, declares
+#: strata_tiers too).  Used when no feed is kept; strata_tiers is judged with the port's own card rule (feed.engine_fit_reasons: Windows B70 / B65 = bmg-g31 only) so an older Arc card still lists none.
+PLANNED_FEATURES_BY_BACKEND = {"cuda": ("strata_on_main",), "hip": ("strata_on_main",), "sycl": ("strata_on_main", "strata_tiers")}
+#: the first q4_lite engine version that declares strata_on_main (the Control that has the route default ships engines of this generation); an older feed entry that carries no `features` is judged by it
+PLANNED_MAIN_ENGINE_MIN = "0.1.79"
+
+
+def _port_fits_this_pc() -> bool:
+    """Would the 0.1.79 SYCL port (built for bmg-g31) be offered to this PC by the feed's own rule?  False when the card is known not to fit; True when it fits or cannot be told apart (no card list)."""
+    try:
+        from strata_control import feed as feedmod, updater
+        hw = updater.detect_hardware()
+        if hw.get("backend") != "sycl":
+            return True
+        pkg = feedmod.EnginePackage(version="0.1.79", platform=str(hw.get("platform") or ""), backend="sycl", variant="port", archs=("bmg-g31",), min_driver={}, min_runtime=None, build_id="generation",
+                                    url="", format="tar.gz", size=1, sha256="0" * 64, manifest_sha256="0" * 64, installed_bytes=1, shape="q4_lite")
+        return not feedmod.engine_fit_reasons(pkg, hw)
+    except Exception:                                        # noqa: BLE001 - not judged: fits
+        return True
+
+
+def planned_features(components=None, backend=None) -> set:
+    """The capability words of the q4_lite engine this PC is about to install: the `features` of the entry the last verified feed (kept locally) offers for this PC; an entry that carries none (an older feed): the SYCL
+    `port` variant is the serving port (strata_tiers + strata_on_main), another entry of PLANNED_MAIN_ENGINE_MIN or newer declares strata_on_main; an older entry declares nothing.  No kept feed: PLANNED_ENGINE_FEATURES (the
+    engine of this Control's generation).  A kept feed with no engine for this PC: nothing (so an Intel card the feed has no tier package for lists none).  Never raises."""
+    try:
+        from strata_control import shape_engine
+        pkg = shape_engine.planned_package(SHAPE, components)
+        if pkg is None:
+            from strata_control import feed_models
+            if feed_models.cached_feed(components) is not None:
+                return set()
+            words = set(PLANNED_FEATURES_BY_BACKEND.get(str(backend or "").lower(), PLANNED_ENGINE_FEATURES))
+            if "strata_tiers" in words and not _port_fits_this_pc():
+                words.discard("strata_tiers")
+            return words
+        if pkg.features is not None:
+            return set(pkg.features)
+        if pkg.backend == "sycl" and str(pkg.variant or "").lower() == "port":
+            return {"strata_tiers", "strata_on_main"}
+        from strata_control import engine_component as ec
+        return {"strata_on_main"} if ec._version_key(str(pkg.version)) >= ec._version_key(PLANNED_MAIN_ENGINE_MIN) else set()
+    except Exception:                                        # noqa: BLE001
+        return set(PLANNED_FEATURES_BY_BACKEND.get(str(backend or "").lower(), PLANNED_ENGINE_FEATURES))
+
+
+def engine_declares_for(flag: str, components=None, backend=None) -> bool:
+    """engine_declares for a decision about ONE backend: the installed engine's manifest when there is one, else what the engine this PC is about to install declares on that backend (planned_features)."""
+    try:
+        from strata_control import shape_engine
+        if shape_engine.installed(SHAPE, components):
+            return engine_declares(flag, components)
+        return flag in planned_features(components, backend)
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
 def engine_declares(flag: str, components=None) -> bool:
-    """Does the newest installed q4_lite engine declare the capability word `flag` in its engine-component.json ("features": a list of words or a {word: 1} object)?  False when no engine is installed or the manifest has none.  Never raises."""
+    """Does the newest installed q4_lite engine declare the capability word `flag` in its engine-component.json ("features": a list of words or a {word: 1} object)?  With NO q4_lite engine installed yet: what the engine this
+    Control installs declares (PLANNED_ENGINE_FEATURES), so a fresh install judges pictures, the draft layer and the route like the installed one will; the install flow reads the real manifest as soon as the engine is
+    in (setup.install_qwen4 installs it first).  False when the manifest has none.  Never raises."""
     try:
         from strata_control import shape_engine
         have = shape_engine.installed(SHAPE, components)
         if not have:
-            return False
+            return flag in planned_features(components)
         features = (getattr(have[-1], "raw", None) or {}).get("features")
         if isinstance(features, dict):
             return str(features.get(flag)) not in ("", "0", "None", "False", "false")
@@ -364,7 +528,7 @@ def engine_declares(flag: str, components=None) -> bool:
 #: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
 #: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
 #: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
-APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30", "ud_q4_k_m": "0.2.31", "gsq_abl": "0.2.31", "gsq_ukis": "0.2.31"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does.  ud_q4_k_m: the same for UD-Q4_K_M, from 0.2.31 (the 0.2.30 app was built without it)
 
 
 def app_too_old(feature: str, environ=None) -> str | None:
@@ -902,7 +1066,7 @@ def vision_ready(build, backend=None, *, env: dict | None = None, components=Non
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["vision"])
     if uses_main_converter(build, backend, env=env, components=components):
-        return True
+        return bool(MAIN_ROUTE_PICTURES.get(str(backend or "cuda").strip().lower(), True))          # Intel Arc: the main route has no picture reader (the package holds no strata-vision)
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["vision"])
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
@@ -925,8 +1089,8 @@ HF_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
 
 #: file name -> (bytes, sha256)
 FILES = {
-    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
-    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
+    "Qwen4-35B-A3B-Compact.strata": (15_262_613_504, "8719b8a8062958b26345759020c6f72317ef1a1acd83df2387ca032cf226cbf7"),      # .strata v3 (QAT, 2026-12-10); the v2 file is FILES_V2
+    "Qwen4-35B-A3B-Balanced.strata": (24_869_666_816, "ee776ee9d5603d0c61d8242e536235c908ba99a582a9f1a7527a0044216a8044"),     # .strata v3 (QAT, 2026-12-10); the v2 file is FILES_V2
     "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
     "Qwen4-35B-A3B-MTP.strata": (375_226_368, "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"),      # 2026-12-07: made from Qwen's new draft layer (revision e45bb952), PTQ only (lane MTP-1207); the earlier one: FILES_EARLIER
     "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
@@ -938,7 +1102,70 @@ FILES = {
 #: strata_control/drafter_source.sidecar_state); the new file is checked by FILES' value before it takes the old one's place.
 FILES_EARLIER = {"Qwen4-35B-A3B-MTP.strata": ("a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2",)}       # the co-trained sidecar of 2026-12-04 (Qwen's earlier draft layer)
 #: where a file is on the default source when that is NOT its local name.  The new sidecar is a new file in the repo (the old one stays for the Controls that pin it): same local name, same size.
-REMOTE_NAMES = {"Qwen4-35B-A3B-MTP.strata": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"}
+REMOTE_NAMES = {"Qwen4-35B-A3B-MTP.strata": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata",
+                "Qwen4-35B-A3B-Compact.strata": "Qwen4-35B-A3B-Compact-v3.strata", "Qwen4-35B-A3B-Balanced.strata": "Qwen4-35B-A3B-Balanced-v3.strata"}      # .strata v3: new names on the repo, the v2 files stay for the Controls that pin them
+#: THE EARLIER FILES (.strata v2 of Compact and Balanced): valid, runnable installs next to the v3 pins.  Same local name as v3; told apart by size (and by the finish mark's SHA-256).  An installed v2 file is
+#: never fetched again on its own and never called broken; it is offered the v3 update (tier_update), and only that update replaces it.  NOT FILES_EARLIER (a file of the same size that is fetched again by itself).
+FILES_V2 = {
+    "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
+    "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
+}
+TIER_V2_NAME = "v2"
+TIER_V3_NAME = "v3"
+UPDATE_DISK_MARGIN_BYTES = 3_000_000_000          # free disk kept beyond the new file while it downloads beside the old one
+UPDATE_TEMP_SUFFIX = ".v3-update"                 # <model file>.v3-update.part / .v3-update: the download of the new file, next to the old one
+UPDATE_OLD_SUFFIX = ".v2-old"                     # the old file while the new one is moved in (put back when the move fails)
+
+
+def accepted_pins(name: str) -> list[tuple[int, str, str]]:
+    """Every (size, sha256, "v3"|"v2") a file of this local name is accepted at: the current pin first, then the earlier one (FILES_V2).  Empty for a name that is not a pinned file."""
+    out = []
+    if name in FILES:
+        out.append((FILES[name][0], FILES[name][1], TIER_V3_NAME if name in FILES_V2 else "current"))
+    if name in FILES_V2:
+        out.append((FILES_V2[name][0], FILES_V2[name][1], TIER_V2_NAME))
+    return out
+
+
+def size_matches(name: str, size) -> bool:
+    """Is `size` the size of an accepted file of this name (the current pin or the earlier v2 one)?"""
+    try:
+        return any(int(size) == p[0] for p in accepted_pins(name))
+    except (TypeError, ValueError):
+        return False
+
+
+def generation_of(name: str, size) -> str | None:
+    """"v3" (the current file of a tier that has an earlier one), "current" (any other pinned file), "v2" (the earlier file), None (not an accepted size)."""
+    try:
+        for s, _sha, gen in accepted_pins(name):
+            if int(size) == s:
+                return gen
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def pin_for_file(name: str, path) -> tuple[int, str] | None:
+    """The (size, sha256) an installed file is checked against: the pin whose size the file has (v3 or v2); the current pin when it has neither size (a partial or wrong file is judged against the new one)."""
+    try:
+        have = Path(path).stat().st_size
+    except OSError:
+        have = None
+    for s, sha, _gen in accepted_pins(name):
+        if have == s:
+            return s, sha
+    got = FILES.get(name)
+    return (got[0], got[1]) if got else None
+
+
+def v2_mark_state(text) -> str:
+    """What a finish mark (the text of <file>.done) says about a v2 file: "v2" (it holds the v2 SHA-256 of either tier), "none" (no mark or no SHA-256 in it: a hand-copied or older file, taken by its size),
+    "other" (it holds a SHA-256 that is none of the v2 files: not Strata's v2 file, left alone)."""
+    t = str(text or "")
+    if "sha256 " not in t:
+        return "none"
+    return "v2" if any(f"sha256 {sha}" in t for _s, sha in FILES_V2.values()) else "other"
 BUILD_ABOUT = {
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
@@ -946,10 +1173,17 @@ BUILD_ABOUT = {
     "UD-Q5_K_XL": "Unsloth's UD-Q5_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported); prepared for the engine at install",
+    "UD-Q4_K_M": "Unsloth's UD-Q4_K_M GGUF of the model (community-supported): a little smaller than UD-Q4_K_XL; prepared for the engine at install",
     "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-Q2_K_XL": "ISTA-DASLab's GSQ-RCO Q2_K_XL GGUF of the model, 3.00 bits per weight (community-supported): compact K-quant mix for 12 to 16 GB cards; has its own Dec-7 draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, 3.50 bits per weight (community-supported): the largest of ISTA's builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ3_XXS-abliterated": "SC117's abliterated (uncensored) GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-made): ISTA's IQ3_XXS with fewer refusals; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ2_S-abliterated": "SC117's abliterated (uncensored) GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-made): ISTA's IQ2_S with fewer refusals, for 12 to 16 GB cards; has its own draft layer; prepared for the engine at install",
+    "UkisAI-GSQ-RCO-IQ2_S": "UkisAI's Swift fine-tune as a GSQ-RCO IQ2_S GGUF, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards; has its own draft layer; prepared for the engine at install",
+    "UkisAI-GSQ-RCO-Q2_K_XL": "UkisAI's Swift fine-tune as a GSQ-RCO Q2_K_XL GGUF, 3.00 bits per weight (community-supported): compact K-quant mix for 12 to 16 GB cards; has its own draft layer; prepared for the engine at install",
+    "UkisAI-GSQ-RCO-IQ3_XXS": "UkisAI's Swift fine-tune as a GSQ-RCO IQ3_XXS GGUF, 3.25 bits per weight (community-supported): the best quality of the small builds; has its own draft layer; prepared for the engine at install",
+    "UkisAI-GSQ-RCO-IQ3_S": "UkisAI's Swift fine-tune as a GSQ-RCO IQ3_S GGUF, 3.50 bits per weight (community-supported): the largest, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -960,33 +1194,47 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's six quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs: GSQ_BUILDS; the first is the default pick
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S",
+               "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
+               "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")      # Unsloth's seven quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs, then SC117's two abliterated ones (ABL_BUILDS) and UkisAI's four Swift builds (UKIS_BUILDS): GSQ_BUILDS; the first is the default pick
 #: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
 #: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
-GSQ_BUILDS = GGUF_BUILDS[6:]                                  # the four GSQ-RCO builds, appended after the six
+GSQ_BUILDS = GGUF_BUILDS[7:]                                  # the GSQ-RCO builds (ISTA's four, SC117's two abliterated, UkisAI's four Swift), appended after the seven
+#: SC117's abliterated GSQ-RCO GGUFs (SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF, Apache-2.0): ISTA's IQ3_XXS / IQ2_S shard 1 with 78 middle-layer writers (L8-L33) changed to lower refusals and every other
+#: tensor, the Dec-7 draft layer blk.40 included, byte-identical to ISTA's (same size, same layout: the trunk view, the in-file drafter and the PLE table are ISTA's).  Opt-in only: never recommended by the fit rule.
+ABL_BUILDS = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")
+#: UkisAI's Swift fine-tune as GSQ-RCO GGUFs (ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF, Apache-2.0), on ISTA's allocation: the same 911 tensors, types and offsets as ISTA's IQ3_XXS and IQ2_S (checked on the headers).
+#: The build ids are "UkisAI-GSQ-RCO-<quant>", not "Swift-GSQ-RCO-<quant>": "swift-" is the tag of the Qwen3.8-Flash-Next Swift 1.5 family (setup.py FAMILIES["swift"], custom_models.FAMILY_TAGS, the app's short names),
+#: so no build id, model id or config name of this family can ever start with a Flash-Next family tag.  The files stay named Swift-Qwen4-35B-A3B-GSQ-RCO-* as UkisAI published them.
+UKIS_BUILDS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
-GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); setup.py builds the file addresses from the repo, this revision and the path
-#: THE per-quant table (all three at the SAME revision, pinned by Q4-GGUF 2026-12-04).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
+GGUF_REVISION = "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c"   # 2026-12-07 Unsloth MTP update (blk.40.* updated; blk.0..39, PLE shard 2, mmproj byte-identical to 85a51187); setup.py builds the file addresses from the repo, this revision and the path
+#: THE per-quant table (all six Unsloth rows at GGUF_REVISION 252c8a4e; earlier 2026-12-04 85a51187 shard 1 hashes are accepted in GGUF_FILES_EARLIER without re-downloading).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
 #: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
     "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
-                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")},
     "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
-                  "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c")},
+                  "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832")},
     "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "the smallest, for 12 to 16 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 16.0, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
-                   "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb")},
+                   "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30")},
     # 0.2.27 (Q4-UD): the Q5 / Q6 / Q8 quants.  trunk_view and pack are the sizes the install wrote (5090 box, 2026-12-04); extra_gb = trunk view + pack + about 2 GB for the drafter runtime.  top1 / kl (None = not run yet), vram_min_gib: see the notes.  An MoE: the trunk that does not fit
     # the card streams from RAM / SSD, so vram_min_gib is only the "everything on the card" floor (a hint, never a block).  `ple` names the PLE table shard of the quant (GGUF_PLE_SHARDS: it is NOT the same file in every quant).
     "UD-Q5_K_XL": {"title": "UD-Q5_K_XL (Unsloth GGUF)", "hint": "higher quality", "top1": 0.9792, "kl": 0.0128, "vram_min_gib": 31.0, "extra_gb": 30.0, "trunk_view": 27_130_969_216, "pack": 819_744_320, "ple": "Q5_1",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3")},
     "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 48.0, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33")},
     "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 60.0, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
-                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7")},
+                   "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8")},
+    # UD-Q4_K_M (#7902): the same revision (252c8a4e; its 85a51187 shard 1 is in GGUF_FILES_EARLIER); shard 2 is the IQ4_NL table of the Q2-Q4 quants (the same LFS oid as UD-Q4_K_XL's).  Experts: gate/up Q4_K 24, Q5_K 9, IQ4_XS 8 layers, down Q5_K 33, Q6_K 8
+    # (tools/qwen4_intake.py: shape q4_lite, cuda / hip / sycl / metal ok).  trunk_view and pack are the sizes the install wrote (RTX 4070 12 GB, Control 0.1.78, 2026-12-08); extra_gb = trunk view + pack + about 2 GB for the drafter
+    # runtime; vram_min_gib scales UD-Q4_K_XL's by the trunk size (not measured: the card is 12 GB); top1 / kl not run.
+    "UD-Q4_K_M": {"title": "UD-Q4_K_M (Unsloth GGUF)", "hint": "a little smaller than UD-Q4_K_XL", "top1": None, "kl": None, "vram_min_gib": 21.0, "extra_gb": 26.0, "trunk_view": 23_070_448_768, "pack": 819_997_076,
+                  "shard1": ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_664_328_800, "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433")},
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
     #   repo / revision / remote  where shard 1 is (ISTA's repo, the file in its root); shard 2, the picture reader stay Unsloth's (same bytes: the Q8_0 table, mmproj-BF16)
     #   mtp_in_file               the draft layer is blk.40 of shard 1 (tools/qwen4_mtp_rt.py --experts native), no download; mtp_bytes is its runtime on the card (576 MiB)
@@ -1029,6 +1277,49 @@ GGUF_QUANTS = {
                       "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
                       "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
                       "mtp_patch": {"offset": 16_127_157_536, "old_sha256": "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"}},
+    # SC117's abliterated builds (ABL_BUILDS): the same sizes, types and layout as ISTA's IQ3_XXS / IQ2_S rows above (checked: shard 1 is the same number of bytes, blk.40 the same Dec-7 draft layer), so their
+    # trunk_view / pack / mtp numbers are those rows'.  Pinned at SC117's revision a2172b7e (2026-12-07, after the draft-layer sync); no "mtp_patch": no earlier file of these was ever offered.  Measured by a
+    # community tester (issue #9237, RTX 4080 SUPER, IQ3_XXS): refusals on 24 gray-area prompts 14 -> 1, a 45-task check 135/135 like ISTA's, the same speed.  Not measured by the maintainers.
+    "GSQ-RCO-IQ3_XXS-abliterated": {"title": "GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)", "hint": "uncensored: ISTA-DASLab's IQ3_XXS with fewer refusals, by SC117", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,
+                            "trunk_view": 15_051_128_128, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.25, "maker": "SC117",
+                            "repo": "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF", "revision": "a2172b7ef252d1e0a0b533fe8dfb5d57c03cbc6f", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                            "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "abliterated by SC117 from ISTA-DASLab's GSQ-RCO file (made with GSQ and RCO at IST Austria)",
+                            "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf", 15_537_914_144, "8c10000e08a4c97def0fdddf0aeda3bb9c801c832eb256d56aee03c0b5e4b4f3"),
+                            "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf"},
+    "GSQ-RCO-IQ2_S-abliterated": {"title": "GSQ-RCO-IQ2_S uncensored (SC117 GGUF)", "hint": "uncensored: ISTA-DASLab's IQ2_S with fewer refusals, by SC117", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
+                          "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75, "maker": "SC117",
+                          "repo": "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF", "revision": "a2172b7ef252d1e0a0b533fe8dfb5d57c03cbc6f", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                          "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "abliterated by SC117 from ISTA-DASLab's GSQ-RCO file (made with GSQ and RCO at IST Austria)",
+                          "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf", 13_386_391_840, "e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38"),
+                          "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf"},
+    # UkisAI's Swift fine-tune of Qwen4-35B-A3B (released 2026-12-11): the same per-tensor allocation and tensor
+    # types as the ISTA rows above, so the same kernels, the same drafter path and the same split; only shard 1
+    # differs (100 re-quantized attention tensors) and the repository names it "Swift-". No mtp_patch: the Swift
+    # files always carried their draft layer (blk.40), so there is no earlier published file to bring forward.
+    "UkisAI-GSQ-RCO-IQ2_S": {"title": "UkisAI-GSQ-RCO-IQ2_S (Swift, UkisAI GGUF)", "hint": "UkisAI's Swift fine-tune, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
+                            "trunk_view": 12_899_605_760, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75,
+                            "repo": "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "e7d39139c8de44ba535ae9b10c56bfa34870f160", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                            "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "fine-tuned by UkisAI on the GSQ-RCO allocation made at IST Austria",
+                            "shard1": ("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_776, "ede972df797c4b04be5bda5da2061659e2cd2254f02fdad20a13bde3e605c351"),
+                            "remote": "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"},
+    "UkisAI-GSQ-RCO-Q2_K_XL": {"title": "UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)", "hint": "UkisAI's Swift fine-tune, 3.00 bits per weight K-quant mix (community-supported): compact mix for 12 to 16 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 16.5,
+                            "trunk_view": 13_976_141_056, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.00,
+                            "repo": "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "e7d39139c8de44ba535ae9b10c56bfa34870f160", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                            "split_args": [], "backends": ("sycl",), "ple_extra": ("BF16",), "credit": "fine-tuned by UkisAI on the GSQ-RCO allocation made at IST Austria",
+                            "shard1": ("Swift-Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", 14_462_927_072, "37cf8b02c016857770d81d35972101ca27f08c6a6652ff1df576fdd6610c6ea4"),
+                            "remote": "Swift-Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf"},
+    "UkisAI-GSQ-RCO-IQ3_XXS": {"title": "UkisAI-GSQ-RCO-IQ3_XXS (Swift, UkisAI GGUF)", "hint": "UkisAI's Swift fine-tune, 3.25 bits per weight (community-supported): the best quality of the small builds, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,
+                            "trunk_view": 15_051_128_064, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.25,
+                            "repo": "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "e7d39139c8de44ba535ae9b10c56bfa34870f160", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                            "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "fine-tuned by UkisAI on the GSQ-RCO allocation made at IST Austria",
+                            "shard1": ("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_080, "f16bc2bd2fec98d1b9157920e7d02cd7aa7aa5f6d7fa950d97e5a02ca3ec1a8c"),
+                            "remote": "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"},
+    "UkisAI-GSQ-RCO-IQ3_S": {"title": "UkisAI-GSQ-RCO-IQ3_S (Swift, UkisAI GGUF)", "hint": "UkisAI's Swift fine-tune, 3.50 bits per weight (community-supported): the largest, for 24 GB cards or more, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
+                            "trunk_view": 16_127_163_648, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50,
+                            "repo": "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "e7d39139c8de44ba535ae9b10c56bfa34870f160", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                            "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "fine-tuned by UkisAI on the GSQ-RCO allocation made at IST Austria",
+                            "shard1": ("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_664, "b1e11fac9c155611f1815ef5e7c1e5fc375a7864184326e544e711fa6b310de3"),
+                            "remote": "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"},
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
@@ -1054,8 +1345,20 @@ def gguf_ple_kind(build=None) -> str:
 GGUF_FILES = {
     "shard1": GGUF_QUANTS[GGUF_BUILD]["shard1"],
     "shard2": ("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),     # the PLE / n-gram table (IQ4_NL), the same bytes in every quant
-    "mtp": ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_805_984, "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"),
+    "mtp": ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_805_984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"),
     "mmproj": ("mmproj-BF16.gguf", 902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
+}
+#: earlier published Unsloth GGUF hashes (2026-12-04, HF rev 85a51187 / mirror rev 0cf55b45) whose bytes changed under the SAME file name and size when Unsloth updated blk.40 on 2026-12-07 (rev 252c8a4e).
+#: For Unsloth builds, qwen4_split_gguf.py drops blk.40.* and the drafter comes from HF_REVISION, so blk.0..39 is byte-identical and an earlier shard 1 is accepted without re-downloading 17-40 GB.
+GGUF_FILES_EARLIER = {
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": ("c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",),
+    "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": ("513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",),
+    "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": ("5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",),
+    "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": ("763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",),
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": ("078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",),
+    "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": ("fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",),
+    "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": ("e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",),
+    "mtp-Qwen4-35B-A3B-Q8_0.gguf": ("397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89",),
 }
 #: where a file is in the repo (the local name is the last part: every file lands beside the others).  Shard 2 is fetched from the UD-Q4_K_XL folder for every quant (identical bytes, one local name).
 GGUF_REMOTE = {"shard1": GGUF_BUILD + "/" + GGUF_FILES["shard1"][0], "shard2": GGUF_BUILD + "/" + GGUF_FILES["shard2"][0], "mtp": "MTP/" + GGUF_FILES["mtp"][0], "mmproj": GGUF_FILES["mmproj"][0]}
@@ -1070,6 +1373,10 @@ GGUF_MTP_CHAIN = ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py")
 #: the GSQ-RCO builds' drafter (GGUF_QUANTS[...]["mtp_in_file"]): blk.40 of shard 1, packed as it is (Q4_K, 576 MiB on the card): tools/qwen4_mtp_rt.py --gguf <shard 1> --out <folder>/mtp-rt-blk40 --experts native, then the
 #: draft vocabulary (setup.refresh_draft_vocab).  Its own folder name: the BF16-route runtime of the Unsloth builds (mtp-rt) is another drafter and stays what it is.
 GGUF_MTP_RT_FILE = "mtp-rt-blk40"
+GGUF_MTP_RT_SIDECAR = "mtp-rt-sidecar"
+MTP_SIDECAR_ENV = "STRATA_QWEN4_MTP_SIDECAR"
+MTP_SIDECAR_CONFIG_KEY = "qwen4_mtp_sidecar"
+MTP_SIDECAR_KINDS = ("rt", "gguf", "safetensors", "strata")
 GGUF_MTP_FILE_TOOL = "tools/qwen4_mtp_rt.py"
 GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
 GGUF_MTP_PACKED = "mtp-q8_0.gguf"
@@ -1545,6 +1852,103 @@ def gguf_files(build=None) -> dict:
     return out
 
 
+def gguf_earlier_shas(build=None, role="shard1") -> tuple[str, ...]:
+    """Earlier published SHA-256 values accepted for one role of a Qwen4 GGUF build (Unsloth's 2026-12-04 shard 1 whose blk.0..39 trunk is byte-identical to 2026-12-07).  Empty for GSQ-RCO shard 1 (which upgrades blk.40 via mtp_patch) and for unchanged shared files."""
+    q = _quant(build)
+    if q in GSQ_BUILDS and role == "shard1":
+        return ()
+    entry = gguf_files(q).get(role)
+    if not entry:
+        return ()
+    return tuple(GGUF_FILES_EARLIER.get(entry[0].rsplit("/", 1)[-1], ()))
+
+
+def mtp_sidecar_choice(cli_path=None, *, env: dict | None = None, own_mtp=None) -> tuple[Path | None, str | None]:
+    """Resolve an explicit standalone MTP sidecar path and its source by precedence:
+    1) CLI `--mtp-sidecar PATH` ("cli"),
+    2) environment `STRATA_QWEN4_MTP_SIDECAR` ("env"),
+    3) `--gguf-file mtp=PATH` ("gguf-file").
+    Empty or whitespace-only values are ignored.  Returns (None, None) when no explicit sidecar was requested."""
+    for raw, source in (
+        (cli_path, "cli"),
+        ((os.environ if env is None else env).get(MTP_SIDECAR_ENV), "env"),
+        (own_mtp, "gguf-file"),
+    ):
+        text = str(raw).strip() if raw is not None else ""
+        if text:
+            return Path(os.path.expanduser(text)), source
+    return None, None
+
+
+def validate_mtp_sidecar(path: str | os.PathLike, *, gguf: bool = True, metal: bool = False) -> tuple[str | None, str | None]:
+    """Validate an explicit standalone Qwen4 MTP sidecar path and return (kind, error).
+    `kind` is one of MTP_SIDECAR_KINDS ("rt", "gguf", "safetensors", "strata") on success, or None with a plain error string."""
+    import struct
+    p = Path(os.path.expanduser(str(path)))
+    if not p.exists():
+        return None, f"MTP sidecar does not exist: {p}"
+    if p.is_dir():
+        if metal:
+            if (p.parent / METAL_MTP_GGUF).is_file():
+                return "rt", None
+            return None, f"MTP runtime folder {p} has no {METAL_MTP_GGUF} beside it (required on Mac Metal)"
+        if not gguf:
+            return None, f"a .strata build expects an MTP .strata sidecar file, not a directory ({p})"
+        if (p / "dense.bin").is_file():
+            return "rt", None
+        return None, f"MTP runtime folder {p} does not contain dense.bin"
+    if not p.is_file():
+        return None, f"MTP sidecar is neither a file nor a directory: {p}"
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        return None, f"cannot read MTP sidecar {p}: {e.strerror or e}"
+    if size <= 0:
+        return None, f"MTP sidecar file is empty: {p}"
+    suffix = p.suffix.lower()
+    if suffix == ".gguf":
+        if not gguf or metal:
+            return None, f"{p.name}: a standalone .gguf MTP sidecar is only supported for non-Metal GGUF builds"
+        try:
+            with open(p, "rb") as f:
+                magic = f.read(4)
+        except OSError as e:
+            return None, f"cannot read MTP sidecar {p}: {e.strerror or e}"
+        if magic != b"GGUF":
+            return None, f"{p.name} is not a valid GGUF file (missing GGUF magic header)"
+        return "gguf", None
+    if suffix == ".safetensors":
+        if not gguf or metal:
+            return None, f"{p.name}: a standalone .safetensors MTP sidecar is only supported for non-Metal GGUF builds"
+        if size < 8:
+            return None, f"{p.name} is not a valid safetensors file (too small)"
+        try:
+            with open(p, "rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                if hdr_len <= 0 or hdr_len > (64 << 20) or 8 + hdr_len > size:
+                    return None, f"{p.name} is not a valid safetensors file (invalid header length)"
+                hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None, f"{p.name} is not a valid safetensors file (unreadable JSON header)"
+        if not isinstance(hdr, dict) or not hdr:
+            return None, f"{p.name} is not a valid safetensors file (empty tensor header)"
+        return "safetensors", None
+    if suffix == ".strata":
+        if gguf and not metal:
+            return None, f"{p.name}: a GGUF build expects a .gguf/.safetensors MTP sidecar or a runtime folder containing dense.bin, not a .strata file"
+        return "strata", None
+    return None, f"unsupported MTP sidecar format {p.name!r} (expected a .gguf, .safetensors, .strata file, or a runtime folder holding dense.bin)"
+
+
+def mtp_sidecar_pack_args(path: str | os.PathLike, out_dir: str | os.PathLike, kind: str) -> list[str]:
+    """Arguments for tools/qwen4_mtp_rt.py when packing an explicit standalone MTP sidecar file."""
+    if kind == "gguf":
+        return ["--gguf", str(path), "--out", str(out_dir), "--experts", "native"]
+    if kind == "safetensors":
+        return ["--safetensors", str(path), "--out", str(out_dir), "--experts", "q8_0"]
+    raise ValueError(f"MTP sidecar kind {kind!r} does not need qwen4_mtp_rt.py packing")
+
+
 def gguf_remote(build=None) -> dict:
     """role -> the path of the file in the repo, for one quant (shard 2 is the same bytes in every folder of the same PLE type: one fetch)."""
     q = _quant(build)
@@ -1612,6 +2016,8 @@ def gguf_title(build=None) -> str:
 
 def gguf_about(build=None) -> str:
     q = _quant(build)
+    if q in ABL_BUILDS:
+        return f"SC117's abliterated (uncensored) {q[:-len('-abliterated')].replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-made (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes"
     if q in GSQ_BUILDS:
         return f"ISTA-DASLab's {q.replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-supported (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes"
     return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
@@ -1754,6 +2160,55 @@ def size_of(name: str) -> int | None:
     return got[0] if got else None
 
 
+def size_in(folder, name: str) -> int | None:
+    """The size a file of this name is expected at in : the earlier v2 size when that is the file there (a valid install), else the current pin."""
+    try:
+        have = (Path(folder) / name).stat().st_size
+    except OSError:
+        have = None
+    return have if (have is not None and generation_of(name, have) == TIER_V2_NAME) else size_of(name)
+
+
+def tier_update(folder, build: str | None) -> dict | None:
+    """Is an earlier (.strata v2) Compact or Balanced installed in `folder` and the v3 file available for it?  The answer for the "update available: v3" mark of the app and the Terminal:
+    {"build", "name", "path", "from": "v2", "to": "v3", "old_bytes", "new_bytes", "sha256": the v3 pin's}, or None (no such file, already v3, another size, a mark that names another file, a partial file).
+    The v2 file is a valid install: nothing here changes it, and no other part of Strata fetches v3 on its own.  Cheap: one stat and the small finish mark."""
+    if build not in BUILDS:
+        return None
+    name = MODEL_FILES[build]
+    if name not in FILES_V2:
+        return None
+    p = Path(folder) / name
+    try:
+        if not p.is_file() or p.stat().st_size != FILES_V2[name][0] or p.with_name(p.name + ".part").exists():
+            return None
+        try:
+            mark = p.with_name(p.name + ".done").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            mark = ""
+        if v2_mark_state(mark) == "other":
+            return None
+    except OSError:
+        return None
+    return {"build": build, "name": name, "path": str(p), "from": TIER_V2_NAME, "to": TIER_V3_NAME, "old_bytes": FILES_V2[name][0], "new_bytes": FILES[name][0], "sha256": FILES[name][1]}
+
+
+def tier_update_hint(build: str | None, backend=None, vram_gib=None, ctx=None, pictures: bool | None = None) -> str | None:
+    """The one plain line for AMD (HIP) and Intel Arc (SYCL) when the v3 file would not fit the card but the v2 one does AND the route stays on strata-q4-lite: v3 may run slower on this PC (AMD: the main route loses decode
+    there; Intel: the main route has no picture reader, so a tier that reads pictures stays on q4-lite).  None otherwise (an NVIDIA card, a fitting v3, or an Intel tier whose update goes to the main route: pictures off)."""
+    be = str(backend or "").lower()
+    if build not in BUILDS or be not in ("hip", "sycl") or build not in qwen4_fit.BUILD_BYTES_V2:
+        return None
+    if be == "sycl" and uses_main_converter(build, be, vram_gib=vram_gib, ctx=ctx, model_bytes=qwen4_fit.BUILD_BYTES[build], pictures=pictures):
+        return None                                           # the v3 file runs on the main route there: faster, not slower
+    new_fits = qwen4_fit.fits_card(build, vram_gib, ctx)
+    old_fits = qwen4_fit.fits_card(build, vram_gib, ctx, model_bytes=qwen4_fit.BUILD_BYTES_V2[build])
+    return TIER_AMD_SLOWER_NOTE if (new_fits is False and old_fits is True) else None
+
+
+TIER_AMD_SLOWER_NOTE = "v3 may run slower on this PC."
+
+
 def sha256_of(name: str) -> str | None:
     got = FILES.get(name)
     return got[1] if got else None
@@ -1787,6 +2242,24 @@ def build_of_converted_file(path) -> str | None:
     for b in BUILDS:
         if name == b + ".gguf":
             return b
+    return None
+
+
+def saved_route_env(cfg, args=None) -> dict | None:
+    """The route a SAVED run config is on, as the `env` argument of the route functions (uses_standalone_host, vision_ready, mtp_ready, loop_ready, ...; the process environment with STRATA_QWEN4_ON_MAIN set, because those functions read their other switches from the same dict): STRATA_QWEN4_ON_MAIN=1 for a config converted for the
+    main `strata` (--pack + <Tier>.gguf), {STRATA_QWEN4_ON_MAIN: "0"} for a .strata tier saved on `strata-q4-lite` (its exe is the standalone program, no --pack), None for everything else (a config of another build, an
+    unknown exe, and any process where STRATA_QWEN4_ON_MAIN is set: the switch speaks).  THE DEFAULT RULE (main_route_default) CHOOSES A ROUTE FOR A FRESH INSTALL OR AN UPDATE; IT IS NEVER APPLIED TO A START THAT
+    ALREADY HAS ITS ROUTE: a saved q4-lite config on a card where the rule would say main is still a q4-lite start (it reads pictures with `--vision <file>`, takes its own flags)."""
+    if not isinstance(cfg, dict):
+        return None
+    if is_main_converted_config(cfg, args):
+        return {**os.environ, QWEN4_ON_MAIN_ENV: "1"}
+    if qwen4_on_main_forced() is not None:
+        return None
+    arg_list = [str(a) for a in (args if args is not None else (cfg.get("args") or []))]
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    if be in MAIN_BACKENDS and "--pack" not in arg_list and build_of_config(cfg, arg_list) in BUILDS and program_of(cfg.get("exe")) == STRATA_PROGRAM:
+        return {**os.environ, QWEN4_ON_MAIN_ENV: "0"}
     return None
 
 
@@ -1841,7 +2314,7 @@ def build_of_file(path) -> str | None:
 def is_qwen4_model_path(path) -> bool:
     """True when a path names a Qwen4-35B-A3B file of the family (a build, the sidecar, the Vision shard, a PLE table or the Loop file)."""
     name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return name.startswith(FILE_PREFIX.lower()) and name.endswith((".strata", ".gguf", ".safetensors"))
+    return name.startswith((FILE_PREFIX.lower(), "swift-" + FILE_PREFIX.lower())) and name.endswith((".strata", ".gguf", ".safetensors"))          # UkisAI publishes its files as Swift-Qwen4-35B-A3B-GSQ-RCO-*
 
 
 def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = None, mtp: str | os.PathLike | None = None, vision: str | os.PathLike | None = None,
@@ -1995,20 +2468,27 @@ def _normalise(item) -> list[dict]:
         base = str(item.get("base") or "").rstrip("/")
         files = item.get("files") if isinstance(item.get("files"), dict) else {}
         if base.startswith(("http://", "https://")) or files:
-            return [{"kind": "http", "base": base, "files": files}]
+            out = {"kind": "http", "base": base, "files": files}
+            site = str(item.get("site") or "").strip().lower()
+            if site:                                       # which host this is (strata_control/qwen4_hosts.py orders the tagged ones by the Download source setting)
+                out["site"] = site
+            return [out]
         return []
     if isinstance(item, list):
         return [x for sub in item for x in _normalise(sub)]
     return []
 
 
-def urls_for(name: str, source: dict) -> list[str]:
-    """The URL of one file at one source (one entry: the biggest file, 28 GB, is below Hugging Face's per-file limit, so nothing is split)."""
+def urls_for(name: str, source: dict, subdir: str = "") -> list[str]:
+    """The URL of one file at one source (one entry: the biggest file, 28 GB, is below Hugging Face's per-file limit, so nothing is split).  `subdir`: the folder of the repo the file is in
+    (the tokenizer files are in tokenizer/); a source's own listing of the file wins."""
     listed = (source.get("files") or {}).get(name)
     if listed:
         return [listed] if isinstance(listed, str) else list(listed)
     base = source.get("base") or ""
-    return [f"{base}/{REMOTE_NAMES.get(name, name)}"] if base else []
+    if not base:
+        return []
+    return [f"{base}/{subdir.strip('/') + '/' if subdir else ''}{REMOTE_NAMES.get(name, name)}"]
 
 
 def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cfg: dict | None = None) -> bool:
@@ -2025,7 +2505,7 @@ def find_file(name: str, model: str | os.PathLike | None, extra_dirs=()) -> Path
     for d in dirs:
         p = d / name
         try:
-            if p.is_file() and (pin is None or p.stat().st_size == pin):
+            if p.is_file() and (pin is None or size_matches(name, p.stat().st_size)):        # the earlier v2 file of a tier is a valid install too
                 return p
         except OSError:
             continue
@@ -2047,7 +2527,7 @@ def local_files(folder: str | os.PathLike) -> dict[str, Path]:
     for name, (size, _sha) in FILES.items():
         p = base / name
         try:
-            if p.is_file() and p.stat().st_size == size:
+            if p.is_file() and size_matches(name, p.stat().st_size):        # v3 or the earlier v2 file
                 found[name] = p
         except OSError:
             continue
@@ -2099,15 +2579,26 @@ def ram_reserve_flag_ready() -> bool:
     return bool(STRATA_BUILD_FLAG_READY.get("ram_reserve", False)) or engine_has("ram_reserve")
 
 
-def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:
+def ram_reserve_args(build=None, backend=None, mib=None, env: dict | None = None) -> list[str]:
     """`["--ram-reserve-mib", "N"]` for a start of strata-q4-lite when its engine takes the flag and N is known; [] for the qwen4exp `strata` (the UD GGUF builds, a Mac tier: no flag there), and before the
     flag is ready."""
     if not ram_reserve_flag_ready() or not mib or int(mib) <= 0:
         return []
-    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend) and str(backend or "").lower() != "sycl" else RAM_RESERVE_FLAG.get("gguf")
+    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend, env=env) and str(backend or "").lower() != "sycl" else RAM_RESERVE_FLAG.get("gguf")
     return [flag, str(int(mib))] if flag else []
 
 
 def ram_reserve_hint(profile) -> str:
     """The words under a Computer use button for a Qwen4 model."""
     return RAM_RESERVE_PERFORMANCE_HINT if str(profile or "").lower() == "performance" else RAM_RESERVE_WORK_HINT
+
+
+def is_gsq_build(build) -> bool:
+    """Is this build one of the GSQ-RCO files (ISTA's, or UkisAI's Swift build on the same allocation)?
+
+    **One predicate, because the name prefix is not one prefix.** Every GSQ-RCO row carries `repo`, `mtp_in_file`
+    and `mtp_patch`-or-not, and the code that asks *"is this a GSQ-RCO file?"* asked it by the `GSQ-RCO-` string in
+    three places; the Swift rows are named `Swift-GSQ-RCO-` and would have been read as Unsloth quants. The
+    membership is in `GSQ_BUILDS`, so ask that.
+    """
+    return build in GSQ_BUILDS

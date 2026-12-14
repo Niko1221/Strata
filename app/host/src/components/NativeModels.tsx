@@ -36,6 +36,8 @@ import { useStore } from '../lib/store';
 import { NativePresets } from './NativePresets';
 import { NativeTune } from './NativeTune';
 import { NativeTuneBadge } from './NativeTuneBadge';
+import { V3UpdateCard } from './V3UpdateCard';
+import { loadsAsIs } from '../lib/load-decision';
 import { commitWarning } from '../lib/commit-warning';
 import { nativeCatalogModels, catalogVersionLabel, type CatalogVersion, fetchesPictures, hasKvChoice, HY4_FAMILY, LING_FAMILY, isNativeStrataFamily } from '../lib/native-catalog';
 import { QWEN4_FAMILY, qwen4Contexts, qwen4LoopReady, qwen4MtpReady, qwen4KvPick, isQwen4GgufBuild, qwen4RamReserveHint } from '../lib/qwen4';
@@ -246,7 +248,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     // The model is on this computer and only its picture files are missing: the Load fetches those files itself (about 0.9 GB, once) and goes on; it does not run the installer again.
     const picturesByLoad = fetchesPictures(selectedSize, native?.packaged);
     async function load() { if (!selectedSize)
-        return; setPlan(null); setDrafterGb(null); await perform(async () => { if (installed?.ready && !installed.settings_epoch?.refresh && context === installed.context && (!selectedSize?.images || vision === 'no' || picturesByLoad || installed.images && installed.images !== 'off') && (!installed.kv || kv === installed.kv || kv === tunedNow?.fields.kv) && (lowRam === (installed.lowRamMode ?? 'auto') || lowRam === tunedNow?.fields.lowRam) && !((isLingSelected || isQ4Selected) && lingMtp === 'on' && installed.draftLayer === false) && !(q4Own && q4Loop === 'on' && installed.q4Loop !== 'on')) {
+        return; setPlan(null); setDrafterGb(null); await perform(async () => { if (installed && loadsAsIs(installed, { context, vision, kv, lowRam, lingMtp, q4Loop, imagesOffered: !!selectedSize?.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow?.fields.kv, tunedLowRam: tunedNow?.fields.lowRam })) {
         const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: expert && multiple, ...(draftingChoices ? { values: { drafting } } : isLingSelected && (lingMtp !== (installed?.lingMtp ?? 'auto') || lingSkip !== (installed?.lingSkip ?? 'off')) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { ling_mtp: lingMtp } : {}), ...(lingSkip !== (installed?.lingSkip ?? 'off') ? { ling_skip: lingSkip } : {}) } } : isQ4Selected && (lingMtp !== (installed?.lingMtp ?? 'auto') || (q4Own && q4Loop !== (installed?.q4Loop ?? 'off'))) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { q4_mtp: lingMtp } : {}), ...(q4LoopReady && q4Loop !== (installed?.q4Loop ?? 'off') ? { q4_loop: q4Loop } : {}) } } : {}), ...(roleCards.length > 1 ? (roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : cardsGpus.length ? { gpus: cardsGpus, gpusFromRecommendation: true, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : {}) : {}) } });
         setJobId(result.id);
     }
@@ -302,10 +304,11 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
      </> : null)}
      <EngineWarning native={native} family={selectedFamily?.family} onSetup={() => go('setup')}/>
      <EngineUpdateCard native={native} busy={!!active}/>
+     {installed?.update && !selectedSize?.custom ? <V3UpdateCard model={selectedSize!.id} update={installed.update} hint={q4?.update_hint} busy={!!active || pending} job={native?.jobs.filter(j => j.kind === 'update-model' && j.model === selectedSize!.id).at(-1)} onStart={async () => { await perform(async () => { const result = await nativeAction<NativeJob>('operations', { kind: 'update-model', args: { model: selectedSize!.id } }); setJobId(result.id); }); }}/> : null}
      <EngineUpdateDialog open={false} onClose={() => {}}/>
      {tr(active ? <NativeProgress job={active} label={jobLabel(active)}/> : null)}
      {tr((!isQ4Selected || q4Dflash2Ready) && active && drafterGb ? <p className="small muted native-spill-note"><Icon name="info" size={16}/>{tr(nowDrafter === 'mtp' && !(isQ4Selected && lingMtp === 'dflash2') ? (splitCards && drafting === 'auto' ? "Auto uses the all-cards split engine with the MTP draft layer: about {0} GB to download, once." : "Choosing MTP downloads its drafter: about {0} GB, once.") : "Choosing DFlash2 downloads its drafter: about {0} GB, once.", [drafterGb])}</p> : null)}
-     {tr(job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} action={tr("Retry")} onRetry={() => void load()}/> : null)}
+     {tr(job?.state === 'error' && job.kind !== 'update-model' ? <ErrorNotice message={job.error ?? job.summary} action={tr("Retry")} onRetry={() => void load()}/> : null)}
      {tr(plan?.plan?.disk_short ? <ErrorNotice message={plan.plan.disk_short}/> : null)}
      {tr(error ? <ErrorNotice message={error} onDismiss={() => setError('')}/> : null)}
      {selectedSize && installed?.ready && !isHy4Selected ? <NativeTuneBadge model={selectedSize.id} resourceProfile={resourceProfile} vision={selectedSize.images ? vision : 'no'}/> : null}

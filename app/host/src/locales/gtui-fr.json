@@ -133,5 +133,10 @@
  "q474": "Niveau de raisonnement",
  "q475": "Mémoire graphique laissée libre",
  "q476": "Utiliser le moteur strata principal",
- "q477": "Optionnel\u00a0: convertit une fois la partie dense de Compact/Balanced/Ultra et exécute les experts routés sur place dans le moteur strata principal avec déchargement sur le pool CPU (définit STRATA_QWEN4_ON_MAIN=1)."
+ "q477": "Toujours utiliser le moteur strata principal pour Compact/Balanced/Ultra (définit STRATA_QWEN4_ON_MAIN=1). Désactivé : Strata le choisit lui-même lorsque le modèle ne tient pas dans la carte graphique (NVIDIA et Intel).",
+ "q478": "Mise à jour disponible : v3",
+ "q479": "Un fichier plus récent (v3) de ce modèle est disponible. Votre fichier actuel continue de fonctionner. La mise à jour télécharge {0} et ne le remplace que lorsque le nouveau fichier est complet et vérifié.",
+ "q480": "Plus tard",
+ "q481": "La v3 peut être plus lente sur ce PC.",
+ "q482": "La mise à jour installe d'abord le moteur Qwen4 plus récent, puis télécharge le nouveau fichier. Si le moteur ne peut pas être installé, rien d'autre ne change."
 }

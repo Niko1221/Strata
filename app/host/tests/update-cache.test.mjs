@@ -35,6 +35,17 @@ test('a new Control version, or a version that is not known yet, hides the old r
   assert.equal(readUpdateCache({ appVersion: '0.2.0', engineVersion: '0.1.45' }), null, 'Control version not known');
 });
 
+test('a change to an installed model engine alone invalidates the Settings check', () => {
+  const versions = { appVersion: '0.2.30', engineVersion: '0.1.79', controlVersion: '0.1.79' };
+  const old = { ...versions, shapeVersions: 'q4_lite@0.1.76' };
+  saveUpdateCache(result('current'), versions);
+  assert.equal(readUpdateCache(old), null, 'a check from before the model engine was installed');
+  saveUpdateCache(result(), old);
+  assert.equal(readUpdateCache(old).engine.status, 'available');
+  assert.equal(readUpdateCache({ ...versions, shapeVersions: 'q4_lite@0.1.79' }), null, 'updated from Terminal');
+  assert.equal(readUpdateCache(versions), null, 'removed');
+});
+
 test('unreadable or blocked storage is harmless', () => {
   store.set('strata.update-check.v1', '{not json');
   assert.equal(readUpdateCache({}), null);
