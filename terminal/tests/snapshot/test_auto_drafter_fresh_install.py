@@ -274,7 +274,7 @@ class SavedOffHolds(unittest.TestCase):
                         cat = C.Catalog(root=world.install, hardware=world.hardware_report())
                         with mock.patch.object(C, "Catalog", lambda *a, **k: cat):
                             code, out, _err = run_cli(["launch", "--model", s.model, "--plan", "--no-tui", "--context", str(context_for(m, s))])
-                    line = next((l for l in out.splitlines() if "rafting" in l), "")
+                    line = next((l for l in out.splitlines() if l.split(maxsplit=1)[:1] == ["drafting"]), "")
                     self.assertEqual(code, 0, out[-400:])
                     self.assertIn("Off", line, out[-600:])
                 finally:
