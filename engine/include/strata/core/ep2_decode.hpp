@@ -19,6 +19,28 @@
 
 namespace strata::core {
 
+struct Ep2StageLink {
+    int max_t = 0;
+    int64_t r_floats = 0;     // max_t * HC * N
+    float* h_R = nullptr;     // portable pinned [r_floats]
+    uint32_t* h_flags = nullptr;  // portable pinned [16] (slot 0 = R handoff, slots 1..15 = DFlash2 taps)
+    int n_s0_taps = 0;
+    int s0_tap_layers[8] = {};
+    float* h_taps = nullptr;  // portable pinned [n_s0_taps * r_floats]
+    int src_dev = -1;
+    int dst_dev[2] = {-1, -1};
+    float* d_out_R = nullptr;
+    uint32_t* d_out_flags = nullptr;
+    float* d_out_taps = nullptr;
+    float* d_in_R[2] = {};
+    uint32_t* d_in_flags[2] = {};
+    float* d_in_taps[2] = {};
+
+    bool init(int max_t_in, int64_t hc_x_n, int s0_dev, int s1_dev0, int s1_dev1,
+              const std::vector<int>& s0_taps, std::string& err);
+    void close();
+};
+
 class Ep2Decode {
 public:
     Ep2Decode() = default;
@@ -35,6 +57,12 @@ public:
         uint64_t graph_headroom0_bytes = 96ull << 20;
         uint64_t graph_headroom1_bytes = 64ull << 20;
         int64_t max_slots_gpu1 = 0;
+        int64_t layer_begin = 0;
+        int64_t layer_end = -1;     // -1 => g.n_layers
+        bool is_first_stage = true;
+        bool is_last_stage = true;
+        const Ep2StageLink* stage_in = nullptr;
+        Ep2StageLink* stage_out = nullptr;
     };
 
     bool init(const Config& cfg,
@@ -80,6 +108,8 @@ public:
 
     bool run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch,
              int32_t* out, std::string& err);
+    static bool run_two_stage(Ep2Decode& s0, Ep2Decode& s1, int T, const int32_t* tokens, int64_t pos0,
+                              ExpertDispatch& cpu_dispatch, int32_t* out, std::string& err);
     bool commit(int n_keep, std::string& err);
     bool wait_commit(std::string& err);
     bool wait_adapt(std::string& err);
@@ -387,6 +417,16 @@ private:
         std::vector<std::vector<float>> ref_ple_hist;
     };
 
+    int64_t layer_begin_ = 0;
+    int64_t layer_end_ = 0;
+    int64_t nG_local_ = 0;
+    int64_t nQ_local_ = 0;
+    int64_t gdn_ord_begin_ = 0;
+    int64_t qsa_ord_begin_ = 0;
+    bool is_first_stage_ = true;
+    bool is_last_stage_ = true;
+    const Ep2StageLink* stage_in_ = nullptr;
+    Ep2StageLink* stage_out_ = nullptr;
     bool active_ = false;
     bool p2p_active_ = false;
     bool gdn_grouped_ = false;
@@ -433,6 +473,8 @@ private:
     const char* kv_fmt_ = "fp16";
     uint8_t* h_kv_stage_ = nullptr;
     size_t h_kv_stage_bytes_ = 0;
+    uint8_t* d_kv_tmp_ = nullptr;
+    size_t d_kv_tmp_bytes_ = 0;
     int64_t attn_scratch_floats_ = 0;
     int64_t plan_i32_ = 0;
     int64_t plan_ptr_off_ = 0;
@@ -497,6 +539,8 @@ private:
     const int32_t* hist_d_ = nullptr;
     int hist_len_ = 0;
     float* full_logits_dev0_ = nullptr;
+    float* h_logits1_ = nullptr;
+    size_t h_logits1_floats_ = 0;
 
     // Telemetry
     mutable int64_t stat_windows_ = 0;

@@ -5213,6 +5213,26 @@ int main(int argc, char** argv) {
     }
 #endif
     const bool pcie_given = o.pcie_frac >= 0.0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const bool ep2_pp2_req = strata::core::ep2_pp2_requested();
+    int ep2_pp2_s0_d0 = 0, ep2_pp2_s0_d1 = 1, ep2_pp2_s1_d0 = 3, ep2_pp2_s1_d1 = 2;
+    int ep2_pp2_split = 20;
+    if (ep2_pp2_req) {
+        if (!strata::core::ep2_pp2_devs(ep2_pp2_s0_d0, ep2_pp2_s0_d1, ep2_pp2_s1_d0, ep2_pp2_s1_d1)) {
+            std::fprintf(stderr, "strata generate: invalid STRATA_EP2_PP2_DEVS (expected 4 distinct GPU indices)\n");
+            return 2;
+        }
+        ep2_pp2_split = strata::core::ep2_pp2_split((int) strata::core::kCompiledGeometry.n_layers);
+        o.layer_split = std::to_string(ep2_pp2_split);
+        o.split_device = std::to_string(ep2_pp2_s1_d0);
+        o.pipeline_windows = 0;
+        std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1: Stage0=(CUDA%d+CUDA%d) L[0,%d), Stage1=(CUDA%d+CUDA%d) L[%d,%lld)\n",
+                     ep2_pp2_s0_d0, ep2_pp2_s0_d1, ep2_pp2_split,
+                     ep2_pp2_s1_d0, ep2_pp2_s1_d1, ep2_pp2_split, (long long) strata::core::kCompiledGeometry.n_layers);
+    }
+#else
+    const bool ep2_pp2_req = false;
+#endif
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
     bool split_auto = false, split_same = false;
@@ -8428,11 +8448,11 @@ int main(int argc, char** argv) {
             strata::core::ExpertCache::set_vmm(on);
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        const bool ep2_split_ss0_kv = strata::core::ep2_should_split_ss0_kv(
+        const bool ep2_split_ss0_kv = ep2_pp2_req || strata::core::ep2_should_split_ss0_kv(
             strata::core::ep2_requested(), strata::core::ep2_check_mode(), multi_gpu);
         if (ep2_split_ss0_kv) {
             if (o.serve && o.conversation_cache_mib != 0) {
-                std::fprintf(stderr, "strata generate: STRATA_EP2=1 (split-KV): conversation cache parking off "
+                std::fprintf(stderr, "strata generate: STRATA_EP2/EP2_PP2 (split-KV): conversation cache parking off "
                                      "(prompt checkpoints remain active)\n");
             }
             o.conversation_cache_mib = 0;
@@ -8477,12 +8497,21 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2_pp2_req) strata::core::qsa_set_kv_external(true);
+#endif
         void* sbuf_s = nullptr;
         if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
             strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (ep2_pp2_req) strata::core::qsa_set_kv_external(false);
+#endif
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (ep2_pp2_req) strata::core::qsa_set_kv_external(false);
+#endif
         const bool last = i + 1 == stages.size();
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
@@ -10552,7 +10581,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: uniform expert slots, no guard (STRATA_MMQ_DIRECT): an expert is read "
                                  "in its slot where the slot's slack covers the over-read\n");
     }
-    const bool ep2_req = strata::core::ep2_requested();
+    const bool ep2_req = !ep2_pp2_req && strata::core::ep2_requested();
+    if (ep2_pp2_req) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+        std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1 is supported on CUDA builds only\n");
+        return 2;
+#else
+        int ep2_ndev = 0;
+        if (cudaGetDeviceCount(&ep2_ndev) != cudaSuccess) { (void) cudaGetLastError(); ep2_ndev = 0; }
+        if (ep2_ndev < 4 || !native_pack || stages.size() != 1 || !stages[0]->head.loaded() || use_df2) {
+            std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1 requires 4 CUDA GPUs, native pack, 2-stage split, native head on stage 1 (Phase 1: omit --draft dflash2)\n");
+            return 2;
+        }
+#endif
+    }
     if (ep2_req) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
         std::fprintf(stderr, "strata generate: STRATA_EP2=1 is supported on CUDA builds only\n");
@@ -10588,7 +10630,7 @@ int main(int argc, char** argv) {
         }
 #endif
     }
-    if (o.expert_cache > 0 && !ep2_req) {
+    if (o.expert_cache > 0 && !ep2_req && !ep2_pp2_req) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
         auto shrink_to = [&](int64_t keep_bytes) -> bool {
             if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
@@ -10703,7 +10745,7 @@ int main(int argc, char** argv) {
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
-    if (o.expert_cache > 0 && !ep2_req) {
+    if (o.expert_cache > 0 && !ep2_req && !ep2_pp2_req) {
         std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
         mem_mark("opening the expert cache");
@@ -10935,6 +10977,7 @@ int main(int argc, char** argv) {
     }
 
     for (auto& stp : stages) {
+        if (ep2_pp2_req) break;
         GpuStage& st = *stp;
         const auto& lay = strata::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
@@ -11327,6 +11370,65 @@ int main(int argc, char** argv) {
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     strata::core::Ep2Decode ep2;
+    strata::core::Ep2Decode ep2_s0, ep2_s1;
+    strata::core::Ep2StageLink ep2_link;
+    bool ep2_pp2_active = false;
+    if (ep2_pp2_req) {
+        if (srcp == nullptr || stages.size() != 1) {
+            std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1 requires an expert source and 2 stages\n");
+            return 1;
+        }
+        const int ep2_max_t = strata::kernels::kVerifyNarrowT;
+        if (!ep2_link.init(ep2_max_t, g.hc * g.n_embd, ep2_pp2_s0_d0, ep2_pp2_s1_d0, ep2_pp2_s1_d1, {}, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        GpuStage& st1 = *stages[0];
+        strata::core::Ep2Decode::Config c0{};
+        c0.dev0 = ep2_pp2_s0_d0;
+        c0.dev1 = ep2_pp2_s0_d1;
+        c0.max_t = ep2_max_t;
+        c0.reserve_mib = std::max(o.vram_reserve_mib, 512);
+        c0.graph_headroom0_bytes = 64ull << 20;
+        c0.graph_headroom1_bytes = 64ull << 20;
+        c0.layer_begin = 0;
+        c0.layer_end = ep2_pp2_split;
+        c0.is_first_stage = true;
+        c0.is_last_stage = false;
+        c0.stage_out = &ep2_link;
+        if (!ep2_s0.init(c0, wt, &native_dense, g, ss, native_head, xcache, *srcp, profile, err)) {
+            std::fprintf(stderr, "strata generate: ep2pp2 S0: %s\n", err.c_str());
+            return 1;
+        }
+        strata::core::Ep2Decode::Config c1{};
+        c1.dev0 = ep2_pp2_s1_d0;
+        c1.dev1 = ep2_pp2_s1_d1;
+        c1.max_t = ep2_max_t;
+        c1.reserve_mib = std::max(o.vram_reserve_mib, 512);
+        c1.reserve0_extra_bytes = (!o.mtp.empty() && st1.head.loaded())
+                                      ? mtp.bind_bytes(st1.head.row_bytes(), n_vocab)
+                                      : 0ull;
+        c1.graph_headroom0_bytes = 64ull << 20;
+        c1.graph_headroom1_bytes = 64ull << 20;
+        c1.layer_begin = ep2_pp2_split;
+        c1.layer_end = g.n_layers;
+        c1.is_first_stage = false;
+        c1.is_last_stage = true;
+        c1.stage_in = &ep2_link;
+        if (!ep2_s1.init(c1, st1.wt, &st1.dense, g, st1.ss, st1.head, st1.cache, *srcp, profile, err)) {
+            std::fprintf(stderr, "strata generate: ep2pp2 S1: %s\n", err.c_str());
+            return 1;
+        }
+        ep2_pp2_active = true;
+        o.adapt_every = 0;
+        o.expert_cache = (int) xcache.slots();
+        std::fprintf(stderr,
+                     "strata generate: STRATA_EP2_PP2=1 active: S0(CUDA%d+CUDA%d) union=%lld + S1(CUDA%d+CUDA%d) union=%lld = %lld/%lld experts in VRAM\n",
+                     ep2_pp2_s0_d0, ep2_pp2_s0_d1, (long long) ep2_s0.union_resident(),
+                     ep2_pp2_s1_d0, ep2_pp2_s1_d1, (long long) ep2_s1.union_resident(),
+                     (long long) (ep2_s0.union_resident() + ep2_s1.union_resident()),
+                     (long long) (g.n_layers * g.n_expert));
+    }
     if (ep2_req) {
         if (srcp == nullptr) {
             std::fprintf(stderr, "strata generate: STRATA_EP2=1 requires an expert source\n");
@@ -11362,9 +11464,10 @@ int main(int argc, char** argv) {
         }
     }
     const bool ep2_skip_ver = strata::core::ep2_should_skip_verifier(
-        ep2.active(), strata::core::ep2_check_mode(), ep2.dropped_native_dense());
+        ep2.active() || ep2_pp2_active, strata::core::ep2_check_mode(), ep2.dropped_native_dense() || ep2_pp2_active);
 #else
     const bool ep2_skip_ver = false;
+    const bool ep2_pp2_active = false;
 #endif
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
@@ -14707,6 +14810,7 @@ int main(int argc, char** argv) {
             }
 #endif
             for (int st = 1; st < n_stages; ++st) {
+                if (ep2_skip_ver) break;
                 bool ok_s = false;
                 if (split_same) {
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
@@ -14736,7 +14840,8 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            for (int st = 0; st + 1 < n_stages; ++st) stage_ver(st).set_next(&stage_ver(st + 1), &split_drive);
+            for (int st = 0; st + 1 < n_stages; ++st)
+                if (!ep2_skip_ver) stage_ver(st).set_next(&stage_ver(st + 1), &split_drive);
             std::string plan_s = "0-" + std::to_string(split_at[0] - 1) + " (CUDA0)";
             for (int st = 1; st < n_stages; ++st)
                 plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
@@ -14841,6 +14946,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
             serve_mtp_R = ep2.final_R_all();
+        } else if (ep2_pp2_active) {
+            if (use_mtp && mtp.device() != ep2_s1.dev0()) {
+                std::fprintf(stderr, "strata serve: STRATA_EP2_PP2=1 requires MTP drafter on stage 1 rank 0 (CUDA%d)\n",
+                             ep2_s1.dev0());
+                return 1;
+            }
+            serve_mtp_R = ep2_s1.final_R_all();
         }
 #endif
         if (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -15200,7 +15312,7 @@ int main(int argc, char** argv) {
             if (o.short_read_set && o.short_read > 0)
                 std::fprintf(stderr, "strata serve: STRATA_EP2=1 routes short prompts through batched prefill (--short-read 0)\n");
             o.short_read = 0;
-        } else if (ep2.active() && !o.short_read_set) {
+        } else if ((ep2.active() || ep2_pp2_active) && !o.short_read_set) {
             o.short_read = 0;
         }
 #endif
@@ -17821,6 +17933,7 @@ int main(int argc, char** argv) {
             }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
             if (ep2.active()) ep2.print_vram_budget("serve-ready");
+            if (ep2_pp2_active) { ep2_s0.print_vram_budget("serve-ready-s0"); ep2_s1.print_vram_budget("serve-ready-s1"); }
 #endif
         }
         // STRATA_SLOT_READ (opt-in, #5864, off until the two-card measurement: =1): the pipelined groups can read a
@@ -18043,7 +18156,7 @@ int main(int argc, char** argv) {
             }();
             bool skip_warm_ep2 = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            skip_warm_ep2 = ep2.active();
+            skip_warm_ep2 = ep2.active() || ep2_pp2_active;
 #endif
             if (!warm_off && !skip_warm_ep2 && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
                 const Clock::time_point w0 = Clock::now();
@@ -18140,6 +18253,7 @@ int main(int argc, char** argv) {
         if (n_stages > 1) policy.set_sizes(policy.sizes() & ((2u << strata::kernels::kVerifyNarrowT) - 1u));
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (ep2.active()) policy.set_sizes(strata::core::ep2_clamp_size_mask(policy.sizes(), ep2.max_t()), 0);
+        if (ep2_pp2_active) policy.set_sizes(strata::core::ep2_clamp_size_mask(policy.sizes(), ep2_s1.max_t()), 0);
 #endif
         // --draft-costs: this machine's fixed window costs, or learn them in this run (draft_costs_key(), CostLearner)
         constexpr int64_t kDraftCostRounds = 1000;   // a learning stretch: about 3,000 generated tokens (DFlash2: 24 requests of 256 tokens = 1,215 rounds)
@@ -18231,6 +18345,8 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
             if (ep2.active() && (ep2_skip_ver || o.short_read == 0)) return std::min(t, ep2.max_t());
             if (ep2.active() && t > ep2.max_t()) t = policy.fit(ep2.max_t());
+            if (ep2_pp2_active && (ep2_skip_ver || o.short_read == 0)) return std::min(t, ep2_s1.max_t());
+            if (ep2_pp2_active && t > ep2_s1.max_t()) t = policy.fit(ep2_s1.max_t());
 #endif
             while (t > 1) {
                 bool no_vram = false;
@@ -23952,6 +24068,7 @@ int main(int argc, char** argv) {
                 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
                 if (ep2.active()) mt = std::min(mt, ep2.max_t());
+                if (ep2_pp2_active) mt = std::min(mt, ep2_s1.max_t());
 #endif
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
@@ -25098,15 +25215,26 @@ int main(int argc, char** argv) {
             }
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            if (ep2.active() && !pl_ran && !cancelled) {
-                S_mtp = std::min(S_mtp, ep2.max_t());
-                S_look = std::min(S_look, ep2.max_t());
+            if ((ep2.active() || ep2_pp2_active) && !pl_ran && !cancelled) {
+                const int emax = ep2_pp2_active ? ep2_s1.max_t() : ep2.max_t();
+                S_mtp = std::min(S_mtp, emax);
+                S_look = std::min(S_look, emax);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
-                ep2.set_sampling(req_sp);
-                ep2.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
-                if (!ep2.sync_from_prefill(ss, p, err)) {
-                    std::printf("ERR %s\n", err.c_str());
-                    return 1;
+                if (ep2_pp2_active) {
+                    ep2_s0.set_sampling(req_sp);
+                    ep2_s1.set_sampling(req_sp);
+                    ep2_s1.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+                    if (!ep2_s0.sync_from_prefill(ss, p, err) || !ep2_s1.sync_from_prefill(stages[0]->ss, p, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                } else {
+                    ep2.set_sampling(req_sp);
+                    ep2.set_history(hist_n > 0 ? d_hist : nullptr, hist_n);
+                    if (!ep2.sync_from_prefill(ss, p, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
                 }
             }
 #endif
@@ -25155,7 +25283,7 @@ int main(int argc, char** argv) {
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                    const int gp_vocab = (int) (ep2.active() ? ep2.vocab() : ver.vocab());
+                    const int gp_vocab = (int) (ep2_pp2_active ? ep2_s1.vocab() : (ep2.active() ? ep2.vocab() : ver.vocab()));
 #else
                     const int gp_vocab = (int) ver.vocab();
 #endif
@@ -25265,8 +25393,8 @@ int main(int argc, char** argv) {
                 int T_mtp = T;
                 T += chain_n;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                if (ep2.active() && T > ep2.max_t()) {
-                    T = ep2.max_t();
+                if ((ep2.active() || ep2_pp2_active) && T > (ep2_pp2_active ? ep2_s1.max_t() : ep2.max_t())) {
+                    T = ep2_pp2_active ? ep2_s1.max_t() : ep2.max_t();
                     T_mtp = std::min(T_mtp, T);
                     chain_n = std::max(0, T - T_mtp);
                 }
@@ -25463,9 +25591,11 @@ int main(int argc, char** argv) {
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                bool run_ok = ep2.active()
-                                  ? ep2.run(T, window.data(), p, drive.d, outv.data(), err)
-                                  : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                bool run_ok = ep2_pp2_active
+                                  ? strata::core::Ep2Decode::run_two_stage(ep2_s0, ep2_s1, T, window.data(), p, drive.d, outv.data(), err)
+                                  : (ep2.active()
+                                         ? ep2.run(T, window.data(), p, drive.d, outv.data(), err)
+                                         : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err));
 #else
                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
 #endif
@@ -25505,10 +25635,11 @@ int main(int argc, char** argv) {
                     static int fl_n = 0;
                     if (fl != nullptr) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                        std::vector<float> row((size_t) (ep2.active() ? ep2.vocab() : ver.vocab()));
+                        std::vector<float> row((size_t) (ep2_pp2_active ? ep2_s1.vocab() : (ep2.active() ? ep2.vocab() : ver.vocab())));
                         const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
-                        const bool copied_fl = ep2.active() ? ep2.copy_logits(merged ? T - 1 : 0, row.data())
-                                                            : ver.copy_logits(merged ? T - 1 : 0, row.data());
+                        const bool copied_fl = ep2_pp2_active ? ep2_s1.copy_logits(merged ? T - 1 : 0, row.data())
+                                                              : (ep2.active() ? ep2.copy_logits(merged ? T - 1 : 0, row.data())
+                                                                              : ver.copy_logits(merged ? T - 1 : 0, row.data()));
 #else
                         std::vector<float> row((size_t) ver.vocab());
                         const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
@@ -25577,7 +25708,9 @@ int main(int argc, char** argv) {
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                const bool serve_com_ok = ep2.active() ? ep2.commit(a + 1, err) : ver.commit(a + 1, err);
+                const bool serve_com_ok = ep2_pp2_active
+                                              ? (ep2_s0.commit(a + 1, err) && ep2_s1.commit(a + 1, err))
+                                              : (ep2.active() ? ep2.commit(a + 1, err) : ver.commit(a + 1, err));
                 if (!serve_com_ok) {
 #else
                 if (!ver.commit(a + 1, err)) {
@@ -25598,7 +25731,7 @@ int main(int argc, char** argv) {
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                if (merged && use_mtp && !mtp.prefill(ep2.active() ? ep2.final_R_all() : ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
+                if (merged && use_mtp && !mtp.prefill(ep2_pp2_active ? ep2_s1.final_R_all() : (ep2.active() ? ep2.final_R_all() : ver.final_R_all()), window.data() + 1, T - 1, p, err)) {
 #else
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
 #endif
@@ -25768,18 +25901,33 @@ int main(int argc, char** argv) {
                 p += a + 1;
             }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            if (ep2.active() && !pl_ran) {
-                if (!cancelled) {
-                    ep2.print_stats("serve");
-                    if (!ep2.sync_to_prefill(ss, p + ep2.max_t(), err)) {
+            if ((ep2.active() || ep2_pp2_active) && !pl_ran) {
+                if (ep2_pp2_active) {
+                    if (!cancelled) {
+                        ep2_s0.print_stats("serve-s0");
+                        ep2_s1.print_stats("serve-s1");
+                        if (!ep2_s0.sync_to_prefill(ss, p + ep2_s0.max_t(), err) ||
+                            !ep2_s1.sync_to_prefill(stages[0]->ss, p + ep2_s1.max_t(), err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                    } else if (!ep2_s0.wait_adapt(err) || !ep2_s1.wait_adapt(err)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
-                } else if (!ep2.wait_adapt(err)) {
-                    std::printf("ERR %s\n", err.c_str());
-                    return 1;
+                } else {
+                    if (!cancelled) {
+                        ep2.print_stats("serve");
+                        if (!ep2.sync_to_prefill(ss, p + ep2.max_t(), err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                    } else if (!ep2.wait_adapt(err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                    if (!host_res.empty()) host_res = ep2.host_res0();
                 }
-                if (!host_res.empty()) host_res = ep2.host_res0();
             }
 #endif
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more

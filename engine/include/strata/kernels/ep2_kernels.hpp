@@ -51,6 +51,13 @@ void ep2_head_wait_merge_done(const float* v0, const int32_t* i0,
 
 void ep2_signal_done(uint32_t* m_win_done, void* stream);
 
+void ep2_stage_push_f32(const float* src, int n_floats, float* m_dst, uint32_t* m_flag,
+                        const uint32_t* d_win_gen, uint32_t slot, void* stream);
+
+void ep2_stage_wait_f32(float* dst, int n_floats, const float* m_src, const uint32_t* m_flag,
+                        uint32_t* err_flag, const uint32_t* d_win_gen, uint32_t slot,
+                        unsigned long long timeout_cycles, void* stream);
+
 size_t ep2_logits_max_sumexp_half_scratch_bytes();
 
 void ep2_logits_max_sumexp_half(const float* logits, int n_rows, int row_offset,

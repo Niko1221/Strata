@@ -673,6 +673,77 @@ void ep2_signal_done(uint32_t* m_win_done, void* stream) {
     check("ep2_signal_done");
 }
 
+__global__ void __launch_bounds__(256)
+ep2_stage_push_f32_kernel(const float* __restrict__ src, int n_floats,
+                          float* __restrict__ m_dst, uint32_t* __restrict__ m_flag,
+                          const uint32_t* __restrict__ d_win_gen, uint32_t slot) {
+    const int n4 = n_floats >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* d4 = reinterpret_cast<float4*>(m_dst);
+    for (int i = (int) threadIdx.x; i < n4; i += 256) d4[i] = s4[i];
+    const int tail_base = n4 << 2;
+    for (int i = tail_base + (int) threadIdx.x; i < n_floats; i += 256) m_dst[i] = src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const uint32_t tag = (*d_win_gen);
+        *(volatile uint32_t*) (m_flag + slot) = tag;
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(256)
+ep2_stage_wait_f32_kernel(float* __restrict__ dst, int n_floats,
+                          const float* __restrict__ m_src, const uint32_t* __restrict__ m_flag,
+                          uint32_t* __restrict__ err_flag, const uint32_t* __restrict__ d_win_gen,
+                          uint32_t slot, unsigned long long timeout_cycles) {
+    __shared__ int s_err;
+    if (threadIdx.x == 0) {
+        s_err = 0;
+        const uint32_t tag = (*d_win_gen);
+        const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
+        unsigned it = 0;
+        while (*(volatile const uint32_t*) (m_flag + slot) < tag) {
+            if ((++it & 1023u) == 0u) {
+                if (err_flag != nullptr && *(volatile const uint32_t*) err_flag != 0u) {
+                    s_err = 1;
+                    break;
+                }
+                if (timeout_cycles && (unsigned long long) (clock64() - t0) > timeout_cycles) {
+                    if (err_flag != nullptr) {
+                        *(volatile uint32_t*) err_flag = 1u;
+                        __threadfence_system();
+                    }
+                    s_err = 1;
+                    break;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (s_err != 0) return;
+    const int n4 = n_floats >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(m_src);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int i = (int) threadIdx.x; i < n4; i += 256) d4[i] = s4[i];
+    const int tail_base = n4 << 2;
+    for (int i = tail_base + (int) threadIdx.x; i < n_floats; i += 256) dst[i] = m_src[i];
+}
+
+void ep2_stage_push_f32(const float* src, int n_floats, float* m_dst, uint32_t* m_flag,
+                        const uint32_t* d_win_gen, uint32_t slot, void* stream) {
+    ep2_stage_push_f32_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(src, n_floats, m_dst, m_flag, d_win_gen, slot);
+    check("ep2_stage_push_f32");
+}
+
+void ep2_stage_wait_f32(float* dst, int n_floats, const float* m_src, const uint32_t* m_flag,
+                        uint32_t* err_flag, const uint32_t* d_win_gen, uint32_t slot,
+                        unsigned long long timeout_cycles, void* stream) {
+    ep2_stage_wait_f32_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        dst, n_floats, m_src, m_flag, err_flag, d_win_gen, slot, timeout_cycles);
+    check("ep2_stage_wait_f32");
+}
+
 size_t ep2_logits_max_sumexp_half_scratch_bytes() {
     return sizeof(Ep2SplitHalfScratch);
 }

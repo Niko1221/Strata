@@ -215,6 +215,8 @@ struct Ep2KvSplit {
     bool p2p = false;
     uint8_t* stage_bounce = nullptr;
     size_t stage_bounce_bytes = 0;
+    uint8_t* dev_bounce = nullptr;
+    size_t dev_bounce_bytes = 0;
     bool (*stage_in)(const Ep2KvSplit& kv, const strata::kernels::KvHostPools& stage,
                      const ModelGeometry& g, int64_t n_pages, void* stream, std::string& err) = nullptr;
     bool (*stage_out)(const Ep2KvSplit& kv, const strata::kernels::KvHostPools& stage,

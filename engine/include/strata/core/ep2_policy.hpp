@@ -21,6 +21,29 @@ inline bool ep2_requested() {
     return ep2_env_on(std::getenv("STRATA_EP2"));
 }
 
+inline bool ep2_pp2_requested() {
+    return ep2_env_on(std::getenv("STRATA_EP2_PP2"));
+}
+
+inline int ep2_pp2_split(int n_layers) {
+    if (const char* v = std::getenv("STRATA_EP2_SPLIT"); v != nullptr && v[0] != '\0') {
+        const int s = std::atoi(v);
+        if (s > 1 && s < n_layers) return s;
+    }
+    return n_layers / 2;
+}
+
+inline bool ep2_pp2_devs(int& s0_d0, int& s0_d1, int& s1_d0, int& s1_d1) {
+    s0_d0 = 0; s0_d1 = 1; s1_d0 = 3; s1_d1 = 2;
+    const char* v = std::getenv("STRATA_EP2_PP2_DEVS");
+    if (v == nullptr || v[0] == '\0') return true;
+    int a = 0, b = 1, c = 3, d = 2;
+    if (std::sscanf(v, "%d,%d,%d,%d", &a, &b, &c, &d) != 4) return false;
+    if (a == b || a == c || a == d || b == c || b == d || c == d) return false;
+    s0_d0 = a; s0_d1 = b; s1_d0 = c; s1_d1 = d;
+    return true;
+}
+
 /// Whether EP2 may split the output head across the two cards over P2P.  The head is loaded before the EP2 allreduce
 /// probe can run, so it runs its own copy of that probe (same kernel, same mailbox) and the split needs all of: the
 /// host mailbox was not forced (STRATA_EP2_HOST_MBOX), the probe was not forced to fail (STRATA_EP2_PROBE_FAIL), the
@@ -1043,10 +1066,13 @@ struct Ep2WeightSpec {
     Ep2WeightKind kind = Ep2WeightKind::F32;
 };
 
-inline std::vector<Ep2WeightSpec> ep2_required_weights(const ModelGeometry& g, bool ple_enabled) {
+inline std::vector<Ep2WeightSpec> ep2_required_weights(const ModelGeometry& g, bool ple_enabled,
+                                                       int64_t layer_begin = 0, int64_t layer_end = -1,
+                                                       bool include_head = true) {
+    if (layer_end < 0) layer_end = g.n_layers;
     std::vector<Ep2WeightSpec> out;
-    out.reserve((size_t) g.n_layers * 24 + 16);
-    for (int64_t l = 0; l < g.n_layers; ++l) {
+    out.reserve((size_t) (layer_end - layer_begin) * 24 + 16);
+    for (int64_t l = layer_begin; l < layer_end; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         for (const char* hc : {"hc_attn_", "hc_ffn_"}) {
             out.push_back({p + hc + "norm.weight", Ep2WeightKind::F32});
@@ -1090,9 +1116,11 @@ inline std::vector<Ep2WeightSpec> ep2_required_weights(const ModelGeometry& g, b
         out.push_back({"blk.1.ple_norm_conv.weight", Ep2WeightKind::F32});
         out.push_back({"blk.1.ple_conv1d.weight", Ep2WeightKind::PleF16});
     }
-    out.push_back({"output_hc_norm.weight", Ep2WeightKind::F32});
-    out.push_back({"output_hc_down.weight", Ep2WeightKind::HcProj});
-    out.push_back({"output_hc_up.weight", Ep2WeightKind::HcProj});
+    if (include_head) {
+        out.push_back({"output_hc_norm.weight", Ep2WeightKind::F32});
+        out.push_back({"output_hc_down.weight", Ep2WeightKind::HcProj});
+        out.push_back({"output_hc_up.weight", Ep2WeightKind::HcProj});
+    }
     return out;
 }
 
