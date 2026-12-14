@@ -73,7 +73,7 @@ test('defect D: a Qwen4 model with no picture setting is not loaded as it is whe
 test('the page decides with loadsAsIs and the condition is not repeated there; Control reports the context from --max-ctx', () => {
   const page = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8');
   assert.match(page, /import \{ loadsAsIs, moveNote, movesOnly \} from '\.\.\/lib\/load-decision';/);
-  assert.match(page, /if \(installed && loadsAsIs\(installed, \{ context, vision, kv, lowRam, lingMtp, q4Loop, imagesOffered: !!selectedSize\?\.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow\?\.fields\.kv, tunedLowRam: tunedNow\?\.fields\.lowRam \}\)\) \{/);
+  assert.match(page, /if \(installed && loadsAsIs\(installed, \{ context, vision, kv, lowRam, lingMtp, q4Loop, imagesOffered: !!selectedSize\?\.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow\?\.fields\.kv, tunedLowRam: tunedNow\?\.fields\.lowRam, \.\.\.\(q4PleOptions\.length \? \{ q4Ple \} : \{\}\) \}\)\) \{/);
   assert.doesNotMatch(page, /context === installed\.context/);
   const models = readFileSync(join(root, '../../terminal/strata_control/models.py'), 'utf8');
   assert.match(models, /"qwen4exp_q4_lite"[\s\S]{0,40}return \("--max-ctx", "--max-context", "--ctx"\)/);
@@ -111,4 +111,12 @@ test('one engine: a short disk (or no picture reader) keeps the decision `load` 
   assert.equal(moveNote(installed()), null);
   assert.equal(moveNote(undefined), null);
   assert.equal(moveNote(installed({ move: { ok: false, minutes: 3 } })), null, 'no sentence from Control: no line');
+});
+
+test('a word table (PLE) other than the saved one prepares again; the same one, or a build without the choice, just loads', () => {
+  assert.equal(loadsAsIs(installed({ q4Ple: 'default' }), choices({ q4Ple: 'bf16' })), false, 'Standard -> Full precision: setup fetches the BF16 table');
+  assert.equal(loadsAsIs(installed({ q4Ple: 'bf16' }), choices({ q4Ple: 'default' })), false, 'Full precision -> Standard');
+  assert.equal(loadsAsIs(installed({ q4Ple: 'bf16' }), choices({ q4Ple: 'bf16' })), true);
+  assert.equal(loadsAsIs(installed(), choices({ q4Ple: 'default' })), true, 'a config without the key is the standard table');
+  assert.equal(loadsAsIs(installed({ q4Ple: 'bf16' }), choices()), true, 'a build without the choice sends no q4Ple');
 });

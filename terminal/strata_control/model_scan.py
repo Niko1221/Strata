@@ -235,7 +235,8 @@ def build_sets(setup=None) -> list[dict]:
             sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
                 {"role": "shard1", "pins": [gp("shard1")], "optional": False},
                 {"role": "shard2", "pins": ple_pins, "optional": False},
-                {"role": "mmproj", "pins": [gp("mmproj", True)], "optional": True},
+                # the picture reader: the pinned Unsloth file, or the kquants' own copy (the same tensors under another header: qwen4_family.KQ_MMPROJ_ALT), never downloaded
+                {"role": "mmproj", "pins": [gp("mmproj", True), _pin(*q4.KQ_MMPROJ_ALT, fam, build, "mmproj", True, f"Hugging Face {q4.KQ_REPO}")], "optional": True},
                 {"role": "mtp", "pins": [gp("mtp", True)], "optional": True, "built": True}],
                 "prepared": [{"what": "model view for the engine", "name": q4.gguf_trunk_view(build), "bytes": int(quant.get("trunk_view") or 0)},
                              {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})

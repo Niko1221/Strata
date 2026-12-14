@@ -88,6 +88,36 @@ int check_q8_0(const std::vector<uint8_t>& raw, int64_t rows, const char* what) 
     if (diff) std::printf("      %lld values differ, first at %lld\n", diff, first);
     return diff ? 1 : 0;
 }
+
+// BF16 rows: the device result against bf16_dequant_row, bit for bit (NaN payloads included: the widening keeps them)
+int check_bf16(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
+    float* dout = nullptr;
+    uint8_t* draw = nullptr;
+    if (cudaMalloc((void**) &dout, (size_t) rows * PLE_HEAD_DIM * 4) != cudaSuccess ||
+        cudaMalloc((void**) &draw, raw.size()) != cudaSuccess ||
+        cudaMemcpy(draw, raw.data(), raw.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        std::printf("CUDA setup failed for %s\n", what);
+        return 1;
+    }
+    cudaMemset(dout, 0xff, (size_t) rows * PLE_HEAD_DIM * 4);
+    ple_bf16_dequant(draw, rows, dout, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error for %s: %s\n", what, cudaGetErrorString(cudaGetLastError())); return 1; }
+    std::vector<float> got((size_t) rows * PLE_HEAD_DIM), want(got.size());
+    cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+    cudaFree(dout);
+    cudaFree(draw);
+    for (int64_t r = 0; r < rows; ++r) bf16_dequant_row(raw.data() + (size_t) r * PLE_ROW_BYTES_BF16, want.data() + (size_t) r * PLE_HEAD_DIM);
+    long long diff = 0, first = -1;
+    for (size_t i = 0; i < got.size(); ++i) {
+        uint32_t a, b;
+        std::memcpy(&a, &got[i], 4);
+        std::memcpy(&b, &want[i], 4);
+        if (a != b) { if (first < 0) first = (long long) i; ++diff; }
+    }
+    std::printf("  %-52s %lld rows: %s\n", what, (long long) rows, diff ? "*** DIFFERS ***" : "bitwise equal");
+    if (diff) std::printf("      %lld values differ, first at %lld\n", diff, first);
+    return diff ? 1 : 0;
+}
 }  // namespace
 
 int main() {
@@ -162,6 +192,34 @@ int main() {
             uint32_t a;
             std::memcpy(&a, &v, 4);
             if (a != 0) { std::printf("  *** the Q8_0 out-of-table row does not decode to +0.0f\n"); ++bad; break; }
+        }
+    }
+    {   // BF16: every one of the 65,536 bit patterns (409.6 rows of 160 values: 410 rows, the last padded with random bits)
+        const int64_t rows = (65536 + PLE_HEAD_DIM - 1) / PLE_HEAD_DIM;
+        std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES_BF16);
+        for (auto& b : raw) b = (uint8_t) (rng() & 0xff);
+        for (uint32_t v = 0; v < 65536; ++v) {
+            raw[2 * (size_t) v] = (uint8_t) (v & 0xff);
+            raw[2 * (size_t) v + 1] = (uint8_t) (v >> 8);
+        }
+        bad += check_bf16(raw, rows, "BF16 every bit pattern");
+    }
+    {   // BF16: random rows (odd count)
+        const int64_t rows = 4096 + 37;
+        std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES_BF16);
+        for (auto& b : raw) b = (uint8_t) (rng() & 0xff);
+        bad += check_bf16(raw, rows, "BF16 random bytes (odd row count)");
+    }
+    {   // BF16: out-of-table row (zero-filled -> +0.0f)
+        const int64_t rows = 16;
+        std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES_BF16, 0);
+        bad += check_bf16(raw, rows, "BF16 out-of-table row (zero-filled)");
+        std::vector<float> want(PLE_HEAD_DIM);
+        bf16_dequant_row(raw.data(), want.data());
+        for (float v : want) {
+            uint32_t a;
+            std::memcpy(&a, &v, 4);
+            if (a != 0) { std::printf("  *** the BF16 out-of-table row does not decode to +0.0f\n"); ++bad; break; }
         }
     }
     std::printf("ple_iq4nl_dequant_test: %s\n", bad ? "FAILED" : "OK");

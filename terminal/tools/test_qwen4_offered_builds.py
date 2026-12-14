@@ -22,6 +22,8 @@ from strata_control import qwen4_family as F  # noqa: E402
 
 REPO = HERE.parents[1]
 BACKENDS = ("cuda", "hip", "metal", "sycl")
+#: the GGUF builds that can be offered: ISTA-DASLab's kquants (KQ_BUILDS) are never offered while their repo is not public (qwen4_family.KQ_PUBLIC; test_qwen4_kquants.py covers them)
+OFFERED_GGUF = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS or F.KQ_PUBLIC)
 # the packaging scripts that make each backend's package of the shape component: a script builds the standalone host when it names the strata-q4-lite target or its project
 BUILDS_HOST = re.compile(r"(--target[\s\",']+strata-q4-lite|q4lite_bin|-S\s+engine/src/q4lite|\"-S\",\s*str\([^)]*q4lite)")
 SCRIPTS = {"cuda": ("build_cuda_linux.sh", "build_cuda_windows.py", "build_cuda_linux_aarch64.sh"), "hip": ("build_hip_linux.sh",), "sycl": ("build_sycl_linux.sh", "build_sycl_windows.py")}
@@ -68,9 +70,9 @@ class OfferedBuilds(unittest.TestCase):
 
     def test_intel_arc_offers_the_gguf_builds_first_then_the_tiers_and_opens_on_ud_q4_k_xl(self):
         # Owner decision 2026-12-14 (one engine): the tiers run on `strata` on Intel Arc too, so the lists carry them (after the UD builds, which stay the recommendation); no SYCL strata-q4-lite decides it any more.
-        UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)
+        UD = tuple(g for g in OFFERED_GGUF if g not in F.GSQ_BUILDS)
         with mock.patch.object(F, "installed_engine_version", lambda components=None: None):
-            self.assertEqual(F.offered_builds("sycl"), tuple(F.GGUF_BUILDS) + tuple(F.BUILDS))
+            self.assertEqual(F.offered_builds("sycl"), OFFERED_GGUF + tuple(F.BUILDS))
             self.assertEqual(F.default_build_for("sycl"), "UD-Q4_K_XL")
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):          # the released engines
             self.assertEqual(F.offered_builds("sycl"), UD + tuple(F.BUILDS))
@@ -89,12 +91,12 @@ class OfferedBuilds(unittest.TestCase):
             self.assertEqual(tuple(b for b in F.offered_builds("hip") if b in F.BUILDS), ())
             self.assertEqual(tuple(b for b in F.offered_builds("cuda") if b in F.BUILDS), tuple(F.BUILDS))
         with mock.patch.object(F, "engine_has_program", return_value=True), mock.patch.object(F, "installed_engine_version", lambda components=None: None):   # an installed engine that holds it: AMD lists the tiers; a cuda / sycl / metal engine folder that still holds an old strata-q4-lite changes nothing
-            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
+            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
             self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, "sycl"))
             self.assertFalse(F.package_has_program(F.STRATA_PROGRAM, "cuda"))
         with mock.patch.object(F, "engine_has_program", return_value=False), mock.patch.object(F, "installed_engine_version", lambda components=None: None):  # an old engine without it on hip keeps the tiers listed (the page says it needs a newer engine)
-            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
-            self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
+            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
+            self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL")))
 
     def test_the_table_is_what_the_packaging_scripts_build(self):
         # THE packaging switch of the one-engine decision (owner 2026-12-14): package_engine.Q4LITE_PACKAGE_BACKENDS, the Control's Q4LITE_BACKENDS and PACKAGE_PROGRAMS name the same backends (hip), and a script of another backend
@@ -129,9 +131,9 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 if name == "intel":
-                    self.assertEqual(models, list(F.GGUF_BUILDS) + list(F.BUILDS), "the GGUF builds, UD-Q4_K_XL first, then the tiers (they run on `strata` here too: one engine, owner 2026-12-14)")
+                    self.assertEqual(models, list(OFFERED_GGUF) + list(F.BUILDS), "the GGUF builds, UD-Q4_K_XL first, then the tiers (they run on `strata` here too: one engine, owner 2026-12-14)")
                 elif rows:
-                    want = list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (name != "mac" or g not in F.GSQ_BUILDS)]          # (a Mac never lists ISTA-DASLab's GSQ-RCO builds)
+                    want = list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (name != "mac" or g not in F.GSQ_BUILDS)]          # (a Mac never lists ISTA-DASLab's GSQ-RCO builds)
                     self.assertEqual(models, want, name)
 
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
@@ -145,7 +147,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS))], app)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in OFFERED_GGUF if g not in ("GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-Q2_K_XL") and (gsq or g not in F.GSQ_BUILDS) and (q4km or g not in ("UD-Q4_K_M", *F.ABL_BUILDS, *F.UKIS_BUILDS))], app)
 
 
 if __name__ == "__main__":

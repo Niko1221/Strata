@@ -406,7 +406,7 @@ class Flags(unittest.TestCase):
 
     def test_the_setting_words_match_the_family_module(self):
         self.assertEqual(S.EFFORT_MODES, F.EFFORTS)
-        self.assertEqual(S.PLE_MODES, tuple(k.lower() for k in F.PLE_KINDS))
+        self.assertEqual(S.PLE_MODES, tuple(k.lower() for k in F.PLE_KINDS) + tuple(F.PLE_CHOICES))
         self.assertEqual(S.QWEN4_FAMILY, F.FAMILY)
         self.assertEqual(S.MTP_MODES, ("on", "off", "auto"))
 

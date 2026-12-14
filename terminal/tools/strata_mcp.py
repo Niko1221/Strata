@@ -918,7 +918,7 @@ class Strata:
         if qwen4_family.is_gguf_build(build):
             gfiles = qwen4_family.gguf_files(build)
             S = self.setup_module()
-            left = sum(S.qwen4_gguf_bytes(r, build) for r in ("shard1", "shard2", "mmproj") if not (folder / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
+            left = sum(S.qwen4_gguf_bytes(r, build) for r in ("shard1", qwen4_family.gguf_ple_role(build, ple), "mmproj") if not (folder / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
             mtp = str(mtp_mode).lower() != "off" and not (str(mtp_mode).lower() == "auto" and not qwen4_fit.mtp_auto_on(None if pc["unified"] else pc["vram_gib"], pc["unified"], build, pc["card_name"]))
             if mtp and not (folder / qwen4_family.gguf_mtp_rt_name(build) / "dense.bin").is_file():
                 left += qwen4_fit.gguf_mtp_fetch_bytes(build)
@@ -972,6 +972,11 @@ class Strata:
                 "dflash2_ready": qwen4_family.dflash2_ready(build, backend, [f"sm_{arch}"] if backend == "cuda" and arch else None),
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
+                # the word table choice (the kquants builds, GSQ-RCO-IQ3_S; [] elsewhere): each table's size and, for the full-precision one, the ONE line when this PC streams it from the drive
+                "ple_options": [{"id": w["id"], "label": w["label"], "kind": w["kind"], "gb": round(w["bytes"] / 1e9, 1),
+                                 "note": None if w["id"] == "default" else qwen4_fit.ple_stream_note(build, w["id"], vram_gib, ram_gib, unified=unified, mac=backend == "metal", ctx=ctx, kv=kv_eff)}
+                                for w in (qwen4_family.ple_choice_words(build) if qwen4_family.is_gguf_build(build) else [])],
+                "ple_hint": qwen4_family.PLE_CHOICE_HINT if qwen4_family.ple_choice_words(build) else None,
                 # parallel requests (the .strata builds on strata-q4-lite; READY-TO-FILL: parallel_ready stays False until Q4-CORE's batching is merged)
                 "parallel_ready": qwen4_family.parallel_offered(build, backend), "parallel_choices": list(qwen4_family.PARALLEL_CHOICES), "parallel_max": qwen4_family.PARALLEL_MAX,
                 "parallel_default": qwen4_family.parallel_for(build, None if unified else vram_gib, ctx, loop, backend=backend),
@@ -2473,7 +2478,7 @@ def shard_gaps(ggufs) -> list:
     return gaps
 
 
-def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, names=None) -> list:
+def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, names=None, ple=None) -> list:
     """The files setup fetches for one install, with the sizes it can know before the download starts:
     [{path, bytes|None, role}] where role is "model" (the shards or the pack's files) or "vision" (the picture reader).
     Empty when the setup module cannot say (the caller then falls back to the folder scan)."""
@@ -2499,7 +2504,7 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, n
             from strata_control import qwen4_family
             folder = Path(models_dir) / qwen4_family.FAMILY
             if qwen4_family.is_gguf_build(model):                                   # the fourth build: the two shards and the picture reader (a size that is not pinned yet is None)
-                for role in ("shard1", "shard2", "mmproj"):                          # the picture file always comes with the model (owner, 0.2.28): the box decides use, not the download
+                for role in ("shard1", qwen4_family.gguf_ple_role(model, ple), "mmproj"):      # the picture file always comes with the model (owner, 0.2.28): the box decides use, not the download; the PLE table is the chosen one
                     fname, size, _sha = qwen4_family.gguf_files(model)[role]
                     out.append({"path": str(folder / fname.rsplit("/", 1)[-1]), "bytes": size, "role": "vision" if role == "mmproj" else "model"})
                 return out
@@ -3074,8 +3079,9 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                      "description": "off = Drafting Off: the MTP draft layer (~5 GB) is not downloaded and the model starts without it (setup --mtp off)"},
              "tier": {"type": "string", "enum": ["auto", "A", "B", "C"],
                       "description": "Ling-3.2-Air only: the memory tier (A = all in video memory, B = video memory + RAM, C = video memory + RAM + SSD); auto (default) = what this computer holds"},
-             "ple": {"type": "string", "enum": ["q4", "q8"],
-                     "description": "Qwen4-35B-A3B only: the PLE table to download and use (q4 = 11.5 GB, the default; q8 = 21.8 GB, when the RAM holds it); omitted = what this computer holds"},
+             "ple": {"type": "string", "enum": ["q4", "q8", "default", "bf16"],
+                     "description": "Qwen4-35B-A3B only: the PLE table to download and use. Compact / Balanced / Ultra: q4 = 11.5 GB, the default; q8 = 21.8 GB, when the RAM holds it; omitted = what this "
+                                    "computer holds. The kquants builds and GSQ-RCO-IQ3_S: default = their own table (Q8_0, 21.8 GB), bf16 = the full-precision table (41.0 GB); omitted = the saved choice, else default"},
              "loop": {"type": "string", "enum": ["on", "off"],
                       "description": "Qwen4-35B-A3B only: Loop (2 steps) thinks each word twice; slower (about 40% fewer words per second while writing), a little closer to the original model; off by default (its small file is downloaded only when on)"},
              "effort": {"type": "string", "enum": ["off", "low", "high", "xhigh"],
@@ -3599,6 +3605,8 @@ class Tools:
         if md.get("qwen4"):                                     # Qwen4-35B-A3B: the PLE table and the thinking effort are its own settings (setup.py --ple, --effort)
             if ple in ("q4", "q8") and not md.get("format") == "gguf":
                 args += ["--ple", ple]
+            elif ple in ("default", "bf16") and md.get("format") == "gguf":       # the word table of a kquants build or GSQ-RCO-IQ3_S (setup keeps it in the run config: qwen4_ple)
+                args += ["--ple", ple]
             if effort in ("off", "low", "high", "xhigh"):
                 args += ["--effort", effort]
             if loop in ("on", "off"):
@@ -3628,7 +3636,7 @@ class Tools:
             except Exception:                           # noqa: BLE001 - a hint for the page: never break the plan
                 here = None
         plan = {"title": f"{families[family]['title']} {model}", "family": family, "model": model,
-                "context": context, "images": vision or "no", "download_gb": md["download_gb"], "install_names": md.get("qwen4_names"),
+                "context": context, "images": vision or "no", "download_gb": md["download_gb"], "install_names": md.get("qwen4_names"), "ple": ple,
                 "partly_downloaded": partly, "files_complete": here["complete"] if here else None,
                 "download_left_gb": here["left_gb"] if here else None, "ram": fit, "data_folder": str(target), "model_folder": str(have_dir),
                 "disk_free_gb": free,
@@ -3684,7 +3692,7 @@ class Tools:
         files = []
         if s.setup_module() is not None and folder:     # every file of this install, for a progress that counts all the parts
             files = expected_files(s.setup_module(), plan["family"], plan["model"], Path(folder).parent,
-                                   plan.get("images") in ("yes", "gpu", "cpu"), names=plan.get("install_names"))
+                                   plan.get("images") in ("yes", "gpu", "cpu"), names=plan.get("install_names"), ple=plan.get("ple"))
         s.save_state("install", {"job": job_id, "pid": p.pid, "ident": ident, "log": str(log_path),
                                  "model": plan["model"], "family": plan["family"], "folder": folder, "files": files,
                                  "total_gb": plan.get("download_gb"), "run_id": plan.get("run_id"),

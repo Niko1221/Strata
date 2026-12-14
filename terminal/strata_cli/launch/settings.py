@@ -31,8 +31,9 @@ ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "addre
 TUNE_MODES = ("quick", "thorough", "skip")
 VISION_MODES = ("off", "on", "gpu", "cpu")
 MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B-A3B only (the engine decides at start; the default there); the other models take it as nothing said
-#: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it)
-PLE_MODES = ("q4", "q8")
+#: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS + PLE_CHOICES; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it) for
+#: Compact / Balanced / Ultra; default (the build's own) or bf16 (full precision, 41 GB) for the kquants builds and GSQ-RCO-IQ3_S (qwen4_family.gguf_ple_options)
+PLE_MODES = ("q4", "q8", "default", "bf16")
 #: Qwen4-35B-A3B thinking effort (strata_control/qwen4_family.py EFFORTS; the test keeps them the same): `--effort off|low|high|xhigh`; `--thinking on|off` is the alias (on = high)
 EFFORT_MODES = ("off", "low", "high", "xhigh")
 #: Qwen4-35B-A3B Loop adapter (qwen4_family.LOOP_*): `--loop on|off`, off unless asked
@@ -623,7 +624,14 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
             row = qwen4_fit.engine_pick("hip" if v == "amd" else "sycl" if v == "intel" else "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
-    if s.ple:
+    if s.ple in ("default", "bf16") and qwen4_family.gguf_ple_options(build):          # the word table choice of the kquants builds and GSQ-RCO-IQ3_S: what it costs, and the one line when this PC streams it
+        if s.ple == "bf16":
+            size = qwen4_fit.gguf_ple_bytes(build, "bf16") / 1e9
+            note = qwen4_fit.ple_stream_note(build, "bf16", None if unified else vram_gb, ram_gb, unified=bool(unified), mac=v == "apple", ctx=s.context, kv=kv)
+            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}. {qwen4_family.PLE_BF16_LINE} +{size:.0f} GB download.", note or ""))
+    elif s.ple in ("default", "bf16"):
+        out.append(Notice("warn", f"--ple {s.ple} is not offered for {title}: it runs with its own PLE table.", ""))
+    elif s.ple:
         out.append(Notice("warn", f"--ple is not used with {title}: its PLE table is in the second file.", ""))
     if s.loop == "on":
         gbe = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"

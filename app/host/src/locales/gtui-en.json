@@ -138,5 +138,12 @@
  "q479": "A newer file (v3) of this model is available. Your current file keeps working. The update downloads {0} and replaces it only when the new file is whole and checked.",
  "q480": "Later",
  "q481": "v3 may run slower on this PC.",
- "q482": "The update first installs the newer Qwen4 engine, then downloads the new file. If the engine cannot be installed, nothing else changes."
+ "q482": "The update first installs the newer Qwen4 engine, then downloads the new file. If the engine cannot be installed, nothing else changes.",
+ "q483": "Word table",
+ "q484": "{0} · +{1} GB download",
+ "q485": "{0} · +{1} GB download · read from the disk here",
+ "q486": "Standard word table",
+ "q487": "Full-precision word table",
+ "q488": "Up to a few percent closer to the original model on Q4_K_S, no change on the smallest builds.",
+ "q489": "On this PC it is read from the disk: replies start a little slower."
 }

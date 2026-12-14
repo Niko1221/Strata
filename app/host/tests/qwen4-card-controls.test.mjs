@@ -16,10 +16,11 @@ function functionSource(name) {
   return card.slice(start, end + 3);
 }
 
-test('Qwen4Plan renders the Loop select with its info popover and nothing else', () => {
+test('Qwen4Plan renders the Loop select with its info popover, the word table select where a build offers it, and nothing else', () => {
   const plan = functionSource('Qwen4Plan');
   assert.match(plan, /tr\("Loop \(2 steps\)"\)\}<LoopInfo\/>/);
-  assert.equal((plan.match(/<Select /g) ?? []).length, 1, 'one select: Loop');
+  assert.equal((plan.match(/<Select /g) ?? []).length, 2, 'two selects: Loop, and the word table (0.2.32: the kquants builds and GSQ-RCO-IQ3_S, only when Control lists ple_options)');
+  assert.match(plan, /pleOptions\.length \?/, 'the word table select only for a build that offers the choice');
   for (const forbidden of [/<p[ >]/, /native-spill-note/, /Memory plan/i, /notes/, /Drafting/, /Context memory/, /className="small/, /Icon /, /mtp/i, /kv/i]) {
     assert.doesNotMatch(plan, forbidden, String(forbidden));
   }

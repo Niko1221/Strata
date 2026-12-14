@@ -15,6 +15,7 @@ export interface LoadInstalled {
   q4Loop?: string | null;
   /** Control's word for a Qwen4 .strata model that runs on strata-q4-lite and that the route rule now sends to the main engine (strata_control/qwen4_move.py): `ok` = the free disk and the picture reader allow the one-time move now. */
   move?: { ok?: boolean; note?: string | null; minutes?: number; pictures_dropped?: boolean } | null;
+  q4Ple?: string | null;
 }
 export interface LoadChoices {
   context: number;
@@ -30,6 +31,7 @@ export interface LoadChoices {
   q4Own: boolean;                 // a Qwen4 .strata tier (it has the Loop choice)
   tunedKv?: string;
   tunedLowRam?: string;
+  q4Ple?: string;                 // the word table (PLE) the page shows for a kquants build or GSQ-RCO-IQ3_S (absent elsewhere): another table than the saved one prepares again (setup fetches only the missing table)
 }
 /**
  * One engine (owner, 2026-12-14): the FIRST Load of a model that Control says moves to the main engine (`installed.move.ok`) is not a plain load: it answers `install` (one job with progress: the one-time move, then the
@@ -53,5 +55,6 @@ export function loadsAsIs(installed: LoadInstalled | undefined, c: LoadChoices):
     && (!installed.kv || c.kv === installed.kv || c.kv === c.tunedKv)
     && (c.lowRam === (installed.lowRamMode ?? 'auto') || c.lowRam === c.tunedLowRam)
     && !((c.isLingSelected || c.isQ4Selected) && c.lingMtp === 'on' && installed.draftLayer === false)
-    && !(c.q4Own && c.q4Loop === 'on' && installed.q4Loop !== 'on');
+    && !(c.q4Own && c.q4Loop === 'on' && installed.q4Loop !== 'on')
+    && !(c.q4Ple !== undefined && c.q4Ple !== (installed.q4Ple ?? 'default'));
 }
