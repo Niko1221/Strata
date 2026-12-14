@@ -588,6 +588,27 @@ def is_strata_build(cfg: dict | None) -> bool:
     return qwen4_family.uses_standalone_host(build, cfg.get("backend"), parallel=par, **_route(qwen4_family.saved_route_env(cfg)))
 
 
+def _repair_sycl_ple(args: list[str]) -> None:
+    """Resolve a saved container PLE path beside a .strata file already on the host (#9735)."""
+    from strata_control import qwen4_family
+
+    old_folder = Path("/work/Strata-data/models") / qwen4_family.FAMILY
+    for i, flag in enumerate(args[:-1]):
+        if flag != "--ple-gguf":
+            continue
+        old_ple = Path(args[i + 1])
+        if old_ple.parent != old_folder or old_ple.name not in qwen4_family.PLE_FILES.values() or old_ple.exists():
+            continue
+        model_arg = qwen4_family.model_arg(args)
+        if not model_arg:
+            return
+        model = Path(model_arg)
+        if not model.is_absolute() or model.suffix.lower() != ".strata" or not model.is_file():
+            return
+        if local_ple := qwen4_family.find_file(old_ple.name, model):
+            args[i + 1] = str(local_ple)
+
+
 def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a `strata-q4-lite --serve` start: the config's (setup wrote --model, --ple-gguf, --max-ctx), the options the person set by hand over them, `--pool-workers` dropped, only the flags the engine
     takes (qwen4_family.STRATA_SERVE_FLAGS), and the ones it accepts and ignores left out.  Any other flag would end the start with exit 2, so it is dropped with one line, never passed."""
@@ -597,6 +618,8 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine)]
+    if str(cfg.get("backend") or "").lower() == "sycl":
+        _repair_sycl_ple(args)
     if announce:
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)

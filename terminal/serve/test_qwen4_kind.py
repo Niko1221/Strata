@@ -405,6 +405,46 @@ class StrataServe(unittest.TestCase):
         for flag in F.ALL_LOOP_FLAGS:
             self.assertNotIn(flag, off)
 
+    def test_intel_ple_with_a_stale_container_path_uses_the_model_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            model = folder / F.build_file("Ultra")
+            model.touch()
+            ple = folder / F.PLE_FILES["Q8"]
+            ple.write_bytes(b"GGUF")
+            custom = folder / "custom.gguf"
+            custom.write_bytes(b"custom")
+            stale = f"/work/Strata-data/models/{F.FAMILY}/{ple.name}"
+            original_stat = Path.stat
+
+            def stat(path, *args, **kwargs):
+                if path == Path(stale):
+                    raise FileNotFoundError(stale)
+                return original_stat(path, *args, **kwargs)
+
+            def config(backend, table):
+                return {
+                    **self.CFG, "backend": backend, "model_name": "qwen4-35b-a3b-ultra",
+                    "args": ["--model", str(model), "--ple-gguf", str(ple), "--max-ctx", "131072"],
+                    "user_args": ["--ple-gguf", table],
+                }
+
+            with mock.patch.object(Path, "stat", stat), mock.patch.dict(F.FILES, {ple.name: (4, "")}):
+                for backend, table, expected in (
+                    ("sycl", stale, str(ple)),
+                    ("sycl", str(custom), str(custom)),
+                    ("sycl", str(folder / "missing.gguf"), str(folder / "missing.gguf")),
+                    ("cuda", stale, stale),
+                ):
+                    with self.subTest(backend=backend, table=table):
+                        cfg = config(backend, table)
+                        argv = server.engine_args(cfg, None, announce=False)
+                        self.assertEqual(argv[argv.index("--ple-gguf") + 1], expected)
+                        self.assertEqual(cfg["user_args"], ["--ple-gguf", table])
+                ple.write_bytes(b"")
+                argv = server.engine_args(config("sycl", stale), None, announce=False)
+                self.assertEqual(argv[argv.index("--ple-gguf") + 1], stale)
+
     def test_the_sidecar_key_becomes_mtp_and_spec_two(self):
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d) / F.MTP_FILE
