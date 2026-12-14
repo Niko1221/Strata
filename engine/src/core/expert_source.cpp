@@ -1731,6 +1731,9 @@ void FileExpertSource::close() {
     complement_ready_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    // If CUDA cannot prove that queued DMA has stopped or a registered range was released,
+    // keep the mmap alive until process exit rather than unmapping memory still owned by CUDA.
+    bool adaptive_file_pin_cleanup_safe = true;
 #if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     {
         std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
@@ -1738,26 +1741,39 @@ void FileExpertSource::close() {
             const cudaError_t done = cudaEventSynchronize((cudaEvent_t) adaptive_file_pin_event_);
             if (done != cudaSuccess) {
                 (void) cudaGetLastError();
-                (void) cudaDeviceSynchronize();
+                const cudaError_t sync = cudaDeviceSynchronize();
+                if (sync != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    adaptive_file_pin_cleanup_safe = false;
+                    std::fprintf(stderr, "strata: CUDA could not confirm completion of adaptive file DMA; retaining mmap until process exit\\n");
+                }
             }
         }
-        if (adaptive_file_pin_event_ != nullptr) {
+        if (adaptive_file_pin_cleanup_safe && adaptive_file_pin_event_ != nullptr) {
             (void) cudaEventDestroy((cudaEvent_t) adaptive_file_pin_event_);
             adaptive_file_pin_event_ = nullptr;
         }
-        adaptive_file_pin_event_live_ = false;
-        for (const auto& range : adaptive_file_pin_ranges_) {
-            cudaError_t unreg = cudaHostUnregister((void*) range.first);
-            if (unreg != cudaSuccess) {
-                (void) cudaGetLastError();
-                (void) cudaDeviceSynchronize();
-                unreg = cudaHostUnregister((void*) range.first);
+        if (adaptive_file_pin_cleanup_safe) adaptive_file_pin_event_live_ = false;
+        if (adaptive_file_pin_cleanup_safe) {
+            for (const auto& range : adaptive_file_pin_ranges_) {
+                cudaError_t unreg = cudaHostUnregister((void*) range.first);
+                if (unreg != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    const cudaError_t sync = cudaDeviceSynchronize();
+                    if (sync == cudaSuccess) unreg = cudaHostUnregister((void*) range.first);
+                    else (void) cudaGetLastError();
+                }
+                if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
+                else {
+                    adaptive_file_pin_cleanup_safe = false;
+                    std::fprintf(stderr, "strata: failed to unregister an adaptive file DMA range: %s; retaining mmap until process exit\\n", cudaGetErrorString(unreg));
+                }
             }
-            if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
-            else std::fprintf(stderr, "strata: failed to unregister an adaptive file DMA range: %s\n", cudaGetErrorString(unreg));
         }
-        adaptive_file_pin_ranges_.clear();
-        adaptive_file_pin_layer_ = -1;
+        if (adaptive_file_pin_cleanup_safe) {
+            adaptive_file_pin_ranges_.clear();
+            adaptive_file_pin_layer_ = -1;
+        }
     }
 #endif
     if (!maps_.empty()) {
@@ -1767,7 +1783,7 @@ void FileExpertSource::close() {
             if (m.mapping != nullptr) CloseHandle((HANDLE) m.mapping);
             if (m.file != nullptr) CloseHandle((HANDLE) m.file);
 #else
-            if (m.base != nullptr && !m.closed) munmap((void*) m.base, (size_t) m.bytes);
+            if (m.base != nullptr && !m.closed && adaptive_file_pin_cleanup_safe) munmap((void*) m.base, (size_t) m.bytes);
             if (m.fd >= 0) ::close(m.fd);
 #endif
         }
