@@ -1,0 +1,194 @@
+strata-vision: own tower (qwen3vl_merger, 27 layers, width 1152) loaded in 0.7 s, on the CPU, 16 threads
+[strata] 2026-12-15 09:13:07 engine started: C:\Users\<user>\AppData\Local\Strata\components\shapes\q4_lite\engine\0.1.79-windows-x86_64-cuda-cuda13\strata.exe --serve --draft dflash2 --mtp-draft-vocab D:\Apps\Strata-DF2\terminal\data\draft_vocab.bin --pack D:\Apps\Strata-Qwen4\pack-trunk40-gsq-iq3xxs-abl --native D:\Apps\Strata-Qwen4\qwen4-35b-a3b-gsq-iq3xxs-abl-trunk40.gguf --native-dense-gguf D:\Apps\Strata-Qwen4\qwen4-35b-a3b-gsq-iq3xxs-abl-trunk40.gguf --ple-gguf F:\models\unsloth\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf --expert-profile D:\Apps\Strata-Qwen4\expert-profile-abl.bin --expert-cache auto --prefill 4096 --max-context 524288 --kv q4_0 --kv-resident 65536 --vram-reserve-mib 1536 --draft-model F:\models\RadixArk\Qwen4-35B-A3B-Dflash2\qwen4-dflash2.q8_0.pack --draft-tap block-input --draft-fallback none --spec 6 --draft-conf 0.35 --vision --prompt-cache-tail --conversation-cache-mib 32256
+strata: sm_89 (Ada): 17 exact speed switches on by default (STRATA_SM89_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): ADAPT_LAG ATTN_DAILY GR_UP75 GU_SWIGLU QSA_ROWS B6_MMVQ_ROWS HC_UPMIX Q80_ROWS1 EXP_MODE SIDE_MIXER DEQUANT_SIDE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_CPU_SHARE_NT PREFILL_CPU_SHARE_MAX VERIFY_DEVICE_HITS
+strata generate: memory guard: limit 127.8 GiB (source: meminfo), current 28.9 GiB, reclaimable cache credited 0.0 GiB; available 98.9 GiB (MemAvailable 98.9 GiB), floor 2560 MiB
+strata generate: PCIe probe: 23.8 GB/s host->device (best of 23.8 23.7 20.8 23.8) -> pcie_frac 0.55 (default 0.55)
+strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 (on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)
+strata generate: CPU expert kernels: AVX-2
+strata generate: WARNING: --max-context 524288 is past the model's trained context of 262144 and no rope scaling is active: positions past it rotate by angles the model never saw, and it can lose track there. To extend the context: --rope-scaling yarn --rope-scale 2 (what setup writes above 262144)
+strata generate: native pack: D:\Apps\Strata-Qwen4\pack-trunk40-gsq-iq3xxs-abl experts (largest blob 1.35 MB), token embedding BF16 in mapped host memory (970 MiB, 0.6 s)
+strata generate: 172 MiB of weights loaded from D:\Apps\Strata-Qwen4\pack-trunk40-gsq-iq3xxs-abl in 0.1 s (392 canonical tensors skipped: served natively)
+native dense: blk.3.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.3.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.7.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.7.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.11.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.11.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.15.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.15.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.19.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.19.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.23.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.23.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.27.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.27.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.31.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.31.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.35.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.35.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.39.attn_k.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+native dense: blk.39.attn_v.weight is BF16 in the file: served as Q8_0 like its siblings (#4741)
+strata: STRATA_HC_Q8=1: 0.33 GiB of Q8_0 hyper-connection projections for the verify read
+strata generate: 494 native projection matrices, 1241.47 MiB of weights, in 0.6 s
+strata generate: --ple-io ram chosen by the residency policy (the table is 10.7 GiB, the expert arena still to fill 11.3 GiB and 97.6 GiB of RAM is available; STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)
+strata generate: PLE table locked in RAM (--ple-io ram chosen by the residency policy) in 7.6 s
+strata generate: profile D:\Apps\Strata-Qwen4\expert-profile-abl.bin: 10240 ranked pairs, built for 10240 slots
+strata generate: KV streaming: 65536 of 524288 cells per QSA layer in VRAM, the K/V in 2.81 GiB of pinned RAM
+strata generate: PLE on, table 160003584 rows of F:\models\unsloth\Qwen4-35B-A3B-GGUF\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+strata generate: experimental native Q6_K head, 417177600 bytes, in 0.2 s
+strata generate: GPU 0: NVIDIA GeForce RTX 4090, compute capability 8.9
+strata: pinned-memory headroom: holding 800 MiB for the buffers allocated after the expert arena (released after it: 640 MiB; kept until needed: 160 MiB; STRATA_PIN_RESERVE_MIB changes it)
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 0 in 1624 ms (STRATA_PREFILL_WARM=0 skips)
+strata generate: expert arena read through the file cache (16 of 16 probe reads from the file cache; 71.7 GiB available, 14.0 GiB of files)
+strata: pinned-memory headroom: 640 MiB handed back after the expert arena
+strata generate: expert arena: cudaHostRegister PORTABLE ok; large pages (2097152 B)
+strata generate: loaded 11.28 GiB at 8.36 GiB/s
+strata generate: CPU pool tasks/phase: 48 (automatic), participating threads: 16
+strata generate: CPU pool: 15 workers by default (24 physical cores, 32 logical processors; bounded by the performance cores and half of the efficiency cores)
+strata generate: 15 pool workers on logical processors 2,4,6,8,10,12,14,16,17,18,19,20,21,22,23, the host thread on 0 (draining too) (--host-core first)
+strata generate: CPU workers on logical processors 2,4,6,8,10,12,14,16,17,18,19,20,21,22,23 (15 workers, one per physical core; host on 0)
+strata aux cpus: not available on this system
+strata generate: expert cache auto: 18.12 GiB free, 1536 MiB reserved (+338 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 10240 slots
+strata generate: expert cache 10240 slots, 11.28 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: pre-filled 10240 of 10240 slots from the profile in 0.7 s (18483 MB/s); slot 0 verified
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 15 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.79)
+strata generate: token graph hit path: 10240 resident experts, decided on the device
+strata: prompt kernels: chunks of 1024 tokens or more run 39 of 40 layers on the fused kernels and 1 on the FP16 path; shorter chunks run 39 on the staged fused entry and 1 on the FP16 path.
+strata serve: Windows commit: 59.8 GiB left of a 147.8 GiB limit (RAM + page file); the page files may grow by 212.7 GiB more
+strata serve: every expert is in the GPU cache (10240 of 10240): the CPU prefill share has nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)
+strata serve: the prompt path borrows 1954 CUDA0 cache slots (2.15 GiB)
+strata hc: CUDA0: the hyper-connection read runs as staged (the norm per token and stream, the down projection's activations staged ahead by cp.async); checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 for the earlier ones)
+strata verify: window up to 8 tokens, 57.7 MiB of device buffers (100% VRAM resident: zero-doorbell graph)
+strata dflash2: 106299-token draft head (170.3 MiB), drafter 701 MiB of VRAM (Q8_0 weights)
+strata serve: DFlash2 drafter on (F:\models\RadixArk\Qwen4-35B-A3B-Dflash2\qwen4-dflash2.q8_0.pack, graphs captured in 6 ms); windows up to 8 tokens; no MTP layer is loaded (--draft-fallback none)
+strata serve: conversation cache: no SSD tier: no data folder (--pack is not under <data>/packs; --conversation-spill-dir sets one)
+strata serve: adaptive overlap: off: not with STRATA_ADAPT_LAG / STRATA_ADAPT_NOWAIT
+strata serve: 3420 MiB of VRAM free with everything loaded
+strata serve: after the expert cache was written 3754 MiB were free; 334 MiB were taken since (priced: 338 MiB of draft head and buffers + 192 MiB for the rest), -4 MiB of it for the rest
+strata verify: capturing the 1-token window (3420 MiB of VRAM free)
+strata verify: captured the 1-token window (upload no error, sync no error) in 6.6 ms
+strata verify: capturing the 2-token window (3410 MiB of VRAM free)
+strata verify: captured the 2-token window (upload no error, sync no error) in 5.6 ms
+strata verify: capturing the 3-token window (3402 MiB of VRAM free)
+strata verify: captured the 3-token window (upload no error, sync no error) in 5.3 ms
+strata verify: capturing the 4-token window (3394 MiB of VRAM free)
+strata verify: captured the 4-token window (upload no error, sync no error) in 6.5 ms
+strata verify: capturing the 5-token window (3386 MiB of VRAM free)
+strata verify: captured the 5-token window (upload no error, sync no error) in 5.1 ms
+strata verify: capturing the 6-token window (3378 MiB of VRAM free)
+strata verify: captured the 6-token window (upload no error, sync no error) in 4.8 ms
+strata verify: capturing the 7-token window (3371 MiB of VRAM free)
+strata verify: captured the 7-token window (upload no error, sync no error) in 5.9 ms
+strata verify: capturing the 8-token window (3361 MiB of VRAM free)
+strata verify: captured the 8-token window (upload no error, sync no error) in 5.6 ms
+strata serve: window warm-up: ms per width 1:5 2:5 3:5 4:6 5:7 6:7 7:8 8:8, total 96 ms
+strata serve: prompt 46 tokens = 0 reused + 46 read in 327 ms (140.7 tok/s), 128 generated in 381 ms (336.1 tok/s), drafts accepted 77 of 124, 1 checkpoints
+strata serve: checkpoint pool: this request took 1 checkpoint ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.14% of 51210 block reads hit VRAM, 1.8 MiB read from RAM
+strata serve: suffix drafts: 1 windows, 3 of 7 drafts accepted
+strata serve: conversation cache: parked 173 tokens in 15.1 ms; parked=1 bytes=133601508 evictions=0 snapshot_bytes=133601508 reused_kv_bytes=0
+strata serve: prompt 48 tokens = 0 reused + 48 read in 79 ms (604.0 tok/s), 512 generated in 1232 ms (415.6 tok/s), drafts accepted 320 of 488, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.73% of 523020 block reads hit VRAM, 5.6 MiB read from RAM
+strata serve: suffix drafts: 2 windows, 5 of 11 drafts accepted
+strata serve: conversation cache: parked 559 tokens in 14.9 ms; parked=2 bytes=269907928 evictions=0 snapshot_bytes=136306420 reused_kv_bytes=0
+strata: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, #136)
+strata prefill: QSA layers: norm + rope in one pass on, attention gate in the attention epilogue off
+strata serve: prompt 4064 tokens = 0 reused + 4064 read in 544 ms (7464.5 tok/s), 512 generated in 1491 ms (343.4 tok/s), drafts accepted 277 of 428, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.67% of 3420000 block reads hit VRAM, 45.5 MiB read from RAM
+strata serve: suffix drafts: 3 windows, 9 of 17 drafts accepted
+strata serve: conversation cache: parked 4575 tokens in 26.1 ms; parked=3 bytes=434519116 evictions=0 snapshot_bytes=164611188 reused_kv_bytes=0
+strata serve: prompt 16358 tokens = 0 reused + 16358 read in 2007 ms (8150.9 tok/s), 512 generated in 1304 ms (392.6 tok/s), drafts accepted 333 of 493, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.06% of 3466030 block reads hit VRAM, 131.3 MiB read from RAM
+strata serve: suffix drafts: 3 windows, 5 of 12 drafts accepted
+strata serve: conversation cache: parked 16869 tokens in 56.1 ms; parked=4 bytes=685792496 evictions=0 snapshot_bytes=251273380 reused_kv_bytes=0
+strata serve: prompt 48 tokens = 0 reused + 48 read in 119 ms (405.0 tok/s), 512 generated in 1033 ms (495.4 tok/s), drafts accepted 359 of 489, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.71% of 486670 block reads hit VRAM, 5.7 MiB read from RAM
+strata serve: suffix drafts: 2 windows, 3 of 8 drafts accepted
+strata serve: conversation cache: parked 559 tokens in 15.3 ms; parked=4 bytes=688497408 evictions=1 snapshot_bytes=136306420 reused_kv_bytes=0
+strata serve: prompt 4064 tokens = 0 reused + 4064 read in 552 ms (7356.3 tok/s), 512 generated in 1430 ms (358.1 tok/s), drafts accepted 293 of 464, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.68% of 3522610 block reads hit VRAM, 45.6 MiB read from RAM
+strata serve: suffix drafts: 4 windows, 4 of 15 drafts accepted
+strata serve: conversation cache: parked 4575 tokens in 25.1 ms; parked=4 bytes=716802176 evictions=2 snapshot_bytes=164611188 reused_kv_bytes=0
+strata serve: prompt 16358 tokens = 0 reused + 16358 read in 1963 ms (8333.9 tok/s), 512 generated in 1380 ms (371.1 tok/s), drafts accepted 309 of 450, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.01% of 3368540 block reads hit VRAM, 133.9 MiB read from RAM
+strata serve: suffix drafts: 2 windows, 4 of 6 drafts accepted
+strata serve: conversation cache: parked 16869 tokens in 54.8 ms; parked=4 bytes=803464368 evictions=3 snapshot_bytes=251273380 reused_kv_bytes=0
+strata serve: prompt 48 tokens = 0 reused + 48 read in 118 ms (407.7 tok/s), 512 generated in 1233 ms (415.3 tok/s), drafts accepted 319 of 510, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.73% of 531760 block reads hit VRAM, 5.7 MiB read from RAM
+strata serve: suffix drafts: 1 windows, 1 of 3 drafts accepted
+strata serve: conversation cache: parked 559 tokens in 24.7 ms; parked=4 bytes=688497408 evictions=4 snapshot_bytes=136306420 reused_kv_bytes=0
+strata serve: prompt 4064 tokens = 0 reused + 4064 read in 583 ms (6968.8 tok/s), 512 generated in 1540 ms (332.5 tok/s), drafts accepted 281 of 458, 1 checkpoints
+strata serve: checkpoint pool: this request took 2 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.68% of 3553390 block reads hit VRAM, 45.8 MiB read from RAM
+strata serve: suffix drafts: 4 windows, 4 of 17 drafts accepted
+strata serve: conversation cache: parked 4575 tokens in 23.7 ms; parked=4 bytes=716802176 evictions=5 snapshot_bytes=164611188 reused_kv_bytes=0
+strata serve: prompt 16358 tokens = 0 reused + 16358 read in 1966 ms (8320.5 tok/s), 512 generated in 1410 ms (363.0 tok/s), drafts accepted 307 of 481, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.07% of 3537990 block reads hit VRAM, 133.2 MiB read from RAM
+strata serve: suffix drafts: 4 windows, 4 of 12 drafts accepted
+strata serve: conversation cache: parked 16869 tokens in 61.3 ms; parked=4 bytes=803464368 evictions=6 snapshot_bytes=251273380 reused_kv_bytes=0
+strata serve: prompt 53 tokens = 0 reused + 53 read in 132 ms (402.8 tok/s), 43 generated in 75 ms (572.7 tok/s), drafts accepted 32 of 39, 1 checkpoints
+strata serve: checkpoint pool: this request took 2 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 98.18% of 13200 block reads hit VRAM, 1.0 MiB read from RAM
+strata serve: conversation cache: parked 95 tokens in 19.7 ms; parked=4 bytes=685229012 evictions=7 snapshot_bytes=133038024 reused_kv_bytes=0
+strata serve: prompt 61 tokens = 0 reused + 61 read in 101 ms (606.0 tok/s), 82 generated in 154 ms (532.1 tok/s), drafts accepted 60 of 85, 1 checkpoints
+strata serve: checkpoint pool: this request took 2 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 98.88% of 32130 block reads hit VRAM, 1.5 MiB read from RAM
+strata serve: suffix drafts: 1 windows, 1 of 5 drafts accepted
+strata serve: conversation cache: parked 142 tokens in 12.4 ms; parked=4 bytes=682298756 evictions=8 snapshot_bytes=133376164 reused_kv_bytes=0
+strata serve: prompt 56 tokens = 0 reused + 56 read in 83 ms (673.8 tok/s), 96 generated in 204 ms (469.9 tok/s), drafts accepted 66 of 102, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 98.97% of 37850 block reads hit VRAM, 1.6 MiB read from RAM
+strata serve: suffix drafts: 2 windows, 4 of 6 drafts accepted
+strata serve: conversation cache: parked 151 tokens in 35.5 ms; parked=4 bytes=651120068 evictions=9 snapshot_bytes=133432500 reused_kv_bytes=0
+strata serve: prompt 42 tokens = 0 reused + 42 read in 98 ms (427.1 tok/s), 16 generated in 43 ms (375.8 tok/s), drafts accepted 10 of 20, 1 checkpoints
+strata serve: checkpoint pool: this request took 1 checkpoint ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 97.34% of 5630 block reads hit VRAM, 0.6 MiB read from RAM
+strata serve: suffix drafts: 1 windows, 3 of 3 drafts accepted
+strata serve: conversation cache: parked 57 tokens in 12.8 ms; parked=4 bytes=532631076 evictions=10 snapshot_bytes=132784388 reused_kv_bytes=0
+strata serve: prompt 4060 tokens = 0 reused + 4060 read in 587 ms (6917.9 tok/s), 23 generated in 70 ms (328.2 tok/s), drafts accepted 13 of 29, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 95.82% of 215660 block reads hit VRAM, 36.4 MiB read from RAM
+strata serve: conversation cache: parked 4082 tokens in 32.5 ms; parked=4 bytes=560738572 evictions=11 snapshot_bytes=161145520 reused_kv_bytes=0
+strata serve: prompt 4060 tokens = 0 reused + 4060 read in 617 ms (6582.0 tok/s), 34 generated in 73 ms (463.9 tok/s), drafts accepted 24 of 33, 1 checkpoints
+strata serve: checkpoint pool: this request took 2 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 96.15% of 236210 block reads hit VRAM, 36.6 MiB read from RAM
+strata serve: conversation cache: parked 4093 tokens in 30.4 ms; parked=4 bytes=588592452 evictions=12 snapshot_bytes=161230044 reused_kv_bytes=0
+strata serve: prompt 16353 tokens = 0 reused + 16353 read in 1968 ms (8310.9 tok/s), 19 generated in 37 ms (508.7 tok/s), drafts accepted 14 of 14, 1 checkpoints
+strata serve: checkpoint pool: this request took 2 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 87.39% of 112970 block reads hit VRAM, 57.4 MiB read from RAM
+strata serve: conversation cache: parked 16371 tokens in 54.5 ms; parked=4 bytes=702911320 evictions=13 snapshot_bytes=247751368 reused_kv_bytes=0
+strata serve: prompt 16361 tokens = 0 reused + 16361 read in 1945 ms (8411.1 tok/s), 528 generated in 1336 ms (395.1 tok/s), drafts accepted 339 of 484, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.18% of 3471270 block reads hit VRAM, 114.3 MiB read from RAM
+strata serve: suffix drafts: 1 windows, 2 of 4 drafts accepted
+strata serve: conversation cache: parked 16888 tokens in 61.6 ms; parked=4 bytes=821518160 evictions=14 snapshot_bytes=251391228 reused_kv_bytes=0
+strata serve: prompt 195 tokens = 0 reused + 195 read in 201 ms (968.3 tok/s), 46 generated in 96 ms (478.6 tok/s), drafts accepted 34 of 52, 1 checkpoints
+strata serve: checkpoint pool: this request took 2 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 98.35% of 37020 block reads hit VRAM, 2.5 MiB read from RAM
+strata serve: conversation cache: parked 240 tokens in 16.7 ms; parked=4 bytes=794430692 evictions=15 snapshot_bytes=134058052 reused_kv_bytes=0
+strata serve: prompt 205 tokens = 0 reused + 205 read in 159 ms (1293.2 tok/s), 55 generated in 125 ms (441.8 tok/s), drafts accepted 38 of 67, 1 checkpoints
+strata serve: checkpoint pool: this request took 3 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 98.70% of 50840 block reads hit VRAM, 2.7 MiB read from RAM
+strata serve: conversation cache: parked 259 tokens in 22.4 ms; parked=4 bytes=767394496 evictions=16 snapshot_bytes=134193848 reused_kv_bytes=0
+strata serve: prompt 222 tokens = 0 reused + 222 read in 164 ms (1350.1 tok/s), 70 generated in 204 ms (342.9 tok/s), drafts accepted 43 of 114, 1 checkpoints
+strata serve: checkpoint pool: this request took 2 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 99.22% of 93110 block reads hit VRAM, 2.9 MiB read from RAM
+strata serve: suffix drafts: 1 windows, 1 of 3 drafts accepted
+strata serve: conversation cache: parked 291 tokens in 20.8 ms; parked=4 bytes=654062452 evictions=17 snapshot_bytes=134419324 reused_kv_bytes=0
+strata serve: prompt 209 tokens = 0 reused + 209 read in 163 ms (1285.9 tok/s), 60 generated in 184 ms (326.5 tok/s), drafts accepted 37 of 84, 1 checkpoints
+strata serve: checkpoint pool: this request took 2 checkpoints ready from the pool and allocated 0 fresh
+strata serve: KV streaming: 98.98% of 66910 block reads hit VRAM, 2.7 MiB read from RAM
