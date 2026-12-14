@@ -126,6 +126,43 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
+/// Strided prompt landmark tap: out[r][:n_embd] = mean over hc of R[r * stride], r = 0..rows-1.
+void df2_tap_rows_strided(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, int stride, void* stream);
+/// Write BF16 K/V rows into a linear long-range KV pool [heads][pool_cap][128] at slot_ids[r] and record pos_to_slot[pos[r]] = slot.
+void df2_kv_pool_write_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const int32_t* slot_ids,
+                            const float* table, uint16_t* kpool, uint16_t* vpool, int pool_cap, int rows, int heads, float eps,
+                            int32_t* pos_to_slot, int pos_map_cap, void* stream);
+/// Dual BF16 KV write: writes local ring [heads][ring_slots][128] AND mirrors into long pool [heads][pool_cap][128] at (*long_slot0 + r) % pool_cap.
+void df2_kv_ring_bf16_dual(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                           uint16_t* kring, uint16_t* vring, int ring_slots,
+                           uint16_t* kpool, uint16_t* vpool, int pool_cap, const int32_t* long_slot0,
+                           int32_t* pos_to_slot, int pos_map_cap,
+                           int rows, int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+/// Build deduplicated long-range landmark slot list from target QSA layer-39 sel_ids (<= max_long <= 1024 slots).
+void df2_build_sparse_slots(const int32_t* qsa_sel_row, int sel_cap, const int32_t* pos_to_slot, int pos_map_cap,
+                            const int32_t* anchor_pos, int local_keep, int max_long, int stride,
+                            int32_t* out_slots, int32_t* out_nlong, void* stream);
+void df2_gather_rope_sparse_kv(uint16_t* const* kpool_ptrs, uint16_t* const* vpool_ptrs, int pool_cap,
+                               const int32_t* sparse_slots, const int32_t* n_long_ptr,
+                               const int32_t* anchor_pos, int local_keep, int max_long,
+                               const double* rope_inv, uint16_t* ksparse_all, uint16_t* vsparse_all,
+                               int n_layers, int kv_heads, void* stream);
+/// R9700 QSA-sparse BF16 WMMA attention: attends over n_long QSA-selected long-range keys + n_local recent ring keys + n_draft_kv Eagle-3 drafted keys + 8 block keys (<= 2063 total).
+void df2_attention_bf16_sparse(const float* q, const uint16_t* kring, const uint16_t* vring,
+                               const uint16_t* kpool, const uint16_t* vpool, int pool_cap,
+                               const int32_t* sparse_slots, const int32_t* n_long_ptr, int local_keep,
+                               const float* kdraft, const float* vdraft, const int32_t* n_draft_kv_ptr,
+                               const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                               int ring_slots, int window, int q_heads, int kv_heads,
+                               float* part, void* xq, float* xd, void* stream,
+                               const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+/// Eagle-3 helper: gather + quantize up to 4 rows of fn starting at *src_row0 (count = *n_prefix) for eagle_proj GEMM.
+void df2_eagle_gather_quant(const float* fn, const int32_t* src_row0_ptr, const int32_t* n_prefix_ptr, int N,
+                            void* xq, float* xd, void* stream);
+/// Eagle-3 helper: inject h[r] += feat[r] for r < *n_prefix_ptr.
+void df2_eagle_inject(float* h, const float* feat, const int32_t* n_prefix_ptr, int N, void* stream);
+/// Fill pos[r] = pos0 + r * stride and slot_ids[r] = (slot0 + r) % pool_cap.
+void df2_iota_pos_strided(int32_t* pos, int32_t* slot_ids, int32_t pos0, int stride, int32_t slot0, int pool_cap, int rows, void* stream);
 
 /// R9700 Tree16 Bayes-optimal DFlash2 tree selector (T <= 16, rows in [1, 14]).
 /// Provably maximizes E[C] = 1 + sum_{u=1..N-1} reach(u) over 1-block (wide) or 2-block chained (deep+forked) DFlash2 candidates.

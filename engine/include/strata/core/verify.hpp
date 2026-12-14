@@ -158,6 +158,9 @@ public:
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+    /// Read-only access to the latest QSA layer's selected cell IDs [T, cap] on device (R9700 sparse drafter KV).
+    const int32_t* qsa_sel_dev() const { return sel_; }
+    int64_t qsa_sel_cap() const { return cap_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
     /// checks its T rows on the device beside the greedy pick (logits_nonfinite_rows into mapped flags, read after

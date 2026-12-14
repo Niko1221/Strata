@@ -144,6 +144,15 @@ public:
     /// at RoPE `s_start..s_start+n_prefix-1` and MASK in remaining slots, outputting `8 - n_prefix` new drafts.
     bool draft_block_overlap(int64_t s_start, const int32_t* prefix_toks, int n_prefix,
                              int32_t* drafts, float* probs, int& n_out, std::string& err);
+    /// R9700 Addition 1: 128K QSA-sparse drafter KV pool + Eagle-3 feature-conditioned adapter.
+    bool sparse_kv_enabled() const { return sparse_kv_on_; }
+    bool has_eagle_proj() const { return has_eagle_proj_; }
+    void reset_long_pool(int prompt_stride = 1);
+    bool context_long(const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err);
+    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
+    /// Eagle-3 feature-conditioned overlap draft (uses Block-1 saved fn_ + kdraft_/vdraft_ + eagle_proj.weight).
+    bool draft_block_eagle(int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix, int n_draft_kv,
+                           int32_t* drafts, float* probs, int& n_out, std::string& err);
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
@@ -260,6 +269,35 @@ private:
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
+    cudaGraphExec_t exec_eagle_[5] = {};
+    double ms_eagle_gpu = 0.0;
+    int eagle_rounds = 0;
+    // ---- R9700 Addition 1: 128K QSA-sparse KV pool & Eagle-3 feature conditioning
+    static constexpr int kPosMapCap = 135168;
+    bool sparse_kv_on_ = false;
+    bool has_eagle_proj_ = false;
+    int long_cap_ = 0;
+    int long_cursor_ = 0;
+    int long_stride_ = 1;
+    int local_keep_ = 1912;
+    int max_long_keys_ = 128;
+    uint16_t* kpool_[kMaxLayers] = {};
+    uint16_t* vpool_[kMaxLayers] = {};
+    uint16_t* ksparse_all_ = nullptr;
+    uint16_t* vsparse_all_ = nullptr;
+    int32_t* pos_to_slot_ = nullptr;
+    int32_t* d_sparse_slots_ = nullptr;
+    int32_t* d_nlong_ = nullptr;
+    int32_t* d_long_slots_tmp_ = nullptr;
+    const int32_t* qsa_sel_row_ = nullptr;
+    int qsa_sel_cap_ = 0;
+    // Eagle-3 Block-1 -> Block-2 saved hidden state + drafted K/V
+    float* fn_save_ = nullptr;
+    float* eagle_feat_ = nullptr;
+    float* kdraft_[kMaxLayers] = {};
+    float* vdraft_[kMaxLayers] = {};
+    bool record_block_eagle(cudaStream_t cs, int n_prefix, std::string& err, bool rope = true);
+    bool capture_eagle(int n_prefix, std::string& err);
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;

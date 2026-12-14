@@ -79,7 +79,17 @@ Dflash2Drafter::~Dflash2Drafter() {
         if (e) cudaGraphExecDestroy(e);
     for (cudaGraphExec_t& e : exec_tree_)
         if (e) cudaGraphExecDestroy(e);
+    if (timing_ && rounds > 0) {
+        std::fprintf(stderr, "strata dflash2: timing b1=%d rds %.3f ms_gpu/rd (wall %.3f ms/rd), eagle_b2=%d rds %.3f ms_gpu/call (total_gpu %.3f ms/rd)\n",
+                     rounds, ms_gpu / rounds, ms_draft / rounds, eagle_rounds,
+                     eagle_rounds > 0 ? ms_eagle_gpu / eagle_rounds : 0.0,
+                     (ms_gpu + ms_eagle_gpu) / rounds);
+    }
+    for (cudaGraphExec_t& e : exec_eagle_)
+        if (e) cudaGraphExecDestroy(e);
     auto fr = [](void* p) { if (p) cudaFree(p); };
+    for (int l = 0; l < kMaxLayers; ++l) { fr(kpool_[l]); fr(vpool_[l]); fr(kdraft_[l]); fr(vdraft_[l]); }
+    fr(pos_to_slot_); fr(d_sparse_slots_); fr(d_nlong_); fr(d_long_slots_tmp_); fr(ksparse_all_); fr(vsparse_all_); fr(fn_save_); fr(eagle_feat_);
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
@@ -346,6 +356,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         if ((pred.dtype != "bf16" && pred.dtype != "q4_0") || pred.dtype != succ.dtype ||
             pred.rows != vocab_ || succ.rows != vocab_ || pred.cols != rank_ || succ.cols != rank_)
             throw std::runtime_error("dflash2: selector codebooks disagree with the pack geometry");
+        has_eagle_proj_ = false;
+        for (const Tensor& t : tensors_) {
+            if (t.name == "eagle_proj.weight") {
+                matrix("eagle_proj.weight", N_, N_);
+                has_eagle_proj_ = true;
+                break;
+            }
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -439,7 +457,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&part_, (size_t) kernels::kDf2MaxChunks * (NH_ / 4) * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     ok = ok && dev(&landing_, (size_t) std::max<int>(kRows, strata::kernels::kVerifyLongT) * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
-    ring_bf16_ = kernels::df2_bf16_ring_supported();
+    ring_bf16_ = kernels::df2_bf16_ring_supported() || r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
     const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
     for (int l = 0; ok && l < L_; ++l) {
         ok = cudaMalloc(&kring_[l], ring_bytes) == cudaSuccess && cudaMalloc(&vring_[l], ring_bytes) == cudaSuccess;
@@ -468,6 +486,56 @@ bool Dflash2Drafter::alloc(std::string& err) {
     cudaMemset(xqc_, 0, B * context_width + 4096);
     cudaMemset(xdc_, 0, (B * context_width / 32 + 64) * 4);
     for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, ring_bytes); cudaMemset(vring_[l], 0, ring_bytes); }
+    // R9700 Addition 1: 128K QSA-sparse BF16 drafter KV pool (strictly gated on STRATA_R9700_Q4=1)
+    sparse_kv_on_ = ring_bf16_ && r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
+    if (sparse_kv_on_) {
+        const char* ce = std::getenv("STRATA_R9700_Q4_DF2_LONG_CAP");
+        long_cap_ = (ce && ce[0]) ? std::clamp(std::atoi(ce), 4096, 65536) : 24576;
+        const char* le = std::getenv("STRATA_R9700_Q4_DF2_LOCAL_KEEP");
+        local_keep_ = (le && le[0]) ? std::clamp(std::atoi(le), 256, 2048) : 1912;
+        const char* me = std::getenv("STRATA_R9700_Q4_DF2_MAX_LONG");
+        max_long_keys_ = (me && me[0]) ? std::clamp(std::atoi(me), 32, 1024) : 128;
+        const size_t pool_bytes = (size_t) long_cap_ * (size_t) NKV_ * (size_t) HD_ * sizeof(uint16_t);
+        const size_t sp_elems = (size_t) L_ * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
+        bool pok = true;
+        for (int l = 0; pok && l < L_; ++l) {
+            pok = cudaMalloc((void**) &kpool_[l], pool_bytes) == cudaSuccess &&
+                  cudaMalloc((void**) &vpool_[l], pool_bytes) == cudaSuccess;
+            if (pok) vram_ += 2 * (uint64_t) pool_bytes;
+        }
+        pok = pok && dev(&pos_to_slot_, (size_t) kPosMapCap) && dev(&d_sparse_slots_, 1024) &&
+              dev(&d_nlong_, 1) && dev(&d_long_slots_tmp_, 1024) &&
+              dev(&ksparse_all_, sp_elems) && dev(&vsparse_all_, sp_elems);
+        if (pok) {
+            cudaMemset(pos_to_slot_, 0xff, (size_t) kPosMapCap * sizeof(int32_t));
+            cudaMemset(d_nlong_, 0, sizeof(int32_t));
+            std::fprintf(stderr, "strata dflash2: R9700 128K QSA-sparse KV pool active (%d BF16 slots, %.1f MiB, local=%d + long<=%d)\n",
+                         long_cap_, (double) (2 * (uint64_t) L_ * pool_bytes) / 1048576.0, local_keep_, max_long_keys_);
+        } else {
+            (void) cudaGetLastError();
+            for (int l = 0; l < L_; ++l) { if (kpool_[l]) cudaFree(kpool_[l]); if (vpool_[l]) cudaFree(vpool_[l]); kpool_[l] = vpool_[l] = nullptr; }
+            if (pos_to_slot_) { cudaFree(pos_to_slot_); pos_to_slot_ = nullptr; }
+            if (d_sparse_slots_) { cudaFree(d_sparse_slots_); d_sparse_slots_ = nullptr; }
+            if (d_nlong_) { cudaFree(d_nlong_); d_nlong_ = nullptr; }
+            if (d_long_slots_tmp_) { cudaFree(d_long_slots_tmp_); d_long_slots_tmp_ = nullptr; }
+            if (ksparse_all_) { cudaFree(ksparse_all_); ksparse_all_ = nullptr; }
+            if (vsparse_all_) { cudaFree(vsparse_all_); vsparse_all_ = nullptr; }
+            sparse_kv_on_ = false;
+            long_cap_ = 0;
+        }
+    }
+    if (has_eagle_proj_ && r9700_q4_draft_active()) {
+        bool eok = dev(&fn_save_, B * (size_t) N_) && dev(&eagle_feat_, 4 * (size_t) N_);
+        for (int l = 0; eok && l < L_; ++l) {
+            eok = dev(&kdraft_[l], B * (size_t) NKV_ * (size_t) HD_) && dev(&vdraft_[l], B * (size_t) NKV_ * (size_t) HD_);
+        }
+        if (eok) {
+            std::fprintf(stderr, "strata dflash2: R9700 Eagle-3 feature-conditioned adapter active (eagle_proj.weight + drafted KV)\n");
+        } else {
+            (void) cudaGetLastError();
+            has_eagle_proj_ = false;
+        }
+    }
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 
@@ -687,7 +755,12 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xq, xd, /*prefer_tc=*/true);
             stamp("gemm:kp");
-            if (ring_bf16_)
+            if (ring_bf16_ && sparse_kv_on_ && kpool_[l] != nullptr)
+                df2_kv_ring_bf16_dual(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_,
+                                      static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing,
+                                      kpool_[l], vpool_[l], long_cap_, d_meta_ + 19, pos_to_slot_, kPosMapCap,
+                                      n, NKV_, eps_, cs, tag_, d_meta_ + 18);
+            else if (ring_bf16_)
                 df2_kv_ring_bf16(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing, n, NKV_, eps_, cs, tag_, d_meta_ + 18);
             else
                 df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, static_cast<float*>(kring_[l]), static_cast<float*>(vring_[l]), kRing, n, NKV_, eps_, cs, tag_, d_meta_ + 18);
@@ -756,9 +829,21 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             stamp("gemm:qp");
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
             stamp("df2_norm_rope_qk");
+            if (has_eagle_proj_ && kdraft_[l] != nullptr) {
+                const size_t dkv_b = (size_t) B * (size_t) NKV_ * (size_t) HD_ * sizeof(float);
+                cudaMemcpyAsync(kdraft_[l], kblk_, dkv_b, cudaMemcpyDeviceToDevice, cs);
+                cudaMemcpyAsync(vdraft_[l], v_, dkv_b, cudaMemcpyDeviceToDevice, cs);
+            }
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
             if (!skip_part("attn")) {
-                if (ring_bf16_)
+                if (ring_bf16_ && sparse_kv_on_ && ksparse_all_ != nullptr) {
+                    const size_t sp_off = (size_t) l * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
+                    df2_attention_bf16_sparse(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]),
+                                              ksparse_all_ + sp_off, vsparse_all_ + sp_off, max_long_keys_, nullptr, d_nlong_, local_keep_,
+                                              nullptr, nullptr, nullptr, kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_,
+                                              part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal);
+                }
+                else if (ring_bf16_)
                     df2_attention_bf16(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]), kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal);
                 else
                     df2_attention(qn_, static_cast<const float*>(kring_[l]), static_cast<const float*>(vring_[l]), kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal);
@@ -783,6 +868,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
+        if (has_eagle_proj_ && fn_save_ != nullptr)
+            cudaMemcpyAsync(fn_save_, fn_, (size_t) B * (size_t) N_ * sizeof(float), cudaMemcpyDeviceToDevice, cs);
         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
@@ -1186,6 +1273,55 @@ void Dflash2Drafter::invalidate_ring() {
     ++epoch_;
     ring_hi_ = 0;
     for (int64_t& t : slot_pos_) t = -1;
+    if (sparse_kv_on_) reset_long_pool(1);
+}
+
+void Dflash2Drafter::reset_long_pool(int prompt_stride) {
+    if (!sparse_kv_on_) return;
+    const OnDevice on_device(device_);
+    long_cursor_ = 0;
+    long_stride_ = std::max(1, prompt_stride);
+    qsa_sel_row_ = nullptr;
+    qsa_sel_cap_ = 0;
+    if (pos_to_slot_) cudaMemsetAsync(pos_to_slot_, 0xff, (size_t) kPosMapCap * sizeof(int32_t), cs_);
+    if (d_nlong_) cudaMemsetAsync(d_nlong_, 0, sizeof(int32_t), cs_);
+}
+
+bool Dflash2Drafter::context_long(const float* taps, int64_t n, int64_t pos0, int stride, std::string& err) {
+    if (!sparse_kv_on_ || n <= 0) return true;
+    if (!context_wait(err)) return false;
+    const OnDevice on_device(device_);
+    const int tap_n = (int) taps_.size() * N_;
+    if (!ensure_ctx_batch(err)) return false;
+    auto* cb = ctx_batch_;
+    const int B = std::min(cb->batch_b, 1024);
+    try {
+        for (int64_t r0 = 0; r0 < n; r0 += B) {
+            const int m = (int) std::min<int64_t>(B, n - r0);
+            const int slot0 = long_cursor_ % long_cap_;
+            kernels::df2_iota_pos_strided(cb->pos, d_long_slots_tmp_, (int32_t) (pos0 + r0 * stride), stride, slot0, long_cap_, m, cs_);
+            kernels::df2_quant_rows(taps + (size_t) r0 * (size_t) tap_n, tap_n, m, cb->xqc, cb->xdc, cs_);
+            gemm({"fc.weight"}, {cb->fcy}, m, cs_, cb->xqc, cb->xdc, /*prefer_tc=*/true);
+            kernels::df2_rms_quant(cb->fcy, f32("hidden_norm.weight"), nullptr, m, N_, eps_, cb->xqc, cb->xdc, cs_);
+            kernels::df2_rope_table_inv(cb->pos, m, rope_inv_, cb->rt, cs_);
+            for (int l = 0; l < L_; ++l) {
+                const std::string p = "layers." + std::to_string(l) + ".";
+                const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
+                gemm({kp.c_str(), vp.c_str()}, {cb->kc, cb->vc}, m, cs_, cb->xqc, cb->xdc, /*prefer_tc=*/true);
+                kernels::df2_kv_pool_write_bf16(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, d_long_slots_tmp_, cb->rt,
+                                                kpool_[l], vpool_[l], long_cap_, m, NKV_, eps_, pos_to_slot_, kPosMapCap, cs_);
+            }
+            long_cursor_ += m;
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2 context_long: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
 }
 
 void Dflash2Drafter::stash_push(Lineage&& l) {
@@ -1467,13 +1603,24 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                         const std::string p = "layers." + std::to_string(l) + ".";
                         const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
                         gemm({kp.c_str(), vp.c_str()}, {cb->kc, cb->vc}, m, cs_, cb->xqc, cb->xdc, /*prefer_tc=*/true);
-                        if (ring_bf16_)
+                        if (ring_bf16_ && sparse_kv_on_ && kpool_[l] != nullptr) {
+                            if (l == 0) {
+                                h_meta_[19] = long_cursor_ % long_cap_;
+                                std::atomic_thread_fence(std::memory_order_seq_cst);
+                                kernels::copy_i32_from_mapped(d_meta_ + 19, m_meta_ + 19, 1, cs_);
+                            }
+                            kernels::df2_kv_ring_bf16_dual(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, cb->rt,
+                                                           static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing,
+                                                           kpool_[l], vpool_[l], long_cap_, d_meta_ + 19, pos_to_slot_, kPosMapCap,
+                                                           m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
+                        } else if (ring_bf16_)
                             kernels::df2_kv_ring_bf16(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, cb->rt,
                                                       static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
                         else
                             kernels::df2_kv_ring(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, cb->rt,
                                                  static_cast<float*>(kring_[l]), static_cast<float*>(vring_[l]), kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + 18);
                     }
+                    if (sparse_kv_on_) long_cursor_ += m;
                     for (int i = 0; i < m; ++i)
                         slot_pos_[(size_t) ((pos0 + r0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + r0 + i);
                 }
@@ -1495,6 +1642,8 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         const int m = (int) std::min<int64_t>(kRows, n - r0);
         for (int i = 0; i < m; ++i) h_meta_[i] = (int32_t) (pos0 + r0 + i);
         h_meta_[18] = epoch_;
+        h_meta_[19] = sparse_kv_on_ ? (long_cursor_ % long_cap_) : -1;
+        if (sparse_kv_on_) long_cursor_ += m;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
         log_stage(pos0 + r0, m);
@@ -1514,6 +1663,8 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
     const OnDevice on_device(device_);
     for (int i = 0; i < (int) n; ++i) h_meta_[i] = (int32_t) (pos0 + i);
     h_meta_[18] = epoch_;
+    h_meta_[19] = sparse_kv_on_ ? (long_cursor_ % long_cap_) : -1;
+    if (sparse_kv_on_) long_cursor_ += (int) n;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     log_stage(pos0, (int) n);
@@ -1655,12 +1806,23 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[16] = anchor;
     h_meta_[18] = epoch_;
     h_meta_[17] = (int32_t) s;
+    h_meta_[19] = (!wide && sparse_kv_on_) ? (long_cursor_ % long_cap_) : -1;
+    if (!wide && sparse_kv_on_) long_cursor_ += n_new;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
+    if (sparse_kv_on_ && d_sparse_slots_ != nullptr && d_nlong_ != nullptr && ksparse_all_ != nullptr) {
+        kernels::copy_i32_from_mapped(d_meta_ + 17, m_meta_ + 17, 1, cs_);
+        kernels::df2_build_sparse_slots(qsa_sel_row_, qsa_sel_cap_, pos_to_slot_, kPosMapCap,
+                                        d_meta_ + 17, local_keep_, max_long_keys_, long_stride_,
+                                        d_sparse_slots_, d_nlong_, cs_);
+        kernels::df2_gather_rope_sparse_kv(kpool_, vpool_, long_cap_, d_sparse_slots_, d_nlong_,
+                                           d_meta_ + 17, local_keep_, max_long_keys_, rope_inv_,
+                                           ksparse_all_, vsparse_all_, L_, NKV_, cs_);
+    }
     if (prof_) {   // the same round without its graph, an event after every stage
         cudaStreamSynchronize(cs_);
         for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);   // the stamps of context() calls are not a round
@@ -1734,6 +1896,154 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
         }
     }
     if (cudaMemcpy(tags.data(), tag_, (size_t) kRing * 8, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "dflash2: debug tag copy"; return false; }
+    return true;
+}
+
+bool Dflash2Drafter::record_block_eagle(cudaStream_t cs, int n_prefix, std::string& err, bool rope) {
+    using namespace kernels;
+    try {
+        static const bool causal = [] {
+            const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
+            return dflash2_causal_attention(mode ? mode : "", kGeometryName);
+        }();
+        const int B = kRows;
+        const int n_out_rows = std::clamp(kRows - n_prefix, 1, ndraft_);
+        if (rope) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
+        df2_eagle_gather_quant(fn_save_, d_meta_ + 21, d_meta_ + 20, N_, xqp_, xdp_, cs);
+        gemm({"eagle_proj.weight"}, {eagle_feat_}, 4, cs, xqp_, xdp_);
+        embed_(d_meta_ + 24, B, h_, cs);
+        df2_eagle_inject(h_, eagle_feat_, d_meta_ + 20, N_, cs);
+        df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
+        for (int l = 0; l < L_; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const float* base_a = f32(p + "attention_conv.base_kernel");
+            const float* base_m = f32(p + "mlp_conv.base_kernel");
+            const std::string akp = p + "attention_conv.kernel_projection.weight", mkp = p + "mlp_conv.kernel_projection.weight";
+            const std::string qp = p + "self_attn.q_proj.weight", kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
+            const std::string gp = p + "mlp.gate_proj.weight", up = p + "mlp.up_proj.weight";
+            const std::string op = p + "self_attn.o_proj.weight";
+            gemm({akp.c_str()}, {dyn_}, B, cs, xqp_, xdp_);
+            df2_conv_quant(xn_, dyn_, conv_stride(), base_a, B, N_, group_, xqp_, xdp_, cs);
+            gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, cs, xqp_, xdp_);
+            df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
+            const size_t sp_off = (size_t) l * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
+            df2_attention_bf16_sparse(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]),
+                                      (sparse_kv_on_ && ksparse_all_) ? (ksparse_all_ + sp_off) : nullptr,
+                                      (sparse_kv_on_ && vsparse_all_) ? (vsparse_all_ + sp_off) : nullptr,
+                                      (sparse_kv_on_ && ksparse_all_) ? max_long_keys_ : 0, nullptr,
+                                      (sparse_kv_on_ && ksparse_all_) ? d_nlong_ : nullptr, local_keep_,
+                                      kdraft_[l], vdraft_[l], d_meta_ + 22, kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_,
+                                      part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal);
+            gemm({op.c_str()}, {o_}, B, cs, xqp_, xdp_);
+            df2_conv_rms_quant(o_, dyn_ + conv_stride() / 2, conv_stride(), base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs);
+            gemm({mkp.c_str()}, {dyn_}, B, cs, xqp_, xdp_);
+            df2_conv_quant(xn_, dyn_, conv_stride(), base_m, B, N_, group_, xqp_, xdp_, cs);
+            gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs, xqp_, xdp_);
+            df2_swiglu_quant(gate_, up_, B, I_, xqp_, xdp_, cs);
+            gemm({(p + "mlp.down_proj.weight").c_str()}, {mlp_}, B, cs, xqp_, xdp_);
+            const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
+            df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
+        }
+        // Only run vocab head & bilinear selector on MASK output rows [n_prefix..7] with exact prev = prefix_toks[n_prefix-1]!
+        const float* fn_out = fn_ + (size_t) n_prefix * (size_t) N_;
+        native_quantize_q8_1(fn_out, xq_, N_, n_out_rows, cs);
+        df2_quant_rows(fn_out, N_, n_out_rows, xqp_, xdp_, cs);
+        const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr && ev_hs_[1] != nullptr;
+        if (hs_fork) {
+            cudaEventRecord(ev_hs_[0], cs);
+            cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, n_out_rows, cs2_, xqp_, xdp_);
+            cudaEventRecord(ev_hs_[1], cs2_);
+        }
+        static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
+        if (il_on && native_mmvq_il_supported(head_type_, n_out_rows, (int) n_dvocab_)) {
+            native_q8_1_interleave(xq_, xil_, N_, n_out_rows, cs);
+            native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, n_out_rows, cs);
+        } else
+            native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, n_out_rows, cs);
+        df2_topk(logits_, (int) n_dvocab_, dvocab_, n_out_rows, topscratch_, topval_, toptok_, cs);
+        if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
+        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, n_out_rows, cs, xqp_, xdp_);
+        const auto& pred_t = find("candidate_selector.predecessor_codebook");
+        const auto& succ_t = find("candidate_selector.successor_codebook");
+        const bool cb_q4 = pred_t.dtype == "q4_0";
+        df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                   reinterpret_cast<const uint16_t*>(blob_ + succ_t.off), rank_, n_out_rows, d_meta_ + 16,
+                   out_tok_, out_prob_, cs, cb_q4, reinterpret_cast<float*>(topscratch_));
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    return true;
+}
+
+bool Dflash2Drafter::capture_eagle(int n_prefix, std::string& err) {
+    cudaGraphExec_t& slot = exec_eagle_[n_prefix];
+    if (slot) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: eagle begin capture"; return false; }
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+    kernels::df2_rope_table_inv(d_meta_ + 8, kRows, rope_inv_, rt_blk_, cs_);
+    const bool ok = record_block_eagle(cs_, n_prefix, err, false);
+    cudaGraph_t graph = nullptr;
+    cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
+    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&slot, graph, 0);
+    if (graph) cudaGraphDestroy(graph);
+    if (ce != cudaSuccess) { err = std::string("dflash2: eagle capture: ") + cudaGetErrorString(ce); return false; }
+    if (cudaGraphUpload(slot, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) (void) cudaGetLastError();
+    return true;
+}
+
+bool Dflash2Drafter::draft_block_eagle(int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix, int n_draft_kv,
+                                       int32_t* drafts, float* probs, int& n_out, std::string& err) {
+    if (!has_eagle_proj_ || fn_save_ == nullptr || eagle_feat_ == nullptr || n_prefix < 1 || n_prefix > 4)
+        return draft_block_overlap(s_start, prefix_toks, n_prefix, drafts, probs, n_out, err);
+    n_out = 0;
+    if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (!context_wait(err)) return false;
+    const OnDevice on_device(device_);
+    cudaGraphExec_t& ex = exec_eagle_[n_prefix];
+    if (!prof_ && !ex) {
+        for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s_start + i); }
+        h_meta_[20] = n_prefix; h_meta_[21] = src_row0; h_meta_[22] = n_draft_kv;
+        if (!capture_eagle(n_prefix, err)) return false;
+    }
+    for (int i = 0; i < 8; ++i) { h_meta_[i] = 0; h_meta_[8 + i] = (int32_t) (s_start + i); }
+    const int64_t kv_len = (have_ctx_ > 0) ? std::min<int64_t>(s_start, have_ctx_) : s_start;
+    h_meta_[16] = prefix_toks[n_prefix - 1];   // exact predecessor for first MASK output row
+    h_meta_[17] = (int32_t) kv_len;
+    h_meta_[18] = epoch_;
+    h_meta_[20] = n_prefix;
+    h_meta_[21] = src_row0;
+    h_meta_[22] = std::clamp(n_draft_kv, 0, kRows);
+    for (int i = 0; i < n_prefix; ++i) h_meta_[24 + i] = prefix_toks[i];
+    for (int i = n_prefix; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (timing_) cudaEventRecord(ev_a_, cs_);
+    if (prof_) {
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
+        if (!record_block_eagle(cs_, n_prefix, err)) return false;
+    } else if (cudaGraphLaunch(ex, cs_) != cudaSuccess) {
+        err = std::string("dflash2 draft_block_eagle: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (timing_) cudaEventRecord(ev_b_, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("dflash2 draft_block_eagle: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (timing_) {
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, ev_a_, ev_b_) == cudaSuccess) { ms_eagle_gpu += ms; ++eagle_rounds; }
+    }
+    const int n_out_rows = std::clamp(kRows - n_prefix, 1, ndraft_);
+    for (int d = 0; d < n_out_rows; ++d) {
+        drafts[n_out] = ((volatile int32_t*) h_out_)[d];
+        if (probs) probs[n_out] = ((volatile float*) h_out_)[16 + d];
+        ++n_out;
+    }
+    for (int i = n_out; i < kDrafts; ++i) { drafts[i] = 0; if (probs) probs[i] = 0.0f; }
     return true;
 }
 

@@ -282,6 +282,117 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
     }
 }
 
+// STRATA_R9700_TEACHER_DUMP=<dir> (offline training data collection only, strictly OFF unless env var is set):
+// Writes one compact binary file per serve request (<dir>/req_<idx>.tbin) containing BF16 block-input taps,
+// prompt tokens, teacher greedy outputs, top-16 teacher logits, and layer-39 QSA selected positions.
+struct R9700TeacherDumper {
+    std::string dir;
+    std::FILE* f = nullptr;
+    int req_idx = 0;
+    int n_taps = 5;
+    int n_embd = 2048;
+    std::vector<float> h_tap;
+    std::vector<uint16_t> h_bf16;
+    std::vector<float> h_logits;
+    std::vector<int32_t> h_sel;
+    std::vector<int32_t> ord;
+
+    void init(int nt, int ne) {
+        const char* e = std::getenv("STRATA_R9700_TEACHER_DUMP");
+        if (e && e[0]) {
+            dir = e;
+            n_taps = nt;
+            n_embd = ne;
+            std::filesystem::create_directories(dir);
+        }
+    }
+    bool active() const { return !dir.empty(); }
+    static uint16_t f32_to_bf16(float v) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+        return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    void begin_request(const int64_t* ids, int64_t n) {
+        if (!active()) return;
+        end_request();
+        char path[512];
+        std::snprintf(path, sizeof path, "%s/req_%04d.tbin", dir.c_str(), req_idx++);
+        f = std::fopen(path, "wb");
+        if (!f) return;
+        const char magic[4] = {'R', '9', 'T', 'D'};
+        const int32_t hdr[5] = {1, (int32_t) n, n_taps, n_embd, 16};
+        std::fwrite(magic, 1, 4, f);
+        std::fwrite(hdr, sizeof(int32_t), 5, f);
+        std::vector<int32_t> p32((size_t) n);
+        for (int64_t i = 0; i < n; ++i) p32[(size_t) i] = (int32_t) ids[i];
+        std::fwrite(p32.data(), sizeof(int32_t), (size_t) n, f);
+    }
+    void write_ctx_taps(const float* dev_taps, int64_t rows, int64_t pos0, int stride) {
+        if (!f || rows <= 0) return;
+        const size_t row_f = (size_t) n_taps * (size_t) n_embd;
+        h_tap.resize((size_t) rows * row_f);
+        if (cudaMemcpy(h_tap.data(), dev_taps, h_tap.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        h_bf16.resize(row_f);
+        for (int64_t r = 0; r < rows; ++r) {
+            const float* src = h_tap.data() + (size_t) r * row_f;
+            for (size_t j = 0; j < row_f; ++j) h_bf16[j] = f32_to_bf16(src[j]);
+            const int32_t rec[2] = {1, (int32_t) (pos0 + r * stride)};
+            std::fwrite(rec, sizeof(int32_t), 2, f);
+            std::fwrite(h_bf16.data(), sizeof(uint16_t), row_f, f);
+        }
+    }
+    void write_decode_step(const strata::core::Verifier& ver, int row_idx, int64_t pos, int32_t in_tok, int32_t out_tok,
+                           const float* tap_row_dev) {
+        if (!f || tap_row_dev == nullptr) return;
+        const size_t row_f = (size_t) n_taps * (size_t) n_embd;
+        h_tap.resize(row_f);
+        if (cudaMemcpy(h_tap.data(), tap_row_dev, row_f * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+        h_bf16.resize(row_f);
+        for (size_t j = 0; j < row_f; ++j) h_bf16[j] = f32_to_bf16(h_tap[j]);
+        const int64_t V = ver.vocab();
+        h_logits.resize((size_t) V);
+        int32_t top_id[16] = {};
+        float top_val[16] = {};
+        if (ver.copy_logits(row_idx, h_logits.data())) {
+            if (ord.size() != (size_t) V) {
+                ord.resize((size_t) V);
+                for (int64_t v = 0; v < V; ++v) ord[(size_t) v] = (int32_t) v;
+            }
+            std::partial_sort(ord.begin(), ord.begin() + 16, ord.end(),
+                              [&](int32_t a, int32_t b) { return h_logits[(size_t) a] > h_logits[(size_t) b]; });
+            for (int k = 0; k < 16; ++k) { top_id[k] = ord[(size_t) k]; top_val[k] = h_logits[(size_t) top_id[k]]; }
+        }
+        int32_t n_sel = 0;
+        const int32_t* d_sel = ver.qsa_sel_dev();
+        const int64_t sc = ver.qsa_sel_cap();
+        std::vector<int32_t> long_sel;
+        if (d_sel != nullptr && sc > 0 && pos > 1024) {
+            h_sel.resize((size_t) sc);
+            if (cudaMemcpy(h_sel.data(), d_sel + (size_t) row_idx * (size_t) sc, (size_t) sc * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                long_sel.reserve(512);
+                const int32_t lim = (int32_t) (pos - 1024);
+                int32_t last = -1;
+                for (int64_t i = 0; i < sc && long_sel.size() < 512; ++i) {
+                    const int32_t sp = h_sel[(size_t) i];
+                    if (sp >= 0 && sp < lim && sp != last) { long_sel.push_back(sp); last = sp; }
+                }
+                n_sel = (int32_t) long_sel.size();
+            }
+        }
+        const int32_t rec[5] = {2, (int32_t) pos, in_tok, out_tok, n_sel};
+        std::fwrite(rec, sizeof(int32_t), 5, f);
+        std::fwrite(top_id, sizeof(int32_t), 16, f);
+        std::fwrite(top_val, sizeof(float), 16, f);
+        if (n_sel > 0) std::fwrite(long_sel.data(), sizeof(int32_t), (size_t) n_sel, f);
+        std::fwrite(h_bf16.data(), sizeof(uint16_t), row_f, f);
+    }
+    void end_request() {
+        if (f) { std::fclose(f); f = nullptr; }
+    }
+    ~R9700TeacherDumper() { end_request(); }
+};
+
 // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head
 // logits for the window row it came from (before sampling, penalties and temperature).
 // Format matches the SYCL port's LP line so one server-side reader serves both.
@@ -14851,7 +14962,17 @@ int main(int argc, char** argv) {
                 if (o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // the MTP drafts with its own window, not DFlash2's
             } else {
                 if (multi_gpu) df2_stage_prompt_taps_install();
-                else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
+                else {
+                    sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                        df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd);
+                        return df2.context(taps, rows, pos0, e);
+                    };
+                    if (df2.sparse_kv_enabled()) {
+                        sp.on_landmark_taps = [&](const float* taps, int64_t rows, int64_t pos0, int stride, std::string& e) -> bool {
+                            return df2.context_long(taps, rows, pos0, stride, e);
+                        };
+                    }
+                }
                 if (df2_chain && df2_on_last && strata::comm::split_dflash2::enabled()) {
                     const auto sp_plan = strata::comm::split_dflash2::plan_pipeline_taps(
                         split_at, (int) g.n_layers, (int) g.n_embd, df2.tap_layers(), o.draft_tap_block);
@@ -22220,6 +22341,9 @@ int main(int argc, char** argv) {
             if (use_mtp && mtp.cell_floor_enabled())
                 mtp.set_cell_floor(resume > 0 && reread_to <= 0 ? kva_floors.floor_for(ids.data(), resume) : 0);
 #if defined(STRATA_HAVE_DFLASH2)
+            static R9700TeacherDumper r97_tdump;
+            static bool r97_tdump_inited = false;
+            if (use_df2 && !r97_tdump_inited) { r97_tdump.init((int) df2.tap_layers().size(), (int) g.n_embd); r97_tdump_inited = true; }
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
@@ -22233,7 +22357,38 @@ int main(int argc, char** argv) {
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
                 if (multi_gpu) df2_stage_prompt_taps_begin(std::max<int64_t>(0, n - 2047));
-                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
+                else {
+                    const int64_t tail_first = std::max<int64_t>(0, n - 2047);
+                    sp.set_taps(df2.tap_layers(), tail_first, 2048, o.draft_tap_block);
+                    if (df2.sparse_kv_enabled() && tail_first > 0) {
+                        const char* se = std::getenv("STRATA_R9700_Q4_DF2_LONG_STRIDE");
+                        const int64_t chunk_lim = std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 4096, tail_first);
+                        const int min_s_chunk = (int) ((chunk_lim + 2047) / 2048);
+                        const int min_s_tot = (int) ((tail_first + 16383) / 16384);
+                        int stride = (se && se[0]) ? std::max(1, std::atoi(se)) : std::max({1, min_s_chunk, min_s_tot});
+                        if (stride > 1 && stride < 4) stride = 4;
+                        else if (stride > 4 && stride < 8) stride = 8;
+                        else if (stride > 8 && stride < 16) stride = 16;
+                        df2.reset_long_pool(stride);
+                        sp.set_landmark_taps(tail_first, stride);
+                    } else {
+                        sp.set_landmark_taps(0, 0);
+                    }
+                    if (r97_tdump.active()) {
+                        r97_tdump.begin_request(ids.data(), n);
+                        sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                            df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd);
+                            r97_tdump.write_ctx_taps(taps, rows, pos0, 1);
+                            return df2.context(taps, rows, pos0, e);
+                        };
+                        if (df2.sparse_kv_enabled()) {
+                            sp.on_landmark_taps = [&](const float* taps, int64_t rows, int64_t pos0, int stride, std::string& e) -> bool {
+                                r97_tdump.write_ctx_taps(taps, rows, pos0, stride);
+                                return df2.context_long(taps, rows, pos0, stride, e);
+                            };
+                        }
+                    }
+                }
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -24932,7 +25087,13 @@ int main(int argc, char** argv) {
                             ++got;
                         }
                         if (got == np) {
-                            b2_ok = df2.draft_block_overlap(base_s + strata::core::Dflash2Drafter::kDrafts - ov_n, pfx, np, dd2, pp2, b2_nout, err);
+                            const int64_t s2 = base_s + strata::core::Dflash2Drafter::kDrafts - ov_n;
+                            if (df2.has_eagle_proj() && np <= 4) {
+                                const int src_row0 = strata::core::Dflash2Drafter::kRows - np;
+                                b2_ok = df2.draft_block_eagle(s2, pfx, src_row0, np, src_row0, dd2, pp2, b2_nout, err);
+                            } else {
+                                b2_ok = df2.draft_block_overlap(s2, pfx, np, dd2, pp2, b2_nout, err);
+                            }
                         } else {
                             b2_ok = df2.draft_block_only(base_s + strata::core::Dflash2Drafter::kDrafts, anchor2, dd2, pp2, err);
                         }
@@ -24948,7 +25109,12 @@ int main(int argc, char** argv) {
                         }
                         if (srv_have_tree && df2.tree16_mode() && leaf_u1 > 0) {
                             if (ov_n > 0) {
-                                strata::core::r9700_graft_chain_at_node(srv_tree16, leaf_u1, dd2, pp2, b2_nout, 0.70f);
+                                static const float eagle_graft = [] {
+                                    const char* v = std::getenv("STRATA_R9700_Q4_DF2_EAGLE_GRAFT");
+                                    return (v && v[0]) ? std::clamp((float) std::atof(v), 0.30f, 1.00f) : 0.82f;
+                                }();
+                                strata::core::r9700_graft_chain_at_node(srv_tree16, leaf_u1, dd2, pp2, b2_nout,
+                                                                        df2.has_eagle_proj() ? eagle_graft : 0.70f);
                             } else {
                                 strata::spec::TreePlan16 b2_t16{};
                                 df2.last_tree16(b2_t16);
@@ -25159,9 +25325,12 @@ int main(int argc, char** argv) {
                                 int32_t rdd[strata::core::Dflash2Drafter::kDrafts];
                                 float   rpp[strata::core::Dflash2Drafter::kDrafts];
                                 int rnout = 0;
-                                if (df2.draft_block_overlap(root_pos, pfx, np, rdd, rpp, rnout, err) && rnout > 0) {
+                                const bool ref_ok = df2.has_eagle_proj()
+                                    ? df2.draft_block_eagle(root_pos, pfx, 0, np, 0, rdd, rpp, rnout, err)
+                                    : df2.draft_block_overlap(root_pos, pfx, np, rdd, rpp, rnout, err);
+                                if (ref_ok && rnout > 0) {
                                     ++tr_chain2;
-                                    strata::core::r9700_graft_chain_at_node(srv_tree16, attach_u, rdd, rpp, rnout, 0.80f);
+                                    strata::core::r9700_graft_chain_at_node(srv_tree16, attach_u, rdd, rpp, rnout, 0.82f);
                                 }
                                 tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb_r0).count();
                             }
@@ -25813,6 +25982,18 @@ int main(int argc, char** argv) {
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2) df2.note_rows(window.data(), a + 1, p);
+                if (use_df2 && df2.sparse_kv_enabled() && ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {
+                    const int sel_row = srv_round_tree ? srv_tree_path[(size_t) a] : a;
+                    df2.set_qsa_sel(ver.qsa_sel_dev() + (size_t) sel_row * (size_t) ver.qsa_sel_cap(), (int) ver.qsa_sel_cap());
+                }
+                if (use_df2 && r97_tdump.active() && !merged && ver.tap_dev() != nullptr) {
+                    const size_t tap_row_f = df2.tap_layers().size() * (size_t) g.n_embd;
+                    for (int i = 0; i <= a; ++i) {
+                        const int ridx = srv_round_tree ? srv_tree_path[(size_t) i] : i;
+                        r97_tdump.write_decode_step(ver, ridx, p + i, window[(size_t) i], outv[(size_t) i],
+                                                    ver.tap_dev() + (size_t) i * tap_row_f);
+                    }
+                }
                 // --draft auto: the drafter this request does not use keeps up with the commit (its context / its K/V), so a later request can use it
                 if (use_df2 && o.draft_auto && !merged && !draft_keep_off) {
                     const Clock::time_point tk0 = Clock::now();
@@ -26010,6 +26191,7 @@ int main(int argc, char** argv) {
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+            if (use_df2 && r97_tdump.active()) r97_tdump.end_request();
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
