@@ -109,15 +109,16 @@ class Offer(unittest.TestCase):
                 self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-IQ3_S", "metal"))                  # the earlier GSQ-RCO rows are not touched by this gate
 
     def test_the_engine_and_app_versions(self):
+        self.assertEqual((F.ENGINE_FEATURE_MIN["gsq_kq"], F.METAL_KQ_ENGINE), ("0.1.80", "0.1.80"))       # 0.2.32 ships engine components 0.1.80
         with mock.patch.object(F, "KQ_PUBLIC", True):
-            with engine("0.1.80"):
+            with engine("0.1.79"):
                 for b in KQ:
-                    self.assertIn("needs engine 0.1.81", F.gsq_hidden(b, "cuda"), b)
+                    self.assertIn("needs engine 0.1.80", F.gsq_hidden(b, "cuda"), b)
                 self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"))                          # the earlier GSQ-RCO builds keep their own minimum
-            with engine("0.1.81"), mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.31"}):
+            with engine("0.1.80"), mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.31"}):
                 for b in KQ:
                     self.assertIn("app 0.2.32", F.gsq_hidden(b, "cuda"), b)
-            with engine("0.1.81"), mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.32"}):
+            with engine("0.1.80"), mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.32"}):
                 self.assertEqual([b for b in KQ if F.gsq_hidden(b, "cuda")], [])
 
     def test_setup_takes_the_files_on_the_disk_while_not_public(self):
@@ -128,7 +129,7 @@ class Offer(unittest.TestCase):
         with engine(None):
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", "cuda", public=True))
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal", public=True))
-        with engine("0.1.80"):
+        with engine("0.1.79"):
             self.assertIn("needs engine", F.gsq_hidden("GSQ-RCO-Q4_K_S", "hip", public=True))
 
 

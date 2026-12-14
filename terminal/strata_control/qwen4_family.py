@@ -451,10 +451,10 @@ PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spelli
 #: THE version of the first Mac engine whose host gate takes the kquants' Q2_K / Q3_K experts (the 0.2.32 Metal engine, quants-0232 c54d8792fb; the engine-component.json version).  An installed older Mac
 #: engine refuses their files at load ("layer 0's experts are Q2_K/IQ4_XS (ggml types 10/23), which this engine has no GPU kernels for"), so a Mac with one is not offered them; no engine installed =
 #: offered (the install brings the current one).  None would hide them on every Mac.
-METAL_KQ_ENGINE = "0.1.81"
+METAL_KQ_ENGINE = "0.1.80"
 ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "vision": "0.1.75", "metal_q5_q8": "0.1.74.1", "gsq_rco": "0.1.76", "exact_defaults": "0.1.76",
-                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE}
-#: gsq_kq: the kquants (KQ_BUILDS) run on the engine of 0.2.32 (0.1.81) or newer: its Q2_K / Q3_K / Q2_0 expert pairs on CUDA, HIP and SYCL are the ones the kquants were tested with (an older engine is not offered them).
+                      "gsq_kq": "0.1.80", "metal_kquants": METAL_KQ_ENGINE}
+#: gsq_kq: the kquants (KQ_BUILDS) run on the engine of 0.2.32 (components 0.1.80) or newer: its Q2_K / Q3_K / Q2_0 expert pairs on CUDA, HIP and SYCL are the ones the kquants were tested with (an older engine is not offered them).
 #: metal_kquants: METAL_KQ_ENGINE (the kquants rows list "metal"; kq_backends drops it on a Mac whose installed engine is older).
 #: parallel / ram_reserve / context_1m / vision are the CUDA and HIP engines' (strata-q4-lite, 0.1.75 and newer; a 0.1.74.1 HIP engine is the released engine plus one fix and has none of them; `vision` = the
 #: picture reader of a .strata tier, `--vision Vision.strata`: the released engines exit 2 on it).  metal_q5_q8 is the Mac
