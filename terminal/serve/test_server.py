@@ -8098,4 +8098,4 @@ for line in sys.stdin:
         dead.stdout = last_lines()
         eng._pump()
         self.assertEqual(eng.info["pcie_frac"], "0.25", "the successor's snapshot belongs to the successor")
-        self.assertIsNone(eng.lines.get(), "only EOF reaches the request queue")
+        self.assertIsNone(eng.lines.get(timeout=10), "only EOF reaches the request queue")
