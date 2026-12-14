@@ -1798,7 +1798,7 @@ bool router_shared_coop_r97(const RouterSharedCoopArgsR97& a, int n_tok, void* s
     }
     auto& scr = sh_r97_wmma::g_rsh_coop_scr[dev];
     if (scr.router_part == nullptr || scr.bar == nullptr) return false;
-    static const int vsort_mode = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_VSORT", 1);
+    static const int vsort_mode = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_MOE_VSORT", 2);
     if (n_tok <= 16)
         sh_r97_wmma::router_shared_coop_r97_kernel<1><<<64u, 256u, 0, cs>>>(a, scr.router_part, scr.bar, n_tok, vsort_mode);
     else

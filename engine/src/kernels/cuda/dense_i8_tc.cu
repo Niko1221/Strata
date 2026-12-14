@@ -2929,6 +2929,129 @@ struct MultiSegParamR97 {
     int n_segs;
 };
 
+
+// Addition 2 Milestone 3: Format-specialized horizontal multi-segment INT8 WMMA kernel!
+// Eliminates runtime 5-way gtype switch inside the K-loop -> drops VGPRs from 122/166 to ~75/105 (2x occupancy!).
+template <int GTYPE, int MTILE>
+__global__ void __launch_bounds__(128) dense_i8_wmma_multi_same_r97_kernel(
+    MultiSegParamR97 p, const Q81Block* __restrict__ xq, int n_in, int T) {
+#if R97_DENSE_HAS_WMMA
+    constexpr int kRows = MTILE * 16;
+    __shared__ union {
+        struct {
+            __align__(8) int8_t s_xq[kRows][kActPad];
+            float s_xd[kRows][8];
+            float s_xs[kRows][8];
+        } x;
+        float s_red[4][kRows][16];
+    } u;
+
+    const int bx = (int) blockIdx.x;
+    int s = 0;
+    int blk_base = 0;
+    if (bx >= p.blk_end[0]) {
+        s = 1; blk_base = p.blk_end[0];
+        if (p.n_segs > 2 && bx >= p.blk_end[1]) { s = 2; blk_base = p.blk_end[1]; }
+    }
+    const uint8_t* weights = p.w[s];
+    float* out = p.out[s];
+    const int n_out = p.n_out[s];
+    const int row0 = (bx - blk_base) * 16;
+
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int r_my = row0 + l16;
+    const bool r_ok = (r_my < n_out);
+
+    const int nb32    = n_in >> 5;
+    const int nchunks = (nb32 + 7) >> 3;
+
+    for (int i = tid; i < kRows * 32; i += 128) {
+        const int tk = i >> 5;
+        if (tk >= T) *reinterpret_cast<uint2*>(&u.x.s_xq[tk][(i & 31) * 8]) = make_uint2(0u, 0u);
+    }
+    for (int i = tid; i < kRows * 8; i += 128) {
+        const int tk = i >> 3;
+        if (tk >= T) { u.x.s_xd[tk][i & 7] = 0.0f; u.x.s_xs[tk][i & 7] = 0.0f; }
+    }
+
+    const size_t rbytes = row_bytes_of<GTYPE>(n_in);
+    const uint8_t* w_my = r_ok ? (weights + (size_t) r_my * rbytes) : nullptr;
+
+    float acc[MTILE][8];
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt)
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[mt][k] = 0.0f;
+
+    for (int ch = 0; ch < nchunks; ++ch) {
+        const int kb0 = ch << 3;
+        const int nb_here = min(8, nb32 - kb0);
+        for (int idx = tid; idx < T * 8; idx += 128) {
+            const int tk = idx >> 3;
+            const int b  = idx & 7;
+            if (b < nb_here) {
+                const Q81Block& xb = xq[(size_t) tk * nb32 + (size_t) (kb0 + b)];
+                const float2 ds = __half22float2(xb.ds);
+                u.x.s_xd[tk][b] = ds.x;
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(xb.qs);
+                const uint32_t q0 = s32[0], q1 = s32[1], q2 = s32[2], q3 = s32[3];
+                const uint32_t q4 = s32[4], q5 = s32[5], q6 = s32[6], q7 = s32[7];
+                uint2* d2 = reinterpret_cast<uint2*>(&u.x.s_xq[tk][b * 32]);
+                d2[0] = make_uint2(q0, q1); d2[1] = make_uint2(q2, q3);
+                d2[2] = make_uint2(q4, q5); d2[3] = make_uint2(q6, q7);
+                if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K) {
+                    int qsum = 0;
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q0, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q1, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q2, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q3, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q4, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q5, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q6, qsum, false);
+                    qsum = __builtin_amdgcn_sudot4(true, 0x01010101, true, (int) q7, qsum, false);
+                    u.x.s_xs[tk][b] = ds.x * (float) qsum;
+                } else {
+                    u.x.s_xs[tk][b] = ds.y;
+                }
+            } else {
+                u.x.s_xd[tk][b] = 0.0f; u.x.s_xs[tk][b] = 0.0f;
+                uint2* d2 = reinterpret_cast<uint2*>(&u.x.s_xq[tk][b * 32]);
+                d2[0] = make_uint2(0u, 0u); d2[1] = make_uint2(0u, 0u);
+                d2[2] = make_uint2(0u, 0u); d2[3] = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+        ks4_accum_chunk_r97<GTYPE, MTILE>(w_my, r_ok, ch, kb0, nb_here, u.x.s_xq, u.x.s_xd, u.x.s_xs, wave, l16, hi, acc);
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < MTILE; ++mt) {
+        const int tk = mt * 16 + l16;
+        if (tk < T) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) u.s_red[wave][tk][hi * 8 + k] = acc[mt][k];
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < T * 16; idx += 128) {
+        const int tk = idx >> 4;
+        const int rr = idx & 15;
+        const int r  = row0 + rr;
+        if (r < n_out) {
+            out[(size_t) tk * n_out + r] =
+                (u.s_red[0][tk][rr] + u.s_red[1][tk][rr]) + (u.s_red[2][tk][rr] + u.s_red[3][tk][rr]);
+        }
+    }
+#else
+    (void) p; (void) xq; (void) n_in; (void) T;
+#endif
+}
+
 template <int MTILE>
 __global__ void __launch_bounds__(128) dense_i8_wmma_multi_r97_kernel(
     MultiSegParamR97 p, const Q81Block* __restrict__ xq, int n_in, int T) {
@@ -4185,7 +4308,31 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
     }
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    if (T <= 16)
+    bool all_same = true;
+    for (int i = 1; i < n_segs; ++i) {
+        if (p.type[i] != p.type[0]) { all_same = false; break; }
+    }
+    if (all_same) {
+        if (T <= 16) {
+            switch (p.type[0]) {
+                case kTypeQ8_0:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ8_0, 1>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ4_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ4_K, 1>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ5_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ5_K, 1>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ6_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ6_K, 1>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeIQ4_XS: r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeIQ4_XS, 1><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                default:                     r97_dense::dense_i8_wmma_multi_r97_kernel<1><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+            }
+        } else {
+            switch (p.type[0]) {
+                case kTypeQ8_0:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ8_0, 2>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ4_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ4_K, 2>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ5_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ5_K, 2>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeQ6_K:   r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeQ6_K, 2>  <<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                case kTypeIQ4_XS: r97_dense::dense_i8_wmma_multi_same_r97_kernel<kTypeIQ4_XS, 2><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+                default:                     r97_dense::dense_i8_wmma_multi_r97_kernel<2><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T); break;
+            }
+        }
+    } else if (T <= 16)
         r97_dense::dense_i8_wmma_multi_r97_kernel<1><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T);
     else
         r97_dense::dense_i8_wmma_multi_r97_kernel<2><<<(unsigned) total_blk, 128u, 0, s>>>(p, xq, n_in, T);

@@ -1873,6 +1873,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
+    bool moe_ac_done_[2] = {false, false}; // per group: R9700 fused atomic combine into bo_
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     struct Sh9State {
         bool active = false;
@@ -2477,6 +2478,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
 #endif
                 stamp(l, 2, grp);
+                bool gdn_q_done = false;
+                const bool gdn_qfuse = g_qfuse() || (strata::core::r9700_q4_gdn_fuse_q8() && !self_commit && !batch_rec_);
+                bool gdn_coop_done = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (!batch_rec_ && !tree_rec_ && !self_commit && tb == 0 && gdn_z_fused &&
+#ifdef STRATA_WITH_LOOP
+                    !gdn_br && !gdn_sidem && !gdn_side_proj && !has_ab_l && !has_gdn_l &&
+#else
+                    !br && !sidem && !side_proj &&
+#endif
+                    n >= 2 && n <= 32 && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact()) {
+                    ss.flush_gdn_deferred_layer(gi, cs);
+                    gdn_coop_done = gdn_mixer_coop_r97(
+                        state, conv, qkv, (const float*) wc->data, hb, xm,
+                        (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                        (const float*) wdt->data, (const float*) wsa->data,
+                        gate, beta, z_, (const float*) wnm->data, EPS, y_,
+                        (int) C, (int) HK, (int) HV, n, gdn_qfuse ? (void*) xq_ : nullptr, cs);
+                    if (gdn_coop_done) {
+                        stamp(l, 3, grp);
+                        stamp(l, 4, grp);
+                        stamp(l, 5, grp);
+                    }
+                }
+#endif
+                if (!gdn_coop_done) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
                 if (batch_rec_ && g_batch_gdn_groups && te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
                     strata::kernels::GdnConvGroups cg;
@@ -2578,8 +2605,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ++n_gdn_grp;
                     }
                 }
-                bool gdn_q_done = false;
-                const bool gdn_qfuse = g_qfuse() || (strata::core::r9700_q4_gdn_fuse_q8() && !self_commit && !batch_rec_);
                 if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
                     (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
                     strata::kernels::GdnGroups gg;
@@ -2666,6 +2691,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, gdn_qfuse ? (void*) xq_ : nullptr);
                 }
+                } // !gdn_coop_done
                 stamp(l, 6, grp);
                 // STRATA_QFUSE / R9700_Q4_GDN_FUSE_Q8: done above by gdn_step_norm_multi / gdn_tree_wy_norm / gdn_step_norm_groups_q8;
                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
@@ -3578,6 +3604,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         bool sg_ready = false;
         bool rsh_coop_done = false;
+        moe_ac_done_[grp] = false;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -3618,11 +3645,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 ca.sh_gate = sh_gate_ + (size_t) tb * g.n_ff;
                 ca.sh_up = sh_up_ + (size_t) tb * g.n_ff;
                 ca.sh_hq = xq_;
-                ca.sh_out = shared_ + tb * N;
+                bool want_moe_ac = false;
+                if (strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_ATOMIC_COMBINE", true) && !remote_opt_) {
+                    const auto& lay_ac = strata::kernels::cpu::expert_layout();
+                    if (lay_ac.native) {
+                        const auto& f_ac = lay_ac.fmt[(size_t) l];
+                        if (!f_ac.had_d && f_ac.n_embd == 2048 && f_ac.n_ff == 512 &&
+                            (f_ac.d_type == 21 || f_ac.d_type == 18 || f_ac.d_type == 22) &&
+                            (f_ac.gu_type == 16 || f_ac.gu_type == 17 || f_ac.gu_type == 18 ||
+                             f_ac.gu_type == 21 || f_ac.gu_type == 22 || f_ac.gu_type == 23 || f_ac.gu_type == 29)) {
+                            want_moe_ac = true;
+                        }
+                    }
+                }
+                ca.sh_out = want_moe_ac ? (bo_ + tb * N) : (shared_ + tb * N);
                 rsh_coop_done = router_shared_coop_r97(ca, n, cs);
                 if (rsh_coop_done) {
                     plan_fused = true;
                     sg_gated_[grp] = false;
+                    if (want_moe_ac) moe_ac_done_[grp] = true;
                 }
             }
         }
@@ -3989,7 +4030,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             } else
 #endif
-            grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
+            bool ac_ran = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            if (moe_ac_done_[grp] && lay.native) {
+                const auto& f = lay.fmt[(size_t) l];
+                NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                ac_ran = native_expert_grouped_atomic_r97(L, p_ptr, p_start, p_counts, p_dst, p_tok, w_ + tb * K,
+                                                          cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36,
+                                                          hit_scratch_, bo_ + tb * N, cs);
+                if (!ac_ran) { err = "verify: moe_ac_done refused"; return false; }
+            }
+#endif
+            if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             stamp(l, 20, grp);
         } else if (dev_hits) {
             strata::dispatch::note("experts layer: partial residency, device_hits_plan (--pcie-frac 0: no flagA/flagB spins, no PCIe staging)");
@@ -4122,7 +4174,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         sh9_[grp] = {};
 #endif
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
-        if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
+        if (moe_ac_done_[grp]) {
+            // Fused atomic combine already accumulated shared + weighted MoE directly into bo_ + tb * N!
+        } else if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
@@ -4556,6 +4610,7 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     strata::kernels::shared_expert_coop_init_r97();
+    strata::kernels::gdn_mixer_coop_init_r97();
 #endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";

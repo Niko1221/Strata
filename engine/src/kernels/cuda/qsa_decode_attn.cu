@@ -1323,6 +1323,191 @@ static_assert(sizeof(QsaQ81Block) == 36, "QsaQ81Block must match Q81Block");
 // R9700 (gfx1201) 0-ULP fused merge + QSA gate + Q8_1 quantize epilogue.
 // Each block owns 1 head (HD = 256 threads = 8 warps = 8 Q8_1 blocks of 32 floats).
 // Bit-identical to attn_merge_v2_kernel + native_qsa_gate_apply + native_quantize_q8_1_kernel.
+
+// Addition 2 Milestone 3: Online-Softmax Flash-Split QSA Decode Attention for R9700 (gfx1201).
+// Splits the selected KV cells across `n_splits` CTAs (4 for T=8..16 -> 64..128 CTAs; 2 for T=17..32 -> 68..128 CTAs)
+// instead of 32 fixed 64-cell chunks:
+//   - Loads Q[12, 256] into LDS ONCE per split (8x-16x fewer Q loads)
+//   - Reduces part_acc write+read traffic 8x-16x (126-252 MB -> 15.7 MB, 100% Infinity Cache resident!)
+//   - SWAP_XZ=true (blockIdx.x = query token, blockIdx.z = split) maximizes cross-token KV cache sharing!
+template <int KV_MODE>
+__global__ void __launch_bounds__(THREADS, 3) attn_flash_split_r97_kernel(
+    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ step, int n_kv_heads, int page_size, float scale,
+    float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
+    int n_splits, int cap, long long scratch_stride) {
+    const int qi_b = (int) blockIdx.x;
+    const int kvh  = (int) blockIdx.y;
+    const int sp_i = (int) blockIdx.z;
+
+    q        += (size_t) qi_b * (size_t) (n_kv_heads * G) * HD;
+    ids      += (size_t) qi_b * (size_t) cap;
+    step     += (size_t) qi_b * kStepCount;
+    part_acc += (size_t) qi_b * (size_t) scratch_stride;
+    part_m   += (size_t) qi_b * (size_t) scratch_stride;
+    part_l   += (size_t) qi_b * (size_t) scratch_stride;
+
+    __shared__ __align__(16) float sq[G][HD];        // 12,288 B (kept across all tiles!)
+    __shared__ float sp[G][CHUNK];                   //  3,072 B
+    __shared__ __align__(16) float spt[CHUNK][G];    //  3,072 B
+    __shared__ long long srow[CHUNK];                //    512 B
+    __shared__ float sm_run[G];                      //     48 B
+    __shared__ float sl_run[G];                      //     48 B
+    __shared__ float s_alpha[G];                     //     48 B -> 19,088 B total LDS (3 CTAs/CU!)
+
+    const int t    = (int) threadIdx.x;
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int n_ids = __ldg(step + kStepWidth);
+    const int slot  = kvh * n_splits + sp_i;
+
+    // Partition [0, n_ids) evenly into n_splits contiguous 64-cell-aligned ranges
+    const int n_tiles_tot = (n_ids + CHUNK - 1) / CHUNK;
+    const int tiles_per   = (n_tiles_tot + n_splits - 1) / n_splits;
+    const int tile0       = sp_i * tiles_per;
+    const int tile1       = min(n_tiles_tot, tile0 + tiles_per);
+
+    if (tile0 >= tile1) {
+        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        return;
+    }
+
+    // Load Q[0..G-1][0..HD-1] ONCE for all tiles in this split!
+    for (int i = t; i < G * HD; i += THREADS) {
+        sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+    }
+    if (t < G) {
+        sm_run[t] = -FLT_MAX;
+        sl_run[t] = 0.0f;
+    }
+    __syncthreads();
+
+    float acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+
+    const int hd = head_of_lane(lane);
+    const auto fold = [&](int c, float v) {
+        fold_cell<G>(acc, spt[c], v);
+    };
+
+#pragma unroll 1
+    for (int tile = tile0; tile < tile1; ++tile) {
+        const int c0 = tile * CHUNK;
+        const int n_here = min(CHUNK, n_ids - c0);
+        if (t < CHUNK) {
+            long long r = -1;
+            if (t < n_here) {
+                const int cell = ids[c0 + t];
+                const long long page = (long long) p.page_table[cell / page_size];
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            }
+            srow[t] = r;
+        }
+        __syncthreads();
+
+        // Score pass (2x4 cells/warp, exact pre75 DPP reduction)
+        auto score_pass = [&](int i0) {
+            float k8[4][8];
+            bool ok[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = warp + (i0 + j) * WARPS;
+                ok[j] = (c < n_here && srow[c] >= 0);
+                if (ok[j]) load8<KV_MODE>(p, false, srow[c], lane * 8, k8[j]);
+            }
+            float part[4][G];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int h = 0; h < G; ++h) part[j][h] = 0.0f;
+            }
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (ok[j]) {
+                        part[j][h] = k8[j][0] * qa.x + k8[j][1] * qa.y + k8[j][2] * qa.z + k8[j][3] * qa.w +
+                                     k8[j][4] * qb.x + k8[j][5] * qb.y + k8[j][6] * qb.z + k8[j][7] * qb.w;
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = warp + (i0 + j) * WARPS;
+                if (ok[j]) {
+                    const float s = reduce12<true>(part[j], lane);
+                    if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
+                } else if (lane < G) {
+                    sp[lane][c] = -FLT_MAX;
+                }
+            }
+        };
+        score_pass(0);
+        score_pass(4);
+        __syncthreads();
+
+        // Online softmax update per head (warps 0..7 cover heads 0..11)
+        for (int h = warp; h < G; h += WARPS) {
+            const float a = sp[h][lane], b = sp[h][lane + 32];
+            const float m_tile = warp_max_x<true>(fmaxf(a, b));
+            const float m_old  = sm_run[h];
+            const float m_new  = fmaxf(m_old, m_tile);
+            const float alpha  = (m_old == -FLT_MAX) ? 0.0f : __expf(m_old - m_new);
+            const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m_new) : 0.0f;
+            const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m_new) : 0.0f;
+            spt[lane][h] = ea;
+            spt[lane + 32][h] = eb;
+            const float l_tile = warp_sum_x<true>(ea + eb);
+            if (lane == 0) {
+                s_alpha[h] = alpha;
+                sm_run[h]  = m_new;
+                sl_run[h]  = sl_run[h] * alpha + l_tile;
+            }
+        }
+        __syncthreads();
+
+        // Rescale running accumulators before folding this tile's values
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
+
+        // 4-cell-pipelined value accumulation
+        int c = 0;
+        if (c + 4 <= n_here) {
+            long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+            if ((r0 | r1 | r2 | r3) >= 0) {
+                float v0 = load_v1<KV_MODE>(p, r0, t), v1 = load_v1<KV_MODE>(p, r1, t);
+                float v2 = load_v1<KV_MODE>(p, r2, t), v3 = load_v1<KV_MODE>(p, r3, t);
+                for (; c + 8 <= n_here; c += 4) {
+                    const long long nr0 = srow[c + 4], nr1 = srow[c + 5], nr2 = srow[c + 6], nr3 = srow[c + 7];
+                    if ((nr0 | nr1 | nr2 | nr3) < 0) break;
+                    const float nv0 = load_v1<KV_MODE>(p, nr0, t), nv1 = load_v1<KV_MODE>(p, nr1, t);
+                    const float nv2 = load_v1<KV_MODE>(p, nr2, t), nv3 = load_v1<KV_MODE>(p, nr3, t);
+                    fold(c, v0); fold(c + 1, v1); fold(c + 2, v2); fold(c + 3, v3);
+                    v0 = nv0; v1 = nv1; v2 = nv2; v3 = nv3;
+                }
+                fold(c, v0); fold(c + 1, v1); fold(c + 2, v2); fold(c + 3, v3);
+                c += 4;
+            }
+        }
+        for (; c < n_here; ++c) {
+            if (srow[c] < 0) continue;
+            fold(c, load_v1<KV_MODE>(p, srow[c], t));
+        }
+        __syncthreads();
+    }
+
+    // Write final split partials ONCE!
+    if (t < G) {
+        part_m[slot * G + t] = sm_run[t];
+        part_l[slot * G + t] = sl_run[t];
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+}
+
 template <int U, int CHUNK_SZ = CHUNK>
 __global__ void __launch_bounds__(HD) attn_merge_v2_gate_q8_r97_kernel(
     const float* __restrict__ part_acc, const float* __restrict__ part_m, const float* __restrict__ part_l,
@@ -1332,7 +1517,9 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_gate_q8_r97_kernel(
     part_m   += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l   += (size_t) blockIdx.y * (size_t) scratch_stride;
     const int width = steps[(size_t) blockIdx.y * kStepCount + kStepWidth];
-    const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK_SZ + 1) : 0;
+    int n_act = 0;
+    if constexpr (CHUNK_SZ == 0) n_act = n_chunks;
+    else n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK_SZ + 1) : 0;
     const int h = blockIdx.x;
     const int kvh = h / G, hl = h % G;
     const int d = threadIdx.x;
@@ -1693,7 +1880,33 @@ void qsa_decode_attn_batch_gated_q8(const float* q, const QsaAttnPools& pools, c
     }
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && defined(STRATA_ATTN_PRE75_BUILT)
-    if (strata::core::r9700_q4_attn_c128() && cap >= 128 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma()) {
+    static const bool flash_on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ATTN_FLASH", true);
+    static const int flash_splits_env = strata::core::r9700_q4_env_int("STRATA_R9700_Q4_ATTN_FLASH_SPLITS", 0);
+    if (flash_on && strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
+        n_q >= 8 && cap >= 256 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma()) {
+        const int kv_mode = attn_kv_mode(pools);
+        const int n_splits = (flash_splits_env > 0) ? flash_splits_env : (n_q <= 16 ? 4 : 2);
+        const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+        float* part_acc = scratch;
+        float* part_m = scratch + (size_t) n_splits * s.n_head * HD;
+        float* part_l = part_m + (size_t) n_splits * s.n_head;
+        const float scale = 1.0f / sqrtf((float) HD);
+        const dim3 grid((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) n_splits);
+        if (kv_mode == 3)
+            attn_flash_split_r97_kernel<3><<<grid, dim3(THREADS), 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
+        else if (kv_mode == 2)
+            attn_flash_split_r97_kernel<2><<<grid, dim3(THREADS), 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
+        else if (kv_mode == 1)
+            attn_flash_split_r97_kernel<1><<<grid, dim3(THREADS), 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
+        else
+            attn_flash_split_r97_kernel<0><<<grid, dim3(THREADS), 0, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_splits, (int) cap, stride);
+        attn_merge_v2_gate_q8_r97_kernel<kMergeU, 0><<<dim3((unsigned) s.n_head, (unsigned) n_q), dim3(HD), 0, st>>>(
+            part_acc, part_m, part_l, n_splits, steps, q_full, static_cast<QsaQ81Block*>(x_q8_1), stride);
+    } else if (strata::core::r9700_q4_attn_c128() && cap >= 128 && !lane_cell_attn() && !strata::core::r9700_q4_attn_wmma()) {
         const int kv_mode = attn_kv_mode(pools);
         const int n_chunks = (int) ((cap + 127) / 128);
         const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
