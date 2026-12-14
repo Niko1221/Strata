@@ -66060,6 +66060,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q8_PACKED_BUDGET_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 511,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "value",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cap extra VRAM (in MiB) spent on packed Q8_0 decode shadow copies when STRATA_Q8_PACKED=1; 0 (default) means unlimited. Prevents packed shadows from evicting MoE experts on 24 GB GPUs.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q8_SM60",
    "backends": [
     "cuda",
