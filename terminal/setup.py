@@ -3624,11 +3624,34 @@ def _probe_ranges(src: "_Source", waits=DL_PROBE_WAITS, sleep=time.sleep) -> boo
     return False
 
 
-def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None) -> bool:
+class DownloadCancelled(Exception):
+    """parallel_download(cancel=...) was told to stop: the finished pieces are kept (the piece list is saved), the next call continues."""
+
+
+class DownloadFailed(Exception):
+    """parallel_download(quiet=True): what `fail` would have said, raised instead of printed and exited (a caller that is not setup's console: the Control's updater, strata_control/transfer.py)."""
+
+
+def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None,
+                      progress=None, cancel=None, quiet: bool = False) -> bool:
     """Fill `part` (total bytes) over `conns` ranged connections.  True when every byte is there; False when the server
     does not do ranges (the caller reads the file in one stream).  `mirrors`: see _claim_part.  `switch_below` (bytes/s): when the pace over the
     last SWITCH_WINDOW_S seconds stays under it (after SWITCH_AFTER_S, with SWITCH_MIN_LEFT still to come), SourceTooSlow is raised at a piece edge:
-    the caller knows another source that is faster than this."""
+    the caller knows another source that is faster than this.
+    For a caller that is not setup's console (W1-16, strata_control/transfer.py: the engine and Control packages of the updater): `progress(have, total)` is called every quarter second, `cancel` (an Event) stops
+    it with DownloadCancelled (the finished pieces are kept), and `quiet` prints nothing and raises DownloadFailed where `fail` would have stopped setup."""
+    def echo(*args, **kwargs):
+        if not quiet:
+            print(*args, **kwargs)
+
+    def note_warn(message):
+        if not quiet:
+            warn(message)
+
+    def stop(message, hint=None):
+        if quiet:
+            raise DownloadFailed(message + (f" {hint}" if hint else ""))
+        fail(message, hint)
     src = _Source(url, total)
     if not _probe_ranges(src):
         return False                                    # the one-stream path has its own retries and messages
@@ -3646,15 +3669,18 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
     def report(force=False):
         nonlocal last_print, last_save
         now = time.time()
+        if progress is not None:
+            progress(st.have(), total)
         if now - last_print > 2 or force:
             last_print = now
             have = st.have()
-            print(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
-            progress_event(label, have, total)
+            echo(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
+            if not quiet:
+                progress_event(label, have, total)
             note = stall.check(have, total, now)
             if note:
-                print()
-                warn(note)
+                echo()
+                note_warn(note)
         if now - last_save > DL_SAVE_EVERY:
             last_save = now
             _save_pieces(part, total, st.snapshot())
@@ -3685,6 +3711,8 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 for t in threads:
                     t.join(0.25)
                 report()
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelled()                # (the except below stops the connections and saves the finished pieces)
                 if len(st.snapshot()) >= st.n:          # every piece is down: a connection still waiting on a slow read (its piece was finished by a raced
                     st.stop.set()                       # one) is not waited for: it stops at its next byte and writes nothing, and holds no file (_PartFile)
                     break
@@ -3705,14 +3733,14 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 for t in threads:
                     t.join(max(0.0, end_wait - time.monotonic()))
                 report(force=True)
-                print()
+                echo()
                 _save_pieces(part, total, st.snapshot())
                 raise SourceTooSlow(slow_pace)
             if st.fatal is not None:
                 break
             if st.errors:
-                print()
-                warn(f"download interrupted ({st.errors[0]}); retrying in 10 s ...")
+                echo()
+                note_warn(f"download interrupted ({st.errors[0]}); retrying in 10 s ...")
                 _save_pieces(part, total, st.snapshot())
                 time.sleep(10)
     except BaseException:
@@ -3720,16 +3748,16 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
         _save_pieces(part, total, st.snapshot())
         raise
     report(force=True)
-    print()
+    echo()
     if isinstance(st.fatal, _Changed):
         part.unlink(missing_ok=True)
         part.with_name(part.name + ".chunks").unlink(missing_ok=True)
         part.with_name(part.name + ".src").unlink(missing_ok=True)
-        fail(f"{name} changed on the server while it was downloading: the part that was there was deleted",
+        stop(f"{name} changed on the server while it was downloading: the part that was there was deleted",
              "run it again (the download starts over with the file that is there now)")
     if isinstance(st.fatal, _DiskError):
         _save_pieces(part, total, st.snapshot())
-        fail(f"cannot write {part.name}: {st.fatal}", "free some disk space (or pick another --models-dir) and run it again")
+        stop(f"cannot write {part.name}: {st.fatal}", "free some disk space (or pick another --models-dir) and run it again")
     if isinstance(st.fatal, _NoRange):
         _save_pieces(part, total, st.snapshot())
         return False                                    # the server stopped doing ranges: one stream from the unbroken start
@@ -3737,8 +3765,8 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
         _save_pieces(part, total, st.snapshot())
         have = st.have()
         if clock.expired():                             # no new byte for 5 minutes (W6)
-            fail(*clock.words(netpolicy.what_words(label), have, total))
-        fail(f"could not finish downloading {name}: {have:,} of {total:,} bytes",
+            stop(*clock.words(netpolicy.what_words(label), have, total))
+        stop(f"could not finish downloading {name}: {have:,} of {total:,} bytes",
              "check your internet connection and run it again (the download resumes where it stopped)")
     try:
         with open(part, "r+b") as g:
@@ -3935,12 +3963,13 @@ def range_total(url: str) -> int:
         return 0
 
 
-def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None):
+def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, min_parallel: int | None = None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.
     `mirrors`: other addresses of the same bytes (a .part is continued from one of them, see _claim_part).  `expect` (size, SHA-256): the pin of a file whose
     address is not in REPO_PINS (the Qwen4 GGUFs): the size is checked before the download and the SHA-256 after it, whichever source served it.
-    `switch_below` (bytes/s): see parallel_download (SourceTooSlow)."""
+    `switch_below` (bytes/s): see parallel_download (SourceTooSlow).  `min_parallel`: the size from which the file comes over several connections (default DL_MIN_PARALLEL; a Hugging Face "cold" file read in one
+    stream gave 1.7 MB/s where 5 pieces side by side gave 16: the Qwen4 repo files ask for REPO_MIN_PARALLEL)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
         ok(f"{what or dst.name} already downloaded")
@@ -4028,8 +4057,9 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         except OSError:
             pass
     conns = dl_connections()
+    min_par = DL_MIN_PARALLEL if min_parallel is None else min_parallel
     fixed = pin if pin else (meta if meta is not None and meta[1] else None)
-    again = (lambda: repair_download(url, dst, total, label, conns)) if total >= DL_MIN_PARALLEL and conns > 1 else None
+    again = (lambda: repair_download(url, dst, total, label, conns)) if total >= min_par and conns > 1 else None
     if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
         if fixed:                                      # a file that has a fixed hash is checked, not just marked
             verify_sha256(dst, *fixed, repair=again)
@@ -4038,7 +4068,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
             mark(dst)
         ok(f"{what or dst.name} already downloaded")
         return
-    if not (total >= DL_MIN_PARALLEL and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below)):
+    if not (total >= min_par and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below)):
         _claim_part(part, url, None, mirrors)
         download_single(url, part, total, label)
     if total and part.stat().st_size != total:
@@ -9367,16 +9397,31 @@ def saved_draft_vocab(cfg_path: Path) -> str | None:
     return v if v in DRAFT_VOCABS else None
 
 
-def vision_tokens(asked: int | None, vision: str, earlier: Path | None) -> int:
+def saved_vision_section(earlier: Path | None) -> dict | None:
+    """Return the saved vision dict from an earlier config path, or None if missing or invalid."""
+    if earlier is None:
+        return None
+    try:
+        v = json.loads(earlier.read_text(encoding="utf-8-sig")).get("vision")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def qwen4_saved_vision(tag: str, adopted: Path | None = None) -> dict | None:
+    """The "vision" section of this Qwen4 model's earlier run config (its own, else the adopted one of the same name), or None.  The `.strata` tiers on the main route and on a Mac keep the picture
+    budget (max_tokens) there; a setup run again without --vision-tokens keeps it (#9362 did this for the GGUF builds only: 700 became 1024 here)."""
+    path = home() / f"strata-{tag.lower()}.json"
+    return saved_vision_section(path if path.is_file() else adopted if adopted is not None and adopted.name == path.name else None)
+
+
+def vision_tokens(asked: int | None, vision: str, earlier: Path | dict | None) -> int:
     """#625: the most image tokens a picture becomes (the config's vision.max_tokens): --vision-tokens N, else what an
     earlier config of this model chose for the same encoder device (a setup run again keeps it), else the device's
     default (VISION).  More is allowed with a note on the time it takes: setup recommends, it does not cap."""
     default = VISION[vision]["max_tokens"]
     if asked is None and earlier is not None:
-        try:
-            v = json.loads(earlier.read_text(encoding="utf-8-sig")).get("vision")
-        except (OSError, ValueError, AttributeError):
-            v = None
+        v = earlier if isinstance(earlier, dict) else saved_vision_section(earlier)
         mt = v.get("max_tokens") if isinstance(v, dict) and bool(v.get("gpu")) == (vision == "gpu") else None
         if isinstance(mt, int) and mt > 0 and mt != default:
             asked = mt
@@ -11598,7 +11643,8 @@ def qwen4_verify(dst: Path, name: str, own: bool) -> None:
 
 def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
     """One Qwen4-35B-A3B file in `folder`, whole and checked: already there, or downloaded from the configured sources in order (a source that fails is left for the next one).  The
-    file is checked against its pinned size and SHA-256 (qwen4_family.FILES)."""
+    file is checked against its pinned size and SHA-256 (qwen4_family.FILES) on every host.  The order is qwen4_repo_plan's: sources set by hand, then Hugging Face and ModelScope as the
+    Download source setting says (Automatic measures them)."""
     dst = folder / name
     if qwen4_have(a, dst):
         ok(f"{name} already downloaded")
@@ -11609,23 +11655,8 @@ def qwen4_fetch(a, name: str, folder: Path, own: bool) -> Path:
     srcs = qwen4_family.sources()
     if not srcs:
         fail(f"no download source for {name} is configured", f"put the file in {folder} (or set {qwen4_family.SOURCE_ENV} to a base URL that holds it) and run this again")
-    last = None
-    for i, src in enumerate(srcs):
-        urls = qwen4_family.urls_for(name, src)
-        if not urls:
-            continue
-        try:
-            download(urls[0], dst, name)
-            qwen4_verify(dst, name, own)
-            return dst
-        except SystemExit as e:                        # fail() ended this source: the next one gets its turn
-            last = e
-            if i + 1 >= len(srcs):
-                raise
-            warn(f"{name}: that source did not work; trying the next one")
-    if last is not None:
-        raise last
-    fail(f"no source lists {name}")
+    size, sha = qwen4_family.FILES[name]
+    return qwen4_download(name, dst, name, size=size, sha=sha, verify=lambda p: qwen4_verify(p, name, own))      # Hugging Face and ModelScope in the order of the Download source setting
 
 
 def qwen4_tokenizer_find(name: str, dirs) -> Path | None:
@@ -11800,6 +11831,95 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
     return order, (hf, ms), switch
 
 
+_REPO_RATES: dict = {}                               # this run's measured pace (bytes/s, None = did not answer) of each host of the Qwen4 repo, by site
+_REPO_SAID: set = set()                              # the one-line statements already made in this run
+REPO_MIN_PARALLEL = 64 << 20                         # the Qwen4 repo files from this size on come over several connections (the Loop file, 147 MB, and the tokenizer files are the ones under DL_MIN_PARALLEL)
+REPO_PROBE_CAP_S = 4.0                              # seconds one host's measurement may take at most (three hosts: 12 s at worst, a few seconds when they are fast)
+REPO_PROBE_CONNS = 16                                 # the download itself reads over 16 connections (DL_CONNECTIONS): the measurement reads that way too (4 connections rated a host with a per-connection limit at a tenth of what the download got)
+REPO_PROBE_BYTES = 6 << 20                           # bytes each of them reads (96 MiB a host)
+REPO_PROBE_MIN = 2 * REPO_PROBE_CONNS * REPO_PROBE_BYTES      # a file smaller than this cannot be measured (the ranges would lie past its end)
+
+
+def qwen4_repo_sources() -> list:
+    """The sources of the Qwen4-35B-A3B repo files as listed (the ones set by hand, then the shipped Hugging Face and ModelScope ones), with MODELSCOPE_ENDPOINT applied: a
+    ModelScope host chosen on purpose replaces the shipped ModelScope ones."""
+    return download_source.with_endpoint(qwen4_family.sources(), os.environ.get("MODELSCOPE_ENDPOINT"))
+
+
+def qwen4_repo_rates(srcs: list, sites: list, name: str, subdir: str, size: int | None) -> dict:
+    """The pace of each of `sites`, measured at most once per run (a few seconds: ranged reads of the file at each host, one host after the other so they do not share the line;
+    download_source.measure) and said in one line.  Only a file big enough to measure starts it (the tokenizer files do not: they take what the first big file measured, or the listed order)."""
+    if not sites:
+        return {}
+    need = [s for s in sites if s not in _REPO_RATES]
+    if need and size and size >= REPO_PROBE_MIN:
+        by_site = {download_source.site_of(s): s for s in srcs if download_source.site_of(s)}
+        say("  Download source: measuring " + ", ".join(download_source.SITE_NAMES.get(s, s) for s in need) + " for a few seconds ...")
+        for site in need:
+            urls = qwen4_family.urls_for(name, by_site[site], subdir)
+            _REPO_RATES[site] = download_source.measure(urls[0], size, _urlopen, conns=REPO_PROBE_CONNS, per=REPO_PROBE_BYTES, cap=REPO_PROBE_CAP_S) if urls else None
+    return {s: _REPO_RATES[s] for s in sites if s in _REPO_RATES}
+
+
+def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None) -> tuple[list, tuple, float | None]:
+    """(addresses of one Qwen4-35B-A3B repo file in the order to try, the addresses that hold the same bytes, the pace under which a download leaves the first one for the next, or None).
+    The order is the Download source setting's (setup.source_setting: --source / STRATA_SOURCE, the saved setting, else auto): sources set by hand first, then Hugging Face and ModelScope
+    (www.modelscope.ai and www.modelscope.cn) as download_source.arrange puts them; under Automatic the hosts are measured here (qwen4_repo_rates) and the fastest goes first, the others
+    follow by pace (a host that did not answer last).  `mirrors` are the addresses of the shipped hosts: the three hold the same files, checked by their pinned SHA-256 whichever served them, so a
+    .part from one is continued from another (download(mirrors=...))."""
+    choice, _where = source_setting()
+    srcs = qwen4_repo_sources()
+    rates = qwen4_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, subdir, size)
+    ordered = download_source.arrange(srcs, choice, rates)
+    urls, hosted = [], []
+    for src in ordered:
+        found = qwen4_family.urls_for(name, src, subdir)
+        urls += found
+        if download_source.site_of(src):
+            hosted += found
+    first = download_source.site_of(ordered[0]) if ordered else ""
+    sites = [download_source.site_of(s) for s in ordered if download_source.site_of(s)]
+    switch = download_source.switch_below(rates, sites) if first and rates and len(sites) > 1 and rates.get(first) else None
+    said = (choice, tuple(sites), tuple(sorted((k, round(v or 0)) for k, v in rates.items())))
+    if sites and said not in _REPO_SAID:
+        _REPO_SAID.add(said)
+        names = {s: download_source.SITE_NAMES.get(s, s) for s in sites}
+        if rates:
+            ok(f"download source: {names[sites[0]]} first ({download_source.describe(rates, sites, names)}); "
+               f"measured just now. Change it with --source auto|huggingface|modelscope or the Download source setting.")
+        elif choice != "auto":
+            say(f"  Download source: {names[sites[0]]} first (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}); the other hosts are the fallback.")
+    return urls, tuple(hosted), switch
+
+
+def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str = "", size: int | None = None, sha: str | None = None, verify=None) -> Path:
+    """One Qwen4-35B-A3B repo file from the hosts of qwen4_repo_plan in order, whole and checked.  A host that fails (no answer, an error, a stall, a file of another size, a SHA-256 that is not the
+    pinned one) hands over to the next, and the .part the first one left is continued there (same bytes by pin); a host that crawls while another was measured faster hands over too
+    (SourceTooSlow).  `size`/`sha`: the pin, checked by download() on every host; `verify(path)`: a further check after the download (it may end the host with fail()).  When every host failed,
+    the last one's SystemExit is raised."""
+    urls, mirrors, switch = qwen4_repo_plan(name, subdir, size)
+    if not urls:
+        fail(f"no source lists {name}")
+    label = what or name
+    last = None
+    for i, url in enumerate(urls):
+        try:
+            download(url, dst, label, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, min_parallel=REPO_MIN_PARALLEL)
+            if verify is not None:
+                verify(dst)
+            return dst
+        except SourceTooSlow as e:                     # another host was measured faster: the same file goes on there, what came is kept
+            warn(f"{label}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {urls[i + 1].split('/')[2]} (the same file, checked against the same SHA-256)")
+            last = None
+        except (SystemExit, OSError) as e:             # fail() (or a file that went missing under download()) ended this host: the next one gets its turn
+            last = e
+            if i + 1 < len(urls):
+                warn(f"{label}: {url.split('/')[2]} did not work; trying the next host ({urls[i + 1].split('/')[2]})")
+    if isinstance(last, SystemExit):
+        raise last
+    fail(f"could not download {label}: " + (str(last) if last is not None else "every host gave up"), "check your internet connection and run it again (the download resumes where it stopped)")
+
+
 def qwen4_gguf_have(a, dst: Path, size) -> bool:
     if not dst.is_file() or dst.with_name(dst.name + ".part").exists():
         return False
@@ -11816,7 +11936,8 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
             found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
             own_first = [p for p in found if f"-{build}-" in p.name]
             if not own_first and build in qwen4_family.GSQ_BUILDS:       # ISTA-DASLab's files: the table is linked beside the model as ...-GSQ-RCO-<ID>-00002-of-00002.gguf (its model card), or sits in ngram/ as it is in the repo
-                names = [f"Qwen4-35B-A3B-GSQ-RCO-{build[len('GSQ-RCO-'):]}-00002-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf"] + [n for n, _b, _s in qwen4_family.gguf_ple_files_of(build)]          # the Q8_0 table first: the one Strata pins, and half the RAM of the BF16 one
+                core = str(build).split("GSQ-RCO-", 1)[-1]          # `GSQ-RCO-IQ3_S` and `Swift-GSQ-RCO-IQ3_S` both name the same shard-2 table
+                names = [f"Qwen4-35B-A3B-GSQ-RCO-{core}-00002-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf"] + [n for n, _b, _s in qwen4_family.gguf_ple_files_of(build)]          # the Q8_0 table first: the one Strata pins, and half the RAM of the BF16 one
                 gsq = [p for n in names for d in (Path(folder), Path(folder) / "ngram") for p in [d / n] if p.is_file()]
                 return (gsq or found or [None])[0]
             return (own_first or found or [None])[0]
@@ -12228,19 +12349,11 @@ def qwen4_refresh_sidecar(a, path: Path) -> Path:
         for bad in stage.glob("*.bad"):                                                       # a wrong file an earlier try kept: not worth keeping
             bad.unlink()
         say(f"  Updating the draft layer to Qwen's new version ({size / 1e6:.0f} MB, one time) ...")
-        last = None
-        for src in qwen4_family.sources():
-            for url in qwen4_family.urls_for(name, src):
-                try:
-                    download(url, new, name)                                                  # resumes a .part an earlier try left
-                    verify_sha256(new, size, sha)
-                    last = None
-                    break
-                except SystemExit as e:                                                       # fail() ended this source: the next one gets its turn (a wrong file is kept as .bad, removed above)
-                    last = e
-            if last is None and new.is_file():
-                break
-        if not new.is_file() or last is not None:
+        try:
+            qwen4_download(name, new, name, size=size, sha=sha, verify=lambda p: verify_sha256(p, size, sha))      # resumes a .part an earlier try left; a host that fails hands over (a wrong file is kept as .bad, removed above)
+        except SystemExit:
+            pass
+        if not new.is_file():
             raise OSError("no source had the new file")
         os.replace(new, path)                                                                 # atomic: the old file is replaced in one step
         mark(path, f"sha256 {sha}")
@@ -12314,11 +12427,33 @@ def refresh_drafter_before_start(cfg_path: Path) -> None:
 UPDATE_RESULT_PREFIX = "UPDATE-RESULT "
 
 
-def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=None, vram_gib=None, env: dict | None = None) -> dict:
+QWEN4_ENGINE_STEP_LINE = "Updating the Qwen4 engine, then downloading v3 ..."          # strata_cli/tier_update_cmd.py and the app read this line to name the step
+
+
+def qwen4_engine_refresh(plan: dict) -> dict:
+    """The engine step of the v3 update: the q4_lite engine up to the signed feed's (shape_engine.refresh: nothing is downloaded when it is current).  Progress is printed as "done / total GB" lines, which
+    the Control's update command turns into the progress events of the engine step.  Returns shape_engine.refresh's result."""
+    from strata_cli import update_cmd
+    from strata_control import engine_component as EC, shape_engine
+    source = update_cmd._feed_source(argparse.Namespace(feed=os.environ.get("STRATA_UPDATE_FEED")), EC.components_dir())
+    seen = {"pct": -10}
+
+    def progress(done: int, total: int) -> None:
+        pct = int(done * 100 / total) if total else 0
+        if total > 1 and (pct >= seen["pct"] + 5 or done >= total):
+            seen["pct"] = pct
+            print(f"  {done / 1e9:.2f} / {total / 1e9:.2f} GB", flush=True)
+    return shape_engine.refresh(plan.get("shape") or qwen4_family.SHAPE, source, emit=lambda m: say("  " + str(m)), progress=progress)
+
+
+def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=None, vram_gib=None, env: dict | None = None, engine_plan=None, engine_refresh=None) -> dict:
     """The v2 -> v3 update of the .strata Compact or Balanced a run config names (strata_control/qwen4_update.py has the order and the rollback): free disk first, the new file downloaded under a temporary name
     beside the old one and checked (size and SHA-256), swapped in, the main-route conversion made again for it when the tier runs there (or when v3 does not fit the card and the route rule says main), and only
     then the old file and its conversion deleted.  Any failure leaves the v2 file and its conversion where they were and the config as it was.  `fetch(new_path)`, `free_bytes`, `running(path)` and `vram_gib`
-    are for tests.  Returns {"needed", "updated", "rebuilt", "route_changed", "note", "failed"}."""
+    are for tests.  Returns {"needed", "updated", "rebuilt", "route_changed", "note", "failed"}.
+    W1-13 (owner: "Update brings the engine"): when the q4_lite engine here is older than the feed's or lacks what the route needs (qwen4_update.engine_plan), the same click first installs the newer engine
+    (shape_engine.refresh: the signed feed, the same checks; nothing when it is current), THEN the route of the new file is judged with that engine, THEN the v3 file is downloaded.  When the engine cannot be
+    had the v3 update does not start (result "engine_failed") and the old engine and the v2 file go on.  Starting a model never does any of this.  `engine_plan` / `engine_refresh` are for tests."""
     try:
         cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as e:
@@ -12337,8 +12472,20 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
     except ValueError:
         ctx_n = None
     par = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) and not isinstance(cfg.get("parallel"), bool) else 1
-    # the route of the NEW file: where the tier is on the main route already it stays there (also by the switch); else the default rule judges v3 against this card
-    to_main = was_main or qwen4_family.uses_main_converter(build, be, env=env, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=qwen4_family.FILES[name][0], pictures=qwen4_family.config_pictures(cfg, args))
+    plan = (engine_plan or qwen4_update.engine_plan)(cfg)
+
+    def route_to_main() -> bool:
+        # the route of the NEW file: where the tier is on the main route already it stays there (also by the switch); else the default rule judges v3 against this card, with the engine that is installed NOW
+        # (asked again after the engine step: a newer engine is what makes the main route possible)
+        return was_main or qwen4_family.uses_main_converter(build, be, env=env, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=qwen4_family.FILES[name][0], pictures=qwen4_family.config_pictures(cfg, args))
+
+    def prepare() -> None:
+        if plan is None:
+            return
+        say("  " + QWEN4_ENGINE_STEP_LINE)
+        got = (engine_refresh or qwen4_engine_refresh)(plan)
+        if not got.get("ok"):
+            raise RuntimeError(str(got.get("note") or "the engine could not be installed").strip())
     size, sha = qwen4_family.FILES[name]
     path = folder / name
 
@@ -12346,18 +12493,11 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
         if fetch is not None:
             fetch(new)
             return
-        last = None
-        for src in qwen4_family.sources():
-            for url in qwen4_family.urls_for(name, src):
-                try:
-                    download(url, new, f"{name} (v3)", expect=(size, sha))
-                    verify_sha256(new, size, sha)
-                    return
-                except SystemExit as e:                                        # fail() ended this source: the next one gets its turn (a wrong file is kept as .bad, removed with the stage)
-                    last = e
-        if last is not None:
-            raise last
-        raise OSError("no download source lists the new file")
+        if not qwen4_family.sources():
+            raise OSError("no download source lists the new file")
+        # the same hosts in the same order as a fresh install (qwen4_repo_plan: the Download source setting, Automatic measures them); a host that fails or serves another SHA-256 hands over to
+        # the next one, and the .part goes on there (a wrong file is kept as .bad, removed with the stage)
+        qwen4_download(name, new, f"{name} (v3)", size=size, sha=sha, verify=lambda p: verify_sha256(p, size, sha))
 
     result_cfg: dict = {}
 
@@ -12382,8 +12522,8 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
 
     try:
         res = qwen4_update.apply_update(
-            folder, build, fetch=fetch_v3, rebuild=rebuild if (to_main or was_main) else None, rebuild_bytes=qwen4_family.main_disk_need_bytes(build) + qwen4_family.MAIN_DISK_HEADROOM_BYTES,
-            rebuild_wanted=to_main, free_bytes=free_bytes, running=running, read_mark=read_mark, write_mark=write_mark, say=lambda t: say("  " + t))
+            folder, build, fetch=fetch_v3, rebuild=rebuild, rebuild_bytes=qwen4_family.main_disk_need_bytes(build) + qwen4_family.MAIN_DISK_HEADROOM_BYTES,
+            rebuild_wanted=route_to_main, prepare=prepare if plan is not None else None, free_bytes=free_bytes, running=running, read_mark=read_mark, write_mark=write_mark, say=lambda t: say("  " + t))
     except acquisition.AcquisitionRefused as e:
         res = {"needed": True, "updated": False, "rebuilt": False, "failed": True, "note": f"The new file could not be downloaded now ({e}). The model keeps running as it is."}
     res["route_changed"] = False
@@ -12612,9 +12752,25 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
-    if mmproj is not None:                                              # pictures: strata-vision reads the mmproj on the CPU, the server adds --vision (docs/QWEN4_35B.md section 10)
-        cfg["vision"] = {"exe": str(reader), "mmproj": str(mmproj), "model": str(trunk), "gpu": False, "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "cpu", None),
-                         "threads": vision_threads()}
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    adopted_cfg = adopted if adopted is not None and adopted.name == cfg_path.name else None
+    if mmproj is not None:
+        earlier_cfg = cfg_path if cfg_path.is_file() else adopted_cfg
+        saved_vision = saved_vision_section(earlier_cfg)
+        use_gpu = (
+            backend == "cuda"
+            and getattr(a, "vision", None) != "cpu"
+            and saved_vision is not None
+            and saved_vision.get("gpu") is True
+        )
+        cfg["vision"] = {
+            "exe": str(reader),
+            "mmproj": str(mmproj),
+            "model": str(trunk),
+            "gpu": use_gpu,
+            "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "gpu" if use_gpu else "cpu", saved_vision),
+            "threads": vision_threads(),
+        }
     if mtp_rt is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
@@ -12633,8 +12789,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["api_key"] = a.api_key
     if a.browser is not None:
         cfg["open_browser"] = a.browser
-    cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
+    write_setup_config(cfg_path, cfg, adopted_cfg, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()
@@ -12745,22 +12900,14 @@ def qwen4_tokenizer_raw(model: Path | None, out: Path, folder: Path | None = Non
     got: dict = {}
     for name in qwen4_family.TOKENIZER_FILES:
         p = qwen4_tokenizer_find(name, near)
-        if p is None and not own:
-            for src in qwen4_family.sources():
-                listed = (src.get("files") or {}).get(name)
-                urls = ([listed] if isinstance(listed, str) else list(listed)) if listed else ([f"{src['base']}/{qwen4_family.TOKENIZER_DIR}/{name}"] if src.get("base") else [])
-                for url in urls:
-                    try:
-                        raw.mkdir(parents=True, exist_ok=True)
-                        download(url, raw / name, name)
-                        size, sha = qwen4_family.TOKENIZER_FILES[name]
-                        verify_sha256(raw / name, size, sha)
-                        p = raw / name
-                        break
-                    except SystemExit:
-                        warn(f"{name}: that source did not work")
-                if p is not None:
-                    break
+        if p is None and not own and qwen4_family.sources():
+            size, sha = qwen4_family.TOKENIZER_FILES[name]
+            try:
+                raw.mkdir(parents=True, exist_ok=True)
+                qwen4_download(name, raw / name, name, subdir=qwen4_family.TOKENIZER_DIR, size=size, sha=sha, verify=lambda q, size=size, sha=sha: verify_sha256(q, size, sha))
+                p = raw / name
+            except SystemExit:
+                warn(f"{name}: no source had it")
         if p is None and name != qwen4_family.TOKENIZER_FILE:
             p = (shipped / name) if (shipped / name).is_file() else None      # the three small files ship with Strata (its own vendored copies, not checked against the pins)
             if p is not None:
@@ -12948,7 +13095,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                # absent = Loop off
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if vision_ok:                                                       # pictures: strata-vision reads the converted mmproj with the Metal tower (the server adds --vision handling)
-        cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", None))
+        cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", qwen4_saved_vision(tag, adopted)))
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -13145,7 +13292,19 @@ def qwen4_main_prepare_if_needed(
                     found_tok[name] = d / name
                     break
         if len(found_tok) != len(qwen4_family.TOKENIZER_FILES):
-            return cfg
+            if not rebuild:
+                return cfg
+            raw_tok_cfg = cfg.get("tokenizer")
+            if raw_tok_cfg:
+                fallback_dirs = [*tok_candidates, Path(raw_tok_cfg).parent / "tokenizer-hf"]
+                found_tok = {}
+                for name in qwen4_family.TOKENIZER_FILES:
+                    found_path = qwen4_tokenizer_find(name, fallback_dirs)
+                    if found_path is not None:
+                        found_tok[name] = found_path
+            missing = [name for name in qwen4_family.TOKENIZER_FILES if name not in found_tok]
+            if missing:
+                raise ValueError(f"missing or mismatched Qwen4 tokenizer files: {', '.join(missing)}")
         tok = found_tok
 
     mtp_raw = cfg.get(qwen4_family.MTP_CONFIG_KEY)
@@ -13190,7 +13349,8 @@ def qwen4_main_prepare_if_needed(
         out[qwen4_family.MTP_CONFIG_KEY] = str(mp["mtp_rt"])
         out[qwen4_family.MTP_MODE_KEY] = cfg.get(qwen4_family.MTP_MODE_KEY) or "auto"
     if vision_ok:
-        out["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(None, "gpu", None))
+        kept = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None          # the config being converted again (a v3 update, a re-prepare) keeps its picture budget
+        out["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(None, "gpu", kept))
     return out
 
 
@@ -13312,7 +13472,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True
     if vision_ok:
-        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", None))
+        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", qwen4_saved_vision(tag, adopted)))
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -15153,9 +15313,10 @@ def main() -> int:
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
     ap.add_argument("--source", choices=SOURCES, default=None,
-                    help="where the model files come from, for this run (the Download source setting is the default): auto (Hugging Face; for the Qwen4 "
-                         "files that ModelScope holds too, the faster of the two, measured at the start), huggingface, or modelscope (the same files, "
-                         "checked against the same pinned SHA-256; Hugging Face stays its fallback after an error); STRATA_SOURCE")
+                    help="where the model files come from, for this run (the Download source setting is the default): auto (Hugging Face; for the Qwen4-35B-A3B "
+                         ".strata files and their companions, which Hugging Face, modelscope.ai and modelscope.cn all hold, the three are measured at the start "
+                         "and the fastest goes first, Hugging Face unless another is clearly faster, a slow or silent host last), huggingface, or modelscope "
+                         "(the same files from the ModelScope sites, checked against the same pinned SHA-256; Hugging Face stays its fallback after an error); STRATA_SOURCE")
     ap.add_argument("--set-source", choices=SOURCES, default=None, metavar="SOURCE",
                     help="save the Download source setting (auto, huggingface or modelscope) for every later run, and stop")
     ap.add_argument("--prepare-pack", metavar="PACK_DIR",

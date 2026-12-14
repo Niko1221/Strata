@@ -32,7 +32,7 @@ class Expected(unittest.TestCase):
     def test_the_gsq_builds_follow_their_own_pinned_file(self):
         for b in F.GSQ_BUILDS:
             self.assertEqual(DS.expected(b), "blk40-of:" + F.GGUF_QUANTS[b]["shard1"][2])
-        self.assertEqual(len({DS.expected(b) for b in F.GSQ_BUILDS}), 4)
+        self.assertEqual(len({DS.expected(b) for b in F.GSQ_BUILDS}), len(F.GSQ_BUILDS))          # every GSQ-RCO file, the abliterated ones included, is its own drafter source
 
     def test_the_strata_tiers_are_not_tracked(self):
         for b in ("Compact", "Balanced", "Ultra", None, "nonsense"):

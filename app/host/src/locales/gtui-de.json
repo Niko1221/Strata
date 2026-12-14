@@ -137,5 +137,6 @@
  "q478": "Update verfügbar: v3",
  "q479": "Für dieses Modell ist eine neuere Datei (v3) verfügbar. Ihre aktuelle Datei funktioniert weiter. Das Update lädt {0} herunter und ersetzt sie erst, wenn die neue Datei vollständig und geprüft ist.",
  "q480": "Später",
- "q481": "v3 läuft auf diesem PC möglicherweise langsamer."
+ "q481": "v3 läuft auf diesem PC möglicherweise langsamer.",
+ "q482": "Das Update installiert zuerst die neuere Qwen4-Engine und lädt dann die neue Datei herunter. Lässt sich die Engine nicht installieren, bleibt alles andere unverändert."
 }
