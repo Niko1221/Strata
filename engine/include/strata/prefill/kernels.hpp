@@ -183,6 +183,13 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
                    void* stream);
+#if defined(STRATA_HAS_KV_EXT)
+// Extended KV only, full 256-channel heads.
+void rms_rope_rows_rotated(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+                   int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                   void* stream);
+void rotated_gate_attn(const float* attn, const float* q_full, uint16_t* out, int64_t T, void* stream, int64_t ld16);
+#endif
 /// q_full [T, n_head, 2 * head_dim] (q | gate per head) -> q [T, n_head, head_dim]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
 /// out16[t, h, d] = fp16(attn[t, h, d] * sigmoid(q_full[t, h, head_dim + d])). ld16 = 0 selects packed rows.

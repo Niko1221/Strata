@@ -178,9 +178,8 @@ bool cpu_encode(const uint16_t* tile, uint32_t iterations, uint32_t bits, void* 
 struct SealScratch {
     alignas(4) half x[width][136];
     float a[width], b[width], best_a[width], best_b[width];
-    float row_std[width], col_std[width], lo[width], delta[width];
+    float row_std[width], col_std[width];
     float4 score_bounds[4];
-    bool better;
 };
 static_assert(sizeof(SealScratch) <= 48 * 1024);
 
@@ -233,6 +232,7 @@ __device__ void scan_columns(SealScratch& scratch) {
     const int row_lane = lane / 4;
     const float b0 = scratch.b[c], b1 = scratch.b[c + 1];
     float s0 = 0, s1 = 0, ss0 = 0, ss1 = 0;
+#pragma unroll 2
     for (int r = row_lane; r < width; r += tile_edge) {
         const float2 pair = __half22float2(tile_pair(scratch, r, c));
         const float a = scratch.a[r];
@@ -253,7 +253,8 @@ __device__ void scan_columns(SealScratch& scratch) {
         scratch.col_std[c] = sample_std(s0, ss0);
         scratch.col_std[c + 1] = sample_std(s1, ss1);
     }
-    __syncthreads();
+    // Initial row and column scans use disjoint outputs and zero axes.
+    if constexpr (!Initial) __syncthreads();
 }
 
 template<bool Initial>
@@ -262,6 +263,7 @@ __device__ void scan_rows(SealScratch& scratch) {
     const int word = threadIdx.x % 4;
     const float a = scratch.a[r];
     float sum = 0, squares = 0;
+#pragma unroll 2
     for (int c = word * 2; c < width; c += tile_edge) {
         const float2 pair = __half22float2(tile_pair(scratch, r, c));
         const float y0 = scan_value<Initial>(pair.x, a, scratch.b[c]);
@@ -291,7 +293,7 @@ __device__ void scan_rows(SealScratch& scratch) {
     __syncthreads();
 }
 
-__device__ void select_best(SealScratch& scratch, float& best_score) {
+__device__ void select_best(SealScratch& scratch, float& best_score, bool advance) {
     const int t = threadIdx.x;
     if (t < width) {
         float lo_r = scratch.row_std[t], hi_r = lo_r;
@@ -305,7 +307,9 @@ __device__ void select_best(SealScratch& scratch, float& best_score) {
         if (t % 32 == 0) scratch.score_bounds[t / 32] = make_float4(lo_r, hi_r, lo_c, hi_c);
     }
     __syncthreads();
-    if (t == 0) {
+    // All four axis warps reduce identical bounds. Copy the winning axes
+    // before the same threads advance b, with one barrier for both writes.
+    if (t < width) {
         float4 bounds = scratch.score_bounds[0];
         for (int i = 1; i < 4; ++i) {
             const float4 next = scratch.score_bounds[i];
@@ -315,13 +319,12 @@ __device__ void select_best(SealScratch& scratch, float& best_score) {
             bounds.w = fmaxf(bounds.w, next.w);
         }
         const float score = axis_score(bounds.x, bounds.y) + axis_score(bounds.z, bounds.w);
-        scratch.better = score <= best_score;
-        if (scratch.better) best_score = score;
-    }
-    __syncthreads();
-    if (t < width && scratch.better) {
-        scratch.best_a[t] = scratch.a[t];
-        scratch.best_b[t] = scratch.b[t];
+        if (score <= best_score) {
+            best_score = score;
+            scratch.best_a[t] = scratch.a[t];
+            scratch.best_b[t] = scratch.b[t];
+        }
+        if (advance) scratch.b[t] = update_axis(scratch.b[t], scratch.col_std[t]);
     }
     __syncthreads();
 }
@@ -333,10 +336,15 @@ __device__ void pack_tile(SealScratch& scratch, KvarnRecord<Bits>& record, KvExt
     const int word_lane = threadIdx.x % 4;
     const float a = scratch.best_a[r];
     float lo = CUDART_INF_F, hi = -CUDART_INF_F;
-    for (int c = word_lane * 2; c < width; c += tile_edge) {
+    // Keep this lane's normalized pairs until the extrema are known.
+    float2 values[width / tile_edge];
+#pragma unroll
+    for (int i = 0; i < width / tile_edge; ++i) {
+        const int c = word_lane * 2 + i * tile_edge;
         const float2 pair = __half22float2(tile_pair(scratch, r, c));
         const float y0 = normalized(pair.x, a, scratch.best_b[c]);
         const float y1 = normalized(pair.y, a, scratch.best_b[c + 1]);
+        values[i] = make_float2(y0, y1);
         lo = fminf(lo, fminf(y0, y1));
         hi = fmaxf(hi, fmaxf(y0, y1));
     }
@@ -344,10 +352,8 @@ __device__ void pack_tile(SealScratch& scratch, KvarnRecord<Bits>& record, KvExt
         lo = fminf(lo, __shfl_xor_sync(full_warp, lo, step));
         hi = fmaxf(hi, __shfl_xor_sync(full_warp, hi, step));
     }
+    const float delta = fmaxf(Bits == 4 ? (hi - lo) / 15.0f : __fdiv_rn(hi - lo, qmax), 1e-10f);
     if (word_lane == 0) {
-        const float delta = fmaxf(Bits == 4 ? (hi - lo) / 15.0f : __fdiv_rn(hi - lo, qmax), 1e-10f);
-        scratch.lo[r] = lo;
-        scratch.delta[r] = delta;
         const float exp_a = codec_exp(a);
         const uint16_t scale = __half_as_ushort(__float2half_rn(exp_a * delta));
         const uint16_t zp = __half_as_ushort(__float2half_rn(exp_a * lo));
@@ -358,69 +364,29 @@ __device__ void pack_tile(SealScratch& scratch, KvarnRecord<Bits>& record, KvExt
         record.zp[r] = zp;
         record.other[r] = other;
     }
+    // Stage codes once, including straddling codes. Each word owner
+    // reads the shared boundary code, never another normalization. All
+    // lanes participate at two bits and K retains its token-major layout.
+#pragma unroll
+    for (int i = 0; i < width / tile_edge; ++i) {
+        const int c = word_lane * 2 + i * tile_edge;
+        const uint32_t low = quantize(values[i].x, lo, delta, qmax);
+        const uint32_t high = quantize(values[i].y, lo, delta, qmax);
+        *reinterpret_cast<uint32_t*>(&scratch.x[r][c]) = low | (high << 16);
+    }
     __syncthreads();
     auto* words = reinterpret_cast<uint32_t*>(record.codes);
-    const float row_lo = scratch.lo[r], delta = scratch.delta[r];
-    if (key) {
-        // Each lane replaces only the two FP16 entries it just read. Once
-        // every code is staged, each thread owns complete token-major words.
-        for (int c = word_lane * 2; c < width; c += tile_edge) {
-            const float2 pair = __half22float2(tile_pair(scratch, r, c));
-            const float y0 = normalized(pair.x, a, scratch.best_b[c]);
-            const float y1 = normalized(pair.y, a, scratch.best_b[c + 1]);
-            scratch.x[r][c] = __ushort_as_half(quantize(y0, row_lo, delta, qmax));
-            scratch.x[r][c + 1] = __ushort_as_half(quantize(y1, row_lo, delta, qmax));
+    constexpr int words_per_row = width * Bits / 32;
+    for (int w = threadIdx.x; w < width * words_per_row; w += threads) {
+        const int token = w / words_per_row, word = w % words_per_row;
+        const int end = (32 * (word + 1) + Bits - 1) / Bits;
+        uint32_t packed = 0;
+        for (int f = 32 * word / Bits; f < end; ++f) {
+            const uint32_t code = __half_as_ushort(key ? scratch.x[f][token] : scratch.x[token][f]);
+            const int shift = f * Bits - 32 * word;
+            packed |= shift < 0 ? code >> -shift : code << shift;
         }
-        __syncthreads();
-        constexpr int words_per_row = width * Bits / 32;
-        for (int w = threadIdx.x; w < width * words_per_row; w += threads) {
-            const int token = w / words_per_row, word = w % words_per_row;
-            const int end = (32 * (word + 1) + Bits - 1) / Bits;
-            uint32_t packed = 0;
-            for (int f = 32 * word / Bits; f < end; ++f) {
-                const uint32_t code = __half_as_ushort(scratch.x[f][token]);
-                const int shift = f * Bits - 32 * word;
-                packed |= shift < 0 ? code >> -shift : code << shift;
-            }
-            words[w] = packed;
-        }
-        return;
-    }
-    if constexpr (Bits == 4) {
-        for (int band = 0; band < width; band += 4 * tile_edge) {
-            uint32_t selected = 0;
-            // Each word is assembled from the warp's four bank-disjoint half2 loads.
-            // Then the four lanes owning a row store four consecutive words.
-            for (int word = 0; word < 4; ++word) {
-                const int c = band + word * tile_edge + 2 * word_lane;
-                const float2 pair = __half22float2(tile_pair(scratch, r, c));
-                const float y0 = normalized(pair.x, a, scratch.best_b[c]);
-                const float y1 = normalized(pair.y, a, scratch.best_b[c + 1]);
-                uint32_t codes = (quantize(y0, row_lo, delta, qmax) | (quantize(y1, row_lo, delta, qmax) << 4)) << (8 * word_lane);
-                codes |= __shfl_xor_sync(full_warp, codes, 1);
-                codes |= __shfl_xor_sync(full_warp, codes, 2);
-                if (word == word_lane) selected = codes;
-            }
-            words[r * (width / tile_edge) + band / tile_edge + word_lane] = selected;
-        }
-    } else {
-        // Each four-lane row team owns one 32-element chunk at a time.
-        // One lane assembles and stores each word, including split codes.
-        for (int chunk = 0; chunk < width / 32; ++chunk) {
-            for (int word = word_lane; word < Bits; word += 4) {
-                const int first = 32 * word / Bits;
-                const int end = (32 * (word + 1) + Bits - 1) / Bits;
-                uint32_t packed = 0;
-                for (int i = first; i < end; ++i) {
-                    const int c = chunk * 32 + i;
-                    const float y = normalized(__half2float(scratch.x[r][c]), a, scratch.best_b[c]);
-                    const uint32_t code = quantize(y, row_lo, delta, qmax);
-                    const int shift = i * Bits - 32 * word;
-                    packed |= shift < 0 ? code >> -shift : code << shift;
-                }
-                words[(r * 4 + chunk) * Bits + word] = packed;
-            }
-        }
+        words[w] = packed;
     }
 }
 
@@ -431,6 +397,9 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
     // Read status once per CTA. A failing CTA can stop other provisional work,
     // but the decision must be uniform before any CTA-wide barrier.
     // The eligibility calculation below is uniform and needs no CTA scratch.
+    // Short replay usually has nothing to seal. Avoid even the tile
+    // arithmetic and append reads until the live frontier advances.
+    if (state.pending_sealed_until <= state.sealed_until) return;
     const KvExtAppend append = device ? *device : host;
     const uint32_t slices = dim / width;
     const uint64_t plane_tiles = uint64_t{heads} * slices;
@@ -479,16 +448,11 @@ __global__ void kvarn_seal_group_kernel(const KvExtDesc* desc, KvExtAppend host,
     float best = CUDART_INF_F;
     scan_columns<true>(scratch);
     scan_rows<true>(scratch);
-    select_best(scratch, best);
+    select_best(scratch, best, desc->iterations != 0);
     for (uint32_t pass = 0; pass < desc->iterations; ++pass) {
-        if (threadIdx.x < width) {
-            const int i = threadIdx.x;
-            scratch.b[i] = update_axis(scratch.b[i], scratch.col_std[i]);
-        }
-        __syncthreads();
         scan_rows<false>(scratch);
         scan_columns<false>(scratch);
-        select_best(scratch, best);
+        select_best(scratch, best, pass + 1 < desc->iterations);
     }
     if constexpr (KBits == VBits) {
         auto* records = static_cast<KvarnRecord<KBits>*>(key ? desc->k_records : desc->v_records);

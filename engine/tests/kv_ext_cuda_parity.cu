@@ -3,6 +3,11 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qsa.hpp"
+#if defined(STRATA_HAS_KV_EXT) && !defined(STRATA_KV_EXT_STANDALONE_TEST)
+#include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -204,6 +209,71 @@ static std::vector<uint8_t> verify_plane(const Buffer<uint8_t>& buffer,
     }
     return actual;
 }
+
+#if defined(STRATA_HAS_KV_EXT) && !defined(STRATA_KV_EXT_STANDALONE_TEST)
+static void fused_query_parity(const Stream& stream) {
+    constexpr int rows = 17, n = rows * 256;
+    std::vector<float> q(2 * n), gamma(256);
+    int pos[rows];
+    for (int i = 0; i < 2 * n; ++i) q[i] = float((i * 37 % 251) - 125) / 31;
+    for (int i = 0; i < 256; ++i) gamma[i] = (i % 13 + 1) * 0.125f;
+    for (int i = 0; i < rows; ++i) pos[i] = i * 16375;
+    Buffer<float> src(q.size()), w(256), reference(n), fused(n), raw(n);
+    Buffer<int> positions(rows);
+    src.put(q.data(), q.size());
+    w.put(gamma.data(), gamma.size());
+    positions.put(pos, rows);
+    native_qsa_rms_norm_rope(src.ptr, 512, w.ptr, raw.ptr, rows, 256, 64, 1e-6f, {}, positions.ptr, stream.handle);
+    fwht256_cuda(raw.ptr, reference.ptr, rows, stream.handle);
+    native_qsa_rms_norm_rope_rotated(src.ptr, 512, w.ptr, fused.ptr, rows, 256, 64, 1e-6f, {}, positions.ptr, stream.handle);
+    stream.sync();
+    CHECK(std::memcmp(reference.get().data(), fused.get().data(), n * sizeof(float)) == 0);
+    native_qsa_gate_apply(reference.ptr, src.ptr, reference.ptr, rows, 256, stream.handle);
+    native_qsa_rotated_gate(raw.ptr, src.ptr, fused.ptr, rows, stream.handle);
+    stream.sync();
+    CHECK(std::memcmp(reference.get().data(), fused.get().data(), n * sizeof(float)) == 0);
+}
+
+static void staged_gdn_parity(const Stream& stream) {
+    constexpr int S = 128, hk = 2, hv = 4, C = S * (2 * hk + hv), V = S * hv;
+    constexpr int matrix = S * V, count = matrix + 3 * C;
+    auto fill = [](Buffer<float>& b, int size, int seed) {
+        std::vector<float> v(size);
+        for (int i = 0; i < size; ++i) v[i] = float(((i + seed) * 37 % 251) - 125) / 513;
+        b.put(v.data(), size);
+        return v;
+    };
+    Buffer<float> baseline(count), staged(count), h(2 * C), qkv(2 * C), gate(hv), beta(hv);
+    Buffer<float> z(V), gamma(S), ref(V), y(V);
+    Buffer<int32_t> keep(1);
+    const auto initial = fill(baseline, count, 3);
+    staged.put(initial.data(), count);
+    fill(h, 2 * C, 2);
+    fill(qkv, 2 * C, 8);
+    fill(gate, hv, 7);
+    fill(beta, hv, 6);
+    fill(z, V, 1);
+    fill(gamma, S, 9);
+    gdn_step_norm_multi(baseline.ptr, h.ptr, C, gate.ptr, beta.ptr, z.ptr, gamma.ptr, 1e-6f, ref.ptr,
+                        hk, hv, 1, nullptr, stream.handle);
+    gdn_stage_one(staged.ptr, h.ptr, C, gate.ptr, beta.ptr, z.ptr, gamma.ptr, 1e-6f, y.ptr,
+                  hk, hv, stream.handle, nullptr);
+    stream.sync();
+    CHECK(std::memcmp(ref.get().data(), y.get().data(), V * sizeof(float)) == 0);
+    CHECK(std::memcmp(staged.get().data(), initial.data(), count * sizeof(float)) == 0);
+    for (int32_t accepted : {0, 1}) {
+        keep.put(&accepted, 1);
+        const bool ordinary = gdn_commit_layers(baseline.ptr, count, matrix, qkv.ptr, 2 * C, h.ptr, 2 * C,
+                                               gate.ptr, beta.ptr, hv, C, hk, hv, 2, 1, keep.ptr, stream.handle);
+        const bool used = gdn_commit_staged_layers(staged.ptr, count, matrix, qkv.ptr, 2 * C, h.ptr, 2 * C,
+                                                  gate.ptr, beta.ptr, hv, C, hk, hv, 2, 1, keep.ptr, stream.handle);
+        stream.sync();
+        CHECK(ordinary == used);
+        CHECK(std::memcmp(baseline.get().data(), staged.get().data(), count * sizeof(float)) == 0);
+        if (ordinary) CHECK((staged.get() != initial) == (accepted == 1));
+    }
+}
+#endif
 
 static void stage_and_fwht(const Stream& stream) {
     constexpr uint32_t rows = 259;
@@ -929,6 +999,10 @@ int main(int argc, char** argv) {
     CHECK(argc == 1 || (argc == 2 && std::strcmp(argv[1], "--sanitizer") == 0));
     width_parity(stream);
     stage_and_fwht(stream);
+#if defined(STRATA_HAS_KV_EXT) && !defined(STRATA_KV_EXT_STANDALONE_TEST)
+    fused_query_parity(stream);
+    staged_gdn_parity(stream);
+#endif
     prompt_position_parity(stream);
     stage_commit_parity(stream);
     const bool sanitizer = argc == 2;

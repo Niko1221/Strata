@@ -328,14 +328,19 @@ bool attend_extended_prompt(const QsaExtendedKv& ext, const float* q, const int3
     return true;
 }
 
-bool commit_extended_prompt(const QsaState& st, uint32_t rows,
+bool commit_extended_prompt(const QsaState& st, uint32_t pos, uint32_t rows,
                             const uint16_t* k, const uint16_t* v, cudaStream_t stream) {
     using namespace strata::kernels;
     const auto& ext = *st.extended;
+    // Bound the grid using the validated prompt position. The device
+    // still recomputes the exact range for the live epoch.
+    const auto& d = ext.binding;
+    const uint32_t end = pos + rows;
+    const uint32_t retained = end - kv_ext_retained_lower_bound(end, d.tail_tokens, d.rewind_horizon, kv_ext_group_size(d));
     return kv_ext_commit_exact_dev(ext.desc, ext.append, {k, v}, kKvExtKvHeads * kKvExtHeadDim, rows, stream,
-                                   ext.layout.ring_capacity) == cudaSuccess &&
-           kv_ext_publish_dev(ext.desc, ext.append, stream) == cudaSuccess &&
-           qsa_extended_copy_status(st, stream);
+                                   retained) == cudaSuccess &&
+           kv_ext_publish_dev(ext.desc, ext.append, stream, ext.mapped_status) == cudaSuccess &&
+           (ext.mapped_status || qsa_extended_copy_status(st, stream));
 }
 #endif
 

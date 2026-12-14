@@ -340,7 +340,8 @@ cudaError_t kv_ext_commit_window(const KvExtDesc* desc, KvExtCurrent current, co
                                  uint32_t max_rows, const int32_t* accepted_rows, cudaStream_t stream);
 cudaError_t kv_ext_snapshot_indexer(float* tail_copy, const float* tail, uint32_t tail_count,
                                      float* dead_copy, const float* dead, uint32_t dead_count,
-                                     int32_t* block_copy, const int32_t* block, cudaStream_t stream);
+                                     int32_t* block_copy, const int32_t* block, cudaStream_t stream,
+                                     const int32_t* one_step = nullptr);
 
 struct KvExtStatusSources {
     static constexpr int capacity = 32;
@@ -365,7 +366,8 @@ cudaError_t kv_ext_commit_exact_dev(const KvExtDesc* desc, const KvExtAppend* ap
                                    uint32_t row_elements, uint32_t max_rows, cudaStream_t stream,
                                    uint64_t ring_capacity = UINT64_MAX);
 cudaError_t kv_ext_publish_host(const KvExtDesc* desc, KvExtAppend append, cudaStream_t stream);
-cudaError_t kv_ext_publish_dev(const KvExtDesc* desc, const KvExtAppend* append, cudaStream_t stream);
+cudaError_t kv_ext_publish_dev(const KvExtDesc* desc, const KvExtAppend* append, cudaStream_t stream,
+                               int32_t* mapped_status = nullptr);
 // Save before committing; restore only a successfully saved journal for this same append
 // and epoch, before publication. Restore ignores status so a failed transaction can undo.
 cudaError_t kv_ext_journal_save(const KvExtDesc* desc, KvExtAppend append, KvExtJournal journal,

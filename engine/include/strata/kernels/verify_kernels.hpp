@@ -107,6 +107,16 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+#if defined(STRATA_HAS_KV_EXT)
+/// One-row extended verification only. h must have at least two reserved
+/// rows per layer. The second row stages the rank-one correction until commit.
+void gdn_stage_one(float* state, float* h, int conv_channels, const float* gate, const float* beta,
+                   const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                   void* stream, void* xq_out);
+bool gdn_commit_staged_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+#endif
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as

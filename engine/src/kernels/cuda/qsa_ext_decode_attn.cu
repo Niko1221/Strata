@@ -37,8 +37,8 @@ __device__ __forceinline__ void ext_dot(const float (&sq)[Heads][HD], float (&sp
     float part[N][Heads];
 #pragma unroll
     for (int h = 0; h < Heads; ++h) {
-        const float4 a = reinterpret_cast<const float4*>(&sq[h][lane * 8])[0];
-        const float4 b = reinterpret_cast<const float4*>(&sq[h][lane * 8])[1];
+        const float4 a = reinterpret_cast<const float4*>(sq[h])[lane];
+        const float4 b = reinterpret_cast<const float4*>(sq[h])[lane + 32];
 #pragma unroll
         for (int j = 0; j < N; ++j)
             part[j][h] = k[j][0]*a.x + k[j][1]*a.y + k[j][2]*a.z + k[j][3]*a.w +
@@ -54,8 +54,9 @@ __device__ __forceinline__ void ext_dot(const float (&sq)[Heads][HD], float (&sp
 template<int Mode, int VMode>
 __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
     const float* q, const KvExtQuerySrc* src, const int32_t* ids, int cap, int page_size,
-    int first, size_t stride, float* scratch) {
-    constexpr int VTile = 16, KBits = Mode > 0 ? Mode : 4, VBits = VMode > 0 ? VMode : 4;
+    int first, size_t stride, float* scratch, bool compact) {
+    constexpr int KBits = Mode > 0 ? Mode : 4, VBits = VMode > 0 ? VMode : 4;
+    constexpr int VTile = 16;
     __shared__ union {
         __align__(16) float sq[Heads][HD];
         __align__(16) float values[VTile][HD];
@@ -95,16 +96,34 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
         return;
     }
     q += (static_cast<size_t>(qi) * KvHeads + kvh) * Heads * HD;
-    ids += static_cast<size_t>(qi) * cap + c0;
-    if (t < CHUNK)
-        cells[t] = t < count ? classify<Mode>(*src, ids[t], pos, kvh, page_size) : Cell{0, Kind::Mask, 0};
-    for (int i = t; i < Heads * HD; i += THREADS) sq[i / HD][i % HD] = q[i];
+    ids += static_cast<size_t>(qi) * cap;
+    if (t < CHUNK) {
+        Cell cell{0, Kind::Mask, 0};
+        if (t < count) {
+            int index = c0 + t;
+            int id;
+            if (compact) {
+                const int gap = ids[0];
+                if (index >= (gap >> 2)) index += gap & 3;
+                id = ids[1 + (index >> 2)] + (index & 3);
+            } else id = ids[index];
+            cell = classify<Mode>(*src, id, pos, kvh, page_size);
+        }
+        cells[t] = cell;
+    }
+    // Store the two float4 halves of each lane's Q slice in separate
+    // contiguous banks of 32 vectors. Each load now has unit vector stride.
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        const int col = (t / 8) * 4 + (t & 3) + (t & 4) * 32;
+        sq[h][col] = q[h * HD + t];
+    }
     __syncthreads();
 
     // Each warp scores eight adjacent cells for all heads. Reuse
     // the feature affine metadata while its cells share a sealed record.
     long long last_group = -1;
-    float ks[8], kz[8];
+    uint4 sc{}, zp{};
     const int kd = lane * 8, f = kd % kKvExtKvarnWidth;
     for (int c = warp * 8; c < (warp + 1) * 8;) {
         const Cell cell = cells[c];
@@ -116,23 +135,33 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
         if (Mode >= 0 && cell.kind == Kind::Sealed) {
             const auto& r = record<KBits>(desc, false, cell.row, kvh, kd / kKvExtKvarnWidth);
             if (last_group != cell.row) {
-                const auto sc = __ldg(reinterpret_cast<const uint4*>(r.scale) + f / 8);
-                const auto zp = __ldg(reinterpret_cast<const uint4*>(r.zp) + f / 8);
-                const auto* scales = reinterpret_cast<const uint16_t*>(&sc);
-                const auto* zeros = reinterpret_cast<const uint16_t*>(&zp);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    ks[j] = half_float(scales[j]);
-                    kz[j] = half_float(zeros[j]);
-                }
+                sc = __ldg(reinterpret_cast<const uint4*>(r.scale) + f / 8);
+                zp = __ldg(reinterpret_cast<const uint4*>(r.zp) + f / 8);
                 last_group = cell.row;
             }
+            const auto* scales = reinterpret_cast<const uint16_t*>(&sc);
+            const auto* zeros = reinterpret_cast<const uint16_t*>(&zp);
             const uint2 packed = v_codes8<KBits>(r.codes, cell.token, f);
             const float other = half_float(__ldg(&r.other[cell.token]));
+            const Cell next = c + 1 < (warp + 1) * 8 ? cells[c + 1] : Cell{0, Kind::Mask, 0};
+            if (Mode > 0 && next.kind == Kind::Sealed && next.row == cell.row) {
+                const uint2 second = v_codes8<KBits>(r.codes, next.token, f);
+                const float other2 = half_float(__ldg(&r.other[next.token]));
+                float pair[2][8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float scale = half_float(scales[j]), zero = half_float(zeros[j]);
+                    pair[0][j] = unpack(v_code<KBits>(packed, j), scale, zero, other);
+                    pair[1][j] = unpack(v_code<KBits>(second, j), scale, zero, other2);
+                }
+                ext_dot(sq, sp, pair, lane, c);
+                c += 2;
+                continue;
+            }
             float k[1][8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                k[0][j] = unpack(v_code<KBits>(packed, j), ks[j], kz[j], other);
+                k[0][j] = unpack(v_code<KBits>(packed, j), half_float(scales[j]), half_float(zeros[j]), other);
             }
             ext_dot(sq, sp, k, lane, c);
         } else {
@@ -165,12 +194,12 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
     __syncthreads();
 
     float acc[Heads]{};
+    last_group = -1;
+    uint4 other{};
     for (int b = 0; b < count; b += VTile) {
         // Each warp gathers adjacent cells before the CTA folds them in order.
         const int first_cell = b + warp * (VTile / WARPS);
         const int last_cell = min(count, first_cell + VTile / WARPS);
-        last_group = -1;
-        uint4 other{};
         for (int c = first_cell; c < last_cell; ++c) {
             const Cell cell = cells[c];
             float v[8];
@@ -214,8 +243,8 @@ __global__ void __launch_bounds__(THREADS) attn_ext_chunk_kernel(
     for (int h = 0; h < Heads; ++h) part_acc[(slot + h) * HD + t] = acc[h];
 }
 
-// The regular merger takes a raw step pointer. The extended ABI binds it on the
-// device, so this entry point uses the same daily reduction on the same partials.
+// One warp covers up to 64 partials (33 for a full QSA selection).
+// The denominator and each numerator still fold in chunk order.
 __global__ void __launch_bounds__(HD) attn_ext_merge_kernel(const KvExtQuerySrc* src, const float* scratch,
                                                            int chunks, int first, size_t stride, float* out) {
     const int qi = first + blockIdx.y, h = blockIdx.x, d = threadIdx.x;
@@ -235,6 +264,43 @@ __global__ void __launch_bounds__(HD) attn_ext_merge_kernel(const KvExtQuerySrc*
     const float* pm = scratch + static_cast<size_t>(chunks) * KvHeads * Heads * HD + slot;
     const float* pl = pm + static_cast<size_t>(chunks) * KvHeads * Heads;
     float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    if (count <= 64) {
+        __shared__ float weight[64], partial_l[64], denominator;
+        if (d < 32) {
+            const float a = d < count ? pm[d * Heads] : -INFINITY;
+            const float b = d + 32 < count ? pm[(d + 32) * Heads] : -INFINITY;
+            const float la = d < count ? pl[d * Heads] : 0.f;
+            const float lb = d + 32 < count ? pl[(d + 32) * Heads] : 0.f;
+            partial_l[d] = la;
+            partial_l[d + 32] = lb;
+            m = warp_max(fmaxf(a, b));
+            // A live weight can underflow to zero. Distinguish it from
+            // an empty partial, which must skip exp and both FMAs.
+            weight[d] = la == 0.f ? -1.f : __expf(a - m);
+            weight[d + 32] = lb == 0.f ? -1.f : __expf(b - m);
+        }
+        __syncthreads();
+        if (d == 0) {
+            for (int c = 0; c < count; ++c)
+                if (weight[c] != -1.f) l = fmaf(weight[c], partial_l[c], l);
+            denominator = l;
+        }
+        for (int c0 = 0; c0 < count; c0 += kMergeU) {
+            float u[kMergeU];
+#pragma unroll
+            for (int j = 0; j < kMergeU; ++j)
+                u[j] = c0 + j < count ? pa[(c0 + j) * Heads * HD] : 0.f;
+#pragma unroll
+            for (int j = 0; j < kMergeU; ++j) {
+                const float w = weight[c0 + j];
+                if (w != -1.f) acc = fmaf(w, u[j], acc);
+            }
+        }
+        __syncthreads();
+        out[d] = denominator > 0.f ? acc / denominator : 0.f;
+        return;
+    }
+    // Large non-QSA callers can exceed the bounded shared array.
     const int full = count - count % kMergeU;
     for (int c = 0; c < full; c += kMergeU) merge_max_block<kMergeU, false>(pm, c, count, m);
     if (full < count) merge_max_block<kMergeU, true>(pm, full, count, m);
@@ -292,7 +358,7 @@ uint64_t qsa_ext_decode_attn_scratch_floats(int cap, int n_head) {
 }
 
 void qsa_ext_decode_batch(const float* q, const KvExtQuerySrc* src, const int32_t* ids, int64_t cap,
-                          const QsaShapes& s, float* out, float* scratch, int64_t n_q, void* stream, KvExtFormat format) {
+                          const QsaShapes& s, float* out, float* scratch, int64_t n_q, void* stream, KvExtFormat format, bool compact) {
     if (n_q <= 0) return;
     if (s.n_head != Heads * KvHeads || s.n_head_kv != KvHeads || s.head_dim != HD ||
         s.page_size != kKvExtPageCells || cap <= 0 || cap > INT32_MAX || n_q > INT32_MAX ||
@@ -307,7 +373,7 @@ void qsa_ext_decode_batch(const float* q, const KvExtQuerySrc* src, const int32_
         for (int64_t first = 0; first < n_q; first += 65535) {
             const auto count = static_cast<unsigned>(n_q - first > 65535 ? 65535 : n_q - first);
             attn_ext_chunk_kernel<mode.value, v_mode.value><<<dim3(chunks, KvHeads, count), THREADS, 0, st>>>(
-                q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), static_cast<int>(first), stride, scratch);
+                q, src, ids, static_cast<int>(cap), static_cast<int>(s.page_size), static_cast<int>(first), stride, scratch, compact);
         }
         return cudaGetLastError();
     }));

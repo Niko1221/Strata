@@ -628,6 +628,80 @@ void visibility_and_replay(Fixture& f, bool has_tc, Stats& sm, Stats& mma) {
     CUDA(cudaStreamDestroy(stream));
 }
 
+void selection_boundaries(Fixture& f, bool has_tc, Stats& sm, Stats& mma) {
+    // Keep the stride odd and the grid fixed while varying the live width.
+    // The first runs cross a record boundary. Include a gap,
+    // an empty interior chunk, ring history and remapped current rows.
+    constexpr int widths[] = {0, 1, 31, 32, 33, 63, 64, 65, 2048, 2049, 2050, 2051};
+    constexpr int n = sizeof(widths) / sizeof(widths[0]);
+    f.selections(std::vector<int>(n, f.pos0 + 4), MaxCap, MaxCap, false);
+    for (int i = 0; i < n; ++i) {
+        f.steps[i * kStepCount + kStepWidth] = widths[i];
+        int* row = f.selected.data() + i * MaxCap;
+        std::iota(row, row + MaxCap, 120);
+        row[9] = -1;
+        row[11] = f.pos0 + 5;
+        std::fill(row + 64, row + 128, -1);
+        for (int j = 0; j < 5 && j < widths[i]; ++j)
+            row[widths[i] - 1 - j] = f.pos0 + 3 - j;
+    }
+    f.step.put(f.steps);
+    f.ids.put(f.selected);
+    f.compare(n, MaxCap, has_tc, sm, mma);
+    if (f.format == KvExtFormat::Kvarn4) {
+        // Device dispatch scores one key at a time. The specialized
+        // paired dots must give bit-identical results at each width.
+        const auto simt = f.got_simt, tc = f.got_tc;
+        f.compare(n, MaxCap, has_tc, sm, mma, false, true);
+        CHECK(std::memcmp(simt.data(), f.got_simt.data(), simt.size() * sizeof(float)) == 0);
+        if (has_tc) CHECK(std::memcmp(tc.data(), f.got_tc.data(), tc.size() * sizeof(float)) == 0);
+    }
+}
+
+// Decode an equivalent flat and compact selection. The first row has
+// a partial threshold block before the chunk boundary and the second has
+// one after it. Include a masked negative and a future block, remapped
+// current rows and an incomplete final block.
+void compact_decode_parity(Fixture& f) {
+    constexpr int n = 2;
+    for (int take : {1, 2, 3, 4}) {
+        f.selections({f.pos0 + 3, f.pos0 + 4}, MaxCap, 0, false);
+        std::vector<int32_t> runs(n * MaxCap, -1);
+        for (int i = 0; i < n; ++i) {
+            const int pos = f.steps[i * kStepCount + kStepPos];
+            const int last = pos - pos % 4;
+            const int partial = 15 + i;
+            const int tail = pos - last + 1;
+            int width = 0;
+            auto* packed = runs.data() + i * MaxCap;
+            packed[0] = take == 4 ? 0 : (partial * 4 + take) * 4 + 4 - take;
+            for (int j = 0; j <= 512; ++j) {
+                const int base = j == 8 ? -4 : j == 31 ? last + 4 : j == 512 ? last :
+                                 j == 511 ? last - 4 : j * 4;
+                packed[1 + j] = base;
+                const int count = j == partial ? take : j == 512 ? tail : 4;
+                CHECK(width + count <= MaxCap);
+                for (int k = 0; k < count; ++k) f.selected[i * MaxCap + width++] = base + k;
+            }
+            f.steps[i * kStepCount + kStepWidth] = width;
+        }
+        f.step.put(f.steps);
+        f.src.put(f.binding);
+        f.ids.put(f.selected);
+        qsa_ext_decode_batch(f.q.ptr, f.src.ptr, f.ids.ptr, MaxCap, f.shapes, f.simt.ptr, f.scratch.ptr,
+                             n, nullptr, f.format);
+        std::vector<float> flat(n * Q), compact(n * Q);
+        f.simt.get(flat.data(), flat.size());
+        CHECK(f.status.get().status == 0);
+        f.ids.put(runs);
+        qsa_ext_decode_batch(f.q.ptr, f.src.ptr, f.ids.ptr, MaxCap, f.shapes, f.simt.ptr, f.scratch.ptr,
+                             n, nullptr, f.format, true);
+        f.simt.get(compact.data(), compact.size());
+        CHECK(f.status.get().status == 0);
+        CHECK(std::memcmp(flat.data(), compact.data(), flat.size() * sizeof(float)) == 0);
+    }
+}
+
 void parity(bool sanitizer, bool has_tc) {
     std::vector<KvExtFormat> formats = {KvExtFormat::Kvarn4, KvExtFormat::Q4_0, KvExtFormat::Int8,
         KvExtFormat::Fp8, KvExtFormat::K8V4, kv_ext_kvarn_format_for_bits(2), kv_ext_kvarn_format_for_bits(3),
@@ -661,6 +735,10 @@ void parity(bool sanitizer, bool has_tc) {
             }
             const int base = wrap_base;
             f.prepare(fmt, t, base, 5, true);
+            if (kvarn && t == 128) {
+                selection_boundaries(f, has_tc, sm, mma);
+                compact_decode_parity(f);
+            }
             for (int cap : {64, 2048, 2051}) {
                 if (sanitizer && cap != 64) continue;
                 f.selections({base + 2, base, base + 4, base + 1, base + 3}, cap, cap, false);

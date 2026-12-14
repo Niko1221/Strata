@@ -6,7 +6,12 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
+#if defined(STRATA_HAS_KV_EXT)
+#include "kv_ext_rollback.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
+#endif
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -675,6 +680,84 @@ void extended_kv_zero_qsa_stage() {
     qsa_set_kv_extended({});
 }
 
+void cancel_one_row_indexer(QsaState& st, const ModelGeometry& g) {
+    constexpr int dim = 128, tail = 3 * dim;
+    const auto shape = qsa_shapes(g);
+    check(shape.idx_block == 4 && shape.idx_dim == dim, "one-row indexer geometry");
+    const auto& ext = *st.extended;
+    SessionState session{};
+    session.qsa_states = &st;
+    session.qsa_alloc = session.owned_qsa_count = 1;
+    float* snapshot = nullptr;
+    cuda_check(cudaMalloc(&snapshot, (tail + 2 * dim) * sizeof(float)));
+    float* raw = snapshot + tail;
+    float* gamma = raw + dim;
+    std::array<float, tail> original{};
+    std::array<float, dim> dead{}, incoming{}, weights{};
+    for (int i = 0; i < tail; ++i) original[i] = float(i + 1);
+    for (int i = 0; i < dim; ++i) {
+        dead[i] = float(-i - 1);
+        incoming[i] = float(1000 + i);
+        weights[i] = 1.0f;
+    }
+    cuda_check(cudaMemcpy(raw, incoming.data(), sizeof(incoming), cudaMemcpyHostToDevice));
+    cuda_check(cudaMemcpy(gamma, weights.data(), sizeof(weights), cudaMemcpyHostToDevice));
+    cudaStream_t stream{};
+    cuda_check(cudaStreamCreate(&stream));
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    cuda_check(kv_ext_snapshot_indexer(snapshot, st.idx_tail, tail, ext.verify_dead, st.idx_dead, dim,
+                                       ext.verify_block_pos, st.idx_block_pos, stream, st.step));
+    const QsaIndexerBuffers buffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    native_qsa_indexer_append(raw, st.step, 0, gamma, 1e-6f, buffers, shape, st.max_cells, {}, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph));
+    cuda_check(cudaGraphInstantiate(&exec, graph, 0));
+
+    // Replay the same graph for each tail slot, block completion, and
+    // cell zero (the one append that also replaces the dead key).
+    for (const int32_t pos : {8, 9, 10, 11, 0}) {
+        const int32_t block = pos ? 4 : 0;
+        float* spare = st.idx_pooled + (pos / 4) * dim;
+        cuda_check(cudaMemcpy(st.step, &pos, sizeof(pos), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(st.idx_tail, original.data(), sizeof(original), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(st.idx_dead, dead.data(), sizeof(dead), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(spare, dead.data(), sizeof(dead), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(st.idx_block_pos, &block, sizeof(block), cudaMemcpyHostToDevice));
+        cuda_check(cudaMemsetAsync(snapshot, 0xff, sizeof(original), stream));
+        cuda_check(cudaMemsetAsync(ext.verify_dead, 0xff, sizeof(dead), stream));
+        cuda_check(cudaMemsetAsync(ext.verify_block_pos, 0xff, sizeof(block), stream));
+        cuda_check(cudaGraphLaunch(exec, stream));
+        cuda_check(cudaStreamSynchronize(stream));
+        std::array<float, tail> got_tail{};
+        std::array<float, dim> got_dead{}, got_spare{};
+        int32_t got_block = -1;
+        auto read = [&] {
+            cuda_check(cudaMemcpy(got_tail.data(), st.idx_tail, sizeof(got_tail), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(got_dead.data(), st.idx_dead, sizeof(got_dead), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(got_spare.data(), spare, sizeof(got_spare), cudaMemcpyDeviceToHost));
+            cuda_check(cudaMemcpy(&got_block, st.idx_block_pos, sizeof(block), cudaMemcpyDeviceToHost));
+        };
+        read();
+        if (pos % 4 == 3)
+            check(got_spare != dead && got_block == 8, "one-row append completes the open block");
+        else
+            check(std::equal(incoming.begin(), incoming.end(), got_tail.begin() + (pos % 4) * dim),
+                  "one-row append overwrites the selected tail slot");
+        if (pos == 0) check(got_dead != dead && got_spare == got_dead, "cell zero replaces the dead and spare keys");
+        std::string error;
+        check(rollback_extended_indexer(session, g, 0, g.qsa_interval, snapshot, pos, true, stream, error),
+              "zero acceptance restores the one-row indexer");
+        read();
+        check(got_tail == original && got_dead == dead && got_spare == dead && got_block == block,
+              "one-row cancellation restores all tail slots, dead key, pooled spare and block position");
+    }
+    cuda_check(cudaGraphExecDestroy(exec));
+    cuda_check(cudaGraphDestroy(graph));
+    cuda_check(cudaStreamDestroy(stream));
+    cuda_check(cudaFree(snapshot));
+}
+
 void extended_kv_roundtrip(KvExtFormat format, uint32_t tail_tokens = 128) {
     const auto id = static_cast<uint32_t>(format);
     const auto k_bits = kv_ext_kvarn_k_bits(id), v_bits = kv_ext_kvarn_v_bits(id);
@@ -939,6 +1022,8 @@ void extended_kv_roundtrip(KvExtFormat format, uint32_t tail_tokens = 128) {
     check(std::all_of(restored_pool.begin(), restored_pool.begin() + index_bytes, [](uint8_t b) { return b == 0x3f; }) &&
           std::all_of(restored_pool.begin() + index_bytes, restored_pool.end(), [](uint8_t b) { return b == 0x01; }),
           "cancel restores only the committed partial block's pooled key");
+
+    if (format == KvExtFormat::Kvarn4) cancel_one_row_indexer(st, g);
 
     const float nonfinite = std::numeric_limits<float>::infinity();
     cuda_check(cudaMemcpy(projected, &nonfinite, sizeof(nonfinite), cudaMemcpyHostToDevice));

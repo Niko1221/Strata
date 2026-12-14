@@ -4363,9 +4363,11 @@ struct PfTimer {
 
 #if defined(STRATA_HAS_KV_EXT)
 struct ExtendedPrompt {
+    uint32_t position = 0;
     template<class Mem>
     bool prepare(const core::QsaState& st, const Mem& m, int64_t pos, int64_t rows,
                  cudaStream_t cs, std::string& err) {
+        position = static_cast<uint32_t>(pos);
         return !st.extended || core::prepare_extended_prompt(*st.extended, m.Kc, m.Vc, m.k_exact, m.v_exact,
             m.steps_dev, (uint32_t) pos, (uint32_t) rows, cs,
             strata::kernels::kv_ext_group_size(st.extended->binding) && st.kv_rot, err);
@@ -4383,7 +4385,7 @@ struct ExtendedPrompt {
             }
             pt.mark(kPfQsaPrep, timing_stream);
         }
-        if (core::commit_extended_prompt(st, (uint32_t) rows, m.k_exact, m.v_exact, cs)) return true;
+        if (core::commit_extended_prompt(st, position, (uint32_t) rows, m.k_exact, m.v_exact, cs)) return true;
         err = state_only ? "prefill: extended KV state-only commit failed" : "prefill: extended KV commit failed";
         return false;
     }
@@ -5930,14 +5932,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!extended.prepare(st, m, p0, T, m.cs, err)) return false;
 #endif
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
+#if defined(STRATA_HAS_KV_EXT)
+                    const bool rotate_query = st.extended && st.kv_rot && kHeadDim == 256;
+                    const auto query_norm = rotate_query ? rms_rope_rows_rotated : rms_rope_rows;
+#else
+                    constexpr bool rotate_query = false;
+                    const auto query_norm = rms_rope_rows;
+#endif
                     if (qsa_fuse_nr()) {
-                        rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
+                        query_norm(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
                         split_q(m.Qf, m.q, T, m.cs);
                         rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
                         rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), m.cs);
                     }
-                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
+                    if (st.kv_rot && !(rotate_query && qsa_fuse_nr())) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
@@ -6204,9 +6213,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                    s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
                         }
-                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
-                    pt.mark(kPfQsa, cs);
-                    if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+#if defined(STRATA_HAS_KV_EXT)
+                    if (rotate_query) {
+                        rotated_gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                        pt.mark(kPfQsa, cs);
+                    }
+                    else
+#endif
+                    {
+                        if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+                        pt.mark(kPfQsa, cs);
+                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                    }
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
@@ -9028,6 +9046,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
 #endif
         if (on_chunk || on_stage_chunk) {
+            if (on_chunk && prepare_chunk) prepare_chunk(T, p0);
             const auto toc = Clock::now();
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
@@ -10588,14 +10607,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ExtendedPrompt extended;
                         if (!extended.prepare(st, m, p0, T, cs, err)) return false;
 #endif
+#if defined(STRATA_HAS_KV_EXT)
+                        const bool rotate_query = st.extended && st.kv_rot && kHeadDim == 256;
+                        const auto query_norm = rotate_query ? rms_rope_rows_rotated : rms_rope_rows;
+#else
+                        constexpr bool rotate_query = false;
+                        const auto query_norm = rms_rope_rows;
+#endif
                         if (qsa_fuse_nr()) {
-                            rms_rope_rows(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
+                            query_norm(m.Qf, kQFull, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
                             split_q(m.Qf, m.q, T, cs);
                             rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, cs);
                             rope(m.q, T, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
                         }
-                        if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
+                        if (st.kv_rot && !(rotate_query && qsa_fuse_nr())) strata::kernels::fwht256_inplace_cuda(m.q, T * kNHead, cs);
                         if (qsa_fuse_nr()) {
                             rms_rope_rows(m.q_idx, 512, 128, m.q_idx, 512, (const float*) wiqn->data, T, 4, 128, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
@@ -10653,9 +10679,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                        m.steps_dev + q0 * strata::kernels::kStepCount, m.cap,
                                                                        s, m.attn_scratch, m.attn + q0 * kQW, nb, cs);
                             }
-                        if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
-                        pt.mark(kPfQsa, cs);
-                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+#if defined(STRATA_HAS_KV_EXT)
+                        if (rotate_query) {
+                            rotated_gate_attn(m.attn, m.Qf, m.attn_h, T, cs, 0);
+                            pt.mark(kPfQsa, cs);
+                        }
+                        else
+#endif
+                        {
+                            if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
+                            pt.mark(kPfQsa, cs);
+                            if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        }
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                         ++qsa_index;
                     } else {

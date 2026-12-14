@@ -16073,6 +16073,21 @@ int main(int argc, char** argv) {
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // use Q8_1 x Q8_0 MMQ. Drafts and verifier window sizes can change, including which token wins a near tie.
         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        std::vector<int32_t> pending_shifted;
+        int64_t shifted_begin = -1;
+        // The final GPU can still be processing this chunk. Stage only prompt
+        // IDs now, and recheck the live KVA floor and cancellation after its fence.
+        if (multi_gpu && use_mtp && (!split_mtp_batch || mtp_first)) {
+            stages.back()->sp.prepare_chunk = [&](int64_t T, int64_t p0) {
+                shifted_begin = -1;
+                if (g_prompt_stop_req.load()) return;
+                const int64_t skip = mtp.prefill_skip(p0, T);
+                pending_shifted.resize((size_t) (T - skip));
+                for (int64_t t = skip; t < T; ++t)
+                    pending_shifted[(size_t) (t - skip)] = (int32_t) cur[(size_t) (p0 + t + 1)];
+                shifted_begin = p0 + skip;
+            };
+        }
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -16081,16 +16096,29 @@ int main(int argc, char** argv) {
             // read runs through prompt_run's chunk loop, which only aborts when this returns false, and the decode
             // loop's own stop check is the first to see it otherwise - after the whole prompt has been read.
             if (g_prompt_stop_req.load()) { e = "cancelled"; return false; }
-            std::vector<int32_t> nxt((size_t) T);
-            for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
             bool batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
                 use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
+            // E-9 chooses its own batch boundaries. For the split drafter's own pass,
+            // build shifted IDs only for the groups it can still read.
+            const int64_t skip = use_mtp && !dkv.try_batched ? mtp.prefill_skip(p0, T) : 0;
+            const int32_t* nxt = nullptr;
+            if (use_mtp && skip < T) {
+                if (shifted_begin < 0 || shifted_begin > p0 + skip ||
+                    shifted_begin + (int64_t) pending_shifted.size() != p0 + T) {
+                    shifted_begin = p0 + skip;
+                    pending_shifted.resize((size_t) (T - skip));
+                    for (int64_t t = skip; t < T; ++t)
+                        pending_shifted[(size_t) (t - skip)] = (int32_t) cur[(size_t) (p0 + t + 1)];
+                }
+                nxt = pending_shifted.data() + (p0 + skip - shifted_begin);
+            }
+            shifted_begin = -1;
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
-                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt, T, p0, e, &why);
                 if (multi_gpu) {   // once per process: what this env did
                     static bool said = false;
                     if (!said && (batched || (e.empty() && why != nullptr))) {
@@ -16105,7 +16133,13 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (!e.empty()) return false;
+            if (use_mtp && !batched) {
+                // A fully obsolete chunk still passes the original count to preserve the stream fence.
+                const int64_t offset = skip < T ? skip : 0;
+                if (!mtp.prefill(offset ? R_rows + offset * g.hc * g.n_embd : R_rows,
+                                 nxt, T - offset, p0 + offset, e)) return false;
+            }
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
@@ -21150,6 +21184,7 @@ int main(int argc, char** argv) {
                 begin_before[(size_t) r] = remote_experts[(size_t) r].ms_begin();
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
+            shifted_begin = -1;   // discard preparation from any cancelled request
             cur = ids;
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule

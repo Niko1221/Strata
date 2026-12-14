@@ -742,6 +742,7 @@ private:
     // Per-request loop_passes == 1 stock single-pass bypass graph bank (lazily captured on first T=1 request)
     CycGraphs bypass_graphs_;
     cudaGraphExec_t bypass_commit_exec_ = nullptr;
+    cudaGraphExec_t bypass_one_commit_exec_ = nullptr;
     bool bypass_loaded_ = false;
     void select_loop_bypass(bool bypass);
     // Per-request LoopCD-Hidden state (read via mapped staging h_cd_omega_/m_cd_omega_ inside captured graphs)
@@ -753,10 +754,12 @@ private:
     float* m_cd_omega_ = nullptr;
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    void fill_linear_inputs(int T, const int32_t* tokens, int64_t pos0);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool rows_ready = false);
+    bool handoff_rows_ready_ = false;
     bool staged_ = false;
     bool copy_used_ = false;
-    bool capture_commit(std::string& err);
+    bool capture_commit(std::string& err, bool one = false);
     bool capture_commit_tree(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
@@ -830,6 +833,7 @@ private:
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
     bool capture_oom_ = false;          // the last capture's instantiate found no VRAM (prepare)
     cudaGraphExec_t commit_exec_ = nullptr;
+    cudaGraphExec_t one_commit_exec_ = nullptr;
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

@@ -133,26 +133,35 @@ __device__ __forceinline__ const uint16_t* exact_row(const KvExtQuerySrc& src, c
     return base + (c.row * KvHeads + head) * HD;
 }
 
-template<int Bits>
+template<int Bits, bool Cooperative = true>
 __device__ __forceinline__ uint2 v_codes8(const uint8_t* codes, int token, int f) {
     const auto* row = codes + token * (kKvExtKvarnWidth / 8 * Bits);
     if constexpr (Bits == 4) {
         return make_uint2(__ldg(reinterpret_cast<const uint32_t*>(row) + f / 8), 0);
-    } else if constexpr (Bits == 8 || Bits == 2) {
-        // Neighboring lanes reuse the same aligned 16-byte window.
-        const auto packed = __ldg(reinterpret_cast<const uint4*>(row) + f * Bits / 128);
-        if constexpr (Bits == 8)
-            return f & 8 ? make_uint2(packed.z, packed.w) : make_uint2(packed.x, packed.y);
-        const int word = (f / 16) % 4;
-        const auto bits = word < 2 ? (word == 0 ? packed.x : packed.y) : (word == 2 ? packed.z : packed.w);
-        return make_uint2(bits >> (f & 8 ? 16 : 0), 0);
+    } else if constexpr (Bits == 8) {
+        return __ldg(reinterpret_cast<const uint2*>(row) + f / 8);
+    } else if constexpr (Bits == 2) {
+        return make_uint2(__ldg(reinterpret_cast<const uint16_t*>(row) + f / 8), 0);
     } else {
         const int bit = f * Bits;
         const auto* word = reinterpret_cast<const uint32_t*>(row) + bit / 32;
         const int shift = bit % 32;
         const uint32_t a = __ldg(word);
-        const uint32_t b = shift + 8 * Bits > 32 ? __ldg(word + 1) : 0;
-        const uint32_t c = shift + 8 * Bits > 64 ? __ldg(word + 2) : 0;
+        if constexpr (!Cooperative) {
+            const uint32_t b = shift + 8 * Bits > 32 ? __ldg(word + 1) : 0;
+            const uint32_t c = shift + 8 * Bits > 64 ? __ldg(word + 2) : 0;
+            return make_uint2(__funnelshift_r(a, b, shift), __funnelshift_r(b, c, shift));
+        }
+        // All lanes gather the same token. At 3 bits a straddling
+        // segment ends in the next lane's first word. At 7 bits only
+        // shifts 16 and 24 need a third word, also owned by that lane.
+        // The final segment of each slice never needs the shuffle result.
+        if constexpr (Bits == 3) {
+            const uint32_t b = __shfl_down_sync(0xffffffffu, a, 1);
+            return make_uint2(__funnelshift_r(a, b, shift), 0);
+        }
+        const uint32_t b = __ldg(word + 1);
+        const uint32_t c = Bits == 7 ? __shfl_down_sync(0xffffffffu, a, 1) : 0;
         return make_uint2(__funnelshift_r(a, b, shift), __funnelshift_r(b, c, shift));
     }
 }

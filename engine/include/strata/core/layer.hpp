@@ -220,6 +220,7 @@ struct QsaExtendedKv {
     uint16_t* v_current = nullptr;
     float* verify_dead = nullptr;
     int32_t* verify_block_pos = nullptr;
+    int32_t* mapped_status = nullptr;
     strata::kernels::KvExtLayout layout{};
 };
 

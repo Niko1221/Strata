@@ -48,9 +48,9 @@ void check(bool ok, const char* label) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
 }
 struct Pools {
-    QsaState st;
+    QsaState& st;
     std::array<std::vector<uint8_t>, 8> data;
-    Pools(const ModelGeometry& g, int format) {
+    Pools(QsaState& state, const ModelGeometry& g, int format) : st(state) {
         st.max_cells = 96; st.n_pages = st.n_slots = 24; st.idx_pooled_rows = 26;
         st.kv_int8 = format == 1; st.kv_q4 = format == 2;
         const size_t per = format == 2 ? strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
@@ -88,8 +88,9 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     std::string error;
     ConversationStateSizes z;
     check(conversation_state_sizes(g, z, error), "checked canonical/pruned/zero-QSA sizing");
-    Pools first(g, format), last(g, format), draft(g, format);
-    std::array<QsaState, 2> layers{first.st, last.st};
+    std::array<QsaState, 2> layers{};
+    QsaState draft_state;
+    Pools first(layers[0], g, format), last(layers[1], g, format), draft(draft_state, g, format);
     std::vector<uint8_t> gdn(z.gdn, 0xa5), history(ple ? z.ple : 0, 0xa5);
     SessionState ss;
     ss.max_cells = 96; ss.gdn_state = (float*) gdn.data();
@@ -291,8 +292,8 @@ void swap_transfer_failure() {
     std::string error;
     ConversationStateSizes z;
     check(conversation_state_sizes(g,z,error),"swap mock state sizes");
-    Pools pool(g,1);
-    auto& st=pool.st;
+    QsaState st;
+    Pools pool(st,g,1);
     st.kv_mode=1; st.n_slots=4;
     std::vector<uint8_t> mapped(pool.data[0].size()+pool.data[1].size()+pool.data[2].size()+pool.data[3].size(),0x55);
     // This deliberately unmapped device alias is never safe to dereference on

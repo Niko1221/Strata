@@ -15,6 +15,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(STRATA_HAS_KV_EXT)
+#include "../kernels/cuda/kv_ext_fwht.cuh"
+#endif
 #include <algorithm>
 
 #include <algorithm>
@@ -2981,7 +2984,7 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
 // Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
 // in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
 // row before it writes).  dim <= 256 and >= 64; the first 64 dims are rotated (pair, pair + 32).
-template <bool TAB>
+template <bool TAB, bool Rotate>
 __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int64_t in_ts, int64_t in_hs, float* out,
                                                             int64_t out_ts, const float* __restrict__ w, int64_t heads,
                                                             int64_t dim, float eps, int64_t pos0, float theta_scale,
@@ -3005,7 +3008,8 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
     if (tid < dim) sv[tid] = sc * x * w[tid];
     __syncthreads();
-    float* o = out + t * out_ts + h * dim;
+    float* dst = out + t * out_ts + h * dim;
+    float* o = Rotate ? sv : dst;
     if (tid < 32) {                             // rope_kernel: one thread a (pair, pair + 32)
         const int pair = tid;
         float c, s;
@@ -3019,9 +3023,12 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
         const float a = sv[pair], b = sv[pair + 32];
         o[pair] = a * c - b * s;
         o[pair + 32] = a * s + b * c;
-    } else if (tid >= 64 && tid < dim) {
+    } else if (!Rotate && tid >= 64 && tid < dim) {
         o[tid] = sv[tid];
     }
+#if defined(STRATA_HAS_KV_EXT)
+    if constexpr (Rotate) strata::kernels::kv_ext_detail::finish_query(sv, dst);
+#endif
 }
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -4306,11 +4313,12 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
             strata::kernels::mrope_table(), rt);
     check("rope");
 }
-void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+template<bool Rotate>
+static void rms_rope_rows_impl(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
                    void* stream) {
     if (T <= 0) return;
-    if (dim < 64 || dim > 256) {
+    if (dim < 64 || dim > 256 || (Rotate && dim != 256)) {
         std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
         std::exit(1);
     }
@@ -4322,15 +4330,35 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
     if (rt.cos != nullptr)
-        rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+        rms_rope_rows_kernel<true, Rotate><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
             k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
     else
-        rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+        rms_rope_rows_kernel<false, Rotate><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
             in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
             k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
     check("rms_rope_rows");
 }
+
+void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+                   int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                   void* stream) {
+    rms_rope_rows_impl<false>(in, in_ts, in_hs, out, out_ts, w, T, heads, dim, eps, pos0, scaling, stream);
+}
+#if defined(STRATA_HAS_KV_EXT)
+void rms_rope_rows_rotated(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+                   int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                   void* stream) {
+    rms_rope_rows_impl<true>(in, in_ts, in_hs, out, out_ts, w, T, heads, dim, eps, pos0, scaling, stream);
+}
+void rotated_gate_attn(const float* attn, const float* q_full, uint16_t* out, int64_t T, void* stream, int64_t ld16) {
+    constexpr int heads = CompiledQsaQueryRows::width / CompiledQsaQueryRows::head_dim;
+    const int64_t rows = T * heads;
+    strata::kernels::kv_ext_detail::rotate_gate<<<(rows + 3) / 4, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, out, rows, heads, CompiledQsaQueryRows::output_stride(ld16));
+    check("rotated_gate_attn");
+}
+#endif
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     const int64_t n = CompiledQsaQueryRows::elements(T);
     split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);

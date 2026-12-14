@@ -1161,6 +1161,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             if (cudaMemcpy(const_cast<void*>(ext.binding.legacy_pools), &pools, sizeof(pools),
                            cudaMemcpyHostToDevice) != cudaSuccess) return 0;
         }
+        int32_t* mapped = nullptr;
+        if (cudaHostGetDevicePointer((void**) &mapped, st.host_step, 0) == cudaSuccess)
+            ext.mapped_status = mapped + strata::kernels::kStepCount;
+        else
+            (void) cudaGetLastError();  // fall back to the pinned D2H status copy
         if (cudaMemcpy(ext.desc, &ext.binding, sizeof(ext.binding), cudaMemcpyHostToDevice) != cudaSuccess ||
             kv_ext_state_init(ext.binding.state, nullptr) != cudaSuccess) return 0;
     }

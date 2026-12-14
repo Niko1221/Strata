@@ -25,6 +25,9 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
+#if defined(STRATA_HAS_KV_EXT)
+#include "kv_ext_fwht.cuh"
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -67,7 +70,7 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     out[start + pair + n_rot / 2] = a * s + b * c;
 }
 
-template <bool TAB>
+template <bool TAB, bool Rotate>
 __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __restrict__ gamma, float* out,
                                  int n_cols, int n_rot, float epsilon, float theta_scale,
                                  float freq_scale, float corr_low, float corr_high,
@@ -76,7 +79,9 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
     const int tid = threadIdx.x;
     const int row = blockIdx.x;
     const float* in_row = x + size_t(row) * in_stride;
-    float* out_row = out + size_t(row) * n_cols;
+    float* dst = out + size_t(row) * n_cols;
+    __shared__ float rotated[Rotate ? 256 : 1];
+    float* out_row = Rotate ? rotated : dst;
     float partial = 0.0f;
     for (size_t col = tid; col < size_t(n_cols); col += 256) {
         const float xv = in_row[col];
@@ -127,6 +132,9 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         out_row[pair + half_rot] = fmaf(a, s, bc);
 #endif
     }
+#if defined(STRATA_HAS_KV_EXT)
+    if constexpr (Rotate) strata::kernels::kv_ext_detail::finish_query(rotated, dst);
+#endif
 }
 }
 // one table per device (a layer split runs the rope kernels on several): set and read for the current device
@@ -222,11 +230,12 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
+template<bool Rotate>
+static void native_qsa_rms_norm_rope_impl(const float* x, int in_stride, const float* gamma, float* out,
                               int rows, int head_dim, int n_rot, float epsilon,
                               const RopeScaling& scaling, const int* positions, void* stream) {
     if (!x || !gamma || !out || !positions || !stream || rows < 1 || rows > 65535 ||
-        (head_dim != 128 && head_dim != 256) || in_stride < head_dim || n_rot != 64 ||
+        (head_dim != 128 && head_dim != 256) || in_stride < head_dim || (Rotate && head_dim != 256) || n_rot != 64 ||
         !std::isfinite(epsilon) || epsilon < 0.0f ||
         rope_scaling_invalid(scaling) != nullptr ||
         reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(gamma) % 4 ||
@@ -237,14 +246,33 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const RopeTab rt = rope_table_for(scaling);
     if (rt.cos != nullptr)
-        norm_rope_kernel<true><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        norm_rope_kernel<true, Rotate><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     else
-        norm_rope_kernel<false><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        norm_rope_kernel<false, Rotate><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+
+void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
+                              int rows, int head_dim, int n_rot, float epsilon,
+                              const RopeScaling& scaling, const int* positions, void* stream) {
+    native_qsa_rms_norm_rope_impl<false>(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, scaling, positions, stream);
+}
+#if defined(STRATA_HAS_KV_EXT)
+void native_qsa_rms_norm_rope_rotated(const float* x, int in_stride, const float* gamma, float* out,
+                              int rows, int head_dim, int n_rot, float epsilon,
+                              const RopeScaling& scaling, const int* positions, void* stream) {
+    native_qsa_rms_norm_rope_impl<true>(x, in_stride, gamma, out, rows, head_dim, n_rot, epsilon, scaling, positions, stream);
+}
+void native_qsa_rotated_gate(const float* attn, const float* q_full, float* out, int rows, void* stream) {
+    kv_ext_detail::rotate_gate<<<(rows + 3) / 4, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, out, rows, 1, 256);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
 }

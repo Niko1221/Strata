@@ -28,7 +28,7 @@ void qsa_ext_decode_step(const float* q, const KvExtQuerySrc* d_src, const int32
                          KvExtFormat format = KvExtFormat::Fp16);
 void qsa_ext_decode_batch(const float* q, const KvExtQuerySrc* d_src, const int32_t* idx,
                           int64_t cap, const QsaShapes& s, float* out, float* scratch, int64_t n_q,
-                          void* stream, KvExtFormat format = KvExtFormat::Fp16);
+                          void* stream, KvExtFormat format = KvExtFormat::Fp16, bool compact = false);
 
 enum class KvExtPromptResult { Launched, Disabled, Unsupported, Error };
 
