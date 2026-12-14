@@ -1140,9 +1140,22 @@ function applyEvent(e: StreamEvent) {
     case 'runtime':
       set({runtime:data as unknown as RuntimeModels});
       break;
-    case 'native':
+    case 'native': {
+      const prevReadyIds = new Set(
+        (nativeState()?.instances ?? [])
+          .filter(i => !i.external && i.status === 'ready')
+          .map(i => i.id),
+      );
       applyNativeEvent(data);
+      const nextNative = nativeState();
+      const newlyReadyLocal = (nextNative?.instances ?? []).some(
+        i => !i.external && i.status === 'ready' && !prevReadyIds.has(i.id),
+      );
+      if (newlyReadyLocal && state.remoteModel && !state.streaming) {
+        selectRemoteModel(null);
+      }
       break;
+    }
     case 'image-models':
       if (Array.isArray(data.variants)) set({ imageModels: data as unknown as ImageModelLibrary });
       break;
