@@ -1800,8 +1800,9 @@ struct Prefill::Impl {
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
-    int ple_compact[2] = {0, 0};             // STRATA_PLE_COMPACT: 0=off, 1=IQ4_NL, 2=Q8_0 raw rows in pinned buffer
+    int ple_compact[2] = {0, 0};             // STRATA_PLE_COMPACT: 0=off, 1=IQ4_NL, 2=Q8_0, 3=BF16 raw rows in pinned buffer
     uint8_t* ple_raw_dev = nullptr;          // their device copy (cudaMalloc'd, the chunk's 16 rows a token)
+    size_t ple_raw_row_cap = 0;              // the bytes per row ple_raw_dev was sized for (170; 320 when the table is BF16)
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
     float* ple_norm = nullptr;
@@ -1989,7 +1990,7 @@ void Prefill::release() {
             if (e) cudaEventDestroy(e);
         if (impl_->ple_copied[b]) cudaEventDestroy(impl_->ple_copied[b]);
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
-        if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; }
+        if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; impl_->ple_raw_row_cap = 0; }
     }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
@@ -2851,14 +2852,18 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
         m.ple_rows[b].resize(T * strata::kernels::PLE_N_HEADS);
+        // the raw rows' device buffer: an IQ4_NL or Q8_0 row fits in 170 B as before; a BF16 table's 320 B rows only when the
+        // table is BF16 (every other table keeps the buffer it had)
+        const bool ple_bf16_table = ss.ple.table != nullptr && std::strcmp(ss.ple.table->format(), "BF16") == 0;
+        const size_t ple_raw_row_max =
+            ple_bf16_table ? (size_t) strata::kernels::PLE_ROW_BYTES_BF16
+                           : (size_t) std::max(strata::kernels::PLE_ROW_BYTES, strata::kernels::PLE_ROW_BYTES_Q8_0);
         if (ple_compact_on() && m.ple_raw_dev == nullptr &&
-            cudaMalloc((void**) &m.ple_raw_dev,
-                       (size_t) T * strata::kernels::PLE_N_HEADS *
-                           (size_t) std::max(strata::kernels::PLE_ROW_BYTES, strata::kernels::PLE_ROW_BYTES_Q8_0)) !=
-                cudaSuccess) {
+            cudaMalloc((void**) &m.ple_raw_dev, (size_t) T * strata::kernels::PLE_N_HEADS * ple_raw_row_max) != cudaSuccess) {
             m.ple_raw_dev = nullptr;
             (void) cudaGetLastError();
         }
+        if (m.ple_raw_dev != nullptr && m.ple_raw_row_cap == 0) m.ple_raw_row_cap = ple_raw_row_max;
     }
     // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
     // waits on their slots' release, so a wait on it could idle the compute stream for longer than the DMA itself
@@ -4702,6 +4707,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 m.ple_compact[buf] = 2;
                 return true;
             }
+            if (m.ple_raw_row_cap >= (size_t) strata::kernels::PLE_ROW_BYTES_BF16 &&
+                ss.ple.table->gather_raw_bf16(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+                m.ple_compact[buf] = 3;
+                return true;
+            }
         }
         m.ple_compact[buf] = 0;
         return ss.ple.table->gather_batch(m.ple_rows[buf].data(), (size_t) T, m.ple_emb_host[buf], e);
@@ -4925,8 +4935,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             const int compact_fmt = m.ple_compact[ple_buf];
-            const size_t raw_row_b =
-                compact_fmt == 2 ? (size_t) strata::kernels::PLE_ROW_BYTES_Q8_0 : (size_t) strata::kernels::PLE_ROW_BYTES;
+            const size_t raw_row_b = compact_fmt == 3   ? (size_t) strata::kernels::PLE_ROW_BYTES_BF16
+                                     : compact_fmt == 2 ? (size_t) strata::kernels::PLE_ROW_BYTES_Q8_0
+                                                        : (size_t) strata::kernels::PLE_ROW_BYTES;
             const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * raw_row_b;
             // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant has read
             // the buffer (ple_raw_free), and the compute stream waits for them (ple_copied) only at the dequant - the
@@ -4947,7 +4958,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             if (compact_fmt != 0) {
-                if (compact_fmt == 2) {
+                if (compact_fmt == 3) {
+                    strata::kernels::ple_bf16_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+                } else if (compact_fmt == 2) {
                     strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
                 } else {
                     strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
