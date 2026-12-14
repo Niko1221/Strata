@@ -67,6 +67,7 @@ engine/sycl/src/kernels/dequant_s2_parity.cpp
 engine/sycl/src/kernels/native_expert_parity.cpp
 engine/sycl/src/kernels/quantize_act_parity.cpp
 engine/sycl/src/kernels/rope_parity.cpp
+engine/sycl/src/prefill/iq2xxs_grid.inc
 engine/sycl/src/prefill/iq_tables.inc
 terminal/ref/tqp/tqp_ref_c.c
 terminal/tools/gen_quant_header.py

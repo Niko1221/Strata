@@ -113,6 +113,7 @@ class EnginePackage:
     installed_bytes: int
     notes: str = ""
     shape: str = ""                 # the engine of one model shape (feed member ``shape_engines``, strata_control/shape_engine.py): its compiled geometry's name; "" for the others
+    features: tuple | None = None   # the capability words of the package's manifest ("strata_on_main", "strata_tiers"), copied into the entry by feed_tool so a PC can judge the engine it is ABOUT to install; None: the entry carries none (an older feed)
 
     @property
     def label(self) -> str:
@@ -123,7 +124,7 @@ class EnginePackage:
                 "archs": list(self.archs), "min_driver": dict(self.min_driver), "min_runtime": self.min_runtime,
                 "build_id": self.build_id, "size": self.size, "installed_bytes": self.installed_bytes,
                 "format": self.format, "url": self.url, "sha256": self.sha256, "manifest_sha256": self.manifest_sha256,
-                **({"shape": self.shape} if self.shape else {})}
+                **({"shape": self.shape} if self.shape else {}), **({"features": list(self.features)} if self.features is not None else {})}
 
 
 @dataclass(frozen=True)
@@ -293,7 +294,7 @@ class Feed:
     #: ``models_dropped`` (and the log); the rest of the feed, and the other models, work. Older Controls ignore the member.
     models: tuple[FeedModel, ...] = ()
     models_dropped: tuple[str, ...] = ()
-    #: the detached signature that went with ``raw`` (fetch fills it for a feed that has models: the cache of the model list keeps both)
+    #: the detached signature that went with ``raw`` (fetch fills it on every read: the cache of the feed keeps both)
     signature: bytes = b""
     #: the engines of model shapes (feed member ``shape_engines``, EnginePackage with ``shape``): a separate component for each shape, fetched when a model of that shape is
     #: chosen (strata_control/shape_engine.py). Kept out of ``engine`` so that `strata update` never picks one as THE engine. Older Controls ignore the member.
@@ -356,7 +357,8 @@ def _engine_package(item: dict, skipped: list | None = None) -> EnginePackage | 
                          build_id=_need(item, "build_id", str, where), url=_need(item, "url", str, where), format=fmt,
                          size=size, sha256=_hex(item.get("sha256"), where),
                          manifest_sha256=_hex(item.get("manifest_sha256"), where), installed_bytes=installed,
-                         notes=str(item.get("notes") or ""))
+                         notes=str(item.get("notes") or ""),
+                         features=tuple(str(x) for x in item["features"] if isinstance(x, str)) if isinstance(item.get("features"), list) else None)
 
 
 def _shape_engine_package(item: dict, skipped: list | None = None) -> EnginePackage | None:
@@ -714,7 +716,7 @@ def fetch(source: str, trusted: dict[str, bytes], *, timeout: float = 30, say=No
         raise FeedError(f"the update feed could not be read: {exc}", 6) from None
     guards.setdefault("server_now", transfer.server_date())
     loaded = verify_and_parse(payload, signature, source=location, trusted=trusted, **guards)
-    return dataclasses.replace(loaded, signature=signature) if loaded.models else loaded
+    return dataclasses.replace(loaded, signature=signature)          # always: the kept copy of the feed (feed_models.remember) serves the model list AND the engine plan of a PC that has no engine yet
 
 
 # ---------------------------------------------------------------------------------------------- hardware and selection
@@ -727,6 +729,13 @@ def gfx_covers(archs, present: list[str], main: str = "") -> bool:
     from strata_control import engine_component as ec
     have = set(ec.hip_counted(present, main))       # the discrete cards; an iGPU beside one does not count (#6650)
     return any(str(a).split(":", 1)[0].lower() in have for a in archs)
+
+
+#: Control 0.1.78 (the Intel engine update): the Windows SYCL packages of this version and newer are built ahead of time for the architectures in their `archs` (bmg-g31) and have no SPIR-V fallback, so
+#: a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74).  Rows older than this are judged as before (no arch rule for SYCL).  Linux rows that say "intel-arc" (JIT): no rule.
+#: Linux follow-up: a Linux SYCL package of this version or newer that declares bmg- / acm- archs (built ahead of time, no SPIR-V fallback) follows the same rule, with the card read from /sys/class/drm
+#: (intel_app.linux_intel_archs) and one difference: a PC whose Intel GPU cannot be read is refused it (fail closed; a Windows PC with an unreadable list is not).
+SYCL_WINDOWS_ARCH_GATED_FROM = "0.1.78"
 
 
 def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
@@ -752,6 +761,15 @@ def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
         skipped = sorted({str(g).split(":", 1)[0].lower() for g in hardware["gfx"]} - set(counted))
         reasons.append(f"{pkg.label} has code for {', '.join(pkg.archs)}, this PC's GPU is {', '.join(counted)}"
                        + (f" (the integrated {', '.join(skipped)} next to it is not what the model runs on)" if skipped else ""))
+    here = [str(a) for a in (hardware.get("intel_archs") or [])]
+    built = [a for a in pkg.archs if a.startswith(("bmg-", "acm-"))]
+    if pkg.backend == "sycl" and built and "spir64" not in pkg.archs and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM):
+        if pkg.platform.startswith("windows") and here and not any(a in built for a in here):
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # a Windows Intel PC with no card the package was built for keeps the older package
+        elif pkg.platform.startswith("linux") and not here:
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, and this PC's Intel GPU could not be read")      # Linux follow-up: fail closed, a package with no SPIR-V fallback never goes to a card nobody could identify
+        elif pkg.platform.startswith("linux") and not any(a in built for a in here):
+            reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # the same words as on Windows
     need, have = pkg.min_driver.get("nvidia"), hardware.get("nvidia_driver")
     if pkg.backend == "cuda" and need and have and ec._version_key(have) < ec._version_key(need):
         reasons.append(f"{pkg.label} needs NVIDIA driver {need} or newer, this PC has {have}")

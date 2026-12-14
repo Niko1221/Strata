@@ -1016,6 +1016,19 @@ void bias_add(float* x, const float* b, int N, int D, cudaStream_t s) {
     });
 }
 
+void df2_capture_tap(const float* x, float* taps_out, int N, int D, int n_taps, int tap_slot, cudaStream_t s) {
+    if (N <= 0 || D <= 0) return;
+    const int d4 = D >> 2;
+    const int total = N * d4;
+    sy::launch(s, (total + 255) / 256, 256, 0, [=](sy::Blk bk, char*) {
+        const int idx = bk.bid() * bk.bdim() + bk.tid();
+        if (idx >= total) return;
+        const int row = idx / d4, i4 = idx % d4;
+        const sycl::float4 v = reinterpret_cast<const sycl::float4*>(x + static_cast<size_t>(row) * D)[i4];
+        reinterpret_cast<sycl::float4*>(taps_out + (static_cast<size_t>(row) * n_taps + tap_slot) * D)[i4] = v;
+    });
+}
+
 // ================================================================================================ GPU 27L ViT Encoder (Gate G8)
 namespace {
 

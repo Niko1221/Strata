@@ -11,7 +11,7 @@
 namespace strata::core {
 
 /// Is the current device an integrated GPU (dpct's integrated flag, Level Zero's ZE_DEVICE_PROPERTY_FLAG_INTEGRATED)?
-/// STRATA_UMA=1 / =0 overrides the answer for every device.  Linux only: false elsewhere.
+/// STRATA_UMA=1 / =0 overrides the answer for every device.  Linux (/proc/meminfo) and Windows (GlobalMemoryStatusEx).
 bool device_unified_memory();
 
 /// The headroom kept free for the rest of the system on such a GPU: STRATA_UMA_HEADROOM_GIB, default 6 GiB.

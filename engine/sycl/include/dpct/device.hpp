@@ -860,18 +860,59 @@ public:
 
 private:
   mutable std::recursive_mutex m_mutex;
+  static void init_level_zero_env() {
+    auto set_default = [](const char *k, const char *v) {
+      if (std::getenv(k) != nullptr)
+        return;
+#if defined(_WIN32)
+      _putenv_s(k, v);
+#else
+      setenv(k, v, 0);
+#endif
+    };
+    set_default("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
+    set_default("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
+    set_default("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
+    set_default("ZE_FLAT_DEVICE_HIERARCHY", "FLAT");
+    set_default("SYCL_CACHE_PERSISTENT", "0");
+    set_default("ZES_ENABLE_SYSMAN", "1");
+  }
   dev_mgr() {
-    sycl::device default_device =
-        sycl::device(sycl::default_selector_v);
-    _devs.push_back(std::make_shared<device_ext>(default_device));
-
+    init_level_zero_env();
     std::vector<sycl::device> sycl_all_devs =
         sycl::device::get_devices(sycl::info::device_type::all);
-    // Collect other devices except for the default device.
+    bool has_l0_gpu = false;
+    for (const auto &dev : sycl_all_devs) {
+      if (dev.is_gpu() &&
+          dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+        has_l0_gpu = true;
+        break;
+      }
+    }
+    sycl::device default_device =
+        sycl::device(sycl::default_selector_v);
+    if (has_l0_gpu && default_device.is_gpu() &&
+        default_device.get_backend() == sycl::backend::opencl) {
+      for (const auto &dev : sycl_all_devs) {
+        if (dev.is_gpu() &&
+            dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+          default_device = dev;
+          break;
+        }
+      }
+    }
+    _devs.push_back(std::make_shared<device_ext>(default_device));
+
+    // Collect other devices except for the default device (and skip duplicate
+    // OpenCL GPU entries when Level Zero already exposes GPUs on Windows/Linux).
     if (default_device.is_cpu())
       _cpu_device = 0;
     for (auto &dev : sycl_all_devs) {
       if (dev == default_device) {
+        continue;
+      }
+      if (has_l0_gpu && dev.is_gpu() &&
+          dev.get_backend() == sycl::backend::opencl) {
         continue;
       }
       _devs.push_back(std::make_shared<device_ext>(dev));

@@ -75,6 +75,7 @@ def main():
 #include "ref_quant.h"
 #include "engine/msl_libs.h"
 #include "strata/kernels/ngram.hpp"   // NG_HIST, in the geometry block
+#include "strata/core/q4_arch_switch.hpp"   // q4_arch_flag, read by pc_setup (Q4M_PF_SG)
 #include <mach/mach.h>
 #include <array>
 #include <chrono>
@@ -104,6 +105,7 @@ struct Window {
     bool mtp_on_ = false;
     bool mtp_ovl_ = false;
     bool sx_on_ = false;   // the .strata expert chain (q4m_mm.metal): off in this fixture
+    bool rot_ = false;     // qwen4exp.dense_rot: no rotated dense weights in this fixture
     int lmm_ = -1;
     int lsx_ = -1;
     gguf::Tensor gate;
@@ -234,7 +236,8 @@ int main() {
         "@DRAIN@": "true" if args.drain_allocation_pools else "false",
         "@OPTIONAL_MIXR@": " ".join(
             f"if ({cond}buffer == &w.pb_.{name}) continue;"
-            for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""), ("GU", ""))   # GU: only with the .strata matmul2d experts (sxmm)
+            for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""), ("GU", ""),
+                              ("gwy_U", ""), ("gwy_W", ""), ("gwy_lg", ""), ("gwy_M", ""))   # GU: only with the .strata matmul2d experts (sxmm); gwy_*: only with Q4M_GDN_WY=1 (WY chunked GDN scan), not set in this fixture
             if name in names),
         "@LAYOUT_CHECK@": layout_check,
     }

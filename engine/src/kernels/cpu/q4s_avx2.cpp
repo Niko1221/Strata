@@ -1,0 +1,132 @@
+// src/kernels/cpu/q4s_avx2.cpp - the AVX2 + FMA + F16C tier of the Q4S (.strata S_K) expert rows of the CPU pool (q4s_cpu_kern.hpp).
+//
+// The only Q4S file compiled with -mavx2 -mfma -mf16c (/arch:AVX2 on MSVC, clang-cl and icx; cmake/backends/cpu.cmake), so it holds
+// nothing but the two kernels (#795): internal linkage for every helper, no STL, no shared inline function (the superblock geometry
+// comes in as arguments), no static initialiser.  q4s_cpu.cpp calls them only after cpu_avx2_ok().
+//
+// Arithmetic: q4_moe_cpu.cpp's scalar dot_row bit for bit (q4s_layout_cpu_test): the same per-superblock FMA chain in the same order
+// and the same 0-ULP butterfly reduction; contraction is off for this file, so every multiply-add is the one written.
+#include "q4s_cpu_kern.hpp"
+
+#include <immintrin.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::kernels::cpu::q4s {
+
+namespace {
+#include "q4s_unpack.inl"
+}  // namespace
+
+void avx2_transpose_vec(const float* src, int K, float* dst) {
+    const int nsb = K >> 8;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float* s = src + sb * 256;
+        float* d = dst + sb * 256;
+        for (int b = 0; b < 4; ++b) {
+            const float* p = s + b * 64;
+            __m256 r0 = _mm256_loadu_ps(p + 0);
+            __m256 r1 = _mm256_loadu_ps(p + 8);
+            __m256 r2 = _mm256_loadu_ps(p + 16);
+            __m256 r3 = _mm256_loadu_ps(p + 24);
+            __m256 r4 = _mm256_loadu_ps(p + 32);
+            __m256 r5 = _mm256_loadu_ps(p + 40);
+            __m256 r6 = _mm256_loadu_ps(p + 48);
+            __m256 r7 = _mm256_loadu_ps(p + 56);
+            __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+            __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+            __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+            __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+            __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+            __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+            __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+            __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+            __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+            __m256 u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+            __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+            __m256 u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+            __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+            __m256 u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+            __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+            __m256 u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+            _mm256_store_ps(d + 0 * 32 + b * 8, _mm256_permute2f128_ps(u0, u4, 0x20));
+            _mm256_store_ps(d + 1 * 32 + b * 8, _mm256_permute2f128_ps(u1, u5, 0x20));
+            _mm256_store_ps(d + 2 * 32 + b * 8, _mm256_permute2f128_ps(u2, u6, 0x20));
+            _mm256_store_ps(d + 3 * 32 + b * 8, _mm256_permute2f128_ps(u3, u7, 0x20));
+            _mm256_store_ps(d + 4 * 32 + b * 8, _mm256_permute2f128_ps(u0, u4, 0x31));
+            _mm256_store_ps(d + 5 * 32 + b * 8, _mm256_permute2f128_ps(u1, u5, 0x31));
+            _mm256_store_ps(d + 6 * 32 + b * 8, _mm256_permute2f128_ps(u2, u6, 0x31));
+            _mm256_store_ps(d + 7 * 32 + b * 8, _mm256_permute2f128_ps(u3, u7, 0x31));
+        }
+    }
+}
+
+void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x_t_ptrs,
+                   int nt, const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* e8p, float* out_base, int out_stride,
+                   int out_row_base) {
+    const size_t row_bytes = static_cast<size_t>(nsb) * static_cast<size_t>(sbb);
+    const bool has_half = (half != 0.0f);
+    const __m256 vhalf = _mm256_set1_ps(half);
+
+    alignas(32) int32_t qt[8][32];
+    __m256 acc[16][4];
+
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = wbase + static_cast<size_t>(r) * row_bytes;
+        for (int t = 0; t < nt; ++t) {
+            acc[t][0] = _mm256_setzero_ps();
+            acc[t][1] = _mm256_setzero_ps();
+            acc[t][2] = _mm256_setzero_ps();
+            acc[t][3] = _mm256_setzero_ps();
+        }
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = row + static_cast<size_t>(sb) * static_cast<size_t>(sbb);
+            const uint16_t dh = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
+            const float D = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(dh))));
+            const __m256 eff[4] = {
+                _mm256_set1_ps(D * tab.div255[blk[2]]),
+                _mm256_set1_ps(D * tab.div255[blk[3]]),
+                _mm256_set1_ps(D * tab.div255[blk[4]]),
+                _mm256_set1_ps(D * tab.div255[blk[5]]),
+            };
+            q4s_unpack_sb_transposed(code, blk + 6, tab, e8p, qt);
+
+            __m256 qf[4][8];
+            for (int g = 0; g < 4; ++g) {
+                for (int j = 0; j < 8; ++j) {
+                    __m256 v = _mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(&qt[j][g * 8])));
+                    if (has_half) v = _mm256_sub_ps(v, vhalf);
+                    qf[g][j] = v;
+                }
+            }
+            const int sb_off = sb * 256;
+            for (int t = 0; t < nt; ++t) {
+                const float* xt = x_t_ptrs[t] + sb_off;
+                for (int g = 0; g < 4; ++g) {
+                    __m256 s = _mm256_setzero_ps();
+                    s = _mm256_fmadd_ps(qf[g][0], _mm256_load_ps(xt + 0 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][1], _mm256_load_ps(xt + 1 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][2], _mm256_load_ps(xt + 2 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][3], _mm256_load_ps(xt + 3 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][4], _mm256_load_ps(xt + 4 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][5], _mm256_load_ps(xt + 5 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][6], _mm256_load_ps(xt + 6 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][7], _mm256_load_ps(xt + 7 * 32 + g * 8), s);
+                    acc[t][g] = _mm256_fmadd_ps(eff[g], s, acc[t][g]);
+                }
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            const __m256 v16_lo = _mm256_add_ps(acc[t][0], acc[t][2]);
+            const __m256 v16_hi = _mm256_add_ps(acc[t][1], acc[t][3]);
+            const __m256 v8 = _mm256_add_ps(v16_lo, v16_hi);
+            const __m128 v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps(v8, 1));
+            const __m128 v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+            const __m128 v1 = _mm_add_ss(v2, _mm_shuffle_ps(v2, v2, 1));
+            out_base[static_cast<size_t>(t) * out_stride + (r - out_row_base)] = _mm_cvtss_f32(v1);
+        }
+    }
+}
+
+}  // namespace strata::kernels::cpu::q4s

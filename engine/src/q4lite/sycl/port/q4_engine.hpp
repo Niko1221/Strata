@@ -66,6 +66,19 @@ public:
     bool set_mrope_table(const int32_t* h_tab_3d, int cells, std::string& err);
     void clear_mrope_table();
 
+    // Per-request Loop bypass (`GEN loop_passes=1` runs stock 1-pass even when LoopAdapter is loaded)
+    void set_loop_bypass(bool bypass);
+    bool loop_bypass() const;
+
+    // Optional DFlash2 block-input tap capture (zero overhead when not enabled)
+    bool enable_taps(const std::vector<int>& layers, std::string& err);
+    const float* taps_dev() const;
+    int taps_width() const;
+    cudaStream_t stream() const;
+
+    // Exact runtime VRAM estimate (engine buffers + GDN state + QSA KV caches) for safe reserve & max_ctx sizing
+    static size_t estimate_runtime_vram_bytes(const Q4Cfg& cfg, const EngineOptions& opt);
+
     // Residual streams [rows][hc*D] after layer 39 of the last forward()
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     const float* device_last_streams() const;

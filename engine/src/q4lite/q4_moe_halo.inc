@@ -16,7 +16,7 @@ __device__ __forceinline__ uint32_t halo_ld32_a2(const uint8_t* p) {
 
 // 16 wire weights of group g (0..3), k-slice j (0..3) directly into a gfx11 Wave32 iu8frag_t.
 // Bit-identical to unpack8<C> + i8_decode8<C>; uses single 32-bit aligned(2) loads for S8_K / S4_K / S6_K.
-template <int C>
+template <int C, int L = 0>
 __device__ __forceinline__ iu8frag_t halo_wire_afrag(const uint8_t* blk, int g, int j, const uint32_t* s_tab) {
 #if defined(__GFX11__)
     if constexpr (C == 8) {
@@ -69,10 +69,10 @@ __device__ __forceinline__ iu8frag_t halo_wire_afrag(const uint8_t* blk, int g, 
         __builtin_memcpy(&f, u, 16);
         return f;
     } else {
-        return dirx_afrag<C>(blk, g, 0, j, s_tab);
+        return dirx_afrag<C, L>(blk, g, 0, j, s_tab);
     }
 #else
-    return dirx_afrag<C>(blk, g, 0, j, s_tab);
+    return dirx_afrag<C, L>(blk, g, 0, j, s_tab);
 #endif
 }
 
@@ -211,7 +211,7 @@ void halo_dir_wire_code(int code, int nq, const uint8_t* W, int rows, int K, int
 
 // Low-VGPR register-direct routed experts for gfx1151 (same exact math and bit order as k_i8_dirx).
 // min_nt > 0 (fast-mode hybrid bucketed C64): skips tiles with nt < min_nt (handled by k_halo_bucketed_moe_vdot4).
-template <int C, bool DN, int NS, int NQ>
+template <int C, bool DN, int NS, int NQ, int L = 0>
 __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                       const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                       const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const int8_t* __restrict__ x1,
@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
     if ((DN ? d.dn_code : d.gu_code) != C) return;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
     if (!slab) return;
-    fill_tab<C>(s_tab, e8p, threadIdx.x, 128);
+    fill_tab<C, L>(s_tab, e8p, threadIdx.x, 128);
     const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (static_cast<int>(blockIdx.x) * 4 + warp) * 32;
@@ -284,7 +284,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) af[t][j] = halo_wire_afrag<C>(blk[t], g, j, s_tab);
+                for (int j = 0; j < 4; ++j) af[t][j] = halo_wire_afrag<C, L>(blk[t], g, j, s_tab);
 
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
@@ -336,7 +336,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
 // STRATA_HALO_Q4 (fast form): Bucketed Wave32 v_dot4_i32_iu8 (__dp4a) grouped MoE for sparse tiles.
 // ONLY_LT8 = true  : hybrid C64 mode (processes ONLY tiles with cnt in 1..7, leaving cnt >= 8 to k_i8_dirx_halo WMMA; 0 padding waste!).
 // ONLY_LT8 = false : grouped_gu/dn mode (processes ALL cnt in 1..16 in chunks of 8 via v_dot4 instead of FP32 scalar k_grouped).
-template <bool DN, bool ONLY_LT8>
+template <bool DN, bool ONLY_LT8, int L = 0>
 __global__ void __launch_bounds__(128) k_halo_bucketed_moe_vdot4(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base,
                                                                  const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
                                                                  const int* __restrict__ tile_e, const int* __restrict__ tile_j,
@@ -366,7 +366,7 @@ __global__ void __launch_bounds__(128) k_halo_bucketed_moe_vdot4(const uint8_t* 
 
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
-        fill_tab<C>(s_tab, e8p, threadIdx.x, blockDim.x);
+        fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
         const uint8_t* rp[kGRB];
 #pragma unroll
         for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
@@ -380,7 +380,7 @@ __global__ void __launch_bounds__(128) k_halo_bucketed_moe_vdot4(const uint8_t* 
                 ap[t] = act_q8 + static_cast<size_t>(DN ? pp[t] : pp[t] / top_k) * ngr;
             }
             float acc[kGRB][kChunk];
-            row_dot<C, true, kGRB, kChunk>(rp, nsb, ap, n_here, lane, s_tab, acc);
+            row_dot<C, true, kGRB, kChunk, L>(rp, nsb, ap, n_here, lane, s_tab, acc);
             if (lane == 0) {
 #pragma unroll
                 for (int r = 0; r < kGRB; ++r)

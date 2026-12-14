@@ -128,6 +128,180 @@ __global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, 
     if (lane == 0) (isb ? out_b : out_a)[static_cast<size_t>(tok) * rows_each + row] = v;
 }
 
+// dot of a BF16 row (D % 256 == 0) with up to NT token rows of x: lane l reads 128-bit uint4 chunks (8 BF16 weights) ONCE and dots across NT tokens
+template <int NT>
+__device__ __forceinline__ void row_dot_bf16_nt(const uint16_t* __restrict__ w, const float* __restrict__ x, int D, int nv, int lane, bool fast, float (&acc)[NT]) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (fast && D == 2048 && NT == 1) {
+        uint4 a[8];
+        float4 b0[8], b1[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            a[k] = reinterpret_cast<const uint4*>(w)[lane + 32 * k];
+            b0[k] = reinterpret_cast<const float4*>(x)[2 * (lane + 32 * k)];
+            b1[k] = reinterpret_cast<const float4*>(x)[2 * (lane + 32 * k) + 1];
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t u[4] = {a[k].x, a[k].y, a[k].z, a[k].w};
+            const float xs[8] = {b0[k].x, b0[k].y, b0[k].z, b0[k].w, b1[k].x, b1[k].y, b1[k].z, b1[k].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[0] += __uint_as_float(u[j] << 16) * xs[2 * j] + __uint_as_float(u[j] & 0xFFFF0000u) * xs[2 * j + 1];
+            }
+        }
+        acc[0] = warp_sum(acc[0]);
+        return;
+    }
+    for (int i = lane; i < D / 8; i += 32) {
+        const uint4 w4 = reinterpret_cast<const uint4*>(w)[i];
+        const uint32_t u[4] = {w4.x, w4.y, w4.z, w4.w};
+        float wf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wf[2 * j] = __uint_as_float(u[j] << 16);
+            wf[2 * j + 1] = __uint_as_float(u[j] & 0xFFFF0000u);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < nv) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * D) + 2 * i;
+                const float4 x0 = xp[0], x1 = xp[1];
+                const float xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[t] += wf[j] * xs[j];
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+        if (t < nv) acc[t] = warp_sum(acc[t]);
+}
+
+// Multi-token BF16 router: tiles up to NT (1..4) tokens per blockIdx.y so gate [E, D] BF16 is read once per tile.
+template <int NT>
+__global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk, int N,
+                                                     float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
+    __shared__ int is_last;
+    const int tok0 = blockIdx.y * NT;
+    const int nv = min(NT, N - tok0);
+    if (nv <= 0) return;
+    x += static_cast<size_t>(tok0) * D;
+    logits += static_cast<size_t>(tok0) * E;
+    sg += tok0;
+    out_idx += tok0 * top_k;
+    out_w += tok0 * top_k;
+    ctr += blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (blockIdx.x < E / 8) {
+        const int row = blockIdx.x * 8 + warp;
+        float v[NT];
+        row_dot_bf16_nt<NT>(gate + static_cast<size_t>(row) * D, x, D, nv, lane, fast, v);
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) if (t < nv) logits[static_cast<size_t>(t) * E + row] = v[t];
+        }
+    } else if (warp < nv) {
+        const float v = row_dot_f32(sgw, x + static_cast<size_t>(warp) * D, D, lane, fast);
+        if (lane == 0) sg[warp] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        is_last = (atomicAdd(ctr, 1u) == gridDim.x - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!is_last) return;
+    __threadfence();
+    if (warp < nv) {
+        const float* lg_t = logits + static_cast<size_t>(warp) * E;
+        int* idx_t = out_idx + warp * top_k;
+        float* w_t = out_w + warp * top_k;
+        float p[8];
+        float m = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            p[i] = (i * 32 + lane < E) ? __ldcg(lg_t + i * 32 + lane) : -INFINITY;
+            m = fmaxf(m, p[i]);
+        }
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+        float ssum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { p[i] = (i * 32 + lane < E) ? expf(p[i] - m) : 0.0f; ssum += p[i]; }
+        ssum = warp_sum(ssum);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+        float chosen[16];
+        int cidx[16];
+        float csum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float bv = -1.0f;
+            int bi = 0x7fffffff;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int e = i * 32 + lane;
+                if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
+            }
+            float mv = bv;
+            int mi = bi;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+                const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+                if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+            }
+            chosen[k] = mv;
+            cidx[k] = mi;
+            csum += mv;
+            if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
+        }
+        if (lane == 0) {
+            for (int k = 0; k < top_k; ++k) {
+                idx_t[k] = cidx[k];
+                w_t[k] = norm_topk ? chosen[k] / csum : chosen[k];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) *ctr = 0;
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256) k_gemv_bf16_pair(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int rows_each, int D, int N,
+                                                        const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= 2 * rows_each) return;
+    const int tok0 = blockIdx.y * NT, nv = min(NT, N - tok0);
+    if (nv <= 0) return;
+    const bool isb = r >= rows_each;
+    const int row = isb ? r - rows_each : r;
+    float v[NT];
+    row_dot_bf16_nt<NT>((isb ? B : A) + static_cast<size_t>(row) * D, x + static_cast<size_t>(tok0) * D, D, nv, lane, fast, v);
+    if (lane == 0) {
+        float* dst = (isb ? out_b : out_a) + static_cast<size_t>(tok0) * rows_each + row;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) if (t < nv) dst[static_cast<size_t>(t) * rows_each] = v[t];
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ W, int rows, int D, int N, const float* __restrict__ x, float* __restrict__ out, bool fast) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const int tok0 = blockIdx.y * NT, nv = min(NT, N - tok0);
+    if (nv <= 0) return;
+    float v[NT];
+    row_dot_bf16_nt<NT>(W + static_cast<size_t>(row) * D, x + static_cast<size_t>(tok0) * D, D, nv, lane, fast, v);
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) if (t < nv) out[static_cast<size_t>(tok0 + t) * rows + row] = v[t];
+    }
+}
+
 }  // namespace
 
 bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
@@ -136,6 +310,26 @@ bool router_fused_ok_halo(int E, int D, int top_k, int N) { return E % 8 == 0 &&
 void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
     k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
+}
+
+void router_fused_bf16(const uint16_t* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
+    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
+    if (N == 1) k_router_bf16<1><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
+    else if (N == 2) k_router_bf16<2><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
+    else if (N == 3) k_router_bf16<3><<<dim3(E / 8 + 1, 1), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
+    else k_router_bf16<4><<<dim3(E / 8 + 1, (N + 3) / 4), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, N, logits, sg, idx, w, ctr, fast);
+}
+
+void gemv_bf16(const uint16_t* W, int rows, int D, const float* x, int N, float* out, cudaStream_t s) {
+    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
+    if (N == 1) k_gemv_bf16<1><<<dim3((rows + 7) / 8, 1), 256, 0, s>>>(W, rows, D, N, x, out, fast);
+    else k_gemv_bf16<4><<<dim3((rows + 7) / 8, (N + 3) / 4), 256, 0, s>>>(W, rows, D, N, x, out, fast);
+}
+
+void gemv_bf16_pair(const uint16_t* A, const uint16_t* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
+    static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
+    if (N == 1) k_gemv_bf16_pair<1><<<dim3((2 * rows_each + 7) / 8, 1), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast);
+    else k_gemv_bf16_pair<4><<<dim3((2 * rows_each + 7) / 8, (N + 3) / 4), 256, 0, s>>>(A, B, rows_each, D, N, x, out_a, out_b, fast);
 }
 
 void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {

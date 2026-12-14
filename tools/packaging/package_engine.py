@@ -165,12 +165,27 @@ def select(src: Path, entrypoint: str, *, tree: bool, include: list[str]) -> lis
     return [entrypoint] + sorted(chosen)
 
 
+#: the capability word of the engine package whose `strata` runs the Qwen4-35B-A3B .strata tiers on the main route (the Control's default route rule needs it: terminal/strata_control/qwen4_family.py)
+MAIN_ROUTE_FEATURE = "strata_on_main"
+Q4_LITE_SHAPE = "q4_lite"
+MAIN_ROUTE_BACKENDS = ("cuda", "hip", "sycl")
+
+
+def capability_words(shape: str, backend: str, features: list[str] | None = None) -> list[str]:
+    """The manifest's `features` words: the ones the caller names, plus `strata_on_main` for every q4_lite shape package on cuda / hip / sycl (the SYCL `port` variant too: its `strata` is the same q4_lite
+    geometry engine, with the Q4S expert route compiled in, and the Control's default main route on Intel needs the word; the port's own word `strata_tiers` is added by build_sycl_port_*)."""
+    words = list(features or [])
+    if shape == Q4_LITE_SHAPE and backend in MAIN_ROUTE_BACKENDS and MAIN_ROUTE_FEATURE not in words:
+        words.append(MAIN_ROUTE_FEATURE)               # the q4_lite package's `strata` runs the Qwen4 .strata tiers on the main route (Q4S): the Control reads this word (qwen4_family.ENGINE_CAPABILITY_FLAGS["strata_on_main"])
+    return sorted(set(words))
+
+
 def build(src: Path, backend: str, version: str, target: str, out: Path, *, entry: str | None = None,
           archs: tuple[str, ...] = (), min_driver: dict | None = None, build_id: str | None = None,
           min_runtime: str | None = None, notes: str = "", tree: bool = False, include: list[str] | None = None,
           variant: str = "", search: list[Path] | None = None, allow_libs: list[str] | None = None,
           check_reader: bool = False, allow_stale_vision: bool = False, allow_no_reader: bool = False,
-          shape: str = "") -> Path:
+          shape: str = "", features: list[str] | None = None) -> Path:
     if shape:
         if not shape_engine.valid(shape):
             raise SystemExit(f"--shape {shape!r} is not a model shape name (the compiled geometry's name, like q4_lite: lower case, digits and _)")
@@ -227,6 +242,9 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
                     "entrypoint": entrypoint, "files": files, "signature": None}
         if shape:
             manifest["shape"] = shape
+        words = capability_words(shape, backend, features)
+        if words:
+            manifest["features"] = words
         if variant:
             manifest["variant"] = variant
         if min_runtime:
@@ -307,6 +325,8 @@ def _build_machine_runpaths(staging: Path, files: list[dict]) -> list[str]:
             continue
         if elf_check.is_elf(data):
             out += [f"{f['path']}: {entry}" for entry in elf_check.bad_entries(data)]
+            if not elf_check.dynstr_mapped(data):
+                out.append(f"{f['path']}: .dynstr (DT_STRTAB) is not covered by any PT_LOAD segment (strip before patchelf, #7663)")
     return out
 
 
@@ -370,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shape", default="", metavar="GEOMETRY",
                     help="package the engine of a model shape (the name the engine was compiled for, -DSTRATA_GEOMETRY=q4_lite): its own component strata-q4-lite, installed "
                          "next to the Strata engine and never in place of it (strata_control/shape_engine.py)")
+    ap.add_argument("--feature", action="append", default=[], metavar="WORD", help="a capability word for the manifest's features list (repeatable); a q4_lite shape package on cuda / hip / sycl always names strata_on_main")
     ap.add_argument("--include", action="append", default=[], metavar="GLOB", help="more files, relative to --src")
     ap.add_argument("--stamp-vision", type=Path, metavar="STAGE", help="write --vision-archs into STAGE/BUILD.json and exit")
     ap.add_argument("--vision-archs", default="", help="with --stamp-vision: the architectures the reader was built for, e.g. '60;61;70;75;80;86;89'")
@@ -417,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
                    archs=tuple(a.arch), min_driver=drivers, build_id=a.build_id, min_runtime=a.min_runtime,
                    notes=a.notes, tree=a.tree, include=a.include, variant=a.variant,
                    search=a.search, allow_libs=a.allow_lib, check_reader=True, allow_stale_vision=a.allow_stale_vision,
-                   allow_no_reader=a.no_picture_reader, shape=a.shape)
+                   allow_no_reader=a.no_picture_reader, shape=a.shape, features=a.feature)
     entries = [p for p in folder.rglob("*") if p.is_file()]
     total = sum(p.stat().st_size for p in entries)
     print(f"{folder}  ({total / (1 << 20):.1f} MiB, {len(entries)} files, manifest sha256 {package_sha256(folder)})")

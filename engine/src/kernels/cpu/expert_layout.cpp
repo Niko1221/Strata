@@ -496,6 +496,12 @@ void native_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, f
 void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
 void native_gu_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
 void native_down_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
+#if defined(STRATA_HAVE_Q4S)
+void q4s_gu_rows(const NativeFmt&, const strata::core::Q4sBlobHeader&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
+void q4s_down_rows(const NativeFmt&, const strata::core::Q4sBlobHeader&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
+void q4s_rotate_act(const float*, float*, int64_t) { std::abort(); }
+const char* q4s_cpu_isa_name() { return "none (built without native experts)"; }
+#endif
 #endif
 
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
@@ -518,8 +524,12 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
+#if defined(STRATA_HAVE_Q4S)
+    std::vector<uint8_t> sk_seen;
+#endif
     std::string line;
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') {
             if (!line.empty() && line[0] == '#') {
                 // "# strata native experts vN: ...".  A version this engine does not know may mean columns it
@@ -542,6 +552,63 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             }
             continue;
         }
+#if defined(STRATA_HAVE_Q4S)
+        if (line.size() >= 3 && line[0] == 's' && line[1] == 'k' && (line[2] == ' ' || line[2] == '\t')) {
+            if (L.version < 6) {
+                err = "native_experts.txt: 'sk' per-expert lines require v6 header";
+                return false;
+            }
+            if (!L.sk) {
+                L.sk = true;
+                const size_t n_all = (size_t) n_layers * (size_t) L.n_expert;
+                L.q4s_meta.assign(n_all, {});
+                L.ebytes.assign(n_all, 0);
+                L.eoff.assign(n_all, 0);
+                sk_seen.assign(n_all, 0);
+            }
+            std::istringstream ss(line.substr(3));
+            long long l = -1, e = -1, gc = -1, dc = -1;
+            unsigned long long dn_off = 0, body_bytes = 0;
+            long long sxd_off = 0;
+            if (!(ss >> l >> e >> gc >> dc >> dn_off >> body_bytes) ||
+                l < 0 || l >= n_layers || e < 0 || e >= L.n_expert ||
+                gc < 1 || gc > 8 || dc < 1 || dc > 8 ||
+                body_bytes == 0 || dn_off >= body_bytes) {
+                err = "native_experts.txt: malformed Q4S (sk) line: " + line;
+                return false;
+            }
+            if (!(ss >> sxd_off)) sxd_off = 0;
+            if (sxd_off >= 0 && (uint64_t) sxd_off + (uint64_t) (2 * FF) > dn_off) {
+                err = "native_experts.txt: Q4S (sk) sxd_off + 2*FF exceeds dn_off: " + line;
+                return false;
+            }
+            const size_t idx = (size_t) l * (size_t) L.n_expert + (size_t) e;
+            strata::core::Q4sExpertMeta m{};
+            m.gu_code = (uint8_t) gc;
+            m.dn_code = (uint8_t) dc;
+            m.dn_off = (uint32_t) dn_off;
+            m.body_bytes = (uint32_t) body_bytes;
+            m.sxd_off = (int32_t) sxd_off;
+            if (sxd_off >= 0) {
+                m.flags = strata::core::kQ4sFlagHasSxd;
+                m.gu_off = (uint32_t) ((uint64_t) sxd_off + (uint64_t) (2 * FF));
+            } else {
+                m.flags = 0;
+                m.gu_off = 0;
+            }
+            const uint64_t total_blob = (uint64_t) strata::core::kQ4sHeaderBytes + body_bytes;
+            L.q4s_meta[idx] = m;
+            L.ebytes[idx] = total_blob;
+            sk_seen[idx] = 1;
+            if (total_blob > L.bytes[(size_t) l]) L.bytes[(size_t) l] = total_blob;
+            if (total_blob > L.max_blob) L.max_blob = total_blob;
+            continue;
+        }
+        if (L.sk) {
+            err = "native_experts.txt: unexpected non-sk line in v6 Q4S pack: " + line;
+            return false;
+        }
+#endif
         std::istringstream ss(line);
         long long l = -1, gt = -1, dt = -1;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
@@ -593,6 +660,54 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         L.bytes[(size_t) l] = blob;
         if (blob > L.max_blob) L.max_blob = blob;
     }
+#if defined(STRATA_HAVE_Q4S)
+    if (L.version >= 6 && !L.sk) {   // v6 is the Q4S (sk) layout; any other v6 file is refused as a build without it refuses v6
+        err = "native_experts.txt is v6 without any Q4S (sk) line; this engine reads up to v5 for such packs (the pack was written by a newer "
+              "tools/iq_pack.py: update the engine, or repack with this one)";
+        return false;
+    }
+    if (L.sk) {
+        NativeFmt f_base;
+        if (!native_fmt(strata::core::kNativeTypeQ4s, strata::core::kNativeTypeQ4s, H, FF, f_base, err))
+            return false;
+        uint64_t at = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            L.offset[(size_t) l] = at;
+            for (int64_t e = 0; e < L.n_expert; ++e) {
+                const size_t idx = (size_t) l * (size_t) L.n_expert + (size_t) e;
+                if (!sk_seen[idx]) {
+                    err = "native_experts.txt: missing Q4S (sk) entry for layer " + std::to_string(l) +
+                          " expert " + std::to_string(e);
+                    return false;
+                }
+                L.eoff[idx] = at;
+                at += L.ebytes[idx];
+            }
+            NativeFmt fl = f_base;
+            fl.layer = (int) l;
+            fl.bytes = (size_t) L.bytes[(size_t) l];
+            L.fmt[(size_t) l] = fl;
+        }
+        L.total = at;
+    } else {
+        uint64_t at = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            if (L.offset[(size_t) l] != at) {
+                err = "native_experts.txt: layer " + std::to_string(l) + " is missing or not contiguous";
+                return false;
+            }
+            at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
+        }
+        L.total = at;
+    }
+    // v5: Agention's Hadamard-folded experts (prism.hadamard, hadamard.hpp).  The pack must say which layers are
+    // rotated and with what signs; a v5 pack without hadamard.txt (or the reverse) is refused, never run unrotated.
+    // v6 Q4S packs (L.sk == true) apply their own FWHT-128 rotation and do not require hadamard.txt.
+    {
+        std::ifstream probe(pack_dir + "/hadamard.txt");
+        const bool have = (bool) probe;
+        if (!L.sk && L.version >= 5 && !have) {
+#else
     uint64_t at = 0;
     for (int64_t l = 0; l < n_layers; ++l) {
         if (L.offset[(size_t) l] != at) {
@@ -608,6 +723,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         std::ifstream probe(pack_dir + "/hadamard.txt");
         const bool have = (bool) probe;
         if (L.version >= 5 && !have) {
+#endif
             err = "native_experts.txt v5 declares Hadamard-folded experts, but " + pack_dir + "/hadamard.txt is missing";
             return false;
         }

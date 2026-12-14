@@ -41,7 +41,11 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
             const int max_tiles_d = h_cnt >= 0 ? h_cnt : std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
             if (max_tiles_d > 0) {
                 const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
-                k_i8_dirx_c<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(
+                auto kc = k_i8_dirx_c<C, DN, NS, TN / 16, 0>;
+                if constexpr (C == 1 || C == 7) {
+                    if (lut_mode() != 0) kc = k_i8_dirx_c<C, DN, NS, TN / 16, 1>;
+                }
+                kc<<<grid_d, 128, 0, a.s>>>(
                     a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm,
                     wd.code_tile_e + c_off * wd.code_stride, wd.code_tile_j + c_off * wd.code_stride, wd.code_stride,
                     wd.exp_start, wd.exp_cnt, wd.code_ntiles + c_off, a.top_k, a.rows, a.K, a.I,
@@ -53,10 +57,18 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
         const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
         static const bool halo_dx = halo_q4_env_sub("STRATA_HALO_Q4_DIRX", true);
         if (halo_dx && halo_q4_on()) {
-            k_i8_dirx_halo<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
+            auto kh = k_i8_dirx_halo<C, DN, NS, TN / 16, 0>;
+            if constexpr (C == 1 || C == 7) {
+                if (lut_mode() != 0) kh = k_i8_dirx_halo<C, DN, NS, TN / 16, 1>;
+            }
+            kh<<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
                                                                         reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev(), min_nt);
         } else {
-            k_i8_dirx<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
+            auto kx = k_i8_dirx<C, DN, NS, TN / 16, 0>;
+            if constexpr (C == 1 || C == 7) {
+                if (lut_mode() != 0) kx = k_i8_dirx<C, DN, NS, TN / 16, 1>;
+            }
+            kx<<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
                                                                    reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
         }
         return;
@@ -69,7 +81,10 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && bw::pf_i8_bw_on(dev)) {
             const size_t smem16 = tc8_smem_bytes<C, Q4I8_NST, true>(NS, TN);
-            auto kern16 = k_tc8<C, DN, NS, TN, Q4I8_NST, true>;
+            auto kern16 = k_tc8<C, DN, NS, TN, Q4I8_NST, true, 0>;
+            if constexpr (C == 1 || C == 7) {
+                if (lut_mode() != 0) kern16 = k_tc8<C, DN, NS, TN, Q4I8_NST, true, 1>;
+            }
             cudaFuncSetAttribute(kern16, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem16));
             const GroupWork& w = *a.w;
             const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);
@@ -81,7 +96,10 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
     }
 #endif
     const size_t smem = tc8_smem_bytes<C>(NS, TN);
-    auto kern = k_tc8<C, DN, NS, TN>;
+    auto kern = k_tc8<C, DN, NS, TN, Q4I8_NST, false, 0>;
+    if constexpr (C == 1 || C == 7) {
+        if (lut_mode() != 0) kern = k_tc8<C, DN, NS, TN, Q4I8_NST, false, 1>;
+    }
 #if !defined(STRATA_USE_HIP)
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
 #endif
@@ -135,8 +153,8 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
             const int rows = dn ? D : 2 * I;
             const int max_tiles = std::min(w.max_tiles, P / 16 + w.n_exp + 1);
             const dim3 grid_v((rows + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-            if (dn) k_halo_bucketed_moe_vdot4<true, true><<<grid_v, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, 16, top_k, rows, K, I, q8, out, e8p_dev());
-            else k_halo_bucketed_moe_vdot4<false, true><<<grid_v, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, 16, top_k, rows, K, I, q8, out, e8p_dev());
+            if (dn) (lut_mode() != 0 ? k_halo_bucketed_moe_vdot4<true, true, 1> : k_halo_bucketed_moe_vdot4<true, true, 0>)<<<grid_v, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, 16, top_k, rows, K, I, q8, out, e8p_dev());
+            else (lut_mode() != 0 ? k_halo_bucketed_moe_vdot4<false, true, 1> : k_halo_bucketed_moe_vdot4<false, true, 0>)<<<grid_v, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, 16, top_k, rows, K, I, q8, out, e8p_dev());
             TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, rows, K, I, out, mask, s};
             if (dn) {
                 if (ns >= 2) tc8_codes<true, 2, 16>(a, 8);
