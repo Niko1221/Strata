@@ -1,4 +1,8 @@
+use std::io;
+
+use serde::Serialize;
 use serde_json::Value;
+use serde_json::ser::{Formatter, Serializer};
 
 static EMPTY: Vec<Value> = Vec::new();
 static NULL: Value = Value::Null;
@@ -75,6 +79,67 @@ pub fn printable(c: char) -> bool {
         || matches!(code, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF))
 }
 
+/// Python's default JSON separators: `", "` between items and `": "` after a key.
+struct Spaced;
+
+impl Formatter for Spaced {
+    fn begin_array_value<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b": ")
+    }
+}
+
+/// `value` on one line as Python's `json.dumps` writes it; `ascii` escapes every other character (`ensure_ascii`).
+pub fn json_line(value: &Value, ascii_only: bool) -> String {
+    let mut out = Vec::new();
+    let written = value.serialize(&mut Serializer::with_formatter(&mut out, Spaced));
+    let text = written
+        .ok()
+        .and_then(|()| String::from_utf8(out).ok())
+        .unwrap_or_default();
+    if ascii_only { ascii(&text) } else { text }
+}
+
+/// JSON text with every character past ASCII written as `\uXXXX` (two of them for a character past U+FFFF), as Python escapes it.
+/// Only strings hold such characters in JSON text, so the escapes land inside strings.
+pub fn ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut units = [0u16; 2];
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
 /// Untrusted text for a terminal: every character it would not show as itself becomes a space, cut to `limit` characters.
 pub fn short(value: &Value, limit: usize) -> Value {
     match value.as_str() {
@@ -115,5 +180,22 @@ mod tests {
         assert_eq!(short(&json!("abcdef"), 3), json!("abc"));
         assert_eq!(short(&json!(5), 3), Value::Null);
         assert_eq!(short(&json!("é漢😀"), 10), json!("é漢😀"));
+    }
+
+    #[test]
+    fn json_lines_are_written_as_python_writes_them() {
+        let value = json!({"a": [1, 2.5, {"b": null}], "c": "é😀", "d": {}, "e": []});
+        assert_eq!(
+            json_line(&value, false),
+            r#"{"a": [1, 2.5, {"b": null}], "c": "é😀", "d": {}, "e": []}"#
+        );
+        assert_eq!(
+            json_line(&value, true),
+            r#"{"a": [1, 2.5, {"b": null}], "c": "\u00e9\ud83d\ude00", "d": {}, "e": []}"#
+        );
+        assert_eq!(
+            ascii(&serde_json::to_string_pretty(&json!({"k": "ü"})).unwrap()),
+            "{\n  \"k\": \"\\u00fc\"\n}"
+        );
     }
 }

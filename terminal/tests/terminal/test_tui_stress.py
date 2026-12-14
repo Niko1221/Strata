@@ -11,26 +11,29 @@ from strata_cli.launch import running
 
 
 class StatusLogsDiscoveryTests(unittest.TestCase):
-    """#7 (F02): status and logs find the running launch without --url. bin/strata asks `python -m strata_cli.launch.running` for its
-    address and key (terminal/crates/strata-launcher), and uses neither when an address is given."""
+    """#7 (F02): status, logs and connect find the running launch without --url. bin/strata asks `python -m strata_cli.launch.running` for
+    it (terminal/crates/strata-launcher), and uses neither its address nor its key when an address is given."""
 
-    def _found(self, info):
+    def _found(self, info, *argv):
         out = io.StringIO()
-        with mock.patch("strata_cli.launch.cmd.launch_info", return_value=info), redirect_stdout(out):
-            self.assertEqual(running.main(), 0)
-        return json.loads(out.getvalue())
+        with mock.patch("strata_cli.launch.cmd.launch_info", return_value=info) as asked, redirect_stdout(out):
+            self.assertEqual(running.main(list(argv)), 0)
+        return json.loads(out.getvalue()), asked
 
-    def test_the_running_launch_gives_its_address_and_key(self):
-        found = self._found({"running": True, "url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080"], "key": "k-launch",
-                             "lan_url": None, "model": "m", "profile": "launch-x"})
-        self.assertEqual(found, {"url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080"], "lan_url": None, "key": "k-launch"})
+    def test_the_running_launch_gives_everything_connect_needs(self):
+        info = {"running": True, "url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080"], "key": "k-launch", "lan_url": None,
+                "model": "m", "context": 32768, "name": "launch-x", "port": 8080, "access": "local"}
+        found, asked = self._found(info)
+        self.assertEqual(found, info)
+        asked.assert_called_once_with(None)
+        _, asked = self._found(info, "--preset", "Office")
+        asked.assert_called_once_with("Office")
 
     def test_no_running_launch_is_null(self):
-        self.assertIsNone(self._found({"running": False, "url": "http://127.0.0.1:8080"}))
-        self.assertIsNone(self._found(None))
+        self.assertIsNone(self._found(None)[0])
         out = io.StringIO()
         with mock.patch("strata_cli.launch.cmd.launch_info", side_effect=OSError("no profiles")), redirect_stdout(out):
-            running.main()
+            running.main([])
         self.assertIsNone(json.loads(out.getvalue()))
 
 

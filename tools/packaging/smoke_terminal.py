@@ -15,6 +15,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
     strata status --json          bin/strata reads that server's telemetry itself (no Python, no proxy for this computer)
+    strata connect --output json  bin/strata lists the apps it sets up
     strata install               must refuse (no installer in the archive) with exit 5, not fetch anything
 
 The script is one foreground run: the mock server it starts is a child that is stopped (whole tree) before it exits.
@@ -239,6 +240,12 @@ def main() -> int:
                 read = False
             check("status: bin/strata reads the telemetry", r["rc"] == 0 and read, rc=r["rc"], output=r["stdout"].strip()[:300],
                   stderr=r["stderr"].strip()[-300:])
+            r = run([*strata, "connect", "--output", "json"], env, root)
+            try:
+                apps = len(json.loads(r["stdout"]).get("harnesses") or [])
+            except ValueError:
+                apps = 0
+            check("connect: bin/strata lists the apps", r["rc"] == 0 and apps >= 8, rc=r["rc"], output=r["stdout"].strip()[:300])
     finally:
         if proc is not None:
             kill_tree(proc)

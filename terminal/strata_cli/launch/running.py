@@ -1,5 +1,6 @@
-"""`python -m strata_cli.launch.running`: the running `strata launch` (its address, its other addresses and its API key) as one JSON
-line, or null. bin/strata asks this when `strata status`, `monitor` or `logs` get no address, until the launch code is Rust."""
+"""`python -m strata_cli.launch.running [--preset NAME]`: the `strata launch` that is running (or the named preset) as one JSON line, or
+null: its address, its other addresses, its API key, its model, its context and whether it runs. bin/strata asks this when `strata status`,
+`monitor` or `logs` get no address, and for `strata connect`, until the launch code is Rust."""
 
 from __future__ import annotations
 import sys
@@ -11,14 +12,15 @@ if sys.platform == "win32":
 import json  # noqa: E402
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    name = args[1] if len(args) == 2 and args[0] == "--preset" else None
     from strata_cli.launch.cmd import launch_info
     try:
-        info = launch_info()
+        info = launch_info(name)
     except Exception:                                        # noqa: BLE001 - no profiles, no launch: the default address
         info = None
-    found = info if info and info.get("running") and info.get("url") else None
-    print(json.dumps(None if found is None else {key: found.get(key) for key in ("url", "urls", "lan_url", "key")}))
+    print(json.dumps(info))
     return 0
 
 

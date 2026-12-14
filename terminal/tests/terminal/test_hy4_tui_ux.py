@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from strata_cli.launch import access, harness, modelstate, runner as R, screens, settings as S, store
+from strata_cli.launch import access, modelstate, runner as R, screens, settings as S, store
 from strata_cli.launch.app import LaunchApp
 from strata_control import hy4_family
 from tests.terminal.launch_support import HW_12, HW_24, HW_2X16, Home, catalog, run_cli, text_of
@@ -384,32 +384,6 @@ class CliAndHarnessUxTests(unittest.TestCase):
             code_f, out_f, err_f = run_cli(["drafting", "fetch", "--config", str(cfg), "--if-needed", "--output", "jsonl"])
             self.assertEqual(code_f, 0, err_f)
             self.assertTrue(json.loads(out_f)["skipped"])
-
-    def test_strata_connect_configs_for_hy4_and_qwen(self) -> None:
-        t_hy4 = harness.Target(url="http://127.0.0.1:8095", key="k", model="hy4-flash-sq-64", context=131072)
-        oc_hy4 = json.loads(harness.opencode_file(t_hy4))
-        self.assertEqual(
-            oc_hy4["providers"]["strata"]["models"]["hy4-flash-sq-64"]["name"],
-            "Tencent Hy4-Flash (Strata, local)",
-        )
-        omp_m = harness.omp_models(t_hy4)
-        self.assertIn("efforts: [high, max]", omp_m)
-        self.assertIn("defaultLevel: high", omp_m)
-        self.assertNotIn("minimal", omp_m)
-        self.assertIn("defaultThinkingLevel: high", harness.omp_config(t_hy4))
-        self.assertEqual(json.loads(harness.pi_settings(t_hy4))["defaultThinkingLevel"], "high")
-
-        # Qwen keeps its tested levels
-        t_qwen = harness.Target(url="http://127.0.0.1:8095", key="k", model="qwen3.8-flash-next-iq3_s", context=32768)
-        oc_qwen = json.loads(harness.opencode_file(t_qwen))
-        self.assertEqual(
-            oc_qwen["providers"]["strata"]["models"]["qwen3.8-flash-next-iq3_s"]["name"],
-            "Qwen3.8-Flash-Next (Strata, local)",
-        )
-        self.assertIn("efforts: [minimal, low, medium, high]", harness.omp_models(t_qwen))
-        self.assertIn("defaultThinkingLevel: medium", harness.omp_config(t_qwen))
-        self.assertEqual(json.loads(harness.pi_settings(t_qwen))["defaultThinkingLevel"], "medium")
-
 
 if __name__ == "__main__":
     unittest.main()

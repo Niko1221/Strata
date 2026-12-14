@@ -59,8 +59,8 @@ fn credential_name(value: &str) -> Result<&str, ClientError> {
     }
 }
 
-/// The home folder.
-fn home() -> PathBuf {
+/// The home folder: `HOME`, or `USERPROFILE` on Windows.
+pub fn home() -> PathBuf {
     let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     env::var_os(variable).map(PathBuf::from).unwrap_or_default()
 }

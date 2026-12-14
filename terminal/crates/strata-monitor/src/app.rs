@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,12 +21,13 @@ use ratatui::widgets::{Block as Frame, Clear, Paragraph};
 use serde_json::{Value, json};
 use strata_client::{ActivityContinuity, ClientError, Endpoint, Json};
 
+use crate::connect::{self, Asked, CONNECT, ConnectInfo, ConnectView};
 use crate::dashboard::{self, MonitorHistory};
 use crate::detail;
 use crate::draw::{self, Block, rgb};
 use crate::nav;
 use crate::overview::{self, Glyphs};
-use crate::text::{now, safe};
+use crate::text::{now, safe, wrap};
 use crate::view::{self, ViewState, request_rows};
 
 /// How the person left the monitor.
@@ -38,10 +39,8 @@ pub enum Outcome {
     Keep,
     /// q, then "stop serving".
     Stop,
-    /// 7: the Connect view, which `strata launch` draws; the view to come back to.
-    Connect(usize),
-    /// u: update the engine (`strata launch` runs it).
-    Update,
+    /// u: update the engine (`strata launch` runs it), then open the monitor again on this view.
+    Update(usize),
 }
 
 /// Everything the interactive monitor is started with.
@@ -53,8 +52,10 @@ pub struct Options {
     pub theme: String,
     pub color: String,
     pub glyphs: String,
-    /// The seventh tab, Connect, and the keys of `strata launch` (u, the quit question).
+    /// `strata launch` opened the monitor: u updates the engine.
     pub launch: bool,
+    /// The launch the seventh view, Connect, sets apps up for.
+    pub connect: Option<ConnectInfo>,
     pub ask_quit: bool,
     pub view: usize,
     pub lan_url: Option<String>,
@@ -239,6 +240,9 @@ struct Monitor {
     asking: Option<usize>,
     outcome: Option<Outcome>,
     started: Instant,
+    connect: Option<ConnectView>,
+    /// Text the terminal should put on the clipboard.
+    clipboard: Option<String>,
 }
 
 impl Monitor {
@@ -251,7 +255,11 @@ impl Monitor {
         };
         let classic = legacy_console();
         let glyphs = choose_glyphs(&options.glyphs);
-        let view = options.view.min(5);
+        let connect = options
+            .connect
+            .clone()
+            .map(|info| ConnectView::new(info, strata_client::connections::home()));
+        let view = options.view.min(nav::count(connect.is_some()) - 1);
         let started = Instant::now();
         let mut monitor = Self {
             latest: json!({"source": "pending"}),
@@ -287,6 +295,8 @@ impl Monitor {
             asking: None,
             outcome: None,
             started,
+            connect,
+            clipboard: None,
             options,
         };
         if monitor
@@ -318,7 +328,7 @@ impl Monitor {
     }
 
     fn connect(&self) -> bool {
-        self.options.launch
+        self.connect.is_some()
     }
 
     fn view_count(&self) -> usize {
@@ -548,11 +558,15 @@ impl Monitor {
     }
 
     fn set_view(&mut self, index: usize) {
-        if index == 6 {
-            if self.connect() {
-                self.outcome = Some(Outcome::Connect(self.view));
+        if index == CONNECT {
+            let Some(view) = self.connect.as_mut() else {
+                return;
+            };
+            if self.view != CONNECT {
+                view.opened(self.view);
             }
-            return;
+        } else if let Some(view) = self.connect.as_mut().filter(|_| self.view == CONNECT) {
+            view.left();
         }
         self.view = index;
         self.selected = 0;
@@ -672,6 +686,38 @@ impl Monitor {
             return false;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(view) = self.connect.as_mut().filter(|_| self.view == CONNECT) {
+            let own = view.asking.is_some()
+                || matches!(
+                    key.code,
+                    KeyCode::Esc
+                        | KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Char('j' | 'k' | 'w' | 'h')
+                )
+                || key.code == KeyCode::Char('c') && !ctrl;
+            if own {
+                match view.key(key, &self.latest) {
+                    Asked::View(index) => self.set_view(index),
+                    Asked::Copy(text) => self.clipboard = Some(text),
+                    Asked::Nothing => {}
+                }
+                return false;
+            }
+            if matches!(
+                key.code,
+                KeyCode::Char('/')
+                    | KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Enter
+            ) {
+                return false;
+            }
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => self.quit(),
             KeyCode::Char('q') => self.quit(),
@@ -719,7 +765,9 @@ impl Monitor {
                 }
             }
             KeyCode::Char('b') => self.open_browser(),
-            KeyCode::Char('u') if self.options.launch => self.outcome = Some(Outcome::Update),
+            KeyCode::Char('u') if self.options.launch => {
+                self.outcome = Some(Outcome::Update(self.view))
+            }
             _ => {}
         }
         false
@@ -778,6 +826,17 @@ impl Monitor {
 
     /// The content lines and the message lines for a terminal of `width` by `height`.
     fn paint(&self, width: usize, height: usize) -> (Block, Vec<Line<'static>>) {
+        if let Some(view) = self.connect.as_ref().filter(|_| self.view == CONNECT) {
+            let look = connect::Look {
+                width: 30.max(width.saturating_sub(self.margin())),
+                height: 8.max(height.saturating_sub(2)),
+                theme: &self.theme,
+                color: self.color,
+                unicode: matches!(self.text_glyphs(), Glyphs::Unicode | Glyphs::Braille),
+                state: &self.state,
+            };
+            return (view.render(&look, &self.latest), view.message(&look));
+        }
         let help = if self.help_open() {
             self.help_lines(width)
         } else {
@@ -973,21 +1032,6 @@ impl Monitor {
     }
 }
 
-/// `text` wrapped at spaces into lines of at most `width` characters.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        match lines.last_mut() {
-            Some(last) if last.chars().count() + 1 + word.chars().count() <= width => {
-                last.push(' ');
-                last.push_str(word);
-            }
-            _ => lines.push(word.to_owned()),
-        }
-    }
-    lines
-}
-
 /// One line of a text view with the monitor's colours: headings, muted hints, and the state and tab markers.
 fn colored(line: &str, theme: Theme, color: bool) -> Line<'static> {
     if !color {
@@ -1118,6 +1162,20 @@ pub fn run(options: Options) -> io::Result<Outcome> {
         monitor.schedule(&ask, true);
         let mut next_tick = monitor.clock();
         loop {
+            if let Some(view) = monitor.connect.as_mut() {
+                view.poll();
+            }
+            if let Some(text) = monitor.clipboard.take() {
+                use base64::Engine;
+                let code = base64::engine::general_purpose::STANDARD.encode(text);
+                let copied = write!(terminal.backend_mut(), "\x1b]52;c;{code}\x07")
+                    .and_then(|()| terminal.backend_mut().flush());
+                if copied.is_err() {
+                    if let Some(view) = monitor.connect.as_mut() {
+                        view.copy_failed();
+                    }
+                }
+            }
             draw_frame(&mut terminal, &monitor)?;
             if let Some(outcome) = monitor.outcome {
                 return Ok(outcome);
@@ -1198,9 +1256,35 @@ fn draw_frame(
             Paragraph::new(message.into_iter().map(fix).collect::<Vec<_>>()).style(base),
             bottom,
         );
-        if let Some(choice) = monitor.asking {
+        let writing = monitor
+            .connect
+            .as_ref()
+            .filter(|view| monitor.view == CONNECT && view.asking.is_some())
+            .map(|view| (view.question(&monitor.latest), view.asking.unwrap_or(0)));
+        let asked = match (monitor.asking, &writing) {
+            (Some(choice), _) => Some((
+                Question {
+                    title: "Leave the monitor?",
+                    words: "Keeping it serving lets your apps go on using the model. Stopping unloads the model and frees the graphics memory.",
+                    choices: &CHOICES,
+                    keys: "Up/Down choose  Enter confirm  Esc stay",
+                },
+                choice,
+            )),
+            (None, Some(((title, words, choices), choice))) => Some((
+                Question {
+                    title,
+                    words,
+                    choices,
+                    keys: "Up/Down choose  Enter confirm  Esc cancel",
+                },
+                *choice,
+            )),
+            (None, None) => None,
+        };
+        if let Some((question, choice)) = asked {
             let box_width = 64.min(width.saturating_sub(4)) as u16;
-            let lines = dialog(choice, usize::from(box_width), monitor.theme_colors());
+            let lines = dialog(&question, choice, usize::from(box_width), monitor.theme_colors());
             let box_height = (lines.len() as u16).min(area.height);
             let rect = Rect::new(
                 area.x + (area.width.saturating_sub(box_width)) / 2,
@@ -1218,22 +1302,36 @@ fn draw_frame(
     Ok(())
 }
 
-/// The quit question as a framed box.
-fn dialog(choice: usize, width: usize, theme: Theme) -> Block {
+/// A question in a framed box: its title, its words (a line that starts with a space is kept as it is), its choices and its keys.
+struct Question<'a> {
+    title: &'a str,
+    words: &'a str,
+    choices: &'a [&'a str],
+    keys: &'a str,
+}
+
+/// A question as a framed box, `choice` selected.
+fn dialog(question: &Question<'_>, choice: usize, width: usize, theme: Theme) -> Block {
     let mut body = vec![
-        Line::from(Span::styled("Leave the monitor?", draw::bold(theme.accent))),
+        Line::from(Span::styled(
+            question.title.to_owned(),
+            draw::bold(theme.accent),
+        )),
         Line::default(),
     ];
-    body.extend(
-        wrap(
-            "Keeping it serving lets your apps go on using the model. Stopping unloads the model and frees the graphics memory.",
-            width.saturating_sub(4),
-        )
-        .into_iter()
-        .map(Line::from),
-    );
+    for paragraph in question.words.lines() {
+        if paragraph.starts_with(' ') {
+            body.push(Line::from(paragraph.to_owned()));
+        } else {
+            body.extend(
+                wrap(paragraph, width.saturating_sub(4))
+                    .into_iter()
+                    .map(Line::from),
+            );
+        }
+    }
     body.push(Line::default());
-    for (i, label) in CHOICES.iter().enumerate() {
+    for (i, label) in question.choices.iter().enumerate() {
         let style = if i == choice {
             draw::bold(theme.accent).add_modifier(Modifier::REVERSED)
         } else {
@@ -1246,7 +1344,7 @@ fn dialog(choice: usize, width: usize, theme: Theme) -> Block {
     }
     body.push(Line::default());
     body.push(Line::from(Span::styled(
-        "Up/Down choose  Enter confirm  Esc stay",
+        question.keys.to_owned(),
         draw::dim(),
     )));
     draw::panel(
@@ -1273,6 +1371,13 @@ mod tests {
             color: "never".into(),
             glyphs: "unicode".into(),
             launch,
+            connect: launch.then(|| ConnectInfo {
+                url: "http://127.0.0.1:8080".to_owned(),
+                urls: vec!["http://127.0.0.1:8080".to_owned()],
+                key: "sk-strata-abcdefghijklmnop".to_owned(),
+                model: Some("m".to_owned()),
+                context: Some(32768),
+            }),
             ask_quit: launch,
             view: 0,
             lan_url: None,
@@ -1318,7 +1423,33 @@ mod tests {
         let mut launch = monitor(true);
         press(&mut launch, KeyCode::Char('5'));
         press(&mut launch, KeyCode::Char('7'));
-        assert_eq!(launch.outcome, Some(Outcome::Connect(4)));
+        assert_eq!((launch.view, launch.outcome), (CONNECT, None));
+        let (content, message) = launch.paint(120, 40);
+        assert!(
+            draw::text_of(&content).contains("[7 Connect]")
+                && draw::text_of(&content).contains("OpenCode setup")
+        );
+        assert!(draw::text_of(&message).contains("c copy"));
+        press(&mut launch, KeyCode::Char('/'));
+        assert!(launch.filtering.is_none());
+        press(&mut launch, KeyCode::Char('w'));
+        press(&mut launch, KeyCode::Esc);
+        assert_eq!(launch.view, CONNECT);
+        press(&mut launch, KeyCode::Char('c'));
+        assert!(
+            launch
+                .clipboard
+                .take()
+                .is_some_and(|t| t.contains("opencode.json"))
+        );
+        press(&mut launch, KeyCode::Esc);
+        assert_eq!(launch.view, 4);
+        press(&mut launch, KeyCode::Left);
+        press(&mut launch, KeyCode::Char('1'));
+        press(&mut launch, KeyCode::Left);
+        assert_eq!(launch.view, CONNECT);
+        press(&mut launch, KeyCode::Right);
+        assert_eq!(launch.view, 0);
         let mut launch = monitor(true);
         press(&mut launch, KeyCode::Char('q'));
         assert_eq!(launch.asking, Some(0));
@@ -1326,8 +1457,9 @@ mod tests {
         press(&mut launch, KeyCode::Enter);
         assert_eq!(launch.outcome, Some(Outcome::Stop));
         let mut launch = monitor(true);
+        press(&mut launch, KeyCode::Char('3'));
         press(&mut launch, KeyCode::Char('u'));
-        assert_eq!(launch.outcome, Some(Outcome::Update));
+        assert_eq!(launch.outcome, Some(Outcome::Update(2)));
     }
 
     #[test]

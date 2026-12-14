@@ -1,3 +1,4 @@
+mod connect;
 mod error;
 mod interpreter;
 mod layout;
@@ -25,13 +26,15 @@ fn main() {
     process::exit(code);
 }
 
-/// The address and key of a running `strata launch`, as the Python Terminal knows them; None without a Terminal or a launch.
-fn running_launch() -> Option<Value> {
+/// The running `strata launch`, or the named preset, as the Python Terminal knows it (address, key, model, context, whether it
+/// runs); None without a Terminal or a launch.
+fn running_launch(preset: Option<&str>) -> Option<Value> {
     let root = layout::app_root(&layout::launcher_dir().ok()?).ok()?;
     let python = interpreter::find(&root, env::var_os("STRATA_PYTHON")).ok()?;
     let output = python
         .command()
         .args(["-m", "strata_cli.launch.running"])
+        .args(preset.map(|name| ["--preset", name]).into_iter().flatten())
         .current_dir(&root)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

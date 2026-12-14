@@ -29,6 +29,7 @@ NATIVE = {
     "logs": "bounded redacted request activity (read only)",
     "connection": "save monitor endpoints without storing credential values",
     "config": "inspect effective client connection settings",
+    "connect": "print (or write) the setup for an app that uses the running server",
 }
 from strata_control.doctor import inspect as inspect_components
 from strata_control.profiles import ProfileError
@@ -2351,9 +2352,9 @@ def _run(a: argparse.Namespace) -> int:
             from strata_cli import completion
             sys.stdout.write(completion.script(parser(), a.shell))
             return 0
-        if a.command in ("launch", "connect"):
+        if a.command == "launch":
             from strata_cli.launch import cmd as launch_cmd
-            return launch_cmd.run_launch(a) if a.command == "launch" else launch_cmd.run_connect(a)
+            return launch_cmd.run_launch(a)
         if a.command == "tune":
             return _tune(a)
         if a.command == "runtime":
@@ -2465,7 +2466,7 @@ def main(argv: list[str] | None = None) -> int:
     a, extras = ap.parse_known_args(_install_argv(raw))
     a.raw_argv = raw
     if extras:
-        if getattr(a, "command", None) in ("launch", "connect"):
+        if getattr(a, "command", None) == "launch":
             from strata_cli.launch import cmd as launch_cmd
             print("strata: " + launch_cmd.unknown_option_message(a.command, extras, ap), file=sys.stderr)
             return 2

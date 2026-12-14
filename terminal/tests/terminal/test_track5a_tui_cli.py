@@ -1,6 +1,7 @@
 """Regression tests for Track 5A TUI/CLI fixes:
 - PR #6451 extra path: Swift shard 1 `--ple-gguf` on re-launch without `--model-path` and on Mac (`mac_fit.engine_args`).
-- PR #6512 + `strata connect` (all 6 harnesses: claude-code, codex, opencode, cline, pi, openclaw + `--dry-run`) + Issues #6459, #6460, #6463.
+- PR #6512: the OpenCode block of docs/DETAILS.md (`strata connect` itself, Issues #6459, #6460, #6463 and `--dry-run`, is tested in
+  terminal/crates/strata-connect and strata-launcher).
 - Issue #6519: `[TUI] can't reset a setting with [Del]` on `AdvancedScreen`.
 """
 
@@ -15,9 +16,8 @@ from pathlib import Path
 from unittest import mock
 
 from strata_cli.launch import app as launch_app
-from strata_cli.launch import adopt, harness, params as P, runner, settings as S
+from strata_cli.launch import adopt, params as P, runner, settings as S
 from strata_control import mac_fit
-from tests.terminal.launch_support import Home, run_cli
 
 
 class SwiftPleShardPaths(unittest.TestCase):
@@ -74,66 +74,7 @@ class SwiftPleShardPaths(unittest.TestCase):
             self.assertEqual(args[args.index("--max-context") + 1], "65536")
 
 
-class HarnessAndConnectTrack5A(unittest.TestCase):
-    URL = "http://127.0.0.1:18900"
-
-    def test_all_six_core_harnesses_present_and_render(self):
-        for hid in ("claude-code", "codex", "opencode", "cline", "pi", "openclaw"):
-            h = harness.find(hid)
-            self.assertIsNotNone(h, hid)
-            out = harness.render(h, harness.target(self.URL, "sk-test", "qwen3.8-flash-next-iq3_s", 131072))
-            self.assertTrue(out["files"], hid)
-            self.assertTrue(out["limits"], hid)
-
-    def test_codex_disables_remote_compaction_6459(self):
-        out = harness.render(harness.find("codex"), harness.target(self.URL, None, "strata", 131072))
-        text = out["files"][0]["text"]
-        self.assertIn("[model_providers.strata.capabilities]", text)
-        self.assertIn('remote_compaction = "unsupported"', text)
-
-    def test_claude_code_limits_cover_6460_and_6463(self):
-        out = harness.render(harness.find("claude-code"), harness.target(self.URL, None, "strata", 131072))
-        joined = "\n".join(out["limits"])
-        self.assertIn('"anthropic_thinking": "on_request"', joined)
-        self.assertIn("--conversation-cache-min-tokens", joined)
-
-    def test_cline_renders_openai_compatible_json(self):
-        out = harness.render(harness.find("cline"), harness.target(self.URL, "sk-cline", "strata", 131072))
-        cfg = json.loads(out["files"][0]["text"])
-        self.assertEqual(cfg["apiProvider"], "openai")
-        self.assertEqual(cfg["openAiBaseUrl"], self.URL + "/v1")
-        self.assertEqual(cfg["openAiModelId"], "strata")
-        self.assertEqual(cfg["openAiModelInfo"]["contextWindow"], 131072)
-        self.assertEqual(cfg["openAiModelInfo"]["maxTokens"], 16384)
-        self.assertTrue(cfg["openAiModelInfo"]["supportsImages"])
-
-    def test_connect_dry_run_writes_nothing_and_reports_planned_action(self):
-        with Home() as home:
-            code, out, err = run_cli(["connect", "cline", "--url", self.URL, "--context", "131072",
-                                      "--write", "--dry-run", "--output", "json"])
-            self.assertEqual(code, 0, err)
-            data = json.loads(out)
-            self.assertTrue(data["ok"])
-            self.assertTrue(data["write"]["dry_run"])
-            written = data["write"]["written"]
-            self.assertEqual(len(written), 1)
-            self.assertEqual(written[0]["action"], "would_create")
-            self.assertFalse(Path(written[0]["path"]).exists(), "dry-run must not create any file")
-
-            # Existing file: dry-run reports would_merge and leaves existing file untouched.
-            target_path = Path(written[0]["path"])
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            original = '{"custom": true}\n'
-            target_path.write_text(original, encoding="utf-8")
-            code2, out2, err2 = run_cli(["connect", "cline", "--url", self.URL, "--context", "131072",
-                                         "--write", "--dry-run", "--output", "json"])
-            self.assertEqual(code2, 0, err2)
-            data2 = json.loads(out2)
-            self.assertEqual(data2["write"]["written"][0]["action"], "would_merge")
-            self.assertIsNotNone(data2["write"]["written"][0]["backup"])
-            self.assertEqual(target_path.read_text(encoding="utf-8"), original)
-            self.assertFalse(Path(data2["write"]["written"][0]["backup"]).exists())
-
+class DetailsDocTrack5A(unittest.TestCase):
     def test_details_md_opencode_uses_providers_key(self):
         details = Path(__file__).resolve().parents[3] / "docs" / "DETAILS.md"
         text = details.read_text(encoding="utf-8")

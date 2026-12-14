@@ -52,6 +52,26 @@ pub fn display_width(text: &str) -> usize {
     clusters(text).map(|c| cluster_width(&c)).sum()
 }
 
+/// `text` wrapped at spaces into lines of at most `width` characters; a longer word is cut into pieces.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let chars: Vec<char> = word.chars().collect();
+        for piece in chars.chunks(width) {
+            let piece: String = piece.iter().collect();
+            match lines.last_mut() {
+                Some(last) if last.chars().count() + 1 + piece.chars().count() <= width => {
+                    last.push(' ');
+                    last.push_str(&piece);
+                }
+                _ => lines.push(piece),
+            }
+        }
+    }
+    lines
+}
+
 /// A value as Python's `str()` shows it; "--" for nothing.
 pub fn shown(value: &Value) -> String {
     match value {

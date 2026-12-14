@@ -2,8 +2,8 @@
 
     python tests/terminal/launch_previews.py
 
-They are what the screens draw at 110 x 34 (the Connect view at 120 x 36), as text, so the design can be read without running anything. The
-monitor's own views are drawn by bin/strata (terminal/crates/strata-monitor), whose tests check them.
+They are what the screens draw at 110 x 34, as text, so the design can be read without running anything. The monitor's views, Connect
+included, are drawn by bin/strata (terminal/crates/strata-monitor), whose tests check them.
 """
 
 from __future__ import annotations
@@ -120,21 +120,6 @@ def run() -> None:
 
         asyncio.run(run_screen())
 
-        from strata_cli.launch.connect_view import ConnectApp
-
-        async def connect():
-            info = {"url": "http://127.0.0.1:8080", "urls": ["http://127.0.0.1:8080", "http://192.168.88.21:8080"], "key": "sk-strata-abcdefghijklmn",
-                    "model": "qwen3.8-flash-next-iq3_xxs", "context": 32768, "profile": "launch-x", "name": "Demo"}
-            app = ConnectApp(info)
-            async with app.run_test(size=(120, 36)) as pilot:
-                await pilot.pause(0.6)
-                write("monitor-connect-opencode", text_of(app), "the monitor's Connect view (key 7), OpenCode selected")
-                await keys(pilot, "down", "down", "down", "down", "down", "down")
-                write("monitor-connect-hermes", text_of(app), "the Connect view, Hermes selected (its limits in plain words)")
-                await keys(pilot, "q")
-                write("monitor-quit", text_of(app), "q asks: keep serving or stop")
-
-        asyncio.run(connect())
         for p in patches:
             p.stop()
 

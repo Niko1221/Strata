@@ -10,10 +10,19 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use strata_client::connections::{self, Store};
-use strata_client::{ClientError, Endpoint, Json, activity_delta};
+use strata_client::{ClientError, Endpoint, Json, activity_delta, json_line};
+
+use crate::connect::{self, Connect, World};
 
 /// The commands this program runs itself; every other command goes to the Python Terminal.
-const COMMANDS: [&str; 5] = ["status", "monitor", "logs", "connection", "config"];
+const COMMANDS: [&str; 6] = [
+    "status",
+    "monitor",
+    "logs",
+    "connection",
+    "config",
+    "connect",
+];
 
 /// Whether the command line names one of the commands run here.
 pub fn wants(args: &[OsString]) -> bool {
@@ -51,6 +60,8 @@ enum Native {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// print (or write) the setup for an app that uses the running server
+    Connect(Box<Connect>),
 }
 
 /// Where the server is.
@@ -71,7 +82,7 @@ struct Server {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Output {
+pub enum Output {
     Human,
     Json,
 }
@@ -152,10 +163,13 @@ struct Monitor {
     interval: f64,
     #[arg(long, default_value_t = 12)]
     requests: i64,
-    /// `strata launch` opened the monitor: the Connect tab and its keys, and where to write how the person left
+    /// `strata launch` opened the monitor: u updates the engine, q asks, and how the person left is written here
     #[arg(long, hide = true, value_name = "FILE")]
     launch_result: Option<PathBuf>,
-    /// the view to open, 1 to 6
+    /// the launch the Connect view sets apps up for: its url, urls, model and context (its key is the credential)
+    #[arg(long, hide = true, value_name = "FILE")]
+    connect_info: Option<PathBuf>,
+    /// the view to open, 1 to 7
     #[arg(long, hide = true, default_value_t = 1)]
     view: usize,
     /// a file whose one line the message row shows (a newer engine)
@@ -298,7 +312,7 @@ fn environment() -> HashMap<String, String> {
 fn endpoint(
     server: &Server,
     environment: &HashMap<String, String>,
-    discover: impl FnOnce() -> Option<Value>,
+    discover: impl FnOnce(Option<&str>) -> Option<Value>,
 ) -> Result<(Endpoint, Value), Failure> {
     let named = server.url.is_some()
         || server.connection.is_some()
@@ -308,7 +322,9 @@ fn endpoint(
     let found = if named {
         Value::Null
     } else {
-        discover().unwrap_or(Value::Null)
+        discover(None)
+            .filter(|f| f.is_true("running") && f.text("url").is_some_and(|u| !u.is_empty()))
+            .unwrap_or(Value::Null)
     };
     let url = found
         .text("url")
@@ -349,12 +365,15 @@ fn envelope(fields: Value) -> Value {
     Value::Object(out)
 }
 
-fn status(args: &Status, discover: impl FnOnce() -> Option<Value>) -> Result<(), Failure> {
+fn status(
+    args: &Status,
+    discover: impl FnOnce(Option<&str>) -> Option<Value>,
+) -> Result<(), Failure> {
     let machine = args.shot.json || args.shot.output == Output::Json;
     let (endpoint, _) = endpoint(&args.server, &environment(), discover)?;
     let snapshot = endpoint.snapshot()?;
     if machine {
-        return say(&envelope(json!({"snapshot": snapshot})).to_string());
+        return say(&json_line(&envelope(json!({"snapshot": snapshot})), false));
     }
     if !args.shot.quiet {
         say(&strata_monitor::status_text(&snapshot))?;
@@ -362,7 +381,10 @@ fn status(args: &Status, discover: impl FnOnce() -> Option<Value>) -> Result<(),
     Ok(())
 }
 
-fn monitor(args: &Monitor, discover: impl FnOnce() -> Option<Value>) -> Result<(), Failure> {
+fn monitor(
+    args: &Monitor,
+    discover: impl FnOnce(Option<&str>) -> Option<Value>,
+) -> Result<(), Failure> {
     let machine = args.json || args.output == Output::Json;
     if !(0.5..=30.0).contains(&args.interval) || !(1..=50).contains(&args.requests) {
         return Err(fail(
@@ -386,7 +408,7 @@ fn monitor(args: &Monitor, discover: impl FnOnce() -> Option<Value>) -> Result<(
     if args.once {
         let snapshot = endpoint.snapshot()?;
         if machine {
-            return say(&envelope(json!({"snapshot": snapshot})).to_string());
+            return say(&json_line(&envelope(json!({"snapshot": snapshot})), false));
         }
         if !args.quiet {
             say(&strata_monitor::status_text(&snapshot))?;
@@ -394,6 +416,29 @@ fn monitor(args: &Monitor, discover: impl FnOnce() -> Option<Value>) -> Result<(
         return Ok(());
     }
     let launch = args.launch_result.is_some();
+    let connect = match &args.connect_info {
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .map_err(|error| fail(&format!("local file operation failed ({error})"), 6))?;
+            let info: Value = serde_json::from_str(&text)
+                .map_err(|_| fail("the Connect view's launch file is not JSON", 2))?;
+            Some(strata_monitor::ConnectInfo {
+                url: info
+                    .text("url")
+                    .unwrap_or(endpoint.root.as_str())
+                    .to_owned(),
+                urls: info
+                    .list("urls")
+                    .iter()
+                    .filter_map(|u| u.as_str().map(str::to_owned))
+                    .collect(),
+                key: endpoint.credential.clone().unwrap_or_default(),
+                model: info.text("model").map(str::to_owned),
+                context: info.key("context").as_u64(),
+            })
+        }
+        None => None,
+    };
     let name = |value: &dyn ValueEnumName| value.name();
     let options = strata_monitor::Options {
         endpoint,
@@ -403,8 +448,9 @@ fn monitor(args: &Monitor, discover: impl FnOnce() -> Option<Value>) -> Result<(
         color: name(&args.color),
         glyphs: name(&args.glyphs),
         launch,
+        connect,
         ask_quit: launch,
-        view: args.view.clamp(1, 6) - 1,
+        view: args.view.clamp(1, 7) - 1,
         lan_url: found.text("lan_url").map(str::to_owned),
         note_file: args.note_file.clone(),
         last_run: args.last_run.clone(),
@@ -422,10 +468,7 @@ fn monitor(args: &Monitor, discover: impl FnOnce() -> Option<Value>) -> Result<(
                 json!({"action": "keep"})
             }
             strata_monitor::Outcome::Stop => json!({"action": "stop"}),
-            strata_monitor::Outcome::Connect(view) => {
-                json!({"action": "connect", "view": view + 1})
-            }
-            strata_monitor::Outcome::Update => json!({"action": "update"}),
+            strata_monitor::Outcome::Update(view) => json!({"action": "update", "view": view + 1}),
         };
         fs::write(path, format!("{action}\n"))
             .map_err(|error| fail(&format!("local file operation failed ({error})"), 6))?;
@@ -454,7 +497,7 @@ fn emit(record: &Value, machine: bool) -> Result<(), Failure> {
         if let Some(fields) = record.as_object() {
             out.extend(fields.clone());
         }
-        return say(&Value::Object(out).to_string());
+        return say(&json_line(&Value::Object(out), false));
     }
     match record.text("type") {
         Some("activity") => say(&strata_monitor::activity_line(record, 120)),
@@ -468,7 +511,7 @@ fn emit(record: &Value, machine: bool) -> Result<(), Failure> {
     }
 }
 
-fn logs(args: &Logs, discover: impl FnOnce() -> Option<Value>) -> Result<(), Failure> {
+fn logs(args: &Logs, discover: impl FnOnce(Option<&str>) -> Option<Value>) -> Result<(), Failure> {
     if !(0.5..=30.0).contains(&args.interval) {
         return Err(fail("--interval must be 0.5–30 seconds", 2));
     }
@@ -506,11 +549,13 @@ fn logs(args: &Logs, discover: impl FnOnce() -> Option<Value>) -> Result<(), Fai
     if !args.follow {
         let events = activity.list("events");
         if machine {
-            return say(
-                &envelope(json!({"source": "runtime_activity", "instance_id": instance_id,
-                                 "last_seq": activity.key("last_seq"), "retained": events.len(), "events": events}))
-                .to_string(),
-            );
+            return say(&json_line(
+                &envelope(
+                    json!({"source": "runtime_activity", "instance_id": instance_id,
+                                 "last_seq": activity.key("last_seq"), "retained": events.len(), "events": events}),
+                ),
+                false,
+            ));
         }
         if !quiet {
             say("Recent request activity (redacted; newest 32 only)")?;
@@ -575,7 +620,7 @@ fn logs(args: &Logs, discover: impl FnOnce() -> Option<Value>) -> Result<(), Fai
 /// Prints a payload: whole as JSON, or without its envelope, indented, for a person.
 fn show(payload: Value, machine: bool, quiet: bool) -> Result<(), Failure> {
     if machine {
-        return say(&payload.to_string());
+        return say(&json_line(&payload, false));
     }
     if quiet {
         return Ok(());
@@ -667,7 +712,7 @@ fn config(action: &ConfigAction) -> Result<(), Failure> {
         &environment(),
     )?;
     if machine_of(shot) {
-        return say(&envelope(json!({"effective": resolved})).to_string());
+        return say(&json_line(&envelope(json!({"effective": resolved})), false));
     }
     if shot.quiet {
         return Ok(());
@@ -675,8 +720,41 @@ fn config(action: &ConfigAction) -> Result<(), Failure> {
     say(&serde_json::to_string_pretty(&resolved).unwrap_or_default())
 }
 
+/// `strata connect` on this terminal: the home folder, the environment, stdout and stderr, and a question on the keyboard when
+/// there is one.
+fn connect_here(args: &Connect, discover: impl FnOnce(Option<&str>) -> Option<Value>) -> i32 {
+    let mut discover = Some(discover);
+    let mut out = io::stdout();
+    let mut err = io::stderr();
+    let mut world = World {
+        home: connections::home(),
+        environment: environment(),
+        discover: Box::new(move |preset| discover.take().and_then(|find| find(preset))),
+        ask: Box::new(|question, machine| {
+            if !io::stdin().is_terminal() {
+                return None;
+            }
+            if machine {
+                eprintln!("{question}");
+            } else {
+                print!("{question}");
+                let _ = io::stdout().flush();
+            }
+            let mut line = String::new();
+            Some(
+                io::stdin()
+                    .read_line(&mut line)
+                    .map_or_else(|_| String::new(), |_| line),
+            )
+        }),
+        out: &mut out,
+        err: &mut err,
+    };
+    connect::run(args, &mut world)
+}
+
 /// Runs a native command and returns its exit code. `discover` finds a running `strata launch` when no address was given.
-pub fn run(args: &[OsString], discover: impl FnOnce() -> Option<Value>) -> i32 {
+pub fn run(args: &[OsString], discover: impl FnOnce(Option<&str>) -> Option<Value>) -> i32 {
     let words = std::iter::once(OsString::from("strata")).chain(args.iter().cloned());
     let cli = match Cli::try_parse_from(words) {
         Ok(cli) => cli,
@@ -685,7 +763,11 @@ pub fn run(args: &[OsString], discover: impl FnOnce() -> Option<Value>) -> i32 {
             return error.exit_code();
         }
     };
+    if let Native::Connect(args) = &cli.command {
+        return connect_here(args, discover);
+    }
     let machine = match &cli.command {
+        Native::Connect(_) => false,
         Native::Status(a) => machine_of(&a.shot),
         Native::Monitor(a) => a.json || a.output == Output::Json,
         Native::Logs(a) => a.json || a.output != Stream::Human,
@@ -705,6 +787,7 @@ pub fn run(args: &[OsString], discover: impl FnOnce() -> Option<Value>) -> i32 {
         Native::Logs(a) => logs(a, discover),
         Native::Connection { action } => connection(action),
         Native::Config { action } => config(action),
+        Native::Connect(_) => Ok(()),
     };
     match result {
         Ok(()) => 0,
@@ -718,7 +801,7 @@ pub fn run(args: &[OsString], discover: impl FnOnce() -> Option<Value>) -> i32 {
         }) => {
             if machine {
                 let error = json!({"schema_version": 1, "ok": false, "error": {"code": code, "message": message}});
-                let _ = writeln!(io::stdout(), "{error}");
+                let _ = writeln!(io::stdout(), "{}", json_line(&error, true));
             } else {
                 eprintln!("strata: {message}");
             }
@@ -740,6 +823,7 @@ mod tests {
         assert!(wants(&words("status --json")));
         assert!(wants(&words("monitor")));
         assert!(wants(&words("connection list")));
+        assert!(wants(&words("connect opencode --check")));
         assert!(!wants(&words("serve")));
         assert!(!wants(&words("--version")));
         assert!(!wants(&[]));
@@ -747,24 +831,26 @@ mod tests {
 
     #[test]
     fn bad_arguments_are_usage_errors() {
-        assert_eq!(run(&words("status --output xml"), || None), 2);
-        assert_eq!(run(&words("monitor --interval 0.1 --once"), || None), 2);
-        assert_eq!(run(&words("logs --json --follow"), || None), 2);
-        assert_eq!(run(&words("logs --output jsonl"), || None), 2);
+        assert_eq!(run(&words("status --output xml"), |_| None), 2);
+        assert_eq!(run(&words("monitor --interval 0.1 --once"), |_| None), 2);
+        assert_eq!(run(&words("logs --json --follow"), |_| None), 2);
+        assert_eq!(run(&words("logs --output jsonl"), |_| None), 2);
         assert_eq!(
             run(
                 &words("logs --source harness --url http://127.0.0.1:1"),
-                || None
+                |_| None
             ),
             5
         );
-        assert_eq!(run(&words("status --url http://example.org"), || None), 2);
-        assert_eq!(run(&words("status --help"), || None), 0);
+        assert_eq!(run(&words("status --url http://example.org"), |_| None), 2);
+        assert_eq!(run(&words("status --help"), |_| None), 0);
     }
 
     #[test]
     fn without_an_address_the_running_launch_is_read_with_its_key() {
-        let launch = || Some(json!({"url": "http://127.0.0.1:8080", "key": "launch-key"}));
+        let launch = |_: Option<&str>| {
+            Some(json!({"running": true, "url": "http://127.0.0.1:8080", "key": "launch-key"}))
+        };
         let quiet = HashMap::new();
         let (found, _) = endpoint(&Server::default(), &quiet, launch).unwrap();
         assert_eq!(found.root, "http://127.0.0.1:8080");
@@ -773,16 +859,24 @@ mod tests {
             url: Some("http://127.0.0.1:9999".to_owned()),
             ..Server::default()
         };
-        let (found, _) = endpoint(&given, &quiet, || panic!("not asked")).unwrap();
+        let (found, _) = endpoint(&given, &quiet, |_| panic!("not asked")).unwrap();
         assert_eq!(
             (found.root.as_str(), found.credential),
             ("http://127.0.0.1:9999", None)
         );
         let named = HashMap::from([("STRATA_URL".to_owned(), "http://127.0.0.1:7777".to_owned())]);
-        let (found, _) = endpoint(&Server::default(), &named, || panic!("not asked")).unwrap();
+        let (found, _) = endpoint(&Server::default(), &named, |_| panic!("not asked")).unwrap();
         assert_eq!(found.root, "http://127.0.0.1:7777");
-        let (found, _) = endpoint(&Server::default(), &quiet, || None).unwrap();
+        let (found, _) = endpoint(&Server::default(), &quiet, |_| None).unwrap();
         assert_eq!(found.root, "http://127.0.0.1:8095");
+        let stopped = |_: Option<&str>| {
+            Some(json!({"running": false, "url": "http://127.0.0.1:8080", "key": "k"}))
+        };
+        let (found, _) = endpoint(&Server::default(), &quiet, stopped).unwrap();
+        assert_eq!(
+            (found.root.as_str(), found.credential),
+            ("http://127.0.0.1:8095", None)
+        );
     }
 
     #[test]
@@ -791,11 +885,11 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
         assert_eq!(
-            run(&words(&format!("status --json --url {url}")), || None),
+            run(&words(&format!("status --json --url {url}")), |_| None),
             3
         );
         assert_eq!(
-            run(&words(&format!("logs --url {url} --timeout 1")), || None),
+            run(&words(&format!("logs --url {url} --timeout 1")), |_| None),
             3
         );
     }

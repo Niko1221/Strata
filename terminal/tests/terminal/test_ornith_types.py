@@ -176,13 +176,5 @@ class FitFigures(unittest.TestCase):
         self.assertEqual(own_path_fit.DEFAULT_CONTEXT, 131072)
 
 
-class LaunchDisplayName(unittest.TestCase):
-    def test_the_display_name_is_the_family(self):
-        from strata_cli.launch.harness import Target, _display_name
-        t = Target(url="http://127.0.0.1:8080", key="k", model="ornith-1.5-35b-a3b-q5_k_m")
-        self.assertIn("Ornith-1.5-35B-A3B", _display_name(t))
-        self.assertIn("Qwen3.6-35B-A3B", _display_name(Target(url=t.url, key=t.key, model="qwen3.6-35b-a3b-ud-q4_k_xl")))
-
-
 if __name__ == "__main__":
     unittest.main()

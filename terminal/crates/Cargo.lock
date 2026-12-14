@@ -1152,11 +1152,22 @@ dependencies = [
  "nix 0.29.0",
  "rustls",
  "rustls-native-certs",
+ "serde",
  "serde_json",
  "sha2",
  "strata-helper",
  "tempfile",
  "ureq",
+]
+
+[[package]]
+name = "strata-connect"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "strata-client",
+ "tempfile",
 ]
 
 [[package]]
@@ -1184,6 +1195,7 @@ dependencies = [
  "ctrlc",
  "serde_json",
  "strata-client",
+ "strata-connect",
  "strata-monitor",
  "tempfile",
 ]
@@ -1203,10 +1215,13 @@ dependencies = [
 name = "strata-monitor"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
  "ratatui",
  "serde_json",
  "strata-client",
+ "strata-connect",
+ "tempfile",
  "unicode-segmentation",
  "unicode-width 0.2.0",
 ]

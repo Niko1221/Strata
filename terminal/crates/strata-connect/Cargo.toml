@@ -1,0 +1,18 @@
+[package]
+name = "strata-connect"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The setup of the coding apps that talk to a Strata server: their files, writing them, and checking that the server answers them."
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+strata-client = { path = "../strata-client" }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

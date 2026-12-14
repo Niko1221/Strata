@@ -8,9 +8,13 @@ use ureq::tls::TlsConfig;
 use crate::address::{server_url, this_computer, url_prefix};
 use crate::error::ClientError;
 use crate::telemetry::sanitize;
+use crate::value::json_line;
 
 /// The largest telemetry answer read, in bytes.
 const MAX_BODY: usize = 2 * 1024 * 1024;
+
+/// The largest answer to an app's request read, in bytes.
+const MAX_ANSWER: usize = 16 * 1024 * 1024;
 
 /// The read-only paths of the telemetry contract.
 const PATHS: [&str; 4] = ["/v1/telemetry", "/v1/status", "/metrics", "/health"];
@@ -63,16 +67,7 @@ impl Endpoint {
             ));
         }
         let base = self.base_url();
-        let mut config = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs_f64(self.timeout)))
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .tls_config(tls());
-        if this_computer(host(&self.root)) {
-            config = config.proxy(None);
-        }
-        let agent: Agent = config.build().into();
-        let mut request = agent
+        let mut request = agent(&self.root, self.timeout)
             .get(format!("{base}{path}"))
             .header("Accept", "application/json")
             .header("User-Agent", "Strata-Terminal/0.1");
@@ -158,9 +153,73 @@ impl Endpoint {
     }
 }
 
-/// The host of a normalized root (`http://[::1]:8080` gives `[::1]`).
-fn host(root: &str) -> &str {
-    let authority = root.split_once("://").map_or(root, |(_, rest)| rest);
+/// Why an app's request got no answer that can be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendFailure {
+    /// The server answered with this HTTP status.
+    Status(u16),
+    /// Nothing answered at that address.
+    Unreachable,
+    /// The answer could not be read, named as Python names the failure.
+    Unreadable(&'static str),
+}
+
+/// One JSON request to an inference path, as an app sends it: the key as a bearer token and as `x-api-key`. No redirect is followed
+/// and this computer is reached without a proxy.
+pub fn send(url: &str, key: &str, body: &Value, timeout: f64) -> Result<Value, SendFailure> {
+    let mut request = agent(url, timeout)
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    if !key.is_empty() {
+        request = request
+            .header("Authorization", format!("Bearer {key}"))
+            .header("x-api-key", key);
+    }
+    let mut response = request
+        .send(json_line(body, true))
+        .map_err(|error| match error {
+            ureq::Error::Timeout(_) => SendFailure::Unreadable("TimeoutError"),
+            ureq::Error::BadUri(_) => SendFailure::Unreadable("ValueError"),
+            _ => SendFailure::Unreachable,
+        })?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(SendFailure::Status(status));
+    }
+    let mut answer = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_ANSWER as u64)
+        .read_to_end(&mut answer)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                SendFailure::Unreadable("TimeoutError")
+            }
+            _ => SendFailure::Unreadable("OSError"),
+        })?;
+    serde_json::from_slice(&answer).map_err(|_| SendFailure::Unreadable("JSONDecodeError"))
+}
+
+/// An HTTP client for `url` that gives up after `timeout` seconds, follows no redirect, hands every status back, and does not use a
+/// proxy for this computer.
+fn agent(url: &str, timeout: f64) -> Agent {
+    let mut config = Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs_f64(timeout)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .tls_config(tls());
+    if this_computer(host(url)) {
+        config = config.proxy(None);
+    }
+    config.build().into()
+}
+
+/// The host of a URL (`http://[::1]:8080/v1` gives `[::1]`).
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     match authority.find(']') {
         Some(end) if authority.starts_with('[') => &authority[..=end],
         _ => authority.split(':').next().unwrap_or(authority),
@@ -234,9 +293,11 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    use serde_json::json;
+
     use super::*;
 
-    /// A one-request HTTP server on loopback that answers `status`, `kind` and `body`, and returns the request's head.
+    /// A one-request HTTP server on loopback that answers `status`, `kind` and `body`, and returns the request's head and body.
     fn serve(status: &str, kind: &str, body: Vec<u8>) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let root = format!("http://{}", listener.local_addr().unwrap());
@@ -254,6 +315,17 @@ mod tests {
                 }
                 head.push_str(&line);
             }
+            let length = head
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length: ")
+                        .or_else(|| l.strip_prefix("Content-Length: "))
+                })
+                .and_then(|n| n.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut sent = vec![0; length];
+            reader.read_exact(&mut sent).unwrap();
+            head.push_str(&String::from_utf8_lossy(&sent));
             let reply = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -366,6 +438,59 @@ mod tests {
         let error = endpoint(&root, None).get("/health").unwrap_err();
         assert_eq!(error.exit_code, 3);
         assert!(error.message.starts_with("cannot reach Strata server"));
+    }
+
+    #[test]
+    fn an_app_request_carries_the_key_and_reads_the_answer() {
+        let (root, handle) = serve("200 OK", "application/json", br#"{"choices": []}"#.to_vec());
+        let answer = send(
+            &format!("{root}/v1/chat/completions"),
+            "sk-1",
+            &json!({"model": "m", "n": [1, 2]}),
+            5.0,
+        );
+        assert_eq!(answer, Ok(json!({"choices": []})));
+        let request = handle.join().unwrap().to_lowercase();
+        assert!(
+            request.starts_with("post /v1/chat/completions"),
+            "{request}"
+        );
+        assert!(
+            request.contains("authorization: bearer sk-1") && request.contains("x-api-key: sk-1"),
+            "{request}"
+        );
+        assert!(
+            request.ends_with(r#"{"model": "m", "n": [1, 2]}"#),
+            "{request}"
+        );
+        let (root, handle) = serve("401 Unauthorized", "application/json", b"{}".to_vec());
+        assert_eq!(
+            send(&root, "", &json!({}), 5.0),
+            Err(SendFailure::Status(401))
+        );
+        assert!(
+            !handle
+                .join()
+                .unwrap()
+                .to_lowercase()
+                .contains("authorization")
+        );
+        let (root, handle) = serve("200 OK", "text/plain", b"pong".to_vec());
+        assert_eq!(
+            send(&root, "", &json!({}), 5.0),
+            Err(SendFailure::Unreadable("JSONDecodeError"))
+        );
+        handle.join().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        assert_eq!(
+            send(&closed, "", &json!({}), 5.0),
+            Err(SendFailure::Unreachable)
+        );
+        assert_eq!(host("http://[::1]:8080/v1"), "[::1]");
+        assert_eq!(host("http://localhost/v1/messages"), "localhost");
+        assert_eq!(host("https://example.org:443"), "example.org");
     }
 
     #[test]

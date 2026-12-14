@@ -1,4 +1,5 @@
-"""The `strata launch` and `strata connect` commands: the flags, the plain-text (no TUI) run, and the hand-over to the TUI."""
+"""The `strata launch` command: the flags, the plain-text (no TUI) run, and the hand-over to the TUI. (`strata connect` is bin/strata's own:
+terminal/crates/strata-connect.)"""
 
 from __future__ import annotations
 
@@ -249,27 +250,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     m.add_argument("--show-key", action="store_true", help="print the API key of --preset NAME (or of the running launch); with none of those, the key of a model setup.py set up "
                                                                     "(--model NAME picks one when several have a key)")
 
-    c = sp.add_parser(
-        "connect", help="print (or write) the setup for an app that uses the running server", epilog=EXAMPLES,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Shows the settings file and environment an app needs to talk to the Strata server that `strata launch` started. "
-                    "Without a name it lists the apps. With --write it writes the file after asking, keeping a backup of any file it replaces.")
-    c.add_argument("harness", nargs="?", help="opencode, codex, claude-code, cline, omp, pi, hermes, openclaw, deepseek-harness")
-    c.add_argument("--url", metavar="URL", help="the server address (default: the running launch, else http://127.0.0.1:8080)")
-    c.add_argument("--key", metavar="KEY", help="the API key (default: the running launch's)")
-    c.add_argument("--key-env", metavar="NAME", help="read the key from this environment variable")
-    c.add_argument("--model", metavar="NAME", help="the model name the server reports (default: the running launch's)")
-    c.add_argument("--context", type=_context, metavar="SIZE", help="the context the server was started with (default: the running launch's, else 32k)")
-    c.add_argument("--preset", metavar="NAME", help="take the address, key and model from this saved preset")
-    c.add_argument("--check", action="store_true", help="send one prompt and one tool call to the running server the way this app would, and say if each worked")
-    c.add_argument("--write", action="store_true", help="write the file(s), after asking; a replaced file is backed up first")
-    c.add_argument("--dry-run", action="store_true", help="with --write: preview what would be written or backed up without changing any file on disk")
-    c.add_argument("--if-unchanged", action="store_true",
-                   help="with --write: a file that already holds exactly the rendered content is left alone - no write, no backup (reported as unchanged)")
-    c.add_argument("--yes", action="store_true", help="do not ask before --write")
-    c.add_argument("--show-key", action="store_true", help="print the real key instead of a masked one")
-    c.add_argument("--output", choices=("human", "json"), default="human")
-    return [p, c]
+    return [p]
 
 
 def unknown_option_message(command: str, extras: list[str], parser: argparse.ArgumentParser) -> str:
@@ -926,7 +907,8 @@ def _cfg_context(cfg: dict) -> int | None:
 
 
 def launch_info(name: str | None = None) -> dict | None:
-    """Address, key and model name of a launch that is running (or the named preset), for `connect` and the monitor's Connect view."""
+    """Address, key and model name of a launch that is running (or the named preset), for `strata connect` and the monitor's Connect view
+    (bin/strata asks it through strata_cli/launch/running.py)."""
     from strata_cli.launch import access, store
     running = running_launches()
     pick = None
@@ -1251,168 +1233,3 @@ def run_launch(a: argparse.Namespace) -> int:
         return fail(str(e), 2)
     except KeyboardInterrupt:
         return fail("Stopped.", 130)
-
-
-# ------------------------------------------------------------------------------------------------ connect
-
-def _connect_write(harness, out, a, machine: bool):
-    """Run the --write block for either output mode. Returns (results, exit_code, message);
-    message is set only when nothing was written or the ask could not happen."""
-    if not out["files"]:
-        return [], 0, "Nothing to write for this app."
-    dry_run = bool(getattr(a, "dry_run", False))
-    if not a.yes and not dry_run:
-        if not sys.stdin.isatty():
-            return [], 2, "--write asks first; run it in a terminal or add --yes."
-        ask = "\nWrite these files now? A file that exists is copied to a backup first. [y/N] "
-        if machine:                                   # stdout stays one JSON object
-            print(ask, file=sys.stderr)
-            ans = sys.stdin.readline().strip().lower()
-        else:
-            try:
-                ans = input(ask).strip().lower()
-            except EOFError:                         # the input ended: that is a no
-                ans = ""
-        if ans not in ("y", "yes"):
-            return [], 0, "Nothing was written."
-    # The files are written in order. One that cannot be written ends the write there: it is reported with its error, the ones after it with
-    # "not_written", and the exit code is 1 (before, an OSError ended the command with a traceback and the JSON path said nothing).
-    results: list[dict] = []
-    for n, f in enumerate(out["files"]):
-        try:
-            results.append(harness.write_file(f, if_unchanged=bool(getattr(a, "if_unchanged", False)), dry_run=dry_run))
-        except OSError as exc:
-            path = str(harness.expand(f["path"]))
-            results.append({"path": path, "backup": None, "action": "failed", "error": exc.strerror or str(exc)})
-            results += [{"path": str(harness.expand(g["path"])), "backup": None, "action": "not_written"} for g in out["files"][n + 1:]]
-            return results, 1, f"Could not write {path}: {exc.strerror or exc}."
-    return results, 0, ("Dry run: nothing was written." if dry_run else None)
-
-def _connect_vision(url: str, model: str) -> bool:
-    from strata_cli.client import ClientError, Endpoint
-    from strata_cli.launch.harness import server_root
-
-    try:
-        health = Endpoint(server_root(url), timeout=1.0).get("/health")
-    except (ClientError, ValueError):
-        return False
-    return health.get("service") == "strata" and health.get("model") == model and health.get("images") is True
-
-
-def run_connect(a: argparse.Namespace) -> int:
-    from strata_cli.launch import harness
-    machine = a.output == "json"
-    if not a.harness:
-        rows = [{"id": h.id, "title": h.title, "speaks": h.speaks, "status": h.status, "vendor_tested": h.tested or None} for h in harness.HARNESSES]
-        if machine:
-            print(json.dumps({"schema_version": 1, "ok": True, "harnesses": rows}))
-        else:
-            _say(f"{'App':<20}{'Works with':<22}Vendor tested")
-            for r in rows:
-                _say(f"{r['id']:<20}{r['speaks']:<22}{r['status']}")
-            _say("")
-            _say("Vendor tested is the app version its maker tested the setup with, not a check of your server.")
-            _say("Check your server: strata connect opencode --check        Show one: strata connect opencode        Write it: strata connect opencode --write")
-        return 0
-    h = harness.find(a.harness)
-    if h is None:
-        near = harness.closest_name(a.harness)
-        msg = f"There is no app called '{a.harness}'." + (f" Did you mean '{near}'?" if near else "") + \
-              " Apps: " + ", ".join(x.id for x in harness.HARNESSES) + "."
-        print(f"strata: {msg}", file=sys.stderr)
-        return 2
-    info = launch_info(a.preset) or {}
-    url = a.url or info.get("url") or f"http://127.0.0.1:{S.DEFAULT_PORT}"
-    key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
-    model = a.model or info.get("model") or "strata"
-    context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
-    out = harness.render(h, tgt)
-    shown_key = key if a.show_key else None
-    if machine:
-        payload = {"schema_version": 1, "ok": True, **{k: (harness.mask(v, key) if isinstance(v, str) else v) for k, v in out.items()
-                                                       if k != "files"},
-                   "files": [{**f, "text": harness.mask(f["text"], key)} for f in out["files"]],
-                   "vendor_tested": h.tested or None}
-        # The same order as the plain-words output: --check first, and a failed check writes nothing (exit 1); then --write (#5955).
-        if a.check:
-            # --check runs the same two checks as the plain-words output (one prompt, one tool call, the way this app sends them) and the answer
-            # says what they found: "ok" is true only when both worked, and the exit code is 1 when one failed or the server cannot be reached.
-            from strata_cli.launch import check
-            results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
-            passed = all(r.ok for r in results)
-            payload["checks"] = [{"name": r.name, "ok": r.ok, "detail": r.detail, "seconds": round(r.seconds, 1)} for r in results]
-            payload["checked_server"] = tgt.url
-            payload["ok"] = passed
-            if not passed:
-                reached = any(r.ok for r in results)
-                payload["error"] = {"code": 1, "message": ("The server answered, but the app's prompt or tool call did not work: "
-                                                           + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok))
-                                    if reached else
-                                    "The server could not be reached or did not answer the check: "
-                                    + "; ".join(f"{r.name}: {r.detail}" for r in results if not r.ok)}
-                if a.write:
-                    payload["write"] = {"written": []}
-                print(json.dumps(payload))
-                return 1
-        if a.write or getattr(a, "dry_run", False):   # the JSON path writes too (or previews with --dry-run), and reports each file
-            written, code, message = _connect_write(harness, out, a, True)
-            payload["write"] = {"written": written, **({"dry_run": True} if getattr(a, "dry_run", False) else {})}
-            if code:
-                payload["ok"] = False
-                payload["error"] = {"code": code, "message": message}
-                print(json.dumps(payload))
-                return code
-            if message:
-                payload["write"]["note"] = message
-        print(json.dumps(payload))
-        return 0
-    _say(f"{h.title}  ({h.speaks}; {h.status})")
-    if not info.get("running") and not a.url:
-        _say("[!] No running Strata server was found, so this uses the default address. Start one with: strata launch")
-    for f in out["files"]:
-        _say("")
-        _say(f"File: {f['path']}" + ("   (merged with the file if it exists)" if f["merge"] else ""))
-        for line in (f["text"] if shown_key else harness.mask(f["text"], key)).splitlines():
-            _say("  " + line)
-    if out["env"]:
-        _say("")
-        _say("Environment:")
-        for k, v in out["env"].items():
-            _say((f"  {k}={v}" if os.name != "nt" else f"  set {k}={v}") if shown_key or v == key and not key else
-                 (f"  {k}={harness.mask(v, key)}" if os.name != "nt" else f"  set {k}={harness.mask(v, key)}"))
-    if key and not shown_key and (any(key in f["text"] for f in out["files"]) or any(key in str(v) for v in out["env"].values())):
-        _say("")
-        _say("The key is hidden here; add --show-key to print it.")      # #5948: a masked key copied as it is fails with "invalid API key"
-    if out["limits"]:
-        _say("")
-        _say("Good to know:")
-        for n in out["limits"]:
-            _say(f"  - {n}")
-    if h.install:
-        _say("")
-        _say(f"Install the app (if you have not): {h.install}")
-    if h.run:
-        _say(f"Then try: {h.run}")
-    if a.check:
-        from strata_cli.launch import check
-        _say("")
-        _say("Checking: one prompt and one tool call, sent the way this app sends them (this can take a minute).")
-        results = check.run_checks(h.id if not h.built_in else "opencode", tgt.url, key, tgt.model)
-        for r in results:
-            _say(f"{'PASS' if r.ok else 'FAIL'} {r.name}: {r.detail} ({r.seconds:.0f} s)")
-        if not all(r.ok for r in results):
-            return 1
-    if a.write or getattr(a, "dry_run", False):
-        written, code, message = _connect_write(harness, out, a, False)
-        for r in written:
-            if r["action"] not in ("failed", "not_written"):
-                label = r["action"].replace("_", " ").capitalize()
-                _say(f"{label} {r['path']}" + (f" (backup: {r['backup']})" if r["backup"] else ""))
-        if message:
-            if code:
-                print(f"strata: {message}", file=sys.stderr)
-            else:
-                _say(message)
-            return code
-    return 0

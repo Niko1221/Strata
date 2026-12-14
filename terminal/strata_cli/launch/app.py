@@ -709,9 +709,9 @@ def _monitor_note(path: Path) -> None:
 
 
 def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -> int:
-    """Open the monitor (bin/strata monitor) for a running launch. q there asks whether to keep serving or stop. The Connect view
-    (key 7) and an engine update (u) are this module's: the monitor ends with that action, it is done here, and the monitor opens
-    again on the view it left."""
+    """Open the monitor (bin/strata monitor) for a running launch, with its Connect view (key 7) for this launch. q there asks
+    whether to keep serving or stop. An engine update (u) is this module's: the monitor ends with it, it runs here on the plain
+    terminal, and the monitor opens again on the view it left."""
     import json
     import os
     import subprocess
@@ -725,7 +725,8 @@ def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -
               file=sys.stderr)
         return 5
     work = Path(tempfile.mkdtemp(prefix="strata-monitor-"))
-    note, result = work / "note.txt", work / "result.json"
+    note, result, connect = work / "note.txt", work / "result.json", work / "connect.json"
+    connect.write_text(json.dumps({key: info.get(key) for key in ("url", "urls", "model", "context")}), encoding="utf-8")
     _monitor_note(note)
     try:                                                     # the quiet once-a-day check for a newer engine: this monitor only
         from strata_control import engine_update
@@ -737,7 +738,7 @@ def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -
         while True:
             result.unlink(missing_ok=True)
             argv = [str(program), "monitor", "--url", local, "--credential-env", MONITOR_KEY_ENV, "--color", color,
-                    "--launch-result", str(result), "--view", str(view), "--note-file", str(note)]
+                    "--launch-result", str(result), "--connect-info", str(connect), "--view", str(view), "--note-file", str(note)]
             argv += ["--last-run", last_run] if last_run else []
             argv += ["--notice", notice] if notice else []
             code = subprocess.call(argv, env={**os.environ, MONITOR_KEY_ENV: info.get("key") or ""})
@@ -748,27 +749,14 @@ def run_monitor(info: dict, *, keep_default: bool = True, color: str = "auto") -
             except (OSError, ValueError):
                 action = {"action": "keep"}
             last_run, notice = None, None
-            if action.get("action") == "connect":
-                from strata_cli.launch.connect_view import ConnectApp
-                snapshot = None
-                try:
-                    from strata_cli.client import Endpoint
-                    snapshot = Endpoint(local, info.get("key"), 3.0).snapshot()
-                except Exception:                            # noqa: BLE001 - the Connect view works without the server's model facts
-                    pass
-                connect = ConnectApp(info, back=int(action.get("view") or 1), color=color, snapshot=snapshot)
-                connect.run()
-                action = {"action": connect.result[0], "view": connect.result[1] if len(connect.result) > 1 else view}
-            if action.get("action") == "view":
-                view = int(action["view"])
-                continue
             if action.get("action") == "update":
+                view = int(action.get("view") or view)
                 notice = _engine_update(color)
                 _monitor_note(note)
                 continue
             break
     finally:
-        for leftover in (note, result):
+        for leftover in (note, result, connect):
             leftover.unlink(missing_ok=True)
         try:
             work.rmdir()
