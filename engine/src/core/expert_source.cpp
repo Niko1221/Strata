@@ -3923,7 +3923,7 @@ static uint64_t adaptive_file_pin_budget_bytes() {
         if (on == nullptr || std::strcmp(on, "1") != 0) return uint64_t{0};
         const char* mb = std::getenv("STRATA_ADAPT_FILE_PIN_MB");
         const uint64_t n = mb != nullptr && *mb != '\0' ? std::strtoull(mb, nullptr, 10) : 512ull;
-        return std::min<uint64_t>(n, 4096ull) * (1ull << 20);
+        return static_cast<uint64_t>(std::min<uint64_t>(n, 4096ull) * (uint64_t{1} << 20));
     }();
     return bytes;
 }
