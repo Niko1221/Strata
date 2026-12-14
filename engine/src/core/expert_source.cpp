@@ -7931,6 +7931,7 @@ bool Q4sExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || l >= n_layers_ || e < 0 || e >= n_expert_) continue;
         const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+        if (tier_host_ != nullptr && tier_off_[idx] >= 0) continue;   // read from the page-locked tier, never from the file
         strata::platform::advise_willneed(sec4_base_ + body_off_[idx], body_bytes_[idx]);
     }
     return true;
@@ -7939,6 +7940,7 @@ bool Q4sExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int
 void Q4sExpertSource::prefetch(int64_t layer, int64_t expert) {
     if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
     const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) return;   // in the page-locked tier: a read-ahead of its file pages only costs the drive and RAM
     strata::platform::advise_willneed(sec4_base_ + body_off_[idx], body_bytes_[idx]);
 }
 
@@ -7948,6 +7950,7 @@ void Q4sExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
         const int64_t e = experts[i];
         if (e < 0 || e >= n_expert_) continue;
         const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+        if (tier_host_ != nullptr && tier_off_[idx] >= 0) continue;
         strata::platform::advise_willneed(sec4_base_ + body_off_[idx], body_bytes_[idx]);
     }
 }
