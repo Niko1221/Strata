@@ -538,7 +538,7 @@ struct Smem2 {
 struct Smem2T {
     int8_t kv[1][4][2][CH2][64];
     float sc[1][4][2][CH2];
-    float p[16][CH2 + 1];
+    float2 p2[16][CH2 / 2 + 4];   // the chunk's probabilities as (even, odd) cell pairs: p.v's 64-bit loads, rows 4 pairs apart, are conflict-free
     float qmax[4];
     float alpha[16];
     float lsum[16];
@@ -580,7 +580,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
 #else
     Smem2T& S = *reinterpret_cast<Smem2T*>(smem_raw);
     // the partial of (row r, cell c) of warp w: cell group c / 8's 512 bytes of w's K slice, [row][cell % 8]
-#define PA2_PART(w, r, c) reinterpret_cast<const float*>(&S.kv[0][w][0][0][0])[((c) >> 3) * 128 + (r) * 8 + ((c) & 7)]
+// (row r's 8 cells rotated by the group, so the softmax's reads of four groups at once hit 32 different banks)
+#define PA2_PART(w, r, c) reinterpret_cast<const float*>(&S.kv[0][w][0][0][0])[((c) >> 3) * 128 + (r) * 8 + ((((c) & 7) + ((c) >> 3)) & 7)]
 #endif
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
@@ -715,10 +716,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
 #else
             __syncwarp();   // every lane has read the group's cells: their 512 bytes take its partials
             float* pp = reinterpret_cast<float*>(&S.kv[0][warp][0][0][0]) + nt * 128;
-            pp[gid * 8 + 2 * tig] = tg[0] * s0;
-            pp[gid * 8 + 2 * tig + 1] = tg[1] * s1;
-            pp[(gid + 8) * 8 + 2 * tig] = tg[2] * s0;
-            pp[(gid + 8) * 8 + 2 * tig + 1] = tg[3] * s1;
+            const int o0 = (2 * tig + nt) & 7, o1 = (2 * tig + 1 + nt) & 7;   // PA2_PART's rotation
+            pp[gid * 8 + o0] = tg[0] * s0;
+            pp[gid * 8 + o1] = tg[1] * s1;
+            pp[(gid + 8) * 8 + o0] = tg[2] * s0;
+            pp[(gid + 8) * 8 + o1] = tg[3] * s1;
 #endif
         }
         __syncthreads();
@@ -738,12 +740,22 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
             const float m_old = S.mrow[r];
             const float m_new = fmaxf(m_old, mx);
             float sum = 0.0f;
+#if STRATA_PA_SM80
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
                 S.p[r][sub * 4 + j] = e;
                 sum += e;
             }
+#else
+            float e4[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                e4[j] = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                sum += e4[j];
+            }
+            *reinterpret_cast<float4*>(&S.p2[r][sub * 2]) = make_float4(e4[0], e4[1], e4[2], e4[3]);
+#endif
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
             __syncwarp();
@@ -769,10 +781,19 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                 const int cA = ks * 16 + 2 * tig, cB = cA + 8;
                 const float w0 = S.sc[st][warp][1][cA] * vup, w1 = S.sc[st][warp][1][cA + 1] * vup,
                             w2 = S.sc[st][warp][1][cB] * vup, w3 = S.sc[st][warp][1][cB + 1] * vup;
+#if STRATA_PA_SM80
                 const float p00 = S.p[gid][cA] * w0, p01 = S.p[gid][cA + 1] * w1;
                 const float p10 = S.p[gid + 8][cA] * w0, p11 = S.p[gid + 8][cA + 1] * w1;
                 const float p02 = S.p[gid][cB] * w2, p03 = S.p[gid][cB + 1] * w3;
                 const float p12 = S.p[gid + 8][cB] * w2, p13 = S.p[gid + 8][cB + 1] * w3;
+#else
+                const float2 qA0 = S.p2[gid][cA >> 1], qA1 = S.p2[gid + 8][cA >> 1];
+                const float2 qB0 = S.p2[gid][cB >> 1], qB1 = S.p2[gid + 8][cB >> 1];
+                const float p00 = qA0.x * w0, p01 = qA0.y * w1;
+                const float p10 = qA1.x * w0, p11 = qA1.y * w1;
+                const float p02 = qB0.x * w2, p03 = qB0.y * w3;
+                const float p12 = qB1.x * w2, p13 = qB1.y * w3;
+#endif
                 uint32_t ah[4], al[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);

@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
     const Case cases[] = {
         {1111, 9, 0, false},      {1111, 64, 1, false},     {8192, 65, 0, false},     {8195, 200, 2, false},
         {32768, 256, 0, false},   {32771, 1000, 1, false},  {131072, 64, 2, false},   {131075, 333, 0, false},
-        {262144, 129, 1, false},  {40000, 2048, 0, true},   {140000, 1024, 0, true},  {200000, 1024, 0, true},
+        {262144, 129, 1, false},  {16384, 256, 0, true},   {65536, 256, 0, true},    {40000, 2048, 0, true},   {140000, 1024, 0, true},  {200000, 1024, 0, true},
     };
     for (const auto c : cases) if (!check(c)) return 1;
     std::puts("PASS: block scores of the thread kernel bitwise identical to block_scores_kernel");
