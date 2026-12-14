@@ -71508,6 +71508,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SERVE_OWN_BUFFERS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13877,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1290"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Serve, one GPU: keep the prompt buffers as the card's own instead of borrowing cache slots when they fit with 1 GiB to spare; off unless set. [docs/DETAILS.md:1290]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SERVE_STOP_BOUND",
    "backends": [
     "cuda-hip"
