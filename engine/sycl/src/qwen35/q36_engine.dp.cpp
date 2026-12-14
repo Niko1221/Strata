@@ -367,8 +367,11 @@ struct RowSel {
     const int32_t* cell = nullptr;   // device [T]
     const int32_t* slot = nullptr;   // device [T]
     const int32_t* delta = nullptr;  // device [T]
-    sycl::half* const* kc = nullptr; // device [n_sessions]: this layer's K / V base of each session
-    sycl::half* const* vc = nullptr;
+    int8_t* const* kq = nullptr;        // device [n_sessions]: this layer's S8 K / V base of each session
+    int8_t* const* vq = nullptr;
+    sycl::half* const* ksc = nullptr;   // 4 scales per 256-dim row (64 dims each)
+    sycl::half* const* vsc = nullptr;
+    int64_t store_base = -1;            // prep: store row t at store_base + t (a scratch); -1: at its cell
 };
 
 /// The attention layer's per-token preparation for T rows at positions *pos0 + t: q (from the [q | gate] pairs) and k
@@ -387,10 +390,7 @@ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float*
     const int head = item_ct1.get_group(2), t = item_ct1.get_group(1);
     const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
     const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
-    if (rs.kc) {
-        kc = rs.kc[rs.slot[t]];
-        vc = rs.vc[rs.slot[t]];
-    }
+    const int64_t srow = rs.store_base >= 0 ? rs.store_base + t : (int64_t) pos;
     const bool isq = head < H;
     const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
     const int i = item_ct1.get_local_id(2);
@@ -429,18 +429,57 @@ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float*
         gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
     } else {
         const int kh = head - H;
-        kc[((size_t) kh * ctx + pos) * HD + i] =
+        kc[((size_t) kh * ctx + srow) * HD + i] =
             sycl::vec<float, 1>(v).convert<sycl::half, sycl::rounding_mode::automatic>()[0];
-        vc[((size_t) kh * ctx + pos) * HD + i] =
+        vc[((size_t) kh * ctx + srow) * HD + i] =
             sycl::vec<float, 1>(vx[((size_t) t * HKV + kh) * HD + i])
                 .convert<sycl::half, sycl::rounding_mode::automatic>()[0];
+    }
+}
+
+/// The S8 cache write: the T x HKV rows of the half scratch (`ksh` / `vsh`, row t * HKV + kh) into the sessions'
+/// int8 K / V at cells *pos0 + t (or rs.cell[t]) with 4 half scales per 256-dim row (64 dims each).  `same_src`: the
+/// source is a cache-shaped half array at the same cells (the parity hooks' input).  grid (1, T, HKV), block 256.
+void k_kv_q8(const sycl::half* ksh, const sycl::half* vsh, const int32_t* pos0, int HKV, int ctx, int HD, RowSel rs,
+             int8_t* kq, sycl::half* ksc, int8_t* vq, sycl::half* vsc, float* sh, bool same_src) {
+    auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int t = it.get_group(1), kh = it.get_group(2), j = it.get_local_id(2);
+    const int cell = rs.cell ? rs.cell[t] : *pos0 + t;
+    if (rs.kq) {
+        kq = rs.kq[rs.slot[t]];
+        vq = rs.vq[rs.slot[t]];
+        ksc = rs.ksc[rs.slot[t]];
+        vsc = rs.vsc[rs.slot[t]];
+    }
+    const int ng = HD / 64;
+    const size_t s = same_src ? ((size_t) kh * ctx + cell) * HD : ((size_t) t * HKV + kh) * HD;
+    const size_t d = ((size_t) kh * ctx + cell) * HD;
+    const size_t si = ((size_t) kh * ctx + cell) * ng;
+    for (int pass = 0; pass < 2; ++pass) {
+        const sycl::half* src = pass ? vsh : ksh;
+        int8_t* dst = pass ? vq : kq;
+        sycl::half* sc = pass ? vsc : ksc;
+        const float x = (float) src[s + j];
+        sh[j] = sycl::fabs(x);
+        it.barrier(sycl::access::fence_space::local_space);
+        if (j < ng) {
+            float m = 0.f;
+            for (int q = 0; q < 64; ++q) m = sycl::fmax(m, sh[j * 64 + q]);
+            sh[j] = m > 0.f ? m / 127.f : 1.f;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        const float sca = sh[j / 64];
+        dst[d + j] = (int8_t) sycl::max(-127.f, sycl::min(127.f, sycl::round(x / sca)));
+        if (j < ng) sc[si + j] = sycl::half(sh[j]);
+        it.barrier(sycl::access::fence_space::local_space);
     }
 }
 
 /// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
 /// cells [0, *pos0 + t].  Writes the chunk's partial accumulator, max and sum; chunks past the query's cells write
 /// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256, HD == 256.
-void k_attn_part(const float* q, const sycl::half* kc, const sycl::half* vc, const int32_t* pos0, int t0, int H,
+void k_attn_part(const float* q, const int8_t* kq, const sycl::half* ksc, const int8_t* vq, const sycl::half* vsc,
+                            const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs,
                             float *qs, float *sc, float *sh) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -449,9 +488,11 @@ void k_attn_part(const float* q, const sycl::half* kc, const sycl::half* vc, con
     const int c = item_ct1.get_group(2), row = item_ct1.get_group(1);
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
-    if (rs.kc) {
-        kc = rs.kc[rs.slot[t]];
-        vc = rs.vc[rs.slot[t]];
+    if (rs.kq) {
+        kq = rs.kq[rs.slot[t]];
+        vq = rs.vq[rs.slot[t]];
+        ksc = rs.ksc[rs.slot[t]];
+        vsc = rs.vsc[rs.slot[t]];
     }
     const int p0 = c * kChunkCells;
     if (p0 >= npos) return;
@@ -466,9 +507,11 @@ void k_attn_part(const float* q, const sycl::half* kc, const sycl::half* vc, con
     const int p = p0 + j;
     float s = -INFINITY;
     if (p < npos) {
-        const sycl::half* kp = kc + ((size_t) kvh * ctx + p) * HD;
+        const size_t krow = (size_t) kvh * ctx + p;
+        const int8_t* kp = kq + krow * HD;
+        const sycl::half* sp = ksc + krow * (HD / 64);
         float a = 0.f;
-        for (int i = 0; i < HD; ++i) a += qs[i] * (float) kp[i];
+        for (int i = 0; i < HD; ++i) a += qs[i] * ((float) kp[i] * (float) sp[i / 64]);
         s = a * scale;
     }
     const float m = block_max(s, sh);
@@ -477,8 +520,10 @@ void k_attn_part(const float* q, const sycl::half* kc, const sycl::half* vc, con
     const float l = block_sum(e, sh);
     const int n = sycl::min(kChunkCells, npos - p0);
     float acc = 0.f;
-    const sycl::half* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
-    for (int k = 0; k < n; ++k) acc += sc[k] * (float) vp[(size_t) k * HD];
+    const int8_t* vp = vq + ((size_t) kvh * ctx + p0) * HD + j;
+    const sycl::half* vsp = vsc + ((size_t) kvh * ctx + p0) * (HD / 64) + j / 64;
+    for (int k = 0; k < n; ++k)
+        acc += sc[k] * ((float) vp[(size_t) k * HD] * (float) vsp[(size_t) k * (HD / 64)]);
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
     if (j == 0) {
@@ -489,7 +534,8 @@ void k_attn_part(const float* q, const sycl::half* kc, const sycl::half* vc, con
 /// GQA decode attention (T=1, H=32, HKV=2, HD=256): one block per (KV head, 8 query heads, 256-cell chunk).
 /// Every query head of a KV head (H / HKV = 16 warps) shares one K/V read; the old split-K wrote one partial per
 /// query head and read the same K/V sixteen times.  grid (1, HKV, n_chunk), block 512.
-void k_attn_part_gqa(const float* q, const sycl::half* kc, const sycl::half* vc, const int32_t* pos0,
+void k_attn_part_gqa(const float* q, const int8_t* kq, const sycl::half* ksc, const int8_t* vq,
+                     const sycl::half* vsc, const int32_t* pos0,
                      int H, int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl,
                      RowSel rs, float* ks, float* vs) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -511,8 +557,9 @@ void k_attn_part_gqa(const float* q, const sycl::half* kc, const sycl::half* vc,
             const int k = i / HD, d = i % HD;
             const int p = p0 + t0 + k;
             const bool ok = k < tn;
-            ks[i] = ok ? (float) kc[((size_t) kvh * ctx + p) * HD + d] : 0.f;
-            vs[i] = ok ? (float) vc[((size_t) kvh * ctx + p) * HD + d] : 0.f;
+            const size_t krow = (size_t) kvh * ctx + p;
+            ks[i] = ok ? (float) kq[krow * HD + d] * (float) ksc[krow * (HD / 64) + d / 64] : 0.f;
+            vs[i] = ok ? (float) vq[krow * HD + d] * (float) vsc[krow * (HD / 64) + d / 64] : 0.f;
         }
         item_ct1.barrier();
         for (int k = 0; k < tn; ++k) {
@@ -641,7 +688,7 @@ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss, int n) {
 }
 /// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (cache rows ctx apart) into compact
 /// [kvh][P][HD] halves.  grid1(HKV * P * HD).
-void k_kv_f16(const sycl::half *kc, const sycl::half *vc, sycl::half *k16,
+void k_kv_f16(const int8_t *kq, const sycl::half *ksc, const int8_t *vq, const sycl::half *vsc, sycl::half *k16,
               sycl::half *v16, int ctx, int P, int HD, int HKV) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i =
@@ -651,8 +698,8 @@ void k_kv_f16(const sycl::half *kc, const sycl::half *vc, sycl::half *k16,
     const int64_t per = (int64_t) P * HD;
     const int64_t kvh = i / per, rest = i % per;
     const size_t src = (size_t) kvh * ctx * HD + rest;
-    k16[i] = kc[src];
-    v16[i] = vc[src];
+    k16[i] = sycl::half((float) kq[src] * (float) ksc[src >> 6]);
+    v16[i] = sycl::half((float) vq[src] * (float) vsc[src >> 6]);
 }
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
@@ -1645,7 +1692,8 @@ struct Engine {
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S;   // per layer, the recurrent state
-    std::vector<sycl::half*> kc, vc; // per layer: K / V caches (FP16); the MTP block's at index n_layers
+    std::vector<int8_t*> kq8, vq8;    // per layer: S8 K / V caches; the MTP block's at index n_layers
+    std::vector<sycl::half*> ksc8, vsc8; // ... and their scales (4 halfs per 256-dim row)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1697,7 +1745,8 @@ struct Engine {
     // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
     struct Sess {
         std::vector<float*> conv, S;
-        std::vector<sycl::half*> kc, vc;
+        std::vector<int8_t*> kq8, vq8;
+        std::vector<sycl::half*> ksc8, vsc8;
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -1711,7 +1760,9 @@ struct Engine {
     uint64_t use_clock = 0;
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr;
-    sycl::half **d_kc_tab = nullptr, **d_vc_tab = nullptr;
+    int8_t **d_kq_tab = nullptr, **d_vq_tab = nullptr;
+    sycl::half **d_ksc_tab = nullptr, **d_vsc_tab = nullptr;
+    sycl::half *kscrat = nullptr, *vscrat = nullptr;   // the prep -> S8 write pass' T-row scratch
     int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
     // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
     int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
@@ -1844,20 +1895,26 @@ struct Engine {
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
-                ss.kc.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * g.head_dim));
-                ss.vc.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * g.head_dim));
+                ss.kq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * g.head_dim));
+                ss.vq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * g.head_dim));
+                ss.ksc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 64)));
+                ss.vsc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 64)));
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
-                ss.kc.push_back(nullptr);
-                ss.vc.push_back(nullptr);
+                ss.kq8.push_back(nullptr);
+                ss.vq8.push_back(nullptr);
+                ss.ksc8.push_back(nullptr);
+                ss.vsc8.push_back(nullptr);
             }
         }
         if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
-            ss.kc.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * g.head_dim));
-            ss.vc.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * g.head_dim));
+            ss.kq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * g.head_dim));
+            ss.vq8.push_back(dalloc_t<int8_t>((size_t) g.n_head_kv * ctx * g.head_dim));
+            ss.ksc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 64)));
+            ss.vsc8.push_back(dalloc_t<sycl::half>((size_t) g.n_head_kv * ctx * (g.head_dim / 64)));
         }
         ss.hlast = dalloc((size_t) g.n_embd);
     }
@@ -1871,7 +1928,7 @@ struct Engine {
     }
     void load_cur() {
         Sess& ss = sess[(size_t) cur];
-        conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
+        conv = ss.conv; S = ss.S; kq8 = ss.kq8; vq8 = ss.vq8; ksc8 = ss.ksc8; vsc8 = ss.vsc8;
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -2032,13 +2089,16 @@ struct Engine {
             pos0_m = dalloc_t<int32_t>(1);
             pick_m = dalloc_t<int32_t>(1);
         }
+        kscrat = dalloc_t<sycl::half>((size_t) g.n_head_kv * T * g.head_dim);
+        vscrat = dalloc_t<sycl::half>((size_t) g.n_head_kv * T * g.head_dim);
         sess.resize((size_t) n_sess);
         gsets.resize((size_t) n_sess);
         {   // the sessions' caches: said before they fail (a slot's K / V at the context, fp32, for the attention layers and
             // the MTP block, and its recurrent state)
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t per = (size_t) (g.n_head_kv * g.head_dim * 2 * 4) * (size_t) ctx * n_attn +
+            const size_t kv_row = (size_t) g.n_head_kv * g.head_dim + (size_t) g.n_head_kv * (g.head_dim / 64) * 2;
+            const size_t per = kv_row * (size_t) ctx * n_attn +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
             /*
@@ -2063,22 +2123,29 @@ struct Engine {
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
             std::vector<float*> hc(ns * (size_t) n_sess), hs(hc);
-            std::vector<sycl::half*> hk(ns * (size_t) n_sess), hv(hk);
+            std::vector<int8_t*> hk(ns * (size_t) n_sess), hv(hk);
+            std::vector<sycl::half*> hks(ns * (size_t) n_sess), hvs(hks);
             for (size_t li = 0; li < ns; ++li)
                 for (int s_ = 0; s_ < n_sess; ++s_) {
                     hc[li * n_sess + s_] = sess[(size_t) s_].conv[li];
                     hs[li * n_sess + s_] = sess[(size_t) s_].S[li];
-                    hk[li * n_sess + s_] = sess[(size_t) s_].kc[li];
-                    hv[li * n_sess + s_] = sess[(size_t) s_].vc[li];
+                    hk[li * n_sess + s_] = sess[(size_t) s_].kq8[li];
+                    hv[li * n_sess + s_] = sess[(size_t) s_].vq8[li];
+                    hks[li * n_sess + s_] = sess[(size_t) s_].ksc8[li];
+                    hvs[li * n_sess + s_] = sess[(size_t) s_].vsc8[li];
                 }
             CK(DPCT_CHECK_ERROR(d_conv_tab = checked_device_alloc<float *>(hc.size(), q_ct1)));
             CK(DPCT_CHECK_ERROR(q_ct1.memcpy((void *) d_conv_tab, hc.data(), hc.size() * sizeof(float *)).wait_and_throw()));
             CK(DPCT_CHECK_ERROR(d_S_tab = checked_device_alloc<float *>(hs.size(), q_ct1)));
             CK(DPCT_CHECK_ERROR(q_ct1.memcpy((void *) d_S_tab, hs.data(), hs.size() * sizeof(float *)).wait_and_throw()));
-            CK(DPCT_CHECK_ERROR(d_kc_tab = checked_device_alloc<sycl::half *>(hk.size(), q_ct1)));
-            CK(DPCT_CHECK_ERROR(q_ct1.memcpy((void *) d_kc_tab, hk.data(), hk.size() * sizeof(sycl::half *)).wait_and_throw()));
-            CK(DPCT_CHECK_ERROR(d_vc_tab = checked_device_alloc<sycl::half *>(hv.size(), q_ct1)));
-            CK(DPCT_CHECK_ERROR(q_ct1.memcpy((void *) d_vc_tab, hv.data(), hv.size() * sizeof(sycl::half *)).wait_and_throw()));
+            CK(DPCT_CHECK_ERROR(d_kq_tab = checked_device_alloc<int8_t *>(hk.size(), q_ct1)));
+            CK(DPCT_CHECK_ERROR(q_ct1.memcpy((void *) d_kq_tab, hk.data(), hk.size() * sizeof(int8_t *)).wait_and_throw()));
+            CK(DPCT_CHECK_ERROR(d_vq_tab = checked_device_alloc<int8_t *>(hv.size(), q_ct1)));
+            CK(DPCT_CHECK_ERROR(q_ct1.memcpy((void *) d_vq_tab, hv.data(), hv.size() * sizeof(int8_t *)).wait_and_throw()));
+            CK(DPCT_CHECK_ERROR(d_ksc_tab = checked_device_alloc<sycl::half *>(hks.size(), q_ct1)));
+            CK(DPCT_CHECK_ERROR(q_ct1.memcpy((void *) d_ksc_tab, hks.data(), hks.size() * sizeof(sycl::half *)).wait_and_throw()));
+            CK(DPCT_CHECK_ERROR(d_vsc_tab = checked_device_alloc<sycl::half *>(hvs.size(), q_ct1)));
+            CK(DPCT_CHECK_ERROR(q_ct1.memcpy((void *) d_vsc_tab, hvs.data(), hvs.size() * sizeof(sycl::half *)).wait_and_throw()));
             d_rcell = dalloc_t<int32_t>(kVerify);
             d_rslot = dalloc_t<int32_t>(kVerify);
             d_rdelta = dalloc_t<int32_t>(kVerify);
@@ -3491,8 +3558,10 @@ work-group size if needed.
                 rs.cell = d_rcell;
                 rs.slot = d_rslot;
                 rs.delta = d_rdelta;
-                rs.kc = d_kc_tab + li * n_sess;
-                rs.vc = d_vc_tab + li * n_sess;
+                rs.kq = d_kq_tab + li * n_sess;
+                rs.vq = d_vq_tab + li * n_sess;
+                rs.ksc = d_ksc_tab + li * n_sess;
+                rs.vsc = d_vsc_tab + li * n_sess;
             }
             ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
                 /*
@@ -3510,10 +3579,16 @@ work-group size if needed.
                 const float *vx_ct2 = vx;
                 auto q_ct5 = q;
                 auto gate_ct6 = gate;
-                auto rows_mode_nullptr_kc_li_ct7 = rows_mode ? nullptr : kc[li];
-                auto rows_mode_nullptr_vc_li_ct8 = rows_mode ? nullptr : vc[li];
+                auto ksh_ct7 = kscrat;
+                auto vsh_ct8 = vscrat;
+                RowSel ps = rs;   // the scratch carries every row; k_kv_q8 moves it to the sessions' cells
+                ps.kq = nullptr;
+                ps.vq = nullptr;
+                ps.ksc = nullptr;
+                ps.vsc = nullptr;
+                ps.store_base = 0;
                 auto m_n_rot_ct12 = m->n_rot;
-                auto ctx_ct14 = ctx;
+                auto ctx_ct14 = T;
                 auto m_rope_base_ct15 = m->rope_base;
                 auto m_eps_ct16 = m->eps;
                 const int32_t *d_delta_ct17 = d_delta;
@@ -3526,10 +3601,9 @@ work-group size if needed.
                     [=](sycl::nd_item<3> item_ct1) {
                         k_attn_prep(
                             qg_ct0, kx_ct1, vx_ct2, L.q_norm, L.k_norm, q_ct5,
-                            gate_ct6, rows_mode_nullptr_kc_li_ct7,
-                            rows_mode_nullptr_vc_li_ct8, H, HKV, HD,
+                            gate_ct6, ksh_ct7, vsh_ct8, H, HKV, HD,
                             m_n_rot_ct12, dpos, ctx_ct14, m_rope_base_ct15,
-                            m_eps_ct16, d_delta_ct17, mtab_now_ct18, rs,
+                            m_eps_ct16, d_delta_ct17, mtab_now_ct18, ps,
                             sh_acc_ct1
                                 .get_multi_ptr<sycl::access::decorated::no>()
                                 .get(),
@@ -3538,6 +3612,27 @@ work-group size if needed.
                                 .get());
                     });
             });
+            {   // the half scratch -> the sessions' S8 cache (cells *pos0 + t, or a batch's own cells)
+                ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
+                    sycl::local_accessor<float, 1> sh_q8(sycl::range<1>(256), cgh);
+                    auto ksh_ct0 = kscrat;
+                    auto vsh_ct1 = vscrat;
+                    auto kq_ct2 = kq8[li];
+                    auto vq_ct3 = vq8[li];
+                    auto ks_ct4 = ksc8[li];
+                    auto vs_ct5 = vsc8[li];
+                    auto hkv_ct6 = HKV;
+                    auto ctx_ct7 = ctx;
+                    cgh.parallel_for(
+                        sycl::nd_range<3>(sycl::range<3>(1, T, HKV) * sycl::range<3>(1, 1, kThreads),
+                                          sycl::range<3>(1, 1, kThreads)),
+                        [=](sycl::nd_item<3> item_ct1) {
+                            k_kv_q8(ksh_ct0, vsh_ct1, dpos, hkv_ct6, ctx_ct7, HD, rs, kq_ct2, ks_ct4, vq_ct3,
+                                    vs_ct5,
+                                    sh_q8.get_multi_ptr<sycl::access::decorated::no>().get(), false);
+                        });
+                });
+            }
             // Prompt chunks keep the FP16 GEMM path; a decode token takes the GQA kernel below (it reads K / V once per
             // KV head and scales linearly: 30.6 / 26.8 / 22.5 tok/s at 16K / 32K / 64K against 21.5 / 16.6 / 7.4 for
             // the GEMM path).  STRATA_Q36_ATTN_GEMM=1 still forces the GEMM path for an experiment.
@@ -3558,8 +3653,10 @@ work-group size if needed.
                         {sycl::aspect::fp16});
 
                     ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
-                        const sycl::half *kc_li_ct0 = kc[li];
-                        const sycl::half *vc_li_ct1 = vc[li];
+                        const int8_t *kq_li_ct0 = kq8[li];
+                        const sycl::half *ks_li_ct1 = ksc8[li];
+                        const int8_t *vq_li_ct4 = vq8[li];
+                        const sycl::half *vs_li_ct5 = vsc8[li];
                         auto k16_ct2 = k16;
                         auto v16_ct3 = v16;
                         auto ctx_ct4 = ctx;
@@ -3571,7 +3668,7 @@ work-group size if needed.
                                     sycl::range<3>(1, 1, kThreads),
                                 sycl::range<3>(1, 1, kThreads)),
                             [=](sycl::nd_item<3> item_ct1) {
-                                k_kv_f16(kc_li_ct0, vc_li_ct1, k16_ct2, v16_ct3,
+                                k_kv_f16(kq_li_ct0, ks_li_ct1, vq_li_ct4, vs_li_ct5, k16_ct2, v16_ct3,
                                          ctx_ct4, P, HD, HKV);
                             });
                     });
@@ -3690,8 +3787,10 @@ work-group size if needed.
                             sycl::local_accessor<float, 1> ks_ct1(sycl::range<1>(8 * 256), cgh);
                             sycl::local_accessor<float, 1> vs_ct1(sycl::range<1>(8 * 256), cgh);
                             const float *q_ct0 = q;
-                            const sycl::half *kc_ct1_ = kc[li];
-                            const sycl::half *vc_ct2_ = vc[li];
+                            const int8_t *kq_ct1_ = kq8[li];
+                            const sycl::half *ks_ct3_ = ksc8[li];
+                            const int8_t *vq_ct4_ = vq8[li];
+                            const sycl::half *vs_ct5_ = vsc8[li];
                             auto ctx_ct7 = ctx;
                             auto sqrtf_float_HD_ct8 = 1.0f / sqrtf((float)HD);
                             auto n_chunk_ct9 = n_chunk;
@@ -3705,7 +3804,7 @@ work-group size if needed.
                                 [=](sycl::nd_item<3> item_ct1)
                                     [[sycl::reqd_sub_group_size(32)]] {
                                         k_attn_part_gqa(
-                                            q_ct0, kc_ct1_, vc_ct2_, dpos, H, HKV,
+                                            q_ct0, kq_ct1_, ks_ct3_, vq_ct4_, vs_ct5_, dpos, H, HKV,
                                             ctx_ct7, sqrtf_float_HD_ct8, n_chunk_ct9,
                                             pacc_ct10, pm_ct11, pl_ct12, rs,
                                             ks_ct1.get_multi_ptr<sycl::access::decorated::no>().get(),
@@ -3737,10 +3836,10 @@ work-group size if needed.
                             sycl::range<1>(256 /*kThreads*/), cgh);
 
                         const float *q_ct0 = q;
-                        const sycl::half *rows_mode_nullptr_kc_li_ct1 =
-                            rows_mode ? nullptr : kc[li];
-                        const sycl::half *rows_mode_nullptr_vc_li_ct2 =
-                            rows_mode ? nullptr : vc[li];
+                        const int8_t *rows_mode_nullptr_kq_li_ct1 = rows_mode ? nullptr : kq8[li];
+                        const sycl::half *rows_mode_nullptr_ks_li_ct2 = rows_mode ? nullptr : ksc8[li];
+                        const int8_t *rows_mode_nullptr_vq_li_ct3 = rows_mode ? nullptr : vq8[li];
+                        const sycl::half *rows_mode_nullptr_vs_li_ct4 = rows_mode ? nullptr : vsc8[li];
                         auto ctx_ct7 = ctx;
                         auto sqrtf_float_HD_ct8 = 1.0f / sqrtf((float)HD);
                         auto n_chunk_ct9 = n_chunk;
@@ -3755,8 +3854,9 @@ work-group size if needed.
                                 sycl::range<3>(1, 1, kChunkCells)),
                             [=](sycl::nd_item<3> item_ct1) {
                                 k_attn_part(
-                                    q_ct0, rows_mode_nullptr_kc_li_ct1,
-                                    rows_mode_nullptr_vc_li_ct2, dpos, t0, H,
+                                    q_ct0, rows_mode_nullptr_kq_li_ct1,
+                                    rows_mode_nullptr_ks_li_ct2, rows_mode_nullptr_vq_li_ct3,
+                                    rows_mode_nullptr_vs_li_ct4, dpos, t0, H,
                                     HKV, ctx_ct7, sqrtf_float_HD_ct8,
                                     n_chunk_ct9, pacc_ct10, pm_ct11, pl_ct12,
                                     rs,
@@ -5788,7 +5888,8 @@ work-group size if needed.
         const Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t row = (size_t) ctx * g.head_dim * 2;
+        const size_t row = (size_t) ctx * g.head_dim;
+        const size_t srow = (size_t) ctx * (g.head_dim / 64) * 2;
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 /*
@@ -5810,7 +5911,7 @@ work-group size if needed.
                                (size_t)g.ssm_v_heads * g.ssm_state_size *
                                    g.ssm_state_size * 4)));
             }
-            if (a.kc[l] && a.pos > 0) {
+            if (a.kq8[l] && a.pos > 0) {
                 /*
                 DPCT1124:128: cudaMemcpy2DAsync is migrated to asynchronous
                 memcpy API. While the origin API might be synchronous, it
@@ -5819,7 +5920,10 @@ work-group size if needed.
                 behavior.
                 */
                 CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
-                    b.kc[l], row, a.kc[l], row, (size_t)a.pos * g.head_dim * 2,
+                    b.kq8[l], row, a.kq8[l], row, (size_t)a.pos * g.head_dim,
+                    (size_t)g.n_head_kv, dpct::device_to_device, *(st))));
+                CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
+                    b.ksc8[l], srow, a.ksc8[l], srow, (size_t)a.pos * (g.head_dim / 64) * 2,
                     (size_t)g.n_head_kv, dpct::device_to_device, *(st))));
                 /*
                 DPCT1124:129: cudaMemcpy2DAsync is migrated to asynchronous
@@ -5829,7 +5933,10 @@ work-group size if needed.
                 behavior.
                 */
                 CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
-                    b.vc[l], row, a.vc[l], row, (size_t)a.pos * g.head_dim * 2,
+                    b.vq8[l], row, a.vq8[l], row, (size_t)a.pos * g.head_dim,
+                    (size_t)g.n_head_kv, dpct::device_to_device, *(st))));
+                CK(DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
+                    b.vsc8[l], srow, a.vsc8[l], srow, (size_t)a.pos * (g.head_dim / 64) * 2,
                     (size_t)g.n_head_kv, dpct::device_to_device, *(st))));
             }
         }

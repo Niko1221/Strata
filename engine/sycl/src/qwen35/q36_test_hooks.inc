@@ -59,14 +59,42 @@ void attention_prepare(sycl::queue* q, const float* qg, const float* kx,
                        int T, int H, int HKV, const int32_t* pos,
                        int ctx, float base, float eps,
                        const int32_t* delta, const int32_t* mtab) {
+    static sycl::half *shk = nullptr, *shv = nullptr;   // the prep scratch (T rows)
+    static int8_t *ck = nullptr, *cv = nullptr;         // the S8 cache the kernels read
+    static sycl::half *cks = nullptr, *cvs = nullptr;
+    if (!shk) {
+        shk = sycl::malloc_shared<sycl::half>((size_t) HKV * ctx * 256, *q);
+        shv = sycl::malloc_shared<sycl::half>((size_t) HKV * ctx * 256, *q);
+        ck = sycl::malloc_shared<int8_t>((size_t) HKV * ctx * 256, *q);
+        cv = sycl::malloc_shared<int8_t>((size_t) HKV * ctx * 256, *q);
+        cks = sycl::malloc_shared<sycl::half>((size_t) HKV * ctx * 4, *q);
+        cvs = sycl::malloc_shared<sycl::half>((size_t) HKV * ctx * 4, *q);
+    }
+    sycl::half* const lshk = shk; sycl::half* const lshv = shv;
+    int8_t* const lck = ck; int8_t* const lcv = cv;
+    sycl::half* const lcks = cks; sycl::half* const lcvs = cvs;
     q->submit([&](sycl::handler& h) {
         sycl::local_accessor<float,1> sum(sycl::range<1>(256),h),buf(sycl::range<1>(256),h);
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>(1,T,(H+HKV)*256),sycl::range<3>(1,1,256)),
             [=](sycl::nd_item<3>) {
-                k_attn_prep(qg,kx,vx,qw,kw,query,gate,kc,vc,H,HKV,256,64,pos,ctx,base,eps,delta,mtab,RowSel{},
+                RowSel ps; ps.store_base = 0;
+                k_attn_prep(qg,kx,vx,qw,kw,query,gate,lshk,lshv,H,HKV,256,64,pos,T,base,eps,delta,mtab,ps,
                     sum.get_multi_ptr<sycl::access::decorated::no>().get(),
                     buf.get_multi_ptr<sycl::access::decorated::no>().get());
             });
+    });
+    q->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float,1> sh(sycl::range<1>(256),h);
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>(1,T,HKV),sycl::range<3>(1,1,256)),
+            [=](sycl::nd_item<3>) {
+                k_kv_q8(lshk,lshv,pos,HKV,ctx,256,RowSel{},lck,lcks,lcv,lcvs,
+                    sh.get_multi_ptr<sycl::access::decorated::no>().get(),false);
+            });
+    });
+    const int64_t n = (int64_t) HKV * ctx * 256;
+    q->submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>(1,1,(n+255)/256*256),sycl::range<3>(1,1,256)),
+            [=](sycl::nd_item<3>) { k_kv_f16(lck,lcks,lcv,lcvs,kc,vc,ctx,ctx,256,HKV); });
     });
 }
 void attention_split(sycl::queue* q, const float* query, const sycl::half* keys,
@@ -74,11 +102,33 @@ void attention_split(sycl::queue* q, const float* query, const sycl::half* keys,
                      int T, int H, int HKV, int ctx, float* part,
                      float* pm, float* pl, float* out) {
     const int chunks=(ctx+kChunkCells-1)/kChunkCells;
+    static int8_t *ck = nullptr, *cv = nullptr;
+    static sycl::half *cks = nullptr, *cvs = nullptr;
+    static int32_t *z = nullptr;
+    if (!ck) {
+        ck = sycl::malloc_shared<int8_t>((size_t) HKV * ctx * 256, *q);
+        cv = sycl::malloc_shared<int8_t>((size_t) HKV * ctx * 256, *q);
+        cks = sycl::malloc_shared<sycl::half>((size_t) HKV * ctx * 4, *q);
+        cvs = sycl::malloc_shared<sycl::half>((size_t) HKV * ctx * 4, *q);
+        z = sycl::malloc_shared<int32_t>(1, *q);
+        *z = 0;
+    }
+    int8_t* const lck = ck; int8_t* const lcv = cv;
+    sycl::half* const lcks = cks; sycl::half* const lcvs = cvs;
+    const int32_t* const lz = z;
+    q->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float,1> sh(sycl::range<1>(256),h);
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>(1,ctx,HKV),sycl::range<3>(1,1,256)),
+            [=](sycl::nd_item<3>) {
+                k_kv_q8(keys,values,lz,HKV,ctx,256,RowSel{},lck,lcks,lcv,lcvs,
+                    sh.get_multi_ptr<sycl::access::decorated::no>().get(),true);
+            });
+    });
     q->submit([&](sycl::handler& h) {
         sycl::local_accessor<float,1> qs(sycl::range<1>(256),h),sc(sycl::range<1>(256),h),sum(sycl::range<1>(256),h);
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>(1,T*H,chunks*256),sycl::range<3>(1,1,256)),
             [=](sycl::nd_item<3>) {
-                k_attn_part(query,keys,values,pos,0,H,HKV,ctx,1.0f/16.0f,chunks,part,pm,pl,RowSel{},
+                k_attn_part(query,lck,lcks,lcv,lcvs,pos,0,H,HKV,ctx,1.0f/16.0f,chunks,part,pm,pl,RowSel{},
                     qs.get_multi_ptr<sycl::access::decorated::no>().get(),
                     sc.get_multi_ptr<sycl::access::decorated::no>().get(),
                     sum.get_multi_ptr<sycl::access::decorated::no>().get());
