@@ -11362,16 +11362,18 @@ int main(int argc, char** argv) {
                                          "path DMAs them (STRATA_Q4S_PCIE_TIER=0 turns it off)\n",
                                  (long long) q4s_src.tier_blobs(), (long long) (profile.size() - (size_t) want), rest.size(),
                                  (double) got / 1073741824.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-                    // every miss the tier holds goes over the link (as strata-q4-lite reads its spilled experts); a miss it does not hold
-                    // stays a CPU miss.  Measured (RTX 5090 with 12 GB left, 5 pool workers, v2 / v3 Compact): short decode +25 % / +30 %
-                    // against the CPU pool, the default share (0.55) only +3 %.  A --pcie-frac you give wins.
-                    // STRATA_Q4S_TIER_PCIE=auto (A/B while the default is measured): keep the automatic share (PcieAuto refines it from
-                    // the link and the CPU pool) instead of forcing 1.  RTX 3060 / PCIe 3.0 / Ryzen 5 3600, v3 Compact, 16 GB PC: --pcie-frac
-                    // 1 decode 58.0 / 62.4 / 58.7 tok/s (short / 4K / 16K), 0.5 66.3 / 76.5 / 73.9, tier off 52.7 / 64.8 / 60.5.
+                    // The PCIe share beside the tier: the automatic one (PcieAuto refines it from the link and the CPU pool's measured time
+                    // per missed expert), where the start-up turned it on; STRATA_Q4S_TIER_PCIE=1 forces every tier-held miss over the link.
+                    // Measured (tok/s at d0 / 4K / 16K, 2 rounds): RTX 3060 PCIe 3.0, Ryzen 5 3600, real 16 GB PC, v3 Compact: forced 1
+                    // 58.4 / 65.2 / 59.0, automatic (settles at 0.75) 67.0 / 70.8 / 67.9, strata-q4-lite 71.3 / 68.1 / 51.8 (58.2 / 54.7 / 52.1
+                    // in another run); RTX 5090 with 11.5 GiB left, 5 EPYC pool workers, whole RAM: v3 Compact forced 1 206.0 / 294.3 / 200.4,
+                    // automatic 212.6 / 290.0 / 243.6; v2 231.2 / 303.5 / 384.6 vs 236.7 / 315.8 / 374.0; 32 GB PC Balanced v3 (d0 / 4K)
+                    // 106.4 / 139.9 vs 106.4 / 141.6.  A --pcie-frac you give wins.
                     const char* tier_pcie = std::getenv("STRATA_Q4S_TIER_PCIE");
-                    const bool tier_pcie_auto = tier_pcie != nullptr && std::strcmp(tier_pcie, "auto") == 0 && o.pcie_frac_auto;
+                    const bool tier_pcie_auto = o.pcie_frac_auto && !(tier_pcie != nullptr && tier_pcie[0] == '1');
                     if (tier_pcie_auto)
-                        std::fprintf(stderr, "strata generate: Q4S page-locked tier: the PCIe share stays automatic (STRATA_Q4S_TIER_PCIE=auto)\n");
+                        std::fprintf(stderr, "strata generate: Q4S page-locked tier: the PCIe share stays automatic (STRATA_Q4S_TIER_PCIE=1 reads every "
+                                             "tier-held miss over PCIe)\n");
                     if (!pcie_given && !tier_pcie_auto) {
                         o.pcie_frac = 1.0;
                         o.pcie_frac_auto = false;

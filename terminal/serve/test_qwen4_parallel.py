@@ -286,5 +286,26 @@ class MainRouteSlots(unittest.TestCase):
             self.assertNotIn("STRATA_SLOT_KV_ELASTIC", server.child_env(dict(MAIN_CFG)))
 
 
+class MainRouteDenseArena(unittest.TestCase):
+    """ONE-ENG 2026-12-14: a main-route tier on NVIDIA gets STRATA_NATIVE_DENSE_ARENA=1 (the dense projections in one VRAM slab: +511 expert slots on a 12 GB RTX 3060)."""
+
+    def env(self, cfg, **kw):
+        from serve import qwen4_kind as K
+        return K.with_dense_arena_env(cfg, list(cfg["args"]), dict(kw.pop("env", {})))
+
+    def test_the_main_route_on_nvidia_gets_the_slab_and_nothing_else_does(self):
+        self.assertEqual(self.env(dict(MAIN_CFG)).get("STRATA_NATIVE_DENSE_ARENA"), "1")
+        self.assertNotIn("STRATA_NATIVE_DENSE_ARENA", self.env({**MAIN_CFG, "backend": "hip"}))       # AMD: unchanged
+        self.assertNotIn("STRATA_NATIVE_DENSE_ARENA", self.env({**CFG}))                              # strata-q4-lite
+        self.assertNotIn("STRATA_NATIVE_DENSE_ARENA", self.env({"model_name": "other", "backend": "cuda", "args": []}))
+        self.assertEqual(self.env(dict(MAIN_CFG), env={"STRATA_NATIVE_DENSE_ARENA": "0"})["STRATA_NATIVE_DENSE_ARENA"], "0")   # the person's value stays
+
+    def test_the_server_start_environment_carries_it(self):
+        with mock.patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("STRATA_NATIVE_DENSE_ARENA", None)
+            self.assertEqual(server.child_env(dict(MAIN_CFG)).get("STRATA_NATIVE_DENSE_ARENA"), "1")
+
+
 if __name__ == "__main__":
     unittest.main()

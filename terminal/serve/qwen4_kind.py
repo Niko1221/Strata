@@ -534,6 +534,23 @@ def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = Tr
     return env
 
 
+DENSE_ARENA_ENV = "STRATA_NATIVE_DENSE_ARENA"
+
+
+def with_dense_arena_env(cfg: dict, args: list, env: dict) -> dict:
+    """env for a main-route Qwen4 start on NVIDIA: STRATA_NATIVE_DENSE_ARENA=1, so the converted dense projections sit in one VRAM slab instead of one
+    allocation each (492 matrices; the driver's 2 MiB granule cost 574 MiB on the 12 GB RTX 3060: 1771 MiB of weights took 2364).  The slab gives the expert
+    cache that room: 5763 -> 6274 slots (6.67 -> 7.23 GiB) on v3 Compact, decode even (67.9 / 71.1 / 69.3 vs 65.8 / 72.4 / 68.5 tok/s at d0 / 4K / 16K),
+    the same weights byte for byte (ONE-ENG 2026-12-14).  A name of the person's (the shell or the config, =0 too) is kept.  Nothing for strata-q4-lite,
+    the GGUF build, a Mac or another backend."""
+    from strata_control import qwen4_family
+    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or not qwen4_family.is_main_converted_config(cfg, args):
+        return env
+    if DENSE_ARENA_ENV not in env:
+        env[DENSE_ARENA_ENV] = "1"
+    return env
+
+
 EXACT_DEFAULT_NOTE ="this card runs the engine's EXACT form by default ({names}); set STRATA_HALO_Q4=0 or STRATA_RDNA23=0 in the config's env (or the environment) to turn it off"
 
 
