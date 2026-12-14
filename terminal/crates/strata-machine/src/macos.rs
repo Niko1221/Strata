@@ -1,45 +1,15 @@
-/// The RAM of this Mac: `sysctl -n hw.memsize`, and the free, inactive and speculative pages of `vm_stat`.
+/// The RAM of this Mac: `sysctl -n hw.memsize`, and the free, inactive and speculative pages of `vm_stat`, each given three
+/// seconds.
 #[cfg(target_os = "macos")]
 pub fn memory() -> crate::Memory {
+    use crate::run::success;
+    let limit = std::time::Duration::from_secs(3);
     crate::Memory {
-        total: output("sysctl", &["-n", "hw.memsize"]).and_then(|text| text.trim().parse().ok()),
-        available: output("vm_stat", &[]).map(|text| available(&text)),
+        total: success("sysctl", &["-n", "hw.memsize"], limit)
+            .and_then(|text| text.trim().parse().ok()),
+        available: success("vm_stat", &[], limit).map(|text| available(&text)),
         limit: None,
     }
-}
-
-/// The standard output of a program that ended well within three seconds.
-#[cfg(target_os = "macos")]
-fn output(program: &str, args: &[&str]) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let status = loop {
-        if let Some(status) = child.try_wait().ok()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let mut bytes = Vec::new();
-    child.stdout.take()?.read_to_end(&mut bytes).ok()?;
-    status
-        .success()
-        .then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Free, inactive and speculative pages of a `vm_stat` output, in bytes (4096-byte pages unless it names its page size).

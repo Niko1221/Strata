@@ -1,5 +1,6 @@
-"""setup.py on an ARM64 machine (DGX Spark / GB10, #3622): the GPU line, the CPU probe and the older-CPU floor.
-x86 machines must keep their old answers: a card whose memory nvidia-smi does not report stays unlisted there."""
+"""setup.py on an ARM64 machine (DGX Spark / GB10, #3622): the GPU line, the CPU line and the older-CPU floor (the CPU itself is read by
+terminal/crates/strata-machine, whose tests name an Arm CPU from lscpu). x86 machines must keep their old answers: a card whose memory
+nvidia-smi does not report stays unlisted there."""
 
 from __future__ import annotations
 
@@ -16,8 +17,12 @@ import setup  # noqa: E402
 
 GB10 = "0, NVIDIA GB10, [N/A], 12.1, 580.95.05\n"
 MEMINFO = "MemTotal:       130000000 kB\nMemFree:         1000000 kB\n"
-ARM_CPUINFO = ("processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics\n"
-               "CPU implementer\t: 0x41\n")
+
+
+def machine_cpu(name: str, avx: bool = False, sse42: bool = False):
+    """strata-machine's answer for a CPU without AVX2."""
+    return mock.patch.object(setup.machine, "cpu", lambda: {"name": name, "avx512": False, "avx2": False, "avx": avx, "sse42": sse42,
+                                                             "hybrid": None, "sockets": None})
 
 
 class UnifiedMemoryCard(unittest.TestCase):
@@ -60,25 +65,9 @@ class UnifiedMemoryCard(unittest.TestCase):
 
 
 class ArmCpu(unittest.TestCase):
-    def test_an_arm_cpuinfo_without_the_x86_flags_line_does_not_crash(self):
-        with mock.patch.object(setup, "WIN", False), mock.patch("builtins.open", mock.mock_open(read_data=ARM_CPUINFO)):
-            name, avx2, avx512 = setup.cpu_info()
-        self.assertFalse(avx2)
-        self.assertFalse(avx512)
-
-    def test_an_arm_cpu_is_named_from_lscpu(self):
-        lscpu = "Architecture: aarch64\nModel name:          Cortex-X925\nModel name:          Cortex-A725\nModel name:          Cortex-X925\n"
-        with mock.patch.object(setup, "WIN", False), mock.patch("builtins.open", mock.mock_open(read_data=ARM_CPUINFO)), \
-                mock.patch.object(setup, "out", return_value=lscpu):
-            name, avx2, avx512 = setup.cpu_info()
-        self.assertEqual(name, "Cortex-X925 + Cortex-A725")
-        self.assertEqual((avx2, avx512), (False, False))
-
-    def test_an_x86_cpuinfo_is_read_as_before(self):
-        text = "flags\t\t: fpu avx avx2 avx512f avx512bw avx512vl avx512_vnni avx512vbmi\nmodel name\t: Test CPU\n"
-        with mock.patch.object(setup, "WIN", False), mock.patch("builtins.open", mock.mock_open(read_data=text)):
-            name, avx2, avx512 = setup.cpu_info()
-        self.assertEqual((name, avx2, avx512), ("Test CPU", True, True))
+    def test_an_arm_cpu_has_no_avx(self):
+        with machine_cpu("Cortex-X925 + Cortex-A725"):
+            self.assertEqual(setup.cpu_info(), ("Cortex-X925 + Cortex-A725", False, False))
 
     def test_no_older_cpu_floor_on_arm(self):
         with mock.patch.dict(os.environ, {"STRATA_ISA_FLOOR": ""}), mock.patch.object(setup, "is_arm64", return_value=True):
@@ -86,8 +75,7 @@ class ArmCpu(unittest.TestCase):
 
     def test_the_floor_on_x86_without_avx2_is_still_asked_for(self):
         with mock.patch.dict(os.environ, {"STRATA_ISA_FLOOR": ""}), mock.patch.object(setup, "is_arm64", return_value=False), \
-                mock.patch.object(setup, "WIN", False), \
-                mock.patch("builtins.open", mock.mock_open(read_data="flags\t: fpu sse4_2 popcnt avx\n")):
+                machine_cpu("Old Xeon", avx=True, sse42=True):
             self.assertEqual(setup.cpu_floor(False), "avx")
 
 

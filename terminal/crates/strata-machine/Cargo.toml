@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Facts about this computer for Strata: its RAM, as the engine counts it."
+description = "Facts about this computer for Strata: its RAM, as the engine counts it, and its processor."
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -13,6 +13,7 @@ strata-helper = { path = "../strata-helper" }
 
 [target.'cfg(windows)'.dependencies]
 sysinfo = { version = "0.36", default-features = false, features = ["system"] }
+windows-registry = "0.6"
 
 [dev-dependencies]
 tempfile = "3.27"

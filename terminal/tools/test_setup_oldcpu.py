@@ -6,7 +6,6 @@ No compiler, no GPU.
 """
 from __future__ import annotations
 
-import io
 import os
 import sys
 import tempfile
@@ -20,8 +19,10 @@ sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
 
 
-def cpuinfo(flags: str):
-    return mock.patch("builtins.open", lambda *a, **k: io.StringIO(f"model name\t: Old Xeon\nflags\t\t: {flags}\n"))
+def cpu(avx: bool, sse42: bool):
+    """strata-machine's answer for a CPU without AVX2 (terminal/crates/strata-machine reads CPUID)."""
+    return mock.patch.object(setup.machine, "cpu", lambda: {"name": "Old Xeon", "avx512": False, "avx2": False, "avx": avx,
+                                                             "sse42": sse42, "hybrid": None, "sockets": None})
 
 
 class FloorTest(unittest.TestCase):
@@ -38,20 +39,10 @@ class FloorTest(unittest.TestCase):
     def test_avx2_cpu_gets_the_normal_engine(self):
         self.assertEqual(setup.cpu_floor(True), "")
 
-    def test_linux_flags(self):
-        with mock.patch.object(setup, "WIN", False):
-            with cpuinfo("fpu sse4_1 sse4_2 popcnt avx xsave"):
-                self.assertEqual(setup.cpu_floor(False), "avx")
-            with cpuinfo("fpu sse4_1 sse4_2 popcnt"):
-                self.assertEqual(setup.cpu_floor(False), "none")
-            with cpuinfo("fpu sse3 ssse3"):
-                self.assertEqual(setup.cpu_floor(False), "unsupported")
-
-    def test_windows_probe(self):
-        with mock.patch.object(setup, "WIN", True):
-            for probe, want in (("avx", "avx"), ("sse4.2", "none"), ("", "unsupported")):
-                with mock.patch.object(setup, "_cpuid_floor", lambda p=probe: p):
-                    self.assertEqual(setup.cpu_floor(False), want)
+    def test_the_cpu_decides_the_floor(self):
+        for avx, sse42, want in ((True, True, "avx"), (False, True, "none"), (False, False, "unsupported")):
+            with cpu(avx, sse42):
+                self.assertEqual(setup.cpu_floor(False), want)
 
     def test_env_asks_for_a_floor_build_on_any_cpu(self):
         for v in ("avx", "none", "AVX"):
@@ -59,10 +50,6 @@ class FloorTest(unittest.TestCase):
                 self.assertEqual(setup.cpu_floor(True), v.lower())
         with mock.patch.dict(os.environ, {"STRATA_ISA_FLOOR": "bogus"}):
             self.assertEqual(setup.cpu_floor(True), "")
-
-    @unittest.skipUnless(os.name == "nt", "the CPUID stub runs on Windows")
-    def test_this_pc_probe(self):
-        self.assertIn(setup._cpuid_floor(), ("avx", "sse4.2"))   # any x86-64 PC that runs the tests
 
 
 class DefsTest(unittest.TestCase):

@@ -1554,88 +1554,34 @@ def page_file_advice(pf: float, files) -> str:
 def cpu_cores():
     """#642: (performance cores, efficiency cores) of a hybrid CPU (Intel 12th gen+, AMD Zen 5 + Zen 5c), counted
     as the engine's pool counts them (detect_cpu_topology: physical cores, by Windows' EfficiencyClass or Linux's
-    cpu_capacity); None on a CPU whose cores are all alike, or when the OS does not say."""
-    classes = []                                       # one entry per physical core: its efficiency/capacity class
+    cpu_capacity); None on a CPU whose cores are all alike, or when the OS does not say.  Linux and macOS: strata-machine
+    (#798: Intel's hybrid PMU lists where they exist, else an E-core is one under 90% of the largest cpu_capacity)."""
+    if not WIN:
+        return machine.cpu()["hybrid"]
+    classes = []                                       # one entry per physical core: its efficiency class
     try:
-        if WIN:
-            k32 = ctypes.windll.kernel32
-            n = ctypes.c_ulong(0)
-            k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(n))   # RelationProcessorCore: the size
-            if not n.value:
-                return None
-            buf = ctypes.create_string_buffer(n.value)
-            if not k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(n)):
-                return None
-            raw, at = buf.raw[:n.value], 0
-            while at + 10 <= len(raw):   # SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship, Size, then
-                rel, size = struct.unpack_from("<II", raw, at)               # PROCESSOR_RELATIONSHIP (Flags,
-                if size <= 0:                                                # EfficiencyClass, ...)
-                    break
-                if rel == 0:
-                    classes.append(raw[at + 9])
-                at += size
-        else:
-            classes = linux_core_classes()
-            if classes is None:
-                return None
+        k32 = ctypes.windll.kernel32
+        n = ctypes.c_ulong(0)
+        k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(n))   # RelationProcessorCore: the size
+        if not n.value:
+            return None
+        buf = ctypes.create_string_buffer(n.value)
+        if not k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(n)):
+            return None
+        raw, at = buf.raw[:n.value], 0
+        while at + 10 <= len(raw):   # SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship, Size, then
+            rel, size = struct.unpack_from("<II", raw, at)               # PROCESSOR_RELATIONSHIP (Flags,
+            if size <= 0:                                                # EfficiencyClass, ...)
+                break
+            if rel == 0:
+                classes.append(raw[at + 9])
+            at += size
     except (OSError, ValueError, AttributeError):
         return None
     if not classes or max(classes) == min(classes):
         return None
     p = sum(1 for c in classes if c == max(classes))
     return p, len(classes) - p
-
-
-def linux_core_classes(sys_root: str = "/sys"):
-    """One class per physical core on Linux: 1 for a P-core, 0 for an E-core; None when the kernel does not say.
-    #798: Intel's hybrid PMU lists (cpu_core/cpus, cpu_atom/cpus) when they exist; else cpu_capacity, where an E-core is
-    one under 90% of the largest - Turbo Boost Max 3.0 gives the "favored" P-cores a slightly higher capacity (1024
-    against 1012), so "below the maximum" counted 2 of a Core Ultra 7 270K Plus's 8 P-cores."""
-    pmu = linux_hybrid_pmu(sys_root + "/devices")
-    seen, top = {}, 0
-    for cpu in sorted((Path(sys_root) / "devices" / "system" / "cpu").glob("cpu[0-9]*"), key=lambda p: int(p.name[3:])):
-        cap = cpu / "cpu_capacity"
-        pkg, core = cpu / "topology" / "physical_package_id", cpu / "topology" / "core_id"
-        if not cap.exists() and pmu is None:
-            return None
-        key = (pkg.read_text(encoding="utf-8").strip(), core.read_text(encoding="utf-8").strip()) \
-            if pkg.exists() and core.exists() else cpu.name
-        num = int(cpu.name[3:])
-        capacity = int(cap.read_text(encoding="utf-8").strip()) if cap.exists() else 0
-        top = max(top, capacity)
-        if pmu is not None and num in pmu[1]:
-            seen.setdefault(key, None)           # a listed E-core (the atom list and, #3262, the LP-E list)
-        elif pmu is not None and num in pmu[0]:
-            seen.setdefault(key, False)          # a listed P-core
-        else:                                    # in no list (or no lists at all): its capacity decides
-            seen.setdefault(key, capacity)
-    # an E-core is under 90% of the largest capacity; the PMU lists (None: E, False: P) decide where they say
-    return [0 if c is None else 1 if c is False else (1 if c * 10 >= top * 9 else 0) for c in seen.values()]
-
-
-def cpulist(text: str) -> set:
-    """A kernel cpulist ("0-7,16") as a set of CPU numbers."""
-    out = set()
-    for part in text.strip().split(","):
-        lo, _, hi = part.strip().partition("-")
-        if lo.isdigit():
-            out.update(range(int(lo), int(hi or lo) + 1))
-    return out
-
-
-def linux_hybrid_pmu(root: str = "/sys/devices"):
-    """#798: (P-core CPUs, E-core CPUs) from Intel's hybrid PMU lists (cpu_core/cpus, cpu_atom/cpus), or None on a CPU
-    that has no such lists."""
-    try:
-        p = cpulist((Path(root) / "cpu_core" / "cpus").read_text(encoding="utf-8"))
-        e = cpulist((Path(root) / "cpu_atom" / "cpus").read_text(encoding="utf-8"))
-    except OSError:
-        return None
-    try:   # #3262: Meteor Lake / Arrow Lake-H list their LP-E cores in a third set, in neither of the two above
-        e |= cpulist((Path(root) / "cpu_lowpower" / "cpus").read_text(encoding="utf-8"))
-    except OSError:
-        pass
-    return (p, e) if p and e else None
 
 
 def hybrid_pool_workers(cores) -> int | None:
@@ -1666,24 +1612,12 @@ def recommend_pool_workers(args: list) -> list:
     return [*args, "--pool-workers", str(n)]
 
 
-def linux_sockets(sys_root: str = "/sys"):
-    """(sockets, physical cores per socket) from the kernel's topology files, or None when they do not say."""
-    cores = {}
-    for cpu in (Path(sys_root) / "devices" / "system" / "cpu").glob("cpu[0-9]*"):
-        pkg, core = cpu / "topology" / "physical_package_id", cpu / "topology" / "core_id"
-        try:
-            cores.setdefault(pkg.read_text(encoding="utf-8").strip(), set()).add(core.read_text(encoding="utf-8").strip())
-        except OSError:
-            return None
-    return (len(cores), min(len(c) for c in cores.values())) if cores else None
-
-
 def cpu_sockets():
-    """(sockets, physical cores per socket); None when unknown.  Windows: the packages and cores that
-    GetLogicalProcessorInformationEx lists (RelationProcessorPackage 3, RelationProcessorCore 0)."""
+    """(sockets, physical cores per socket); None when unknown.  Linux and macOS: strata-machine (the kernel's topology files).
+    Windows: the packages and cores that GetLogicalProcessorInformationEx lists (RelationProcessorPackage 3, RelationProcessorCore 0)."""
+    if not WIN:
+        return machine.cpu()["sockets"]
     try:
-        if not WIN:
-            return linux_sockets()
         k32 = ctypes.windll.kernel32
         counts = {}
         for rel in (0, 3):
@@ -1782,68 +1716,12 @@ def vision_threads(logical: int | None = None) -> int:
     return max(1, min((logical if logical is not None else (os.cpu_count() or 8)) // 2, VISION_THREADS_CAP))
 
 
-def _win_cpu_name_registry() -> str:
-    """Windows: the first CPU's name from HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0 ("ProcessorNameString", the string
-    Win32_Processor.Name returns), "" when it cannot be read.  No process is started (#7183: PowerShell took 1 to 2 s here)."""
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
-            return " ".join(str(winreg.QueryValueEx(key, "ProcessorNameString")[0] or "").split())
-    except (ImportError, OSError, ValueError):
-        return ""
-
-
 def cpu_info():
-    """(name, avx2, avx512): avx512 means everything Strata's fast AVX-512 kernels use (F, BW, VL, VNNI, VBMI),
-    the same test the engine makes (cpu_avx512_ok), not just AVX-512F."""
-    name, avx2, avx512 = sysinfo.processor() or "unknown CPU", False, False
-    if WIN:
-        pf = ctypes.windll.kernel32.IsProcessorFeaturePresent
-        avx2 = bool(pf(40)) or _cpuid_avx2()      # PF_AVX2_INSTRUCTIONS_AVAILABLE, else the CPU itself (#159)
-        n = _win_cpu_name_registry()          # #7183: the registry (0 ms), not a PowerShell start (about 1 to 2 s)
-        if not n:
-            n = (out(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"]) or "").strip()
-        name = n or name
-        avx512 = bool(pf(41)) and _cpuid_avx512_full()
-    else:
-        try:
-            txt = open("/proc/cpuinfo").read()
-            mflags = re.search(r"^flags\s*:\s*(.*)$", txt, re.M)
-            if mflags is None:
-                # aarch64 lists Features, not the x86 flags line, and no "model name": lscpu names the cores (a DGX Spark:
-                # Cortex-X925 + Cortex-A725). No AVX of any kind; the arm64 engine needs none.
-                cores = re.findall(r"^\s*Model name:\s*(.+)$", out(["lscpu"]), re.M)
-                name = " + ".join(dict.fromkeys(c.strip() for c in cores)) or (sysinfo.processor() or "arm64 CPU")
-                return name, False, False
-            flags = set(mflags.group(1).split())
-            avx2 = "avx2" in flags
-            avx512 = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi"} <= flags
-            m = re.search(r"^model name\s*:\s*(.*)$", txt, re.M)
-            name = m.group(1) if m else name
-        except OSError:
-            pass
-    return name, avx2, avx512
-
-
-def _cpuid_floor() -> str:
-    """Below AVX2 (Windows): "avx" when the CPU has AVX and the OS saves the YMM registers, "sse4.2" with SSE4.2 and
-    POPCNT, else ""."""
-    try:
-        regs = (ctypes.c_uint32 * 4)()
-        _run_stub(bytes([0x53, 0x49, 0x89, 0xC8, 0x89, 0xD0, 0x31, 0xC9, 0x0F, 0xA2,      # push rbx; r8=rcx; eax=edx; ecx=0; cpuid
-                         0x41, 0x89, 0x00, 0x41, 0x89, 0x58, 0x04, 0x41, 0x89, 0x48, 0x08,  # [r8]=eax, [r8+4]=ebx, [r8+8]=ecx
-                         0x41, 0x89, 0x50, 0x0C, 0x5B, 0xC3]),                             # [r8+12]=edx; pop rbx
-                  ctypes.addressof(regs), 1)
-        ecx1 = regs[2]
-        if (ecx1 >> 27) & 1 and (ecx1 >> 28) & 1:                     # OSXSAVE, AVX
-            xcr0 = (ctypes.c_uint32 * 2)()
-            _run_stub(bytes([0x49, 0x89, 0xC8, 0x31, 0xC9, 0x0F, 0x01, 0xD0,                    # r8=rcx; ecx=0; xgetbv
-                             0x41, 0x89, 0x00, 0x41, 0x89, 0x50, 0x04, 0xC3]), ctypes.addressof(xcr0))
-            if xcr0[0] & 6 == 6:
-                return "avx"
-        return "sse4.2" if (ecx1 >> 20) & 1 and (ecx1 >> 23) & 1 else ""
-    except Exception:
-        return ""
+    """(name, avx2, avx512) from strata-machine: avx512 means everything Strata's fast AVX-512 kernels use (F, BW, VL,
+    VNNI, VBMI), the same test the engine makes (cpu_avx512_ok), not just AVX-512F.  #7183: on Windows the name is the
+    registry's (no PowerShell start); an Arm CPU is named from lscpu (a DGX Spark: Cortex-X925 + Cortex-A725)."""
+    found = machine.cpu()
+    return found["name"], found["avx2"], found["avx512"]
 
 
 def is_arm64() -> bool:
@@ -1868,78 +1746,8 @@ def cpu_floor(avx2: bool) -> str:
         return ""
     if avx2:
         return ""
-    if WIN:
-        f = _cpuid_floor()
-    else:
-        try:
-            txt = open("/proc/cpuinfo").read()
-            flags = set(re.search(r"^flags\s*:\s*(.*)$", txt, re.M).group(1).split())
-        except (OSError, AttributeError):
-            flags = set()
-        f = "avx" if "avx" in flags else "sse4.2" if {"sse4_2", "popcnt"} <= flags else ""
-    return {"avx": "avx", "sse4.2": "none"}.get(f, "unsupported")
-
-
-def _cpuid_avx512_full() -> bool:
-    """Windows has no feature bit for VNNI / VBMI: ask the CPU (CPUID leaf 7) through a tiny machine-code stub."""
-    try:
-        code = bytes([0x53, 0x49, 0x89, 0xC8, 0xB8, 0x07, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2,   # push rbx; r8=rcx; cpuid(7,0)
-                      0x41, 0x89, 0x18, 0x41, 0x89, 0x48, 0x04, 0x5B, 0xC3])                   # [r8]=ebx,[r8+4]=ecx; pop rbx
-        k32 = ctypes.windll.kernel32
-        k32.VirtualAlloc.restype = ctypes.c_void_p
-        buf = k32.VirtualAlloc(None, len(code), 0x3000, 0x40)
-        if not buf:
-            return False
-        ctypes.memmove(buf, code, len(code))
-        regs = (ctypes.c_uint32 * 2)()
-        ctypes.CFUNCTYPE(None, ctypes.c_void_p)(buf)(ctypes.addressof(regs))
-        ebx, ecx = regs[0], regs[1]
-        need_ebx = (1 << 16) | (1 << 30) | (1 << 31)                   # F, BW, VL
-        need_ecx = (1 << 1) | (1 << 11)                                # VBMI, VNNI
-        return (ebx & need_ebx) == need_ebx and (ecx & need_ecx) == need_ecx
-    except Exception:
-        return False
-
-
-def _run_stub(code: bytes, *args) -> None:
-    """Runs a few bytes of x64 machine code (Windows calling convention: the arguments in rcx, rdx)."""
-    k32 = ctypes.windll.kernel32
-    k32.VirtualAlloc.restype = ctypes.c_void_p
-    k32.VirtualFree.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32)
-    buf = k32.VirtualAlloc(None, len(code), 0x3000, 0x40)
-    if not buf:
-        raise OSError("VirtualAlloc failed")
-    try:
-        ctypes.memmove(buf, code, len(code))
-        ctypes.CFUNCTYPE(None, *[ctypes.c_void_p] * len(args))(buf)(*args)
-    finally:
-        k32.VirtualFree(buf, 0, 0x8000)
-
-
-def _cpuid_avx2() -> bool:
-    """AVX2 asked from the CPU (CPUID leaf 7 EBX bit 5), with the OS saving the YMM registers (OSXSAVE + XCR0):
-    Windows' IsProcessorFeaturePresent(PF_AVX2) says no on some PCs whose CPU has it (a Ryzen 9 3950X, #159)."""
-    try:
-        def cpuid(leaf):
-            regs = (ctypes.c_uint32 * 4)()
-            _run_stub(bytes([0x53, 0x49, 0x89, 0xC8, 0x89, 0xD0, 0x31, 0xC9, 0x0F, 0xA2,      # push rbx; r8=rcx; eax=edx; ecx=0; cpuid
-                             0x41, 0x89, 0x00, 0x41, 0x89, 0x58, 0x04, 0x41, 0x89, 0x48, 0x08,  # [r8]=eax, [r8+4]=ebx, [r8+8]=ecx
-                             0x41, 0x89, 0x50, 0x0C, 0x5B, 0xC3]),                             # [r8+12]=edx; pop rbx
-                      ctypes.addressof(regs), leaf)
-            return list(regs)
-        if cpuid(0)[0] < 7:
-            return False
-        ecx1 = cpuid(1)[2]
-        if not (ecx1 >> 27) & 1 or not (ecx1 >> 28) & 1:             # OSXSAVE, AVX
-            return False
-        xcr0 = (ctypes.c_uint32 * 2)()
-        _run_stub(bytes([0x49, 0x89, 0xC8, 0x31, 0xC9, 0x0F, 0x01, 0xD0,                        # r8=rcx; ecx=0; xgetbv
-                         0x41, 0x89, 0x00, 0x41, 0x89, 0x50, 0x04, 0xC3]), ctypes.addressof(xcr0))
-        if xcr0[0] & 6 != 6:                                           # the OS saves XMM and YMM
-            return False
-        return bool((cpuid(7)[1] >> 5) & 1)
-    except Exception:
-        return False
+    found = machine.cpu()
+    return "avx" if found["avx"] else "none" if found["sse42"] else "unsupported"
 
 
 def gpus():

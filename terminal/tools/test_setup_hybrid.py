@@ -6,7 +6,6 @@ half of the E-cores) and writes nothing new anywhere else; a calibration's measu
 from __future__ import annotations
 
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,72 +17,13 @@ import setup  # noqa: E402
 from test_setup_golden import PROFILES, install  # noqa: E402
 
 
-def fake_sys(root: Path, caps: list, pmu=None, smt=False) -> None:
-    """A /sys tree: cpu N's capacity (and, with smt, a sibling CPU per core), and the hybrid PMU lists when given."""
-    cpu_dir = root / "devices" / "system" / "cpu"
-    n = 0
-    for core, cap in enumerate(caps):
-        for _ in range(2 if smt and cap >= 1000 else 1):
-            d = cpu_dir / f"cpu{n}"
-            (d / "topology").mkdir(parents=True)
-            (d / "topology" / "physical_package_id").write_text("0")
-            (d / "topology" / "core_id").write_text(str(core))
-            (d / "cpu_capacity").write_text(str(cap))
-            n += 1
-    if pmu:
-        for name, lst in zip(("cpu_core", "cpu_atom", "cpu_lowpower"), pmu):
-            (root / "devices" / name).mkdir(parents=True)
-            (root / "devices" / name / "cpus").write_text(lst + "\n")
-
-
-class LinuxCores(unittest.TestCase):
-    """#798: Turbo Boost Max 3.0's "favored" P-cores have a slightly higher cpu_capacity."""
-
-    def classes(self, caps, **kw):
-        with tempfile.TemporaryDirectory() as d:
-            fake_sys(Path(d), caps, **kw)
-            cl = setup.linux_core_classes(d)
-        if not cl or max(cl) == min(cl):
-            return None
-        p = sum(1 for c in cl if c == max(cl))
-        return p, len(cl) - p
-
-    def test_favored_cores_do_not_hide_the_p_cores(self):
-        caps = [1024, 1012, 1024, 1012, 1012, 1012, 1012, 1012] + [768] * 16        # Core Ultra 7 270K Plus
-        self.assertEqual(self.classes(caps), (8, 16))                               # by capacity: >= 90% of the largest
-        self.assertEqual(self.classes(caps, pmu=("0-7", "8-23")), (8, 16))          # by the PMU lists
-        self.assertEqual(setup.hybrid_pool_workers((8, 16)), 15)
-
-    def test_lp_e_cores_are_efficiency_cores(self):
-        """#3262: Core Ultra 7 255H (6P + 8E + 2 LP-E): the LP-E cores are in /sys/devices/cpu_lowpower/cpus, in neither
-        of the other two lists; they were counted as P-cores (8P + 8E, so the engine's every-core default of 15 stayed)."""
-        caps = [1024] * 6 + [774] * 8 + [312] * 2
-        self.assertEqual(self.classes(caps, pmu=("0-5", "6-13", "14-15")), (6, 10))
-        self.assertEqual(self.classes(caps), (6, 10))                               # no PMU lists: capacity says the same
-        self.assertEqual(setup.hybrid_pool_workers((6, 10)), 10)                    # not None (8, 8 gave every core: 15)
-        self.assertEqual(self.classes(caps, pmu=("0-5", "6-13")), (6, 10))          # a kernel without the third list: capacity
-
-    def test_plain_capacities_and_plain_cpus(self):
-        self.assertEqual(self.classes([1024] * 8 + [512] * 8), (8, 8))
-        self.assertIsNone(self.classes([1024] * 8))                                 # no E-cores
-        self.assertIsNone(self.classes([1024, 1012, 1012, 1012]))                   # favored cores only: not hybrid
-
-    def test_smt_siblings_count_once(self):
-        self.assertEqual(self.classes([1024, 1012] * 4 + [768] * 8, smt=True, pmu=("0-15", "16-23")), (8, 8))
-
-    def test_no_capacity_files_and_no_pmu_says_nothing(self):
-        with tempfile.TemporaryDirectory() as d:
-            fake_sys(Path(d), [1024, 768])
-            (Path(d) / "devices/system/cpu/cpu1/cpu_capacity").unlink()
-            self.assertIsNone(setup.linux_core_classes(d))
-
-
 class HybridWorkers(unittest.TestCase):
     def test_rule(self):
         self.assertIsNone(setup.hybrid_pool_workers(None))
         self.assertEqual(setup.hybrid_pool_workers((8, 16)), 15)   # i9-14900K: the fork's measured 15
         self.assertEqual(setup.hybrid_pool_workers((6, 8)), 9)     # i5-13600K
         self.assertEqual(setup.hybrid_pool_workers((4, 8)), 7)     # Ryzen AI 9 HX 370 (Zen 5 + Zen 5c)
+        self.assertEqual(setup.hybrid_pool_workers((6, 10)), 10)   # Core Ultra 7 255H: 6P + 8E + 2 LP-E (#3262)
         self.assertIsNone(setup.hybrid_pool_workers((8, 8)))       # i7-13700K: all cores measured faster (AMD_HIP.md)
         self.assertIsNone(setup.hybrid_pool_workers((8, 4)))
 

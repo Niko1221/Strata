@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -13,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
-from test_setup_hybrid import fake_sys  # noqa: E402
 
 BASE = ["--expert-cache", "auto", "--prefill", "auto", "--max-context", "65536"]
 
@@ -90,26 +88,6 @@ class BenchTips(unittest.TestCase):
 
 
 class Sockets(unittest.TestCase):
-    def fake(self, d, sockets, cores):
-        n = 0
-        for s in range(sockets):
-            for c in range(cores):
-                t = Path(d) / "devices" / "system" / "cpu" / f"cpu{n}" / "topology"
-                t.mkdir(parents=True)
-                (t / "physical_package_id").write_text(str(s))
-                (t / "core_id").write_text(str(c))
-                n += 1
-
-    def test_linux_sockets(self):
-        with tempfile.TemporaryDirectory() as d:
-            self.fake(d, 2, 18)
-            self.assertEqual(setup.linux_sockets(d), (2, 18))
-        with tempfile.TemporaryDirectory() as d:
-            self.fake(d, 1, 8)
-            self.assertEqual(setup.linux_sockets(d), (1, 8))
-        with tempfile.TemporaryDirectory() as d:
-            self.assertIsNone(setup.linux_sockets(d))
-
     def test_two_socket_tip(self):
         t = setup.two_socket_note((2, 18))
         self.assertEqual(len(t), 1)

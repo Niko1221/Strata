@@ -1,9 +1,34 @@
 use serde::Serialize;
 
+mod cpu;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+mod run;
+#[cfg(any(target_os = "linux", test))]
+mod topology;
+
+pub use cpu::cpu;
+
+/// This computer's processor.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Cpu {
+    /// Its name, as the calibrations of this PC are keyed by it.
+    pub name: String,
+    /// Everything Strata's fast AVX-512 kernels use: F, BW, VL, VNNI and VBMI.
+    pub avx512: bool,
+    /// AVX2, which the ready-made engine needs.
+    pub avx2: bool,
+    /// AVX, the older-CPU engine's first floor.
+    pub avx: bool,
+    /// SSE4.2 and POPCNT, its last floor.
+    pub sse42: bool,
+    /// (performance cores, efficiency cores) of a hybrid CPU; None when its cores are all alike or Linux's sysfs does not say.
+    pub hybrid: Option<(u32, u32)>,
+    /// (sockets, physical cores of the smallest one); None when Linux's sysfs does not say.
+    pub sockets: Option<(u32, u32)>,
+}
 
 /// RAM in bytes; None for a figure the system does not give.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]

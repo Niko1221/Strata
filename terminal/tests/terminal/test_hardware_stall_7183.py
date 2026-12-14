@@ -5,14 +5,13 @@ on the caller's thread: seven child processes, four of them a fresh PowerShell s
 Three changes, each pinned here:
   - a screen that lives for hours (the Terminal's Catalog) gets the old answer at once and the re-read runs in a background thread (stale_ok);
   - the Windows display adapters are read ONCE for one hardware read (setup.win_video_scope), and feed all three consumers;
-  - the CPU name comes from the registry, not from PowerShell.
-No Windows PC and no PowerShell here: the child process and the registry are fakes."""
+  - the CPU name comes from the registry, not from PowerShell (strata-machine, terminal/crates/strata-machine/src/cpu.rs, pins that one).
+No Windows PC and no PowerShell here: the child process is a fake."""
 from __future__ import annotations
 
 import sys
 import threading
 import time
-import types
 import unittest
 from unittest import mock
 
@@ -209,43 +208,6 @@ class WindowsHardwareRead(unittest.TestCase):
         with mock.patch.object(M, "run_quiet", return_value="{PNP}|1920\n") as rq:
             self.assertEqual(M.windows_desktop_adapters(), ["{PNP}"])
         self.assertEqual(rq.call_count, 1)
-
-
-class CpuNameFromRegistry(unittest.TestCase):
-    def fake_winreg(self, name):
-        class Key:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-        mod = types.ModuleType("winreg")
-        mod.HKEY_LOCAL_MACHINE = 1
-        mod.OpenKey = lambda *a: Key()
-        if name is None:
-            def query(key, value):
-                raise OSError("no such value")
-        else:
-            def query(key, value):
-                assert value == "ProcessorNameString"
-                return (name, 1)
-        mod.QueryValueEx = query
-        return mod
-
-    def test_the_name_is_read_without_a_process(self):
-        import setup
-        with mock.patch.dict(sys.modules, {"winreg": self.fake_winreg("  AMD Ryzen 7 5700X   8-Core Processor           ")}):
-            self.assertEqual(setup._win_cpu_name_registry(), "AMD Ryzen 7 5700X 8-Core Processor")
-
-    def test_an_unreadable_key_gives_an_empty_name_so_the_old_reader_runs(self):
-        import setup
-        with mock.patch.dict(sys.modules, {"winreg": self.fake_winreg(None)}):
-            self.assertEqual(setup._win_cpu_name_registry(), "")
-
-    def test_no_winreg_gives_an_empty_name(self):
-        import setup
-        with mock.patch.dict(sys.modules, {"winreg": None}):
-            self.assertEqual(setup._win_cpu_name_registry(), "")
 
 
 if __name__ == "__main__":
