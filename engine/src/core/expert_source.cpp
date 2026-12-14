@@ -31,6 +31,8 @@
 #ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
+#else
+#include <tlhelp32.h>
 #endif
 
 #include <algorithm>
@@ -167,6 +169,35 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
 bool pin_step_fits(uint64_t available, uint64_t step, uint64_t reserve) {
     return available >= step + reserve;
 }
+
+#if defined(_WIN32)
+    // #4051 follow-up (2026-12-14): the RAM wait exists for an engine that was still exiting and is
+    // seconds from giving its arena back.  A solo start has no such engine: measured, a solo short-RAM
+    // start waited the full 20 s, stayed 0.04 GiB short and fell back to mmap anyway.  Any other
+    // process whose image name starts with "strata" (the engine family; the vision sidecar never holds
+    // an arena) counts as a possible arena holder - a false positive costs today's wait, a false skip
+    // costs one mmap-fallback start, so the check errs toward waiting whenever it cannot tell.
+    bool companion_engine_alive() {
+        const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return true;   // cannot tell: wait (today's behavior)
+        PROCESSENTRY32W pe;
+        pe.dwSize = sizeof pe;
+        const DWORD self = GetCurrentProcessId();
+        bool alive = false;
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ProcessID == self) continue;
+                if (_wcsnicmp(pe.szExeFile, L"strata", 6) == 0 &&
+                    _wcsnicmp(pe.szExeFile, L"strata-vision", 13) != 0) {
+                    alive = true;
+                    break;
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+        return alive;
+    }
+#endif
 
 uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) {
     std::istringstream in(meminfo_text);
@@ -2696,6 +2727,88 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
         }
     }
     fill_many(todo);
+}
+
+bool FileExpertSource::read_layer_regions(int64_t layer, uint8_t* const* dst, uint64_t* skip_out) const {
+    if (direct_.empty() || role_ptr_.empty() || layer < 0 || layer >= n_layers_) return false;
+    const uint64_t kSector = direct_sector_ >= 4096 ? direct_sector_ : 4096ull;
+#if defined(_WIN32)
+    OVERLAPPED ov[3];
+    HANDLE ev[3] = {nullptr, nullptr, nullptr};
+    HANDLE fh[3] = {nullptr, nullptr, nullptr};
+    DWORD got[3] = {0, 0, 0};
+    uint64_t need[3] = {0, 0, 0};
+    bool issued[3] = {false, false, false};
+    bool ok = true;
+    for (int r = 0; r < 3 && ok; ++r) {
+        const size_t i = (size_t) (3 * layer + r);
+        const Map& m = maps_[(size_t) role_file_[i]];
+        const uint64_t per = role_bytes_[i];
+        const uint64_t off = (uint64_t) (role_ptr_[i] - m.base);
+        const uint64_t len = per * (uint64_t) n_expert_;
+        const uint64_t a0 = off / kSector * kSector;
+        const uint64_t a1 = (off + len + kSector - 1) / kSector * kSector;
+        skip_out[r] = off - a0;
+        need[r] = skip_out[r] + len;   // the region's own bytes have to land; a read past the end is fine
+        ev[r] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        fh[r] = direct_[(size_t) role_file_[i]];
+        if (ev[r] == nullptr || fh[r] == nullptr || dst[r] == nullptr) { ok = false; break; }
+        OVERLAPPED& o = ov[r];
+        o.Offset = (DWORD) (a0 & 0xFFFFFFFF);
+        o.OffsetHigh = (DWORD) (a0 >> 32);
+        o.hEvent = ev[r];
+        if (!ReadFile(fh[r], dst[r], (DWORD) (a1 - a0), got + r, &o) && GetLastError() != ERROR_IO_PENDING) {
+            ok = false;
+            break;
+        }
+        issued[r] = true;
+    }
+    for (int r = 0; r < 3 && ok; ++r) {
+        if (!issued[r]) { ok = false; break; }
+        if (!GetOverlappedResult(fh[r], &ov[r], got + r, TRUE) || got[r] < need[r]) { ok = false; break; }
+    }
+    // drain every issued read before closing its event: a GetOverlappedResult-free close under an
+    // in-flight read would leave the stack's OVERLAPPED under DMA
+    for (int r = 0; r < 3; ++r) {
+        if (issued[r]) (void) GetOverlappedResult(fh[r], &ov[r], got + r, TRUE);
+        if (ev[r] != nullptr) CloseHandle(ev[r]);
+    }
+    return ok;
+#elif defined(__linux__)
+    // O_DIRECT descriptors (the same direct_/pdirect_ fds the batched reads use): one pread per region
+    // at its aligned start, sector-aligned length (O_DIRECT requires both), into the caller's buffer -
+    // the region's bytes land at dst[r] + skip_out[r].  A request that runs past the file's end is
+    // fine (the batch path accepts short reads too): only the region's own bytes have to arrive.
+    for (int r = 0; r < 3; ++r) {
+        const size_t i = (size_t) (3 * layer + r);
+        const Map& m = maps_[(size_t) role_file_[i]];
+        const uint64_t per = role_bytes_[i];
+        const uint64_t off = (uint64_t) (role_ptr_[i] - m.base);
+        const uint64_t len = per * (uint64_t) n_expert_;
+        const uint64_t a0 = off / kSector * kSector;
+        const uint64_t n = (off + len + kSector - 1) / kSector * kSector - a0;
+        skip_out[r] = off - a0;
+        if (dst[r] == nullptr) return false;
+        const int fd = (int) (intptr_t) (direct_.empty() ? pdirect_ : direct_)[(size_t) role_file_[i]];
+        ssize_t k;
+        do {
+            k = ::pread(fd, dst[r], (size_t) n, (off_t) a0);
+        } while (k < 0 && errno == EINTR);
+        if (k < 0 || (uint64_t) k < skip_out[r] + len) return false;
+    }
+    return true;
+#else
+    (void) dst; (void) skip_out;
+    return false;
+#endif
+}
+
+uint64_t FileExpertSource::max_role_region_bytes(int role) const {
+    if (role < 0 || role > 2) return 0;
+    uint64_t m = 0;
+    for (int64_t l = 0; l < n_layers_; ++l)
+        m = std::max(m, role_bytes_[(size_t) (3 * l + (size_t) role)] * (uint64_t) n_expert_);
+    return m;
 }
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
@@ -6814,6 +6927,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             }
             double waited = 0.0;
             uint64_t avail = hm.available;
+#if defined(_WIN32)
+            // A solo start cannot grow an arena: only another engine exiting (#4051) or a shared arena
+            // being populated can hand over ~21 GiB.  With no other strata process running and no shared
+            // arena, the wait is a guaranteed loss (measured 2026-12-14: solo start, 0.04 GiB short,
+            // waited the full 20 s, fell back anyway).  STRATA_ARENA_RAM_WAIT_S still forces the old
+            // behavior; Linux keeps the wait (#5327's hugetlb credit and the systemd cases are Linux-only).
+            if (wait_s > 0.0 && shared_arena_file.empty() && !detail::companion_engine_alive()) {
+                std::fprintf(stderr,
+                             "strata generate: the expert arena needs %.2f GiB of RAM and %.2f GiB is available: "
+                             "no other strata process is running, so no RAM can arrive - not waiting "
+                             "(STRATA_ARENA_RAM_WAIT_S changes this)\n",
+                             (double) need / gib, (double) hm.available / gib);
+                wait_s = 0.0;
+            }
+#endif
             if (wait_s > 0.0) {
                 const bool came = detail::wait_for_ram(
                     need, wait_s, 0.25, 5.0,
