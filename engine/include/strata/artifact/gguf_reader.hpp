@@ -35,6 +35,8 @@
 
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/mapped_pages.hpp"
+#include "strata/core/page_cache_drop.hpp"
 #include "strata/artifact/model_family.hpp"
 
 #ifdef _WIN32
@@ -446,6 +448,30 @@ public:
         return it == meta_.end() ? nullptr : &it->second;
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+
+    /// Releases whole pages of a single already-copied tensor from both this process's mapping
+    /// (`madvise(MADV_DONTNEED)`) and, on Linux, the kernel page cache (`posix_fadvise(DONTNEED)`).
+    /// Rounds inward to 4 KiB page boundaries so neighbouring tensors (e.g. mmap-served experts) are
+    /// never evicted.  Respects STRATA_CACHE_DROP=auto|on|off, STRATA_NO_ARENA_CACHE_DROP=1, and
+    /// STRATA_INK_KEEP_MAPPED_PAGES=1.
+    size_t drop_tensor_cache(const TensorInfo& t, uint64_t bytes) const noexcept {
+        if (bytes == 0 || !base_ || strata::core::keep_mapped_pages() ||
+            !strata::core::page_cache_drop::should_drop_cache())
+            return 0;
+        if (data_start_ > size_ || t.offset > size_ - data_start_) return 0;
+        const uint64_t file_off = data_start_ + t.offset;
+        if (bytes > size_ - file_off) return 0;
+        const size_t dropped = strata::core::release_mapped_pages(base_ + file_off, static_cast<size_t>(bytes));
+#if !defined(_WIN32) && defined(__linux__)
+        if (fd_ >= 0) {
+            constexpr uint64_t kPage = 4096;
+            const uint64_t b = (file_off + kPage - 1) & ~(kPage - 1);
+            const uint64_t e = (file_off + bytes) & ~(kPage - 1);
+            if (e > b) (void) ::posix_fadvise(fd_, static_cast<off_t>(b), static_cast<off_t>(e - b), POSIX_FADV_DONTNEED);
+        }
+#endif
+        return dropped;
+    }
 
     // On POSIX read into the owning pool without faulting the model mapping into RSS.
     bool pread_at(uint64_t offset, void* dst, std::size_t bytes) const {

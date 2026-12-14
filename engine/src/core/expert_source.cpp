@@ -2987,41 +2987,82 @@ bool FileExpertSource::drop_mapping(std::string& why) {
 #endif
 }
 
-uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep) {
+void FileExpertSource::append_expert_spans(int64_t l, int64_t e,
+                                           std::vector<page_cache_drop::MappedFileSpan>& spans) const {
 #if defined(__linux__)
-    if (unmapped_) return 0;
-    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
-    uint64_t released = 0;
-    // the whole pages of [p, p + n): a page that also holds a neighbouring blob stays (that neighbour may be kept)
-    auto drop = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
-        const uint64_t a = ((uint64_t) (uintptr_t) p + page - 1) & ~(page - 1);
-        const uint64_t b = ((uint64_t) (uintptr_t) p + n) & ~(page - 1);
-        if (p == nullptr || b <= a) return;
-        if (madvise((void*) (uintptr_t) a, (size_t) (b - a), MADV_DONTNEED) != 0) return;
-        if (fd >= 0) (void) posix_fadvise(fd, (off_t) (off + (a - (uint64_t) (uintptr_t) p)), (off_t) (b - a), POSIX_FADV_DONTNEED);
-        released += b - a;
-    };
-    for (int64_t l = 0; l < n_layers_; ++l)
-        for (int64_t e = 0; e < n_expert_; ++e) {
-            if (keep && keep(l, e)) continue;
-            if (!role_ptr_.empty()) {
-                for (int r = 0; r < 3; ++r) {
-                    const size_t i = (size_t) (3 * l + r);
-                    const uint64_t per = role_bytes_[i];
-                    const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
-                    const size_t f = (size_t) role_file_[i];
-                    if (f >= maps_.size() || maps_[f].closed) continue;
-                    drop(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
-                }
-            } else if (const uint8_t* b = mapped_blob(l, e)) {
-                drop(b, layer_blob_bytes_[(size_t) l], fd_, (uint64_t) (b - base_));
-            }
+    if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return;
+    if (!role_ptr_.empty()) {
+        for (int r = 0; r < 3; ++r) {
+            const size_t i = (size_t) (3 * l + r);
+            if (i >= role_ptr_.size() || i >= role_bytes_.size() || i >= role_file_.size()) continue;
+            const uint64_t per = role_bytes_[i];
+            if (per == 0) continue;
+            const size_t f = (size_t) role_file_[i];
+            if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+            const uint8_t* rbase = role_ptr_[i];
+            if (rbase == nullptr || rbase < maps_[f].base) continue;
+            const uint64_t base_off = (uint64_t) (rbase - maps_[f].base);
+            if (base_off > maps_[f].bytes) continue;
+            if ((uint64_t) e > (maps_[f].bytes - base_off) / per) continue;
+            const uint64_t off = base_off + (uint64_t) e * per;
+            if (per > maps_[f].bytes - off) continue;
+            spans.push_back(page_cache_drop::MappedFileSpan{
+                maps_[f].base, maps_[f].bytes, maps_[f].fd, off, per, static_cast<uint32_t>(f)});
         }
-    return released;
+    } else if (const uint8_t* b = mapped_blob(l, e)) {
+        if (base_ == nullptr || b < base_ || (size_t) l >= layer_blob_bytes_.size()) return;
+        const uint64_t off = (uint64_t) (b - base_);
+        const uint64_t len = layer_blob_bytes_[(size_t) l];
+        if (off > mapped_bytes_ || len > mapped_bytes_ - off) return;
+        spans.push_back(page_cache_drop::MappedFileSpan{base_, mapped_bytes_, fd_, off, len, 0u});
+    }
 #else
-    (void) keep;
-    return 0;
+    (void) l; (void) e; (void) spans;
 #endif
+}
+
+page_cache_drop::MappedDropStats FileExpertSource::drop_resident_expert_pages(
+    const std::function<bool(int64_t, int64_t)>& is_resident,
+    uint64_t* out_experts_matched) {
+    if (out_experts_matched != nullptr) *out_experts_matched = 0;
+#if defined(__linux__)
+    if (unmapped_ || n_layers_ <= 0 || n_expert_ <= 0 || !is_resident) return {};
+    std::vector<page_cache_drop::MappedFileSpan> spans;
+    spans.reserve((size_t) (n_layers_ * n_expert_) * (!role_ptr_.empty() ? 3u : 1u));
+    uint64_t matched = 0;
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            if (!is_resident(l, e)) continue;
+            ++matched;
+            append_expert_spans(l, e, spans);
+        }
+    }
+    if (out_experts_matched != nullptr) *out_experts_matched = matched;
+    return page_cache_drop::drop_mapped_file_spans(std::move(spans));
+#else
+    (void) is_resident;
+    return {};
+#endif
+}
+
+page_cache_drop::MappedDropStats FileExpertSource::drop_expert_pairs(
+    const std::pair<int32_t, int32_t>* pairs, size_t n) {
+#if defined(__linux__)
+    if (unmapped_ || pairs == nullptr || n == 0 || n_layers_ <= 0 || n_expert_ <= 0) return {};
+    std::vector<page_cache_drop::MappedFileSpan> spans;
+    spans.reserve(n * (!role_ptr_.empty() ? 3u : 1u));
+    for (size_t k = 0; k < n; ++k) append_expert_spans(pairs[k].first, pairs[k].second, spans);
+    return page_cache_drop::drop_mapped_file_spans(std::move(spans));
+#else
+    (void) pairs; (void) n;
+    return {};
+#endif
+}
+
+uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep) {
+    return drop_resident_expert_pages([&](int64_t l, int64_t e) {
+               return !(keep && keep(l, e));
+           }).dropped_bytes;
 }
 
 bool FileExpertSource::drop_mapping_verified(std::string& why) {

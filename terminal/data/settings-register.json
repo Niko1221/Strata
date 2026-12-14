@@ -4220,6 +4220,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CACHE_DROP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/page_cache_drop.hpp",
+     "line": 378,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/page_cache_drop.hpp",
+     "line": 395,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "core",
+   "note": "Adaptive Linux OS page-cache drop for uploaded weights and VRAM-resident mapped experts (auto|on|off; default auto drops iff min(MemTotal, MemAvailable) < model_files + 8 GiB, keeping 64+ GiB workstations warm; off disables dropping).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CACHE_MESSAGE_BOUNDARY",
    "backends": [
     "cuda-hip",
@@ -7802,6 +7836,34 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_NO_ARENA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 45,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "core",
+   "note": "Contiguous 256B-aligned DFlash2 working/KV-ring buffer arena is on by default in engine/src/core/dflash2.cpp; =1 restores individual cudaMalloc allocations.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47687,6 +47749,34 @@
    "status": "research",
    "owner": "core",
    "note": "[reviewed] Test injection for the NaN guard. [phaseA-tests/sweep-1011.md:56]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NATIVE_DENSE_NO_ARENA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 39,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "core",
+   "note": "Contiguous 256B-aligned NativeDense device arena is on by default in engine/src/core/native_dense.cpp; =1 restores individual cudaMalloc allocations.",
    "retire_after": "",
    "retired_in": ""
   },
