@@ -133,6 +133,10 @@ int main() {
         const int rows[] = {5,5,6,6,7,7,0,0};
         int64_t pos[] = {3,4,21,22,15,16,1,2};
         check(ep2_slot_layout(rows, pos, 8, 8, 23) == 0x66778811ull, "rotated slot key");
+        check(ep2_slot_layout(rows, pos, 8, 8, 23, 23) == (ep2_identity_selection | 0x66778811ull),
+              "every row fits at the selection boundary");
+        check(ep2_slot_layout(rows, pos, 8, 8, 23, 22) == 0x66778811ull,
+              "one long row requires scoring on the same rotated layout");
         check(!ep2_slot_layout(rows, pos, 8, 8, 22), "context limit on every slot");
         check(!ep2_slot_layout(rows, pos, 8, 4, 23), "out-of-range slot");
         pos[1] = 5;

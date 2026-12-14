@@ -746,7 +746,7 @@ __global__ void share_selection_kernel(int32_t* ids, const int32_t* steps, int32
     const auto* step = steps + blockIdx.x * kStepCount;
     if (step[kStepNKv] <= step[kStepWidth]) {
         // Every cell is selected in order. Neither rank needs the mailbox.
-        if (rank == 1) for (int i = threadIdx.x; i < step[kStepWidth]; i += blockDim.x) ids[i] = i;
+        for (int i = threadIdx.x; i < step[kStepWidth]; i += blockDim.x) ids[i] = i;
         return;
     }
     const uint32_t tag = *generation;

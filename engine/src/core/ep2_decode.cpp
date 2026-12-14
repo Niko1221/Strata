@@ -29,6 +29,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -3300,6 +3301,7 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         }
     };
     const bool select = !current_ || rk == 0;
+    const bool identity = current_ && (current_->key & ep2_identity_selection);
 
     if (l == 1 && ple_enabled_) {
         if (stamps != nullptr) {
@@ -3308,19 +3310,42 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
             wait_flag_ge(R.m_ple_ready, 1u, cs);
         }
         copy_from_mapped(R.ple, R.m_ple, (int64_t) T * N, cs);
-        float* normalized = reinterpret_cast<float*>(
-            reinterpret_cast<uint8_t*>(R.ple_scratch) + ple_block_scratch_bytes());
-        sequences([&](int first, int count, float*, auto&, float* history) {
-            for (int t = first; t < first + count; ++t) {
-                if (pending) gr_write(Rt(t), R.bo + (size_t) t * N, R.inj2 + (size_t) t * HC, gs, Rt(t), cs);
-                PleOut po;
-                po.normalized = normalized;
-                po.result = Rt(t);
-                ple_block(R.ple + (size_t) t * N, Rt(t), history, R.ple_w, po, R.ple_scratch, cs);
-                ple_history_advance(history, normalized, cs);
-                if (!self_commit) copy_from_mapped(R.hist_snap + (size_t) t * HS, history, HS, cs);
+        const auto& pw = R.ple_w;
+        static const bool batch_ple = [] {
+            const char* v = std::getenv("STRATA_PLE_BATCH");
+            return !v || v[0] != '0';
+        }();
+        if (current_ && T > 1 && batch_ple && ple_native_bf16_enabled() && ple_native_postops_enabled() &&
+            (pw.key_bf16 || pw.key_native_data) && pw.value_bf16 && g.n_expert_used >= 2 * HC && ZV >= N) {
+            // Layer zero's expert outputs are dead. Borrow two T x HC x N
+            // regions for the per-slot post-ops and keep a snapshot per row.
+            if (pending) gr_write_multi(R.R, R.bo, R.inj2, gs, R.R, T, cs);
+            if (pw.key_bf16) {
+                bf16_gemv_fp32_mmvf_multi(R.ple, N, pw.key_bf16, R.xn, HC * N, N, HC * N, T, cs);
+            } else {
+                native_quantize_q8_1(R.ple, R.xq, (int) N, T, cs);
+                native_mmvq(pw.key_native_type, pw.key_native_data, R.xq, R.xn, (int) N, (int) (HC * N), T, cs);
             }
-        });
+            bf16_gemv_fp32_mmvf_multi(R.ple, N, pw.value_bf16, R.z, N, N, N, T, cs);
+            float* histories[kVerifyNarrowT]{};
+            for (int t = 0; t < T; ++t) histories[t] = slots_[slot_rows_[t]].ple[rk];
+            native_ple_postops_slot_batch(R.xn, R.R, R.z, histories, pw, R.hit_out, R.hit_out + T * HC * N,
+                                          R.lo, T, R.hist_snap, cs);
+        } else {
+            float* normalized = reinterpret_cast<float*>(
+                reinterpret_cast<uint8_t*>(R.ple_scratch) + ple_block_scratch_bytes());
+            sequences([&](int first, int count, float*, auto&, float* history) {
+                for (int t = first; t < first + count; ++t) {
+                    if (pending) gr_write(Rt(t), R.bo + (size_t) t * N, R.inj2 + (size_t) t * HC, gs, Rt(t), cs);
+                    PleOut po;
+                    po.normalized = normalized;
+                    po.result = Rt(t);
+                    ple_block(R.ple + (size_t) t * N, Rt(t), history, R.ple_w, po, R.ple_scratch, cs);
+                    ple_history_advance(history, normalized, cs);
+                    if (!self_commit) copy_from_mapped(R.hist_snap + (size_t) t * HS, history, HS, cs);
+                }
+            });
+        }
         pending = false;
     }
 
@@ -3456,8 +3481,11 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
                                 kcur, vcur, (int) (NKV * HD), count, sh, cs, mirror ? &st.host : nullptr);
             }
             const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-            if (select) native_qsa_indexer_append_steps(idx_raw + first * ID, step + kStepPos, kStepCount, count, 0,
-                                            ls.idx_k_norm, EPS, ib, sh, st.max_cells, rope_scaling(), cs);
+            // When all cells are selected, only commit needs the index. T=1
+            // commits inline. Other windows append the accepted prefix below.
+            if (select && (!identity || self_commit))
+                native_qsa_indexer_append_steps(idx_raw + first * ID, step + kStepPos, kStepCount, count, 0,
+                                                ls.idx_k_norm, EPS, ib, sh, st.max_cells, rope_scaling(), cs);
         });
 
         mm(ls.qsa_q, R.qfull, (int) N, (int) (NH * 2 * HD));
@@ -3465,7 +3493,8 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
                                  (int) sh.n_rot, EPS, rope_scaling(), R.pos, cs);
         if (format.kv_rot) fwht256_inplace_cuda(R.qcur, (int64_t) T * NH, cs);
 
-        if (select) {
+        // Both ranks generate identity ids in ep2_share_selection for short prefixes.
+        if (select && !identity) {
             bf16_gemv_fp32_mmvf_multi(R.mixed, N, ls.idx_q, R.qidx, IQ * ID, N, IQ * ID, T, cs);
             native_qsa_rms_norm_rope(R.qidx, (int) ID, ls.idx_q_norm, R.qidx, (int) (T * IQ), (int) ID,
                                      (int) sh.n_rot, EPS, rope_scaling(), pos_i, cs);
@@ -5129,7 +5158,7 @@ bool Ep2Decode::run_slots(const int* rows, int T, const int32_t* tokens, const i
     if (current_ || T < 1 || T > max_t_) { err = "ep2: invalid group window"; return false; }
     if (!wait_commit(err)) return false;
     spans_.clear();
-    const uint64_t key = ep2_slot_layout(rows, pos, T, (int) slots_.size(), ss0_->max_cells);
+    const uint64_t key = ep2_slot_layout(rows, pos, T, (int) slots_.size(), ss0_->max_cells, cap_);
     if (!key) { err = "ep2: invalid slot order or position"; return false; }
     for (int t = 0; t < T; ++t) {
         if (!t || rows[t] != rows[t-1]) spans_.push_back({rows[t], t, 0});

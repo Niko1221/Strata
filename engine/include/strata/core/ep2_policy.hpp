@@ -700,7 +700,11 @@ inline void ep2_fill_commit_buf(int64_t pos0, int n_keep, int max_t, int32_t* ou
 
 // Four bits identify a slot. Absolute positions change at replay and are never
 // part of a graph key. Require contiguous rows within every sequence.
-inline uint64_t ep2_slot_layout(const int* rows, const int64_t* pos, int T, int slots, int64_t cells) {
+// The low eight nibbles encode slot ids. The graph can skip query projection
+// and scoring only when every row selects its complete prefix.
+inline constexpr uint64_t ep2_identity_selection = 1ull << 32;
+inline uint64_t ep2_slot_layout(const int* rows, const int64_t* pos, int T, int slots, int64_t cells,
+                                int64_t selection_cap = 0) {
     if (T < 1 || T > 8 || slots < 1 || slots > 8) return 0;
     uint64_t key = 0;
     unsigned seen = 0;
@@ -713,6 +717,7 @@ inline uint64_t ep2_slot_layout(const int* rows, const int64_t* pos, int T, int 
         seen |= 1u << b;
         key = (key << 4) | (b + 1);
     }
+    if (*std::max_element(pos, pos + T) < selection_cap) key |= ep2_identity_selection;
     return key;
 }
 
