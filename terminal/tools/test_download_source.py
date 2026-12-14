@@ -247,8 +247,12 @@ class Plan(unittest.TestCase):
         rates = {"huggingface": 50 * MB, "modelscope": 60 * MB}
         with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: rates["huggingface" if "huggingface" in url else "modelscope"]):
             order, mirrors, switch = setup.qwen4_auto_plan(urls, "shard1", "UD-Q4_K_XL", 24_719_106_144)
+            s2_urls = setup.qwen4_gguf_urls("shard2", "UD-Q4_K_XL")
+            s2_order, s2_mirrors, s2_switch = setup.qwen4_auto_plan(s2_urls, "shard2", "UD-Q4_K_XL", 11_520_258_240)
         self.assertTrue(order[0].startswith("https://huggingface.co/"))
-        self.assertEqual(switch, 30 * MB)                                                    # half of what the other measured
+        self.assertIsNone(switch)                                                            # shard1: the hosts hold different bytes, a switch would start the file again
+        self.assertTrue(s2_order[0].startswith("https://huggingface.co/"))
+        self.assertEqual(s2_switch, 30 * MB)                                                 # half of what the other measured (byte-identical file: the .part goes on)
 
     def test_the_settings_other_than_automatic_measure_nothing(self):
         urls = self.urls()
@@ -320,9 +324,16 @@ class Fetch(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["www.modelscope.cn", "huggingface.co"])
         self.assertTrue(any("trying the next one (huggingface.co)" in w for w in warned), warned)
 
+    def test_shard1_never_switches_host_midway(self):
+        # Hugging Face measured 50, ModelScope 60: HF first; shard 1 differs between the hosts (blk.40), so no switch pace is given at all
+        calls, _ = self.run_fetch([None], rates=(50 * MB, 60 * MB))
+        self.assertEqual([c[0] for c in calls], ["huggingface.co"])
+        self.assertIsNone(calls[0][3])
+        self.assertEqual(calls[0][1], ())
+
     def test_a_crawl_switches_to_the_faster_other_source_and_says_so(self):
-        # Hugging Face measured 50, ModelScope 60 at the start: HF first, and a switch below 30 MB/s
-        calls, warned = self.run_fetch([setup.SourceTooSlow(2 * MB), None], rates=(50 * MB, 60 * MB))
+        # Hugging Face measured 50, ModelScope 60 at the start: HF first, and a switch below 30 MB/s (shard 2: the same bytes on both hosts)
+        calls, warned = self.run_fetch([setup.SourceTooSlow(2 * MB), None], rates=(50 * MB, 60 * MB), role="shard2")
         self.assertEqual([c[0] for c in calls], ["huggingface.co", "www.modelscope.cn"])
         self.assertEqual(calls[0][3], 30 * MB)
         self.assertIsNone(calls[1][3])                                                       # one switch only

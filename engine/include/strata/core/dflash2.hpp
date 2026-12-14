@@ -20,6 +20,7 @@
 #include "strata/kernels/dflash2.hpp"
 
 #include <cuda_runtime.h>
+#include "strata/core/green_ctx.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -177,7 +178,11 @@ public:
     int n_kv_heads() const { return NKV_; }
     int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
+    const std::string& pack_tap() const { return pack_tap_; }
+    const std::string& pack_source() const { return pack_source_; }
     cudaStream_t stream() const { return cs_; }
+    /// Opt-in G2 disjoint Green Context partition (#8962): bind drafter streams to decode_ctx.
+    void set_green_ctx(const GreenPartition* gp) { green_ = gp; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
     /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [KV heads][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
@@ -211,6 +216,7 @@ private:
     void prof_free();
 
     int device_ = -1;
+    const GreenPartition* green_ = nullptr;
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
@@ -227,6 +233,7 @@ private:
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
+    std::string pack_tap_, pack_source_;
     int64_t vocab_ = 0;
 
     // target pieces

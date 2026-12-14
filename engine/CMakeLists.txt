@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.78 LANGUAGES CXX)
+project(strata VERSION 0.1.80 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -23,6 +23,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cuda.cmake)        # NVIDIA: 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/hip.cmake)         # AMD: gfx906 compat, Strata's prompt kernels on HIP
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_gpu_engine.cmake)    # the GPU engine both of them build
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/mgpu.cmake)        # strata_mgpu: the shared multi-GPU layer (topology probe, planner, transports), P0
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/comm.cmake)        # strata_comm: expert-parallel dispatch, one copy per card (STRATA_UNIEP_MULTICAST), tests
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/bridge.cmake)      # strata_bridge: the hybrid cache translator (.strata-bridge), opt-in library + tests
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -444,6 +446,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  # token-budgeted sub-chunk prefill yield beside decoding writers (STRATA_PREFILL_YIELD_TOKENS)
+  add_executable(prefill_yield_test tests/program/prefill_yield_test.cpp)
+  target_compile_features(prefill_yield_test PRIVATE cxx_std_17)
+  add_test(NAME prefill_yield_test COMMAND prefill_yield_test)
   # KKT shared-memory layout arithmetic for sm_75 (host-only, no CUDA device).
   add_executable(gdn_chunk_layout_test tests/program/gdn_chunk_layout_test.cpp)
   target_include_directories(gdn_chunk_layout_test PRIVATE include)
@@ -517,6 +523,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
   target_include_directories(qsa_query_rows_test PRIVATE include)
   add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
+  # Qwen4-35B-A3B Phase 1 (PRs 1.1-1.5) standalone logic verification suite (no GPU).
+  add_executable(test_q4_phase1_logic tests/qwen4/test_q4_phase1_logic.cpp)
+  target_include_directories(test_q4_phase1_logic PRIVATE include)
+  add_test(NAME test_q4_phase1_logic COMMAND test_q4_phase1_logic)
 
   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)
@@ -676,11 +686,15 @@ if(STRATA_BUILD_TESTS)
   add_executable(nvfp4_device_dispatch_test tests/prefill/nvfp4_device_dispatch_test.cpp)
   target_include_directories(nvfp4_device_dispatch_test PRIVATE include)
   add_test(NAME nvfp4_device_dispatch_test COMMAND nvfp4_device_dispatch_test)
-  # REVIEW-NV: the #8211 card rule (strata/core/nv8211.hpp) and Tier-1 / Tier-2 CUDA default tables (nv_defaults.cpp)
-  add_executable(nv8211_rule_test tests/core/nv8211_rule_test.cpp src/core/nv_defaults.cpp)
+  # REVIEW-NV: the #8211 card rule (strata/core/nv8211.hpp): opt-in on every card, the 12.0 SKU table, the switches
+  add_executable(nv8211_rule_test tests/core/nv8211_rule_test.cpp)
   target_include_directories(nv8211_rule_test PRIVATE include)
-  target_link_libraries(nv8211_rule_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME nv8211_rule_test COMMAND nv8211_rule_test)
+
+  # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
+  add_executable(env_flag_test tests/core/env_flag_test.cpp)
+  target_include_directories(env_flag_test PRIVATE include)
+  add_test(NAME env_flag_test COMMAND env_flag_test)
 
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
   # keeps the selection (header-only, no GPU)
@@ -1001,6 +1015,12 @@ strata_cpu_tests()
 
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
+
+# expert-parallel dispatch, one copy per destination card (STRATA_UNIEP_MULTICAST, opt-in): its tests and kernels
+strata_comm()
+
+# the hybrid cache translator between Qwen hybrid models (.strata-bridge sidecars): a library and its tests, opt-in
+strata_bridge()
 
 # CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip
 # to device memory in the hottest loops the engine has, and nothing on the build machine says so without -Xptxas -v

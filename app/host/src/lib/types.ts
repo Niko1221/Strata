@@ -232,7 +232,7 @@ export interface TunnelState { status: 'idle' | 'starting' | 'connected' | 'stop
 
 export interface ServingState {
   tunnel?: TunnelState;
-  sharing?: { active: boolean; url: string | null; warning?: string | null };
+  sharing?: { active: boolean; url: string | null; urls?: { interfaceName: string; url: string }[]; warning?: string | null };
   revision?: number;
   running: boolean;
   baseUrl: string;

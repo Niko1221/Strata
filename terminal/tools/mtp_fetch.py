@@ -525,21 +525,31 @@ FAMILY_ALIASES = {
 }
 
 
-def family_repo(family: str) -> str:
-    """Pinned resolve base URL for a named model family, honouring HF_ENDPOINT and STRATA_SOURCE=modelscope."""
+def _modelscope_repo(repo):
+    ms = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
+    return ms + "/models/%s/resolve/master/" % repo
+
+
+def _family_checkpoint(family):
+    """Choose the URL and tensor hashes together. A mirror's hostname does not identify the checkpoint."""
     key = FAMILY_ALIASES.get((family or "").strip().lower())
     if not key:
         raise ValueError("unknown family %r (expected one of: %s)" % (family, ", ".join(sorted(FAMILY_ALIASES))))
     source = (os.environ.get("STRATA_SOURCE") or "").strip().lower()
     if source in ("ms", "modelscope"):
-        ms = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
-        repo = QWEN4_REPO if key == "qwen4-35b-a3b" else "Qwen/Qwen3.8-Flash-Next"
-        return ms + "/models/%s/resolve/master/" % repo
+        if key == "qwen4-35b-a3b":
+            return _modelscope_repo(QWEN4_REPO), SHA256_QWEN4
+        return _modelscope_repo("Qwen/Qwen3.8-Flash-Next"), SHA256
     hf = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
     if key == "qwen4-35b-a3b":
-        return hf + "/%s/resolve/%s/" % (QWEN4_REPO, QWEN4_REVISION)
+        return hf + "/%s/resolve/%s/" % (QWEN4_REPO, QWEN4_REVISION), SHA256_QWEN4
     rev = os.environ.get("STRATA_MTP_REVISION") or PINNED_REVISION
-    return hf + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % rev
+    return hf + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % rev, SHA256 if rev == PINNED_REVISION else {}
+
+
+def family_repo(family: str) -> str:
+    """Resolve base URL for a named family."""
+    return _family_checkpoint(family)[0]
 
 
 def repo_label(url: str) -> str:
@@ -560,7 +570,9 @@ def pins() -> dict:
     revision (SHA256 above).  Qwen4-35B-A3B (the GGUF build's draft layer, #7909): its pinned revision on Hugging Face (or a mirror of it,
     HF_ENDPOINT) or ModelScope's copy, which serves the repository's current files - every tensor is checked either way."""
     if "/%s/" % QWEN4_REPO in REPO:
-        if "/resolve/%s/" % QWEN4_REVISION in REPO or "modelscope" in REPO.split("/")[2]:
+        # Setup can pass the configured ModelScope fallback as --repo even in automatic source mode.
+        if ("/resolve/%s/" % QWEN4_REVISION in REPO or REPO == _modelscope_repo(QWEN4_REPO)
+                or "modelscope" in REPO.split("/")[2]):
             return SHA256_QWEN4
         return {}
     return SHA256 if REPO == PINNED else {}
@@ -649,7 +661,7 @@ def inventory(out):
     return rows
 
 
-def fetch(out, only):
+def fetch(out, only, table=None):
     inv_path = os.path.join(out, "mtp-inventory.json")
     tdir = os.path.join(out, "tensors")
     inv = None
@@ -679,7 +691,8 @@ def fetch(out, only):
     print("  The draft layer's tensors: %d (%.2f GB), read from %s (%s)" % (len(todo), sum(r["bytes"] for r in todo) / 1e9, source, repo_label(REPO)),
           file=sys.stderr, flush=True)
     Watchdog(progress, source).start()
-    table = pins()
+    if table is None:
+        table = pins()
     if not table:
         print("  [!]  %s: this revision has no pinned SHA-256 for its tensors, so they are used as downloaded and not checked" % source,
               file=sys.stderr, flush=True)
@@ -734,12 +747,14 @@ def fetch(out, only):
         json.dump(manifest, f, indent=1)
 
 
-def verify(out):
+def verify(out, table=None):
     """#327: the fetched tensors against SHA256 -> the names that are missing or wrong.  [] when they are right, or
     when there is nothing to check (no tensors/, or STRATA_MTP_REVISION names another revision).  A tensor's verdict
     is kept in tensors/verified.json by size and mtime, so a later run hashes only what changed."""
     tdir = os.path.join(out, "tensors")
-    if not pinned() or not os.path.isdir(tdir):
+    if table is None:
+        table = pins()
+    if not table or not os.path.isdir(tdir):
         return []
     stamp_path = os.path.join(tdir, "verified.json")
     try:
@@ -748,7 +763,7 @@ def verify(out):
     except (OSError, ValueError):
         stamps = {}
     bad, good = [], {}
-    for name, want in sorted(pins().items()):
+    for name, want in sorted(table.items()):
         path = os.path.join(tdir, name + ".bin")
         if not os.path.exists(path):
             bad.append(name)
@@ -783,20 +798,24 @@ def main():
     a = ap.parse_args()
     if a.family and a.repo:
         ap.error("--family and --repo cannot be used together")
+    table = None
     if a.family:
-        REPO = family_repo(a.family)
+        REPO, table = _family_checkpoint(a.family)
     elif a.repo:
         REPO = a.repo if a.repo.endswith("/") else a.repo + "/"
     if a.cmd == "verify":                           # offline: the hashes are the pinned revision's
-        bad = verify(a.out)
+        bad = verify(a.out, table)
         for name in bad:
             print("MTP tensor missing or corrupt: %s" % name, file=sys.stderr)
         sys.exit(BAD if bad else 0)
     exit_with_parent()
     lock = lock_folder(a.out) if a.cmd == "fetch" else None
     try:
+        # Falling back to main changes the download URL, not the expected tensor hashes.
+        if table is None:
+            table = pins()
         resolve_repo()
-        inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only)
+        inventory(a.out) if a.cmd == "inventory" else fetch(a.out, a.only, table)
     except netpolicy.NetFailure as e:                # the server did not answer, or no connection: one plain sentence, not a traceback
         print("  [X]  " + e.headline("the draft layer"), file=sys.stderr)
         print("       " + e.next_step(), file=sys.stderr)

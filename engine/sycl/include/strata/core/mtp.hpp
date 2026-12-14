@@ -52,6 +52,9 @@ public:
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
     bool native_experts() const { return native_experts_; }
+#if defined(STRATA_HAVE_Q4S)
+    bool q4s_experts() const { return q4s_experts_; }
+#endif
     int expert_gu_type() const { return expert_layout_.gu_type; }
     int expert_d_type() const { return expert_layout_.d_type; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
@@ -256,6 +259,9 @@ private:
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     bool native_experts_ = false;
+#if defined(STRATA_HAVE_Q4S)
+    bool q4s_experts_ = false;
+#endif
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
@@ -296,6 +302,11 @@ private:
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+    float* q4s_xr_ = nullptr;
+    float* q4s_gu_ = nullptr;
+    float* q4s_act_ = nullptr;
+#endif
     float* sh_scratch_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;

@@ -12,6 +12,7 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -2930,12 +2931,38 @@ static bool dense_i8_tc_k512_hw_ok(int& out_dev) {
     return v > 0;
 }
 
-static bool dense_i8_tc_k512_ok() {
+static int dense_i8_tc_k512_mode() {
     static const int env_mode = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_K512");
         if (e == nullptr || e[0] == '\0') return -1;
         return e[0] == '0' ? 0 : 1;
     }();
+    return env_mode;
+}
+
+static int dense_i8_tc_fuse_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
+        if (e == nullptr || e[0] == '\0') return -1;
+        return e[0] == '0' ? 0 : 1;
+    }();
+    return mode;
+}
+
+bool dense_i8_tc_q8_small_fuse_enabled() {
+    const int mode = dense_i8_tc_fuse_mode();
+    return dense_i8_tc_k512_mode() != 0 && (mode == 1 || (mode < 0 && strata::nv8211_current()));
+}
+
+// A separate packed copy leaves the original GGUF blocks intact. In-place packing
+// replaces them with codes followed by scales, which neither fused kernel reads.
+static bool q8_inplace_weights(const void* weights) {
+    const int8_t* qs = nullptr;
+    return native_q8_0_packed_lookup(weights, &qs, nullptr, nullptr, nullptr) && qs == weights;
+}
+
+static bool dense_i8_tc_k512_ok() {
+    const int env_mode = dense_i8_tc_k512_mode();
     if (env_mode == 0) return false;
     int dev = 0;
     if (!dense_i8_tc_k512_hw_ok(dev)) return false;
@@ -3113,8 +3140,10 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
             dense_i8_tc_decode_ksplit_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else if (T <= 24) {
             dense_i8_tc_decode_ksplit_kernel<GT, 3><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
-        } else {
+        } else if (T <= 32) {
             dense_i8_tc_decode_ksplit_kernel<GT, 4><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+        } else {
+            dense_i8_tc_decode_ksplit_kernel<GT, 4><<<dim3(grid, 2u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         }
     };
 
@@ -3151,6 +3180,8 @@ bool dense_i8_tc_q8_multi_mmvq(
     const bool has2 = (w2 != nullptr);
     if (has2 && (y2 == nullptr || n_out2 <= 0)) return false;
     if (!has2 && (y2 != nullptr || n_out2 != 0)) return false;
+    if (dense_i8_tc_fuse_mode() == 0 || q8_inplace_weights(w0) || q8_inplace_weights(w1) ||
+        (has2 && q8_inplace_weights(w2))) return false;
 
 #if STRATA_VERIFY_MAX_T > 32
     if (T > 32 && dense_i8_tc_l2act_ok(ggml_type, w0, x_q8_1, n_in, T)) return false;
@@ -3300,6 +3331,7 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
 bool dense_i8_tc_q8_multi_mmvq(const void* x_q8_1, int n_in, int T, const DenseI8TcQ8Out* outs, int n_outs,
                                void* stream) {
 #if !defined(__HIPCC__)
+    if (dense_i8_tc_fuse_mode() == 0 || dense_i8_tc_k512_mode() == 0) return false;
     int dev_unused = 0;
     if (!dense_i8_tc_supported() || !dense_i8_tc_k512_hw_ok(dev_unused)) return false;
     if (x_q8_1 == nullptr || outs == nullptr || n_outs < 2 || n_outs > 3 || T < 1 || T > 8 || n_in <= 0 ||
@@ -3309,7 +3341,7 @@ bool dense_i8_tc_q8_multi_mmvq(const void* x_q8_1, int n_in, int T, const DenseI
     args.n_outs = n_outs;
     for (int i = 0; i < n_outs; ++i) {
         if (outs[i].weights == nullptr || outs[i].y == nullptr || outs[i].n_out <= 0 || (outs[i].n_out % 16) != 0 ||
-            (((uintptr_t) outs[i].weights & 15u) != 0))
+            (((uintptr_t) outs[i].weights & 15u) != 0) || q8_inplace_weights(outs[i].weights))
             return false;
     }
     args.w0 = reinterpret_cast<const uint8_t*>(outs[0].weights);

@@ -1,7 +1,7 @@
 /**
  * Response settings for agent turns.
  *
- * The chat's own path sends the Expert sampling (temperature, top-p, top-k, repeat penalty, seed) and the composer's thinking budget with
+ * The chat's own path sends non-default Expert sampling (temperature, top-p, top-k, repeat penalty, seed) and the composer's thinking budget with
  * every request. The agent's requests are made by the Harness, which has no place for either, so they never reached the model. The agent's
  * model route goes through the small forwarding endpoint below (on this computer only), which adds exactly the fields that differ from the
  * defaults and passes everything else through untouched; with every setting at its default the request and the reply pass byte for byte.

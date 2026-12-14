@@ -3,13 +3,13 @@
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 
 namespace strata::core {
 
@@ -17,21 +17,6 @@ namespace {
 bool off(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '0';
-}
-
-bool on(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
-}
-
-bool perf_defaults_enabled() {
-    const char* v = std::getenv("STRATA_PERF_DEFAULTS");
-    return !(v != nullptr && v[0] == '0');
-}
-
-bool tier2_fast_enabled() {
-    const char* v = std::getenv("STRATA_TIER2_FAST");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
 constexpr bool is_hip_build() {
@@ -42,24 +27,37 @@ constexpr bool is_hip_build() {
 #endif
 }
 
-constexpr bool is_non_cuda_gpu_build() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL) || defined(STRATA_GPU_METAL)
-    return true;
-#else
-    return false;
+enum class Preset { none, performance, reduced_prefill };
+
+Preset cuda_preset(int cc, bool defaults026) {
+    if (defaults026 || (cc != 86 && cc != 89 && cc != 120)) return Preset::none;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__)
+    // Only CUDA and HIP q4_lite builds define STRATA_Q4_OPT. The architecture tables
+    // handle the per-card off switches before this preset can add any entries.
+    if (!q4_opt_enabled()) return Preset::none;
+    const char* perf = std::getenv("STRATA_PERF_DEFAULTS");
+    const bool want_perf = perf && perf[0] == '1' && perf[1] == '\0';
+    if (perf && !want_perf) return Preset::none;
+    const char* fast = std::getenv("STRATA_TIER2_FAST");
+    if (fast && fast[0] == '1' && fast[1] == '\0' && !q4_arch_exact()) return Preset::reduced_prefill;
+    if (want_perf) return Preset::performance;
 #endif
+    return Preset::none;
+}
+
+void append_preset(std::vector<std::pair<std::string, std::string>>& t, int cc, Preset preset) {
+    if (preset == Preset::none) return;
+    t.emplace_back("STRATA_GDN_W64_PIPE", "12");
+    t.emplace_back("STRATA_DF2_KV_FUSE", "1");
+    t.emplace_back("STRATA_IQ3_SH9", "1");
+    t.emplace_back("STRATA_ROUTER_FUSED", "1");
+    if (cc == 120) t.emplace_back("STRATA_HC_Q8_UP_FAST", "1");
+    if (preset == Preset::reduced_prefill) {
+        t.emplace_back("STRATA_PF_R16", "1");
+        t.emplace_back("STRATA_PF_DM16", "1");
+    }
 }
 }  // namespace
-
-const char* nv_perf_preset_name(int major, int minor, bool defaults026) {
-    if (is_non_cuda_gpu_build() || defaults026) return "legacy";
-    const int cc = strata::cc_of(major, minor);
-    const char* arch_var = cc == 120 ? "STRATA_SM120_PERF" : (cc == 86 ? "STRATA_SM86_PERF" : (cc == 89 ? "STRATA_SM89_PERF" : nullptr));
-    if (arch_var == nullptr || off(arch_var)) return "legacy";
-    if (tier2_fast_enabled()) return "tier2-fast";
-    if (perf_defaults_enabled()) return "tier1-0ulp";
-    return "legacy";
-}
 
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     const int cc = strata::cc_of(major, minor);
@@ -85,9 +83,35 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     std::vector<std::pair<std::string, std::string>> t;
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
-    const bool perf_defaults_on = !is_non_cuda_gpu_build() && !defaults026 && perf_defaults_enabled();
-    const bool tier2_fast_on = !is_non_cuda_gpu_build() && !defaults026 && tier2_fast_enabled();
-    if (mj == 8 && mn == 6) {
+    if (mj == 8 && mn == 0) {
+        // Ampere datacenter (NVIDIA A100 / A30 / CMP 170HX, sm_80).  Active when STRATA_SM80_PERF=1 or STRATA_Q4_ARCH=1; STRATA_SM80_PERF=0 and STRATA_DEFAULTS=026 leave it out.
+        if (!q4_arch_flag("STRATA_SM80_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_ADAPT_LAG", "2"},
+            {"STRATA_ATTN_DAILY", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_GU_SWIGLU", "1"},
+            {"STRATA_QSA_ROWS", "1"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_HC_UPMIX", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_PLE_COMPACT", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_PF_FUSED_KQ", "1"},
+            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+        };
+#ifdef STRATA_Q4_OPT
+        if (strata::core::q4_opt_enabled()) {
+            t.push_back({"STRATA_QFUSE", "1"});
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+        }
+#endif
+        if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
+    } else if (mj == 8 && mn == 6) {
         if (off("STRATA_SM86_PERF")) return t;
         t = {
             // 148-nv, RTX 3060 + RTX A4000 (IQ3_XXS, default flags, 8 pairs): the stack +9.6% / +14.6% (8/8 each), identity gate IDENTICAL.
@@ -130,31 +154,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
-        if (perf_defaults_on) {
-            // Tier-1 0-ULP defaults verified safe & beneficial on sm_86 (PR #8860; STRATA_PERF_DEFAULTS=0 reverts to origin/main legacy defaults).
-            // Never enables sm_120-only switches (DF2_SM120_GEMM, HC_Q8_UP_FAST, MXFP8).
-            t.push_back({"STRATA_SM86_PERF", "1"});
-            t.push_back({"STRATA_GDN_W64_PIPE", "12"});
-            t.push_back({"STRATA_DF2_OVERLAP_CTX", "1"});
-            t.push_back({"STRATA_DF2_KV_FUSE", "1"});
-            t.push_back({"STRATA_IQ3_SH9", "1"});
-            t.push_back({"STRATA_ROUTER_FUSED", "1"});
-            t.push_back({"STRATA_KV_STREAM_FAST", "1"});
-#if defined(__linux__)
-            t.push_back({"STRATA_KV_HOST_LAZY", "1"});
-#endif
-        }
-        if (tier2_fast_on) {
-            // Opt-in Tier-2 umbrella preset on sm_86 (STRATA_TIER2_FAST=1, default OFF; non-MXFP8 subset).
-            // STRATA_QSA_SPLIT_ATTN stays manual opt-in (excluded from Tier-2 preset: @lucasezer isolated a 3/3
-            // single-tool get_weather failure on GSQ-RCO-IQ3_XXS under STRATA_QSA_SPLIT_ATTN=1 on RTX 3090).
-            t.push_back({"STRATA_PF_R16", "1"});
-            t.push_back({"STRATA_PF_DM16", "1"});
-            t.push_back({"STRATA_PROMPT_ATTN_P2", "3"});
-            t.push_back({"STRATA_GDN_TC_NP", "1"});
-            t.push_back({"STRATA_DENSE_I8_TC_MIN_T", "5"});
-            t.push_back({"STRATA_DENSE_I8_TC_Q8_ONLY", "1"});
-        }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 8 && mn == 9) {
@@ -184,33 +183,60 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_PREFILL_CPU_SHARE_MAX", "6144"},
         };
-        if (perf_defaults_on) {
-            // Tier-1 0-ULP defaults verified safe & beneficial on sm_89 (PR #8860; STRATA_PERF_DEFAULTS=0 reverts to origin/main legacy defaults).
-            // Never enables sm_120-only switches (DF2_SM120_GEMM, HC_Q8_UP_FAST, MXFP8).
-            t.push_back({"STRATA_SM89_PERF", "1"});
-            t.push_back({"STRATA_GDN_W64_PIPE", "12"});
-            t.push_back({"STRATA_DF2_OVERLAP_CTX", "1"});
-            t.push_back({"STRATA_DF2_KV_FUSE", "1"});
-            t.push_back({"STRATA_IQ3_SH9", "1"});
-            t.push_back({"STRATA_ROUTER_FUSED", "1"});
-            t.push_back({"STRATA_KV_STREAM_FAST", "1"});
-#if defined(__linux__)
-            t.push_back({"STRATA_KV_HOST_LAZY", "1"});
+#ifdef STRATA_Q4_OPT
+        if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {
+            t.push_back({"STRATA_QFUSE", "1"});
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+        }
 #endif
-        }
-        if (tier2_fast_on) {
-            // Opt-in Tier-2 umbrella preset on sm_89 (STRATA_TIER2_FAST=1, default OFF; non-MXFP8 subset + ANY_SMS for <48-SM Ada cards).
-            // STRATA_QSA_SPLIT_ATTN stays manual opt-in (see sm_86 comment on @lucasezer's GSQ-RCO-IQ3_XXS tool-calling finding).
-            t.push_back({"STRATA_PF_R16", "1"});
-            t.push_back({"STRATA_PF_DM16", "1"});
-            t.push_back({"STRATA_PROMPT_ATTN_P2", "3"});
-            t.push_back({"STRATA_GDN_TC_NP", "1"});
-            t.push_back({"STRATA_DENSE_I8_TC_MIN_T", "5"});
-            t.push_back({"STRATA_DENSE_I8_TC_Q8_ONLY", "1"});
-            t.push_back({"STRATA_GDN_TC_ANY_SMS", "1"});
-        }
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
+    } else if (mj == 9 && mn == 0) {
+        // Hopper datacenter (NVIDIA H100 / H200 / GH200, sm_90).  Active when STRATA_SM90_PERF=1 or STRATA_Q4_ARCH=1; STRATA_SM90_PERF=0 and STRATA_DEFAULTS=026 leave it out.
+        if (!q4_arch_flag("STRATA_SM90_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_HC_UPMIX", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_PLE_COMPACT", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+        };
+#ifdef STRATA_Q4_OPT
+        if (strata::core::q4_opt_enabled()) {
+            t.push_back({"STRATA_Q4_D_PDL", "1"});
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+        }
+#endif
+        if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
+    } else if (mj == 10 && (mn == 0 || mn == 3)) {
+        // Datacenter Blackwell (NVIDIA B200 / B300 / GB200, sm_100 / sm_103).  Active when STRATA_SM100_PERF=1 or STRATA_Q4_ARCH=1; STRATA_SM100_PERF=0 and STRATA_DEFAULTS=026 leave it out.
+        if (!q4_arch_flag("STRATA_SM100_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_HC_UPMIX", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_PLE_COMPACT", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_PF_FUSED_KQ", "1"},
+            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+            {"STRATA_PREFILL_NVFP4", "w4a4"},
+        };
+#ifdef STRATA_Q4_OPT
+        if (strata::core::q4_opt_enabled()) {
+            t.push_back({"STRATA_Q4_D_PDL", "1"});
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+        }
+#endif
+        if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 12 && mn == 0) {
         // RTX 50 / PRO Blackwell (compute capability 12.0; a gfx12 HIP card reports 12.0 too, but this table is applied by the CUDA build only).  STRATA_SM120_PERF=0 and STRATA_DEFAULTS=026 leave it out.
         if (off("STRATA_SM120_PERF") || defaults026) return t;
@@ -237,15 +263,12 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_PREFILL_NVFP4", "w4a4"},
         };
-        const bool nv8211_on = nv8211_main_card_flag() >= 0
-            ? (nv8211_main_card_flag() != 0)
-            : (!off("STRATA_NV8211") && (perf_defaults_on || on("STRATA_SM120_PERF") || on("STRATA_NV8211")));
 #ifdef STRATA_Q4_OPT
         // Qwen4-35B-A3B (q4_lite build only, RTX 5090 sm_120): keep the forked shared-expert stream low-priority
         // in the captured verify graph (STRATA_GRAPH_PRIO=1) and launch gate/up separately (STRATA_LFUSE_PAIR=0)
         // so sh_cs_ does not saturate SMs against concurrent MoE kernels; bitwise identical by construction.
-        // STRATA_Q4_OPT=0, STRATA_SM120_PERF=0, STRATA_PERF_DEFAULTS=0, STRATA_DEFAULTS=026, or explicit env vars override these.
-        if (strata::core::q4_opt_enabled() && nv8211_on) {   // REVIEW-NV M4: a #8211 addition (strata/core/nv8211.hpp)
+        // STRATA_Q4_OPT=0, STRATA_SM120_PERF=0, STRATA_DEFAULTS=026, or explicit env vars override these.
+        if (strata::core::q4_opt_enabled() && nv8211_main_card_flag() != 0) {   // REVIEW-NV M4: a #8211 addition, opt-in (strata/core/nv8211.hpp)
             t.push_back({"STRATA_GRAPH_PRIO", "1"});
             t.push_back({"STRATA_LFUSE_PAIR", "0"});
             // Unlock batch mixer overlap (GDN/QSA side streams), multi-slot QSA stream opt, and contiguous slot runs.
@@ -253,55 +276,14 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
             t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
         }
+        if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {
+            t.push_back({"STRATA_Q4_D_PDL", "1"});
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+        }
 #endif
         // CUDA 13.0+ bit-exact windowed PLE post-ops + history snapshot on verify layer 1 (STRATA_DF_PLE=0 turns it off).
-        if (strata::df_ple_default(cudart_version, is_hip_build(), major, minor) && nv8211_on) {
+        if (strata::df_ple_default(cudart_version, is_hip_build(), major, minor) && nv8211_main_card_flag() != 0) {
             t.push_back({"STRATA_DF_PLE", "1"});
-        }
-        if (perf_defaults_on) {
-            // Tier-1 0-ULP defaults verified bit-exact on sm_120 across 4 quants (PR #8860).
-            // STRATA_PERF_DEFAULTS=0 reverts cleanly to origin/main legacy defaults; every individual switch stays overridable.
-            t.push_back({"STRATA_SM120_PERF", "1"});
-            t.push_back({"STRATA_QSA_ROWS", "1"});
-            t.push_back({"STRATA_GR_DOWN_NOSPILL", "1"});
-            t.push_back({"STRATA_GDN_W64_PIPE", "12"});
-            t.push_back({"STRATA_GDN_BV8", "1"});
-            t.push_back({"STRATA_DF2_OVERLAP_CTX", "1"});
-            t.push_back({"STRATA_DF2_KV_FUSE", "1"});
-            t.push_back({"STRATA_DF2_SM120_GEMM", "1"});
-            t.push_back({"STRATA_DF2_ATTN_SPLIT", "1"});
-            t.push_back({"STRATA_HC_Q8_UP_FAST", "1"});
-            t.push_back({"STRATA_IQ3_SH9", "1"});
-            t.push_back({"STRATA_ROUTER_FUSED", "1"});
-            t.push_back({"STRATA_KV_STREAM_FAST", "1"});
-#if defined(__linux__)
-            t.push_back({"STRATA_KV_HOST_LAZY", "1"});
-#endif
-        }
-        if (tier2_fast_on) {
-            // Opt-in Tier-2 umbrella preset on sm_120 (STRATA_TIER2_FAST=1, default OFF; needle-verified).
-            // Reduced-precision paths are NEVER enabled by default; every individual switch stays overridable.
-            // STRATA_DENSE_I8_TC_Q8_ONLY=1 avoids regressions on non-Q8 dense layers (e.g. GSQ-RCO-IQ3_S).
-            // STRATA_HC_Q8_Q4=1 only enters launch_q8_t when q8_down/q8_up exist (auto-no-ops on BF16-HC packs).
-            // STRATA_PF_FUSE_INJECT=1 is required by STRATA_PF_MXFP8_HCDOWN=1 for fused xn->MXFP8 write.
-            // STRATA_QSA_SPLIT_ATTN stays manual opt-in (excluded after @lucasezer isolated a 3/3 single-tool get_weather
-            // failure on GSQ-RCO-IQ3_XXS under STRATA_QSA_SPLIT_ATTN=1 across both MTP and DFlash2).
-            t.push_back({"STRATA_PF_MXFP8", "1"});
-            t.push_back({"STRATA_PF_MXFP8_MIN_N", "512"});
-            t.push_back({"STRATA_PF_MXFP8_HCDOWN", "1"});
-            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
-            t.push_back({"STRATA_PF_SG_DOT", "1"});
-            t.push_back({"STRATA_PF_MXFP8_MOE", "1"});
-            t.push_back({"STRATA_PF_MXFP8_IQD", "1"});
-            t.push_back({"STRATA_PF_MXFP8_N512", "1"});
-            t.push_back({"STRATA_PF_OWN_CHUNK", "1"});
-            t.push_back({"STRATA_PF_R16", "1"});
-            t.push_back({"STRATA_PF_DM16", "1"});
-            t.push_back({"STRATA_PROMPT_ATTN_P2", "3"});
-            t.push_back({"STRATA_GDN_TC_NP", "1"});
-            t.push_back({"STRATA_DENSE_I8_TC_MIN_T", "5"});
-            t.push_back({"STRATA_DENSE_I8_TC_Q8_ONLY", "1"});
-            t.push_back({"STRATA_HC_Q8_Q4", "1"});
         }
         // 0.2.17 (owner yes 11-19), a card of 16 GiB or less: the PCIe share also fills the expert cache (not bit-exact: CPU and GPU round differently; the tier is not deterministic).
         // BW-9 (2x RTX 5060 Ti 16 GB, UD-Q4_K_XL, DFlash2 spec 6, tail skip OFF, product flags, 3 paired rounds; phaseA-tests/bw/RESULTS-BW-F.md): decode +4 to +43% by kind (medians 1.087 to 1.325, 3 of 3 rounds up),
@@ -388,25 +370,27 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PREFILL_NVFP4", "w4a4"},
         };
+#ifdef STRATA_Q4_OPT
+        if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {
+            t.push_back({"STRATA_Q4_D_PDL", "1"});
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+        }
+#endif
         // a 12.1 part reports its unified memory, far above 16 GiB, so ADAPT_FETCH stays off and on-device verify hit planning turns on
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     }
+    // Keep user-requested presets separate from the automatic card defaults above.
+    append_preset(t, cc, cuda_preset(cc, defaults026));
     return t;
 }
 
 std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version) {
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
-    const bool d026 = strata::qwen_defaults_026();
-    const bool sm86 = mj == 8 && mn == 6;
-    const bool sm89 = mj == 8 && mn == 9;
-    const bool sm120 = mj == 12 && mn == 0;
-    const char* preset = nv_perf_preset_name(major, minor, d026);
-    const bool tier2_active = (std::strcmp(preset, "tier2-fast") == 0);
     std::vector<std::string> set;
-    bool fetch_set = false, split_set = false;
-    for (const auto& kv : nv_default_env(major, minor, d026, main_vram_bytes, cudart_version)) {
+    bool fetch_set = false, split_set = false, reduced_prefill_set = false;
+    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
         _putenv_s(kv.first.c_str(), kv.second.c_str());
@@ -416,25 +400,32 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
         if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
+        if (kv.first == "STRATA_PF_R16" || kv.first == "STRATA_PF_DM16") reduced_prefill_set = true;
     }
     adapt_fetch_default_flag() = fetch_set;
     gdn_split_default_flag() = split_set;
-    if (!is_non_cuda_gpu_build() && (sm120 || sm86 || sm89)) {
-        std::fprintf(stderr,
-                     "strata: perf_defaults=%s (%s; %zu switches applied; STRATA_PERF_DEFAULTS=0 for legacy, STRATA_TIER2_FAST=1 for tier2-fast)\n",
-                     preset, sm120 ? "sm_120" : sm86 ? "sm_86" : "sm_89", set.size());
-    }
     if (!set.empty()) {
+        const bool sm80 = mj == 8 && mn == 0;
+        const bool sm86 = mj == 8 && mn == 6;
+        const bool sm89 = mj == 8 && mn == 9;
+        const bool sm90 = mj == 9 && mn == 0;
+        const bool sm100 = mj == 10 && (mn == 0 || mn == 3);
         const bool sm121 = mj == 12 && mn == 1;
-        // sm_86 / sm_89 / sm_70 / sm_60: bit-exact switches (unless STRATA_TIER2_FAST=1). sm_121: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
+        // sm_86 / sm_89 / sm_70 / sm_60: bit-exact switches.  sm_121 / sm_100: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
         // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
+        const bool sm120 = mj == 12 && mn == 0;
         const bool sm70 = mj == 7 && (mn == 0 || mn == 2);
+        const char* arch_label = sm80 ? "sm_80 (Ampere)" : sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm90 ? "sm_90 (Hopper)"
+                               : sm100 ? "sm_100 (Blackwell)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)";
+        const char* perf_env   = sm80 ? "STRATA_SM80_PERF" : sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm90 ? "STRATA_SM90_PERF"
+                               : sm100 ? "STRATA_SM100_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF";
+        const bool has_026     = sm80 || sm89 || sm90 || sm100 || sm121 || sm120 || sm70;
         // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
-        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
-                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)",
-                     set.size(), sm121 || fetch_set || tier2_active ? "" : "exact ",
-                     sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF",
-                     sm89 || sm121 || sm120 || sm70 ? ", as does STRATA_DEFAULTS=026" : "",
+        const bool preset = cuda_preset(cc, strata::qwen_defaults_026()) != Preset::none;
+        std::fprintf(stderr, "strata: %s: %zu %sspeed switches %s (%s=0 turns them off%s; a switch you set is kept%s): ",
+                     arch_label, set.size(), sm100 || sm121 || fetch_set || preset ? "" : "exact ",
+                     reduced_prefill_set ? "enabled with reduced prefill precision" : preset ? "enabled with preset" : "on by default",
+                     perf_env, has_026 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");

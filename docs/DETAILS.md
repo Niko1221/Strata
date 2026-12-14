@@ -1306,6 +1306,24 @@ them on your own card.
 | `STRATA_KEEP_EMPTY_TURNS=1`, `STRATA_TOPK_STREAM=0` | | See [TROUBLESHOOTING.md](TROUBLESHOOTING.md). | |
 | HIP `STRATA_DENSE_MMQ=1`, `STRATA_HIP_ADAPT_KERNEL_COPY=1` | HIP | See [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration). | |
 
+### Optional CUDA presets for q4_lite
+
+On sm_86, sm_89 or sm_120, a CUDA build of `q4_lite` can try a group of switches at once.
+Both presets are off unless you ask for one. Each kernel still checks whether it can run.
+
+- `STRATA_PERF_DEFAULTS=1` requests `STRATA_GDN_W64_PIPE=12`, `STRATA_DF2_KV_FUSE=1`,
+  `STRATA_IQ3_SH9=1` and `STRATA_ROUTER_FUSED=1`. On sm_120 it also requests `STRATA_HC_Q8_UP_FAST=1`.
+- `STRATA_TIER2_FAST=1` requests that group plus **reduced precision while reading the prompt**.
+  It sets `STRATA_PF_R16=1` for the scaled residual and `STRATA_PF_DM16=1` for eligible expert down rows.
+  Both use FP16. Answers can change. `STRATA_EXACT=1` or `STRATA_Q4_ARCH_EXACT=1` ignores this preset.
+  You can still request the first group separately.
+
+An individual setting you supply wins, including zero. Neither preset sets `STRATA_PROMPT_ATTN_P2` or
+`STRATA_QSA_SPLIT_ATTN`, changes expert placement policy or enables the #8211 group.
+To return to the normal settings, remove both preset variables and restart. `STRATA_PERF_DEFAULTS=0`,
+`STRATA_DEFAULTS=026`, `STRATA_Q4_OPT=0` or the card's own off switch (for example `STRATA_SM86_PERF=0`)
+also blocks both groups. The presets leave your individual settings in place.
+
 ### CUDA opt-in kernels (sm_80 and newer)
 
 Each was measured as an A/B on an RTX 3060 and an RTX A4000; the gain is small there and larger on the Turing cards the authors
@@ -1558,8 +1576,8 @@ decode, but their greedy output was not yet shown identical to 0.1.75.1, so they
   other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
   `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
 - Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
-  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
-  `STRATA_HC_Q8_FAST`).
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`), and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
+  `STRATA_HC_Q8_FAST`; `ssp` accumulation matches the released exact order). Opt-in 0-ULP decode kernels on CUDA sm_80+ (`q4_lite`): `STRATA_HC_SOA128=1` (in-place 16B SoA LDG.128 HC Q8_0 down + 512-CTA direct-to-MMA up, +0.0 MiB steady-state VRAM) and `STRATA_GDN_PIPE_T8=1` (zero-spill 2-warp double-buffered `cp.async.cg` GDN recurrence for `T>=2`).
 - On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
 - strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (CMake default
   OFF). The CUDA 13 packages (Windows and Linux) are built with it, so an RTX 50 / RTX PRO 6000 owner can opt in; with neither switch set
