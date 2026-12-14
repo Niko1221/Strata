@@ -79,3 +79,15 @@ ready: http://127.0.0.1:8080/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/m
 <home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA1: 457 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 611 to the config's args (or lower --max-context)
 <home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA2: 425 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 643 to the config's args (or lower --max-context)
 <home>/Strata-v0230/strata-qwen4-q8-df2.log:strata serve: CUDA3: 358 MiB of VRAM free with everything loaded - LOW: its window graphs are captured on first use and need room too, and a full card can stall a request; add --vram-reserve-later-mib 710 to the config's args (or lower --max-context)
+
+=== df2_auto_tuned (2k T=0.0 + 2k T=1.0, equal-length pair vs 10,20,30) ===
+strata serve: prompt 120593 tokens = 0 reused + 120593 read in 26658 ms (4523.6 tok/s), 1488 generated in 16383 ms (90.8 tok/s), drafts accepted 874 of 1283, 6 checkpoints
+strata serve: decode expert cache hit rate: 97.0% (588481 hits / 606726 lookups); 314 more read by the GPU over PCIe or from another GPU (0.1% of all 607040 routed)
+strata serve: suffix drafts: 23 windows, 37 of 53 drafts accepted
+strata serve: decode expert cache hit rate: 96.8% (215933 hits / 222979 lookups); 61 more read by the GPU over PCIe or from another GPU (0.0% of all 223040 routed)
+strata serve: suffix drafts: 4 windows, 4 of 11 drafts accepted
+strata serve: prompt 120601 tokens = 114688 reused + 5913 read in 5836 ms (1013.1 tok/s), 1488 generated in 17694 ms (84.1 tok/s), drafts accepted 817 of 1417, 6 checkpoints
+strata serve: decode expert cache hit rate: 98.4% (657328 hits / 668088 lookups); 72 more read by the GPU over PCIe or from another GPU (0.0% of all 668160 routed)
+strata serve: suffix drafts: 24 windows, 41 of 74 drafts accepted
+strata serve: decode expert cache hit rate: 98.4% (234638 hits / 238377 lookups); 23 more read by the GPU over PCIe or from another GPU (0.0% of all 238400 routed)
+strata serve: suffix drafts: 2 windows, 3 of 4 drafts accepted
