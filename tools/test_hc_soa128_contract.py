@@ -102,6 +102,19 @@ class TestHcSoa128Contract(unittest.TestCase):
         parity_src = GR_PARITY.read_text(encoding="utf-8", errors="replace")
         self.assertEqual(audit_hc_soa128_sources(fused_src, parity_src), [])
 
+    def test_fast_kernel_locks_only_on_cuda_13_2_and_newer(self) -> None:
+        # int-0232: the lock moved the default greedy output on CUDA 13.0 (the release toolkit); 13.2+ keeps the drift fix, 13.0 / 12.9 / HIP
+        # keep the released order
+        src = FUSED_GR.read_text(encoding="utf-8")
+        gate = src.split("#define STRATA_GR_FAST_SSP_LOCKED 1", 1)[0].rsplit("#if", 1)[1]
+        self.assertIn("__CUDACC_VER_MINOR__ >= 2", gate)
+        self.assertIn("!defined(__HIPCC__)", gate)
+        body = extract_function_body(src, "gr_down_q8_fast_kernel")
+        self.assertEqual(body.count("#if STRATA_GR_FAST_SSP_LOCKED"), 2)
+        self.assertEqual(body.count("gr_ssp4_released(r)"), 2)
+        self.assertEqual(body.count("gr_ssp4_locked(r)"), 2)
+        self.assertIn("return r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;", extract_function_body(src, "gr_ssp4_released"))
+
     def test_loader_rejects_failed_inplace_repack(self) -> None:
         loader = (ROOT / "engine/src/core/native_dense.cpp").read_text(encoding="utf-8")
         repack = loader.split("if (hc_q8_env() && strata::kernels::fused_gr_hc_soa128_enabled())", 1)[1]
