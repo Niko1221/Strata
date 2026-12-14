@@ -8524,9 +8524,11 @@ def kv_check_config(cfg_path: Path) -> None:
     env = cfg.get("env", {}) or {}
     def val(flag):
         return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
-    kv = val("--kv") or "int8"
     ctx_raw = val("--max-context")
     ctx = int(ctx_raw) if (ctx_raw or "").isdigit() else None
+    # an unnamed config runs the engine default: fp16 up to 8K, int8 above (the release's naming rule - setup
+    # writes fp16 by leaving the flag out there, except on a low-VRAM card where it names int8 explicitly)
+    kv = val("--kv") or ("fp16" if ctx is not None and ctx <= 8192 else "int8")
     resident = "--kv-resident" in args
     window = env.get("STRATA_KV_WINDOW") == "1"
     s = env.get("STRATA_KV_WINDOW_S"); r = env.get("STRATA_KV_WINDOW_R"); b = env.get("STRATA_KV_WINDOW_BATCH")
@@ -8565,6 +8567,10 @@ def kv_check_config(cfg_path: Path) -> None:
     elif kv == "k8v4":
         bits = 6.375
         note = "hybrid: INT8 K + 4-bit V, 816 B/cell"
+    elif kv in ("fp8", "k8v8"):
+        bits = 8.25
+        note = ("E4M3 bytes in the INT8 layout (one fp16 scale per 64 values)" if kv == "fp8"
+                else "INT8 K and V (the other families' format)")
     elif kv == "fp16":
         bits = 16.5
         note = "no quantization at all"
@@ -10668,6 +10674,12 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision, kv=None):
     if local:
         eng = install_local_engine(Path(local), gpu, hip, llama, vision)
         meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+        if kv_needs_own_engine(kv, meta.get("flavor")):
+            # the same refusal as on the ready-made path below: a local build without the q4u32 flavor (e.g. an
+            # upstream build named by --engine-dir) would refuse the format at start, so setup must not write it
+            fail(f"{kv} is a format of this tree's engine (0.1.80-q4u32), and the engine here is "
+                 + (f"a {meta.get('flavor')} build" if meta.get("flavor") else "an upstream build, which has no such mode"),
+                 "name another format (--kv int8), or use an engine built from this tree: --engine-dir <the build folder>")
         return llama, eng, meta, meta.get("lib_dirs") or [], gpu, vision
     if hip and WIN:                                    # AMD on Windows: the ready-made HIP engine (no compiler)
         eng = None if a.build else get_prebuilt_hip(a.prebuilt, gpu)

@@ -720,10 +720,10 @@ class KVCheckConfig(unittest.TestCase):
     """--kv-check: only an arm with a window reader is refused beside --kv-resident.  q4_0/int8 start with the
     window off (the engine disables it), so the pair is not a dead pair there."""
 
-    def check(self, kv, resident=True):
+    def check(self, kv, resident=True, ctx=131072):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "strata-test.json"
-            args = ["--max-context", "131072", "--kv", kv] + (["--kv-resident", "32768"] if resident else [])
+            args = ["--max-context", str(ctx)] + (["--kv", kv] if kv else []) + (["--kv-resident", "32768"] if resident else [])
             p.write_text(json.dumps({"args": args, "env": {"STRATA_KV_WINDOW": "1"}}))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -748,6 +748,19 @@ class KVCheckConfig(unittest.TestCase):
         out = self.check("q4u32", resident=False)
         self.assertIn("engine starts:  yes", out)
         self.assertIn("OK: window active", out)
+
+    def test_fp8_and_k8v8_are_known_modes(self):
+        for kv in ("fp8", "k8v8"):
+            out = self.check(kv)
+            self.assertIn("8.25/cell", out, kv)
+            self.assertNotIn("unknown mode", out, kv)
+            self.assertIn("engine starts:  yes", out, kv)
+
+    def test_an_unnamed_config_up_to_8k_reads_as_fp16(self):
+        out = self.check(None, ctx=4096)
+        self.assertIn("KV mode:        fp16", out)
+        self.assertIn("16.50/cell", out)
+        self.assertIn("engine starts:  yes", out)
 
 
 class SmallCardTip(unittest.TestCase):

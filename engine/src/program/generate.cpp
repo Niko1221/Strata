@@ -2999,7 +2999,9 @@ static bool pcie_auto_split_ok() {
 // 655 tok/s), so a part that cannot serve it must not get the grid by default.  The condition is therefore exactly the
 // one `hip_wmma_usable()` uses for an unset STRATA_HIP_WMMA: gfx12 AND the matrix-core prompt attention's default
 // (kGfx12WmmaDefaultOn, measured on Windows in A.17-A.22).  A hand-set STRATA_HIP_WMMA=0 keeps fp16, because that is
-// the "no prompt path" state; on CUDA nothing changes (mode 4 exists, but it was neither built nor measured on this
+// the "no prompt path" state, and =auto does too: it picks per call (a batch of STRATA_HIP_WMMA_MIN_Q or more), so
+// a small prompt would run the grid through the decode kernel instead.  A forced =1 counts as on.  On CUDA nothing
+// changes (mode 4 exists, but it was neither built nor measured on this
 // branch).  Above 8K of context only: up to 8K the release kept fp16, and the grid was measured against the 8-bit the
 // release kept above 8K - a start of 8K or less with no --kv therefore stays fp16 (A.20-A.23, A.28).
 [[maybe_unused]] static const char* kv_default_mode(int64_t max_context) {
@@ -3020,7 +3022,7 @@ static bool pcie_auto_split_ok() {
         return "fp16";
     }
     const char* w = std::getenv("STRATA_HIP_WMMA");
-    if (w != nullptr && w[0] == '0') return "fp16";
+    if (w != nullptr && (w[0] == '0' || std::strcmp(w, "auto") == 0)) return "fp16";   // =auto picks the prompt path per call; the format default must not promise it for every prompt
     return strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName) && strata::core::kGfx12WmmaDefaultOn
                ? "q4u32" : "fp16";
 #else

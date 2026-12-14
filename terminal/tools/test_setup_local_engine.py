@@ -141,6 +141,42 @@ class BuildFolders(unittest.TestCase):
             self.assertEqual(setup.local_engine_build(), build)
 
 
+class LocalKvGuard(unittest.TestCase):
+    """engine_step's local-engine path must refuse a q4u32 format for a build without the q4u32 flavor,
+    exactly like the ready-made path: setup must not write a config the engine refuses at start."""
+
+    def step_with_local_engine(self, *, flavor):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        eng = Path(tmp.name) / "engine"
+        eng.mkdir()
+        (eng / setup.EXE).write_bytes(b"engine")
+
+        def fake_install(src, gpu, hip, llama, vision):
+            meta = {"source": "local", "version": "0.1.80", **({"flavor": flavor} if flavor else {})}
+            (eng / "BUILD.json").write_text(json.dumps(meta), encoding="utf-8")
+            return eng
+
+        a = self.args(engine_dir="/some/build", build=False, prebuilt="x", prebuilt_given=True)
+        with mock.patch.object(setup, "install_local_engine", fake_install), \
+                mock.patch.object(setup, "llama_override", lambda: None), \
+                mock.patch.object(setup, "event", lambda *a, **k: None), \
+                mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True):
+            return setup.engine_step(a, {"arch": "gfx1200"}, True, False, None, "none", kv="q4u32")
+
+    @staticmethod
+    def args(**kw):
+        return argparse.Namespace(**kw)
+
+    def test_an_upstream_local_build_is_refused_for_q4u32(self):
+        with self.assertRaises(SystemExit):
+            self.step_with_local_engine(flavor="")
+
+    def test_a_q4u32_local_build_is_accepted(self):
+        llama, eng, meta, lib_dirs, gpu, vision = self.step_with_local_engine(flavor="q4u32")
+        self.assertEqual(meta.get("flavor"), "q4u32")
+
+
 class NamedFormats(unittest.TestCase):
     """A format of this tree's engine is written only for an engine that has it: an upstream build refuses it at start."""
 
