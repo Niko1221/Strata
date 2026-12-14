@@ -178,6 +178,51 @@ hint under its `loaded ... GiB at ...` line.
 that runs the engine takes effect at the next logon. Log off and on after granting it. Until then the startup log says
 large pages were refused. `terminal\tools\windows\enable_large_pages.ps1` (run as Administrator) grants it to the current account.
 
+### A faster engine start (NVIDIA; `STRATA_ARENA_PREFAULT`, `STRATA_DENSE_UPLOAD_THREADS`, `STRATA_EARLY_ARENA`)
+
+On Windows with an NVIDIA card, three changes shorten the engine's load. All are on by default there, and each has a
+switch that restores the old way. None is built for Linux, macOS, AMD (HIP) or Intel Arc (SYCL).
+
+**Measured on:** RTX 3090 24 GB, Core Ultra 9 285K, 95 GB DDR5-6800, a PCIe 5 SSD reading 11.2 GiB/s, IQ3_S at a
+262,144-token context, large pages off, v0.2.29. The engine alone, from its start to `READY`, 8 starts per build,
+interleaved, each row adding one change to the row above:
+
+| Build | Median to `READY` | Range |
+| --- | ---: | ---: |
+| Before | 16.65 s | 16.34-18.05 s |
+| With the prefault | 11.80 s | 11.68-12.01 s |
+| With the prefault and the threaded dense upload | 10.55 s | 10.34-10.70 s |
+| With all three | 9.02 s | 8.85-10.61 s |
+
+- **The arena's pages are touched by several threads before it is pinned** (`STRATA_ARENA_PREFAULT`). Left to
+  `cudaHostRegister`, the first touch of the 46.8 GiB expert arena runs on one thread inside it; min(16, hardware
+  threads) threads took 0.58-0.84 s here, and the arena was ready at 9.82 s instead of 14.68 s (medians).
+  `STRATA_ARENA_PREFAULT=0` leaves the first touch to `cudaHostRegister`; `=N` sets the threads. Not used with large
+  pages, a shared arena file, an arena that is not pinned (integrated GPU), or `STRATA_NUMA_ARENA=1` (that placement
+  touches the pages itself).
+- **The projection matrices are uploaded by 8 threads** (`STRATA_DENSE_UPLOAD_THREADS`). Windows does not read a mapped
+  file ahead, so one copy per matrix took its page faults 4 KiB at a time. With 8 threads, each reading 8 MiB pieces
+  into pinned buffers, the draft layer finished loading at 2.41 s instead of 3.52 s (medians).
+  `STRATA_DENSE_UPLOAD_THREADS=1` restores the single copy. `STRATA_DENSE_CHECKSUM=1` prints a hash of the matrices as
+  the GPU holds them, for checking that both ways give the same bytes.
+- **The expert arena is loaded from the start** (`STRATA_EARLY_ARENA`). Before, it was read only after the dense
+  weights, the draft layer and the output head. Now a thread pins it and reads the experts into it while those load;
+  the arena was ready at 7.06 s instead of 8.60 s (medians). The other loads share the drive with it meanwhile and
+  take longer; the bytes read are the same, only their order changes, so on a slower drive the gain may be smaller. It
+  starts only when the free RAM covers the arena plus the larger of the RAM floor (`--conversation-cache-min-free-mib`,
+  at least 8 GiB) and `--ram-keep-gib`; otherwise the start is as before, with the line
+  `STRATA_EARLY_ARENA: expert read not started: ...` saying why. Not used with two GPUs (a layer split, also one that
+  `--split-skip-if-fits` later drops, or helper caches), a pin cap, a shared arena file, `--mmap-experts`, a Q4S pack,
+  `STRATA_PIN_BY_NEED=1` or `STRATA_DEFERRED_REGISTER=1`. If the early read fails, or the experts end up coming from
+  another source, a `STRATA_EARLY_ARENA: the early arena is not used (...)` line says so and the arena is freed or
+  loaded as before. The PLE direct-read probe runs while the drive is shared: when it reads below its slow mark, it
+  waits for the expert read and measures again, and that start is about 1.5 s slower (here 2 of the 8 starts, the
+  10.39 s and 10.61 s ones). `STRATA_EARLY_ARENA=0` turns it off.
+
+The loaded weights do not change: the expert arena's checksum (`STRATA_VERIFY_ARENA=1`) is the same on the build
+before, with all three on, and with the prefault and the early arena off; the projection matrices hash the same with
+1 upload thread and with 8.
+
 ---
 
 ## Linux

@@ -1439,6 +1439,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ARENA_PREFAULT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/pinned.cu",
+     "line": 1126,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:181",
+    "docs/DETAILS.md:197",
+    "docs/DETAILS.md:200"
+   ],
+   "first_commit": "36c1ea7e6e",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "36c1ea7e6e",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "",
+   "note": "Windows with CUDA only: min(16, hardware threads) threads touch the expert arena's 4 KB pages before cudaHostRegister. 0 leaves the first touch to cudaHostRegister (the earlier behaviour); N sets the threads. Not used with large pages, a shared arena file, an unregistered arena or STRATA_NUMA_ARENA=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ARENA_RAM_FALLBACK",
    "backends": [
     "cuda-hip"
@@ -6365,6 +6402,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_CHECKSUM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 793,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:206"
+   ],
+   "first_commit": "d67f3af86b",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "d67f3af86b",
+   "last_date": "2026-12-10",
+   "status": "research",
+   "owner": "",
+   "note": "Windows with CUDA only: 1 prints a hash of the projection matrices as the GPU holds them, to check that the threaded and serial uploads give the same bytes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_F32",
    "backends": [
     "cuda"
@@ -6758,6 +6830,43 @@
    "status": "research",
    "owner": "sycl/core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_UPLOAD_THREADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_dense.cpp",
+     "line": 251,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "8",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:181",
+    "docs/DETAILS.md:203",
+    "docs/DETAILS.md:206"
+   ],
+   "first_commit": "d67f3af86b",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "d67f3af86b",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "",
+   "note": "Windows with CUDA only: the projection matrices are uploaded by 8 threads through pinned staging. 1 restores the single cudaMemcpy per matrix (the earlier behaviour); N sets the threads.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -9428,6 +9537,45 @@
    "status": "research",
    "owner": "sycl/program",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EARLY_ARENA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6079,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:181",
+    "docs/DETAILS.md:208",
+    "docs/DETAILS.md:214",
+    "docs/DETAILS.md:217",
+    "docs/DETAILS.md:220"
+   ],
+   "first_commit": "23357ee638",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "23357ee638",
+   "last_date": "2026-12-10",
+   "status": "rollback",
+   "owner": "",
+   "note": "Windows with CUDA only: the expert arena is registered and read on its own thread from the start, while the dense weights, the draft layer and the head load. 0 loads it after them (the earlier behaviour). Not started for two GPUs, a pin cap, a shared arena file, --mmap-experts, a Q4S pack, pin by need, deferred registration, or without RAM for the arena plus the floor kept free.",
    "retire_after": "",
    "retired_in": ""
   },
