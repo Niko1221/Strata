@@ -6565,7 +6565,7 @@ class Service:
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
 
@@ -6989,8 +6989,9 @@ class Service:
                                         parse_special=True,
                                     )
                                 else:
+                                    no_think = "<think></think>" if self.family == "qwen4" else "<think>\n\n</think>\n\n"
                                     extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                            + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                                            + "\n<|im_start|>assistant\n" + no_think
                                                             + (forced_text or ""), parse_special=True)
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()

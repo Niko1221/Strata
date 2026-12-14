@@ -215,6 +215,17 @@ class ServerRetry(unittest.TestCase):
         self.assertTrue(note.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
         self.assertEqual(self.metric("strata:tool_markup_retries_total"), 1)
 
+    def test_qwen4_family_retries_too(self):
+        """#9638: the hold was armed only for family None, so a Qwen4 server sent dead markup as text. The retry turn
+        closes with Qwen4's empty think block."""
+        self.start(["</think>\n\nChecking.\n" + call("exec", command="ls"), call("pwsh", command="ls")])
+        self.svc.set_family("qwen4")
+        self.addCleanup(lambda: self.svc.set_family(None))
+        b = self.chat()
+        self.assertEqual([c["function"]["name"] for c in b["choices"][0]["message"]["tool_calls"]], ["pwsh"])
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertTrue(self.tok.decode(self.engine.prompts[1]).endswith("<|im_start|>assistant\n<think></think>"))
+
     def test_the_hint_names_the_closest_declared_tool(self):
         self.start(["</think>\n\n" + call("read_file", file_path="a.txt"), call("read", file_path="a.txt")])
         b = self.chat()
