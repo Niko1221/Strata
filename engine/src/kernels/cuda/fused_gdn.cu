@@ -1,6 +1,7 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/kernels/hp_control.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -17,9 +19,28 @@ static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "fused_gdn is
 constexpr int RG = 4;           // row groups
 constexpr int RPG = S / RG;     // 32 rows per thread
 
+template <bool STRICT_FP32>
+__device__ __forceinline__ float gdn_decay_f(float raw_gate) {
+    if constexpr (STRICT_FP32) {
+        if (!isfinite(raw_gate)) return 0.0f;
+        return expf(raw_gate > 0.0f ? 0.0f : raw_gate);
+    } else {
+        return __expf(raw_gate);
+    }
+}
+
+template <bool STRICT_FP32>
+__device__ __forceinline__ float gdn_sanitize_state_f(float v) {
+    if constexpr (STRICT_FP32) {
+        return isfinite(v) ? v : 0.0f;
+    } else {
+        return v;
+    }
+}
+
 // SILU: the output gate is SiLU(z) (Qwen3.6, qwen35moe) instead of sigmoid(z) (Flash-Next); a compile-time flag, so
 // the sigmoid instantiation is the kernel it was.
-template <bool SILU, bool CHECK_FINITE = false>
+template <bool SILU, bool CHECK_FINITE = false, bool STRICT_FP32 = true>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict__ state, const float* __restrict__ q,
                                                                const float* __restrict__ k, const float* __restrict__ v,
                                                                const float* __restrict__ gate,
@@ -44,7 +65,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     __syncthreads();
-    const float g = __expf(gate[head]);
+    const float g = gdn_decay_f<STRICT_FP32>(gate[head]);
     float kv = 0.0f;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
@@ -56,12 +77,13 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     [[maybe_unused]] bool nonfinite = false;
 #pragma unroll
     for (int r = 0; r < RPG; ++r) {
-        s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+        const float s_next = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+        if constexpr (CHECK_FINITE) {
+            if (!isfinite(s_next)) nonfinite = true;
+        }
+        s[r] = gdn_sanitize_state_f<STRICT_FP32>(s_next);
         o = fmaf(s[r], sq[rg * RPG + r], o);
         base[r * row_stride] = s[r];
-        if constexpr (CHECK_FINITE) {
-            if (!isfinite(s[r])) nonfinite = true;
-        }
     }
     red_o[rg][col] = o;
     __syncthreads();
@@ -92,7 +114,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
 }
 
 // Evolved float4 128-bit vectorized GDN recurrence (256 threads = 32x8, single-warp RMSNorm with zero extra barrier).
-template <bool SILU, bool CHECK_FINITE = false>
+template <bool SILU, bool CHECK_FINITE = false, bool STRICT_FP32 = true>
 __global__ void __launch_bounds__(256) gdn_step_norm_vec4_kernel(
     float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
@@ -118,7 +140,7 @@ __global__ void __launch_bounds__(256) gdn_step_norm_vec4_kernel(
 #pragma unroll
     for (int r = 0; r < RPG4; ++r) s[r] = base[r * row_stride4];
     __syncthreads();
-    const float g = __expf(__ldg(gate + head));
+    const float g = gdn_decay_f<STRICT_FP32>(__ldg(gate + head));
     const float b = __ldg(beta + head);
     float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
@@ -147,18 +169,22 @@ __global__ void __launch_bounds__(256) gdn_step_norm_vec4_kernel(
     for (int r = 0; r < RPG4; ++r) {
         const float kr = sk[rg * RPG4 + r];
         const float qr = sq[rg * RPG4 + r];
-        s[r].x = fmaf(g, s[r].x, kr * delta.x);
-        s[r].y = fmaf(g, s[r].y, kr * delta.y);
-        s[r].z = fmaf(g, s[r].z, kr * delta.z);
-        s[r].w = fmaf(g, s[r].w, kr * delta.w);
+        const float sx = fmaf(g, s[r].x, kr * delta.x);
+        const float sy = fmaf(g, s[r].y, kr * delta.y);
+        const float sz = fmaf(g, s[r].z, kr * delta.z);
+        const float sw = fmaf(g, s[r].w, kr * delta.w);
+        if constexpr (CHECK_FINITE) {
+            if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz) || !isfinite(sw)) nonfinite = true;
+        }
+        s[r].x = gdn_sanitize_state_f<STRICT_FP32>(sx);
+        s[r].y = gdn_sanitize_state_f<STRICT_FP32>(sy);
+        s[r].z = gdn_sanitize_state_f<STRICT_FP32>(sz);
+        s[r].w = gdn_sanitize_state_f<STRICT_FP32>(sw);
         o.x = fmaf(s[r].x, qr, o.x);
         o.y = fmaf(s[r].y, qr, o.y);
         o.z = fmaf(s[r].z, qr, o.z);
         o.w = fmaf(s[r].w, qr, o.w);
         base[r * row_stride4] = s[r];
-        if constexpr (CHECK_FINITE) {
-            if (!isfinite(s[r].x) || !isfinite(s[r].y) || !isfinite(s[r].z) || !isfinite(s[r].w)) nonfinite = true;
-        }
     }
     red_o[rg][col4] = o;
     __syncthreads();
@@ -221,7 +247,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_kernel(float* __restrict__ hist
     h[c] = y;
 }
 
-template <bool SILU, bool CHECK_FINITE = false>
+template <bool SILU, bool CHECK_FINITE = false, bool STRICT_FP32 = true>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_batch_kernel(
     float* __restrict__ state, const float* __restrict__ qkv_batch, int qkv_stride,
     const float* __restrict__ gate, const float* __restrict__ beta, const float* __restrict__ z,
@@ -253,7 +279,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_batch_kernel(
             sk[tid] = kt[qh * S + tid];
         }
         __syncthreads();
-        const float g = __expf(gate[(size_t)t * h_v + head]);
+        const float g = gdn_decay_f<STRICT_FP32>(gate[(size_t)t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
@@ -264,7 +290,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_batch_kernel(
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            const float s_next = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            if constexpr (CHECK_FINITE) {
+                if (!isfinite(s_next)) nonfinite = true;
+            }
+            s[r] = gdn_sanitize_state_f<STRICT_FP32>(s_next);
             o = fmaf(s[r], sq[rg * RPG + r], o);
         }
         red_o[rg][col] = o;
@@ -401,21 +431,27 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
     }
     const bool aligned16 = ((((uintptr_t) state | (uintptr_t) q | (uintptr_t) k | (uintptr_t) v |
                               (uintptr_t) z | (uintptr_t) gamma | (uintptr_t) y) & 15u) == 0u);
-    if (aligned16) {
-        if (error) {
-            gdn_step_norm_vec4_kernel<SILU, true><<<(unsigned) h_v, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+    const bool strict = hp_gdn_strict_fp32_enabled();
+    auto launch = [&](auto strict_tag) {
+        constexpr bool kStrict = decltype(strict_tag)::value;
+        if (aligned16) {
+            if (error) {
+                gdn_step_norm_vec4_kernel<SILU, true, kStrict><<<(unsigned) h_v, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+                    state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, error);
+            } else {
+                gdn_step_norm_vec4_kernel<SILU, false, kStrict><<<(unsigned) h_v, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+                    state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
+            }
+        } else if (error) {
+            gdn_step_norm_kernel<SILU, true, kStrict><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
                 state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, error);
         } else {
-            gdn_step_norm_vec4_kernel<SILU, false><<<(unsigned) h_v, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+            gdn_step_norm_kernel<SILU, false, kStrict><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
                 state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
         }
-    } else if (error) {
-        gdn_step_norm_kernel<SILU, true><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
-            state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, error);
-    } else {
-        gdn_step_norm_kernel<SILU, false><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
-            state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr);
-    }
+    };
+    if (strict) launch(std::true_type{});
+    else launch(std::false_type{});
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gdn_step_norm: %s\n", cudaGetErrorString(e));
@@ -450,7 +486,7 @@ void fused_gdn_conv_l2_batch(float* history, const float* qkv_batch, const float
 }
 
 // Evolved float4 128-bit vectorized batch GDN recurrence (FLA/ICLR2025 register-resident state + single-warp RMSNorm).
-template <bool SILU, bool CHECK_FINITE = false>
+template <bool SILU, bool CHECK_FINITE = false, bool STRICT_FP32 = true>
 __global__ void __launch_bounds__(256) gdn_step_norm_vec4_batch_kernel(
     float* __restrict__ state, const float* __restrict__ qkv_batch, int qkv_stride,
     const float* __restrict__ gate, const float* __restrict__ beta, const float* __restrict__ z,
@@ -484,7 +520,7 @@ __global__ void __launch_bounds__(256) gdn_step_norm_vec4_batch_kernel(
             reinterpret_cast<float4*>(sk)[tid] = __ldg(reinterpret_cast<const float4*>(kt + qh * S) + tid);
         }
         __syncthreads();
-        const float g = __expf(__ldg(gate + (size_t)t * h_v + head));
+        const float g = gdn_decay_f<STRICT_FP32>(__ldg(gate + (size_t)t * h_v + head));
         const float b = __ldg(beta + (size_t)t * h_v + head);
         float4 kv = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
@@ -510,10 +546,17 @@ __global__ void __launch_bounds__(256) gdn_step_norm_vec4_batch_kernel(
         for (int r = 0; r < RPG4; ++r) {
             const float kr = sk[rg * RPG4 + r];
             const float qr = sq[rg * RPG4 + r];
-            s[r].x = fmaf(g, s[r].x, kr * delta.x);
-            s[r].y = fmaf(g, s[r].y, kr * delta.y);
-            s[r].z = fmaf(g, s[r].z, kr * delta.z);
-            s[r].w = fmaf(g, s[r].w, kr * delta.w);
+            const float sx = fmaf(g, s[r].x, kr * delta.x);
+            const float sy = fmaf(g, s[r].y, kr * delta.y);
+            const float sz = fmaf(g, s[r].z, kr * delta.z);
+            const float sw = fmaf(g, s[r].w, kr * delta.w);
+            if constexpr (CHECK_FINITE) {
+                if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz) || !isfinite(sw)) nonfinite = true;
+            }
+            s[r].x = gdn_sanitize_state_f<STRICT_FP32>(sx);
+            s[r].y = gdn_sanitize_state_f<STRICT_FP32>(sy);
+            s[r].z = gdn_sanitize_state_f<STRICT_FP32>(sz);
+            s[r].w = gdn_sanitize_state_f<STRICT_FP32>(sw);
             o.x = fmaf(s[r].x, qr, o.x); o.y = fmaf(s[r].y, qr, o.y);
             o.z = fmaf(s[r].z, qr, o.z); o.w = fmaf(s[r].w, qr, o.w);
         }
@@ -574,21 +617,27 @@ void fused_gdn_step_norm_silu_batch(float* state, const float* qkv_batch, int qk
     }
     const bool aligned16 = ((((uintptr_t)state | (uintptr_t)qkv_batch | (uintptr_t)z | (uintptr_t)gamma |
                               (uintptr_t)y) & 15u) == 0u) && ((qkv_stride & 3) == 0);
-    if (aligned16) {
-        if (error) {
-            gdn_step_norm_vec4_batch_kernel<true, true><<<(unsigned)h_v, dim3(32, 8), 0, (cudaStream_t)stream>>>(
+    const bool strict = hp_gdn_strict_fp32_enabled();
+    auto launch = [&](auto strict_tag) {
+        constexpr bool kStrict = decltype(strict_tag)::value;
+        if (aligned16) {
+            if (error) {
+                gdn_step_norm_vec4_batch_kernel<true, true, kStrict><<<(unsigned)h_v, dim3(32, 8), 0, (cudaStream_t)stream>>>(
+                    state, qkv_batch, qkv_stride, gate, beta, z, gamma, eps, y, h_k, h_v, n_tokens, error);
+            } else {
+                gdn_step_norm_vec4_batch_kernel<true, false, kStrict><<<(unsigned)h_v, dim3(32, 8), 0, (cudaStream_t)stream>>>(
+                    state, qkv_batch, qkv_stride, gate, beta, z, gamma, eps, y, h_k, h_v, n_tokens, nullptr);
+            }
+        } else if (error) {
+            gdn_step_norm_batch_kernel<true, true, kStrict><<<(unsigned)h_v, dim3(S, RG), 0, (cudaStream_t)stream>>>(
                 state, qkv_batch, qkv_stride, gate, beta, z, gamma, eps, y, h_k, h_v, n_tokens, error);
         } else {
-            gdn_step_norm_vec4_batch_kernel<true, false><<<(unsigned)h_v, dim3(32, 8), 0, (cudaStream_t)stream>>>(
+            gdn_step_norm_batch_kernel<true, false, kStrict><<<(unsigned)h_v, dim3(S, RG), 0, (cudaStream_t)stream>>>(
                 state, qkv_batch, qkv_stride, gate, beta, z, gamma, eps, y, h_k, h_v, n_tokens, nullptr);
         }
-    } else if (error) {
-        gdn_step_norm_batch_kernel<true, true><<<(unsigned)h_v, dim3(S, RG), 0, (cudaStream_t)stream>>>(
-            state, qkv_batch, qkv_stride, gate, beta, z, gamma, eps, y, h_k, h_v, n_tokens, error);
-    } else {
-        gdn_step_norm_batch_kernel<true, false><<<(unsigned)h_v, dim3(S, RG), 0, (cudaStream_t)stream>>>(
-            state, qkv_batch, qkv_stride, gate, beta, z, gamma, eps, y, h_k, h_v, n_tokens, nullptr);
-    }
+    };
+    if (strict) launch(std::true_type{});
+    else launch(std::false_type{});
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "fused_gdn_step_norm_silu_batch: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

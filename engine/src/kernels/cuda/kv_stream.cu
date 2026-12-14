@@ -418,26 +418,36 @@ void hp_stage_selected(const QsaAttnPools& stage, const KvHostPools& host, int f
     (void)logged;
 }
 
-__global__ void hp_mix_rows(float* r, int dim) {
+__global__ void hp_mix_rows(float* r, int dim, int guard, int mix_num) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) return;
     float* p = r + (long long)blockIdx.y * 4 * dim + i;
     float x[4] = {p[0], p[dim], p[2*dim], p[3*dim]};
-    hp_mix_four(x);
+    if (guard) {
+        hp_mix_four_guarded(x, mix_num);
+    } else {
+        hp_mix_four(x);
+    }
     for (int j=0; j<4; ++j) p[j*dim] = x[j];
 }
 
 void hp_residual_mix(float* r, int64_t dim, int64_t streams, int64_t tokens, void* stream) {
     if (!hp_residual_enabled() || streams != 4 || dim != 2048 || tokens <= 0) return;
+    const int guard = hp_residual_guard_enabled() ? 1 : 0;
+    const int mix_num = hp_residual_mix_num();
     while (tokens) {
         const unsigned n = unsigned(std::min<int64_t>(tokens,65535));
-        hp_mix_rows<<<dim3(unsigned((dim+255)/256),n),256,0,(cudaStream_t)stream>>>(r, int(dim));
+        hp_mix_rows<<<dim3(unsigned((dim+255)/256),n),256,0,(cudaStream_t)stream>>>(r, int(dim), guard, mix_num);
         check("HP four-stream residual");
         r += n * streams * dim;
         tokens -= n;
     }
-    static const bool logged = [] {
-        std::fprintf(stderr, "strata Q4: HP residual mix before FFN write, diagonal 1021/1024, off-diagonal 1/1024\n");
+    static const bool logged = [&] {
+        std::fprintf(stderr,
+                     "strata Q4: HP residual mix before FFN write, diagonal %d/1024, off-diagonal %d/1024, "
+                     "guard=%s (soft-clamp>%.0f->%.0f, non-finite=sanitize)\n",
+                     1024 - 3 * mix_num, mix_num, guard ? "on" : "off",
+                     double(kHpSoftClampThreshold), double(kHpSoftClampLimit));
         return true;
     }();
     (void)logged;

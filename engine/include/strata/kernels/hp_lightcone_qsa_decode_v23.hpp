@@ -38,6 +38,7 @@ struct HpLightConeV23Config {
     static constexpr int kMaxSeedK        = 512;
     static constexpr int kTopKChunks      = 32;
     static constexpr int kExactScoreGrid  = 512;
+    static constexpr int kFailOpenResetThreshold = 2; // Consecutive full fail-open steps before resetting temporal state
 };
 
 struct HpDeviceStateV23 {
@@ -76,6 +77,11 @@ struct HpDeviceStateV23 {
     int32_t* d_pruned_iso_cnt = nullptr; // [1] Tier 0 (0 center reads)
     int32_t* d_pruned_dir_cnt = nullptr; // [1] Tier 1 (Layer 8 directional)
     int32_t* d_pruned_sp_cnt  = nullptr; // [1] Tier 2 (spatial ball)
+
+    // Consecutive fail-open divergence monitor & auto-reset (optional, device-resident, zero sync)
+    int32_t* d_failopen_cnt    = nullptr; // [1] L1 groups that hit INFINITY / non-finite fail-open this step
+    int32_t* d_failopen_streak = nullptr; // [1] consecutive full fail-open steps
+    int32_t* d_failopen_resets = nullptr; // [1] cumulative auto-resets of d_has_prev_q / temporal state
 
     // Multi-block 2-stage Top-K scratch
     float*   d_topk_cand_scores = nullptr; // [kTopKChunks * kMaxSeedK]
@@ -177,6 +183,7 @@ __global__ void hp_v2_3_seed_threshold_kernel(const float* __restrict__ keys,
         if (st.d_pruned_iso_cnt) *st.d_pruned_iso_cnt = 0;
         if (st.d_pruned_dir_cnt) *st.d_pruned_dir_cnt = 0;
         if (st.d_pruned_sp_cnt)  *st.d_pruned_sp_cnt  = 0;
+        if (st.d_failopen_cnt)   *st.d_failopen_cnt   = 0;
         s_q_ok = 1;
     }
     __syncthreads();
@@ -194,6 +201,13 @@ __global__ void hp_v2_3_seed_threshold_kernel(const float* __restrict__ keys,
                                     && (st.vram_crossover_blocks > 0)
                                     && (n_bid < st.vram_crossover_blocks);
         *st.d_use_bypass = (short_ctx || vram_dense_faster || s_q_ok == 0) ? 1 : 0;
+        if (s_q_ok == 0) {
+            // Non-finite query: immediately drop temporal state so next finite step reconverges cleanly.
+            *st.d_has_prev_q = 0;
+            *st.d_prev_valid_k = 0;
+            if (st.d_failopen_streak) *st.d_failopen_streak = 0;
+            if (st.d_failopen_resets) atomicAdd(st.d_failopen_resets, 1);
+        }
     }
     __syncthreads();
     if (*st.d_use_bypass) return;
@@ -379,6 +393,7 @@ __global__ void hp_v2_3_directional_lightcone_filter_kernel(const float* __restr
     if (!isfinite(kn) || !isfinite(raw_r1) || !(tau > 0.0f) || !isfinite(tau)) {
         st.d_l1_ub_tmp[g1] = INFINITY;
         st.d_l1_prev_ub[g1] = 0.0f;
+        if (st.d_failopen_cnt) atomicAdd(st.d_failopen_cnt, 1);
         const int b0 = g1 * HpLightConeV23Config::kL1Size;
         const int b1 = min(n_bid, b0 + HpLightConeV23Config::kL1Size);
         const int base = atomicAdd(st.d_l0_active_cnt, b1 - b0);
@@ -512,6 +527,7 @@ __global__ void hp_v2_3_directional_lightcone_filter_kernel(const float* __restr
                                                      : (isfinite(best_ub) ? best_ub : sp_ub);
     const float ub_f = isfinite(best_ub) ? __double2float_ru(best_ub) : INFINITY;
     st.d_l1_ub_tmp[g1] = ub_f;
+    if (!isfinite(ub_f) && st.d_failopen_cnt) atomicAdd(st.d_failopen_cnt, 1);
 
     if (isfinite(ub_f) && ub_f < tau) {
         st.d_l1_prev_ub[g1] = ub_f;
@@ -558,10 +574,45 @@ __global__ void hp_v2_3_exact_score_kernel(const float* __restrict__ keys,
     }
 
     if (blockIdx.x == 0 && !bypass) {
+        __shared__ int32_t s_do_reset;
+        if (threadIdx.x == 0) {
+            s_do_reset = 0;
+            const int n_l1 = (n_bid + HpLightConeV23Config::kL1Size - 1) / HpLightConeV23Config::kL1Size;
+            const float tau_now = *st.d_tau_cutoff;
+            const bool full_failopen = (n_l1 > 0) &&
+                ((st.d_failopen_cnt && *st.d_failopen_cnt >= n_l1) || !(tau_now > 0.0f) || !isfinite(tau_now));
+            if (st.d_failopen_streak) {
+                if (full_failopen) {
+                    const int streak = *st.d_failopen_streak + 1;
+                    if (streak >= HpLightConeV23Config::kFailOpenResetThreshold) {
+                        *st.d_failopen_streak = 0;
+                        s_do_reset = 1;
+                    } else {
+                        *st.d_failopen_streak = streak;
+                    }
+                } else {
+                    *st.d_failopen_streak = 0;
+                }
+            }
+        }
+        __syncthreads();
         const int total_q = st.n_heads * HpLightConeV23Config::kDim;
-        for (int i = threadIdx.x; i < total_q; i += blockDim.x) st.d_prev_q[i] = q_heads[i];
-        if (threadIdx.x < st.n_heads) st.d_prev_q_norms[threadIdx.x] = st.d_q_norms[threadIdx.x];
-        if (threadIdx.x == 0) *st.d_has_prev_q = 1;
+        if (s_do_reset) {
+            for (int i = threadIdx.x; i < total_q; i += blockDim.x) {
+                st.d_prev_q[i] = 0.0f;
+                st.d_dq[i] = 0.0f;
+            }
+            if (threadIdx.x < st.n_heads) st.d_prev_q_norms[threadIdx.x] = 0.0f;
+            if (threadIdx.x == 0) {
+                *st.d_has_prev_q = 0;
+                *st.d_prev_valid_k = 0;
+                if (st.d_failopen_resets) atomicAdd(st.d_failopen_resets, 1);
+            }
+        } else {
+            for (int i = threadIdx.x; i < total_q; i += blockDim.x) st.d_prev_q[i] = q_heads[i];
+            if (threadIdx.x < st.n_heads) st.d_prev_q_norms[threadIdx.x] = st.d_q_norms[threadIdx.x];
+            if (threadIdx.x == 0) *st.d_has_prev_q = 1;
+        }
     }
 }
 

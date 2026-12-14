@@ -129,6 +129,9 @@ bool hp_lightcone_state_ensure(void** statep, const float* idx_pooled, int64_t m
         !cuda_ok(cudaMalloc(&st->st.d_pruned_iso_cnt, sizeof(int32_t)), "pruned_iso_cnt", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_pruned_dir_cnt, sizeof(int32_t)), "pruned_dir_cnt", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_pruned_sp_cnt, sizeof(int32_t)), "pruned_sp_cnt", err) ||
+        !cuda_ok(cudaMalloc(&st->st.d_failopen_cnt, sizeof(int32_t)), "failopen_cnt", err) ||
+        !cuda_ok(cudaMalloc(&st->st.d_failopen_streak, sizeof(int32_t)), "failopen_streak", err) ||
+        !cuda_ok(cudaMalloc(&st->st.d_failopen_resets, sizeof(int32_t)), "failopen_resets", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_topk_cand_scores, size_t(cfg.kTopKChunks) * kHpCandidateBlocks * sizeof(float)), "topk_cand_scores", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_topk_cand_ids, size_t(cfg.kTopKChunks) * kHpCandidateBlocks * sizeof(int32_t)), "topk_cand_ids", err) ||
         !cuda_ok(cudaMalloc(&st->st.d_topk_cand_cnt, sizeof(int32_t)), "topk_cand_cnt", err) ||
@@ -142,6 +145,9 @@ bool hp_lightcone_state_ensure(void** statep, const float* idx_pooled, int64_t m
     }
     cudaMemset(st->st.d_has_prev_q, 0, sizeof(int32_t));
     cudaMemset(st->st.d_prev_valid_k, 0, sizeof(int32_t));
+    cudaMemset(st->st.d_failopen_cnt, 0, sizeof(int32_t));
+    cudaMemset(st->st.d_failopen_streak, 0, sizeof(int32_t));
+    cudaMemset(st->st.d_failopen_resets, 0, sizeof(int32_t));
 
     // (Re)build the L1 metadata from the engine's pooled keys: D2H the pooled block
     // vectors (amortised - the pool grows per page, not per step), the host compute
@@ -238,6 +244,7 @@ void hp_lightcone_state_free(void** statep) {
     rel(st->st.d_l0_active_ids); rel(st->st.d_l0_active_cnt); rel(st->st.d_use_bypass);
     rel(st->st.d_tau_cutoff);
     rel(st->st.d_pruned_iso_cnt); rel(st->st.d_pruned_dir_cnt); rel(st->st.d_pruned_sp_cnt);
+    rel(st->st.d_failopen_cnt); rel(st->st.d_failopen_streak); rel(st->st.d_failopen_resets);
     rel(st->st.d_topk_cand_scores); rel(st->st.d_topk_cand_ids); rel(st->st.d_topk_cand_cnt);
     rel(st->st.d_scores); rel(st->st.d_out_ids); rel(st->st.d_l1_max_bias); rel(st->d_step_bridge);
     delete st;

@@ -130,7 +130,8 @@ k_bw_gdn_batch_step_norm(float* const* __restrict__ d_S_tab, const int32_t* __re
     for (int r = 0; r < kRPG; ++r) s[r] = base[r * row_stride];
     __syncthreads();
 
-    const float g = __expf(gate[head]);
+    const float raw_g = gate[head];
+    const float g = isfinite(raw_g) ? expf(raw_g > 0.0f ? 0.0f : raw_g) : 0.0f;
     float kv = 0.0f;
 #pragma unroll
     for (int r = 0; r < kRPG; ++r) kv = fmaf(s[r], sk[rg * kRPG + r], kv);
@@ -142,7 +143,8 @@ k_bw_gdn_batch_step_norm(float* const* __restrict__ d_S_tab, const int32_t* __re
     float o = 0.0f;
 #pragma unroll
     for (int r = 0; r < kRPG; ++r) {
-        s[r] = fmaf(g, s[r], sk[rg * kRPG + r] * delta);
+        const float s_next = fmaf(g, s[r], sk[rg * kRPG + r] * delta);
+        s[r] = isfinite(s_next) ? s_next : 0.0f;
         o = fmaf(s[r], sq[rg * kRPG + r], o);
         base[r * row_stride] = s[r];
     }

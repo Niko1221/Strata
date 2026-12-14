@@ -169,6 +169,17 @@ __device__ __forceinline__ void bw_gdn_cp_wait() {
 #endif
 }
 
+// Strict FP32 decay (IEEE 754 expf + non-positive log-decay clamp + non-finite guard)
+// prevents long-context recurrence drift and exponential state blow-up.
+__device__ __forceinline__ float q4_gdn_strict_decay(float raw_gate) {
+    if (!isfinite(raw_gate)) return 0.0f;
+    return expf(raw_gate > 0.0f ? 0.0f : raw_gate);
+}
+
+__device__ __forceinline__ float q4_gdn_sanitize_state(float v) {
+    return isfinite(v) ? v : 0.0f;
+}
+
 template <bool OUT, bool WRITE_STATE>
 __global__ void __launch_bounds__(32)
 k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, int C,
@@ -216,7 +227,7 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
         }
         __syncwarp();
         const float* ht = hbuf + static_cast<size_t>(t) * C;
-        const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float g = q4_gdn_strict_decay(gate[static_cast<size_t>(t) * h_v + head]);
         const float* k_ptr = &sk[cur][rg * kBwGdnRpg];
         float kv = 0.0f;
 #pragma unroll
@@ -237,10 +248,10 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
 #pragma unroll
             for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
                 const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
-                s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
-                s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
-                s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
-                s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+                s[r4 * 4 + 0] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 0], kv4.x * delta));
+                s[r4 * 4 + 1] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 1], kv4.y * delta));
+                s[r4 * 4 + 2] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 2], kv4.z * delta));
+                s[r4 * 4 + 3] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 3], kv4.w * delta));
             }
         } else {
             const float* q_ptr = &sq[cur][rg * kBwGdnRpg];
@@ -249,13 +260,13 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
             for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
                 const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
                 const float4 qv4 = *reinterpret_cast<const float4*>(q_ptr + r4 * 4);
-                s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
+                s[r4 * 4 + 0] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 0], kv4.x * delta));
                 o = fmaf(s[r4 * 4 + 0], qv4.x, o);
-                s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
+                s[r4 * 4 + 1] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 1], kv4.y * delta));
                 o = fmaf(s[r4 * 4 + 1], qv4.y, o);
-                s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
+                s[r4 * 4 + 2] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 2], kv4.z * delta));
                 o = fmaf(s[r4 * 4 + 2], qv4.z, o);
-                s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+                s[r4 * 4 + 3] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 3], kv4.w * delta));
                 o = fmaf(s[r4 * 4 + 3], qv4.w, o);
             }
             const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
@@ -402,7 +413,7 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_tree(
             for (int r = 0; r < kBwGdnRpg; ++r) s[r] = s_save[ld_slot][r][lane];
         }
         const float* ht = hbuf + static_cast<size_t>(t) * C;
-        const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float g = q4_gdn_strict_decay(gate[static_cast<size_t>(t) * h_v + head]);
         const float* k_ptr = &sk[cur][rg * kBwGdnRpg];
         const float* q_ptr = &sq[cur][rg * kBwGdnRpg];
         float kv = 0.0f;
@@ -493,7 +504,7 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_commit_tree(
         __syncwarp();
         const int t = d_win_slots[i];
         const float* ht = hbuf + static_cast<size_t>(t) * C;
-        const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float g = q4_gdn_strict_decay(gate[static_cast<size_t>(t) * h_v + head]);
         const float* k_ptr = &sk[cur][rg * kBwGdnRpg];
         float kv = 0.0f;
 #pragma unroll
@@ -513,10 +524,10 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_commit_tree(
 #pragma unroll
         for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
             const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
-            s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
-            s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
-            s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
-            s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+            s[r4 * 4 + 0] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 0], kv4.x * delta));
+            s[r4 * 4 + 1] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 1], kv4.y * delta));
+            s[r4 * 4 + 2] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 2], kv4.z * delta));
+            s[r4 * 4 + 3] = q4_gdn_sanitize_state(fmaf(g, s[r4 * 4 + 3], kv4.w * delta));
         }
         cur = nxt;
     }

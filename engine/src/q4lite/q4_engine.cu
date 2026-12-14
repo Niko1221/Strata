@@ -1,5 +1,6 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include "strata/kernels/hp_control.hpp"
 #include "q4_arch_switches.hpp"
 #include "q4_hc_bf16_prefill.cuh"
 #include "q4_batch_bw.hpp"
@@ -1217,7 +1218,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
-    auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
+    auto f_inject = [&](cudaStream_t st) {
+        gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st);
+#if defined(STRATA_HP_Q4_CUDA)
+        strata::kernels::hp_residual_mix(I.h, D, c.hc, N, st);
+#endif
+    };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
     auto ensure_cpu_moe = [&]() {
         if (I.cpu_moe_tried) return;
