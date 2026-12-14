@@ -26,6 +26,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "qwen4_route_device.hpp"
 #include <atomic>
 #include <cfloat>
 #include <cstddef>
@@ -35,103 +36,15 @@
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
-__dpct_inline__ float warp_sum(float value) {
-#pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
-    for (int mask = 16; mask; mask >>= 1) value +=
-        dpct::experimental::permute_sub_group_by_xor(
-            0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
-            value, mask);
-    return value;
-}
-__dpct_inline__ float warp_max(float value) {
-#pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
-    for (int mask = 16; mask; mask >>= 1) value = sycl::fmax(
-        value,
-        dpct::experimental::permute_sub_group_by_xor(
-            0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
-            value, mask));
-    return value;
-}
-/*
-DPCT1110: The total declared local variable size in device function route
-exceeds 128 bytes and may cause high register pressure. Consult with your
-hardware vendor to find the total register size available and adjust the code,
-or use smaller sub-group size to avoid high register pressure.
-*/
-template <int NE, int K = 10>   // SYCL port: 512 (canonical) or 256 (Coder / Qwen4) experts, 32 lanes x NE/32 values
-__dpct_inline__ void route(const float *__restrict__ logits,
-                           int32_t *__restrict__ ids,
-                           float *__restrict__ weights) {
-    // Preserve the pinned 32x8 block geometry; only row zero is active here.
-    // blockIdx.x = the token (a multi-token launch; 0 for the single one)
-    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    logits += (size_t)item_ct1.get_group(2) * NE;
-        ids += (size_t)item_ct1.get_group(2) * K;
-        weights += (size_t)item_ct1.get_group(2) * K;
-    if (item_ct1.get_local_id(1) != 0) return;
-    const int lane = item_ct1.get_local_id(2);
-    float values[NE / 32];
-#pragma unroll
-    for (int i = 0; i < NE / 32; ++i) values[i] = logits[lane + i * 32];
-    // Only subgroup row zero reaches this point (the other rows returned above): a work-group barrier here is
-    // divergent and hangs on Alchemist (A770); the subgroup barrier is the one the surviving row can meet.
-    sycl::group_barrier(item_ct1.get_sub_group());
-    float maximum = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < NE / 32; ++i) maximum = sycl::max(maximum, values[i]);
-    maximum = warp_max(maximum);
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < NE / 32; ++i) {
-        values[i] = sycl::native::exp(values[i] - maximum);
-        sum += values[i];
-    }
-    const float reciprocal = 1.0f / warp_sum(sum);
-#pragma unroll
-    for (int i = 0; i < NE / 32; ++i) {
-        values[i] *= reciprocal;
-        if (sycl::isnan(values[i])) values[i] = -FLT_MAX;
-    }
-    float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < K; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < NE / 32; ++i) {
-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
-        }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = dpct::experimental::permute_sub_group_by_xor(
-                0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
-                best, mask);
-            const int other_id = dpct::experimental::permute_sub_group_by_xor(
-                0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
-                expert, mask);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
-        if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
-            ids[rank] = expert;
-            // Deliberately accumulate by WINNING EXPERT lane, not output rank.
-            // Multiple selected experts in one lane add in selection order.
-            selected_sum += best;
-        }
-        if (rank == lane) selected = best;
-    }
-    selected_sum = sycl::max(warp_sum(selected_sum), 6.103515625e-5f);
-    const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+using router_device::route_row;
+using router_device::warp_sum;
+using router_device::warp_max;
+template <int NE, int K = 10>
+__dpct_inline__ void route(const float* logits, int32_t* ids, float* weights) {
+    const auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    if (it.get_local_id(1) != 0) return;
+    const size_t row = it.get_group(2);
+    route_row<NE, K>(logits + row * NE, ids + row * K, weights + row * K, it.get_local_id(2));
 }
 /*
 DPCT1110: The total declared local variable size in device function
@@ -320,4 +233,30 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
             sycl::nd_range<3>(sycl::range(1, 1, (unsigned) n_tok) * sycl::range(1, 8, 32), sycl::range(1, 8, 32)),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] { route<256, 8>(logits, ids, weights); });
 }
+// A single top-eight row contains distinct experts. Its resident plan therefore
+// has eight one-entry groups, already in the order expected by the down kernel.
+void native_router_plan_one(const float* logits, int32_t* ids, float* weights,
+                            const Qwen4RoutePlan& plan, void* stream) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>{{1, 1, 32}, {1, 1, 32}},
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            router_device::plan_one(logits, ids, weights, plan, it);
+        });
+}
+
+// DFlash verifies up to eight rows. Each subgroup routes one row. The workgroup
+// groups their entries by first occurrence, matching resident_plan's stable layout.
+void native_router_plan_many(const float* logits, int32_t* ids, float* weights, int rows,
+                             const Qwen4RoutePlan& plan, void* stream) {
+    strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<int, 1> selected(8 * rows, cgh), prefix(8 * rows, cgh);
+        const sycl::range<3> group{1, size_t(rows), 32};
+        cgh.parallel_for(sycl::nd_range<3>{group, group}, [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            router_device::plan_many(logits,ids,weights,rows,plan,it,
+                selected.template get_multi_ptr<sycl::access::decorated::no>().get(),
+                prefix.template get_multi_ptr<sycl::access::decorated::no>().get());
+        });
+    });
+}
+
 }
