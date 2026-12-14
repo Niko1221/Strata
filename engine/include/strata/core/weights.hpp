@@ -31,9 +31,14 @@
 #include <map>
 #include <set>
 #include <string>
+#include <deque>
 #include <vector>
+#ifdef STRATA_HAVE_FITQ
+#include "strata/kernels/fitq_dense.hpp"
+#endif
 
 namespace strata::core {
+class FitqFile;
 
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
@@ -106,6 +111,8 @@ struct WeightRef {
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
     const float* q8_scale = nullptr;
+    /// Native FITQ dense descriptor (FitqDenseTensor*, owned by WeightTable).
+    const void* fitq_dense = nullptr;
 };
 
 struct LoadReport {
@@ -155,12 +162,19 @@ public:
     bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err);
     /// The tensor names `load_hc_q8` converts, for the loader's skip set.
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
+    static bool fitq_pool_bytes(const FitqFile& file, int n_layers, uint64_t& out, std::string& err,
+                                int layer_lo = 0, int layer_hi = -1);
+    bool load_fitq(const FitqFile& file, void* arena_base, uint64_t arena_bytes, int n_layers,
+                   std::string& err, int layer_lo = 0, int layer_hi = -1);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 
 private:
     friend class NativeDense;
     std::map<std::string, WeightRef> table_;
+#ifdef STRATA_HAVE_FITQ
+    std::deque<strata::kernels::FitqDenseTensor> fitq_dense_descs_;
+#endif
     LoadReport report_;
     std::string pack_dir_;
 };

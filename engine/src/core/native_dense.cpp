@@ -714,6 +714,34 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>
     return true;
 }
 
+bool NativeDense::ensure_hc_q8_scratch(uint64_t elems, std::string& err) {
+    int dev = 0;
+    if (elems == 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        err = "native dense (HC_Q8): invalid device or size";
+        return false;
+    }
+    if (g_hc_scratch[dev][0][0] == nullptr) {
+        for (int c = 0; c < 2; ++c) {
+            for (int i = 0; i < 2; ++i) {
+                void* b = nullptr;
+                if (cudaMalloc(&b, (size_t) elems * 2) != cudaSuccess) {
+                    err = "native dense (HC_Q8): scratch alloc failed";
+                    return false;
+                }
+                g_hc_scratch[dev][c][i] = b;
+            }
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (g_hc_ev[dev][i] == nullptr &&
+            cudaEventCreateWithFlags(&g_hc_ev[dev][i], cudaEventDisableTiming) != cudaSuccess) {
+            err = "native dense (HC_Q8): scratch event failed";
+            return false;
+        }
+    }
+    return true;
+}
+
 const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
     if (w.data != nullptr) return (const uint16_t*) w.data;
     if (w.hc_q8 == nullptr) return nullptr;

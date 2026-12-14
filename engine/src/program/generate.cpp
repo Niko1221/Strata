@@ -40,6 +40,9 @@
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
+#ifdef STRATA_HAVE_FITQ
+#include "strata/kernels/fitq_dense.hpp"
+#endif
 #include "strata/core/watchdog_limits.hpp"
 #include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/low_vram_rules.hpp"
@@ -110,6 +113,10 @@
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
+#ifdef STRATA_HAVE_FITQ
+#include "strata/core/fitq_reader.hpp"
+#include "strata/kernels/fitq_engine.hpp"
+#endif
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
@@ -841,6 +848,7 @@ struct Options {
     /// combination recorded in bench/results/2026-09-23-attention-ple plus the native indexer, and never the
     /// <=256-token attention adapter. It becomes the default once P0 shows it is not slower.
     std::string native_preset;
+    std::string fitq;                  ///< --fitq PATH: native FITQ 1.0 checkpoint
     /// The token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py: BF16 as shipped)
     std::string embd_gguf;
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
@@ -1265,6 +1273,7 @@ void usage() {
                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
+                 "  --fitq PATH          native FITQ 1.0 model file (replaces --pack and --native)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -4067,6 +4076,7 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
+        else if (a == "--fitq") o.fitq = next("--fitq");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
             std::string e;
@@ -4754,6 +4764,40 @@ int main(int argc, char** argv) {
                 strata::core::apply_nv_defaults(m0, n0, main_vram, 0);
 #endif
                 strata::core::apply_spec_adapt_default(m0, n0);
+#if defined(STRATA_HAVE_FITQ) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                if (m0 == 8 && n0 == 6) {
+                    const char* sp = std::getenv("STRATA_SM86_PERF");
+                    if (!(sp && sp[0] == '0')) {
+                        auto set_def = [](const char* k, const char* v) {
+                            if (std::getenv(k) == nullptr) {
+#ifdef _WIN32
+                                _putenv_s(k, v);
+#else
+                                setenv(k, v, 0);
+#endif
+                            }
+                        };
+                        // Universal sm_86 INT8/fusion defaults (win on both stock and gpu-unlock cards, better KL than Q8_0!)
+                        set_def("STRATA_FITQ_NATIVE_DENSE", "1");
+                        set_def("STRATA_QSA_I8_V4", "1");
+                        set_def("STRATA_PF_HC_REGION", "1");
+                        set_def("STRATA_CVEC_FUSE", "1");
+                        set_def("STRATA_TOPK_WIDE_V2", "1");
+                        const char* up = std::getenv("STRATA_SM86_UNLOCK_PROBE");
+                        if (!(up && up[0] == '0')) {
+                            const double tflops = strata::kernels::fitq_probe_sm86_bf16_tflops();
+                            if (tflops >= 65.0) {
+                                set_def("STRATA_GDN_TC", "1");
+                                set_def("STRATA_SELECT_F16", "3");
+                                std::fprintf(stderr, "strata: sm_86 BF16-FP32acc probe: %.1f TFLOPS (gpu-unlock detected) -> GDN_TC=1 SELECT_F16=3\n", tflops);
+                            } else if (tflops > 0.0) {
+                                set_def("STRATA_SELECT_TC_V2", "1");
+                                std::fprintf(stderr, "strata: sm_86 BF16-FP32acc probe: %.1f TFLOPS (stock sm_86) -> SELECT_TC_V2=1\n", tflops);
+                            }
+                        }
+                    }
+                }
+#endif
             } else if (nd > 1) {
                 // #6423: mixed-arch multi-GPU split (e.g. RTX 5090 sm_120 + RTX 3090 sm_86): apply_nv_defaults was
                 // skipped above (`!same`), and direct strata::sm120_default() gates must also stay off unless the user
@@ -5562,6 +5606,30 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    const bool fitq_mode = !o.fitq.empty();
+    if (fitq_mode) {
+#ifndef STRATA_HAVE_FITQ
+        std::fprintf(stderr, "strata generate: --fitq requires a CUDA build with FITQ support\n");
+        return 2;
+#else
+        if (o.pack == "pack/full") o.pack.clear();
+        o.native_preset.clear();
+        o.native_head_gguf.clear();
+        o.native_dense_gguf.clear();
+        o.stream_token = true;
+        o.gr_native_mmvf = true;
+        o.native_bf16 = o.native_bf16_extra = true;
+        o.native_ple_key = false;
+        o.native_moe_combine = o.native_gdn = o.native_router = true;
+        o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        o.expert_cache = 0;
+        o.mmap_experts = false;
+        o.expert_profile.clear();
+        o.adapt_every = 0;
+        o.adapt_swaps = 0;
+        o.no_pool = true;
+#endif
+    }
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
@@ -5663,7 +5731,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
-    if (!o.no_ple && o.ple_gguf.empty()) {
+    if (!o.no_ple && o.ple_gguf.empty() && !fitq_mode) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
@@ -5854,7 +5922,7 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
-    {
+    if (!fitq_mode) {
         const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -5913,7 +5981,7 @@ int main(int argc, char** argv) {
 #endif
         }
     }
-    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    const bool native_pack = fitq_mode || strata::kernels::cpu::expert_layout().native;
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -6249,8 +6317,111 @@ int main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
+#ifdef STRATA_HAVE_FITQ
+    strata::core::FitqFile fitq_file;
+    strata::kernels::FitqMoeStore fitq_moe;
+    std::vector<strata::kernels::PleTable::FitqShard> fitq_ple_shards;
+    uint64_t fitq_ple_rows = 0;
+    std::string fitq_ple_shm_key;
+    bool fitq_native_ple = false;
+    if (fitq_mode) {
+        const auto ft0 = std::chrono::steady_clock::now();
+        if (!fitq_file.open(o.fitq, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ opened %s (%zu tensors, %.0f ms)\n",
+                     o.fitq.c_str(), fitq_file.tensors().size(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count());
+        // Load PLE hash constants directly from the FITQ container
+        {
+            auto read_u64 = [&](const char* name, std::vector<uint64_t>& out) -> bool {
+                const auto* rec = fitq_file.find(name);
+                if (!rec || !rec->data.present() || rec->data.size % 8 != 0) return false;
+                std::string perr;
+                const uint8_t* ptr = fitq_file.part_ptr(rec->data, perr);
+                if (!ptr) return false;
+                const size_t n = static_cast<size_t>(rec->data.size / 8);
+                out.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    int64_t v = 0;
+                    std::memcpy(&v, ptr + i * 8, 8);
+                    out[i] = static_cast<uint64_t>(v);
+                }
+                return true;
+            };
+            std::vector<uint64_t> pm, pv, po;
+            if (read_u64("model.language_model.layers.1.ple.ple_embedding.layer_multipliers", pm) &&
+                read_u64("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes", pv) &&
+                read_u64("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets", po)) {
+                std::string perr;
+                if (!strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_run, perr)) {
+                    std::fprintf(stderr, "strata generate: FITQ PLE hash constants unusable: %s\n", perr.c_str());
+                    return 1;
+                }
+            }
+        }
+        // Discover embedded int8row PLE shards so --ple-gguf is optional in --fitq mode
+        if (o.ple_gguf.empty() && !o.no_ple) {
+            std::vector<std::pair<int, const strata::core::FitqTensor*>> found;
+            for (const auto& kv : fitq_file.tensors()) {
+                const std::string& nm = kv.first;
+                const size_t pos = nm.find("ngram_embedding.shard_");
+                if (pos != std::string::npos && nm.ends_with(".weight") &&
+                    kv.second.kind == strata::core::FitqKind::Int8Row &&
+                    kv.second.shape.size() == 2 && kv.second.shape[1] == (int64_t) strata::kernels::PLE_HEAD_DIM &&
+                    kv.second.u8.present() && kv.second.scale.present()) {
+                    const int sidx = std::atoi(nm.c_str() + pos + 22);
+                    found.emplace_back(sidx, &kv.second);
+                }
+            }
+            if (!found.empty()) {
+                std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                uint64_t row_cur = 0;
+                const uint64_t base = fitq_file.payload_base();
+                fitq_ple_shards.reserve(found.size());
+                for (const auto& kv : found) {
+                    const auto* t = kv.second;
+                    const uint64_t rc = (uint64_t) t->shape[0];
+                    fitq_ple_shards.push_back(strata::kernels::PleTable::FitqShard{
+                        row_cur, rc, base + t->u8.offset, base + t->scale.offset});
+                    row_cur += rc;
+                }
+                fitq_ple_rows = row_cur;
+                fitq_native_ple = true;
+                std::error_code ec;
+                const auto canon = std::filesystem::weakly_canonical(o.fitq, ec).string();
+                const auto mt = std::filesystem::last_write_time(o.fitq, ec).time_since_epoch().count();
+                uint64_t h = 14695981039346656037ull;
+                auto mix = [&](const void* ptr, size_t len) {
+                    const auto* b = static_cast<const uint8_t*>(ptr);
+                    for (size_t i = 0; i < len; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+                };
+                mix(canon.data(), canon.size());
+                const uint64_t fsz = fitq_file.file_size();
+                mix(&fsz, sizeof fsz);
+                mix(&mt, sizeof mt);
+                char hex[20];
+                std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) h);
+                fitq_ple_shm_key = hex;
+            }
+        }
+    }
+#endif
     strata::core::NativeEmbed native_embed;
-    if (native_pack) {
+    if (fitq_mode) {
+#ifdef STRATA_HAVE_FITQ
+        const auto embed_t0 = std::chrono::steady_clock::now();
+        if (!native_embed.load_fitq(fitq_file, g.n_embd, g.n_vocab, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        strata::core::set_native_embed(&native_embed);
+        std::fprintf(stderr, "strata generate: FITQ token embedding Q8_0 in mapped host memory (%.0f MiB, %.2f s)\n",
+                     (double) native_embed.bytes() / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
+#endif
+    } else if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
@@ -6285,7 +6456,7 @@ int main(int argc, char** argv) {
         // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
         if (!native_pack) skip.erase("blk.1.ple_key.weight");
         // #326: a --compat-bf16 pack (OrcaRouter IQ3_XXS) keeps its BF16 key in the arena
-        if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
+        if (native_pack && !fitq_mode && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -6486,10 +6657,17 @@ int main(int argc, char** argv) {
     if (hc_req8_env && multi_gpu)
         std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
                              "projections are used\n");
-    const bool hc_q8 = hc_req8_env && !multi_gpu;
+    const bool hc_q8 = !fitq_mode && hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
-    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (fitq_mode) {
+#ifdef STRATA_HAVE_FITQ
+        if (!strata::core::WeightTable::fitq_pool_bytes(fitq_file, (int) g.n_layers, pool_bytes, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+#endif
+    } else if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
@@ -6540,7 +6718,14 @@ int main(int argc, char** argv) {
         return s;
     };
     strata::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (fitq_mode) {
+#ifdef STRATA_HAVE_FITQ
+        if (!wt.load_fitq(fitq_file, arena, pool_bytes, (int) g.n_layers, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+#endif
+    } else if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
@@ -6764,6 +6949,38 @@ int main(int argc, char** argv) {
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
+    const bool use_fitq_native_ple =
+#ifdef STRATA_HAVE_FITQ
+        fitq_native_ple;
+#else
+        false;
+#endif
+    const bool use_ple = !o.ple_gguf.empty() || use_fitq_native_ple;
+    strata::kernels::PleIoOptions fitq_ple_pio;
+    if (use_ple && use_fitq_native_ple) {
+        fitq_ple_pio.mode = (o.ple_io == "mmap") ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+        fitq_ple_pio.max_inflight = (uint32_t) o.ple_inflight;
+        fitq_ple_pio.cache_rows = (uint64_t) o.ple_row_cache;
+        fitq_ple_pio.io_thread = !o.ple_sync_submit;
+        const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
+        const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
+        fitq_ple_pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
+        fitq_ple_pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+        if (!fitq_ple_pio.io_thread) fitq_ple_pio.keepalive_ms = 0;
+        if (!wire_ple(wt)) return 1;
+        ss.ple.consts = ple_consts_run;
+        ss.ple.table = &ple_table;
+        ss.ple.token = &ss.ple_token;
+        ss.ple.prev = ss.ple_prev;
+        ss.ple.emb_host = ple_emb_host.data();
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+            cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
+            return 1;
+        }
+        ss.ple.emb_dev = ple_emb_dev;
+        ss.ple.scratch = ple_scratch;
+    }
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
@@ -7017,7 +7234,7 @@ int main(int argc, char** argv) {
         }
         ss.ple.emb_dev = ple_emb_dev;
         ss.ple.scratch = ple_scratch;
-    } else {
+    } else if (!use_fitq_native_ple) {
         std::fprintf(stderr,
                      "strata generate: PLE OFF by explicit --no-ple diagnostic request.\n"
                      "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
@@ -9115,7 +9332,54 @@ int main(int argc, char** argv) {
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
     strata::core::NativeHead native_head;
-    if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+    if (fitq_mode && !multi_gpu) {
+#ifdef STRATA_HAVE_FITQ
+        const auto head_t0 = std::chrono::steady_clock::now();
+        if (!native_head.load_fitq(fitq_file, g.n_embd, n_vocab, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ native Q8_0 head, %llu bytes, in %.2f s\n",
+                     (unsigned long long) native_head.weight_bytes(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
+        const auto moe_t0 = std::chrono::steady_clock::now();
+        if (!fitq_moe.load(fitq_file, (int) g.n_layers, (int) g.n_expert, (int) g.n_expert_used,
+                           (int) g.n_embd, (int) g.n_ff, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ routed MoE (%d layers x %d experts) loaded: %.2f GiB weights + %.1f MiB work in %.1f s\n",
+                     (int) g.n_layers, (int) g.n_expert,
+                     (double) fitq_moe.weight_bytes() / 1073741824.0,
+                     (double) fitq_moe.work_bytes() / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - moe_t0).count());
+        fitq_file.close();
+        if (fitq_native_ple) {
+            const auto ple_t0 = std::chrono::steady_clock::now();
+            if (!ple_table.open_fitq_sharded(o.fitq, fitq_ple_shards, fitq_ple_rows, fitq_ple_shm_key, err, fitq_ple_pio)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {
+                if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
+                    std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but FITQ table has %llu rows\n",
+                                 h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]),
+                                 (unsigned long long) ple_table.rows());
+                    return 1;
+                }
+            }
+            if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
+            const double ple_open_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ple_t0).count();
+            if (std::getenv("STRATA_PLE_PROBE") == nullptr) {
+                const double rps = ple_direct_rows_per_s(ple_table);
+                std::fprintf(stderr, "strata generate: PLE native FITQ direct read probe: %.0f rows/s (%.2f s open, %s)\n",
+                             rps, ple_open_s, rps >= 15000.0 ? "fine" : "slow");
+            }
+            std::fprintf(stderr, "strata generate: PLE on (native FITQ int8row, shared /dev/shm scales), table %llu rows (%zu shards) of %s\n",
+                         (unsigned long long) ple_table.rows(), fitq_ple_shards.size(), o.fitq.c_str());
+        }
+#endif
+    } else if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
@@ -9413,7 +9677,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    for (bool again = true; again;) {
+    for (bool again = !fitq_mode; again;) {
     again = false;
 #if defined(STRATA_HAVE_Q4S)
     if (strata::kernels::cpu::expert_layout().sk) {
@@ -14149,7 +14413,10 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
-            if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe.loaded()) sp.set_fitq_moe(&fitq_moe);
+#endif
+            if (!sp.init(wt, g, ss, prefill_src, fitq_mode ? nullptr : &xcache, host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
@@ -14652,6 +14919,9 @@ int main(int argc, char** argv) {
             }
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
+#ifdef STRATA_HAVE_FITQ
+            if (fitq_moe.loaded()) ver_b.set_fitq_moe(&fitq_moe);
+#endif
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -14669,6 +14939,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+#ifdef STRATA_HAVE_FITQ
+        if (fitq_moe.loaded()) ver.set_fitq_moe(&fitq_moe);
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -14772,6 +15045,30 @@ int main(int argc, char** argv) {
             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
+                     ([&]() -> bool {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                         int ureq = 0;
+                         if (const char* ue = std::getenv("STRATA_UBTREE"); ue != nullptr && ue[0] != '\0') {
+                             ureq = std::atoi(ue);
+                         } else if (!g_deterministic) {
+                             int dev = 0, maj = 0, min = 0;
+                             if (cudaGetDevice(&dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                                 ((strata::sm120_default(maj, min) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ||
+                                  (strata::cc_of(maj, min) == 86 && strata::sm86_series()))) {
+                                 ureq = 1;
+                             }
+                         }
+                         const bool ple_tree_ok = !ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr);
+                         if (ureq > 0 && !multi_gpu && !df2_chain && ple_tree_ok) {
+                             df2.set_tree_mode(true, ureq != 3);
+                             std::fprintf(stderr, "strata serve: STRATA_UBTREE=%d active (zero-retrain T<=8 UBTree + 0-ULP DFS GDN, greedy+exact-sampled, sink=%d)\n",
+                                          ureq, ureq != 3 ? 1 : 0);
+                         }
+#endif
+                         return false;
+                     }()) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
@@ -15167,7 +15464,7 @@ int main(int argc, char** argv) {
                 in.native_dense = o.native_dense_gguf;
                 in.native_head = o.native_head_shards;
                 in.embedding = o.embd_gguf;
-                in.ple = o.ple_gguf;
+                in.ple = !o.ple_gguf.empty() ? o.ple_gguf : (use_fitq_native_ple ? o.fitq : std::string{});
                 in.pack = o.pack;
                 in.mtp = o.mtp;
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
@@ -17826,6 +18123,29 @@ int main(int argc, char** argv) {
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     wlist += wb;
                 }
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                if (wok && df2.tree_mode() && !multi_gpu) {
+                    const int t_max_tree = std::min<int>(strata::spec::TreePlan::kMaxT, o.spec);
+                    for (int t = 2; t <= t_max_tree && wok; ++t) {
+                        strata::spec::TreePlan wt{};
+                        wt.T = t;
+                        wt.tok[0] = 1; wt.parent[0] = -1; wt.depth[0] = 0; wt.anc_mask[0] = 0u; wt.reach[0] = 1.0f;
+                        for (int u = 1; u < t; ++u) {
+                            wt.tok[u] = 1; wt.parent[u] = u - 1; wt.depth[u] = u;
+                            wt.anc_mask[u] = (1u << u) - 1u; wt.reach[u] = 1.0f;
+                        }
+                        const Clock::time_point t0 = Clock::now();
+                        drive.d.layers = 0;
+                        drive.d.experts = 0;
+                        drive.d.failed = false;
+                        wok = ver.run_tree(t, wt, 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                        char wb[48];
+                        std::snprintf(wb, sizeof wb, " tree%d:%.0f", t,
+                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                        wlist += wb;
+                    }
+                }
+#endif
                 std::fprintf(stderr, "strata serve: window warm-up: ms per width %s, total %.0f ms%s%s\n", wlist.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), wok ? "" : "; a window failed: ",
                              wok ? "" : werr.c_str());
@@ -24803,6 +25123,33 @@ int main(int argc, char** argv) {
                 solo_dfr_cnt = 0;
                 return true;
             };
+            strata::spec::TreePlan srv_cur_tree{};
+            bool srv_have_tree = false;
+            const bool srv_ubtree_on = df2.tree_mode() && !multi_gpu;
+            const int64_t srv_ubtree_qsa_cap = g.idx_top_k > 0 ? ((int64_t) g.idx_top_k + (int64_t) g.idx_block - 1) : 0;
+            // Cost model calibrated for RTX 3090 (~9.5 ms base + ~0.24 ms/row) vs RTX 5090 (~4.3 ms base)
+            static const double srv_ub_c0 = [] {
+                const char* e = std::getenv("STRATA_UBTREE_C0");
+                if (e && e[0]) return std::atof(e);
+                int dev = 0, maj = 0, min = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                    strata::cc_of(maj, min) == 86) return 8.5;
+                return 4.28;
+            }();
+            static const double srv_ub_slo = [] {
+                const char* e = std::getenv("STRATA_UBTREE_SLO");
+                return (e && e[0]) ? std::atof(e) : 0.55;
+            }();
+            static const double srv_ub_shi = [] {
+                const char* e = std::getenv("STRATA_UBTREE_SHI");
+                return (e && e[0]) ? std::atof(e) : 0.70;
+            }();
+            double srv_ub_ema_rate = 0.0;
+            int srv_ub_warm_n = 0;
+            double srv_ub_warm_tok = 0.0, srv_ub_warm_ms = 0.0;
+            int64_t srv_ub_rounds = 0, srv_ub_forks = 0, srv_ub_hits = 0;
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto draft_df2 = [&](int a_) -> bool {
                 if (!flush_solo_df2(p)) return false;
@@ -24810,21 +25157,44 @@ int main(int argc, char** argv) {
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+#if !defined(STRATA_GPU_METAL)
+                if (srv_ubtree_on) { df2.last_tree(srv_cur_tree); srv_have_tree = true; }
+                else srv_have_tree = false;
+#endif
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
-                    int n_pf = 0;
-                    const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
-                    for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                    if (srv_ubtree_on && srv_have_tree && srv_cur_tree.T >= 1) {
+                        for (int u = 0; u < srv_cur_tree.T; ++u) {
+                            const int p1 = srv_cur_tree.parent[u];
+                            int32_t prev[2];
+                            if (p1 < 0) {
+                                prev[0] = ss.ple_prev[0];
+                                prev[1] = ss.ple_prev[1];
+                            } else {
+                                const int p2 = srv_cur_tree.parent[p1];
+                                prev[0] = (p2 < 0) ? ss.ple_prev[1] : srv_cur_tree.tok[p2];
+                                prev[1] = srv_cur_tree.tok[p1];
+                            }
+                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                            const int32_t tok = srv_cur_tree.tok[u];
+                            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                            ss.ple.table->prefetch_rows(rows16);
+                        }
+                    } else {
+                        int n_pf = 0;
+                        const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
+                        for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
+                        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                        auto pf = [&](int32_t tok) {
+                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                            prev[0] = prev[1];
+                            prev[1] = tok;
+                            ss.ple.table->prefetch_rows(rows16);
+                        };
+                        pf(outv[(size_t) a_]);
+                        for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                    }
                 }
                 return true;
             };
@@ -24986,17 +25356,40 @@ int main(int argc, char** argv) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
+                bool srv_round_tree = false;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                if (srv_ubtree_on && srv_have_tree && req_df2 && !first_window && !merged && !from_sfx &&
+                    chain_n == 0 && !gated_proposal && !win_forced && hist_n == 0 && fol == nullptr &&
+                    req_logprobs < 0 && srv_cur_tree.tok[0] == x) {
+                    const int room = (int) std::min<int64_t>(S_mtp, o.max_context - p);
+                    const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
+                        p, srv_ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, S_mtp, room}));
+                    const int T_tree = srv_cur_tree.best_prefix_for_cost(
+                        tree_cap, srv_ub_c0, srv_ub_shi, srv_ub_ema_rate, 0.44, srv_ub_slo);
+                    if (T_tree >= 2 && !srv_cur_tree.is_linear_prefix(T_tree)) {
+                        // Only pay tree-DFS graph cost on rounds that actually branch; linear prefixes run on the faster linear graph!
+                        T = T_tree;
+                        srv_round_tree = true;
+                    }
+                }
+#endif
                 int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
-                window[0] = x;
-                for (int i = 1; i < T_mtp; ++i)
-                    window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
-                                         : from_sfx ? sbuf[(size_t) i - 1]
-                                                    : drafts[(size_t) i - 1];
-                for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                if (srv_round_tree) {
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                    for (int i = 0; i < T; ++i) window[(size_t) i] = srv_cur_tree.tok[i];
+#endif
+                } else {
+                    window[0] = x;
+                    for (int i = 1; i < T_mtp; ++i)
+                        window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
+                                             : from_sfx ? sbuf[(size_t) i - 1]
+                                                        : drafts[(size_t) i - 1];
+                    for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                }
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
@@ -25179,7 +25572,13 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                bool run_ok = srv_round_tree
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                    ? ver.run_tree(T, srv_cur_tree, p, decode_pool_fn, win_pool_user, outv.data(), err)
+#else
+                    ? false
+#endif
+                    : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;
@@ -25243,6 +25642,20 @@ int main(int argc, char** argv) {
                     }
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
+                int32_t srv_tree_path[strata::spec::TreePlan::kMaxT] = {};
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                if (srv_round_tree) {
+                    int32_t tree_emitted[strata::spec::TreePlan::kMaxT] = {};
+                    a = strata::spec::walk_tree_greedy(srv_cur_tree, T, outv.data(), srv_tree_path, tree_emitted);
+                    for (int i = 0; i <= a; ++i) {
+                        outv[(size_t) i] = tree_emitted[i];
+                        window[(size_t) i] = srv_cur_tree.tok[srv_tree_path[i]];
+                    }
+                    ++srv_ub_rounds;
+                    if (!srv_cur_tree.is_linear_prefix(T)) ++srv_ub_forks;
+                    if (a > 0 && srv_tree_path[a] != a) ++srv_ub_hits;
+                } else
+#endif
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
@@ -25279,7 +25692,7 @@ int main(int argc, char** argv) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
-                if (!ver.commit(a + 1, err)) {
+                if (!(srv_round_tree ? ver.commit_tree(srv_tree_path, a + 1, err) : ver.commit(a + 1, err))) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
@@ -25427,9 +25840,22 @@ int main(int argc, char** argv) {
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos && chain_n == 0)
-                    policy.observe(from_sfx, T, a, sfx_match,
-                                   std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                else if (timed_round && !eos && chain_n == 0) {
+                    const double r_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                    policy.observe(from_sfx, T, a, sfx_match, r_ms);
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                    if (srv_ubtree_on && !from_sfx && r_ms > 0.5 && r_ms < 25.0) {
+                        if (srv_ub_warm_n < 8) {
+                            srv_ub_warm_tok += (double) (a + 1);
+                            srv_ub_warm_ms += r_ms;
+                            ++srv_ub_warm_n;
+                            srv_ub_ema_rate = std::clamp(srv_ub_warm_tok / srv_ub_warm_ms, 0.20, 1.10);
+                        } else {
+                            srv_ub_ema_rate = 0.85 * srv_ub_ema_rate + 0.15 * ((double) (a + 1) / r_ms);
+                        }
+                    }
+#endif
+                }
                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
@@ -25583,6 +26009,11 @@ int main(int argc, char** argv) {
                 const double w = (double) dec_windows, L = (double) g.n_layers;
                 if (!pl_ran) {
                     const double dt_other = decode_ms - dt_adapt_wait - dt_run - dt_commit - dt_draft - dt_adapt_join;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+                    if (srv_ub_rounds > 0)
+                        std::fprintf(stderr, "strata serve ubtree: rounds=%lld forks=%lld branch_hits=%lld\n",
+                                     (long long) srv_ub_rounds, (long long) srv_ub_forks, (long long) srv_ub_hits);
+#endif
                     std::fprintf(stderr,
                                  "strata decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                  "adapt wait %.2f + verify %.2f (GPU-reach wait %.2f + per-layer host %.2f "
@@ -26394,6 +26825,9 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+#ifdef STRATA_HAVE_FITQ
+        if (fitq_moe.loaded()) prefill.set_fitq_moe(&fitq_moe);
+#endif
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -26780,7 +27214,7 @@ int main(int argc, char** argv) {
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
-        if (thits.d_res == nullptr) {
+        if (thits.d_res == nullptr && !fitq_mode) {
             std::fprintf(stderr, "strata generate: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
             return 2;
@@ -26801,6 +27235,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+#ifdef STRATA_HAVE_FITQ
+        if (fitq_moe.loaded()) ver.set_fitq_moe(&fitq_moe);
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -28097,7 +28534,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
                         "  pool phases", wp / per, dr / per, rp / per);
         }
-        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) (srcp ? srcp->reads() : 0));
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             std::printf("  CUDA%d experts           %lld routed entries computed\n",
                         r + 1, (long long) remote_experts[(size_t) r].computed());

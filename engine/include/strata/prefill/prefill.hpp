@@ -25,6 +25,9 @@
 #include <string>
 
 namespace strata::core { class PeerExperts; }
+#ifdef STRATA_HAVE_FITQ
+namespace strata::kernels { class FitqMoeStore; }
+#endif
 namespace strata::kernels::cpu { class ExpertPool; }
 #ifdef STRATA_WITH_LOOP
 namespace strata::kernels { struct LoopVisit; }
@@ -77,6 +80,9 @@ public:
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
+#ifdef STRATA_HAVE_FITQ
+    void set_fitq_moe(const strata::kernels::FitqMoeStore* m);
+#endif
 
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
     /// `borrow`/`borrow_bytes`: device memory to carve every buffer from (the top slots of the expert cache,

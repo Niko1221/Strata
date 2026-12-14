@@ -227,6 +227,18 @@ public:
     /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
     /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
     bool open(const std::string& gguf_path, std::string& err);
+
+    struct FitqShard {
+        uint64_t row_start = 0;
+        uint64_t row_count = 0;
+        uint64_t u8_file_offset = 0;
+        uint64_t scale_file_offset = 0;
+    };
+    /// Open sharded FITQ 1.0 int8row PLE directly from a .fitq container (O_DIRECT u8 reads + shared /dev/shm fp16 scales).
+    /// Must be called AFTER any mmap of `fitq_path` has been closed so O_DIRECT does not serialize against a live mapping.
+    bool open_fitq_sharded(const std::string& fitq_path, const std::vector<FitqShard>& shards,
+                           uint64_t n_rows, const std::string& shm_key, std::string& err,
+                           const PleIoOptions& io = PleIoOptions{});
     void close();
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
