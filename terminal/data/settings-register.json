@@ -45667,6 +45667,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVF_EXACT78",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 456,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "The bf16 multi-row GEMV takes exact 7- and 8-row instantiations (<N, 7, true>, <N, 8, true>) instead of <N, 8, false>; each output keeps the same arithmetic, so the results should be bitwise equal (no GPU has compared them). Off unless 1; prints one line.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVF_ROWS",
    "backends": [
     "cuda-hip",
@@ -69761,6 +69789,34 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTER_HIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 678,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "HIP: the router + shared-expert-gate GEMV of a 1 to 8 token window runs a 16-byte vectorized kernel (bf16_f32_mmvf_hip_aux_kernel): 1 = 128 threads, 2 = 64, 3 = 32 (no LDS). Another summation order than the default kernel, so the logits can differ in the last bits; prints a LOSSY line the first time. Off unless 1 to 3.",
    "retire_after": "",
    "retired_in": ""
   },
