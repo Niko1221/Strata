@@ -1,0 +1,5 @@
+index, name, compute_cap, memory.total [MiB], pcie.link.gen.current, pcie.link.width.current, driver_version
+0, NVIDIA GeForce RTX 3060, 8.6, 12288 MiB, 3, 16, 595.112.07
+1, NVIDIA GeForce RTX 5060, 12.0, 8151 MiB, 3, 8, 595.112.07
+2, NVIDIA GeForce RTX 5060, 12.0, 8151 MiB, 3, 8, 595.112.07
+3, NVIDIA GeForce RTX 3060, 8.6, 12288 MiB, 3, 16, 595.112.07
