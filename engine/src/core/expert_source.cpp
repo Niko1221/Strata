@@ -3902,7 +3902,7 @@ static uint64_t adaptive_file_pin_budget_bytes() {
 void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
 #if defined(__linux__) && !defined(__HIPCC__)
     const uint64_t pin_budget = adaptive_file_pin_budget_bytes();
-    if (pin_budget != 0 && ids != nullptr && k > 0 && !staged() && role_ptr_.empty() &&
+    if (pin_budget != 0 && ids != nullptr && k > 0 && !complement_ready_ && !staged() && role_ptr_.empty() &&
         direct_.empty() && !unmapped_ && base_ != nullptr && layer >= 0 && layer < n_layers_) {
         std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
         bool can_replace = true;
@@ -5430,7 +5430,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
 #if defined(__linux__) && !defined(__HIPCC__)
-    if (adaptive_file_pin_budget_bytes() != 0 && !staged() && role_ptr_.empty() && direct_.empty() && !unmapped_) {
+    if (adaptive_file_pin_budget_bytes() != 0 && !complement_ready_ && !staged() && role_ptr_.empty() && direct_.empty() && !unmapped_) {
         std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
         if (adaptive_file_pin_layer_ == layer && adaptive_file_pin_bytes_ != 0) return true;
     }
