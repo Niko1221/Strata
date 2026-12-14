@@ -49,9 +49,9 @@ export const qwen4Contexts = (build?: string | null): number[] => [...(isQwen4Gg
 export const QWEN4_BUILDS = ['Compact', 'Balanced', 'Ultra'] as const;
 export type Qwen4Build = typeof QWEN4_BUILDS[number];
 /** Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD): listed after the three, never recommended, no PLE choice of their own; the same flow for every quant. */
-export const QWEN4_GGUF_BUILDS = ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S'] as const;
+export const QWEN4_GGUF_BUILDS = ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S'] as const;
 export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
-export const QWEN4_GGUF_TITLES: Readonly<Record<string, string>> = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)' });
+export const QWEN4_GGUF_TITLES: Readonly<Record<string, string>> = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'UD-Q4_K_M': 'UD-Q4_K_M (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS-abliterated': 'GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)', 'GSQ-RCO-IQ2_S-abliterated': 'GSQ-RCO-IQ2_S uncensored (SC117 GGUF)', 'UkisAI-GSQ-RCO-IQ2_S': 'UkisAI-GSQ-RCO-IQ2_S (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-Q2_K_XL': 'UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_XXS': 'UkisAI-GSQ-RCO-IQ3_XXS (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_S': 'UkisAI-GSQ-RCO-IQ3_S (Swift, UkisAI GGUF)' });
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
 export const qwen4GgufBuildOf = (model?: string | null): string | null => { const w = String(model ?? '').toLowerCase().replace(/^qwen4-35b-a3b-/, ''); return QWEN4_GGUF_BUILDS.find(b => b.toLowerCase() === w) ?? null; };
@@ -99,14 +99,14 @@ export const QWEN4_RAM_RESERVE_WORK_HINT = 'Keeps 20% of memory free for other p
 export const QWEN4_RAM_RESERVE_PERFORMANCE_HINT = 'Keeps 2 GB of memory free for the system.';
 export const qwen4RamReserveHint = (profile?: string | null): string => String(profile ?? '').toLowerCase() === 'performance' ? QWEN4_RAM_RESERVE_PERFORMANCE_HINT : QWEN4_RAM_RESERVE_WORK_HINT;
 
-/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors server/qwen4.mjs and terminal/strata_control/qwen4_family.py). Off by default. */
+/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors server/qwen4.mjs and terminal/strata_control/qwen4_family.py). Unset: the Control chooses (the main engine when the model does not fit the card, NVIDIA and Intel, and the engine declares it); 1 forces it, 0 forces strata-q4-lite. */
 export const QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN';
 export const QWEN4_ON_MAIN_CAPABILITY = 'strata_on_main';
 export const QWEN4_ON_MAIN_SWITCH = Object.freeze({
   id: 'qwen4_on_main',
   label: 'Use main strata engine',
   group: 'Serving',
-  hint: 'Opt-in: converts the dense half of Compact/Balanced/Ultra once and runs routed experts in place on the main strata engine with CPU pool offload (sets STRATA_QWEN4_ON_MAIN=1).',
+  hint: 'Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel).',
   default: 'off' as const,
   env: Object.freeze({ [QWEN4_ON_MAIN_ENV]: '1' }),
 });

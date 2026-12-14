@@ -179,6 +179,53 @@ test('the Settings update check maps the feed to the existing result shape', asy
   assert.match(result.strata.message, /new version of Strata is available\. Faster starts/);
 });
 
+test('Settings offers one engine update for the installed model engines Control can update', async () => {
+  const qwen = { shape: 'q4_lite', component: 'strata-q4-lite', title: 'Qwen4-35B-A3B', installed: '0.1.76', offered: '0.1.79', status: 'available', download_bytes: 551_668_020 };
+  const inkling = { shape: 'inkling2', component: 'strata-inkling', title: 'Inkling-2-Mini', installed: '0.1.78', offered: '0.1.79', status: 'available', download_bytes: 123_000_000 };
+  const hy4 = { shape: 'hy4', component: 'strata-hy4', title: 'HY4', installed: '0.1.79', offered: '0.1.79', status: 'current', download_bytes: 0 };
+  const current = { installed: { version: '0.1.79' }, offered: { version: '0.1.79' }, status: 'current' };
+  const check = async (engine, shape_engines) => (await checkComponentUpdates({ control: { async updateCheck() { return { engine, shape_engines }; } } })).engine;
+  const result = await check(current, [qwen, inkling, hy4]);
+  assert.equal(result.status, 'available');
+  assert.equal(result.canInstall, true);
+  assert.match(result.message, /Qwen4-35B-A3B 0\.1\.76 → 0\.1\.79 \(552 MB\)/);
+  assert.match(result.message, /Inkling-2-Mini 0\.1\.78 → 0\.1\.79 \(123 MB\)/);
+  assert.doesNotMatch(result.message, /HY4|up to date/);
+  const shapesOnly = { status: 'not-used', installed: null, offered: current.offered };
+  assert.equal((await check(shapesOnly, [qwen])).status, 'available');
+  assert.equal((await check(shapesOnly, [hy4])).status, 'current');
+  assert.deepEqual(await check(current, [hy4, { ...inkling, status: 'none-for-this-pc', offered: null }, { ...qwen, installed: null }]), await check(current, []));
+  const generic = { ...current, installed: { version: '0.1.75' }, status: 'available', download_bytes: 505_000_000 };
+  for (const status of ['skipped', 'wrong-make']) {
+    assert.deepEqual(await check({ ...generic, status }, [qwen]), await check({ ...generic, status }, []));
+  }
+  const retry = await check({ ...generic, status: 'failed-before', note: 'failed its test start' }, [qwen]);
+  assert.equal(retry.retry, true);
+  assert.equal(retry.details, 'failed its test start');
+  assert.match(retry.message, /552 MB/);
+  const both = await check(generic, [qwen]);
+  assert.match(both.message, /505 MB/);
+  assert.match(both.message, /552 MB/);
+  const local = await check({ ...generic, installed_locally: 'local', person_chose: true, download_bytes: 0 }, [qwen]);
+  assert.match(local.message, /switches to it/);
+  assert.doesNotMatch(local.message, /nothing is downloaded/);
+});
+
+test('packaged: Update engine reports the model engine Control updated and any restart it requires', async () => {
+  const f = fixture();
+  try {
+    const note = 'Engine for Qwen4-35B-A3B updated from 0.1.76 to 0.1.79. Restart the model to use it: the one that is running keeps the old engine.';
+    f.control.update = async ({ engine, control, force }) => {
+      assert.deepEqual({ engine, control, force }, { engine: true, control: false, force: true });
+      return { ok: true, results: [{ component: 'engine', status: 'current' }, { component: 'strata-q4-lite', shape: 'q4_lite', status: 'updated', restart_needed: true, note }] };
+    };
+    await f.native.refresh(true);
+    const job = await finish(f.native, f.native.operation('update-engine', {}).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(job.summary, note);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
 test('the shell bridge client exists only inside the desktop app, speaks to loopback with the token, and polls to the end', async () => {
   assert.equal(createAppUpdater({ env: {} }), null);
   assert.equal(createAppUpdater({ env: { STRATA_SHELL_BRIDGE: 'http://example.com:80', STRATA_SHELL_TOKEN: 'x' } }), null, 'not a loopback address');
