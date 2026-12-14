@@ -354,7 +354,7 @@ the GPU reader.
   has run it on a card of 24 GB or more.
 - **Qwen4-35B-A3B tiers on the main `strata` route (0.2.32).** The q4_lite engine package (component `strata-q4-lite`) carries `strata-vision`, the CPU reader above, beside
   `strata` and `strata-q4-lite`, and its manifest declares the capability word `strata_vision`. A Compact / Balanced / Ultra tier that spills the card then runs on the main
-  `strata` route with Read pictures on: the run config's `vision` section starts `strata-vision` (CPU, no `--gpu`, at most 300 image tokens a picture) and `strata --vision`
+  `strata` route with Read pictures on: the run config's `vision` section starts `strata-vision` (CPU, no `--gpu`, at most 1024 image tokens a picture like q4-lite and the CUDA main route; a kept `--vision-tokens` value wins) and `strata --vision`
   takes its embeddings the way the CUDA engine does. An older package (0.1.79, 0.1.80) declares no word and holds no reader: the tier with pictures on stays on `strata-q4-lite`,
   which reads pictures itself, exactly as before. The Control decides from the installed engine's manifest (`qwen4_family.main_route_reads_pictures`), never from the table alone.
 - **Known risk on Battlemage.** The first picture on the Arc Pro B70 (engine 0.1.45, IQ3_S, CPU reader) logged an xe engine

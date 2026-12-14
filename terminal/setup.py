@@ -9419,6 +9419,15 @@ def qwen4_saved_vision(tag: str, adopted: Path | None = None) -> dict | None:
     return saved_vision_section(path if path.is_file() else adopted if adopted is not None and adopted.name == path.name else None)
 
 
+def qwen4_main_vision_tokens(asked: int | None, kept: dict | None, reader_kind: str) -> int:
+    """The picture budget (vision.max_tokens) of a Qwen4 `.strata` tier on the main route.  One rule for every backend (#9359): --vision-tokens, else the budget the earlier "vision" section kept, else
+    the Qwen4 default of 1024 tokens.  The GPU reader asks it as before.  The CPU reader of an Intel Arc package (qwen4_family.MAIN_ROUTE_CPU_READER) does NOT fall to the CPU default of 300: a
+    picture the q4-lite engine read at 1024 tokens must not get less on the main route (small digits are misread), so it takes the Qwen4 default and the kept value of a section of either reader."""
+    if reader_kind == "gpu":
+        return vision_tokens(asked, "gpu", kept)
+    return vision_tokens(asked, "gpu", {**kept, "gpu": True} if isinstance(kept, dict) else kept)
+
+
 def vision_tokens(asked: int | None, vision: str, earlier: Path | dict | None) -> int:
     """#625: the most image tokens a picture becomes (the config's vision.max_tokens): --vision-tokens N, else what an
     earlier config of this model chose for the same encoder device (a setup run again keeps it), else the device's
@@ -13541,7 +13550,7 @@ def qwen4_main_prepare_if_needed(
     if vision_ok:
         kept = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None          # the config being converted again (a v3 update, a re-prepare) keeps its picture budget
         rkind = qwen4_family.main_reader_kind(be)
-        out["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(None, rkind, kept), gpu=rkind == "gpu")
+        out["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(None, kept, rkind), gpu=rkind == "gpu")
     return out
 
 
@@ -13673,7 +13682,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True
     if vision_ok:
         rkind = qwen4_family.main_reader_kind(backend)
-        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), rkind, qwen4_saved_vision(tag, adopted)), gpu=rkind == "gpu")
+        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(getattr(a, "vision_tokens", None), qwen4_saved_vision(tag, adopted), rkind), gpu=rkind == "gpu")
     if a.host:
         cfg["host"] = a.host
     if a.api_key:

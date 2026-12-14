@@ -127,7 +127,7 @@ class RuleBeforeAnEngineIsInstalled(unittest.TestCase):
 class MovedConfigGetsTheReader(unittest.TestCase):
     """qwen4_main_prepare_if_needed on an Intel q4-lite config with pictures (`--vision <file>`): the converted config carries the "vision" section with the package's CPU reader."""
 
-    def run_prepare(self, words, *, with_reader=True):
+    def run_prepare(self, words, *, with_reader=True, vision_section=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             strata, ple, mtp, vis = (root / n for n in ("Qwen4-35B-A3B-Compact.strata", "Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-MTP.strata", "Qwen4-35B-A3B-Vision.strata"))
@@ -143,6 +143,8 @@ class MovedConfigGetsTheReader(unittest.TestCase):
                 p.write_text("{}", encoding="utf-8")
             cfg = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", "backend": "sycl",
                    "args": ["--model", str(strata), "--ple-gguf", str(ple), "--max-ctx", "65536", "--vision", str(vis)], F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"}
+            if vision_section is not None:
+                cfg["vision"] = vision_section
 
             def fake_run(cmd, cwd=None, env=None, check=True, quiet=False):
                 tool = Path(cmd[1]).name
@@ -171,9 +173,32 @@ class MovedConfigGetsTheReader(unittest.TestCase):
         vis = out["vision"]
         self.assertEqual(Path(vis["exe"]), eng / "strata-vision.exe")
         self.assertFalse(vis["gpu"])                                                                # the CPU reader: no --gpu (it would exit 3 on a build without a GPU backend)
-        self.assertEqual(vis["max_tokens"], setup.VISION["cpu"]["max_tokens"])
-        self.assertEqual(vis["max_tokens"], 300)
+        self.assertEqual(vis["max_tokens"], setup.VISION["gpu"]["max_tokens"])                      # the Qwen4 picture budget (#9359): 1024 as q4-lite and the CUDA main route, NOT the CPU reader's 300
+        self.assertEqual(vis["max_tokens"], 1024)
         self.assertEqual(vis["mmproj"], str(F.main_paths(Path(cfg["args"][1]).parent, "Compact")["mmproj"]))
+
+    def test_a_kept_picture_budget_wins_whichever_reader_kept_it(self):
+        for kept in ({"exe": "x", "gpu": True, "max_tokens": 700}, {"exe": "x", "gpu": False, "max_tokens": 700}, {"exe": "x", "max_tokens": 700}):
+            _cfg, out, _eng = self.run_prepare(NEW, vision_section=kept)
+            self.assertEqual((out["vision"]["max_tokens"], out["vision"]["gpu"]), (700, False), kept)
+        _cfg, out, _eng = self.run_prepare(NEW, vision_section={"exe": "x", "gpu": False, "max_tokens": 1024})
+        self.assertEqual(out["vision"]["max_tokens"], 1024)
+
+    def test_the_budget_rule_is_one_rule(self):
+        """setup.qwen4_main_prepare / install: --vision-tokens, else the kept value, else 1024.  The CUDA GPU-reader call is the one it always was."""
+        for kind in ("gpu", "cpu"):
+            self.assertEqual(setup.qwen4_main_vision_tokens(None, None, kind), 1024, kind)
+            self.assertEqual(setup.qwen4_main_vision_tokens(None, {"gpu": True, "max_tokens": 700}, kind), 700, kind)
+            with mock.patch.object(setup, "ok"):
+                self.assertEqual(setup.qwen4_main_vision_tokens(1500, {"gpu": True, "max_tokens": 700}, kind), 1500, kind)       # --vision-tokens wins
+        self.assertEqual(setup.qwen4_main_vision_tokens(None, {"gpu": False, "max_tokens": 700}, "cpu"), 700)       # a CPU section kept 700: the CPU reader of the main route carries it
+        self.assertEqual(setup.qwen4_main_vision_tokens(None, {"gpu": False, "max_tokens": 700}, "gpu"), 1024)      # unchanged for the GPU reader: a CPU section's budget is not carried (as before)
+
+    def test_a_q4_lite_config_without_a_budget_moves_with_the_default(self):
+        """An Intel q4-lite config keeps no picture budget of its own (the engine reads `--vision <file>` at its own 1024): it moves with 1024."""
+        cfg, out, _eng = self.run_prepare(NEW)
+        self.assertNotIn("vision", cfg)
+        self.assertEqual(out["vision"]["max_tokens"], 1024)
 
     def test_an_old_package_has_no_reader_so_the_converted_config_has_no_vision_section(self):
         cfg, out, _eng = self.run_prepare(OLD, with_reader=False)
