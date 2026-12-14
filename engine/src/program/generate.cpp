@@ -18718,6 +18718,8 @@ int main(int argc, char** argv) {
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
+        strata::spec::DraftPolicy policy_long(S);   // --spec-long-ctx: the long requests' policy (swapped in while a long request runs)
+        bool policy_is_long = false;
         struct DraftBandit { double tps[2] = {0, 0}; int n[2] = {0, 0}; int64_t reqs = 0; };   // [1] = DFlash2, [0] = MTP: decode tok/s of finished requests (--draft-rule learn)
         std::unordered_map<uint64_t, DraftBandit> bandit;
         static const bool draft_log = std::getenv("STRATA_DRAFT_LOG") != nullptr;   // one stderr line per request: drafter, tokens, rounds, ms, upkeep ms
@@ -22676,11 +22678,15 @@ int main(int argc, char** argv) {
             }
             // ONE-ENG --spec-long-ctx N: a deeper MTP window pays at a short context and costs at a long one (RTX 5070, v2 Compact: --spec 3
             // short 131.8 vs 118.1 tok/s, 16K 159.4 vs 180.8); the drafts are only proposals, the verified tokens are the same (200 of 200 ids
-            // in 8 of 8 cases on a P100).  A request whose prompt has N tokens or more drafts one token.
-            if (o.spec_long_ctx > 0 && use_mtp && !req_df2) {
+            // in 14 of 14 cases on a P100).  A request whose prompt has N tokens or more drafts one MTP token, as --spec 2 does.  The MTP-or-
+            // lookup choice (DraftPolicy) learns its costs per regime: the long requests keep their own, as a --spec 2 engine would have
+            // learned them (one shared policy carried the short windows' costs into the long requests: fewer lookup windows, P100 3K -13 %).
+            // Not with the DFlash2 drafter loaded (its own window rule).
+            if (o.spec_long_ctx > 0 && use_mtp && !use_df2) {
                 if (S_mtp_uncapped < 0) S_mtp_uncapped = S_mtp;
-                else if (!(use_df2 && o.draft_auto)) S_mtp = S_mtp_uncapped;
-                if (n >= o.spec_long_ctx && S_mtp > 2) S_mtp = 2;
+                const bool want_long = n >= o.spec_long_ctx && S_mtp_uncapped > 2;
+                S_mtp = want_long ? 2 : S_mtp_uncapped;
+                if (want_long != policy_is_long) { std::swap(policy, policy_long); policy_is_long = want_long; }
                 mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
