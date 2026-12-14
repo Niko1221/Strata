@@ -1731,7 +1731,7 @@ void FileExpertSource::close() {
     complement_ready_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
-#if defined(__linux__) && !defined(__HIPCC__)
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     {
         std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
         if (adaptive_file_pin_event_live_ && adaptive_file_pin_event_ != nullptr)
@@ -2453,7 +2453,7 @@ void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
             return;
         }
     }
-#if defined(__linux__) && !defined(__HIPCC__)
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
     const uintptr_t p = (uintptr_t) blob;
     if (adaptive_file_pin_bytes_ == 0 || p < adaptive_file_pin_begin_ ||
@@ -3884,7 +3884,7 @@ void RouterLookahead::run() {
     }
 }
 
-#if defined(__linux__) && !defined(__HIPCC__)
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
 // Opt-in, bounded pinning for the contiguous experts.bin mmap.  One layer is registered at a time;
 // a later layer replaces it only after the previous copy-stream event has completed.
 static uint64_t adaptive_file_pin_budget_bytes() {
@@ -3900,7 +3900,7 @@ static uint64_t adaptive_file_pin_budget_bytes() {
 #endif
 
 void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
-#if defined(__linux__) && !defined(__HIPCC__)
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     const uint64_t pin_budget = adaptive_file_pin_budget_bytes();
     if (pin_budget != 0 && ids != nullptr && k > 0 && !complement_ready_ && !staged() && role_ptr_.empty() &&
         direct_.empty() && !unmapped_ && base_ != nullptr && layer >= 0 && layer < n_layers_) {
@@ -5429,7 +5429,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
-#if defined(__linux__) && !defined(__HIPCC__)
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     if (adaptive_file_pin_budget_bytes() != 0 && !complement_ready_ && !staged() && role_ptr_.empty() && direct_.empty() && !unmapped_) {
         std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
         if (adaptive_file_pin_layer_ == layer && adaptive_file_pin_bytes_ != 0) return true;
