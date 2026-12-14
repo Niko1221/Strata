@@ -5198,6 +5198,49 @@ int main(int argc, char** argv) {
         strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
 #endif
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // STRATA_RDNA2_PERF (#9688) on a discrete RDNA2 card (gfx103x).  Unset: the preset without STRATA_GR_RDNA is the default there, measured
+    // on an RX 6700 XT (gfx1031, Qwen4-35B-A3B GSQ-RCO-IQ2_S): each of its 9 settings alone and all 9 together give the same greedy tokens
+    // as without them.  =1: the whole preset, STRATA_GR_RDNA=1 included (it changes the answer: opt-in).  =0 (or STRATA_DEFAULTS=026): none.
+    // A setting already in the environment is left as it is.
+    const char* rdna2_perf = std::getenv("STRATA_RDNA2_PERF");
+    const bool rdna2_full = rdna2_perf != nullptr && rdna2_perf[0] != '\0' && std::atoi(rdna2_perf) != 0;
+    const bool rdna2_default = (rdna2_perf == nullptr || rdna2_perf[0] == '\0') && !strata::qwen_defaults_026();
+    if (rdna2_full || rdna2_default) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, primary_device) == cudaSuccess &&
+            !p.integrated && p.warpSize == 32 &&
+            strata::kernels::gfx_arch_is_gfx103x(p.gcnArchName)) {
+            auto set_rdna2_default = [](const char* name, const char* val) {
+                if (std::getenv(name) != nullptr) return;
+#if defined(_WIN32)
+                _putenv_s(name, val);
+#else
+                setenv(name, val, 0);
+#endif
+            };
+            static const char* const kRdna2Perf[][2] = {
+                {"STRATA_HIP_EXP8", "1"},
+                {"STRATA_GR_RDNA", "1"},
+                {"STRATA_ADAPT_OVERLAP", "1"},
+                {"STRATA_SH_STREAM", "1"},
+                {"STRATA_SIDE_MIXER", "2"},
+                {"STRATA_ROUTE_WIN", "1"},
+                {"STRATA_B6_MMVQ_ROWS", "1"},
+                {"STRATA_Q80_ROWS1", "1"},
+                {"STRATA_FUSE_WAIT", "1"},
+                {"STRATA_FUSE_HITS", "1"},
+            };
+            for (const auto& kv : kRdna2Perf)
+                if (rdna2_full || std::strcmp(kv[0], "STRATA_GR_RDNA") != 0) set_rdna2_default(kv[0], kv[1]);
+            if (rdna2_full)
+                std::fprintf(stderr, "strata: RDNA2 perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", p.gcnArchName);
+            else
+                std::fprintf(stderr, "strata: RDNA2 perf preset ON without STRATA_GR_RDNA (the %s default; STRATA_RDNA2_PERF=0 turns it off, =1 adds "
+                                     "STRATA_GR_RDNA)\n", p.gcnArchName);
+        }
+    }
+#endif
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
