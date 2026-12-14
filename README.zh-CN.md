@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.3
+﻿# Hakua / Strata 0.12.4
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,15 +8,15 @@
 
 面向 Windows 的 Strata 分支，支持本地聊天、文件分析与代理任务，桌面应用与 Terminal 共享同一模型库。
 
-## 0.11.22 核心更新
+## 0.12.4 核心更新
 
-- **① HC 4 通道残差软限幅与非有限值防护（`hp_control.hpp`, `kv_stream.cu`, `q4_engine.cu`）**：在 `STRATA_HP_RESIDUAL=1` 的双随机混合基础上，正常域（`|x| <= 32768`）保持逐比特一致；超阈值时在 FP16 上限前执行 C¹ 平滑软限幅（`< 60000`）并即时阻断 `NaN/±Inf`，同时支持 `STRATA_HP_RESIDUAL_MIX_NUM` 调节跨通道同步强度，缓解 4 残差漂移导致的混杂语感。
-- **② 光锥 v2.3 连续 fail-open 检测与自动重置（`hp_lightcone_qsa_decode_v23.hpp`, `hp_lightcone_bridge.cu`）**：纯设备端（零 D2H 同步、兼容 CUDA Graph）监控 `INFINITY` 上界发散，非有限查询即时重置，连续 2 步全量 fail-open 时自动重置 `d_has_prev_q` 与时间状态，使光锥在下一步干净重收敛。
-- **③ GDN 递推状态严格 FP32 保持（`fused_gdn.cu`, `q4_gdn.cu`, `q4_batch_bw.cu`）**：主引擎与 Q4 引擎统一采用 IEEE 754 `expf(min(gate, 0))` 与非有限状态保护（`STRATA_GDN_STRICT_FP32=1` 默认开启），从根源抑制长上下文累积误差。
-- **2-GPU Windows 原生伪 P2P/SI 与 sm_86 Blackwell 兼容层**：在 RTX 5060 Ti 16GB + RTX 3080 10GB（`--layer-split auto` + `--ple-io direct`，支持 BF16 n-gram 与 BF16 mmproj）上实现 **267.45 tok/s**（`dual_layer_suffix`，64/64 exact IDs 逐比特一致）。
+- **零 ggml 原创 CPU 引擎 + CUDA 13.5 (`V13.5.37`) `strata-dsv41.exe`**：彻底移除 `ggml-base` / `ggml-cpu` 依赖，直连 Strata 原创 `strata_quant`（AVX2/FMA/F16C）与 `strata_kernels_cpu` 引擎，面向 DeepSeek-V4.1-Flash (`GSQ-RCO IQ2_XXS`) 编译 `sm_86;120a`（RTX 3080 + RTX 5060 Ti Blackwell FP4/FP8）。
+- **Windows 原生伪 P2P / 伪 SI (SLI) 多卡统一架构 (`ds4_main.cpp`)**：集成 `win_pseudo_p2p_si.hpp` 与 `--p2p-si-info`，未指定 `--gpus` 时自动将异构双卡统一为逻辑 SLI 架构（实测：RTX 5060 Ti 16GB 24 层 + RTX 3080 10GB 16 层 = 40 层，可用 VRAM 21.29 GiB）。
+- **Hakua 独有优化与硬件自适应调优 (`ds4_pcie.cuh`, `ds4_main.cpp`)**：`sm_86`/`sm_120a` 旁路 L1 的 PCIe 流式传输（`__ldcg`/`__stcs`）+ 自适应退避轮询（`64ns → 500ns`），默认启用 mHC 4 通道残差护栏 + 光锥 v2.3、WDDM 1536 MiB 预留、物理核心线程绑定、`lfulru` 缓存与 `--mmap-experts on`。
+- **Qwen4 2-GPU 131K 实测性能**：Prefill 约 **3,200 tok/s** · Decode 约 **150 tok/s**（RTX 5060 Ti 16GB + RTX 3080 10GB，零 NaN），并完整保留 SafeConstellations、Hakua-memory 0.5.1、speech.cpp 0.18.1 与 RustXNG 0.40.1。
 
 ## 安装与更新
 
 结束进行中的请求，从托盘退出 Strata，并核对 SHA-256 校验值。
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.3) - [English](README.md) - [日本語](README.ja.md) - [安装指南](docs/HAKUA_INSTALL.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.4) - [English](README.md) - [日本語](README.ja.md) - [安装指南](docs/HAKUA_INSTALL.md)

@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.3
+﻿# Hakua / Strata 0.12.4
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,15 +8,15 @@
 
 Der Windows-orientierte Strata-Fork für lokale Chats, Dateianalyse und Agentenaufgaben.
 
-## Neuerungen in 0.11.22
+## Neuerungen in 0.12.4
 
-- **1. HC-4-Stream-Residual Soft-Clamp & Non-Finite-Guard (`hp_control.hpp`, `kv_stream.cu`, `q4_engine.cu`)**: Erweitert die doppelt-stochastische 4-Lane-Mischung (`STRATA_HP_RESIDUAL=1`) um Bit-Identität im Normalbereich (`|x| <= 32768`), C¹-Soft-Clamp (`< 60000`, unterhalb von FP16-Max `65504`), L2-Deckelung und sofortige `NaN/±Inf`-Filterung. `STRATA_HP_RESIDUAL_MIX_NUM` erlaubt feine Synchronisation gegen 4-Lane-Drift.
-- **2. Light-Cone v2.3 Auto-Reset bei konsekutivem Fail-Open (`hp_lightcone_qsa_decode_v23.hpp`, `hp_lightcone_bridge.cu`)**: Geräteseitige Überwachung (ohne D2H-Sync, CUDA-Graph-kompatibel) setzt `d_has_prev_q` bei nicht-finiten Queries sofort und nach 2 aufeinanderfolgenden Voll-Fail-Open-Schritten automatisch zurück, damit der Lichtkegel sauber rekonvergiert.
-- **3. Strikte FP32-GDN-Zustandserhaltung (`fused_gdn.cu`, `q4_gdn.cu`, `q4_batch_bw.cu`)**: Ersetzt approximatives `__expf` in Haupt- und Q4-Engine durch striktes IEEE-754-`expf(min(gate, 0))` samt Nicht-Finit-Schutz (`STRATA_GDN_STRICT_FP32=1` standardmäßig aktiv).
-- **2-GPU Windows-natives Pseudo-P2P/SI & sm_86 Blackwell-Kompatibilität**: Gemessene **267,45 tok/s** (`dual_layer_suffix`, 64/64 exact IDs) auf RTX 5060 Ti 16GB + RTX 3080 10GB mit SSD-PLE (`--ple-io direct`, inkl. BF16 n-gram & BF16 mmproj).
+- **Zero-ggml-Original-CPU-Engine + CUDA 13.5 (`V13.5.37`) `strata-dsv41.exe`**: Vollständige Entfernung von `ggml-base` / `ggml-cpu` zugunsten von Stratas eigener `strata_quant`- (AVX2/FMA/F16C) und `strata_kernels_cpu`-Engine für DeepSeek-V4.1-Flash (`GSQ-RCO IQ2_XXS`, `sm_86;120a`).
+- **Windows-natives Pseudo-P2P / Pseudo-SI (SLI) Multi-GPU-Fabric (`ds4_main.cpp`)**: Bindet `win_pseudo_p2p_si.hpp` und `--p2p-si-info` direkt ein und vereint heterogene GPUs automatisch (live verifiziert: RTX 5060 Ti 16GB 24 Layer + RTX 3080 10GB 16 Layer = 40 Layer, 21,29 GiB nutzbarer VRAM).
+- **Hakua-spezifische Evolutionäre Optimierungen (`ds4_pcie.cuh`, `ds4_main.cpp`)**: L1-Bypass-PCIe-Streaming (`__ldcg`/`__stcs`) + adaptives Backoff (`64ns → 500ns`), Hakua mHC 4-Stream-Guard + Light-Cone v2.3, 1536 MiB WDDM-Reserve, physische CPU-Kerne, `lfulru`-Cache und `--mmap-experts on`.
+- **Qwen4 2-GPU 131K Live-Benchmark**: **~3.200 tok/s Prefill** · **~150 tok/s Decode** (ohne NaN), inklusive SafeConstellations, Hakua-memory 0.5.1, speech.cpp 0.18.1 und RustXNG 0.40.1.
 
 ## Installation und Update
 
 Laufende Anfragen abschließen, Strata über den Infobereich beenden und die SHA-256-Prüfsumme vergleichen.
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.3) - [English](README.md) - [日本語](README.ja.md) - [Installationsanleitung](docs/HAKUA_INSTALL.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.4) - [English](README.md) - [日本語](README.ja.md) - [Installationsanleitung](docs/HAKUA_INSTALL.md)

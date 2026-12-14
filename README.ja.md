@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.3
+﻿# Hakua / Strata 0.12.4
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,7 +8,19 @@
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.3) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.4) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+
+## 0.12.4 の変更点
+
+- **ゼロ ggml オリジナルエンジン化＋CUDA 13.5 (`V13.5.37`) `strata-dsv41.exe`（`6692d925c`）**
+  - `engine/dsv41/CMakeLists.txt` を新設し、`ggml-base` / `ggml-cpu` 依存を完全撤廃（`Strata: no ggml in this build (own CPU pool)`）。Strata 独自 CPU 量子化層（`strata_quant`）＋独自 AVX2/FMA/F16C 行カーネル（`strata_kernels_cpu`）へ直結。
+  - CUDA 13.5 + `sm_86;120a`（RTX 3080 + RTX 5060 Ti Blackwell FP4/FP8 有効）でビルド・配布。
+- **Windows Pseudo-P2P / Pseudo-SI (SLI) 2-GPU 統合ファブリック結線（`ds4_main.cpp`）**
+  - `win_pseudo_p2p_si.hpp` を直結し、`--gpus` 未指定時に異種 GPU を SLI 統合（実機確認：**RTX 5060 Ti 16GB `sm_120` 24層 + RTX 3080 10GB `sm_86` 16層 = 40層・実効 VRAM 21.29 GiB**、`SingleShotPinned` / `PipelinedHostRing`、`--p2p-si-info` 診断対応）。
+- **Hakua 独自実装 & 実機進化的最適化（`ds4_pcie.cuh`, `ds4_main.cpp`）**
+  - `sm_86`/`sm_120a` 向け L1 キャッシュ汚染回避 PCIe ストリーミング（`__ldcg` + `__stcs`）＋適応型指数バックオフポーリング（`64ns → 500ns`）。
+  - Hakua mHC 4-stream guard（`STRATA_HP_RESIDUAL=1`）＋ Light-Cone v2.3（`STRATA_HP_LIGHTCONE=1`）、WDDM リザーブ `1536 MiB`、Ryzen 5 4500 物理 6 コア最適化、`lfulru` キャッシュ、`--mmap-experts on` を自動適用（`STRATA_HAKUA_EVOLVE=0` で無効化可）。
+- **検証結果**: 実機 `strata-dsv41.exe --version` / `--p2p-si-info` PASS、`ruff check` PASS、`pnpm run typecheck` エラー 0、`pnpm run build` PASS、`tools/test_hakua_assets.py` 11/11 OK。
 
 ## 0.12.3 の変更点
 

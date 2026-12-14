@@ -1,12 +1,26 @@
-﻿# Hakua / Strata 0.12.3
+﻿# Hakua / Strata 0.12.4
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.3) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.4) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Hakua 0.12.3** ports Hakua's **mHC 4-stream anti-divergence guard** (`STRATA_HP_RESIDUAL=1`) and **Light-Cone v2.3** (`STRATA_HP_LIGHTCONE=1`) into the **DeepSeek-V4.1-Flash (`dsv41` / GSQ-RCO `IQ2_XXS`)** CUDA engine (`ds4_hp_lightcone_mhc.cuh`, `ds4_kernels.cu`), upgrades bundled **`Hakua-memory`** (`0.5.1`) and **`speech.cpp`** (`0.18.1` dynamic ggml backends) alongside live-verified **`RustXNG`** (`0.40.1`), adds a **Lean 4.36.0** machine-checked heterogeneous Roofline + asymmetric DDR4 channel + SciPy statistical verification suite (15 theorems, zero `sorry`), and preserves **100% of Hakua's custom kernel, UI, SafeConstellations, and terminal features**.
+**Hakua 0.12.4** ships the **zero-ggml, CUDA 13.5 (`V13.5.37`) `strata-dsv41.exe`** engine for **DeepSeek-V4.1-Flash (`GSQ-RCO IQ2_XXS`)** built directly on Strata's original `strata_quant` + `strata_kernels_cpu` CPU engine (`STRATA_OWN_CPU_QUANT=ON`, zero `ggml-base` / `ggml-cpu` linkage), with **Windows-native Pseudo-P2P / Pseudo-SI (SLI)** unified multi-GPU fabric (`win_pseudo_p2p_si.hpp`, `--p2p-si-info`), **`sm_86`/`sm_120a` L1-bypass PCIe streaming (`__ldcg`/`__stcs` + adaptive backoff)**, **Hakua mHC 4-stream guard + Light-Cone v2.3**, and **evolutionary hardware auto-tuning** for heterogeneous dual-GPU + DDR4-2400 consumer rigs — while preserving **100% of Hakua's custom Qwen4/Dense/SafeConstellations/UI/Terminal features**.
+
+## What changed in 0.12.4
+
+- **Zero-ggml original CPU engine + CUDA 13.5 `strata-dsv41.exe` (`6692d925c`).**
+  - Added `engine/dsv41/CMakeLists.txt` and `STRATA_BUILD_DSV41` targeting `sm_86;120a` (RTX 3080 + RTX 5060 Ti Blackwell FP4/FP8 enabled) on **CUDA 13.5 (`V13.5.37`)**.
+  - Completely removed `ggml-base` and `ggml-cpu` dependencies (`Strata: no ggml in this build (own CPU pool)`), linking directly to Strata's original `strata_quant` (AVX2/FMA/F16C) and `strata_kernels_cpu` (`iq_avx2` / `iq_avx512` / `tq_avx2`).
+- **Windows Pseudo-P2P / Pseudo-SI (SLI) unified multi-GPU fabric (`ds4_main.cpp`).**
+  - Wired `engine/include/strata/comm/win_pseudo_p2p_si.hpp` (`STRATA_ENABLE_CUDA_PSEUDO_P2P=1`) with `apply_win32_pci_bus_order()`, `discover_cuda_devices()`, `PseudoSIFabric`, and `--p2p-si-info`.
+  - Automatically unifies all visible heterogeneous GPUs into a single SLI-style logical fabric when `--gpus` is omitted (verified live: **GPU 0 RTX 5060 Ti 16GB `sm_120` 24 layers + GPU 1 RTX 3080 10GB `sm_86` 16 layers = 40 layers, 21.29 GiB usable VRAM**, `SingleShotPinned` `<= 64 KiB` + `PipelinedHostRing` `16 MiB`).
+- **Hakua evolutionary optimizations for heterogeneous consumer rigs (`ds4_pcie.cuh`, `ds4_main.cpp`).**
+  - `ds4_pcie.cuh`: `sm_86`/`sm_120a` streaming copy (`__ldcg` pinned-host read + `__stcs` VRAM staging write) to eliminate L1 cache pollution during expert streaming, plus adaptive exponential backoff polling (`64ns → 128ns → 256ns → 500ns`).
+  - `ds4_main.cpp`: enables `STRATA_HP_RESIDUAL=1`, `STRATA_HP_LIGHTCONE=1`, `STRATA_PSEUDO_P2P=1`, `STRATA_PSEUDO_SI=1`, WDDM `1536 MiB` reserve, physical-core CPU expert threads (`6` on 6C/12T Ryzen 5 4500), `lfulru` expert cache, and `--mmap-experts on` on `<= 64 GiB` DDR4 hosts by default (all overridable via CLI or `STRATA_HAKUA_EVOLVE=0`).
+- **Verification.**
+  - Live `strata-dsv41.exe --version` & `--p2p-si-info` PASS on RTX 5060 Ti + RTX 3080 (`CUDA 13.5.37`, zero ggml), `ruff check` PASS, `pnpm run typecheck` (0 errors), `pnpm run build` PASS, `tools/test_hakua_assets.py` (11/11 OK).
 
 ## What changed in 0.12.3
 
