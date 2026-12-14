@@ -8,6 +8,9 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/kernels/dflash2.hpp"
+#endif
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/ep2_kernels.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -760,16 +763,20 @@ void ep2_kv_zero_ranks_cb(const Ep2KvSplit& kv, const ModelGeometry& g, void* st
 
 Ep2Decode::~Ep2Decode() { close(); }
 
-bool Ep2StageLink::init(int max_t_in, int64_t hc_x_n, int s0_dev, int s1_dev0, int s1_dev1,
-                        const std::vector<int>& s0_taps, std::string& err) {
+bool Ep2StageLink::init(int max_t_in, int64_t hc_x_n, int64_t n_embd_in, int s0_dev, int s1_dev0, int s1_dev1,
+                        const std::vector<std::pair<int, int>>& s0_taps, std::string& err) {
     close();
     max_t = max_t_in;
     r_floats = (int64_t) max_t_in * hc_x_n;
+    tap_floats = (int64_t) max_t_in * n_embd_in;
     src_dev = s0_dev;
     dst_dev[0] = s1_dev0;
     dst_dev[1] = s1_dev1;
     n_s0_taps = std::min<int>((int) s0_taps.size(), 8);
-    for (int i = 0; i < n_s0_taps; ++i) s0_tap_layers[i] = s0_taps[(size_t) i];
+    for (int i = 0; i < n_s0_taps; ++i) {
+        s0_tap_layers[i] = s0_taps[(size_t) i].first;
+        s0_tap_slots[i] = s0_taps[(size_t) i].second;
+    }
 
     auto alloc_map = [&](size_t bytes, void** host_out, void** dev_src, void** dev_d0, void** dev_d1, const char* what) -> bool {
         if (!ck(cudaHostAlloc(host_out, bytes, cudaHostAllocPortable | cudaHostAllocMapped), what, err)) return false;
@@ -796,12 +803,24 @@ bool Ep2StageLink::init(int max_t_in, int64_t hc_x_n, int s0_dev, int s1_dev0, i
         return false;
     }
     if (n_s0_taps > 0) {
-        if (!alloc_map((size_t) n_s0_taps * r_bytes, (void**) &h_taps, (void**) &d_out_taps, (void**) &d_in_taps[0], nullptr, "stage link taps")) {
+        const size_t t_bytes = (size_t) n_s0_taps * (size_t) tap_floats * sizeof(float);
+        if (!alloc_map(t_bytes, (void**) &h_taps, (void**) &d_out_taps, (void**) &d_in_taps[0], nullptr, "stage link taps")) {
             close();
             return false;
         }
     }
     return true;
+}
+
+void Ep2Decode::set_df2_taps(float* landing, int n_taps_total, const std::vector<std::pair<int, int>>& local_taps) {
+    df2_landing_ = landing;
+    df2_n_taps_ = n_taps_total;
+    df2_tap_slot_.assign((size_t) g_.n_layers, -1);
+    for (const auto& lp : local_taps) {
+        if (lp.first >= 0 && lp.first < (int) df2_tap_slot_.size() && lp.second >= 0 && lp.second < n_taps_total) {
+            df2_tap_slot_[(size_t) lp.first] = lp.second;
+        }
+    }
 }
 
 void Ep2StageLink::close() {
@@ -3146,6 +3165,16 @@ void Ep2Decode::record_prologue(int rk, int T, cudaStream_t cs, unsigned long lo
         ep2_stage_wait_f32(R.R, (int) ((int64_t) T * HC * N),
                            stage_in_->d_in_R[rk], stage_in_->d_in_flags[rk],
                            R.m_err, R.d_win_gen, 0u, timeout_cycles_, cs);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (rk == 0 && df2_landing_ != nullptr && df2_n_taps_ > 0 &&
+            stage_in_->n_s0_taps > 0 && stage_in_->d_in_taps[0] != nullptr) {
+            for (int i = 0; i < stage_in_->n_s0_taps; ++i) {
+                const float* src = stage_in_->d_in_taps[0] + (size_t) i * (size_t) stage_in_->tap_floats;
+                float* dst = df2_landing_ + (size_t) stage_in_->s0_tap_slots[i] * (size_t) N;
+                df2_tap_rows(src, dst, (int64_t) df2_n_taps_ * N, N, 1, T, cs);
+            }
+        }
+#endif
     }
 }
 
@@ -3230,6 +3259,23 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         q8_mix = fused_gr_read_multi(fa, T, R.xn, cs);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[0], cs);
+#if defined(STRATA_HAVE_DFLASH2)
+    if (rk == 0) {
+        if (stage_out_ != nullptr && stage_out_->n_s0_taps > 0 && stage_out_->d_out_taps != nullptr) {
+            for (int i = 0; i < stage_out_->n_s0_taps; ++i) {
+                if (stage_out_->s0_tap_layers[i] == (int) l) {
+                    float* dst = stage_out_->d_out_taps + (size_t) i * (size_t) stage_out_->tap_floats;
+                    df2_tap_rows(R.mixed, dst, N, N, 1, T, cs);
+                }
+            }
+        }
+        if (df2_landing_ != nullptr && df2_n_taps_ > 0 && l >= 0 && l < (int64_t) df2_tap_slot_.size() &&
+            df2_tap_slot_[(size_t) l] >= 0) {
+            float* dst = df2_landing_ + (size_t) df2_tap_slot_[(size_t) l] * (size_t) N;
+            df2_tap_rows(R.mixed, dst, (int64_t) df2_n_taps_ * N, N, 1, T, cs);
+        }
+    }
+#endif
 
     bool il_ready = false;
     auto mm = [&](const NativeSlice& w, float* out, int n_in, int n_out) {

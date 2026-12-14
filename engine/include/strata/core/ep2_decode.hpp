@@ -22,11 +22,13 @@ namespace strata::core {
 struct Ep2StageLink {
     int max_t = 0;
     int64_t r_floats = 0;     // max_t * HC * N
+    int64_t tap_floats = 0;   // max_t * N
     float* h_R = nullptr;     // portable pinned [r_floats]
-    uint32_t* h_flags = nullptr;  // portable pinned [16] (slot 0 = R handoff, slots 1..15 = DFlash2 taps)
+    uint32_t* h_flags = nullptr;  // portable pinned [16] (slot 0 = R handoff)
     int n_s0_taps = 0;
     int s0_tap_layers[8] = {};
-    float* h_taps = nullptr;  // portable pinned [n_s0_taps * r_floats]
+    int s0_tap_slots[8] = {};
+    float* h_taps = nullptr;  // portable pinned [n_s0_taps * tap_floats]
     int src_dev = -1;
     int dst_dev[2] = {-1, -1};
     float* d_out_R = nullptr;
@@ -36,8 +38,8 @@ struct Ep2StageLink {
     uint32_t* d_in_flags[2] = {};
     float* d_in_taps[2] = {};
 
-    bool init(int max_t_in, int64_t hc_x_n, int s0_dev, int s1_dev0, int s1_dev1,
-              const std::vector<int>& s0_taps, std::string& err);
+    bool init(int max_t_in, int64_t hc_x_n, int64_t n_embd_in, int s0_dev, int s1_dev0, int s1_dev1,
+              const std::vector<std::pair<int, int>>& s0_taps, std::string& err);
     void close();
 };
 
@@ -105,6 +107,7 @@ public:
 
     void set_sampling(const strata::kernels::SamplerParams& sp) { sampling_ = sp; }
     void set_history(const int32_t* d_hist, int len) { hist_d_ = d_hist; hist_len_ = len; }
+    void set_df2_taps(float* landing, int n_taps_total, const std::vector<std::pair<int, int>>& local_taps);
 
     bool run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch,
              int32_t* out, std::string& err);
@@ -427,6 +430,9 @@ private:
     bool is_last_stage_ = true;
     const Ep2StageLink* stage_in_ = nullptr;
     Ep2StageLink* stage_out_ = nullptr;
+    float* df2_landing_ = nullptr;
+    int df2_n_taps_ = 0;
+    std::vector<int> df2_tap_slot_;
     bool active_ = false;
     bool p2p_active_ = false;
     bool gdn_grouped_ = false;

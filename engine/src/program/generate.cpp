@@ -10589,10 +10589,16 @@ int main(int argc, char** argv) {
 #else
         int ep2_ndev = 0;
         if (cudaGetDeviceCount(&ep2_ndev) != cudaSuccess) { (void) cudaGetLastError(); ep2_ndev = 0; }
-        if (ep2_ndev < 4 || !native_pack || stages.size() != 1 || !stages[0]->head.loaded() || use_df2) {
-            std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1 requires 4 CUDA GPUs, native pack, 2-stage split, native head on stage 1 (Phase 1: omit --draft dflash2)\n");
+        if (ep2_ndev < 4 || !native_pack || stages.size() != 1 || !stages[0]->head.loaded()) {
+            std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1 requires 4 CUDA GPUs, native pack, 2-stage split, native head on stage 1\n");
             return 2;
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && !o.draft_tap_block) {
+            std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1 with DFlash2 requires --draft-tap block-input\n");
+            return 2;
+        }
+#endif
 #endif
     }
     if (ep2_req) {
@@ -11372,14 +11378,32 @@ int main(int argc, char** argv) {
     strata::core::Ep2Decode ep2;
     strata::core::Ep2Decode ep2_s0, ep2_s1;
     strata::core::Ep2StageLink ep2_link;
+    std::vector<std::pair<int, int>> ep2_s0_taps, ep2_s1_taps;
     bool ep2_pp2_active = false;
     if (ep2_pp2_req) {
         if (srcp == nullptr || stages.size() != 1) {
             std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1 requires an expert source and 2 stages\n");
             return 1;
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) {
+            if (!o.draft_tap_block) {
+                std::fprintf(stderr, "strata generate: STRATA_EP2_PP2=1 with DFlash2 requires --draft-tap block-input\n");
+                return 1;
+            }
+            const auto& req_taps = df2.tap_layers();
+            int slot = 0;
+            for (int r : req_taps) {
+                if (!strata::core::tap_plan::requested_ok(r, (int) g.n_layers)) continue;
+                const int lay = strata::core::tap_plan::layer_of(r, strata::core::tap_plan::Style::BlockInput);
+                if (lay < ep2_pp2_split) ep2_s0_taps.emplace_back(lay, slot);
+                else ep2_s1_taps.emplace_back(lay, slot);
+                ++slot;
+            }
+        }
+#endif
         const int ep2_max_t = strata::kernels::kVerifyNarrowT;
-        if (!ep2_link.init(ep2_max_t, g.hc * g.n_embd, ep2_pp2_s0_d0, ep2_pp2_s1_d0, ep2_pp2_s1_d1, {}, err)) {
+        if (!ep2_link.init(ep2_max_t, g.hc * g.n_embd, g.n_embd, ep2_pp2_s0_d0, ep2_pp2_s1_d0, ep2_pp2_s1_d1, ep2_s0_taps, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -11389,6 +11413,9 @@ int main(int argc, char** argv) {
         c0.dev1 = ep2_pp2_s0_d1;
         c0.max_t = ep2_max_t;
         c0.reserve_mib = std::max(o.vram_reserve_mib, 512);
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) c0.reserve0_extra_bytes = 64ull << 20;
+#endif
         c0.graph_headroom0_bytes = 64ull << 20;
         c0.graph_headroom1_bytes = 64ull << 20;
         c0.layer_begin = 0;
@@ -11405,9 +11432,15 @@ int main(int argc, char** argv) {
         c1.dev1 = ep2_pp2_s1_d1;
         c1.max_t = ep2_max_t;
         c1.reserve_mib = std::max(o.vram_reserve_mib, 512);
-        c1.reserve0_extra_bytes = (!o.mtp.empty() && st1.head.loaded())
-                                      ? mtp.bind_bytes(st1.head.row_bytes(), n_vocab)
-                                      : 0ull;
+        uint64_t c1_extra = (!o.mtp.empty() && st1.head.loaded())
+                                ? mtp.bind_bytes(st1.head.row_bytes(), n_vocab)
+                                : 0ull;
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && !df2_first) {
+            c1_extra += (uint64_t) df2_head_bytes() + ((uint64_t) strata::program::stage_reserve::df2_after_mib(o.serve) << 20);
+        }
+#endif
+        c1.reserve0_extra_bytes = c1_extra;
         c1.graph_headroom0_bytes = 64ull << 20;
         c1.graph_headroom1_bytes = 64ull << 20;
         c1.layer_begin = ep2_pp2_split;
@@ -11423,11 +11456,11 @@ int main(int argc, char** argv) {
         o.adapt_every = 0;
         o.expert_cache = (int) xcache.slots();
         std::fprintf(stderr,
-                     "strata generate: STRATA_EP2_PP2=1 active: S0(CUDA%d+CUDA%d) union=%lld + S1(CUDA%d+CUDA%d) union=%lld = %lld/%lld experts in VRAM\n",
+                     "strata generate: STRATA_EP2_PP2=1 active: S0(CUDA%d+CUDA%d) union=%lld + S1(CUDA%d+CUDA%d) union=%lld = %lld/%lld experts in VRAM (df2_taps=%zu+%zu)\n",
                      ep2_pp2_s0_d0, ep2_pp2_s0_d1, (long long) ep2_s0.union_resident(),
                      ep2_pp2_s1_d0, ep2_pp2_s1_d1, (long long) ep2_s1.union_resident(),
                      (long long) (ep2_s0.union_resident() + ep2_s1.union_resident()),
-                     (long long) (g.n_layers * g.n_expert));
+                     (long long) (g.n_layers * g.n_expert), ep2_s0_taps.size(), ep2_s1_taps.size());
     }
     if (ep2_req) {
         if (srcp == nullptr) {
@@ -15056,7 +15089,7 @@ int main(int argc, char** argv) {
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
-            else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
+            else if (!(df2_chain ? (ep2_pp2_active || ver.tapping_chain()) : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block))) {
@@ -15072,9 +15105,14 @@ int main(int argc, char** argv) {
                 use_df2 = false;
                 if (o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // the MTP drafts with its own window, not DFlash2's
             } else {
+                if (ep2_pp2_active) {
+                    ep2_s1.set_df2_taps(df2.landing(), (int) df2.n_taps(), ep2_s1_taps);
+                    std::fprintf(stderr, "strata serve: STRATA_EP2_PP2: DFlash2 taps wired (df2_taps=%zu+%zu, n_taps=%d, dev=%d)\n",
+                                 ep2_s0_taps.size(), ep2_s1_taps.size(), (int) df2.n_taps(), df2.device());
+                }
                 if (multi_gpu) df2_stage_prompt_taps_install();
                 else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
-                if (df2_chain && df2_on_last && strata::comm::split_dflash2::enabled()) {
+                if (!ep2_pp2_active && df2_chain && df2_on_last && strata::comm::split_dflash2::enabled()) {
                     const auto sp_plan = strata::comm::split_dflash2::plan_pipeline_taps(
                         split_at, (int) g.n_layers, (int) g.n_embd, df2.tap_layers(), o.draft_tap_block);
                     ver.set_split_tap_forward(df2.landing(), df2.device());
@@ -15092,6 +15130,7 @@ int main(int argc, char** argv) {
         // the taps of the window just run (rows 0..rows-1), where the drafter reads them: the verifier's own buffer on one card; on a layer split every
         // stage's share landed on the drafter's card (Verifier::gather_taps; the drafter's stream waits on the copies)
         auto df2_win_taps = [&](int rows, std::string& e) -> const float* {
+            if (ep2_pp2_active) return df2.landing();
             if (n_stages <= 1) return ver.tap_dev();
             if (!ver.gather_taps(df2.landing(), df2.device(), 0, rows, 0, df2.stream(), e)) return nullptr;
             return df2.landing();
