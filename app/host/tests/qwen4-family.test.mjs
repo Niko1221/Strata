@@ -684,7 +684,7 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
 test('parallel requests on the .strata builds (0.2.27): one table in the Python, the server and the screens; the engine takes the flag, the default is the measured rule, Loop on is one request, the string is in ten languages', async () => {
   const family = py('qwen4_family.py');
   const choices = /PARALLEL_CHOICES = \(([^)]*)\)/.exec(family)[1].split(',').map(s => s.trim()).filter(Boolean).map(Number);
-  const max = Number(/PARALLEL_MAX = (\d+)/.exec(family)[1]);
+  const max = Number(/^PARALLEL_MAX = (\d+)/m.exec(family)[1]);          // (^: not MAIN_PARALLEL_MAX, the main route's batch cap)
   const cap = Number(/PARALLEL_DEFAULT_CAP = (\d+)/.exec(family)[1]);
   const num = name => Number(new RegExp(`${name} = ([\\d.]+)`).exec(family)[1]);
   const experts = Object.fromEntries([...(/PARALLEL_EXPERT_GIB = \{([^}]*)\}/.exec(family)[1]).matchAll(/"(\w+)": ([\d.]+)/g)].map(m => [m[1].toLowerCase(), Number(m[2])]));

@@ -6668,6 +6668,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
+    mem_mark("the native dense projections");   // ONE-ENG VRAM census (STRATA_TRACE=1)
     // ---- THE LAYER SPLIT'S SPILL WALK, STEP 1: THE TRIM.  CUDA0 holds the whole dense set now; every later card is about to load a copy of it (3.5 GiB for IQ3_S), which on a
     // card that is short (two 8 GB cards: 6 of 6 starts failed in 0.2.10) is what leaves its expert cache and its prompt path no room.  A card that cannot afford the copy
     // beside its session, its head, its drafter and a working cache loads only the dense weights of its own layers instead (--trim-stage-weights, bit-exact in itself:
@@ -7250,6 +7251,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: the parts buffer failed\n");
         return 1;
     }
+    mem_mark("the PLE and parts buffers");   // ONE-ENG VRAM census (STRATA_TRACE=1)
 
     // ---- --split-skip-if-fits: before any later stage loads, does CUDA0 alone hold every profiled pair?  What it
     // still has to allocate on one GPU is the whole session (the KV of every layer), the drafter and the head
@@ -8674,6 +8676,10 @@ int main(int argc, char** argv) {
             main_skv_cfg.arena = shared_kv_arenas[0];
             main_skv_ptr = &main_skv_cfg;
         }
+        mem_mark("everything before the session carve");   // ONE-ENG VRAM census (STRATA_TRACE=1)
+        if (std::getenv("STRATA_TRACE") != nullptr)
+            std::fprintf(stderr, "strata trace: the session carve is %.1f MiB (context %lld, window %d)\n",
+                         (double) strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr) / 1048576.0, (long long) o.max_context, (int) K);
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
@@ -11359,7 +11365,14 @@ int main(int argc, char** argv) {
                     // every miss the tier holds goes over the link (as strata-q4-lite reads its spilled experts); a miss it does not hold
                     // stays a CPU miss.  Measured (RTX 5090 with 12 GB left, 5 pool workers, v2 / v3 Compact): short decode +25 % / +30 %
                     // against the CPU pool, the default share (0.55) only +3 %.  A --pcie-frac you give wins.
-                    if (!pcie_given) {
+                    // STRATA_Q4S_TIER_PCIE=auto (A/B while the default is measured): keep the automatic share (PcieAuto refines it from
+                    // the link and the CPU pool) instead of forcing 1.  RTX 3060 / PCIe 3.0 / Ryzen 5 3600, v3 Compact, 16 GB PC: --pcie-frac
+                    // 1 decode 58.0 / 62.4 / 58.7 tok/s (short / 4K / 16K), 0.5 66.3 / 76.5 / 73.9, tier off 52.7 / 64.8 / 60.5.
+                    const char* tier_pcie = std::getenv("STRATA_Q4S_TIER_PCIE");
+                    const bool tier_pcie_auto = tier_pcie != nullptr && std::strcmp(tier_pcie, "auto") == 0 && o.pcie_frac_auto;
+                    if (tier_pcie_auto)
+                        std::fprintf(stderr, "strata generate: Q4S page-locked tier: the PCIe share stays automatic (STRATA_Q4S_TIER_PCIE=auto)\n");
+                    if (!pcie_given && !tier_pcie_auto) {
                         o.pcie_frac = 1.0;
                         o.pcie_frac_auto = false;
                         std::fprintf(stderr, "strata generate: Q4S page-locked tier: pcie_frac 1.00 (every missed expert the tier holds is read over PCIe; "
