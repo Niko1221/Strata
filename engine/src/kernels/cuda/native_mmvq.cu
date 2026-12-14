@@ -1703,7 +1703,15 @@ template<typename F, int NCOLS>
 bool ad102_b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
     constexpr bool q6 = std::is_same_v<F, Q6KTraits>;
     constexpr bool other = std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits> || std::is_same_v<F, IQ4XSTraits>;
-    if constexpr ((q6 && (NCOLS == 5 || NCOLS == 6)) || (other && NCOLS == 6)) {
+    constexpr bool extra = NCOLS == 2 || NCOLS == 3 || NCOLS == 4 || (!q6 && NCOLS == 5) || NCOLS == 8;
+    if constexpr ((q6 && (NCOLS == 5 || NCOLS == 6 || extra)) || (other && (NCOLS == 6 || extra))) {
+        if constexpr (extra) {
+            static const bool enabled = [] {
+                const char* setting = std::getenv("STRATA_AD102_B6_EXTRA");
+                return setting && std::strcmp(setting, "1") == 0;
+            }();
+            if (!enabled) return false;
+        }
         // Match only the measured, even output widths. No padded rows or
         // speculative evaluation of adjacent addresses on a tail.
         if (n_in == 2048 && (q6 ? n_out == 248320 : n_out == 4096 || n_out == 8192) && ad102_b6_on()) {
@@ -1711,7 +1719,7 @@ bool ad102_b6_launch(const typename F::Block* w, const Q81Block* x, float* y, in
             ad102_b6_kernel<F, 2048, NCOLS><<<n_out / 2, block, 0, s>>>(w, x, y, n_out);
             return true;
         }
-        if constexpr (NCOLS == 6) {
+        if constexpr (NCOLS == 6 || extra) {
             if (n_in == 4096 && n_out == 2048 && ad102_b6_on()) {
                 const dim3 block(WARP, ad102_warps<F, 4096>);
                 ad102_b6_kernel<F, 4096, NCOLS><<<n_out / 2, block, 0, s>>>(w, x, y, n_out);

@@ -6940,7 +6940,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, int LNT = LDS_NT, bool R97_SUB8 = false>
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, int LNT = LDS_NT, bool R97_SUB8 = false, bool FIXED_IQ = false>
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6956,7 +6956,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
     float* __restrict__ out = out_;   // write-only after pdl_wait(); keeps TD=20 at STACK:0
     using F = Fmt<TD>;
-    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
+    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14 || TD == 21)));
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
 #if STRATA_IQ_W32
@@ -6984,17 +6984,21 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
         stage_iq3xxs_masks(sgrid, tid, 256);
 #endif
     } else if constexpr (TD == 21) {
-        for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
+        for (int i = tid; i < 512; i += NT) sgrid[i] = iq3s_grid[i];
 #if !STRATA_IQ_W32
-        sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
-        sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+        if (tid < 256) {
+            sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
+            sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+        }
 #endif
     }
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
-    const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
+    constexpr int fixed_ff = 512;
+    const int nb = FIXED_IQ ? fixed_ff / F::qk : (int) (L.n_ff / F::qk);
+    const int hb = FIXED_IQ ? fixed_ff / 32 : (int) (L.n_ff / 32);
     const int n_items = nb * F::ipb;
-    const int nrow = (int) L.n_embd;
+    const int nrow = FIXED_IQ ? 2048 : (int) L.n_embd;
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
@@ -7002,7 +7006,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16) ||
                                      (R97_SUB8 && TD == 21 && n_items == 16));
-    const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
+    const bool use_sub16 = (FIXED_IQ || NT == 256) && kCanSub16 && !use_sub8 &&
                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
     for (int c0 = e0; c0 < e1; c0 += LNT) {
         const int cn = min(LNT, e1 - c0);
@@ -7122,8 +7126,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             // 16-lane sub-warp (2 rows/warp = 16 rows/pass x 4 passes = 64 rows), 100% active lanes + hoisted load!
             const int sub_row = (tid >> 4);   // 0..15 within block
             const int t16 = tid & 15;         // 0..15 within sub-warp
-            for (int p = 0; p < 4; ++p) {
-                const int r = blockIdx.x * LDS_RB + p * 16 + sub_row;
+            for (int pass_index = 0; pass_index < LDS_RB / (NT / 16); ++pass_index) {
+                const int r = blockIdx.x * LDS_RB + pass_index * (NT / 16) + sub_row;
                 if (r >= nrow) break;
                 const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
                 auto pass16 = [&](auto ntc) {
@@ -7904,7 +7908,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     const int32_t* STRATA_PDL_RESTRICT cold_idx = cold_idx_;
     using F = Fmt<TG>;
     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
-    static_assert(NT == 256 || (NT == 512 && !kHasGrid && TG != 40), "native_gu_fused_kernel: NT = 512 is for the K-quant and Q8_0 formats");
+    static_assert(NT == 256 || (NT == 512 && (!kHasGrid || TG == 21) && TG != 40));
     constexpr int kWarps = NT / 32, kPasses = 32 / kWarps;
     // Split-bank u32 grid (IQ2_XXS=512, IQ2_XS=1024, IQ2_S=2048); IQ3_XXS/IQ3_S omit sign masks on wave32 HIP.
 #if STRATA_IQ_W32
@@ -7934,10 +7938,12 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         stage_iq3xxs_masks(sgrid, tid, 256);
 #endif
     } else if constexpr (TG == 21) {
-        for (int i = tid; i < 512; i += 256) sgrid[i] = iq3s_grid[i];
+        for (int i = tid; i < 512; i += NT) sgrid[i] = iq3s_grid[i];
 #if !STRATA_IQ_W32
-        sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
-        sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+        if (tid < 256) {
+            sgrid[512 + tid] = (uint32_t) nib_mask((uint32_t) tid);
+            sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
+        }
 #endif
     }
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
@@ -9308,7 +9314,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 18: STRATA_GU_FUSED_PDL(18); break;
             case 19: STRATA_GU_FUSED_PDL(19); break;
             case 20: STRATA_GU_FUSED_PDL(20); break;
-            case 21: STRATA_GU_FUSED_PDL(21); break;
+            case 21: {
+                static const bool wide = env_on("STRATA_AD102_IQ_GU512");
+                if (wide && L.n_embd == 2048) STRATA_GU_FUSED_PDL_512(21);
+                else STRATA_GU_FUSED_PDL(21);
+                break;
+            }
             case 23: STRATA_GU_FUSED_PDL(23); break;
             case 29: STRATA_GU_FUSED_PDL(29); break;
             case 40: {
@@ -9516,7 +9527,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 17: STRATA_DOWN_LDS_PDL(17); break;
             case 18: STRATA_DOWN_LDS_PDL(18); break;
             case 20: STRATA_DOWN_LDS_PDL(20); break;
-            case 21:
+            case 21: {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
                 if (((strata::core::r9700_q4_moe_wmma() && cap_entries >= strata::core::r9700_q4_moe_wmma_min_e()) ||
                      (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact() &&
@@ -9535,7 +9546,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                         grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 } else
 #endif
-                STRATA_DOWN_LDS_PDL(21); break;
+                {
+                    static const bool wide = env_on("STRATA_AD102_IQ_DOWN512");
+                    static const bool fixed = env_on("STRATA_AD102_IQ_FIXED");
+                    if (fixed && L.n_embd == 2048 && L.n_ff == 512) {
+                        if (wide) launch_pdl(native_down_lds_kernel<21, 512, false, false, false, LDS_NT, false, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                        else launch_pdl(native_down_lds_kernel<21, 256, false, false, false, LDS_NT, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    } else if (wide && L.n_embd == 2048 && L.n_ff == 512) STRATA_DOWN_LDS_PDL_512(21);
+                    else STRATA_DOWN_LDS_PDL(21);
+                }
+                break;
+            }
             case 22: STRATA_DOWN_LDS_PDL(22); break;
             case 23: STRATA_DOWN_LDS_PDL(23); break;
             case 40: {
