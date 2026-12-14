@@ -1,4 +1,5 @@
 // The conversation cache's SSD tier: its folder per engine process and its budget (conversation_spill.hpp).  No GPU, no model.
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
 
 #include <algorithm>
@@ -319,6 +320,76 @@ int main() {
         check(slow.worth(2000, 264000000), "on a slower card a 2K conversation is worth the disk");
         check(!c.worth(0, 1) && !slow.worth(0, 1), "an empty conversation never is");
     }
+    {   // read-cost gate: the whole-file read + full-image restore vs re-reading the matched prefix
+        SpillCost c;
+        check(!c.worth_read(4096, 13000000000ull), "4K of a 13 GB file is not worth reading");
+        check(c.worth_read(200000, 3000000000ull), "200K of a 3 GB file is");
+        check(c.worth_read(1000000, 13600000000ull), "1M of a 13.6 GB file is");
+        check(!c.worth_read(4084, 4024150348ull), "the L7101 4K/3.75GB case is skipped");
+        check(c.worth_read(4084, 654821220ull), "the same prefix of a 654 MB entry is taken");
+        check(!c.worth_read(0, 1) && !c.worth_read(1, 0), "empty prefix or bytes is never worth a read");
+        for (int i = 0; i < 40; ++i) c.saw_prompt(20000, 8000.0);   // 2.5 tok/ms
+        check(c.read_reread() > 2.49 && c.read_reread() < 2.51, "large passes learn the marginal read speed");
+        check(!c.worth_read(4084, 4024150348ull), "still skipped at 2.5 tok/ms");
+        SpillCost slow;
+        for (int i = 0; i < 40; ++i) slow.saw_prompt(20000, 40000.0);   // 0.5 tok/ms
+        check(slow.worth_read(4084, 4024150348ull), "a genuinely slow engine takes the entry");
+    }
+    {   // SSD park prefix: live/checkpoints, equal allowed; old longer only checkpoints
+        const fs::path proot = fs::temp_directory_path() / ("strata-spill-prefix-" + std::to_string(std::random_device{}()));
+        fs::remove_all(proot, ec);
+        const uint64_t disk_fp = 0x1234;
+        const fs::path disk_dir = proot / spill_detail::persist_name(disk_fp);
+        fs::create_directories(disk_dir, ec);
+        std::ofstream(disk_dir / "conv-1.session") << "12345";
+        check(ConversationSpill::disk_bytes(proot, disk_fp) == 5, "disk_bytes counts the persistent session file");
+        fs::remove_all(disk_dir, ec);
+        auto mk = [](std::vector<int32_t> ids, std::vector<std::vector<int32_t>> ck) {
+            SavedConversation s;
+            s.live.ids = std::move(ids);
+            s.live.gdn.assign(1 << 14, 1);
+            s.cvec = true;
+            for (auto& cids : ck) {
+                ConversationCheckpoint c;
+                c.ids = std::move(cids);
+                c.gdn.assign(1 << 12, 2);
+                s.checkpoints.push_back(std::move(c));
+            }
+            return s;
+        };
+        const SessionFileIdentity id{70, 71};
+        ConversationSpill sp;
+        std::string err;
+        check(sp.open(proot, uint64_t(64) << 20, err), "prefix: open");
+        check(sp.put(mk({1, 2, 3, 4, 60, 70}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err), "prefix: entry");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60, 70}, {}, true) == 6, "equal live is 6");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, true) == 6, "the live prefix is 6");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60, 80}, {}, true) == 5, "a divergent tail is the checkpoint 5");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60}, {}, true) == 5, "the shorter query is 5");
+        check(sp.parked_prefix_tokens({1, 2, 3, 4, 60, 70}, {}, false) == 0, "other steering is 0");
+        check(sp.best(std::vector<int32_t>{1, 2, 3, 4, 60, 70}, {}, true).tokens == 5,
+              "best keeps the strict live rule, checkpoint 5");
+        // A new snapshot whose checkpoints cover the old longer one's checkpoints replaces it; a missing
+        // checkpoint keeps the old one (branch safety).
+        sp.clear();
+        uint64_t old_serial = 0;
+        check(sp.put(mk({1, 2, 3, 4, 60, 70, 71}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err, &old_serial), "prefix: old longer");
+        const fs::path old_file = sp.find(old_serial)->file;
+        check(sp.put(mk({1, 2, 3, 4, 60, 70}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err), "prefix: new shorter");
+        check(!sp.find(old_serial) && !fs::exists(old_file), "all old checkpoints held: the old longer entry is dropped");
+        sp.clear();
+        check(sp.put(mk({1, 2, 3, 4, 60, 70, 71, 72, 73}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60, 70, 71}}), id, err), "prefix: richer old");
+        check(sp.put(mk({1, 2, 3, 4, 60, 70, 71, 72}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60, 70}}), id, err), "prefix: poorer new");
+        check(sp.size() == 2, "a checkpoints the new image lacks keeps the old entry");
+        sp.clear();
+        uint64_t kept_serial = 0;
+        check(sp.put(mk({1, 2, 3, 4, 60, 70}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err, &kept_serial), "failure: old entry");
+        check(!sp.put(mk({1, 2, 3, 4, 60, 70, 71}, {{1, 2, 3, 4}, {1, 2, 3, 4, 60}}), id, err, nullptr, ~uint64_t(0)),
+              "a refused free-space write fails");
+        check(sp.find(kept_serial) && sp.size() == 1, "a failed write keeps the old entry");
+        sp.close();
+        fs::remove_all(proot, ec);
+    }
     {   // 2c: the background writer
         using namespace std::chrono_literals;
         struct Gate {   // holds the writer inside a write until opened
@@ -405,6 +476,37 @@ int main() {
                   !sp.find(m.serial) && sp.size() == 5, "taken by its serial, byte for byte; it leaves the list");
             check(!sp.take_serial(m.serial, id, {}, back, err) && !sp.drop_serial(m.serial), "a gone serial: nothing");
             check(sp.drop_serial(done[0].serial) && sp.size() == 4, "dropped by its serial");
+            // the restore floor: a file that fits with 512 MiB to spare is refused under the 4096 MiB parking floor,
+            // and the same kind of entry reads back when only the restore floor (512 MiB) applies
+            const auto m2 = sp.best(std::vector<int32_t>{1, 2, 3, 9}, {}, true);
+            const auto e2 = m2.tokens == 3 ? sp.find(m2.serial) : std::nullopt;
+            check(e2.has_value(), "an entry for the restore-floor check");
+            if (e2) {
+                const uint64_t available = session_read_peak_bytes(e2->bytes) + (uint64_t(512) << 20);
+                uint64_t asked = 0;
+                SessionReadLimits strict;
+                strict.admit = [&](uint64_t need, std::string& why) {
+                    asked = need;
+                    if (!conversation_memory_admit(available, need, uint64_t(4096) << 20)) { why = "the parking floor"; return false; }
+                    return true;
+                };
+                check(!sp.take_serial(m2.serial, id, strict, back, err) && asked == session_read_peak_bytes(e2->bytes),
+                      "a restore that leaves 512 MiB is refused under the 4096 MiB parking floor");
+            }
+            const auto m3 = sp.best(std::vector<int32_t>{3, 4, 5, 9}, {}, true);
+            const auto e3 = m3.tokens == 3 ? sp.find(m3.serial) : std::nullopt;
+            check(e3.has_value(), "a second entry for the lowered restore floor");
+            if (e3) {
+                const uint64_t available = session_read_peak_bytes(e3->bytes) + (uint64_t(512) << 20);
+                SessionReadLimits low;
+                low.admit = [&](uint64_t need, std::string& why) {
+                    if (!conversation_memory_admit(available, need, uint64_t(512) << 20)) { why = "the restore floor"; return false; }
+                    return true;
+                };
+                check(sp.take_serial(m3.serial, id, low, back, err) &&
+                      back.live.ids == std::vector<int32_t>({3, 4, 5}),
+                      "the same headroom reads back with the 512 MiB restore floor");
+            }
             // a written image still in RAM: the prefix it gives, by the RAM cache's rule
             const auto p = conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7, 1}, {}, true);
             check(p.first == 3 && p.second, "a held image's live prefix");

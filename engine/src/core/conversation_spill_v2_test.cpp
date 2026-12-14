@@ -1,0 +1,1190 @@
+// B2 CPU/fault tests for the v2-aware spill manager.  No CUDA, no model.
+#include "strata/core/conversation_spill_v2.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <map>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <unistd.h>
+
+using namespace strata::core;
+namespace fs = std::filesystem;
+
+namespace {
+int checks = 0;
+void check(bool ok, const char* what) {
+    ++checks;
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
+}
+void check(bool ok, std::string what) { check(ok, what.c_str()); }
+void check_eq(uint64_t a, uint64_t b, const char* what) {
+    if (a != b) std::fprintf(stderr, "  got %llu expected %llu\n", (unsigned long long) a, (unsigned long long) b);
+    check(a == b, what);
+}
+struct LayerSpec { bool indexed = true; int64_t heads = 1, head_dim = 4, idx_dim = 4; };
+struct Model { std::vector<LayerSpec> layers; };
+Model tiny_model() { return {{{true, 1, 4, 4}, {true, 1, 4, 4}, {false, 1, 4, 4}}}; }
+uint8_t det(uint64_t seed, int layer, int part, uint64_t page, int head, int cell, int byte) {
+    uint64_t x = seed ^ (uint64_t) (layer + 1) * 0x9E3779B97F4A7C15ull;
+    x ^= (uint64_t) (part + 1) * 0xC2B2AE3D27D4EB4Full;
+    x ^= (page + 1) * 0x165667B19E3779F9ull;
+    x ^= (uint64_t) (head + 1) * 0x85EBCA77C2B2AE63ull;
+    x ^= (uint64_t) (cell + 1) * 0x27D4EB2F165667C5ull;
+    x ^= (uint64_t) (byte + 1) * 0x9E3779B185EBCA87ull;
+    x ^= x >> 33; x *= 0xC2B2AE3D27D4EB4Full; x ^= x >> 29;
+    return (uint8_t) x;
+}
+void fill(ConversationBuffer& b, size_t n, const std::function<uint8_t(size_t)>& fn) {
+    b.resize(n);
+    if (!n) return;
+    b.visit(0, n, [&](uint8_t* p, size_t c, size_t at) {
+        for (size_t i = 0; i < c; ++i) p[i] = fn(at + i);
+        return true;
+    });
+}
+void fill_vec(std::vector<uint8_t>& v, size_t n, const std::function<uint8_t(size_t)>& fn) {
+    v.resize(n);
+    for (size_t i = 0; i < n; ++i) v[i] = fn(i);
+}
+uint64_t part_bpc(const LayerSpec& l, int p) {
+    if (p == 0 || p == 1) return (uint64_t) l.heads * (uint64_t) l.head_dim;
+    return 0;
+}
+ConversationCheckpoint state_for(const Model& model, uint64_t tokens, uint64_t seed) {
+    ConversationCheckpoint c;
+    for (uint64_t i = 0; i < tokens; ++i) c.ids.push_back((int32_t) (1000 + i));
+    if (tokens > 2) c.imgs.push_back({2, 0x1234});
+    fill_vec(c.gdn, 64, [&](size_t i) { return det(seed, 0, 4, 0, 0, 0, (int) i); });
+    fill_vec(c.ple, 16, [&](size_t i) { return det(seed, 1, 4, 0, 0, 0, (int) i); });
+    fill_vec(c.tails, 32, [&](size_t i) { return det(seed, 2, 4, 0, 0, 0, (int) i); });
+    fill_vec(c.block_pos, 8, [&](size_t i) { return det(seed, 3, 4, 0, 0, 0, (int) i); });
+    size_t nidx = 0;
+    for (const auto& l : model.layers) if (l.indexed) ++nidx;
+    c.dead.resize(nidx * 16);
+    size_t at = 0;
+    for (size_t li = 0; li < model.layers.size(); ++li) {
+        if (!model.layers[li].indexed) continue;
+        for (uint64_t b = 0; b < 16; ++b) c.dead[at + (size_t) b] = det(seed, (int) li, 4, tokens / 4, 0, 0, (int) b);
+        at += 16;
+    }
+    c.used = 17;
+    return c;
+}
+SavedConversation make_image(const Model& model, uint64_t tokens, uint64_t seed,
+                             const std::vector<uint64_t>& checkpoint_tokens = {}) {
+    SavedConversation img;
+    for (size_t i = 0; i < img.geometry.size(); ++i) img.geometry[i] = 10 + (int64_t) i;
+    img.layer_lo = 0;
+    img.layer_hi = (int64_t) model.layers.size();
+    img.cvec = true;
+    img.live = state_for(model, tokens, seed);
+    for (uint64_t t : checkpoint_tokens) img.checkpoints.push_back(state_for(model, t, seed));
+    img.kv.resize(model.layers.size());
+    const uint64_t cells = ((tokens + 3) / 4) * 4;
+    for (size_t li = 0; li < model.layers.size(); ++li) {
+        const auto& l = model.layers[li];
+        auto& kv = img.kv[li];
+        kv.format = 1; kv.cells = (int64_t) cells;
+        kv.heads = l.heads; kv.head_dim = l.head_dim; kv.page_size = 4;
+        kv.pooled_rows = l.indexed ? (int64_t) (tokens / 4 + 1) : 0;
+        kv.idx_dim = l.idx_dim;
+        for (int p = 0; p < 4; ++p) {
+            const uint64_t bpc = part_bpc(l, p);
+            const uint64_t page_bytes = bpc * 4;
+            ConversationBuffer* b = p == 0 ? &kv.k : p == 1 ? &kv.v : p == 2 ? &kv.k_scale : &kv.v_scale;
+            fill(*b, (size_t) (cells * bpc), [&](size_t off) {
+                const uint64_t pg = off / (page_bytes ? page_bytes : 1);
+                const uint64_t in_page = page_bytes ? off % page_bytes : 0;
+                const uint64_t per_head_cell = l.heads ? bpc / (uint64_t) l.heads : 0;
+                const int head = per_head_cell ? (int) (in_page / (per_head_cell * 4)) : 0;
+                const uint64_t cell = per_head_cell ? (in_page % (per_head_cell * 4)) / per_head_cell : 0;
+                const int byte = per_head_cell ? (int) (in_page % per_head_cell) : 0;
+                return det(seed, (int) li, p, pg, head, (int) cell, byte);
+            });
+        }
+        if (l.indexed) {
+            const uint64_t rb = (uint64_t) l.idx_dim * 4;
+            fill(kv.pooled, (size_t) ((tokens / 4 + 1) * rb), [&](size_t off) {
+                return det(seed, (int) li, 4, off / rb, 0, 0, (int) (off % rb));
+            });
+        }
+    }
+    return img;
+}
+delta::StoreIdentity identity_for(const SavedConversation& img, uint64_t model = 0x12345678, uint64_t config = 0xABCDEF) {
+    SessionFileIdentity f{model, config};
+    delta::StoreIdentity id = delta::store_identity_for(img, f);
+#ifdef STRATA_WITH_LOOP
+    id.loop_key = img.loop_key;
+#endif
+    return id;
+}
+std::string mkdtemp_dir() {
+    char tmpl[] = "/tmp/strata-spill-v2-XXXXXX";
+    char* p = ::mkdtemp(tmpl);
+    check(p != nullptr, "mkdtemp");
+    return p;
+}
+void mutate_after(SavedConversation& img, uint64_t from, int32_t add) {
+    for (size_t i = (size_t) from; i < img.live.ids.size(); ++i) img.live.ids[i] += add;
+}
+bool is_prefix(const std::vector<int32_t>& p, const std::vector<int32_t>& f) {
+    return f.size() >= p.size() && std::equal(p.begin(), p.end(), f.begin());
+}
+}  // namespace
+
+namespace {
+bool put(ConversationSpillV2& s, const SavedConversation& img, const delta::StoreIdentity& id,
+         const delta::StoreProvenance* prov, std::string& e, delta::AppendOptions opt = {},
+         delta::StatePolicy policy = delta::StatePolicy::exact,
+         ConversationSpillV2::PutResult* result = nullptr, bool allow_branch = true) {
+    return s.put(img, id, prov, e, opt, policy, result, allow_branch);
+}
+bool take(ConversationSpillV2& s, uint64_t serial, const delta::StoreIdentity& id, SavedConversation& out,
+          std::string& e, delta::StoreStatus* st = nullptr, uint64_t target = 0, uint64_t epoch = 0) {
+    return s.take_serial(serial, id, {}, out, e, st, target, {}, epoch);
+}
+delta::StoreProvenance prov_from(const ConversationSpillV2::Entry& e) {
+    delta::StoreProvenance p;
+    p.store_id = e.store_id;
+    p.base_image_id = e.branches.empty() ? 0 : e.branches[0].head_commit_id;
+    p.head_tokens = e.head_tokens;
+    p.head_kv_chain_id = e.provenance.head_kv_chain_id;
+    p.first_dirty = e.head_tokens;
+    p.chain = e.provenance.chain;
+    return p;
+}
+}  // namespace
+
+int main() {
+    Model model = tiny_model();
+    const uint64_t cap = 64ull << 20;
+    std::string e;
+
+    // P0-A: structural probe tries active then previous; corrupt only when neither parses.
+    {
+        std::string d = mkdtemp_dir();
+        fs::path p = fs::path(d) / "chat.bin";
+        SavedConversation base = make_image(model, 6, 1, {4});
+        delta::StoreIdentity id = identity_for(base);
+        std::vector<SessionKvSource> src;
+        check(delta::store_image_sources(base, src, e), e);
+        delta::AppendInput in;
+        in.meta = &base; in.kv = &src; in.live_tokens = 6; in.include_state = true;
+        delta::AppendResult ar;
+        check(delta::store_append(p.string(), id, in, {}, ar, e), e);
+        SavedConversation live = make_image(model, 7, 1);
+        check(delta::store_image_sources(live, src, e), e);
+        delta::AppendInput in2;
+        in2.meta = &live; in2.kv = &src; in2.live_tokens = 7;
+        in2.unchanged_tokens = 6; in2.base_image_id = ar.commit_id; in2.kv_chain_id = ar.kv_chain_id;
+        in2.include_state = true;
+        check(delta::store_append(p.string(), id, in2, {}, ar, e), e);
+        const fs::path store = delta::store_directory(p.string());
+        std::vector<uint8_t> hb;
+        {
+            std::ifstream f(store / "head", std::ios::binary);
+            hb.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        check(hb.size() == 8192, "head size");
+        hb[4096 + 48] ^= 0xff;
+        {
+            std::ofstream f(store / "head", std::ios::binary | std::ios::trunc);
+            f.write((char*) hb.data(), hb.size());
+        }
+        delta::StoreProbe probe;
+        check(delta::store_probe(p.string(), probe, e), e);
+        check(probe.exists && !probe.corrupt, "probe falls back to the previous head slot");
+        delta::OpenResult o;
+        check(delta::store_open(p.string(), id, false, {}, o, e), "store_open falls back");
+        hb[48] ^= 0xff;
+        {
+            std::ofstream f(store / "head", std::ios::binary | std::ios::trunc);
+            f.write((char*) hb.data(), hb.size());
+        }
+        check(delta::store_probe(p.string(), probe, e), e);
+        check(probe.corrupt, "probe corrupt only when both slots fail");
+        fs::remove_all(d);
+    }
+
+    // P0-C: corrupt is structural only; stale target and identity are not corrupt.
+    {
+        std::string d = mkdtemp_dir();
+        fs::path p = fs::path(d) / "chat.bin";
+        SavedConversation base = make_image(model, 8, 2, {4});
+        delta::StoreIdentity id = identity_for(base);
+        std::vector<SessionKvSource> src;
+        check(delta::store_image_sources(base, src, e), e);
+        delta::AppendInput in;
+        in.meta = &base; in.kv = &src; in.live_tokens = 8; in.include_state = true;
+        delta::AppendResult ar;
+        check(delta::store_append(p.string(), id, in, {}, ar, e), e);
+        delta::StoreStatus st;
+        delta::RestorePlan plan;
+        SavedConversation out;
+        check(!delta::store_plan_restore(p.string(), id, 9, {}, plan, e, &st), "target beyond head refused");
+        check(!st.corrupt, "stale target is not corrupt");
+        st = {};
+        check(!delta::store_plan_restore(p.string(), identity_for(base, 0x12345678, 0xDEAD), 8, {}, plan, e, &st),
+              "foreign identity plan refused");
+        check(!st.corrupt, "foreign identity is not corrupt");
+        // Corrupt a segment payload; plan may succeed (metadata) but restore must mark corrupt.
+        fs::path seg;
+        for (const auto& ent : fs::directory_iterator(delta::store_directory(p.string())))
+            if (ent.path().extension() == ".kv") { seg = ent.path(); break; }
+        check(!seg.empty(), "segment exists");
+        {
+            std::fstream f(seg, std::ios::in | std::ios::out | std::ios::binary);
+            char c = 0;
+            f.seekg(-1, std::ios::end); f.read(&c, 1); f.clear(); f.seekp(-1, std::ios::end);
+            c ^= 0x5a; f.write(&c, 1);
+        }
+        st = {};
+        const bool cr = delta::store_restore(p.string(), id, 8, true, {}, out, &plan, nullptr, e, &st);
+        check(!cr, "corrupt segment restore refused");
+        check(st.corrupt, "corrupt segment sets StoreStatus.corrupt");
+        fs::remove_all(d);
+    }
+
+    // v1/v2 coexistence, own/foreign adopt, take both kinds.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation v1img = make_image(model, 5, 3, {2});
+        const SessionFileIdentity sid{0x12345678, 0xABCDEF};
+        {
+            ConversationSpill v1;
+            size_t cleaned = 0, adopted = 0;
+            check(v1.open(root, cap, e, &cleaned, &sid, &adopted), e);
+            check(v1.put(v1img, sid, e), e);
+        }
+        SavedConversation base = make_image(model, 8, 4, {4});
+        delta::StoreIdentity id = identity_for(base);
+        {
+            ConversationSpillV2 s;
+            size_t cleaned = 0, adopted = 0;
+            check(s.open(root, cap, id, e, &cleaned, &adopted), e);
+            check_eq(adopted, 1, "adopt v1 entry");
+            check_eq(s.size(), 1, "one v1 entry");
+            auto m = s.best(v1img.live.ids, v1img.live.imgs, true);
+            check_eq(m.tokens, 5, "best finds v1 live");
+            SavedConversation out;
+            check(take(s, m.serial, id, out, e), e);
+            check(out.live.ids == v1img.live.ids, "v1 take round-trip");
+            check(s.put(base, id, nullptr, e), e);
+            check_eq(s.size(), 2, "v1 + v2 coexist");
+            auto e1 = s.find(1);
+            check(e1 && e1->kind == ConversationSpillV2::Kind::v1, "serial 1 remains v1");
+            check(s.find(2) && s.find(2)->kind == ConversationSpillV2::Kind::v2, "v2 gets a fresh serial");
+        }
+        {
+            ConversationSpillV2 s;
+            size_t adopted = 0;
+            check(s.open(root, cap, id, e, nullptr, &adopted), e);
+            check_eq(adopted, 2, "adopt v1 + v2 after restart");
+            check_eq(s.size(), 2, "both kinds adopted");
+            auto m = s.best(base.live.ids, base.live.imgs, true);
+            check_eq(m.serial, 2, "best prefers the v2 head");
+            SavedConversation out;
+            check(take(s, 2, id, out, e), e);
+            check(out.live.ids == base.live.ids, "v2 take after restart");
+        }
+        fs::remove_all(d);
+    }
+
+    // Append/branch through the spill manager with provenance; no prefix rewrite.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 5, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        auto f = s.find(1);
+        check(f.has_value(), "base entry");
+        delta::StoreProvenance p = prov_from(*f);
+        // snapshot old payload
+        std::map<std::string, std::pair<uint64_t, std::string>> before;
+        for (const auto& ent : fs::directory_iterator(f->store)) {
+            if (!ent.is_regular_file()) continue;
+            const std::string fn = ent.path().filename().string();
+            if (fn.rfind("s-", 0) != 0 && fn.rfind("st-", 0) != 0 && fn.rfind("base-v1.", 0) != 0) continue;
+            std::ifstream fi(ent.path(), std::ios::binary);
+            std::string b((std::istreambuf_iterator<char>(fi)), std::istreambuf_iterator<char>());
+            before[ent.path().filename().string()] = {ent.file_size(), b};
+        }
+        SavedConversation live = make_image(model, 10, 5, {4, 8});
+        ConversationSpillV2::PutResult put_result;
+        check(put(s, live, id, &p, e, {}, delta::StatePolicy::exact, &put_result), e);
+        check_eq(put_result.serial, 1, "put result serial");
+        check_eq(put_result.head_tokens, 10, "put result head");
+        auto f2 = s.find(1);
+        check(f2 && f2->head_tokens == 10, "append updates the head");
+        for (const auto& [n, old] : before) {
+            fs::path q = f->store / n;
+            if (!fs::exists(q)) continue;
+            std::ifstream fi(q, std::ios::binary);
+            std::string b((std::istreambuf_iterator<char>(fi)), std::istreambuf_iterator<char>());
+            check(b == old.second, ("old payload unchanged: " + n).c_str());
+        }
+        SavedConversation out;
+        delta::RestorePlan take_plan;
+        check(s.take_serial(1, id, {}, out, e, nullptr, 0, {}, 0, &take_plan), e);
+        check_eq(take_plan.head_tokens, 10, "take returns the plan/checkpoint table");
+        check(!take_plan.checkpoints.empty(), "take plan carries checkpoints");
+        check(out.live.ids == live.live.ids, "append take");
+
+        // Branch at D=4 from a restore at 4.
+        delta::StoreProvenance bp;
+        bp.store_id = f2->store_id;
+        delta::RestorePlan plan;
+        (void) 0;
+        check(delta::store_plan_restore(f2->file, id, 8, {}, plan, e), e);
+        bp.base_image_id = plan.base_image_id;
+        bp.head_tokens = plan.restore_tokens;
+        bp.head_kv_chain_id = plan.kv_chain_id;
+        bp.first_dirty = plan.restore_tokens;
+        bp.chain = plan.chain;
+        SavedConversation fork = make_image(model, 9, 5, {8});
+        mutate_after(fork, 8, 3000);
+        check(put(s, fork, id, &bp, e), e);
+        auto f3 = s.find(1);
+        check(f3 && f3->head_tokens == 9 && f3->branches.size() == 2, "branch adds a child branch");
+        {
+            delta::RestorePlan p2;
+            delta::StoreStatus st2;
+            std::string pe;
+            const bool pok = delta::store_plan_restore(f3->file, id, 0, {}, p2, pe, &st2);
+        }
+        SavedConversation child;
+        check(take(s, 1, id, child, e), e);
+        check(child.live.ids == fork.live.ids, "branch take");
+        fs::remove_all(d);
+    }
+
+    // Sidecar: missing rebuild, mismatched store_id quarantine.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 6, {4});
+        delta::StoreIdentity id = identity_for(base);
+        {
+            ConversationSpillV2 s;
+            const bool ok = s.open(root, cap, id, e);
+            check(ok, e);
+            check(put(s, base, id, nullptr, e), e);
+            auto f = s.find(1);
+            check(fs::exists(f->sidecar), "SPM3 sidecar written");
+            delta::SidecarV2 sc;
+            check(s.read_sidecar(f->sidecar, sc, e), e);
+            check(!sc.store_id.zero() && sc.epoch == f->epoch, "sidecar store_id/epoch");
+            fs::remove(f->sidecar);
+        }
+        {
+            ConversationSpillV2 s;
+            size_t adopted = 0;
+            check(s.open(root, cap, id, e, nullptr, &adopted), e);
+            check_eq(adopted, 1, "missing sidecar adopts the store");
+            auto f = s.find(1);
+            check(f && fs::exists(f->sidecar), "missing sidecar rebuilt");
+            delta::SidecarV2 sc;
+            check(s.read_sidecar(f->sidecar, sc, e), e);
+            sc.epoch = 7;
+            check(delta::sidecar_write(f->sidecar.string(), sc, e), e);
+        }
+        {
+            ConversationSpillV2 s;
+            check(s.open(root, cap, id, e), e);
+            auto f = s.find(1);
+            check(f && f->epoch == 7, "SPM3 sidecar epoch adopted");
+            SavedConversation out;
+            delta::StoreStatus st;
+            check(s.take_serial(1, id, {}, out, e, &st, 0, {}, 7), "take with the sidecar epoch");
+            check(!s.take_serial(1, id, {}, out, e, &st, 0, {}, 6), "stale sidecar epoch is a miss");
+        }
+        fs::remove_all(d);
+    }
+
+    // Epoch/tombstone: drop cannot be resurrected; serials are not reused.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 7, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        auto f = s.find(1);
+        check(f.has_value(), "epoch base");
+        delta::StoreProvenance p = prov_from(*f);
+        SavedConversation live = make_image(model, 10, 7, {4, 8});
+        std::atomic<bool> payload_started{false}, release_payload{false};
+        std::atomic<int> put_rc{-1}, drop_rc{-1};
+        delta::AppendOptions opt;
+        opt.fault = [&](const char* step) -> int {
+            if (std::string(step) == "payload_done") {
+                payload_started.store(true);
+                while (!release_payload.load()) ::usleep(1000);
+            }
+            return 0;
+        };
+        std::thread writer([&] { put_rc.store(put(s, live, id, &p, e, opt) ? 1 : 0); });
+        for (int i = 0; i < 5000 && !payload_started.load(); ++i) ::usleep(1000);
+        check(payload_started.load(), "epoch writer reached the payload phase");
+        std::thread dropper([&] { drop_rc.store(s.drop_serial(1) ? 1 : 0); });
+        ::usleep(10000);
+        release_payload.store(true);
+        writer.join();
+        dropper.join();
+        check_eq(drop_rc.load(), 1, "drop during put completes");
+        check(!s.find(1).has_value() && s.size() == 0, "dropped entry is not resurrected");
+        check(s.epoch_of(1) > 0, "drop increments the serial epoch");
+        s.close();
+        ConversationSpillV2 sr;
+        size_t readopted = 0;
+        check(sr.open(root, cap, id, e, nullptr, &readopted), e);
+        check_eq(readopted, 0, "restart does not resurrect a dropped writer");
+        check(!sr.find(1).has_value(), "restart sees no dropped entry");
+        SavedConversation base2 = make_image(model, 6, 8);
+        check(put(s, base2, id, nullptr, e), e);
+        auto f2 = s.find(2);
+        check(f2.has_value(), "new base gets a fresh serial");
+        const uint64_t e2 = s.epoch_of(2);
+        s.clear();
+        check_eq(s.size(), 0, "clear drops every own entry");
+        check(s.epoch_of(2) > e2, "clear increments the entry epoch");
+        check(!s.find(2).has_value(), "clear does not resurrect");
+        fs::remove_all(d);
+    }
+
+    // Corrupt store: take quarantines/drops only corrupt; stale target/memory keep.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 9, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        auto f = s.find(1);
+        fs::path seg;
+        for (const auto& ent : fs::directory_iterator(f->store))
+            if (ent.path().extension() == ".kv") { seg = ent.path(); break; }
+        check(!seg.empty(), "corrupt segment candidate");
+        {
+            std::fstream fi(seg, std::ios::in | std::ios::out | std::ios::binary);
+            char c = 0; fi.seekg(-1, std::ios::end); fi.read(&c, 1); fi.clear(); fi.seekp(-1, std::ios::end);
+            c ^= 0x5a; fi.write(&c, 1);
+        }
+        SavedConversation out;
+        delta::StoreStatus st;
+        check(!take(s, 1, id, out, e, &st), "corrupt take refused");
+        check(st.corrupt, "corrupt take status");
+        check(!s.find(1).has_value(), "corrupt store dropped");
+        // Fresh store: stale target and memory refusal keep the entry.
+        SavedConversation healthy = make_image(model, 8, 10, {4});
+        check(put(s, healthy, id, nullptr, e), e);
+        auto h = s.find(2);
+        check(h.has_value(), "healthy entry");
+        st = {};
+        check(!take(s, 2, id, out, e, &st, 99), "stale target refused");
+        check(!st.corrupt && s.find(2).has_value(), "stale target keeps the healthy store");
+        SessionReadLimits limits;
+        limits.admit = [](uint64_t, std::string& why) { why = "test memory"; return false; };
+        st = {};
+        check(!s.take_serial(2, id, limits, out, e, &st), "memory refusal");
+        check(!st.corrupt && s.find(2).has_value(), "memory refusal keeps the healthy store");
+        fs::remove_all(d);
+    }
+
+
+    // Missing segment is structural corrupt; missing/corrupt state is a per-target fallback.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 11, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        auto f = s.find(1);
+        fs::path seg;
+        for (const auto& ent : fs::directory_iterator(f->store))
+            if (ent.path().extension() == ".kv") { seg = ent.path(); break; }
+        check(!seg.empty(), "missing segment candidate");
+        fs::remove(seg);
+        SavedConversation out;
+        delta::StoreStatus st;
+        check(!take(s, 1, id, out, e, &st), "missing segment take refused");
+        check(st.corrupt, "missing segment is corrupt");
+        check(!s.find(1).has_value(), "missing segment store quarantined/dropped");
+
+        // No checkpoint: only the head state. Corrupt it -> cold 0, store kept.
+        SavedConversation head_only = make_image(model, 8, 12, {});
+        check(put(s, head_only, id, nullptr, e), e);
+        auto fh = s.find(2);
+        fs::path hstate;
+        for (const auto& ent : fs::directory_iterator(fh->store))
+            if (ent.path().extension() == ".state") { hstate = ent.path(); break; }
+        check(!hstate.empty(), "head state candidate");
+        {
+            std::fstream fi(hstate, std::ios::in | std::ios::out | std::ios::binary);
+            char c = 0; fi.seekg(-1, std::ios::end); fi.read(&c, 1); fi.clear(); fi.seekp(-1, std::ios::end);
+            c ^= 0x33; fi.write(&c, 1);
+        }
+        st = {};
+        delta::RestorePlan fallback_plan;
+        check(s.take_serial(2, id, {}, out, e, &st, 0, {}, 0, &fallback_plan), "corrupt head state falls back");
+        check(!st.corrupt, "corrupt head state is not store corrupt");
+        check_eq(fallback_plan.restore_tokens, 0, "corrupt head state cold anchor");
+        check(s.find(2).has_value(), "corrupt head state keeps the store");
+
+        // Checkpointed store: remove one state blob; take at head either uses head or a valid anchor, store kept.
+        SavedConversation with_ck = make_image(model, 8, 13, {4});
+        mutate_after(with_ck, 0, 5000);
+        for (auto& c : with_ck.checkpoints) for (auto& t : c.ids) t += 5000;
+        check(put(s, with_ck, id, nullptr, e), e);
+        auto fc = s.find(3);
+        std::vector<fs::path> states;
+        for (const auto& ent : fs::directory_iterator(fc->store))
+            if (ent.path().extension() == ".state") states.push_back(ent.path());
+        check(states.size() >= 2, "checkpoint states present");
+        fs::remove(states.front());
+        st = {};
+        SavedConversation anchor_out;
+        delta::RestorePlan anchor_plan;
+        check(s.take_serial(3, id, {}, anchor_out, e, &st, 0, {}, 0, &anchor_plan),
+              "missing old state falls back");
+        check(!st.corrupt && s.find(3).has_value(), "missing old state keeps the store");
+        check(anchor_plan.restore_tokens == 8 || anchor_plan.restore_tokens == 4,
+              "missing old state restores head or anchor");
+
+        // Restart/adopt with a missing state blob: still listed, not quarantined.
+        s.close();
+        ConversationSpillV2 sr;
+        size_t adopted = 0;
+        check(sr.open(root, cap, id, e, nullptr, &adopted), e);
+        check_eq(adopted, 2, "state-fallback stores survive restart");
+        check_eq(sr.size(), 2, "state-fallback stores are not quarantined");
+        fs::remove_all(d);
+    }
+
+    // Adopt a store whose segment vanished: corrupt/quarantine, not foreign, no resurrection on restart.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 13, {4});
+        delta::StoreIdentity id = identity_for(base);
+        fs::path fp;
+        {
+            ConversationSpillV2 s;
+            check(s.open(root, cap, id, e), e);
+            check(put(s, base, id, nullptr, e), e);
+            auto f = s.find(1);
+            fp = f->store.parent_path();
+            fs::path seg;
+            for (const auto& ent : fs::directory_iterator(f->store))
+                if (ent.path().extension() == ".kv") { seg = ent.path(); break; }
+            check(!seg.empty(), "adopt missing segment candidate");
+            fs::remove(seg);
+        }
+        ConversationSpillV2 s2;
+        size_t adopted = 0;
+        check(s2.open(root, cap, id, e, nullptr, &adopted), e);
+        check_eq(adopted, 0, "missing-segment store is not adopted");
+        check_eq(s2.size(), 0, "missing-segment store is not listed");
+        check_eq(s2.foreign_size(), 0, "missing segment is corrupt, not foreign");
+        const fs::path qroot = root.parent_path() / (fp.filename().string() + ".quarantine");
+        check(fs::exists(qroot), "quarantine path is outside the spill root");
+        fs::remove_all(d);
+        std::error_code ec;
+        fs::remove_all(qroot, ec);
+    }
+    // best must match images and cvec/loop, not only token ids.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        const delta::StoreIdentity id = identity_for(make_image(model, 8, 100, {4}));
+        const fs::path fp = root / spill_detail::persist_name(id.files.model);
+        fs::create_directories(fp);
+        SavedConversation a = make_image(model, 8, 100, {4});
+        SavedConversation b = a;
+        b.live.imgs[0].hash = 0x9999;
+        std::vector<SessionKvSource> as, bs;
+        check(delta::store_image_sources(a, as, e), e);
+        check(delta::store_image_sources(b, bs, e), e);
+        for (int i = 0; i < 2; ++i) {
+            SavedConversation& img = i == 0 ? a : b;
+            std::vector<SessionKvSource>& src = i == 0 ? as : bs;
+            delta::AppendInput in;
+            in.meta = &img; in.kv = &src; in.live_tokens = 8; in.include_state = true;
+            delta::AppendResult ar;
+            check(delta::store_append((fp / ("conv-" + std::to_string(i + 1))).string(), id, in, {}, ar, e), e);
+        }
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        auto ma = s.best(a.live.ids, a.live.imgs, true);
+        auto mb = s.best(b.live.ids, b.live.imgs, true);
+        check_eq(ma.serial, 1, "best matches image A");
+        check_eq(mb.serial, 2, "best matches image B");
+        check_eq(s.best(a.live.ids, {ConversationImageKey{2, 0x7777}}, true).tokens, 0, "different images do not match");
+        check_eq(s.best(a.live.ids, a.live.imgs, false).tokens, 0, "cvec mismatch does not match");
+        check_eq(s.best(a.live.ids, a.live.imgs, true, 77).tokens, 0, "loop mismatch does not match");
+        fs::remove_all(d);
+    }
+
+
+    // B3 provenance flow: PutResult/chain -> SavedConversation.store -> append -> take out.store/checkpoints.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 120, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        ConversationSpillV2::PutResult base_pr;
+        check(put(s, base, id, nullptr, e, {}, delta::StatePolicy::exact, &base_pr), e);
+        check(!base_pr.chain.empty(), "B3 PutResult carries the chain");
+        SavedConversation out;
+        delta::RestorePlan plan;
+        check(s.take_serial(1, id, {}, out, e, nullptr, 0, {}, 0, &plan), e);
+        check(!out.store.store_id.zero(), "B3 take sets image.store store_id");
+        check_eq(out.store.head_tokens, 8, "B3 take provenance head");
+        check(!out.checkpoints.empty(), "B3 take returns checkpoint table");
+
+        delta::StoreProvenance p;
+        p.store_id = base_pr.store_id;
+        p.base_image_id = base_pr.commit_id;
+        p.head_tokens = base_pr.head_tokens;
+        p.head_kv_chain_id = base_pr.kv_chain_id;
+        p.first_dirty = base_pr.head_tokens;
+        p.chain = base_pr.chain;
+        SavedConversation live = make_image(model, 10, 120, {4, 8});
+        live.store = p;
+        ConversationSpillV2::PutResult append_pr;
+        check(put(s, live, id, nullptr, e, {}, delta::StatePolicy::exact, &append_pr), e);
+        check_eq(append_pr.head_tokens, 10, "B3 SavedConversation.store appends");
+        check(append_pr.serial == 1, "B3 append keeps the serial");
+        ConversationKvReuse reuse;
+        reuse.store = p;
+        check(reuse.store.store_id == p.store_id && reuse.store.head_tokens == p.head_tokens,
+              "B3 ConversationKvReuse carries provenance");
+        ConversationCache cache(64ull << 20, 2);
+        std::vector<ConversationKv> kvcopy = live.kv;
+#ifdef STRATA_WITH_LOOP
+        cache.retain(std::move(kvcopy), 10, {}, live.live.ids, 0);
+        auto cached_reuse = cache.take_reuse_for(live.live.ids, 0);
+#else
+        cache.retain(std::move(kvcopy), 10, {}, live.live.ids);
+        auto cached_reuse = cache.take_reuse_for(live.live.ids);
+#endif
+        cached_reuse.store = p;
+        check(cached_reuse.store.store_id == p.store_id && !cached_reuse.kv.empty(),
+              "B3 cache reuse carries K/V and provenance");
+        SpillCost cost;
+        check(cost.worth_append(8192, 105644032), "B3 worth_append: an 8k delta pays");
+        check(!cost.worth_append(0, 0), "B3 worth_append: no delta is not worth");
+
+        // A shorter image against the same store is richer/equal: true, a richer result, and no write.
+        SavedConversation shorter = make_image(model, 8, 120, {4});
+        shorter.store = p;
+        ConversationSpillV2::PutResult richer;
+        check(put(s, shorter, id, nullptr, e, {}, delta::StatePolicy::exact, &richer), e);
+        check(richer.kind == delta::AppendKind::richer, "B3 richer no-op kind");
+        check(!richer.wrote(), "B3 richer no-op writes nothing");
+        check_eq(richer.serial, 1, "B3 richer keeps the serial");
+        check_eq(richer.head_tokens, 10, "B3 richer reports the store head");
+        check_eq(s.find(1)->head_tokens, 10, "B3 richer leaves the store head");
+
+        // Restore -> reuse -> append again: take returns the new bound, and the next park extends it.
+        SavedConversation live2 = make_image(model, 12, 120, {4, 8});
+        live2.store = out.store;
+        ConversationSpillV2::PutResult append2;
+        check(put(s, live2, id, nullptr, e, {}, delta::StatePolicy::exact, &append2), e);
+        check(append2.serial == 1, "B3 restore-bound append keeps the serial");
+        check_eq(append2.head_tokens, 12, "B3 restore-bound append head");
+        SavedConversation out2;
+        delta::RestorePlan plan2;
+        check(s.take_serial(1, id, {}, out2, e, nullptr, 0, {}, 0, &plan2), e);
+        check(out2.live.ids == live2.live.ids, "B3 restore-bound append take");
+        check_eq(out2.store.head_tokens, 12, "B3 take returns the appended bound");
+        check(!out2.store.chain.empty(), "B3 take returns the chain");
+        fs::remove_all(d);
+    }
+
+    // B3 no prefix rewrite: a branch/rewind image is refused with allow_branch=false and the store is kept.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 10, 130, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        ConversationSpillV2::PutResult base_pr;
+        check(put(s, base, id, nullptr, e, {}, delta::StatePolicy::exact, &base_pr), e);
+        SavedConversation fork = make_image(model, 12, 130, {4});
+        mutate_after(fork, 4, 9000);   // diverges at 4
+        delta::StoreProvenance fp;
+        fp.store_id = base_pr.store_id;
+        fp.base_image_id = base_pr.commit_id;
+        fp.head_tokens = base_pr.head_tokens;
+        fp.head_kv_chain_id = base_pr.kv_chain_id;
+        fp.first_dirty = base_pr.head_tokens;
+        fp.chain = base_pr.chain;
+        std::string fe;
+        check(!put(s, fork, id, &fp, fe, {}, delta::StatePolicy::exact, nullptr, false),
+              "B3 branch/rewrite refused in append-only mode");
+        check(!fe.empty(), "B3 branch refusal has a reason");
+        check_eq(s.size(), 1, "B3 branch refusal adds no base");
+        check_eq(s.find(1)->head_tokens, 10, "B3 branch refusal keeps the store head");
+        SavedConversation out;
+        check(s.take_serial(1, id, {}, out, e), e);
+        check(out.live.ids == base.live.ids, "B3 branch refusal store still restores");
+        fs::remove_all(d);
+    }
+
+    // B3 exact-prefix append: weak provenance appends only after checking the store's pages; a bad
+    // prefix is refused and the old head stays.  No full prefix is rewritten in either case.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 140, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        SavedConversation first = make_image(model, 10, 140, {4, 8});
+        check(put(s, first, id, nullptr, e), e);
+        SavedConversation restored;
+        delta::RestorePlan rplan;
+        check(s.take_serial(1, id, {}, restored, e, nullptr, 0, {}, 0, &rplan), e);
+        delta::StoreProvenance weak = restored.store;
+        weak.first_dirty = 0;   // the engine lost the reuse proof: store_append must check the pages
+        SavedConversation next = make_image(model, 12, 140, {4, 8});
+        ConversationSpillV2::PutResult exact_pr;
+        check(put(s, next, id, &weak, e, {}, delta::StatePolicy::exact, &exact_pr, false), e);
+        check(exact_pr.kind == delta::AppendKind::appended, "B3 exact-check append kind");
+        check_eq(exact_pr.head_tokens, 12, "B3 exact-check append head");
+        check(exact_pr.prefix_bytes_checked > 0, "B3 exact-check append verified the prefix");
+        check_eq(s.size(), 1, "B3 exact-check append adds no base");
+
+        // The same weak proof with a corrupted prefix K/V is refused: the store head and entry remain.
+        SavedConversation bad = make_image(model, 14, 140, {4, 8});
+        bad.kv[0].k.visit(0, 1, [](uint8_t* p, size_t, size_t) { p[0] ^= 0xff; return true; });
+        weak.first_dirty = 0;
+        std::string be;
+        check(!put(s, bad, id, &weak, be, {}, delta::StatePolicy::exact, nullptr, false),
+              "B3 exact-check refuses a corrupt prefix");
+        check_eq(s.size(), 1, "B3 exact-check refusal adds no base");
+        check_eq(s.find(1)->head_tokens, 12, "B3 exact-check refusal keeps the head");
+        SavedConversation out;
+        check(s.take_serial(1, id, {}, out, e), e);
+        check(out.live.ids == next.live.ids, "B3 exact-check refusal store still restores");
+        fs::remove_all(d);
+    }
+
+    // B3 direct spill: the first park is a base, later parks append to the same serial.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 150, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        ConversationSpillV2::PutResult first;
+        check(put(s, base, id, nullptr, e, {}, delta::StatePolicy::exact, &first), e);
+        check(first.kind == delta::AppendKind::base, "B3 direct spill first is a base");
+        check(first.wrote() && first.kv_bytes > 0 && first.state_bytes > 0, "B3 base reports written bytes");
+        SavedConversation live = make_image(model, 12, 150, {4, 8});
+        delta::StoreProvenance p;
+        p.store_id = first.store_id;
+        p.base_image_id = first.commit_id;
+        p.head_tokens = first.head_tokens;
+        p.head_kv_chain_id = first.kv_chain_id;
+        p.first_dirty = first.head_tokens;
+        p.chain = first.chain;
+        ConversationSpillV2::PutResult second;
+        check(put(s, live, id, &p, e, {}, delta::StatePolicy::exact, &second), e);
+        check(second.kind == delta::AppendKind::appended, "B3 direct spill second is an append");
+        check(second.serial == first.serial, "B3 direct spill keeps the serial");
+        check(second.kv_bytes > 0 && second.state_bytes > 0 && second.metadata_bytes > 0,
+              "B3 append reports its delta bytes");
+        check_eq(s.size(), 1, "B3 direct spill did not create a second base");
+        check_eq(s.find(first.serial)->head_tokens, 12, "B3 direct spill head advanced");
+
+        // live_store may lag one background write: the entry's current head replaces the old bound only when
+        // the retained K/V is unchanged through it.
+        delta::StoreProvenance lag = p;
+        lag.first_dirty = 12;
+        delta::StoreProvenance up;
+        auto e12 = s.find(first.serial);
+        check(e12.has_value(), "B3 lag entry present");
+        check(ConversationSpillV2::upgrade_provenance(lag, *e12, up), "B3 lagging bound upgrades through the new head");
+        check_eq(up.head_tokens, 12, "B3 upgraded bound head");
+        lag.first_dirty = 8;
+        check(!ConversationSpillV2::upgrade_provenance(lag, *e12, up),
+              "B3 lagging bound is not upgraded without unchanged K/V");
+        SavedConversation next = make_image(model, 14, 150, {4, 8, 12});
+        up.first_dirty = 12;
+        ConversationSpillV2::PutResult third;
+        check(put(s, next, id, &up, e, {}, delta::StatePolicy::exact, &third, false), e);
+        check_eq(third.head_tokens, 14, "B3 upgraded bound appends");
+        fs::remove_all(d);
+    }
+
+    // B3 restore at an older state-backed checkpoint: B3 has no branch policy, so the park is
+    // refused, but a healthy store is never dropped (B4 can branch later).
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 10, 160, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        SavedConversation at4;
+        delta::RestorePlan at4_plan;
+        check(s.take_serial(1, id, {}, at4, e, nullptr, 4, {}, 0, &at4_plan), e);
+        check_eq(at4_plan.restore_tokens, 4, "B3 older checkpoint restores");
+        check(at4.store.proves_prefix(), "B3 older checkpoint provenance");
+        SavedConversation live = make_image(model, 12, 160, {4, 8});
+        std::string re;
+        check(!put(s, live, id, &at4.store, re, {}, delta::StatePolicy::exact, nullptr, false),
+              "B3 append from an older checkpoint is refused in append-only mode");
+        check(s.find(1).has_value(), "B3 older-checkpoint refusal keeps the store");
+        check_eq(s.find(1)->head_tokens, 10, "B3 older-checkpoint refusal keeps the head");
+        SavedConversation out;
+        check(s.take_serial(1, id, {}, out, e), e);
+        check(out.live.ids == base.live.ids, "B3 older-checkpoint refusal store still restores");
+        fs::remove_all(d);
+    }
+
+    // B3 placement guard: the v2 root never falls inside the v1 spill root.
+    {
+        std::string why;
+        const fs::path v1 = fs::temp_directory_path() / "strata-v2-guard-v1";
+        check(!spill_v2_root_isolated(v1, v1, false, why), "B3 guard rejects the v1 root");
+        check(!spill_v2_root_isolated(v1 / "v2", v1, false, why), "B3 guard rejects below the v1 root");
+        check(spill_v2_root_isolated("/tmp/strata-v2-spill", "/tmp/strata-v1-spill", false, why),
+              "B3 guard accepts an isolated root");
+        check(!spill_v2_root_isolated("/tmp/strata-v1-spill", "/tmp/strata-v1-spill", false, why),
+              "B3 guard rejects the v1 root");
+        check(spill_v2_root_isolated("/tmp/strata-v1-spill", "/tmp/strata-v1-spill", true, why),
+              "B3 guard allows an explicit test share");
+        check(!spill_v2_root_isolated("", "/tmp/x", false, why), "B3 guard rejects an empty root");
+        check(!spill_v2_env_enabled(nullptr), "B3 flag unset is off (v1 default)");
+        check(!spill_v2_env_enabled(""), "B3 empty flag is off");
+        check(!spill_v2_env_enabled("0"), "B3 flag 0 is off");
+        check(spill_v2_env_enabled("1"), "B3 flag 1 is on");
+        SavedConversation est = make_image(model, 100, 170);
+        const uint64_t d10 = ConversationSpillV2::estimate_delta_bytes(est, 10);
+        const uint64_t d50 = ConversationSpillV2::estimate_delta_bytes(est, 50);
+        check(d10 > 0 && d10 < d50, "B3 delta estimate scales with the delta");
+        check(d50 < (uint64_t) est.bytes() * 2, "B3 delta estimate stays near the image size");
+        check(!SpillCost{}.worth_append(0, d10), "B3 delta estimate: a zero delta is not worth");
+    }
+    // Clear during a base put: the allocated store/entry cannot survive clear.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 110, {4});
+        delta::StoreIdentity id = identity_for(base);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        std::atomic<bool> started{false}, release{false};
+        std::atomic<int> put_rc{-1};
+        delta::AppendOptions opt;
+        opt.fault = [&](const char* step) -> int {
+            if (std::string(step) == "payload_done") {
+                started.store(true);
+                while (!release.load()) ::usleep(1000);
+            }
+            return 0;
+        };
+        std::thread writer([&] { put_rc.store(put(s, base, id, nullptr, e, opt) ? 1 : 0); });
+        for (int i = 0; i < 5000 && !started.load(); ++i) ::usleep(1000);
+        check(started.load(), "clear writer reached payload");
+        s.clear();
+        release.store(true);
+        writer.join();
+        check_eq(s.size(), 0, "clear during base put leaves no entry");
+        s.close();
+        ConversationSpillV2 sr;
+        size_t adopted = 0;
+        check(sr.open(root, cap, id, e, nullptr, &adopted), e);
+        check_eq(adopted, 0, "restart after clear sees no base");
+        fs::remove_all(d);
+    }
+    // Foreign store: preserved, counted, non-evictable; disk_bytes split.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation foreign_img = make_image(model, 8, 20, {4});
+        delta::StoreIdentity own_id = identity_for(foreign_img);
+        delta::StoreIdentity foreign_id = identity_for(foreign_img, 0x12345678, 0xFEEDFACE);
+        // Create the foreign store directly in the same fp folder.
+        fs::path fp = root / spill_detail::persist_name(own_id.files.model);
+        fs::create_directories(fp);
+        const fs::path fpath = fp / "conv-1";
+        std::vector<SessionKvSource> src;
+        check(delta::store_image_sources(foreign_img, src, e), e);
+        delta::AppendInput fin;
+        fin.meta = &foreign_img; fin.kv = &src; fin.live_tokens = 8; fin.include_state = true;
+        delta::AppendResult far;
+        check(delta::store_append(fpath.string(), foreign_id, fin, {}, far, e), e);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, own_id, e), e);
+        check_eq(s.size(), 0, "foreign store is not listed");
+        check_eq(s.foreign_size(), 1, "foreign store preserved");
+        check(s.foreign_bytes() > 0, "foreign bytes counted");
+        uint64_t own = 0, foreign = 0;
+        uint64_t total = ConversationSpillV2::disk_bytes_split(root, own_id, own_id.files.model, own, foreign);
+        check(total > 0 && foreign > 0, "disk_bytes_split foreign");
+        SavedConversation own_img = make_image(model, 6, 21);
+        check(put(s, own_img, own_id, nullptr, e), e);
+        check_eq(s.foreign_size(), 1, "own put does not evict foreign");
+        fs::remove_all(d);
+    }
+
+
+    // Sidecar store_id mismatch is quarantined separately; the store is kept and the sidecar rebuilt.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 30, {4});
+        delta::StoreIdentity id = identity_for(base);
+        fs::path sidecar;
+        {
+            ConversationSpillV2 s;
+            check(s.open(root, cap, id, e), e);
+            check(put(s, base, id, nullptr, e), e);
+            auto f = s.find(1);
+            sidecar = f->sidecar;
+            delta::SidecarV2 sc;
+            check(s.read_sidecar(sidecar, sc, e), e);
+            sc.store_id = {0xBAD, 0xBEEF};
+            check(delta::sidecar_write(sidecar.string(), sc, e), e);
+        }
+        {
+            ConversationSpillV2 s;
+            size_t adopted = 0;
+            const bool ok = s.open(root, cap, id, e, nullptr, &adopted);
+            check(ok, e);
+            check_eq(adopted, 1, "mismatched sidecar does not hide the store");
+            delta::SidecarV2 sc;
+            check(s.read_sidecar(sidecar, sc, e), e);
+            check(sc.store_id == s.find(1)->store_id, "sidecar rebuilt with the store_id");
+        }
+        fs::remove_all(d);
+    }
+
+    // v1/v2 serial conflict: the v2 store gets a fresh serial; no overlap; both remain usable.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        const SessionFileIdentity sid{0x12345678, 0xABCDEF};
+        SavedConversation v1img = make_image(model, 5, 31, {2});
+        {
+            ConversationSpill v1;
+            check(v1.open(root, cap, e, nullptr, &sid), e);
+            check(v1.put(v1img, sid, e), e);
+        }
+        const fs::path fp = root / spill_detail::persist_name(sid.model);
+        SavedConversation v2img = make_image(model, 8, 32, {4});
+        mutate_after(v2img, 0, 7000);
+        delta::StoreIdentity v2id = identity_for(v2img);
+        std::vector<SessionKvSource> src;
+        check(delta::store_image_sources(v2img, src, e), e);
+        delta::AppendInput in;
+        in.meta = &v2img; in.kv = &src; in.live_tokens = 8; in.include_state = true;
+        delta::AppendResult ar;
+        const bool sa = delta::store_append((fp / "conv-1").string(), v2id, in, {}, ar, e);
+        check(sa, e);
+        ConversationSpillV2 s;
+        size_t adopted = 0;
+        const bool sok = s.open(root, cap, v2id, e, nullptr, &adopted);
+        check(sok, e);
+        check_eq(adopted, 2, "v1 and v2 both adopted");
+        check(s.find(1) && s.find(1)->kind == ConversationSpillV2::Kind::v1, "serial 1 stays v1");
+        check(s.find(2) && s.find(2)->kind == ConversationSpillV2::Kind::v2, "conflicting v2 renamed to 2");
+        check(fs::exists(fp / "conv-2.strata-v2") && fs::exists(fp / "conv-2.meta"), "renamed store/sidecar");
+        SavedConversation out;
+        check(take(s, 2, v2id, out, e), e);
+        check(out.live.ids == v2img.live.ids, "renamed v2 take");
+        s.close();
+        ConversationSpillV2 s2;
+        check(s2.open(root, cap, v2id, e), e);
+        check_eq(s2.size(), 2, "restart keeps v1 and renamed v2");
+        check(s2.find(1) && s2.find(1)->kind == ConversationSpillV2::Kind::v1, "restart keeps v1 entry");
+        check(s2.find(2) && s2.find(2)->kind == ConversationSpillV2::Kind::v2, "restart keeps v2 entry");
+        SavedConversation v1out;
+        check(take(s2, 1, v2id, v1out, e), e);
+        check(v1out.live.ids == v1img.live.ids, "restart v1 entry take");
+        fs::remove_all(d);
+    }
+
+    // LRU/cap and foreign non-evictable headroom.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation a = make_image(model, 8, 40, {4});
+        SavedConversation b = make_image(model, 8, 41, {4});
+        SavedConversation c = make_image(model, 8, 42, {4});
+        mutate_after(b, 0, 1000);
+        mutate_after(c, 0, 2000);
+        delta::StoreIdentity id = identity_for(a);
+        const uint64_t small_cap = 100ull << 10;
+        {
+            ConversationSpillV2 s;
+            check(s.open(root, small_cap, id, e), e);
+            check(put(s, a, id, nullptr, e), e);
+            check(put(s, b, id, nullptr, e), e);
+            check(put(s, c, id, nullptr, e), e);
+            check(s.size() <= 2 && s.budget().used <= small_cap, "LRU keeps the tier under the cap");
+        }
+        fs::remove_all(d);
+    }
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation foreign_img = make_image(model, 8, 50, {4});
+        delta::StoreIdentity own_id = identity_for(foreign_img);
+        delta::StoreIdentity foreign_id = identity_for(foreign_img, 0x12345678, 0xFEEDFACE);
+        const fs::path fp = root / spill_detail::persist_name(own_id.files.model);
+        fs::create_directories(fp);
+        const fs::path fpath = fp / "conv-1";
+        std::vector<SessionKvSource> src;
+        check(delta::store_image_sources(foreign_img, src, e), e);
+        delta::AppendInput fin;
+        fin.meta = &foreign_img; fin.kv = &src; fin.live_tokens = 8; fin.include_state = true;
+        delta::AppendResult far;
+        check(delta::store_append((fp / "conv-1").string(), foreign_id, fin, {}, far, e), e);
+        ConversationSpillV2 s;
+        check(s.open(root, 220ull << 10, own_id, e), e);
+        check_eq(s.size(), 0, "foreign store not an entry");
+        check_eq(s.foreign_size(), 1, "foreign store preserved");
+        check(s.foreign_bytes() > 0, "foreign bytes counted");
+        delta::StoreProbe fprobe;
+        std::string pe;
+        check(delta::store_probe(fpath.string(), fprobe, pe), pe);
+        check(fprobe.exists && !fprobe.corrupt && !fprobe.store_id.zero(),
+              "P0-A foreign store is structurally valid");
+        delta::OpenResult foreign_open;
+        delta::StoreStatus foreign_status;
+        check(!delta::store_open(fpath.string(), own_id, false, {}, foreign_open, pe, &foreign_status),
+              "P0-A identity probe/open separates foreign from corrupt");
+        check(foreign_status.foreign_identity && !foreign_status.corrupt, "P0-A foreign status");
+        uint64_t total = ConversationSpillV2::disk_bytes(root, own_id.files.model);
+        uint64_t down = 0, fdown = 0;
+        ConversationSpillV2::disk_bytes_split(root, own_id, own_id.files.model, down, fdown);
+        check(total > 0 && fdown > 0 && total >= down + fdown, "B-U12 disk_bytes own/foreign split");
+        for (int i = 0; i < 4; ++i) {
+            SavedConversation img = make_image(model, 8, 60 + i, {4});
+            mutate_after(img, 0, 100 * (i + 1));
+            check(put(s, img, own_id, nullptr, e), e);
+        }
+        check_eq(s.foreign_size(), 1, "foreign store never evicted");
+        check(s.foreign_bytes() <= s.budget().cap, "foreign bytes are headroom");
+        s.clear();
+        check_eq(s.size(), 0, "clear drops own entries");
+        check_eq(s.foreign_size(), 1, "clear preserves foreign stores");
+        fs::remove_all(d);
+    }
+
+
+    // Sidecar fault: a directory at the sidecar name cannot be written; adopt quarantines it and rebuilds.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 8, 80, {4});
+        delta::StoreIdentity id = identity_for(base);
+        const fs::path fp = root / spill_detail::persist_name(id.files.model);
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(put(s, base, id, nullptr, e), e);
+        s.close();
+        fs::remove(fp / "conv-1.meta");
+        fs::create_directories(fp / "conv-1.meta");
+        ConversationSpillV2 s2;
+        size_t adopted = 0;
+        check(s2.open(root, cap, id, e, nullptr, &adopted), e);
+        check_eq(adopted, 1, "sidecar fault store adopted");
+        check(fs::is_regular_file(fp / "conv-1.meta"), "sidecar rebuilt after fault");
+        delta::SidecarV2 sc;
+        check(s2.read_sidecar(fp / "conv-1.meta", sc, e), e);
+        check(!sc.store_id.zero(), "rebuilt sidecar store_id");
+        fs::remove_all(d);
+    }
+
+    // Rollback rehearsal: move v2 stores out of the v1 root; the v1 cache opens and restores intact.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        const SessionFileIdentity sid{0x12345678, 0xABCDEF};
+        SavedConversation v1img = make_image(model, 5, 90, {2});
+        {
+            ConversationSpill v1;
+            check(v1.open(root, cap, e, nullptr, &sid), e);
+            check(v1.put(v1img, sid, e), e);
+        }
+        SavedConversation v2img = make_image(model, 8, 91, {4});
+        delta::StoreIdentity v2id = identity_for(v2img);
+        {
+            ConversationSpillV2 s;
+            check(s.open(root, cap, v2id, e), e);
+            check(put(s, v2img, v2id, nullptr, e), e);
+        }
+        const fs::path fp = root / spill_detail::persist_name(sid.model);
+        const fs::path quarantine = root / "quarantine";
+        fs::create_directories(quarantine);
+        for (const auto& ent : fs::directory_iterator(fp)) {
+            const std::string n = ent.path().filename().string();
+            if (n.find(".strata-v2") != std::string::npos || n == "conv-2.meta")
+                fs::rename(ent.path(), quarantine / n);
+        }
+        ConversationSpill v1;
+        size_t adopted = 0;
+        check(v1.open(root, cap, e, nullptr, &sid, &adopted), e);
+        check_eq(adopted, 1, "rollback: v1 cache adopted");
+        auto m = v1.best(v1img.live.ids, {}, true);
+        SavedConversation out;
+        check(m.serial && v1.take_serial(m.serial, sid, {}, out, e), e);
+        check(out.live.ids == v1img.live.ids, "rollback: v1 take after v2 removed");
+        fs::remove_all(d);
+    }
+    // Unknown artifacts are preserved; invalid v1 pairs delete only their pair.
+    {
+        std::string d = mkdtemp_dir();
+        const fs::path root = d;
+        SavedConversation base = make_image(model, 6, 70, {4});
+        delta::StoreIdentity id = identity_for(base);
+        const fs::path fp = root / spill_detail::persist_name(id.files.model);
+        fs::create_directories(fp);
+        std::ofstream(fp / "notes.txt") << "keep";
+        std::ofstream(fp / "conv-9.meta") << "SPM1bad";
+        std::ofstream(fp / "conv-9.session") << "bad";
+        std::ofstream(fp / "conv-8.session") << "orphan";
+        ConversationSpillV2 s;
+        check(s.open(root, cap, id, e), e);
+        check(fs::exists(fp / "notes.txt"), "unknown file preserved");
+        check(!fs::exists(fp / "conv-9.meta") && !fs::exists(fp / "conv-9.session"), "invalid v1 pair deleted");
+        check(!fs::exists(fp / "conv-8.session"), "v1 orphan session removed");
+        check(put(s, base, id, nullptr, e), e);
+        fs::remove_all(d);
+    }
+    std::fprintf(stderr, "B2 tests: %d checks\n", checks);
+    std::fprintf(stderr, "PASS\n");
+    return 0;
+}
