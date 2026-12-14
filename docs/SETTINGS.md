@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (670)
+## Switches you can turn on (671)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -168,6 +168,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HIP_DYNAMIC_QUEUES` | on / off | NVIDIA and AMD | - |
 | `STRATA_HIP_GRAPH_1STREAM` | on / off | AMD | - |
 | `STRATA_HIP_KV_FP8_SMALL` | on / off | AMD | [INKLING_KV.md](INKLING_KV.md) |
+| `STRATA_HIP_MMVQ_IL` | number | NVIDIA and AMD | - |
 | `STRATA_HIP_RDNA2_MOE` | on / off | AMD | - |
 | `STRATA_HIP_ROUTER_OLD` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_HIP_WMMA_MIN_Q` | number | AMD | [AMD_HIP.md](AMD_HIP.md) |
@@ -620,7 +621,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SELECT_XMX` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SHARED_KV_CELLS` | number | NVIDIA and AMD | - |
 | `STRATA_SHARED_KV_POOL` | on / off | NVIDIA and AMD | - |
-| `STRATA_SLOT_KV_ELASTIC` | on / off | NVIDIA and AMD | - |
+| `STRATA_SLOT_KV_ELASTIC` | text | NVIDIA and AMD | - |
 | `STRATA_SLOT_SLIM` | text | NVIDIA and AMD | - |
 | `STRATA_SM100_PERF` | on / off | NVIDIA | - |
 | `STRATA_SM120_5070` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -687,7 +688,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (273)
+## Switches that go back to earlier behaviour (274)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -885,6 +886,7 @@ version made it the default.
 | `STRATA_Q4S_PCIE_TIER` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4S_SWAP_FILE` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4S_TIER_LENT` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_Q4S_TIER_PCIE` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_Q4S_XMX` | number | Intel Arc | v0.2.30 | - |
 | `STRATA_Q4_ATTN_EAGER` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_D_ARGMAX` | on / off | NVIDIA and AMD | v0.2.28 | - |
