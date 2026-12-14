@@ -67,6 +67,13 @@ ep2_prologue_copy_kernel(uint32_t* __restrict__ d_win_gen, uint32_t* __restrict_
     }
 }
 
+// Each CTA exchanges its own float4 stripe, including its own ready flag. A rank
+// must finish the kernel before the next collective on this stream, so two
+// alternating slots still suffice. Both mailbox allocators reserve 64 flag bytes.
+// Keep stripes live even on shorter windows so tag wrap never matches a stale flag.
+static constexpr int kArBlocks = 4;
+static_assert(2 * kArBlocks * sizeof(uint32_t) <= 64);
+
 template <bool Stamped>
 __global__ void __launch_bounds__(256)
 ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict__ peer_buf,
@@ -77,8 +84,14 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
                          unsigned long long* __restrict__ spin_ns,
                          unsigned long long* __restrict__ stamp_out) {
     __shared__ int s_err;
+    // Timing samples use stripe zero. Each rank has a single set of counters.
+    if (blockIdx.x != 0) spin_ns = nullptr;
+    const int first = blockIdx.x * 256 + threadIdx.x;
+    const int stride = gridDim.x * 256;
+    peer_flag += 2 * blockIdx.x;
+    local_flag += 2 * blockIdx.x;
     if (threadIdx.x == 0) {
-        if constexpr (Stamped) stamp_out[0] = ep2_now_ns();
+        if (Stamped && blockIdx.x == 0) stamp_out[0] = ep2_now_ns();
         s_err = 0;
     }
     const uint32_t tag = (*d_win_gen) * 1024u + step + 1u;
@@ -86,7 +99,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
     const int n4 = n_floats >> 2;
     const float4* x4 = reinterpret_cast<const float4*>(x);
     float4* p4 = reinterpret_cast<float4*>(peer_buf + (size_t) slot * (size_t) stride_floats);
-    for (int i = threadIdx.x; i < n4; i += 256) p4[i] = x4[i];
+    for (int i = first; i < n4; i += stride) p4[i] = x4[i];
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
@@ -94,7 +107,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
         const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
         const unsigned long long ns0 = (Stamped || spin_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
-        while (*(volatile const uint32_t*) (local_flag + slot) < tag) {
+        while (*(volatile const uint32_t*) (local_flag + slot) != tag) {
             if ((++it & 1023u) == 0u) {
                 if (*(volatile const uint32_t*) err_flag != 0u) {
                     s_err = 1;
@@ -111,14 +124,14 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
         if (Stamped || spin_ns != nullptr) {
             const unsigned long long w_ns = ep2_now_ns() - ns0;
             if (spin_ns != nullptr) *spin_ns += w_ns;
-            if constexpr (Stamped) stamp_out[1] = w_ns;
+            if (Stamped && blockIdx.x == 0) stamp_out[1] = w_ns;
         }
     }
     __syncthreads();
     if (s_err != 0) return;
     const float4* l4 = reinterpret_cast<const float4*>(local_buf + (size_t) slot * (size_t) stride_floats);
     float4* x4_out = reinterpret_cast<float4*>(x);
-    for (int i = threadIdx.x; i < n4; i += 256) {
+    for (int i = first; i < n4; i += stride) {
         const float4 a = x4[i];
         const float4 b = __ldcv(l4 + i);
         x4_out[i] = rank == 0
@@ -127,7 +140,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
     }
     if constexpr (Stamped) {
         __syncthreads();
-        if (threadIdx.x == 0) stamp_out[2] = ep2_now_ns();
+        if (threadIdx.x == 0 && blockIdx.x == 0) stamp_out[2] = ep2_now_ns();
     }
 }
 
@@ -584,11 +597,11 @@ void ep2_allreduce_f32(float* x, int n_floats, float* peer_buf, const float* loc
         std::exit(1);
     }
     if (stamp_out != nullptr) {
-        ep2_allreduce_f32_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
+        ep2_allreduce_f32_kernel<true><<<kArBlocks, 256, 0, (cudaStream_t) stream>>>(
             x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
             d_win_gen, step, rank, timeout_cycles, spin_ns, stamp_out);
     } else {
-        ep2_allreduce_f32_kernel<false><<<1, 256, 0, (cudaStream_t) stream>>>(
+        ep2_allreduce_f32_kernel<false><<<kArBlocks, 256, 0, (cudaStream_t) stream>>>(
             x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
             d_win_gen, step, rank, timeout_cycles, spin_ns, nullptr);
     }
@@ -1065,10 +1078,19 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     __shared__ int s_err;
 
     const int tid = (int) threadIdx.x;
+    const int first = blockIdx.x * 256 + tid;
+    const int stride = gridDim.x * 256;
+    peer_flag += 2 * blockIdx.x;
+    local_flag += 2 * blockIdx.x;
+    if (blockIdx.x != 0) {
+        d_hit_count = nullptr;
+        spin_miss_ns = nullptr;
+        spin_ar_ns = nullptr;
+    }
     const int n_entries = n_tok * k;
     const int cnt = *p_count_entries;
     if (tid == 0) {
-        if constexpr (Stamped) {
+        if (Stamped && blockIdx.x == 0) {
             stamp_out[0] = ep2_now_ns();
             stamp_out[1] = 0ull;
         }
@@ -1116,7 +1138,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
         if (Stamped || spin_miss_ns != nullptr) {
             const unsigned long long w_ns = ep2_now_ns() - ns0;
             if (spin_miss_ns != nullptr) *spin_miss_ns += w_ns;
-            if constexpr (Stamped) stamp_out[1] = w_ns;
+            if (Stamped && blockIdx.x == 0) stamp_out[1] = w_ns;
         }
         __threadfence_system();
     }
@@ -1135,7 +1157,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
 
     float4 acc[MAX_V4];
     int idx = 0;
-    for (int i = tid; i < n4; i += 256, ++idx) {
+    for (int i = first; i < n4; i += stride, ++idx) {
         const int t = i / emb4;
         const int c4 = i - t * emb4;
         float4 a = sh4[i];
@@ -1147,11 +1169,20 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
             a.w *= gs;
         }
         const int base_e = t * k;
-        for (int j = 0; j < k; ++j) {
+        // Independent hit vectors can load together. Keep router order for the sum.
+        float4 hit[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = base_e + j;
+            if (j < k && s_hit[e]) hit[j] = hit4[(size_t) e * (size_t) emb4 + (size_t) c4];
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j >= k) break;
             const int e = base_e + j;
             if (s_hit[e]) {
                 const float wj = s_w[e];
-                const float4 h = hit4[(size_t) e * (size_t) emb4 + (size_t) c4];
+                const float4 h = hit[j];
                 a.x += wj * h.x;
                 a.y += wj * h.y;
                 a.z += wj * h.z;
@@ -1176,7 +1207,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
         const unsigned long long t0 = timeout_cycles ? clock64() : 0ull;
         const unsigned long long ns0 = (Stamped || spin_ar_ns != nullptr) ? ep2_now_ns() : 0ull;
         unsigned it = 0;
-        while (*(volatile const uint32_t*) (local_flag + slot_ar) < tag) {
+        while (*(volatile const uint32_t*) (local_flag + slot_ar) != tag) {
             if ((++it & 1023u) == 0u) {
                 if (*(volatile const uint32_t*) err_flag != 0u) {
                     s_err = 1;
@@ -1193,7 +1224,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
         if (Stamped || spin_ar_ns != nullptr) {
             const unsigned long long w_ns = ep2_now_ns() - ns0;
             if (spin_ar_ns != nullptr) *spin_ar_ns += w_ns;
-            if constexpr (Stamped) stamp_out[2] = w_ns;
+            if (Stamped && blockIdx.x == 0) stamp_out[2] = w_ns;
         }
     }
     __syncthreads();
@@ -1202,7 +1233,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     const float4* l4 = reinterpret_cast<const float4*>(local_buf + (size_t) slot_ar * (size_t) stride_floats);
     float4* bo4 = reinterpret_cast<float4*>(bo_out);
     idx = 0;
-    for (int i = tid; i < n4; i += 256, ++idx) {
+    for (int i = first; i < n4; i += stride, ++idx) {
         const float4 a = acc[idx];
         const float4 b = __ldcv(l4 + i);
         bo4[i] = rank == 0
@@ -1211,7 +1242,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     }
     if constexpr (Stamped) {
         __syncthreads();
-        if (tid == 0) stamp_out[3] = ep2_now_ns();
+        if (tid == 0 && blockIdx.x == 0) stamp_out[3] = ep2_now_ns();
     }
 }
 
@@ -1236,40 +1267,15 @@ void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const
         std::exit(1);
     }
     cudaStream_t cs = (cudaStream_t) stream;
+    constexpr int max_v4 = (16 + kArBlocks - 1) / kArBlocks;
     if (stamp_out != nullptr) {
-        if (iters <= 4) {
-            ep2_moe_combine_allreduce_kernel<4, true><<<1, 256, 0, cs>>>(
-                hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
-                m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
-                peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-                step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out);
-        } else if (iters <= 8) {
-            ep2_moe_combine_allreduce_kernel<8, true><<<1, 256, 0, cs>>>(
-                hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
-                m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
-                peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-                step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out);
-        } else {
-            ep2_moe_combine_allreduce_kernel<16, true><<<1, 256, 0, cs>>>(
-                hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
-                m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
-                peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-                step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out);
-        }
-    } else if (iters <= 4) {
-        ep2_moe_combine_allreduce_kernel<4, false><<<1, 256, 0, cs>>>(
+        ep2_moe_combine_allreduce_kernel<max_v4, true><<<kArBlocks, 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, nullptr);
-    } else if (iters <= 8) {
-        ep2_moe_combine_allreduce_kernel<8, false><<<1, 256, 0, cs>>>(
-            hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
-            m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
-            peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, nullptr);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out);
     } else {
-        ep2_moe_combine_allreduce_kernel<16, false><<<1, 256, 0, cs>>>(
+        ep2_moe_combine_allreduce_kernel<max_v4, false><<<kArBlocks, 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
