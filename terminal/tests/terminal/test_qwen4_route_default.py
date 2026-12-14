@@ -164,10 +164,25 @@ class RouteRule(unittest.TestCase):
         self.assertIsNone(F.qwen4_on_main_forced({}))
         self.assertIsNone(F.qwen4_on_main_forced({F.QWEN4_ON_MAIN_ENV: "  "}))
 
-    def test_several_requests_at_once_stay_on_q4_lite(self):
+    def test_the_main_route_runs_several_requests_on_nvidia(self):
+        """ONE-ENG/PAR 2026-12-14: the main engine's slots measured at least as fast as strata-q4-lite --parallel N on an RTX 4090 (MAIN_PARALLEL_BACKENDS comment): N does not change the route on NVIDIA."""
+        self.assertEqual(F.MAIN_PARALLEL_BACKENDS, ("cuda",))
+        self.assertEqual(F.MAIN_PARALLEL_MAX, 8)
         with declares("strata_on_main"):
-            self.assertTrue(self.main("Compact", "cuda", 12.0, parallel=1))
-            self.assertFalse(self.main("Compact", "cuda", 12.0, parallel=4))
+            for n in (1, 2, 3, 4, 8):
+                self.assertTrue(self.main("Compact", "cuda", 12.0, parallel=n), n)                 # a tier that does not fit: main with one request or several
+                self.assertTrue(self.main("Balanced", "cuda", 24.0, parallel=n), n)
+                self.assertFalse(self.main("Compact", "cuda", 32.0, parallel=n), n)               # a tier that fits: q4-lite as with one request
+            self.assertTrue(self.main("Compact", "sycl", 12.0, parallel=1, pictures=False))
+            self.assertFalse(self.main("Compact", "sycl", 12.0, parallel=4, pictures=False))       # Intel: no slots measured on the main route
+            self.assertFalse(F.uses_main_converter("Compact", "hip", env=ON, vram_gib=12.0, ram_gib=64.0, parallel=4))          # AMD, forced for one request, not for several
+            self.assertTrue(F.uses_main_converter("Compact", "hip", env=ON, vram_gib=12.0, ram_gib=64.0, parallel=1))
+            self.assertTrue(F.uses_main_converter("Compact", "cuda", env=ON, vram_gib=96.0, ram_gib=64.0, parallel=4))          # the switch speaks
+            with mock.patch.object(F, "route_vram_gib", return_value=12.0), mock.patch.object(F, "route_ram_gib", return_value=64.0):
+                self.assertTrue(F.main_parallel_offered("Compact", "cuda", env={}))
+                self.assertTrue(F.parallel_offered("Compact", "cuda", env={}))                     # the Parallel choice shows for a main-route tier
+                self.assertEqual(F.parallel_for("Compact", 12.0, 32768, False, backend="cuda", env={}), 1)          # the default stays one request: the person asks for more
+                self.assertEqual(F.parallel_args(4, "Compact", "cuda", env={}), [])               # never `--parallel N` of the standalone host: the server's generic path writes `--batch N`
 
     def test_a_pc_without_the_ram_for_the_main_route_stays_on_q4_lite(self):
         need = FIT.main_ram_need_gib("Balanced", 16.0, F.DEFAULT_CONTEXT)

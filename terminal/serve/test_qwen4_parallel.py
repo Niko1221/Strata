@@ -245,5 +245,44 @@ class CatalogRow(unittest.TestCase):
         self.assertFalse(s.qwen4_fit_row("UD-Q4_K_XL", 64.0, cards)["parallel_ready"])      # the GGUF build is not on the standalone host
 
 
+MAIN_CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "backend": "cuda",
+            "args": ["--pack", "/m/main/compact/pack", "--native", "/m/main/compact/Compact.gguf", "--native-dense-gguf", "/m/main/compact/Compact.gguf", "--ple-gguf", "/m/ple.gguf",
+                     "--expert-cache", "auto", "--kv-grow", "--kv", "int8", "--max-context", "131072"]}
+
+
+class MainRouteSlots(unittest.TestCase):
+    """ONE-ENG/PAR 2026-12-14: a main-route tier with several requests at once gets STRATA_SLOT_KV_ELASTIC=1 (the slots' K/V grows on demand instead of reserving the whole context for every slot)."""
+
+    def env(self, cfg, **kw):
+        from serve import qwen4_kind as K
+        env = dict(kw.pop("env", {}))
+        return K.with_batch_slot_env(cfg, list(cfg["args"]), env, announce=False)
+
+    def test_several_requests_on_the_main_route_turn_the_elastic_slots_on(self):
+        self.assertEqual(self.env({**MAIN_CFG, "parallel": 2}).get("STRATA_SLOT_KV_ELASTIC"), "1")
+        self.assertEqual(self.env({**MAIN_CFG, "parallel": 4}).get("STRATA_SLOT_KV_ELASTIC"), "1")
+        self.assertEqual(self.env({**MAIN_CFG, "args": MAIN_CFG["args"] + ["--batch", "3"]}).get("STRATA_SLOT_KV_ELASTIC"), "1")       # the person's own --batch counts
+
+    def test_nothing_for_one_request_another_route_or_backend(self):
+        self.assertNotIn("STRATA_SLOT_KV_ELASTIC", self.env(dict(MAIN_CFG)))
+        self.assertNotIn("STRATA_SLOT_KV_ELASTIC", self.env({**MAIN_CFG, "parallel": 1}))
+        self.assertNotIn("STRATA_SLOT_KV_ELASTIC", self.env({**CFG, "parallel": 4}))                        # strata-q4-lite: its slots grow on demand already
+        self.assertNotIn("STRATA_SLOT_KV_ELASTIC", self.env({**MAIN_CFG, "parallel": 4, "backend": "hip"}))
+        self.assertNotIn("STRATA_SLOT_KV_ELASTIC", self.env({"model_name": "other", "backend": "cuda", "args": [], "parallel": 4}))
+
+    def test_a_value_of_the_person_stays(self):
+        for name, value in (("STRATA_SLOT_KV_ELASTIC", "0"), ("STRATA_SHARED_KV_POOL", "1")):
+            env = self.env({**MAIN_CFG, "parallel": 4}, env={name: value})
+            self.assertEqual(env[name], value)
+            self.assertEqual("STRATA_SLOT_KV_ELASTIC" in env, name == "STRATA_SLOT_KV_ELASTIC")
+
+    def test_the_server_start_environment_carries_it(self):
+        with mock.patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("STRATA_SLOT_KV_ELASTIC", None)
+            self.assertEqual(server.child_env({**MAIN_CFG, "parallel": 3}).get("STRATA_SLOT_KV_ELASTIC"), "1")
+            self.assertNotIn("STRATA_SLOT_KV_ELASTIC", server.child_env(dict(MAIN_CFG)))
+
+
 if __name__ == "__main__":
     unittest.main()

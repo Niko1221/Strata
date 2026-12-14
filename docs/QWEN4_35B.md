@@ -115,6 +115,31 @@ The 8-slot 1M run keeps the K/V in 1.29 GiB of pinned RAM per slot (10.3 GiB tot
 RAM, and lands at 10.2 / 11.5 / 13.1 GiB of the three cards' 16 GiB.  Two cards at the same 256K/8 slots:
 218.5 tok/s aggregate, 13.9 / 14.5 GiB used.
 
+### Several requests at once on the main route (`--batch N`, NVIDIA)
+
+A tier that runs on the main `strata` engine (v3 Compact and Balanced where they do not fit the card, installed v2 files on NVIDIA) takes several chats at once with the engine's batch slots (`"parallel": N`, the Terminal's
+`--parallel N`, the app's Concurrent requests; the server writes `--batch N`, up to 8 slots). The MTP drafter runs while one chat is active; with several, every chat decodes one token a step (`--batch-mtp` is opt-in and did not help
+when every expert is in VRAM). Pictures work in any chat; the reader runs beside the slots. The slots' K/V is mapped on demand (the engine's default for `.strata` tiers since 0.1.80): before, every slot reserved the whole context
+(1.55 GiB at 128K) and 4 chats on a 24 GB card ran at 17 tok/s each.
+
+Measured 2026-12-14, RTX 4090 24 GB, Linux, v3 Compact, through the real server (`serve/server.py --engine strata`), greedy, thinking off, 200 tokens, N chats started together, prompts of about 1K and 8K tokens, three
+repetitions after a warm-up one, medians. Aggregate tok/s includes reading the prompts; per-chat decode tok/s at the 1K prompt. The card held to 16 and 12 GB by a VRAM ballast.
+
+| card | N | main, aggregate 1K / 8K | main, per chat | strata-q4-lite `--parallel N`, aggregate 1K / 8K | q4-lite, per chat |
+|---|---|---|---|---|---|
+| 24 GB | 2 | 182 / 89 | 117 | 170 / 84 | 105 |
+| 24 GB | 3 | 218 / 94 | 96 | 214 / 98 | 88 |
+| 24 GB | 4 | 239 / 95 | 80 | 245 / 103 | 79 |
+| 16 GB | 2 | 145 / 76 | 95 | 120 / 46 | 80 |
+| 16 GB | 3 | 163 / 62 | 73 | 123 / 40 | 58 |
+| 16 GB | 4 | 181 / 82 | 64 | 120 / 36 | 45 |
+| 12 GB | 2 | 106 / 63 | 71 | 51 / 15 | 40 |
+| 12 GB | 3 | 117 / 66 | 54 | 56 / 16 | 28 |
+| 12 GB | 4 | 122 / 66 | 42 | 43 / 13 | 15 |
+
+Answers: with the whole experts in VRAM, three of four chats equal their solo answers under greedy decoding (the engine's `tools/batch_test.py`, 200 tokens, 4 slots and 2 slots); the fourth flips at token 7 in the batch window, also with
+the old static slots at 2 slots. Where the experts do not fit the card, CPU and GPU round misses differently and a chat's tokens can differ from run to run.
+
 ## 7. 2M total KV across 8 streams (optimization pass)
 
 Target: 8 slots x 262,144 cells = 2,097,152 total, int8 KV, KV pinned in RAM, prefill strong, decode good for

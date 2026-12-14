@@ -8928,13 +8928,24 @@ int main(int argc, char** argv) {
     bool slot_kv_can_borrow = false;
     int64_t slot_kv_init = 0;
     if (o.batch > 0) {
-        const bool asked = strata::core::slot_kv_elastic_parse(std::getenv("STRATA_SLOT_KV_ELASTIC"), slot_kv_init);
+        const char* slot_kv_env = std::getenv("STRATA_SLOT_KV_ELASTIC");
+        bool asked = strata::core::slot_kv_elastic_parse(slot_kv_env, slot_kv_init);
+        // The Q4S main route (a .strata tier's experts read in place, the "sk" layout) runs --batch with the slots' K/V mapped on demand by default: the
+        // static slot sessions reserve the whole --max-context for every slot (1.55 GiB a slot at 128K), which on a 24 GB card at 3-4 slots takes the
+        // expert cache from 10240 to 8138 slots and decode falls from 83 to 17 tok/s a chat (RTX 4090, v3 Compact).  STRATA_SLOT_KV_ELASTIC=0 keeps the
+        // static sessions; the switch is quiet about a start that cannot use it (the rule below), as an unset one always was.
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+        const bool slot_kv_default = false;     // the default is NVIDIA's (measured on an RTX 4090); the HIP engine keeps what it did
+#else
+        const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && strata::kernels::cpu::expert_layout().sk;
+#endif
+        if (slot_kv_default) asked = true;
         if (asked && !shared_kv_arenas.empty()) {
-            std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (superseded by STRATA_SHARED_KV_POOL=1)\n");
+            if (!slot_kv_default) std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (superseded by STRATA_SHARED_KV_POOL=1)\n");
         } else {
             slot_kv_elastic = asked && !multi_gpu && o.kv_resident <= 0 && !o.vram_elastic && o.peer_device < 0 &&
                               strata::core::vmm_available() && !strata::core::qsa_kv_elastic();
-            if (asked && !slot_kv_elastic)
+            if (asked && !slot_kv_elastic && !slot_kv_default)
                 std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (requires one GPU, resident KV, VMM, no --vram-elastic/--peer-device)\n");
             if (slot_kv_elastic) {
                 bool remote = false;
