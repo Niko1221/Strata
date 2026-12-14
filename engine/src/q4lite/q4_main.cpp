@@ -107,6 +107,7 @@ struct Opts {
     bool vram_reserve_set = false;
     int parallel = 1;                   // --parallel N (--batch / --slots): batch slots
     long long prefill_yield_tokens = -1;   // --prefill-yield-tokens N: -1 = not given (STRATA_PREFILL_YIELD_TOKENS decides; unset = off), 0 = off
+    bool picture_reuse = false;            // --picture-reuse (or STRATA_Q4_PICTURE_REUSE=1): a conversation with pictures continues the resident state when its pictures are unchanged
     bool par_test = false;
     bool mtp_q4_selftest = false;       // --mtp-q4-selftest: the Q4_G64 draft-head GEMV against references (random data, no model)
     int embed_host = -1;                // --embed-host on|off|auto
@@ -188,6 +189,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
         else if (a == "--parallel" || a == "--batch" || a == "--slots") o.parallel = std::atoi(next());   // batch slots (continuous batching); 1 = one request at a time
         else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max<long long>(0, std::atoll(next()));   // --parallel: a prompt pass beside decoding slots reads at most N tokens (prefill_yield.hpp)
+        else if (a == "--picture-reuse") o.picture_reuse = true;
         else if (a == "--par-test") o.par_test = true;   // --prompts FILE --gen N --parallel P: the prompts alone, then in batch slots together: per-slot ids compared, aggregate tok/s
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
@@ -918,6 +920,9 @@ int main(int argc, char** argv) {
         // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (opt-in; off = the passes read cfg.chunk tokens, as before)
         sc.prefill_yield_tokens = strata::program::prefill_yield::tokens_setting(o.prefill_yield_tokens, std::getenv("STRATA_PREFILL_YIELD_TOKENS"), std::getenv("STRATA_Q4_ARCH"));
         sc.prefill_yield_exact = strata::program::prefill_yield::exact_setting(std::getenv("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
+        // STRATA_Q4_PICTURE_REUSE / --picture-reuse (opt-in; off = a request with a picture reads its prompt from 0, as before)
+        { const char* pr = std::getenv("STRATA_Q4_PICTURE_REUSE"); sc.picture_reuse = o.picture_reuse || (pr && *pr && std::strcmp(pr, "0") != 0 && std::strcmp(pr, "off") != 0); }
+        if (sc.picture_reuse) std::fprintf(stderr, "strata-q4-lite: picture reuse on: a conversation continues past its pictures when they are unchanged\n");
         if (sc.prefill_yield_tokens > 0 && sc.slots > 1)
             std::fprintf(stderr, "strata-q4-lite: prefill yield: a prompt pass beside decoding slots reads %d tokens (of %d)%s\n",
                          strata::program::prefill_yield::q4_pass_tokens(sc.chunk, sc.prefill_yield_tokens, sc.prefill_yield_exact, true), sc.chunk,
