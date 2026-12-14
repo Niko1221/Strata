@@ -153,6 +153,12 @@ public:
     /// Eagle-3 feature-conditioned overlap draft (uses Block-1 saved fn_ + kdraft_/vdraft_ + eagle_proj.weight).
     bool draft_block_eagle(int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix, int n_draft_kv,
                            int32_t* drafts, float* probs, int& n_out, std::string& err);
+    /// R9700 Phase-3 Breakthrough A: 2 x 8 = 16-row single-tile WMMA batched conditional 2-branch DFlash2.
+    /// Runs Branch 0 (pfx0[0..n_prefix-1], MASK..) and Branch 1 (pfx1[0..n_prefix-1], MASK..) in ONE M=16 WMMA pass
+    /// (reading 215 MiB weights + 55 MiB head ONCE), returning conditional TreePlan16 sub-trees for both branches.
+    bool draft_block_2branch(int64_t s0, const int32_t* pfx0, int64_t s1, const int32_t* pfx1, int n_prefix,
+                             strata::spec::TreePlan16& out0, strata::spec::TreePlan16& out1, std::string& err,
+                             bool refresh_sparse_kv = false, bool use_eagle = false, int src_row0 = 0, int n_draft_kv = 0);
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
@@ -270,8 +276,15 @@ private:
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
     cudaGraphExec_t exec_eagle_[5] = {};
+    cudaGraphExec_t exec_2br_[5] = {};
+    cudaGraphExec_t exec_2br_eagle_[5] = {};
+    float* fn_2br_ = nullptr;
     double ms_eagle_gpu = 0.0;
+    double ms_2br_gpu = 0.0;
     int eagle_rounds = 0;
+    int rounds_2br = 0;
+    bool record_block_2branch(cudaStream_t cs, int n_prefix, bool use_eagle, std::string& err, bool rope = true);
+    bool capture_2branch(int n_prefix, bool use_eagle, std::string& err);
     // ---- R9700 Addition 1: 128K QSA-sparse KV pool & Eagle-3 feature conditioning
     static constexpr int kPosMapCap = 135168;
     bool sparse_kv_on_ = false;

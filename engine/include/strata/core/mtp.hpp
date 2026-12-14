@@ -58,6 +58,9 @@ public:
     int expert_d_type() const { return expert_layout_.d_type; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    /// R9700 Phase-3 Breakthrough B: feed Target Layer 39 QSA selected cell IDs so blk.40 attends to
+    /// <= 512 cells (top-K sparse + local window) constant from 4K to 128K instead of scanning 32K dense KV.
+    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
     /// STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, opt-in, changes the output): the draft layer's router is biased like
     /// the verifier's STRATA_ROUTE_RESIDENT, with `res_row` (a device residency row of 512 experts: slot or -1) as the
     /// table.  nullptr switches it off.
@@ -407,6 +410,13 @@ private:
     int64_t cell_floor_ = 0;    // KVA: no draft cell below this one is read or built (set_cell_floor)
     bool floor_on_ = false;     // enable_cell_floor: the attention goes through window_ids_floor
     int32_t *h_floor_ = nullptr, *m_floor_ = nullptr;   // the floor, mapped: the kernel reads it when it runs
+    const int32_t* qsa_sel_row_ = nullptr;
+    int qsa_sel_cap_ = 0;
+    int32_t* d_qsa_sel_ = nullptr;
+    int32_t *h_qsa_floor_ = nullptr, *m_qsa_floor_ = nullptr;
+    bool mtp_sparse_kv_on_ = false;
+    int mtp_sparse_k_ = 256;
+    int mtp_local_win_ = 256;
     int64_t prompt_len_ = 0;
     const int32_t* rr_res_ = nullptr;
     float rr_margin_ = 0.0f;

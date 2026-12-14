@@ -35,6 +35,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/rdna23_opt.hpp"
@@ -304,7 +305,8 @@ MtpDrafter::~MtpDrafter() {
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
     if (top4_scratch_) cudaFree(top4_scratch_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_top4_tok_, h_top4_prob_, h_force_, h_floor_,
+    if (d_qsa_sel_) cudaFree(d_qsa_sel_);
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_top4_tok_, h_top4_prob_, h_force_, h_floor_, h_qsa_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -918,6 +920,19 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
     }
 #endif
+    if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_SPARSE_KV", true)) {
+        void *hqf = nullptr, *mqf = nullptr;
+        if (cudaMalloc((void**) &d_qsa_sel_, 2064 * sizeof(int32_t)) == cudaSuccess && mapped(sizeof(int32_t), &hqf, &mqf)) {
+            h_qsa_floor_ = (int32_t*) hqf;
+            m_qsa_floor_ = (int32_t*) mqf;
+            *h_qsa_floor_ = 0;
+            cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
+            mtp_sparse_kv_on_ = true;
+            if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_SPARSE_K"); e && e[0]) mtp_sparse_k_ = std::clamp(std::atoi(e), 32, 1024);
+            if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_LOCAL_WIN"); e && e[0]) mtp_local_win_ = std::clamp(std::atoi(e), 64, 2048);
+            std::fprintf(stderr, "strata mtp: R9700 QSA-sparse attention active (sparse<=%d + local=%d cells)\n", mtp_sparse_k_, mtp_local_win_);
+        }
+    }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr) {
         std::fprintf(stderr, "strata mtp: shared draft weights, %.0f MiB of private state and buffers\n",
@@ -1231,8 +1246,16 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             if (strata::core::r9700_q4_draft_active()) {
                 const char* ve = std::getenv("STRATA_R9700_Q4_MTP_VOCAB");
                 const int64_t vcap = (ve && ve[0]) ? std::atoll(ve) : 49152LL;
-                if (vcap > 0 && (int64_t) (raw.size() / 4) > vcap) {
-                    raw.resize((size_t) (vcap * 4));
+                const size_t n_all = raw.size() / 4;
+                if (vcap > 0 && (int64_t) n_all > vcap) {
+                    const int32_t* ids_all = reinterpret_cast<const int32_t*>(raw.data());
+                    std::vector<int32_t> pruned;
+                    pruned.reserve((size_t) vcap + 512);
+                    for (size_t i = 0; i < n_all; ++i) {
+                        if ((int64_t) pruned.size() < vcap || ids_all[i] >= 247000) pruned.push_back(ids_all[i]);
+                    }
+                    raw.resize(pruned.size() * 4);
+                    std::memcpy(raw.data(), pruned.data(), raw.size());
                 }
             }
             n_dvocab_ = (int64_t) (raw.size() / 4);
@@ -1658,7 +1681,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
-        if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
+        if (mtp_sparse_kv_on_ && d_qsa_sel_ != nullptr && m_qsa_floor_ != nullptr)
+            df2_mtp_qsa_sparse_ids(const_cast<int32_t*>(step), T, d_qsa_sel_, 2064, mtp_sparse_k_, mtp_local_win_, ident_, cap_, m_qsa_floor_, cs);
+        else if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
         else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
@@ -2289,6 +2314,18 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[0] = a;
     h_row_[1] = 0;
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
+    if (mtp_sparse_kv_on_ && d_qsa_sel_ != nullptr && h_qsa_floor_ != nullptr) {
+        int64_t fl = first_needed();
+        if (floor_on_ && h_floor_ != nullptr && *h_floor_ > fl) fl = *h_floor_;
+        *h_qsa_floor_ = (int32_t) fl;
+        if (qsa_sel_row_ != nullptr && qsa_sel_cap_ > 0) {
+            const int cp_n = std::min(qsa_sel_cap_, 2064);
+            cudaMemcpyAsync(d_qsa_sel_, qsa_sel_row_, (size_t) cp_n * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
+            if (cp_n < 2064) cudaMemsetAsync(d_qsa_sel_ + cp_n, 0, (size_t) (2064 - cp_n) * sizeof(int32_t), cs_);
+        } else {
+            cudaMemsetAsync(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
+        }
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
 

@@ -1787,17 +1787,18 @@ __global__ void rms_quant_kernel(const float* h_, const float* gamma, float* xn_
 
 // conv (as conv_kernel, no residual) then the planar quantization: grid (ceil(H / 32 / 8), rows), 256 threads
 __global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base, int H, int group,
-                                  int8_t* xq_, float* xd_) {
+                                  int8_t* xq_, float* xd_, int block_len) {
     const float* DF2_PDL_RESTRICT x = x_;
     const float* DF2_PDL_RESTRICT dyn = dyn_;
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5), b = blockIdx.y, lane = threadIdx.x & 31;
     if (blk * 32 >= H) return;
+    const int local_b = (block_len > 0) ? (b % block_len) : b;
     const int c = blk * 32 + lane, groups = H / group;
     const float b0 = base[c];
-    const float b1 = (b > 0) ? base[H + c] : 0.0f;
+    const float b1 = (local_b > 0) ? base[H + c] : 0.0f;
     pdl_wait();
     float acc = (b0 + dyn[(size_t) b * dyn_stride + c / group]) * x[(size_t) b * H + c];
-    if (b > 0) {
+    if (local_b > 0) {
         const float k1 = b1 + dyn[(size_t) b * dyn_stride + groups + c / group];
         acc = fmaf(k1, x[(size_t) (b - 1) * H + c], acc);
     }
@@ -1809,12 +1810,13 @@ __global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_st
 // One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560), so the quantization needs no exchange.
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base,
                                                               float* h_, const float* gamma, float* xn_, int H, int group,
-                                                              float eps, int8_t* xq_, float* xd_) {
+                                                              float eps, int8_t* xq_, float* xd_, int block_len) {
     const float* DF2_PDL_RESTRICT x = x_;
     const float* DF2_PDL_RESTRICT dyn = dyn_;
     float* DF2_PDL_RESTRICT h = h_;
     float* DF2_PDL_RESTRICT xn = xn_;
     const int b = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int local_b = (block_len > 0) ? (b % block_len) : b;
     const int groups = H / group, nb = H / 32;
     __shared__ float red[32];
     pdl_wait();
@@ -1829,7 +1831,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
             float acc = 0.0f;
 #pragma unroll
             for (int o = 0; o < 2; ++o) {
-                if (b - o < 0) continue;
+                if (local_b - o < 0) continue;
                 const float k = base[o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + c / group];
                 acc = fmaf(k, x[(size_t) (b - o) * H + c], acc);
             }
@@ -2481,9 +2483,9 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream) {
+                        float eps, void* xq, float* xd, void* stream, int block_len) {
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
-    launch_pdl(conv_rms_quant_kernel, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd);
+    launch_pdl(conv_rms_quant_kernel, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd, block_len);
     check("conv_rms_quant");
 }
 
@@ -2671,6 +2673,12 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
         int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
 #if defined(__HIP_PLATFORM_AMD__)
+        if (g_gemm_variant == 0 && tune4 == 0 && df2_attn_wmma_g12_enabled() && (rows % 16) == 0 &&
+            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_GEMM_WMMA_C8", false)) {
+            gemm_tc_gfx12_kernel<true, 8><<<dim3((unsigned) (rows / 16), 1u), 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            check("gemm4_tc_gfx12_c8");
+            return;
+        }
         if (g_gemm_variant == 0 && tune4 == 0 && df2_attn_wmma_g12_enabled() && (rows % 4) == 0) {
             // Measured fastest Q4_0 variant on gfx1201 (W=2, R=2, UNR=1: 0 VGPR spills, 1.476ms un-graphed / ~1.0ms graphed).
             v4 = 26;
@@ -2775,8 +2783,8 @@ void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int 
     check("rms_quant");
 }
 
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {
-    launch_pdl(conv_quant_kernel, dim3((H / 32 + 7) / 8, rows), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd);
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int block_len) {
+    launch_pdl(conv_quant_kernel, dim3((H / 32 + 7) / 8, rows), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, H, group, static_cast<int8_t*>(xq), xd, block_len);
     check("conv_quant");
 }
 
@@ -3327,7 +3335,13 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx12_sparse_kernel(
     __shared__ float m_s[32], l_s[32], corr_s[32];
     __shared__ unsigned char kvalid[32];
 
-    const int qgroup = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
+    const int qgroup = blockIdx.x, chunk = blockIdx.y, br = blockIdx.z, tid = threadIdx.x;
+    if (br > 0) {
+        q    += (size_t) br * kDf2Rows * (size_t) (gridDim.x * 4) * HD;
+        kblk += (size_t) br * kDf2Rows * (size_t) kv_heads * HD;
+        vblk += (size_t) br * kDf2Rows * (size_t) kv_heads * HD;
+        part += (size_t) br * (size_t) gridDim.y * (size_t) gridDim.x * 32u * 130u;
+    }
     const int kvh = qgroup / groups_per_kv;
     const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int s = *anchor_pos;
@@ -3528,7 +3542,8 @@ __global__ void attn_merge_sparse_kernel(const float* __restrict__ part, const i
                                          const int32_t* __restrict__ n_long_ptr, int local_keep,
                                          const int32_t* __restrict__ n_draft_kv_ptr, int window,
                                          int8_t* __restrict__ xq, float* __restrict__ xd) {
-    const int a = blockIdx.x;
+    const int a = blockIdx.x, br = blockIdx.y;
+    if (br > 0) part += (size_t) br * (size_t) kDf2MaxChunks * (size_t) gridDim.x * 130u;
     const int qgroup = a >> 5, qi = a & 31, d = threadIdx.x;
     const int s = *anchor_pos;
     int n_long = (n_long_ptr != nullptr) ? *n_long_ptr : 0;
@@ -3552,7 +3567,7 @@ __global__ void attn_merge_sparse_kernel(const float* __restrict__ part, const i
         L += p[1] * w;
         o = fmaf(p[2 + d], w, o);
     }
-    const int row = qi >> 2, g = qi & 3;
+    const int row = br * kDf2Rows + (qi >> 2), g = qi & 3;
     const int q_heads = gridDim.x / kDf2Rows;
     quant_block(L > 0.0f ? o / L : 0.0f, (qgroup * 4 + g) * (HD / 32) + (d >> 5), row, q_heads * HD, xq, xd);
 }
@@ -3692,6 +3707,88 @@ void df2_gather_rope_sparse_kv(uint16_t* const* kpool_ptrs, uint16_t* const* vpo
     check("gather_rope_sparse_kv");
 }
 
+namespace {
+__global__ void gather_2br_rows_kernel(const float* __restrict__ fn, int n_prefix, int m, int N, float* __restrict__ out) {
+    const int dst_r = blockIdx.x;
+    const int br = (dst_r < m) ? 0 : 1;
+    const int src_r = br * kDf2Rows + n_prefix + (dst_r - br * m);
+    const float* s = fn + (size_t) src_r * (size_t) N;
+    float* d = out + (size_t) dst_r * (size_t) N;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) d[i] = s[i];
+}
+
+__global__ void __launch_bounds__(256) mtp_qsa_sparse_ids_kernel(
+    int32_t* __restrict__ steps, const int32_t* __restrict__ qsa_sel_row, int sel_cap,
+    int max_sparse, int local_win, int32_t* __restrict__ ids, long long ids_stride,
+    const volatile int32_t* floor_cell) {
+    __shared__ int32_t cand[2064];
+    __shared__ int s_n_sp;
+    const int q = blockIdx.y;
+    const int tid = threadIdx.x;
+    int32_t* st = steps + q * 4;
+    const int n_kv = st[1];
+    int fl = (floor_cell != nullptr) ? (int) (*floor_cell) : 0;
+    if (fl < 0) fl = 0;
+    if (fl > n_kv) fl = n_kv;
+    const int avail = n_kv - fl;
+    int32_t* out = ids + (size_t) q * (size_t) ids_stride;
+    if (avail <= local_win + max_sparse || qsa_sel_row == nullptr || sel_cap <= 0 || max_sparse <= 0) {
+        for (int j = tid; j < avail; j += 256) out[j] = fl + j;
+        __syncthreads();
+        if (tid == 0) st[3] = avail;
+        return;
+    }
+    const int local_lo = n_kv - local_win;
+    const int cap_c = (sel_cap > 2064) ? 2064 : sel_cap;
+    for (int i = tid; i < cap_c; i += 256) cand[i] = qsa_sel_row[i];
+    __syncthreads();
+    if (tid == 0) {
+        int cnt = 0;
+        const int sink_end = (fl + 32 < local_lo) ? (fl + 32) : local_lo;
+        for (int p = fl; p < sink_end && cnt < max_sparse; ++p) out[cnt++] = p;
+        int n_u = 0;
+        int32_t prev = sink_end - 1;
+        for (int i = 0; i < cap_c; ++i) {
+            const int32_t p = cand[i];
+            if (p < sink_end || p >= local_lo) continue;
+            if (p != prev) { cand[n_u++] = p; prev = p; }
+        }
+        const int rem = max_sparse - cnt;
+        if (n_u <= rem) {
+            for (int k = 0; k < n_u; ++k) out[cnt++] = cand[k];
+        } else if (rem > 0) {
+            const int n_tail = rem / 2;
+            const int n_head = rem - n_tail;
+            const int head_avail = n_u - n_tail;
+            for (int k = 0; k < n_head; ++k) {
+                const int idx = (int) (((int64_t) k * head_avail) / n_head);
+                out[cnt++] = cand[idx];
+            }
+            for (int k = head_avail; k < n_u && cnt < max_sparse; ++k) out[cnt++] = cand[k];
+        }
+        s_n_sp = cnt;
+    }
+    __syncthreads();
+    const int n_sp = s_n_sp;
+    for (int j = tid; j < local_win; j += 256) out[n_sp + j] = local_lo + j;
+    __syncthreads();
+    if (tid == 0) st[3] = n_sp + local_win;
+}
+}  // namespace
+
+void df2_gather_2br_rows(const float* fn, int n_prefix, int m, int N, float* out, void* stream) {
+    gather_2br_rows_kernel<<<dim3((unsigned) (2 * m)), 256, 0, (cudaStream_t) stream>>>(fn, n_prefix, m, N, out);
+    check("gather_2br_rows");
+}
+
+void df2_mtp_qsa_sparse_ids(int32_t* steps, int n, const int32_t* qsa_sel_row, int sel_cap,
+                            int max_sparse, int local_win, int32_t* ids, int64_t ids_stride,
+                            const int32_t* floor_cell, void* stream) {
+    mtp_qsa_sparse_ids_kernel<<<dim3(1u, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(
+        steps, qsa_sel_row, sel_cap, max_sparse, local_win, ids, (long long) ids_stride, floor_cell);
+    check("mtp_qsa_sparse_ids");
+}
+
 void df2_attention_bf16_sparse(const float* q, const uint16_t* kring, const uint16_t* vring,
                                const uint16_t* kpool, const uint16_t* vpool, int pool_cap,
                                const int32_t* sparse_slots, const int32_t* n_long_ptr, int local_keep,
@@ -3699,25 +3796,25 @@ void df2_attention_bf16_sparse(const float* q, const uint16_t* kring, const uint
                                const float* kblk, const float* vblk, const int32_t* anchor_pos,
                                int ring_slots, int window, int q_heads, int kv_heads,
                                float* part, void* xq, float* xd, void* stream,
-                               const int64_t* tag, const int32_t* epoch, bool causal) {
+                               const int64_t* tag, const int32_t* epoch, bool causal, int n_branches) {
 #if defined(__HIP_PLATFORM_AMD__)
     const int groups = q_heads / 4;
-    if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
+    if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads || n_branches < 1 || n_branches > 2)
         throw std::invalid_argument("df2_attention_bf16_sparse: invalid head geometry");
     const int groups_per_kv = groups / kv_heads;
-    const dim3 grid(groups, kDf2MaxChunks);
+    const dim3 grid(groups, kDf2MaxChunks, (unsigned) n_branches);
     cudaStream_t st = (cudaStream_t) stream;
     attn_part_wmma_gfx12_sparse_kernel<<<grid, 128, 0, st>>>(
         q, kring, vring, kpool, vpool, pool_cap, sparse_slots, n_long_ptr, local_keep,
         kdraft, vdraft, n_draft_kv_ptr, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv,
         part, tag, epoch, causal);
     check("attn_part_wmma_gfx12_sparse");
-    attn_merge_sparse_kernel<<<dim3(groups * 32), dim3(HD), 0, st>>>(
+    attn_merge_sparse_kernel<<<dim3((unsigned) (groups * 32), (unsigned) n_branches), dim3(HD), 0, st>>>(
         part, anchor_pos, n_long_ptr, local_keep, n_draft_kv_ptr, window, static_cast<int8_t*>(xq), xd);
     check("attn_merge_sparse");
 #else
     (void) kpool; (void) vpool; (void) pool_cap; (void) sparse_slots; (void) n_long_ptr; (void) local_keep;
-    (void) kdraft; (void) vdraft; (void) n_draft_kv_ptr;
+    (void) kdraft; (void) vdraft; (void) n_draft_kv_ptr; (void) n_branches;
     df2_attention_bf16(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads, part, xq, xd, stream, tag, epoch, causal);
 #endif
 }

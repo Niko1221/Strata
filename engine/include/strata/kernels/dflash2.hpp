@@ -81,7 +81,7 @@ void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void*
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
 /// df2_conv without residual, then quantized.
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream);
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int block_len = 0);
 /// silu(gate) * up of `rows` rows of I, quantized.
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream);
 /// GGUF Q8_0 blocks (34 bytes) of a matrix with rows of n_in -> the tiled qs plane and the tiled d plane (count = rows * n_in / 32 blocks).
@@ -92,7 +92,7 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream);
+                        float eps, void* xq, float* xd, void* stream, int block_len = 0);
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream);
@@ -155,7 +155,11 @@ void df2_attention_bf16_sparse(const float* q, const uint16_t* kring, const uint
                                const float* kblk, const float* vblk, const int32_t* anchor_pos,
                                int ring_slots, int window, int q_heads, int kv_heads,
                                float* part, void* xq, float* xd, void* stream,
-                               const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+                               const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false, int n_branches = 1);
+void df2_gather_2br_rows(const float* fn, int n_prefix, int m, int N, float* out, void* stream);
+void df2_mtp_qsa_sparse_ids(int32_t* steps, int n, const int32_t* qsa_sel_row, int sel_cap,
+                            int max_sparse, int local_win, int32_t* ids, int64_t ids_stride,
+                            const int32_t* floor_cell, void* stream);
 /// Eagle-3 helper: gather + quantize up to 4 rows of fn starting at *src_row0 (count = *n_prefix) for eagle_proj GEMM.
 void df2_eagle_gather_quant(const float* fn, const int32_t* src_row0_ptr, const int32_t* n_prefix_ptr, int N,
                             void* xq, float* xd, void* stream);

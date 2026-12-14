@@ -25090,6 +25090,10 @@ int main(int argc, char** argv) {
                                         hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
             const bool srv_hybrid_mtp = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
                                         strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false);
+            const bool srv_mtp_2br = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
+                                     strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_2BR", false);
+            const bool srv_df2_2br = srv_ubtree_req && req_df2 && df2.tree16_mode() && !srv_mtp_2br && !srv_hybrid_mtp &&
+                                     strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_2BR", false);
             double srv_ub_ema_rate = 0.0;
             static thread_local strata::core::R9700LinearDinkelbach srv_dink;
             static thread_local strata::core::R9700BigramSuffix srv_bigram;
@@ -25135,6 +25139,8 @@ int main(int argc, char** argv) {
                     int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
                     float pp2[strata::core::Dflash2Drafter::kDrafts];
                     bool b2_ok = false;
+                    bool b2_used_2br = false;
+                    strata::spec::TreePlan16 b2_subA{}, b2_subB{};
                     int b2_nout = strata::core::Dflash2Drafter::kDrafts;
                     if (ov_n > 0 && srv_have_tree && df2.tree16_mode() && leaf_u1 > 0) {
                         int32_t pfx[8];
@@ -25146,13 +25152,35 @@ int main(int argc, char** argv) {
                             cur_u = b1_copy.parent[cur_u];
                             ++got;
                         }
+                        static const bool b2_2br_on = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_B2_2BR", false);
                         if (got == np) {
                             const int64_t s2 = base_s + strata::core::Dflash2Drafter::kDrafts - ov_n;
-                            if (df2.has_eagle_proj() && np <= 4) {
-                                const int src_row0 = strata::core::Dflash2Drafter::kRows - np;
-                                b2_ok = df2.draft_block_eagle(s2, pfx, src_row0, np, src_row0, dd2, pp2, b2_nout, err);
-                            } else {
-                                b2_ok = df2.draft_block_overlap(s2, pfx, np, dd2, pp2, b2_nout, err);
+                            if (b2_2br_on && leaf_u2 > 0 && r2 >= csurv2 && np <= 4) {
+                                int32_t pfx2[8];
+                                int cur2 = leaf_u2, got2 = 0;
+                                for (int i = np - 1; i >= 0 && cur2 >= 0; --i) { pfx2[i] = b1_copy.tok[cur2]; cur2 = b1_copy.parent[cur2]; ++got2; }
+                                if (got2 == np) {
+                                    const int src_row0 = strata::core::Dflash2Drafter::kRows - np;
+                                    if (df2.draft_block_2branch(s2, pfx, s2, pfx2, np, b2_subA, b2_subB, err, false, df2.has_eagle_proj(), src_row0, src_row0)) {
+                                        b2_ok = true; b2_used_2br = true; b2_nout = 0;
+                                        int cur_a = 0;
+                                        for (int k = 0; k < strata::core::Dflash2Drafter::kDrafts; ++k) {
+                                            int bc = -1; float br = 0.0f;
+                                            for (int v = cur_a + 1; v < b2_subA.T; ++v) if (b2_subA.parent[v] == cur_a && b2_subA.reach[v] > br) { br = b2_subA.reach[v]; bc = v; }
+                                            if (bc < 0) break;
+                                            dd2[b2_nout] = b2_subA.tok[bc]; pp2[b2_nout] = (cur_a == 0) ? br : (br / std::max(1e-4f, b2_subA.reach[cur_a]));
+                                            ++b2_nout; cur_a = bc;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!b2_used_2br) {
+                                if (df2.has_eagle_proj() && np <= 4) {
+                                    const int src_row0 = strata::core::Dflash2Drafter::kRows - np;
+                                    b2_ok = df2.draft_block_eagle(s2, pfx, src_row0, np, src_row0, dd2, pp2, b2_nout, err);
+                                } else {
+                                    b2_ok = df2.draft_block_overlap(s2, pfx, np, dd2, pp2, b2_nout, err);
+                                }
                             }
                         } else {
                             b2_ok = df2.draft_block_only(base_s + strata::core::Dflash2Drafter::kDrafts, anchor2, dd2, pp2, err);
@@ -25173,8 +25201,47 @@ int main(int argc, char** argv) {
                                     const char* v = std::getenv("STRATA_R9700_Q4_DF2_EAGLE_GRAFT");
                                     return (v && v[0]) ? std::clamp((float) std::atof(v), 0.30f, 1.00f) : 0.82f;
                                 }();
-                                strata::core::r9700_graft_chain_at_node(srv_tree16, leaf_u1, dd2, pp2, b2_nout,
-                                                                        df2.has_eagle_proj() ? eagle_graft : 0.70f);
+                                if (b2_used_2br && b2_subA.T >= 2) {
+                                    strata::spec::TreePlan16 tmpA{};
+                                    strata::core::r9700_merge_two_block_tree16(srv_tree16, b2_subA, leaf_u1, tmpA);
+                                    srv_tree16 = tmpA;
+                                    if (b2_subB.T >= 2) {
+                                        int map_u2 = -1;
+                                        for (int u = 1; u < srv_tree16.T; ++u)
+                                            if (srv_tree16.depth[u] == strata::core::Dflash2Drafter::kDrafts && srv_tree16.tok[u] == b1_copy.tok[leaf_u2]) { map_u2 = u; break; }
+                                        if (map_u2 > 0) {
+                                            strata::spec::TreePlan16 tmpB{};
+                                            strata::core::r9700_merge_two_block_tree16(srv_tree16, b2_subB, map_u2, tmpB);
+                                            srv_tree16 = tmpB;
+                                        }
+                                    }
+                                } else {
+                                    strata::core::r9700_graft_chain_at_node(srv_tree16, leaf_u1, dd2, pp2, b2_nout,
+                                                                            df2.has_eagle_proj() ? eagle_graft : 0.70f);
+                                }
+                                // Optional Block-3 chaining (depth 12..15) when depth-11 leaf still has strong survival!
+                                static const bool chain3_on = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN3", false);
+                                static const float csurv3 = [] { const char* v = std::getenv("STRATA_R9700_Q4_DF2_CHAIN3_SURV"); return (v && v[0]) ? std::clamp((float) std::atof(v), 0.05f, 0.90f) : 0.22f; }();
+                                if (chain3_on && b2_nout >= 4) {
+                                    int d11_u = -1; float d11_r = 0.0f;
+                                    const int target_d = strata::core::Dflash2Drafter::kDrafts + b2_nout;
+                                    for (int u = 1; u < srv_tree16.T; ++u) {
+                                        if (srv_tree16.depth[u] == target_d && srv_tree16.reach[u] > d11_r) { d11_r = srv_tree16.reach[u]; d11_u = u; }
+                                    }
+                                    if (d11_u > 0 && d11_r >= csurv3) {
+                                        int32_t pfx3[4] = {}; int cur3 = d11_u, got3 = 0;
+                                        for (int i = 3; i >= 0 && cur3 >= 0; --i) { pfx3[i] = srv_tree16.tok[cur3]; cur3 = srv_tree16.parent[cur3]; ++got3; }
+                                        if (got3 == 4) {
+                                            const Clock::time_point tb3_0 = Clock::now();
+                                            int32_t dd3[strata::core::Dflash2Drafter::kDrafts]; float pp3[strata::core::Dflash2Drafter::kDrafts]; int b3_nout = 0;
+                                            if (df2.draft_block_overlap(base_s + target_d - 3, pfx3, 4, dd3, pp3, b3_nout, err) && b3_nout > 0) {
+                                                ++tr_chain2;
+                                                strata::core::r9700_graft_chain_at_node(srv_tree16, d11_u, dd3, pp3, b3_nout, 0.78f);
+                                            }
+                                            tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb3_0).count();
+                                        }
+                                    }
+                                }
                             } else {
                                 strata::spec::TreePlan16 b2_t16{};
                                 df2.last_tree16(b2_t16);
@@ -25221,6 +25288,49 @@ int main(int argc, char** argv) {
                 int32_t mtp_t4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
                 float   mtp_p4[strata::core::MtpDrafter::kTop4MaxSteps * 4] = {};
                 bool hm_skipped_mtp = false;
+                if (srv_mtp_2br) {
+                    static const bool mtp_adapt_d2 = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_2BR_ADAPT_D2", false);
+                    static const float mtp_d2_gate = [] { const char* e = std::getenv("STRATA_R9700_Q4_MTP_2BR_D2_GATE"); return (e && e[0]) ? std::clamp((float) std::atof(e), 0.50f, 0.99f) : 0.88f; }();
+                    if (tp == nullptr || !df2.context_async(tp, a_ + 1, p, err)) return false;
+                    int32_t mdd[16] = {}; float mpp[16] = {};
+                    mtp.set_max_drafts(mtp_adapt_d2 ? 2 : 1);
+                    if (!mtp.draft_long(a_ + 1, outv.data(), p, a_, mdd, err, mpp, mtp_adapt_d2 ? mtp_d2_gate : 0.0f, &mtp_got)) return false;
+                    mtp.last_top4(0, mtp_t4, mtp_p4);
+                    if (mtp_adapt_d2 && mtp_got >= 2) mtp.last_top4(1, mtp_t4 + 4, mtp_p4 + 4);
+                    if (!df2.context_wait(err)) return false;
+                    const int64_t root_s = p + (a_ + 1);
+                    const int32_t root_tk = outv[(size_t) a_];
+                    strata::spec::TreePlan16 subA{}, subB{};
+                    if (mtp_adapt_d2 && mtp_got >= 2 && mtp_p4[0] >= mtp_d2_gate) {
+                        const int32_t pfx0[3] = {root_tk, mtp_t4[0], mtp_t4[4]};
+                        const int32_t pfx1[3] = {root_tk, mtp_t4[0], (mtp_p4[5] > 1e-4f && mtp_t4[5] != mtp_t4[4]) ? mtp_t4[5] : mtp_t4[4]};
+                        if (!df2.draft_block_2branch(root_s, pfx0, root_s, pfx1, 3, subA, subB, err, /*refresh_sparse_kv=*/true)) return false;
+                        tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
+                        strata::core::r9700_merge_2branch_d2_tree32(root_tk, mtp_t4[0], mtp_p4[0],
+                                                                    mtp_t4[4], mtp_p4[4], subA, mtp_t4[5], mtp_p4[5], subB,
+                                                                    mtp_t4 + 1, mtp_p4 + 1, 3, mtp_t4 + 6, mtp_p4 + 6, 2, srv_tree16);
+                    } else {
+                        const int32_t pfx0[2] = {root_tk, mtp_t4[0]};
+                        const int32_t pfx1[2] = {root_tk, (mtp_p4[1] > 1e-4f && mtp_t4[1] != mtp_t4[0]) ? mtp_t4[1] : mtp_t4[0]};
+                        if (!df2.draft_block_2branch(root_s, pfx0, root_s, pfx1, 2, subA, subB, err, /*refresh_sparse_kv=*/true)) return false;
+                        tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
+                        strata::core::r9700_merge_2branch_tree32(root_tk, mtp_t4[0], mtp_p4[0], subA, mtp_t4[1], mtp_p4[1], subB,
+                                                                 mtp_t4 + 2, mtp_p4 + 2, 2, srv_tree16);
+                    }
+                    srv_have_tree = (srv_tree16.T >= 2);
+                    for (int i = 0; i < (int) strata::core::Dflash2Drafter::kDrafts; ++i) { dd[i] = 0; pp[i] = 0.0f; }
+                    int cur_l = 0;
+                    for (int i = 0; i < (int) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                        int best_c = -1; float br = 0.0f;
+                        for (int u = cur_l + 1; u < srv_tree16.T; ++u) {
+                            if (srv_tree16.parent[u] == cur_l && srv_tree16.reach[u] > br) { br = srv_tree16.reach[u]; best_c = u; }
+                        }
+                        if (best_c < 0) break;
+                        dd[i] = srv_tree16.tok[best_c]; pp[i] = (cur_l == 0) ? srv_tree16.reach[best_c] : (srv_tree16.reach[best_c] / std::max(1e-4f, srv_tree16.reach[cur_l]));
+                        cur_l = best_c;
+                    }
+                    run_df2_chain(root_s, dd, pp);
+                } else {
                 if (srv_hybrid_mtp) {
                     static const int hm_steps = [] {
                         const char* e = std::getenv("STRATA_R9700_Q4_HYBRID_MTP_STEPS");
@@ -25353,6 +25463,61 @@ int main(int argc, char** argv) {
                             return (e && e[0]) ? std::clamp((float) std::atof(e), 0.05f, 0.80f) : 0.15f;
                         }();
                         const int64_t root_pos = p + (a_ + 1);
+                        // Phase-3 Breakthrough A standalone: 2x8=16-row single-tile conditional 2-branch refinement
+                        if (srv_df2_2br) {
+                            static const float g_2br_r1 = [] { const char* e = std::getenv("STRATA_R9700_Q4_DF2_2BR_GATE_R1"); return (e && e[0]) ? std::clamp((float) std::atof(e), 0.1f, 1.01f) : 0.90f; }();
+                            static const float g_2br_p2 = [] { const char* e = std::getenv("STRATA_R9700_Q4_DF2_2BR_MIN_P2"); return (e && e[0]) ? std::clamp((float) std::atof(e), 0.01f, 0.50f) : 0.08f; }();
+                            static const bool df2_adapt_d2 = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_2BR_ADAPT_D2", false);
+                            int d1_u[4] = {-1, -1, -1, -1}; float d1_r[4] = {}; int n_d1 = 0;
+                            for (int u = 1; u < srv_tree16.T && n_d1 < 4; ++u) {
+                                if (srv_tree16.parent[u] == 0) { d1_u[n_d1] = u; d1_r[n_d1] = srv_tree16.reach[u]; ++n_d1; }
+                            }
+                            if (n_d1 >= 2 && d1_r[0] < g_2br_r1 && d1_r[1] >= g_2br_p2) {
+                                const Clock::time_point tb_2b0 = Clock::now();
+                                const int32_t root_tk = srv_tree16.tok[0];
+                                const int32_t pfx0[2] = {root_tk, srv_tree16.tok[d1_u[0]]};
+                                const int32_t pfx1[2] = {root_tk, srv_tree16.tok[d1_u[1]]};
+                                strata::spec::TreePlan16 subA{}, subB{};
+                                if (df2.draft_block_2branch(root_pos, pfx0, root_pos, pfx1, 2, subA, subB, err, /*refresh_sparse_kv=*/false)) {
+                                    ++tr_chain2;
+                                    int32_t ex_t[2] = {}; float ex_p[2] = {}; int n_ex = 0;
+                                    for (int k = 2; k < n_d1; ++k) { ex_t[n_ex] = srv_tree16.tok[d1_u[k]]; ex_p[n_ex] = d1_r[k]; ++n_ex; }
+                                    strata::spec::TreePlan16 merged_2br{};
+                                    strata::core::r9700_merge_2branch_tree32(root_tk, pfx0[1], d1_r[0], subA, pfx1[1], d1_r[1], subB, ex_t, ex_p, n_ex, merged_2br);
+                                    if (merged_2br.T >= 2) srv_tree16 = merged_2br;
+                                }
+                                tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb_2b0).count();
+                            } else if (df2_adapt_d2 && n_d1 >= 1 && d1_r[0] >= 0.65f) {
+                                // Depth-1 is confident; check if depth-2 under d1_u[0] has uncertainty worth conditional 2-branch refinement!
+                                int d2_u[4] = {-1, -1, -1, -1}; float d2_r[4] = {}; int n_d2 = 0;
+                                for (int u = 1; u < srv_tree16.T && n_d2 < 4; ++u) {
+                                    if (srv_tree16.parent[u] == d1_u[0]) { d2_u[n_d2] = u; d2_r[n_d2] = srv_tree16.reach[u]; ++n_d2; }
+                                }
+                                const float p2_0 = (n_d2 >= 1) ? (d2_r[0] / std::max(1e-4f, d1_r[0])) : 0.0f;
+                                const float p2_1 = (n_d2 >= 2) ? (d2_r[1] / std::max(1e-4f, d1_r[0])) : 0.0f;
+                                if (n_d2 >= 2 && p2_0 < 0.90f && p2_1 >= 0.08f) {
+                                    const Clock::time_point tb_2b0 = Clock::now();
+                                    const int32_t root_tk = srv_tree16.tok[0];
+                                    const int32_t tokA = srv_tree16.tok[d1_u[0]];
+                                    const int32_t pfx0[3] = {root_tk, tokA, srv_tree16.tok[d2_u[0]]};
+                                    const int32_t pfx1[3] = {root_tk, tokA, srv_tree16.tok[d2_u[1]]};
+                                    strata::spec::TreePlan16 subA{}, subB{};
+                                    if (df2.draft_block_2branch(root_pos, pfx0, root_pos, pfx1, 3, subA, subB, err, /*refresh_sparse_kv=*/false)) {
+                                        ++tr_chain2;
+                                        int32_t ex1_t[3] = {}; float ex1_p[3] = {}; int n_ex1 = 0;
+                                        for (int k = 1; k < n_d1; ++k) { ex1_t[n_ex1] = srv_tree16.tok[d1_u[k]]; ex1_p[n_ex1] = d1_r[k]; ++n_ex1; }
+                                        int32_t ex2_t[2] = {}; float ex2_p[2] = {}; int n_ex2 = 0;
+                                        for (int k = 2; k < n_d2; ++k) { ex2_t[n_ex2] = srv_tree16.tok[d2_u[k]]; ex2_p[n_ex2] = d2_r[k] / std::max(1e-4f, d1_r[0]); ++n_ex2; }
+                                        strata::spec::TreePlan16 merged_2br{};
+                                        strata::core::r9700_merge_2branch_d2_tree32(root_tk, tokA, d1_r[0],
+                                                                                    pfx0[2], p2_0, subA, pfx1[2], p2_1, subB,
+                                                                                    ex1_t, ex1_p, n_ex1, ex2_t, ex2_p, n_ex2, merged_2br);
+                                        if (merged_2br.T >= 2) srv_tree16 = merged_2br;
+                                    }
+                                    tr_b2_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb_2b0).count();
+                                }
+                            }
+                        }
                         // Pass 2a: Primary-spine prefix-conditioned refinement (fixes Block-1 [MASK] blindness on d2..d7)
                         if (df2_refine) {
                             int u1 = -1; float r1 = 0.0f;
@@ -25429,6 +25594,7 @@ int main(int argc, char** argv) {
                     }
                     run_df2_chain(p + (a_ + 1), dd, pp);
                 }
+                }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
@@ -25487,6 +25653,7 @@ int main(int argc, char** argv) {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         }
+                        if (srv_mtp_2br && use_mtp && !mtp.prefill(ver.final_R_all(), outv.data(), dfr_n, dfr_pos, err, true)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         strata::core::r9700_build_sam_only_tree32(dfr_anchor, dfr_sam_prop, srv_tree16);
                         srv_have_tree = (srv_tree16.T >= 2);
                         sam_fast_skip_round = srv_have_tree;
@@ -26136,9 +26303,11 @@ int main(int argc, char** argv) {
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2) df2.note_rows(window.data(), a + 1, p);
-                if (use_df2 && df2.sparse_kv_enabled() && ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {
+                if (ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {
                     const int sel_row = srv_round_tree ? srv_tree_path[(size_t) a] : a;
-                    df2.set_qsa_sel(ver.qsa_sel_dev() + (size_t) sel_row * (size_t) ver.qsa_sel_cap(), (int) ver.qsa_sel_cap());
+                    const int32_t* sel_ptr = ver.qsa_sel_dev() + (size_t) sel_row * (size_t) ver.qsa_sel_cap();
+                    if (use_df2 && df2.sparse_kv_enabled()) df2.set_qsa_sel(sel_ptr, (int) ver.qsa_sel_cap());
+                    if (use_mtp) mtp.set_qsa_sel(sel_ptr, (int) ver.qsa_sel_cap());
                 }
                 if (use_df2 && r97_tdump.active() && !merged && ver.tap_dev() != nullptr) {
                     const size_t tap_row_f = df2.tap_layers().size() * (size_t) g.n_embd;

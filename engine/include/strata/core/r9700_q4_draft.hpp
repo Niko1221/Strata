@@ -869,4 +869,181 @@ inline int r9700_find_best_leaf(const strata::spec::TreePlan16& plan, int min_de
     return best_u;
 }
 
+/// Merge two conditional DFlash2 sub-trees (`subA` rooted at `tokA`, `subB` rooted at `tokB`) + optional
+/// extra depth-1 root candidates into ONE reach-sorted Bayes-optimal TreePlan16 (T <= 32).
+inline void r9700_merge_2branch_tree32(int32_t root_tok,
+                                       int32_t tokA, float pA, const strata::spec::TreePlan16& subA,
+                                       int32_t tokB, float pB, const strata::spec::TreePlan16& subB,
+                                       const int32_t* extra_d1_tok, const float* extra_d1_p, int n_extra_d1,
+                                       strata::spec::TreePlan16& out) {
+    constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+    constexpr int kPoolMax = 96;
+    struct Cand { int32_t tok; int src_par; int depth; float reach; };
+    Cand pool[kPoolMax];
+    int n_pool = 0;
+    pool[n_pool++] = {root_tok, -1, 0, 1.0f};
+    auto add_branch = [&](int32_t tok1, float p1, const strata::spec::TreePlan16& sub) {
+        if (p1 <= 1e-4f || n_pool >= kPoolMax) return;
+        int par1 = -1;
+        for (int i = 1; i < n_pool; ++i) {
+            if (pool[i].src_par == 0 && pool[i].tok == tok1) { par1 = i; if (p1 > pool[i].reach) pool[i].reach = p1; break; }
+        }
+        if (par1 < 0) {
+            par1 = n_pool++;
+            pool[par1] = {tok1, 0, 1, std::clamp(p1, 0.0f, 0.995f)};
+        }
+        int map_sub[kMaxT];
+        for (int i = 0; i < kMaxT; ++i) map_sub[i] = -1;
+        map_sub[0] = par1;
+        for (int v = 1; v < sub.T && n_pool < kPoolMax; ++v) {
+            if (sub.reach[v] <= 1e-5f) continue;
+            const int sp = sub.parent[v];
+            if (sp < 0 || sp >= kMaxT || map_sub[sp] < 0) continue;
+            const int pid = map_sub[sp];
+            const float rr = std::clamp(p1 * sub.reach[v], 0.0f, 0.995f);
+            if (rr <= 1e-5f) continue;
+            int dup = -1;
+            for (int i = 1; i < n_pool; ++i) {
+                if (pool[i].src_par == pid && pool[i].tok == sub.tok[v]) { dup = i; break; }
+            }
+            if (dup >= 0) {
+                if (rr > pool[dup].reach) pool[dup].reach = rr;
+                map_sub[v] = dup;
+            } else {
+                map_sub[v] = n_pool;
+                pool[n_pool++] = {sub.tok[v], pid, pool[pid].depth + 1, rr};
+            }
+        }
+    };
+    add_branch(tokA, pA, subA);
+    if (tokB != tokA) add_branch(tokB, pB, subB);
+    if (extra_d1_tok && extra_d1_p) {
+        for (int k = 0; k < n_extra_d1 && n_pool < kPoolMax; ++k) {
+            const float pk = std::clamp(extra_d1_p[k], 0.0f, 0.995f);
+            if (pk <= 1e-4f) continue;
+            bool dup = false;
+            for (int i = 1; i < n_pool; ++i) {
+                if (pool[i].src_par == 0 && pool[i].tok == extra_d1_tok[k]) { dup = true; break; }
+            }
+            if (!dup) pool[n_pool++] = {extra_d1_tok[k], 0, 1, pk};
+        }
+    }
+    int map_out[kPoolMax];
+    for (int i = 0; i < n_pool; ++i) map_out[i] = -1;
+    out = {};
+    out.tok[0] = root_tok; out.parent[0] = -1; out.depth[0] = 0; out.anc_mask[0] = 0u; out.reach[0] = 1.0f;
+    map_out[0] = 0;
+    int cnt = 1;
+    while (cnt < kMaxT) {
+        int best = -1; float best_r = 0.0f;
+        for (int i = 1; i < n_pool; ++i) {
+            if (map_out[i] >= 0) continue;
+            if (pool[i].src_par < 0 || map_out[pool[i].src_par] < 0) continue;
+            if (pool[i].reach > best_r) { best_r = pool[i].reach; best = i; }
+        }
+        if (best < 0 || best_r <= 1e-5f) break;
+        const int pout = map_out[pool[best].src_par];
+        out.tok[cnt] = pool[best].tok;
+        out.parent[cnt] = pout;
+        out.depth[cnt] = out.depth[pout] + 1;
+        out.anc_mask[cnt] = out.anc_mask[pout] | (1u << pout);
+        out.reach[cnt] = best_r;
+        map_out[best] = cnt;
+        ++cnt;
+    }
+    out.T = cnt;
+}
+
+
+/// Merge a depth-2 conditional 2-branch split: root -> tokA -> { (tokA2a, subA), (tokA2b, subB) }
+/// plus optional depth-1 alternatives (`extra_d1_tok`) and depth-2 alternatives (`extra_d2_tok`)
+/// into ONE reach-sorted Bayes-optimal TreePlan16 (T <= 32).
+inline void r9700_merge_2branch_d2_tree32(int32_t root_tok,
+                                          int32_t tokA, float pA,
+                                          int32_t tokA2a, float p2a, const strata::spec::TreePlan16& subA,
+                                          int32_t tokA2b, float p2b, const strata::spec::TreePlan16& subB,
+                                          const int32_t* extra_d1_tok, const float* extra_d1_p, int n_extra_d1,
+                                          const int32_t* extra_d2_tok, const float* extra_d2_p, int n_extra_d2,
+                                          strata::spec::TreePlan16& out) {
+    constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+    constexpr int kPoolMax = 96;
+    struct Cand { int32_t tok; int src_par; int depth; float reach; };
+    Cand pool[kPoolMax];
+    int n_pool = 0;
+    pool[n_pool++] = {root_tok, -1, 0, 1.0f};
+    const float rA = std::clamp(pA, 0.0f, 0.995f);
+    const int idA = n_pool++;
+    pool[idA] = {tokA, 0, 1, rA};
+    auto add_d2 = [&](int32_t tok2, float p2, const strata::spec::TreePlan16& sub) {
+        const float r2 = std::clamp(rA * p2, 0.0f, 0.995f);
+        if (r2 <= 1e-4f || n_pool >= kPoolMax) return;
+        int par2 = -1;
+        for (int i = 1; i < n_pool; ++i) {
+            if (pool[i].src_par == idA && pool[i].tok == tok2) { par2 = i; if (r2 > pool[i].reach) pool[i].reach = r2; break; }
+        }
+        if (par2 < 0) { par2 = n_pool++; pool[par2] = {tok2, idA, 2, r2}; }
+        int map_sub[kMaxT];
+        for (int i = 0; i < kMaxT; ++i) map_sub[i] = -1;
+        map_sub[0] = par2;
+        for (int v = 1; v < sub.T && n_pool < kPoolMax; ++v) {
+            if (sub.reach[v] <= 1e-5f) continue;
+            const int sp = sub.parent[v];
+            if (sp < 0 || sp >= kMaxT || map_sub[sp] < 0) continue;
+            const int pid = map_sub[sp];
+            const float rr = std::clamp(r2 * sub.reach[v], 0.0f, 0.995f);
+            if (rr <= 1e-5f) continue;
+            int dup = -1;
+            for (int i = 1; i < n_pool; ++i) {
+                if (pool[i].src_par == pid && pool[i].tok == sub.tok[v]) { dup = i; break; }
+            }
+            if (dup >= 0) { if (rr > pool[dup].reach) pool[dup].reach = rr; map_sub[v] = dup; }
+            else { map_sub[v] = n_pool; pool[n_pool++] = {sub.tok[v], pid, pool[pid].depth + 1, rr}; }
+        }
+    };
+    add_d2(tokA2a, p2a, subA);
+    if (tokA2b != tokA2a) add_d2(tokA2b, p2b, subB);
+    if (extra_d1_tok && extra_d1_p) {
+        for (int k = 0; k < n_extra_d1 && n_pool < kPoolMax; ++k) {
+            const float pk = std::clamp(extra_d1_p[k], 0.0f, 0.995f);
+            if (pk <= 1e-4f || extra_d1_tok[k] == tokA) continue;
+            bool dup = false;
+            for (int i = 1; i < n_pool; ++i) if (pool[i].src_par == 0 && pool[i].tok == extra_d1_tok[k]) { dup = true; break; }
+            if (!dup) pool[n_pool++] = {extra_d1_tok[k], 0, 1, pk};
+        }
+    }
+    if (extra_d2_tok && extra_d2_p) {
+        for (int k = 0; k < n_extra_d2 && n_pool < kPoolMax; ++k) {
+            const float pk = std::clamp(rA * extra_d2_p[k], 0.0f, 0.995f);
+            if (pk <= 1e-4f) continue;
+            bool dup = false;
+            for (int i = 1; i < n_pool; ++i) if (pool[i].src_par == idA && pool[i].tok == extra_d2_tok[k]) { dup = true; break; }
+            if (!dup) pool[n_pool++] = {extra_d2_tok[k], idA, 2, pk};
+        }
+    }
+    int map_out[kPoolMax];
+    for (int i = 0; i < n_pool; ++i) map_out[i] = -1;
+    out = {};
+    out.tok[0] = root_tok; out.parent[0] = -1; out.depth[0] = 0; out.anc_mask[0] = 0u; out.reach[0] = 1.0f;
+    map_out[0] = 0;
+    int cnt = 1;
+    while (cnt < kMaxT) {
+        int best = -1; float best_r = 0.0f;
+        for (int i = 1; i < n_pool; ++i) {
+            if (map_out[i] >= 0) continue;
+            if (pool[i].src_par < 0 || map_out[pool[i].src_par] < 0) continue;
+            if (pool[i].reach > best_r) { best_r = pool[i].reach; best = i; }
+        }
+        if (best < 0 || best_r <= 1e-5f) break;
+        const int pout = map_out[pool[best].src_par];
+        out.tok[cnt] = pool[best].tok;
+        out.parent[cnt] = pout;
+        out.depth[cnt] = out.depth[pout] + 1;
+        out.anc_mask[cnt] = out.anc_mask[pout] | (1u << pout);
+        out.reach[cnt] = best_r;
+        map_out[best] = cnt;
+        ++cnt;
+    }
+    out.T = cnt;
+}
+
 }  // namespace strata::core
