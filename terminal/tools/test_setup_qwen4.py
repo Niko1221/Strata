@@ -1603,7 +1603,7 @@ class StandaloneMtpSidecar(unittest.TestCase):
             self.assertIn(str(s1), calls[0])
             self.assertIn(str(s2), calls[1])
 
-    def test_precedence_off_beats_cli_beats_env_beats_gguf_file(self):
+    def test_precedence_off_beats_cli_beats_env_and_gguf_file_is_not_a_sidecar(self):
         with tempfile.TemporaryDirectory() as sd:
             d = Path(sd)
             rt_cli, rt_env, rt_own = d / "rt-cli", d / "rt-env", d / "rt-own"
@@ -1627,7 +1627,14 @@ class StandaloneMtpSidecar(unittest.TestCase):
             (own_dir / qwen4_family.GGUF_FILES["mmproj"][0]).write_bytes(BLOB)
             own_gguf_mtp = d / "own-mtp.gguf"
             own_gguf_mtp.write_bytes(b"GGUF\x03\x00\x00\x00own")
+            # the own-folder scan passes the MTP GGUF it found as --gguf-file mtp=PATH: not a choice of the person, so the pinned drafter stays
             rc, w, _, ran, _, _ = self._run_gguf(gguf_dir=str(own_dir), gguf_file=[f"mtp={own_gguf_mtp}"])
+            self.assertEqual(rc, 0)
+            self.assertFalse(any(Path(c[1]).name == "qwen4_mtp_rt.py" and str(own_gguf_mtp) in c for c in ran))
+            self.assertNotIn(qwen4_family.MTP_SIDECAR_CONFIG_KEY, w["cfg"])
+            self.assertNotEqual(w["cfg"].get(qwen4_family.MTP_CONFIG_KEY), str(own_gguf_mtp))
+            # named on purpose with --mtp-sidecar, the same file is packed as the drafter
+            rc, w, _, ran, _, _ = self._run_gguf(gguf_dir=str(own_dir), gguf_file=[f"mtp={own_gguf_mtp}"], mtp_sidecar=str(own_gguf_mtp))
             self.assertEqual(rc, 0)
             pack_cmd = next(c for c in ran if Path(c[1]).name == "qwen4_mtp_rt.py")
             self.assertEqual(pack_cmd[pack_cmd.index("--gguf") + 1], str(own_gguf_mtp))
