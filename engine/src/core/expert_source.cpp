@@ -4001,6 +4001,7 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
     }
 #endif
 
+    (void) ids;
     (void) k;
     if (!staged()) return;
     bool new_window = false;
@@ -5480,17 +5481,18 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
 #if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     if (adaptive_file_pin_budget_bytes() != 0 && !complement_ready_ && !staged() && role_ptr_.empty() &&
-        direct_.empty() && !unmapped_ && adaptive_file_pin_layer_ == layer) {
-        const uint8_t* b = mapped_blob(layer, expert);
-        uintptr_t lo = 0, hi = 0;
-        const uintptr_t page = adaptive_file_pin_page_size();
-        const uintptr_t map_lo = (uintptr_t) base_;
-        const uintptr_t map_hi = map_lo + (uintptr_t) mapped_bytes_;
-        const uintptr_t map_hi_page = (map_hi + page - 1) & ~(page - 1);
-        if (adaptive_file_pin_bounds(b, layer_blob_bytes_[(size_t) layer], page, map_lo, map_hi_page, lo, hi)) {
-            std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
-            for (const auto& range : adaptive_file_pin_ranges_)
-                if (lo >= range.first && hi <= range.first + range.second) return true;
+        direct_.empty() && !unmapped_) {
+        std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
+        if (adaptive_file_pin_layer_ == layer) {
+            const uint8_t* b = mapped_blob(layer, expert);
+            uintptr_t lo = 0, hi = 0;
+            const uintptr_t page = adaptive_file_pin_page_size();
+            const uintptr_t map_lo = (uintptr_t) base_;
+            const uintptr_t map_hi = map_lo + (uintptr_t) mapped_bytes_;
+            const uintptr_t map_hi_page = (map_hi + page - 1) & ~(page - 1);
+            if (adaptive_file_pin_bounds(b, layer_blob_bytes_[(size_t) layer], page, map_lo, map_hi_page, lo, hi))
+                for (const auto& range : adaptive_file_pin_ranges_)
+                    if (lo >= range.first && hi <= range.first + range.second) return true;
         }
     }
 #endif
