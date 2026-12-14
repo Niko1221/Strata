@@ -5,6 +5,9 @@ layer that is inside the file, the person's own files, the fit numbers, and that
 """
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import os
 import re
 import sys
@@ -402,6 +405,27 @@ class OwnFiles(unittest.TestCase):
             self.assertIsNone(setup.qwen4_gguf_own_file("shard2", folder, "UD-IQ4_XS"))
             (folder / "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf").write_bytes(b"ud")
             self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, "UD-IQ4_XS").name, "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf")
+
+    def test_every_gsq_build_takes_file_2_under_its_own_id_and_beside_file_1(self):
+        """The release gate's own-folders stage (app_mode_install_gate.py): a folder with file 2 of 2 named after the build id.  UkisAI's ids (UkisAI-GSQ-RCO-*) are not their file names
+        (Swift-Qwen4-35B-A3B-GSQ-RCO-*), so the table was looked for only under ISTA's name and setup stopped on the person's own folder."""
+        for build in F.GSQ_BUILDS:
+            for name in (f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf", F.gguf_files(build)["shard1"][0].replace("-00001-of-00002", "-00002-of-00002")):
+                with tempfile.TemporaryDirectory() as d:
+                    folder = Path(d)
+                    (folder / F.gguf_files(build)["shard1"][0]).write_bytes(b"x")
+                    (folder / name).write_bytes(b"x")
+                    self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, build), folder / name, (build, name))
+                    a = argparse.Namespace(gguf_dir=str(folder), models_dir=None)
+                    with mock.patch.multiple(setup, say=lambda *x, **k: None, ok=lambda *x, **k: None, warn=lambda *x, **k: None, verify_sha256=lambda *x, **k: None), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        for role in ("shard1", "shard2"):
+                            setup.qwen4_gguf_fetch(a, role, folder, True, build)          # no SystemExit: the person's own folder is accepted
+        with tempfile.TemporaryDirectory() as d:                                             # ISTA's link name still wins over the others
+            folder = Path(d)
+            for n in ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf"):
+                (folder / n).write_bytes(b"x")
+            self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, "UkisAI-GSQ-RCO-IQ3_S").name, "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf")
 
     def test_the_iq3_s_file_is_found_by_its_own_name_and_gets_the_table_of_its_own_build(self):
         with tempfile.TemporaryDirectory() as d:
