@@ -248,6 +248,8 @@ public:
     /// Called once before the first expert of a layer.  A source that reads from disk wants to start the read
     /// here so it overlaps the quantisation, and a prefetching source in Phase 3 wants the ids.
     virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
+    /// Called only when the adaptive PCIe fetch planner is active, before it tests pinned() for this layer.
+    virtual void begin_pcie_layer(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
     /// Plan v0.3 P6: the DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
     /// A file-backed source: start reading this expert's pages now (it will be needed by the CPU); no-op elsewhere.
@@ -425,7 +427,7 @@ struct GpuPlanSink {
     int64_t cap = 0;
     void (*publish)(void* ctx) = nullptr;
     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
-    void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes) = nullptr;
+    void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes, ExpertSource* source) = nullptr;
     void* ctx = nullptr;
     /// Plan v0.3 P6: how a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
@@ -1003,6 +1005,8 @@ public:
     bool copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) override;
     /// CS-T: advances the assembled blobs' age (see staged_blob).
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
+    /// PR #9539: prepares bounded file-backed pin ranges only for an active pcie_mode=0 adaptive fetch plan.
+    void begin_pcie_layer(int64_t layer, const int32_t* ids, int64_t k) override;
     /// CS-T: the GGUF in place assembles the missed experts on `fetch_threads_` threads.
     void prefetch(int64_t layer, const int64_t* experts, int64_t n) override;
     int64_t prefetch_begin(int64_t layer, const int64_t* experts, int64_t n, uint8_t* pending) override;
@@ -1200,6 +1204,14 @@ private:
         bool pinned = false;
         void operator()(uint8_t* p) const noexcept;
     };
+    // Bounded CUDA file-backed DMA pinning: one contiguous experts.bin layer at a time.
+    // The range remains registered until the copy-stream event completes; never used for GGUF roles or staging.
+    mutable std::mutex adaptive_file_pin_mu_;
+    std::vector<std::pair<uintptr_t, size_t>> adaptive_file_pin_ranges_;  // merged, page-aligned registered ranges
+    int64_t adaptive_file_pin_layer_ = -1;
+    void* adaptive_file_pin_event_ = nullptr;  // cudaEvent_t, kept untyped in this public header
+    bool adaptive_file_pin_event_live_ = false;
+
     std::mutex stage_mu_;
     std::vector<std::unique_ptr<uint8_t[], StageBufFree>> stage_buf_;
     std::vector<int64_t> stage_key_;

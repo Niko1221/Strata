@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/pr9539_diagnostics.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -1730,6 +1731,51 @@ void FileExpertSource::close() {
     complement_ready_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    // If CUDA cannot prove that queued DMA has stopped or a registered range was released,
+    // keep the mmap alive until process exit rather than unmapping memory still owned by CUDA.
+    bool adaptive_file_pin_cleanup_safe = true;
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
+    {
+        std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
+        if (adaptive_file_pin_event_live_ && adaptive_file_pin_event_ != nullptr) {
+            const cudaError_t done = cudaEventSynchronize((cudaEvent_t) adaptive_file_pin_event_);
+            if (done != cudaSuccess) {
+                (void) cudaGetLastError();
+                const cudaError_t sync = cudaDeviceSynchronize();
+                if (sync != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    adaptive_file_pin_cleanup_safe = false;
+                    std::fprintf(stderr, "strata: CUDA could not confirm completion of adaptive file DMA; retaining mmap until process exit\n");
+                }
+            }
+        }
+        if (adaptive_file_pin_cleanup_safe && adaptive_file_pin_event_ != nullptr) {
+            (void) cudaEventDestroy((cudaEvent_t) adaptive_file_pin_event_);
+            adaptive_file_pin_event_ = nullptr;
+        }
+        if (adaptive_file_pin_cleanup_safe) adaptive_file_pin_event_live_ = false;
+        if (adaptive_file_pin_cleanup_safe) {
+            for (const auto& range : adaptive_file_pin_ranges_) {
+                cudaError_t unreg = cudaHostUnregister((void*) range.first);
+                if (unreg != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    const cudaError_t sync = cudaDeviceSynchronize();
+                    if (sync == cudaSuccess) unreg = cudaHostUnregister((void*) range.first);
+                    else (void) cudaGetLastError();
+                }
+                if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
+                else {
+                    adaptive_file_pin_cleanup_safe = false;
+                    std::fprintf(stderr, "strata: failed to unregister an adaptive file DMA range: %s; retaining mmap until process exit\n", cudaGetErrorString(unreg));
+                }
+            }
+        }
+        if (adaptive_file_pin_cleanup_safe) {
+            adaptive_file_pin_ranges_.clear();
+            adaptive_file_pin_layer_ = -1;
+        }
+    }
+#endif
     if (!maps_.empty()) {
         for (Map& m : maps_) {
 #if defined(_WIN32)
@@ -1737,7 +1783,7 @@ void FileExpertSource::close() {
             if (m.mapping != nullptr) CloseHandle((HANDLE) m.mapping);
             if (m.file != nullptr) CloseHandle((HANDLE) m.file);
 #else
-            if (m.base != nullptr && !m.closed) munmap((void*) m.base, (size_t) m.bytes);
+            if (m.base != nullptr && !m.closed && adaptive_file_pin_cleanup_safe) munmap((void*) m.base, (size_t) m.bytes);
             if (m.fd >= 0) ::close(m.fd);
 #endif
         }
@@ -2411,26 +2457,55 @@ void FileExpertSource::publish_stage(size_t v, int64_t layer, bool ok, double us
 
 void FileExpertSource::note_async_read(const uint8_t* blob, void* stream) {
     if (blob == nullptr) return;
-    std::lock_guard<std::mutex> lk(stage_mu_);
-    const auto it = stage_idx_.find(blob);
-    if (it == stage_idx_.end()) return;                 // not a stage buffer: the mapping or the resident arena
-    const size_t v = it->second;
-    if (!stage_buf_[v].get_deleter().pinned) return;    // pageable: the driver copied it before the call returned
-    if (stage_ev_[v] == nullptr) {
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        const auto it = stage_idx_.find(blob);
+        if (it != stage_idx_.end()) {
+            const size_t v = it->second;
+            if (!stage_buf_[v].get_deleter().pinned) return;
+            if (stage_ev_[v] == nullptr) {
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    (void) cudaStreamSynchronize((cudaStream_t) stream);
+                    return;
+                }
+                stage_ev_[v] = ev;
+            }
+            if (cudaEventRecord((cudaEvent_t) stage_ev_[v], (cudaStream_t) stream) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaStreamSynchronize((cudaStream_t) stream);
+                return;
+            }
+            stage_ev_live_[v] = 1;
+            return;
+        }
+    }
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
+    std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
+    const uintptr_t p = (uintptr_t) blob;
+    bool covered = false;
+    for (const auto& range : adaptive_file_pin_ranges_)
+        if (p >= range.first && p < range.first + range.second) { covered = true; break; }
+    if (!covered) return;
+    if (adaptive_file_pin_event_ == nullptr) {
         cudaEvent_t ev = nullptr;
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
-            (void) cudaStreamSynchronize((cudaStream_t) stream);   // no event: wait for the copy itself
+            (void) cudaStreamSynchronize((cudaStream_t) stream);
             return;
         }
-        stage_ev_[v] = ev;
+        adaptive_file_pin_event_ = (void*) ev;
     }
-    if (cudaEventRecord((cudaEvent_t) stage_ev_[v], (cudaStream_t) stream) != cudaSuccess) {
+    if (cudaEventRecord((cudaEvent_t) adaptive_file_pin_event_, (cudaStream_t) stream) != cudaSuccess) {
         (void) cudaGetLastError();
         (void) cudaStreamSynchronize((cudaStream_t) stream);
+        adaptive_file_pin_event_live_ = false;
         return;
     }
-    stage_ev_live_[v] = 1;
+    adaptive_file_pin_event_live_ = true;
+    strata::core::pr9539_diag::note_adaptive_file_pin_dma_blob();
+#endif
 }
 
 void FileExpertSource::stage_free_events() {
@@ -3837,6 +3912,137 @@ void RouterLookahead::run() {
             busy_ = false;
         }
     }
+}
+
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
+// Opt-in, bounded pinning for only the routed experts in one experts.bin layer.
+// The selected blobs' page ranges are merged before registration, avoiding overlapping cudaHostRegister calls.
+static uint64_t adaptive_file_pin_budget_bytes() {
+    static const uint64_t bytes = [] {
+        const char* on = std::getenv("STRATA_ADAPT_FILE_PIN");
+        if (on == nullptr || std::strcmp(on, "1") != 0) return uint64_t{0};
+        const char* mb = std::getenv("STRATA_ADAPT_FILE_PIN_MB");
+        const uint64_t n = mb != nullptr && *mb != '\0' ? std::strtoull(mb, nullptr, 10) : 512ull;
+        return static_cast<uint64_t>(std::min<uint64_t>(n, 4096ull) * (uint64_t{1} << 20));
+    }();
+    return bytes;
+}
+static uintptr_t adaptive_file_pin_page_size() {
+    const long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? (uintptr_t) n : (uintptr_t) 4096;
+}
+static bool adaptive_file_pin_bounds(const uint8_t* blob, uint64_t bytes, uintptr_t page,
+                                     uintptr_t map_lo, uintptr_t map_hi_page,
+                                     uintptr_t& lo, uintptr_t& hi) {
+    const uintptr_t p = (uintptr_t) blob;
+    if (blob == nullptr || bytes == 0 || bytes > UINTPTR_MAX - p) return false;
+    const uintptr_t end = p + (uintptr_t) bytes;
+    if (end > UINTPTR_MAX - (page - 1)) return false;
+    lo = p & ~(page - 1);
+    hi = (end + page - 1) & ~(page - 1);
+    return lo >= map_lo && hi <= map_hi_page && hi > lo;
+}
+#endif
+
+void FileExpertSource::begin_pcie_layer(int64_t layer, const int32_t* ids, int64_t k) {
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
+    const uint64_t pin_budget = adaptive_file_pin_budget_bytes();
+    if (pin_budget != 0 && ids != nullptr && k > 0 && !complement_ready_ && !staged() && role_ptr_.empty() &&
+        direct_.empty() && !unmapped_ && base_ != nullptr && layer >= 0 && layer < n_layers_) {
+        std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
+        if (adaptive_file_pin_layer_ != layer || adaptive_file_pin_ranges_.empty()) {
+            bool can_replace = true;
+            if (adaptive_file_pin_event_live_ && adaptive_file_pin_event_ != nullptr) {
+                const cudaError_t q = cudaEventQuery((cudaEvent_t) adaptive_file_pin_event_);
+                if (q != cudaSuccess) can_replace = false;
+                else adaptive_file_pin_event_live_ = false;
+            }
+            if (can_replace) {
+                if (adaptive_file_pin_event_ != nullptr) {
+                    (void) cudaEventDestroy((cudaEvent_t) adaptive_file_pin_event_);
+                    adaptive_file_pin_event_ = nullptr;
+                }
+                std::vector<std::pair<uintptr_t, size_t>> remaining;
+                for (const auto& range : adaptive_file_pin_ranges_) {
+                    cudaError_t unreg = cudaHostUnregister((void*) range.first);
+                    if (unreg != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) cudaDeviceSynchronize();
+                        unreg = cudaHostUnregister((void*) range.first);
+                    }
+                    if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
+                    else remaining.push_back(range);
+                }
+                adaptive_file_pin_ranges_.swap(remaining);
+                if (adaptive_file_pin_ranges_.empty()) {
+                    adaptive_file_pin_layer_ = -1;
+                    const uintptr_t page = adaptive_file_pin_page_size();
+                    const uintptr_t map_lo = (uintptr_t) base_;
+                    const uintptr_t map_hi = map_lo + (uintptr_t) mapped_bytes_;
+                    const uintptr_t map_hi_page = (map_hi + page - 1) & ~(page - 1);
+                    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+                    const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
+                    if (blob_bytes != 0) {
+                        for (int64_t i = 0; i < k; ++i) {
+                            const int32_t e = ids[i];
+                            if (e < 0 || e >= n_expert_) continue;
+                            const uint8_t* b = mapped_blob(layer, e);
+                            uintptr_t lo = 0, hi = 0;
+                            if (adaptive_file_pin_bounds(b, blob_bytes, page, map_lo, map_hi_page, lo, hi))
+                                ranges.emplace_back(lo, hi);
+                        }
+                    }
+                    std::sort(ranges.begin(), ranges.end());
+                    std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+                    for (const auto& r : ranges) {
+                        if (merged.empty() || r.first > merged.back().second) merged.push_back(r);
+                        else merged.back().second = std::max(merged.back().second, r.second);
+                    }
+                    uint64_t total = 0;
+                    bool fits = !merged.empty();
+                    for (const auto& r : merged) {
+                        const uint64_t n = (uint64_t) (r.second - r.first);
+                        if (n > pin_budget - std::min<uint64_t>(total, pin_budget)) { fits = false; break; }
+                        total += n;
+                    }
+                    if (fits) {
+                        std::vector<std::pair<uintptr_t, size_t>> registered;
+                        for (const auto& r : merged) {
+                            const size_t n = (size_t) (r.second - r.first);
+                            const cudaError_t e = cudaHostRegister((void*) r.first, n, cudaHostRegisterPortable);
+                            if (e != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                std::vector<std::pair<uintptr_t, size_t>> rollback_failed;
+                                for (const auto& done : registered) {
+                                    cudaError_t unreg = cudaHostUnregister((void*) done.first);
+                                    if (unreg != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        (void) cudaDeviceSynchronize();
+                                        unreg = cudaHostUnregister((void*) done.first);
+                                    }
+                                    if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
+                                    else rollback_failed.push_back(done);
+                                }
+                                registered.swap(rollback_failed);
+                                if (!registered.empty()) {
+                                    adaptive_file_pin_ranges_.swap(registered);
+                                    adaptive_file_pin_layer_ = -1;  // tracked for cleanup, never admitted after a partial setup
+                                }
+                                break;
+                            }
+                            registered.emplace_back(r.first, n);
+                        }
+                        if (registered.size() == merged.size()) {
+                            adaptive_file_pin_ranges_.swap(registered);
+                            adaptive_file_pin_layer_ = layer;
+                            strata::core::pr9539_diag::note_adaptive_file_pin(total);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
 }
 
 void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
@@ -5317,8 +5523,25 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 }
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
-    if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr || layer < 0 || expert < 0 ||
-        layer >= n_layers_ || expert >= n_expert_) return false;
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+#if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
+    if (adaptive_file_pin_budget_bytes() != 0 && !complement_ready_ && !staged() && role_ptr_.empty() &&
+        direct_.empty() && !unmapped_) {
+        std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
+        if (adaptive_file_pin_layer_ == layer) {
+            const uint8_t* b = mapped_blob(layer, expert);
+            uintptr_t lo = 0, hi = 0;
+            const uintptr_t page = adaptive_file_pin_page_size();
+            const uintptr_t map_lo = (uintptr_t) base_;
+            const uintptr_t map_hi = map_lo + (uintptr_t) mapped_bytes_;
+            const uintptr_t map_hi_page = (map_hi + page - 1) & ~(page - 1);
+            if (adaptive_file_pin_bounds(b, layer_blob_bytes_[(size_t) layer], page, map_lo, map_hi_page, lo, hi))
+                for (const auto& range : adaptive_file_pin_ranges_)
+                    if (lo >= range.first && hi <= range.first + range.second) return true;
+        }
+    }
+#endif
+    if (!complement_ready_ || !complement_pinned_ || complement_host_ == nullptr) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
@@ -5348,9 +5571,10 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 // ================================ THE ADAPTER ================================
 
 bool ExpertDispatch::fetch_can(int64_t layer) const {
-    return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
+    return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr &&
+           (plan->pcie_mode == 2 || plan->pcie_mode == 0) &&
            plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
-           src != nullptr && src->pcie_layer(layer);
+           src != nullptr && (plan->pcie_mode == 0 || src->pcie_layer(layer));
 }
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
@@ -5547,6 +5771,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.cold_mode = cold_env >= 0 ? cold_env : (d.src != nullptr && d.src->linux_file_defaults() ? 4 : 0);
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
+    if (d.fetch_can(d.layers) && d.plan->pcie_mode == 0)
+        d.src->begin_pcie_layer(d.layers, ids, n_tok * k);
     pt("begun");
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
@@ -5746,9 +5972,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t slot = d.res_mut[lb + (size_t) v];
                 P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                    : (size_t) slot * (size_t) d.cache_blob));
+                if (P.pcie_mode == 0) P.ptr2[q] = P.dst2[q];
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
                 d.res_mut[lb + (size_t) e] = slot;
                 ++d.fetch_admitted;
+                strata::core::pr9539_diag::note_adaptive_fetch_admission();
                 d.res_dirty = true;
                 d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
                 d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
@@ -5771,7 +5999,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             pt("publish", fetches);
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
-            if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+            if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb, d.src);   // the copy engine, beside the CPU's work
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {

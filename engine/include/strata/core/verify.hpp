@@ -896,7 +896,7 @@ private:
 #else
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
 #endif
-    static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
+    static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes, ExpertSource* source);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
     void raise_flag_b_ordered(uint32_t want);
