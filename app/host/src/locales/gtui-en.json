@@ -144,7 +144,7 @@
  "q485": "{0} · +{1} GB download · read from the disk here",
  "q486": "Standard word table",
  "q487": "Full-precision word table",
- "q488": "Slightly closer to the original model on the larger builds (about 5% on Q4_K_S), no change on the smallest.",
+ "q488": "Slightly closer to the original model on the larger builds (a few percent on Q4_K_S), no change on the smallest.",
  "q489": "On this PC it is read from the disk: replies start a little slower.",
  "q490": "On this Mac it is read from the disk: replies start a little slower."
 }

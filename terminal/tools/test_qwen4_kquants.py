@@ -169,7 +169,7 @@ class PleChoice(unittest.TestCase):
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, 256.0))
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "default", 16.0, 32.0))
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, None))
-        self.assertEqual(F.PLE_BF16_LINE, "Slightly closer to the original model on the larger builds (about 5% on Q4_K_S), no change on the smallest.")      # golden KL 0.02146 -> 0.02033 (Q4_K_S), 0.0982 / 0.0991 (Q3_K_XXS)
+        self.assertEqual(F.PLE_BF16_LINE, "Slightly closer to the original model on the larger builds (a few percent on Q4_K_S), no change on the smallest.")      # golden KL 0.02146 -> 0.02033 (Q4_K_S), 0.0982 / 0.0991 (Q3_K_XXS)
         adv = setup.qwen4_gguf_advise(16.0, 32.0, build=b, ple="bf16")
         self.assertEqual(adv["ple_choice"], "bf16")
         self.assertIn(line, adv["warnings"])

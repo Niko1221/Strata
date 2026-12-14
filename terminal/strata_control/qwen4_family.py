@@ -1414,9 +1414,9 @@ PLE_CHOICE_KEY = "qwen4_ple"
 PLE_CHOICES = ("default", "bf16")
 PLE_CHOICE_KIND = {"bf16": "BF16"}
 PLE_CHOICE_LABELS = {"default": "Standard word table", "bf16": "Full-precision word table"}
-#: THE one line of what the full-precision table buys (coordinator-approved text, 2026-12-14).  Measured (golden KL against BF16, lane QUANTS): GSQ-RCO-Q4_K_S 0.02146 with the Q8_0 table, 0.02033 with BF16
-#: (about 5% closer); GSQ-RCO-Q3_K_XXS 0.0982 / 0.0991 (no change).  One string: change it here when new builds are measured.
-PLE_BF16_LINE = "Slightly closer to the original model on the larger builds (about 5% on Q4_K_S), no change on the smallest."
+#: THE one line of what the full-precision table buys (coordinator-approved text, 2026-12-14).  Measured (golden KL against BF16, lane QUANTS): GSQ-RCO-Q4_K_S 0.02146 with the Q8_0 table, 0.02033 with BF16 on CUDA (-5.3%; -1.6% on HIP)
+#: GSQ-RCO-Q3_K_XXS 0.0982 / 0.0991 (no change).  One string: change it here when new builds are measured.
+PLE_BF16_LINE = "Slightly closer to the original model on the larger builds (a few percent on Q4_K_S), no change on the smallest."
 PLE_CHOICE_HINT = PLE_BF16_LINE
 #: one plain line when this PC cannot keep the BF16 table in memory (the fit rule's "drive" with that table): it still runs, the table is read from the disk.  Recommend and warn, never hide or force.
 #: Measured (lane QUANTS): read from the SSD, decoding is unchanged and reading a 1K-4K prompt is 21-23% slower; kept in RAM the table adds about 18 GB of RSS.  "{where}" is "PC" or "Mac".
