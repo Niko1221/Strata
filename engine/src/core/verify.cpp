@@ -3577,14 +3577,65 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
 #endif
         bool sg_ready = false;
+        bool rsh_coop_done = false;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        if (ar_on() && dec_batch && !sh_fork && !rs_on_ && NE == 256 && K == 8 && N == 2048 && g.n_ff == 512 &&
+            q8_ffn && hits_.d_res != nullptr && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
+            w_router->data != nullptr && strata::kernels::cpu::expert_layout().native &&
+            (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+            !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
+#ifdef STRATA_WITH_LOOP
+            !has_gate_l && (!loop_on || !loop_adapter().has_sh_lora(pass, l)) &&
+#endif
+            n >= strata::core::r9700_q4_dense_wmma_min_t() && n <= 32 &&
+            strata::core::r9700_q4_router_wmma() && strata::core::r9700_q4_sh_wmma()) {
+            const WeightRef *wgi = v.get("ffn_gate_inp_shexp.weight"), *wsg = v.get("ffn_gate_shexp.weight"),
+                            *wsu = v.get("ffn_up_shexp.weight"), *wsd = v.get("ffn_down_shexp.weight");
+            if (wgi && wsg && wsu && wsd && wgi->kind == WeightKind::Bf16InF32 && wgi->data != nullptr &&
+                wsg->native_data && wsu->native_data && wsd->native_data &&
+                wsg->native_type == 8 && wsu->native_type == 8 && wsd->native_type == 8) {
+                RouterSharedCoopArgsR97 ca{};
+                ca.x = xm;
+                ca.x_q8_1 = nat_xq_ + (size_t) tb * (N / 32) * 36;
+                ca.w_router = (const uint16_t*) w_router->data;
+                ca.w_sgi = (const uint16_t*) wgi->data;
+                ca.w_sh_gate = wsg->native_data;
+                ca.w_sh_up = wsu->native_data;
+                ca.w_sh_down = wsd->native_data;
+                ca.logits = logits_ + tb * NE;
+                ca.ids = ids_ + tb * K;
+                ca.weights = w_ + tb * K;
+                ca.res_layer = hits_.d_res + l * g.n_expert;
+                ca.cache_base = hits_.cache_base;
+                ca.slot_off = slot_off_d_;
+                ca.blob = (long long) hits_.blob;
+                ca.plan = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                ca.capx = (long long) max_t_ * K;
+                ca.plan_err = m_plan_err_;
+                ca.sh_g = sh_g_ + tb;
+                ca.sh_gate = sh_gate_ + (size_t) tb * g.n_ff;
+                ca.sh_up = sh_up_ + (size_t) tb * g.n_ff;
+                ca.sh_hq = xq_;
+                ca.sh_out = shared_ + tb * N;
+                rsh_coop_done = router_shared_coop_r97(ca, n, cs);
+                if (rsh_coop_done) {
+                    plan_fused = true;
+                    sg_gated_[grp] = false;
+                }
+            }
+        }
+#endif
         // the batched native router: Flash-Next's 512 x 10 for 2+ rows; on the q4_lite shape (qwen4-opt) the 256 x 8 for 1+ rows
         const bool route_native_multi = dec_batch && w_router != nullptr &&
                                         w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr &&
                                         native_router_enabled() &&
                                         ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
 #endif
+        if (rsh_coop_done) {
+            // Router + ScalarGate + VRAM-sorted RoutePlan + SharedGU + SwiGLU+Q8 + SharedDown already done in 1 coop launch!
+        } else
 #ifdef STRATA_WITH_LOOP
         if (has_gate_l && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr) {
             try {
@@ -3727,7 +3778,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         stamp(l, 17, grp);
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
-        {
+        if (!rsh_coop_done) {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
             if (!wgi || !wsg || !wsu || !wsd) return false;
@@ -4502,6 +4553,9 @@ bool Verifier::capture(int T, std::string& err) {
     // #5636: an error an earlier unchecked call left in the thread's slot is said and cleared here; otherwise the first launch check of the capture
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
+#endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    strata::kernels::shared_expert_coop_init_r97();
 #endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
