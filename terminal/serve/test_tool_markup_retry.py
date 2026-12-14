@@ -306,5 +306,48 @@ class ServerRetry(unittest.TestCase):
         self.assertEqual(r.get("strata_unread_tool_markup"), want)
 
 
+class JsonAndInklingHoldAndMinFloor(unittest.TestCase):
+    """P0: JSON markup_names, JsonOutputParser/InklingOutputParser ToolMarkupHold, and strata_min_completion_tokens."""
+
+    def test_json_markup_names_extracted(self):
+        raw = 'Checking.\n<tool_call>\n{"name": "psh", "arguments": {"command": "ls"}}\n</tool_call>'
+        self.assertEqual(markup_names(raw), ["psh"])
+        self.assertEqual(closest_declared("psh", DECLARED), "pwsh")
+
+    def test_json_output_parser_hold_retries_undeclared_json_call(self):
+        from serve.frontend import JsonOutputParser
+        tok = ByteTokenizer()
+        bad = 'Let me check.\n<tool_call>\n{"name": "psh", "arguments": {"command": "ls"}}\n</tool_call>'
+        good = '<tool_call>\n{"name": "pwsh", "arguments": {"command": "ls"}}\n</tool_call>'
+        eng = Scripted(tok, ["</think>\n\n" + bad, good])
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.parser_cls = JsonOutputParser
+        evs = []
+        done = None
+        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
+            if kind == "event":
+                evs.append(payload)
+            elif kind == "done":
+                done = payload
+        calls = [e.call.name for e in evs if e.kind == "tool_call"]
+        self.assertEqual(calls, ["pwsh"])
+        self.assertIsNotNone(done.get("tool_markup_retry"))
+        self.assertEqual(done["tool_markup_retry"]["reason"], "rejected")
+
+    def test_strata_min_completion_tokens_triggers_overflow_for_compaction(self):
+        from serve.server import ContextOverflow
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=16384)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.fit_max_tokens = True
+        big_msg = [{"role": "user", "content": "x" * 14500}]
+        # Without strata_min_completion_tokens, fit_floor(16384) is 1024 so ~1600 remaining room fits:
+        _, _, max_new = svc.prepare(big_msg, None, {}, 4096, req={})
+        self.assertGreater(max_new, 1024)
+        # With strata_min_completion_tokens=2048, ~1600 remaining room < 2048 raises ContextOverflow so Harness compacts:
+        with self.assertRaises(ContextOverflow):
+            svc.prepare(big_msg, None, {}, 4096, req={"strata_min_completion_tokens": 2048})
+
+
 if __name__ == "__main__":
     unittest.main()

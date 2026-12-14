@@ -71,10 +71,16 @@ endif()
 
 set(STB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../engine/third_party/stb" CACHE PATH "stb_image.h (third_party/stb)")
 
-add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp vit_ref.cpp own_reader.cpp
+add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp image_resize.cpp vit_ref.cpp own_reader.cpp
             vit_cpu.cpp cpu_ops.cpp cpu_kernels_scalar.cpp cpu_kernels_sse41.cpp cpu_kernels_avx.cpp cpu_kernels_avx2.cpp cpu_kernels_avx512.cpp cpu_kernels_neon.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(strata_vit_own PUBLIC Threads::Threads)
+# the resize weights are double expressions whose last bit can decide a fixed-point rounding: no float contraction in this file
+if(MSVC)
+  set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+else()
+  set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 if(NOT MSVC)
   # the reference's loops are written for the compiler's vectoriser: -O3, and this machine's instruction set when asked (the unit-test and
   # reference builds on the Linux boxes); the helper's portable build keeps the AVX2 baseline its other code has
@@ -164,7 +170,7 @@ if(_vit_metal)
 endif()
 
 # the own-tower-only reader, the unit tests, and with a picture list the comparison with mtmd's preparation (oracle_prep.cpp is built by tools/vision
-# with STRATA_VISION_ORACLES=ON, the only build that still compiles llama.cpp's mtmd) and the embedding comparison
+# with STRATA_VISION_ORACLES=ON and an external llama.cpp checkout, the only build that still compiles llama.cpp's mtmd) and the embedding comparison
 add_executable(strata-vision-own own_main.cpp)
 target_link_libraries(strata-vision-own PRIVATE strata_vit_own)
 add_executable(strata-vision-own-test test_gguf_geometry.cpp)
@@ -174,6 +180,13 @@ target_link_libraries(strata-vision-own-cpu-test PRIVATE strata_vit_own)
 add_executable(strata-vision-own-prep-check test_image_prep.cpp)
 target_link_libraries(strata-vision-own-prep-check PRIVATE strata_vit_own)
 add_executable(strata-vision-own-compare compare_sve.cpp)
+# the clean resize (smart_resize, Pillow-exact bicubic, padded resize) against the frozen vectors (tests/data/clean_p2/image-vectors); no library needed
+add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp)
+if(NOT MSVC)
+  target_compile_options(strata-vision-own-resize-vectors PRIVATE -ffp-contract=off)
+else()
+  target_compile_options(strata-vision-own-resize-vectors PRIVATE /fp:precise)
+endif()
 if(NOT STRATA_VIT_OWN_STANDALONE)
-  set_target_properties(strata-vision-own strata-vision-own-test strata-vision-own-cpu-test strata-vision-own-prep-check strata-vision-own-compare PROPERTIES EXCLUDE_FROM_ALL ON)
+  set_target_properties(strata-vision-own strata-vision-own-test strata-vision-own-cpu-test strata-vision-own-prep-check strata-vision-own-compare strata-vision-own-resize-vectors PROPERTIES EXCLUDE_FROM_ALL ON)
 endif()

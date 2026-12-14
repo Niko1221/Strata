@@ -53,6 +53,11 @@ const ADMIN_REFUSED_LINE = 'Administrator rights were refused at the Windows pro
 const BLOCKED_LINE = 'Blocked: {0} is in your blocked folders (Settings → Tools).';
 const WORDS = {
   'mcp__strata-admin__run_as_administrator': a => ['Runs a command as administrator. Windows asks you first.', a.command],
+  'mcp__strata-memory__memory_remember': a => ['Saves a durable note to memory.', a.title ?? a.content],
+  'mcp__strata-memory__memory_recall': a => ['Searches saved memory.', a.query ?? a.kind ?? ''],
+  'mcp__strata-memory__memory_list': () => ['Lists saved memories.', ''],
+  'mcp__strata-memory__memory_forget': a => ['Removes a saved memory.', a.id ?? a.query ?? ''],
+  'mcp__strata-memory__workspace_search': a => ['Searches the codebase (hybrid BM25 + semantic + symbols).', a.query],
   read: a => ['Reads a file.', a.file_path ?? a.path],
   glob: a => ['Looks for files by name.', a.pattern],
   grep: a => ['Searches inside files.', a.pattern ?? a.query],
@@ -102,12 +107,19 @@ const VERBS = {
 const GENERIC_VERBS = ['Using a tool', 'Used a tool', 'The tool failed'];
 /** The browser tool server's tools (Settings -> Tools): the card says what happened to the page, not the tool's internal name. */
 const BROWSER_VERBS = {
+  browser_search: ['Searching in the browser', 'Searched in the browser', "Couldn't search in the browser"],
+  browser_open: ['Opening a page in the browser', 'Opened a page in the browser', "Couldn't open the page"],
   browser_navigate: ['Opening a page in the browser', 'Opened a page in the browser', "Couldn't open the page"],
   browser_click: ['Clicking on the page', 'Clicked on the page', "Couldn't click on the page"],
   browser_hover: ['Pointing at the page', 'Pointed at the page', "Couldn't point at the page"],
   browser_type: ['Typing on the page', 'Typed on the page', "Couldn't type on the page"],
   browser_fill_form: ['Typing on the page', 'Typed on the page', "Couldn't type on the page"],
+  browser_press: ['Pressing a key on the page', 'Pressed a key on the page', "Couldn't press the key"],
   browser_press_key: ['Typing on the page', 'Typed on the page', "Couldn't type on the page"],
+  browser_scroll: ['Scrolling the page', 'Scrolled the page', "Couldn't scroll the page"],
+  browser_set_viewport: ['Resizing browser viewport', 'Resized browser viewport', "Couldn't resize viewport"],
+  browser_inspect_design: ['Inspecting page design', 'Inspected page design', "Couldn't inspect page design"],
+  browser_update_html: ['Updating live HTML preview', 'Updated live HTML preview', "Couldn't update HTML preview"],
   browser_snapshot: ['Looking at the page', 'Looked at the page', "Couldn't look at the page"],
   browser_take_screenshot: ['Looking at the page', 'Looked at the page', "Couldn't look at the page"],
   browser_evaluate: ['Running a small program on the page', 'Ran a small program on the page', "Couldn't run the program on the page"],
@@ -118,13 +130,25 @@ const BROWSER_VERBS = {
   browser_close: ['Closing the browser page', 'Closed the browser page', "Couldn't close the browser page"],
 };
 const BROWSER_GENERIC = ['Using the browser', 'Used the browser', 'The browser step failed'];
-const BROWSER_PREFIX = 'mcp__browser__', INSTRUCTIONS_PREFIX = 'mcp__strata-instructions__', COMMANDS_PREFIX = 'mcp__strata-commands__';
+const MEMORY_VERBS = {
+  memory_remember: ['Saving to memory', 'Saved to memory', "Couldn't save to memory"],
+  memory_recall: ['Recalling memory', 'Recalled memory', "Couldn't recall memory"],
+  memory_list: ['Checking saved memory', 'Checked saved memory', "Couldn't check saved memory"],
+  memory_forget: ['Removing from memory', 'Removed from memory', "Couldn't remove from memory"],
+  workspace_search: ['Searching the codebase', 'Searched the codebase', "Couldn't search the codebase"],
+};
+const BROWSER_PREFIX = 'mcp__browser__', VISUAL_BROWSER_PREFIX = 'mcp__strata-visual-browser__', MEMORY_PREFIX = 'mcp__strata-memory__', INSTRUCTIONS_PREFIX = 'mcp__strata-instructions__', COMMANDS_PREFIX = 'mcp__strata-commands__';
 /** The person's own tool's name as they wrote it (spaces for underscores). */
 const ownToolName = name => name.replace(/^mcp__strata-(?:instructions|commands)__/, '').replace(/_/g, ' ');
 /** The three sentences (running, worked, failed) for a tool, and whether this is one the app knows by name. */
 function verbsFor(name) {
   if (VERBS[name]) return { verbs: VERBS[name], known: true };
   if (name.startsWith(BROWSER_PREFIX)) return { verbs: BROWSER_VERBS[name.slice(BROWSER_PREFIX.length)] ?? BROWSER_GENERIC, known: true };
+  if (name.startsWith(VISUAL_BROWSER_PREFIX)) {
+    const short = name.slice(VISUAL_BROWSER_PREFIX.length);
+    return { verbs: BROWSER_VERBS[short] ?? BROWSER_VERBS[`browser_${short}`] ?? BROWSER_GENERIC, known: true };
+  }
+  if (name.startsWith(MEMORY_PREFIX)) return { verbs: MEMORY_VERBS[name.slice(MEMORY_PREFIX.length)] ?? GENERIC_VERBS, known: true };
   if (name.startsWith(INSTRUCTIONS_PREFIX)) return { verbs: ['Reading your instructions', 'Read your instructions', "Couldn't read your instructions"], known: true };
   if (name.startsWith(COMMANDS_PREFIX)) return { verbs: ['Running your tool', 'Ran your tool', 'Your tool failed'], known: true };
   return { verbs: GENERIC_VERBS, known: false };
@@ -146,6 +170,13 @@ export function presentTool({ callId, name, args, reason = null }) {
     : scope === 'write' ? 'Changes a file in the workspace.'
       : scope === 'read' ? 'Reads from the workspace.' : 'Uses a connected tool.');
   return { id: callId, name, args, preview: clip(preview, 600), effect: clip(effect, 400), scope, verb: toolVerb(name, 'running'), target: clip(verbsFor(name).known ? preview : name, 300), ask: askFor(name, args, typeof args.description === 'string' ? args.description : null) };
+}
+
+/** The tool and its arguments as one string, keys in a fixed order: two cards with the same signature are the same call (#7184). */
+export function callSignature(card) {
+  const sorted = value => Array.isArray(value) ? value.map(sorted)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, sorted(value[k])])) : value;
+  try { return `${card.name}\u0000${JSON.stringify(sorted(card.args ?? {}))}`; } catch { return `${card.name}\u0000?${card.id}`; }
 }
 
 /** A tool's failure in plain words, or null when there is nothing better than the original text. */
@@ -249,6 +280,25 @@ export class TurnProjector {
     else this.#status({ phase: 'waiting', code: 'model-working', text: 'Working out the next step…' });
   }
 
+  /**
+   * #7184: a call that worked marks the earlier FAILED cards of the same tool with the same arguments (this turn) `superseded`, and the page stops
+   * drawing them: it said "failed" about a step that later went through (a page that did not open and then opened). Only an identical call counts;
+   * the same goal reached by another tool or other arguments cannot be told from a new step without guessing, so that row stays.
+   */
+  #supersede(callId) {
+    const done = this.tools.get(callId);
+    if (!done || done.card.state !== 'done') return [];
+    const key = callSignature(done.card);
+    const frames = [];
+    for (const [id, entry] of this.tools) {
+      if (id === callId || entry.card.state !== 'error' || entry.card.superseded || callSignature(entry.card) !== key) continue;
+      if ((entry.calledAt ?? 0) > (done.calledAt ?? 0)) continue;
+      const frame = this.#card(id, { superseded: true });
+      if (frame) frames.push(frame);
+    }
+    return frames;
+  }
+
   #card(callId, patch) {
     const entry = this.tools.get(callId);
     if (!entry) return null;
@@ -296,10 +346,12 @@ export class TurnProjector {
           this.firstTokenAt ??= Date.now();
           this.#produced(f.attemptId, c.text, out);
           // The count is for the model's current thinking (each model request starts again from zero), not the whole turn.
+          const newAttempt = this.reasoningAttempt !== undefined && this.reasoningAttempt !== null && this.reasoningAttempt !== f.attemptId;
           if (this.reasoningAttempt !== f.attemptId) { this.reasoning = new TokenCount(); this.reasoningAttempt = f.attemptId; }
           this.reasoning.add(c.text);
+          const piece = newAttempt && !/^\s*\n/.test(c.text) ? `\n\n${c.text}` : c.text;
           this.#status({ phase: 'thinking', code: 'thinking', text: `Thinking… ${fmtTokens(this.reasoning.tokens)} tokens`, key: 'Thinking… {0} tokens', values: [fmtTokens(this.reasoning.tokens)], tokens: this.reasoning.tokens, args: { tokens: this.reasoning.tokens } });
-          out.push({ type: 'reasoning', text: c.text });
+          out.push({ type: 'reasoning', text: piece });
         } else if (c.type === 'tool-call-delta' && c.id) {
           // The model is writing a tool call. For a big file this is the long silent part: nothing else arrives until it is finished.
           const call = this.composing.get(c.id) ?? new ToolDraft(c.id, c.name ?? '');
@@ -395,6 +447,8 @@ export class TurnProjector {
           durationMs: Math.max(0, (e.time ?? 0) - entry.calledAt),
         });
         if (frame) out.push(frame);
+        // #7184: the same call failed earlier in this turn and has now worked: the failed row is no longer true
+        if (!denied && !isError) out.push(...this.#supersede(callId));
         // #5968: the person chose No at the Windows administrator prompt: one plain line in the reply, in their language
         if (!denied && entry.card.name === ADMIN_TOOL_NAME && resultText(d.message).startsWith(ADMIN_REFUSED)) {
           out.push({ type: 'delta', own: true, text: `\n\n${ADMIN_REFUSED_LINE}`, key: ADMIN_REFUSED_LINE, values: [], noteReason: 'admin-refused' });

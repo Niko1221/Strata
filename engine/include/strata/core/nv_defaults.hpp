@@ -44,14 +44,40 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 /// The same for a main card with `main_vram_bytes` of memory: a card of compute capability 12.x with at most kAdaptFetchMaxVramBytes also gets
 /// STRATA_ADAPT_FETCH=2 (adapt_fetch_default_card).  main_vram_bytes = 0 (the two overloads above) leaves it out.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes);
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version);
 
 /// Sets `nv_default_env(major, minor)` in this process's environment where the user has not set the variable, prints one line to
 /// stderr when it set anything, and returns the names it set.  main_vram_bytes: the engine's main card's memory (see nv_default_env); 0 = not given.
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0);
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0, int cudart_version = 0);
+/// Whether the engine's main card takes the #8211 (0.1.76) sm_120 additions of the table (STRATA_GRAPH_PRIO, STRATA_LFUSE_PAIR=0, the three STRATA_BATCH_*
+/// switches, STRATA_DF_PLE): strata/core/nv8211.hpp decides per card (the measured desktop SKUs, STRATA_NV8211 / STRATA_SM120_5070 / STRATA_SM120_UNMEASURED).
+/// The engine sets it before apply_nv_defaults (0 no, 1 yes); -1 (not set, the table tests) reads as yes.
+inline int& nv8211_main_card_flag() { static int v = -1; return v; }
+
 /// Whether apply_nv_defaults put STRATA_ADAPT_FETCH in the environment (it was the default, not the user's setting); the engine's lines about the switch say so.
 /// (Inline, so a build that does not link nv_defaults.cpp - Metal, SYCL - still compiles the engine's lines: it reads false there.)
 inline bool& adapt_fetch_default_flag() { static bool v = false; return v; }
 inline bool adapt_fetch_is_default() { return adapt_fetch_default_flag(); }
+
+/// Whether apply_nv_defaults put STRATA_GDN_SPLIT in the environment (the sm_70 table), as opposed to the user's own setting.
+inline bool& gdn_split_default_flag() { static bool v = false; return v; }
+inline bool gdn_split_is_default() { return gdn_split_default_flag(); }
+
+/// #6747: STRATA_GDN_SPLIT=1 keeps kVerifyMaxT token rows per thread and has no batched commit, so a window past kVerifyMaxT tokens
+/// (the 12-token --lookup-max-t default of the 8-row build) cannot use it: the first such window ended the engine with
+/// "gdn_step_norm_multi: invalid arguments" on a V100 default build.  The rule, once the lookup window is known:
+///   - the switch is off, or the window fits (lookup_max_t <= verify_max_t): nothing to do;
+///   - the switch is the table's default: drop the switch (the wide window stays, as it was before the sm_70 table existed);
+///   - the user set the switch: keep it and clamp the lookup window to verify_max_t (a warning, never an exit).
+struct GdnSplitWindowFix {
+    bool drop_default_split;
+    int lookup_max_t;
+};
+inline GdnSplitWindowFix gdn_split_window_fix(bool split_on, bool split_from_default, int lookup_max_t, int verify_max_t) {
+    if (!split_on || lookup_max_t <= verify_max_t) return {false, lookup_max_t};
+    if (split_from_default) return {true, lookup_max_t};
+    return {false, verify_max_t};
+}
 
 }  // namespace strata::core
 

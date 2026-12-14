@@ -14,5 +14,6 @@
  "pic13": "No se pudieron descargar los archivos de imágenes. Inténtelo de nuevo.",
  "pic14": "Archivos de imágenes listos",
  "pic15": "Vuelva a cargar el modelo para leer imágenes.",
- "pic16": "La lectura de imágenes está lista."
+ "pic16": "La lectura de imágenes está lista.",
+ "pic17": "El modelo no arrancó con lectura de imágenes en este equipo, así que arrancó sin ella. Las imágenes siguen desactivadas hasta que lo cargues de nuevo con más memoria libre."
 }

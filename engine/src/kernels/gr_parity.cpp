@@ -19,9 +19,15 @@
 //      rounding from reduction order, and graph replay must preserve the precision chosen at capture.
 //   6. `gr_write`'s `2*sigmoid`, which centres the gate on 1 so a ZERO injection is a plain residual add.
 //      Asserted as a property, not as a value, because that is what the source comment claims.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+#include "strata/kernels/pdl.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -275,10 +281,13 @@ int scalar_activation_contract() {
     return bad;
 }
 
+bool g_gr_bench = false;
+
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
                            const uint16_t* d_inject, float eps) {
     using namespace strata::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc,
+                  LR = (int) strata::core::kCompiledGeometry.hc_lr, D = N * HC, T = kFusedGrMaxT;
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -481,6 +490,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             else unsetenv("STRATA_TSUM");
 #endif
         };
+        std::vector<float> inj_bf16_rows;   // qinj 0 (w_inject, BF16 rows): the reference for the q8_inject rows
+        double inj_worst = 0.0;
         for (int tt = 1; tt <= T && !q8_bad; ++tt) {
             for (int qinj = 0; qinj < 2 && !q8_bad; ++qinj) {
                 Snapshot snap_ts[2];
@@ -517,12 +528,479 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                     std::memcmp(qimg_ts[0].data(), qimg_ts[1].data(), qimg_ts[0].size()) != 0) {
                     ++q8_bad;
                 }
+                // q8_inject with w_inject == nullptr must still write the inject rows: the 0x5a poison is a finite
+                // float, so only a comparison with the BF16 rows' result shows rows that were skipped
+                if (qinj == 0) {
+                    inj_bf16_rows = snap_ts[0].inject;
+                } else {
+                    double se = 0.0, sr = 0.0;
+                    for (int i = 0; i < tt * HC; ++i) {
+                        const double d = (double) snap_ts[0].inject[i] - (double) inj_bf16_rows[i];
+                        se += d * d;
+                        sr += (double) inj_bf16_rows[i] * (double) inj_bf16_rows[i];
+                    }
+                    const double rel = sr > 0.0 ? std::sqrt(se / sr) : std::sqrt(se);
+                    inj_worst = std::isfinite(rel) ? std::max(inj_worst, rel) : rel;
+                    if (!(se <= 4e-4 * sr)) {   // relative RMS above 2e-2 (Q8_0 rounding of the inject rows stays far below)
+                        std::printf("  Q8_0 q8_inject: T=%d inject rows off the BF16 rows' result (rel rms %.3e)\n", tt, rel);
+                        ++q8_bad;
+                    }
+                }
             }
         }
+        std::printf("  fused GR Q8_0 q8_inject rows vs the BF16 rows' result: worst rel rms %.3e (limit 2e-2)\n", inj_worst);
         set_ts(prev_ts ? saved_ts.c_str() : nullptr);
-        cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_qi);
         std::printf("  fused GR Q8_0 multi (STRATA_HC_Q8 + q8_inject + STRATA_TSUM), T 1..8: %s\n", q8_bad ? "FAIL" : "pass");
         bad += q8_bad;
+
+        // PDL + CUDA Graph replay + DSM cluster Q8_1 + 0-ULP bitwise parity vs STRATA_HC_Q8_FAST=0 (T=1..8) + --bench
+        {
+            int q8g_bad = 0;
+            const char* prev_fast = std::getenv("STRATA_HC_Q8_FAST");
+            const std::string saved_fast = prev_fast ? prev_fast : "";
+            auto set_fast = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_Q8_FAST", val ? val : "");
+#else
+                if (val) setenv("STRATA_HC_Q8_FAST", val, 1);
+                else unsetenv("STRATA_HC_Q8_FAST");
+#endif
+            };
+            // Verify STRATA_HC_Q8_FAST=1 and =2 match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
+            for (int tt = 1; tt <= T; ++tt) {
+                for (int qinj = 0; qinj < 2; ++qinj) {
+                    Snapshot s_ref;
+                    std::vector<uint8_t> q_ref((size_t) tt * (N / 32) * 36);
+                    for (int fm : {0, 1, 2}) {
+                        char fbuf[4];
+                        std::snprintf(fbuf, sizeof(fbuf), "%d", fm);
+                        set_fast(fbuf);
+                        std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                        for (int t = 0; t < tt; ++t) {
+                            qa[t].q8_down = d_qd;
+                            qa[t].q8_up = d_qu;
+                            qa[t].w_inject = qinj ? nullptr : d_inject;
+                            qa[t].q8_inject = qinj ? d_qi : nullptr;
+                            qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                            qa[t].q8_cnt = d_cnt;
+                        }
+                        check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "fR");
+                        check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "fq");
+                        const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                        check(cudaStreamSynchronize(stream), "fsync");
+                        Snapshot sc = snapshot();
+                        std::vector<uint8_t> qc((size_t) tt * (N / 32) * 36);
+                        check(cudaMemcpy(qc.data(), d_q, qc.size(), cudaMemcpyDeviceToHost), "fqrd");
+                        if (!wrote) { ++q8g_bad; break; }
+                        if (fm == 0) {
+                            s_ref = std::move(sc);
+                            q_ref = std::move(qc);
+                        } else {
+                            auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+                                float md = 0.0f;
+                                for (size_t i = 0; i < n; ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+                                return md;
+                            };
+                            const bool bit_ok =
+                                std::memcmp(sc.r_out.data(), s_ref.r_out.data(), (size_t) tt * D * 4) == 0 &&
+                                std::memcmp(sc.rs.data(), s_ref.rs.data(), (size_t) tt * HC * 4) == 0 &&
+                                std::memcmp(sc.inject.data(), s_ref.inject.data(), (size_t) tt * HC * 4) == 0 &&
+                                std::memcmp(sc.mixed.data(), s_ref.mixed.data(), (size_t) tt * N * 4) == 0 &&
+                                std::memcmp(qc.data(), q_ref.data(), qc.size()) == 0;
+                            if (!bit_ok) {
+                                std::printf("    *** FAST=%d vs FAST=0 T=%d qinj=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                            fm, tt, qinj,
+                                            max_diff(sc.r_out, s_ref.r_out, (size_t) tt * D),
+                                            max_diff(sc.rs, s_ref.rs, (size_t) tt * HC),
+                                            max_diff(sc.inject, s_ref.inject, (size_t) tt * HC),
+                                            max_diff(sc.mixed, s_ref.mixed, (size_t) tt * N),
+                                            std::memcmp(qc.data(), q_ref.data(), qc.size()) != 0);
+                                ++q8g_bad;
+                            }
+                        }
+                    }
+                }
+            }
+            set_fast(prev_fast ? saved_fast.c_str() : nullptr);
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+            const bool prev_pdl = strata::kernels::pdl_scope();
+            strata::kernels::pdl_scope() = true;
+#endif
+            for (int tt = 1; tt <= T && !q8g_bad; ++tt) {
+                std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                for (int t = 0; t < tt; ++t) {
+                    qa[t].q8_down = d_qd;
+                    qa[t].q8_up = d_qu;
+                    qa[t].w_inject = d_inject;
+                    qa[t].q8_inject = nullptr;
+                    qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                    qa[t].q8_cnt = d_cnt;
+                }
+                cudaGraph_t qg = nullptr;
+                cudaGraphExec_t qx = nullptr;
+                check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "q8g begin");
+                const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                check(cudaStreamEndCapture(stream, &qg), "q8g end");
+                check(cudaGraphInstantiate(&qx, qg, nullptr, nullptr, 0), "q8g inst");
+
+                Snapshot srep[2];
+                std::vector<uint8_t> qrep[2];
+                for (int rep = 0; rep < 2; ++rep) {
+                    check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "q8g R");
+                    check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "q8g poison");
+                    check(cudaGraphLaunch(qx, stream), "q8g replay");
+                    strata::kernels::native_quantize_q8_1(d_mixed, d_ref, N, tt, stream);
+                    check(cudaStreamSynchronize(stream), "q8g sync");
+                    srep[rep] = snapshot();
+                    qrep[rep].resize((size_t) tt * (N / 32) * 36);
+                    check(cudaMemcpy(qrep[rep].data(), d_q, qrep[rep].size(), cudaMemcpyDeviceToHost), "q8g qread");
+                    check(cudaMemcpy(hr.data(), d_ref, qrep[rep].size(), cudaMemcpyDeviceToHost), "q8g qref");
+                    if (!wrote || std::memcmp(qrep[rep].data(), hr.data(), qrep[rep].size()) != 0) ++q8g_bad;
+                }
+                if (std::memcmp(srep[0].r_out.data(), srep[1].r_out.data(), (size_t) tt * D * 4) != 0 ||
+                    std::memcmp(srep[0].rs.data(), srep[1].rs.data(), (size_t) tt * HC * 4) != 0 ||
+                    std::memcmp(srep[0].inject.data(), srep[1].inject.data(), (size_t) tt * HC * 4) != 0 ||
+                    std::memcmp(srep[0].mixed.data(), srep[1].mixed.data(), (size_t) tt * N * 4) != 0 ||
+                    std::memcmp(qrep[0].data(), qrep[1].data(), qrep[0].size()) != 0) {
+                    ++q8g_bad;
+                }
+                if (g_gr_bench && (tt == 1 || tt == 2 || tt == 4 || tt == 8)) {
+                    for (int i = 0; i < 40; ++i) check(cudaGraphLaunch(qx, stream), "q8b warm");
+                    check(cudaStreamSynchronize(stream), "q8b wsync");
+                    cudaEvent_t ea, eb;
+                    check(cudaEventCreate(&ea), "q8b ea");
+                    check(cudaEventCreate(&eb), "q8b eb");
+                    check(cudaEventRecord(ea, stream), "q8b ra");
+                    for (int i = 0; i < 200; ++i) check(cudaGraphLaunch(qx, stream), "q8b run");
+                    check(cudaEventRecord(eb, stream), "q8b rb");
+                    check(cudaEventSynchronize(eb), "q8b sb");
+                    float ms = 0.0f;
+                    check(cudaEventElapsedTime(&ms, ea, eb), "q8b el");
+                    check(cudaEventDestroy(ea), "q8b da");
+                    check(cudaEventDestroy(eb), "q8b db");
+                    const double us = (double) ms * 1000.0 / 200.0;
+                    std::printf("  [bench] fused_gr Q8_0+qfuse+PDL graph T=%d: %.2f us/call (80L = %.3f ms)\n",
+                                tt, us, us * 80.0 / 1000.0);
+                }
+                check(cudaGraphExecDestroy(qx), "q8g xdest");
+                check(cudaGraphDestroy(qg), "q8g gdest");
+            }
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+            strata::kernels::pdl_scope() = prev_pdl;
+#endif
+            std::printf("  fused GR Q8_0 multi PDL+graph replay+DSM q8_1, T 1..8: %s\n", q8g_bad ? "FAIL" : "pass");
+            bad += q8g_bad;
+        }
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+        // Default AoS path (STRATA_HC_SOA128=0, STRATA_HC_Q8_FAST=0): the T=1 serial read must be bit-identical to
+        // token 0 of every T=2..8 window. Each token of a window is computed independently, so any per-field diff
+        // here is contraction drift between gr_down_q8_fast_kernel<1, 1, true> and the <T, 4, true> instantiations
+        // in one process (CUDA 13.2/13.3 flipped only T=1 by an ulp in rs). Runs every T and both qinj to
+        // completion, so one width cannot hide the rest.
+        {
+            int t1_bad = 0;
+            const char* prev_soa_x = std::getenv("STRATA_HC_SOA128");
+            const std::string saved_soa_x = prev_soa_x ? prev_soa_x : "";
+            const char* prev_fast_x = std::getenv("STRATA_HC_Q8_FAST");
+            const std::string saved_fast_x = prev_fast_x ? prev_fast_x : "";
+            auto set_soa_x = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_SOA128", val ? val : "");
+#else
+                if (val) setenv("STRATA_HC_SOA128", val, 1);
+                else unsetenv("STRATA_HC_SOA128");
+#endif
+            };
+            auto set_fast_x = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_Q8_FAST", val ? val : "");
+#else
+                if (val) setenv("STRATA_HC_Q8_FAST", val, 1);
+                else unsetenv("STRATA_HC_Q8_FAST");
+#endif
+            };
+            set_soa_x("0");
+            set_fast_x("0");
+            const size_t q1_bytes = (size_t) (N / 32) * 36;   // one token's q8_1 image
+            auto max_diff_x = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+                float md = 0.0f;
+                for (size_t i = 0; i < n; ++i) md = (std::max)(md, std::fabs(a[i] - b[i]));
+                return md;
+            };
+            auto run_read_x = [&](int tt, int qinj) {
+                std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                for (int t = 0; t < tt; ++t) {
+                    qa[t].q8_down = d_qd;
+                    qa[t].q8_up = d_qu;
+                    qa[t].w_inject = qinj ? nullptr : d_inject;
+                    qa[t].q8_inject = qinj ? d_qi : nullptr;
+                    qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                    qa[t].q8_cnt = d_cnt;
+                }
+                check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "t1 R");
+                check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "t1 q poison");
+                const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                check(cudaStreamSynchronize(stream), "t1 sync");
+                Snapshot s = snapshot();
+                std::vector<uint8_t> q((size_t) tt * (N / 32) * 36);
+                check(cudaMemcpy(q.data(), d_q, q.size(), cudaMemcpyDeviceToHost), "t1 q read");
+                if (!wrote) {
+                    std::printf("    *** AoS default read did not write at T=%d qinj=%d ***\n", tt, qinj);
+                    ++t1_bad;
+                }
+                return std::make_pair(std::move(s), std::move(q));
+            };
+            for (int qinj = 0; qinj < 2; ++qinj) {
+                auto base = run_read_x(1, qinj);
+                for (int tt = 2; tt <= T; ++tt) {
+                    auto win = run_read_x(tt, qinj);
+                    const bool d_ro = std::memcmp(base.first.r_out.data(), win.first.r_out.data(), (size_t) D * 4) != 0;
+                    const bool d_rs = std::memcmp(base.first.rs.data(), win.first.rs.data(), (size_t) HC * 4) != 0;
+                    const bool d_inj = std::memcmp(base.first.inject.data(), win.first.inject.data(), (size_t) HC * 4) != 0;
+                    const bool d_mx = std::memcmp(base.first.mixed.data(), win.first.mixed.data(), (size_t) N * 4) != 0;
+                    const bool d_qimg = std::memcmp(base.second.data(), win.second.data(), q1_bytes) != 0;
+                    if (d_ro || d_rs || d_inj || d_mx || d_qimg) {
+                        std::printf("    *** AoS default T=1 vs T=%d qinj=%d token 0 DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                    tt, qinj,
+                                    max_diff_x(base.first.r_out, win.first.r_out, (size_t) D),
+                                    max_diff_x(base.first.rs, win.first.rs, (size_t) HC),
+                                    max_diff_x(base.first.inject, win.first.inject, (size_t) HC),
+                                    max_diff_x(base.first.mixed, win.first.mixed, (size_t) N),
+                                    d_qimg);
+                        ++t1_bad;
+                    }
+                }
+            }
+            set_soa_x(prev_soa_x ? saved_soa_x.c_str() : nullptr);
+            set_fast_x(prev_fast_x ? saved_fast_x.c_str() : nullptr);
+            std::printf("  fused GR AoS default T=1 vs T=2..8 token 0, both qinj: %s\n", t1_bad ? "FAIL" : "pass");
+            bad += t1_bad;
+        }
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+        // Opt-in STRATA_HC_SOA128=1 parity:
+        //   1. fused_gr_dequant_q8_0 bijection (0-ULP vs AoS for both q8_down and q8_up)
+        //   2. T=1..8 decode/verify 0-ULP parity (r_out, rs, inject, mixed, q8_mixed) vs AoS
+        //   3. T=16 with the opt-in requested must preserve the default wide dispatch and results.
+        if constexpr (N == 2048 && HC == 4 && LR == 256) {
+            int soa_bad = 0;
+            const char* prev_soa = std::getenv("STRATA_HC_SOA128");
+            const std::string saved_soa = prev_soa ? prev_soa : "";
+            auto set_soa = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_SOA128", val ? val : "");
+#else
+                if (val) setenv("STRATA_HC_SOA128", val, 1);
+                else unsetenv("STRATA_HC_SOA128");
+#endif
+            };
+            const size_t qd_bytes = (size_t) (LR * D / 32) * 34;
+            const size_t qu_bytes = (size_t) (D * LR / 32) * 34;
+            uint8_t *d_qd_soa = nullptr, *d_qu_soa = nullptr;
+            check(cudaMalloc(&d_qd_soa, qd_bytes), "soa qd");
+            check(cudaMalloc(&d_qu_soa, qu_bytes), "soa qu");
+            check(cudaMemcpyAsync(d_qd_soa, d_qd, qd_bytes, cudaMemcpyDeviceToDevice, stream), "soa qd copy");
+            check(cudaMemcpyAsync(d_qu_soa, d_qu, qu_bytes, cudaMemcpyDeviceToDevice, stream), "soa qu copy");
+
+            set_soa("1");
+            const bool use_soa = fused_gr_hc_soa128_enabled();
+            const char* wide_env = std::getenv("STRATA_HC_WIDE");
+            const bool wide = kFusedGrWideT > kFusedGrMaxT && (!wide_env || !*wide_env || std::atoi(wide_env) != 0)
+                              && dense_i8_tc_supported() && dense_i8_tc_type_ok(8);
+            if (wide && use_soa) {
+                std::printf("    *** STRATA_HC_SOA128 would replace wide AoS with slices ***\n");
+                ++soa_bad;
+            } else if (use_soa && (!fused_gr_hc_soa128_repack_inplace(d_qd_soa, D, LR, false, stream) ||
+                                   !fused_gr_hc_soa128_repack_inplace(d_qu_soa, LR, D, true, stream))) {
+                ++soa_bad;
+            } else {
+                if (use_soa) {
+                    // 1. Dequant bijection check (AoS vs SoA128 for both q8_down and q8_up)
+                    const int64_t nb_d = (int64_t) LR * D / 32;
+                    const int64_t nb_u = (int64_t) D * LR / 32;
+                    const size_t max_bf16 = (size_t) (std::max)(nb_d, nb_u) * 32 * sizeof(uint16_t);
+                    uint16_t *d_bf_aos = nullptr, *d_bf_soa = nullptr;
+                    check(cudaMalloc(&d_bf_aos, max_bf16), "soa bf aos");
+                    check(cudaMalloc(&d_bf_soa, max_bf16), "soa bf soa");
+                    std::vector<uint16_t> h_aos(max_bf16 / 2), h_soa(max_bf16 / 2);
+                    for (int which = 0; which < 2; ++which) {
+                        const int64_t nb = which == 0 ? nb_d : nb_u;
+                        const size_t bytes = (size_t) nb * 32 * sizeof(uint16_t);
+                        fused_gr_dequant_q8_0(which == 0 ? d_qd : d_qu, d_bf_aos, nb, stream);
+                        fused_gr_dequant_q8_0(which == 0 ? d_qd_soa : d_qu_soa, d_bf_soa, nb, stream);
+                        check(cudaStreamSynchronize(stream), "soa deq sync");
+                        check(cudaMemcpy(h_aos.data(), d_bf_aos, bytes, cudaMemcpyDeviceToHost), "soa deq aos");
+                        check(cudaMemcpy(h_soa.data(), d_bf_soa, bytes, cudaMemcpyDeviceToHost), "soa deq soa");
+                        if (std::memcmp(h_aos.data(), h_soa.data(), bytes) != 0) {
+                            std::printf("    *** STRATA_HC_SOA128 dequant %s DIFFER ***\n", which == 0 ? "down" : "up");
+                            ++soa_bad;
+                        }
+                    }
+                    cudaFree(d_bf_aos); cudaFree(d_bf_soa);
+
+                    // 2. T=1..8 0-ULP decode/verify parity vs AoS (both w_inject and q8_inject).
+                    //    Every T and qinj runs to completion (no early exit) and every field is reported, so one
+                    //    width cannot hide the others.
+                    for (int tt = 1; tt <= T; ++tt) {
+                        for (int qinj = 0; qinj < 2; ++qinj) {
+                            Snapshot s_aos, s_soa;
+                            std::vector<uint8_t> q_aos((size_t) tt * (N / 32) * 36);
+                            std::vector<uint8_t> q_soa(q_aos.size());
+                            for (int mode = 0; mode < 2; ++mode) {
+                                set_soa(mode == 0 ? "0" : "1");
+                                std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                                for (int t = 0; t < tt; ++t) {
+                                    qa[t].q8_down = mode == 0 ? d_qd : d_qd_soa;
+                                    qa[t].q8_up = mode == 0 ? d_qu : d_qu_soa;
+                                    qa[t].w_inject = qinj ? nullptr : d_inject;
+                                    qa[t].q8_inject = qinj ? d_qi : nullptr;
+                                    qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                                    qa[t].q8_cnt = d_cnt;
+                                }
+                                check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soa R");
+                                check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "soa q");
+                                const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                                check(cudaStreamSynchronize(stream), "soa sync");
+                                if (!wrote) { ++soa_bad; break; }
+                                if (mode == 0) {
+                                    s_aos = snapshot();
+                                    check(cudaMemcpy(q_aos.data(), d_q, q_aos.size(), cudaMemcpyDeviceToHost), "soa qaos");
+                                } else {
+                                    s_soa = snapshot();
+                                    check(cudaMemcpy(q_soa.data(), d_q, q_soa.size(), cudaMemcpyDeviceToHost), "soa qsoa");
+                                }
+                            }
+                            // compare only when both modes produced snapshots (!wrote breaks with empty vectors);
+                            // soa_bad stays counted so every T and qinj still reports its own diff
+                            if (!s_aos.rs.empty() && !s_soa.rs.empty() &&
+                                (std::memcmp(s_soa.r_out.data(), s_aos.r_out.data(), (size_t) tt * D * 4) != 0 ||
+                                 std::memcmp(s_soa.rs.data(), s_aos.rs.data(), (size_t) tt * HC * 4) != 0 ||
+                                 std::memcmp(s_soa.inject.data(), s_aos.inject.data(), (size_t) tt * HC * 4) != 0 ||
+                                 std::memcmp(s_soa.mixed.data(), s_aos.mixed.data(), (size_t) tt * N * 4) != 0 ||
+                                 std::memcmp(q_soa.data(), q_aos.data(), q_aos.size()) != 0)) {
+                                auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+                                    float md = 0.0f;
+                                    for (size_t i = 0; i < n; ++i) md = (std::max)(md, std::fabs(a[i] - b[i]));
+                                    return md;
+                                };
+                                std::printf("    *** STRATA_HC_SOA128 vs AoS T=%d qinj=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                            tt, qinj,
+                                            max_diff(s_soa.r_out, s_aos.r_out, (size_t) tt * D),
+                                            max_diff(s_soa.rs, s_aos.rs, (size_t) tt * HC),
+                                            max_diff(s_soa.inject, s_aos.inject, (size_t) tt * HC),
+                                            max_diff(s_soa.mixed, s_aos.mixed, (size_t) tt * N),
+                                            std::memcmp(q_soa.data(), q_aos.data(), q_aos.size()) != 0);
+                                ++soa_bad;
+                            }
+                        }
+                    }
+                }
+                // 3. Use the same contiguous window in both modes, including when HC_WIDE=0 forces slices.
+                if constexpr (kFusedGrWideT > kFusedGrMaxT) {
+                    if (wide || use_soa) {
+                        constexpr int TW = kFusedGrWideT < 16 ? kFusedGrWideT : 16;
+                        const size_t w_qbytes = (size_t) TW * (N / 32) * 36;
+                        std::vector<float> wr((size_t) TW * D), wbo((size_t) TW * N), winj((size_t) TW * HC);
+                        for (int t = 0; t < TW; ++t) {
+                            const int src_t = t % T;
+                            std::copy(r.begin() + (size_t) src_t * D, r.begin() + (size_t) (src_t + 1) * D, wr.begin() + (size_t) t * D);
+                            std::copy(bo.begin() + (size_t) src_t * N, bo.begin() + (size_t) (src_t + 1) * N, wbo.begin() + (size_t) t * N);
+                            std::copy(inj.begin() + (size_t) src_t * HC, inj.begin() + (size_t) (src_t + 1) * HC, winj.begin() + (size_t) t * HC);
+                        }
+                        float *wd_r = nullptr, *wd_ro = nullptr, *wd_bo = nullptr, *wd_in = nullptr;
+                        float *wd_lo = nullptr, *wd_rs = nullptr, *wd_io = nullptr, *wd_mx = nullptr, *wd_xn = nullptr;
+                        uint8_t* wd_q = nullptr;
+                        check(cudaMalloc(&wd_r, wr.size() * sizeof(float)), "soaw R");
+                        check(cudaMalloc(&wd_ro, wr.size() * sizeof(float)), "soaw Ro");
+                        check(cudaMalloc(&wd_bo, wbo.size() * sizeof(float)), "soaw bo");
+                        check(cudaMalloc(&wd_in, winj.size() * sizeof(float)), "soaw in");
+                        check(cudaMalloc(&wd_lo, (size_t) TW * LR * sizeof(float)), "soaw lo");
+                        check(cudaMalloc(&wd_rs, (size_t) TW * HC * sizeof(float)), "soaw rs");
+                        check(cudaMalloc(&wd_io, (size_t) TW * HC * sizeof(float)), "soaw io");
+                        check(cudaMalloc(&wd_mx, (size_t) TW * N * sizeof(float)), "soaw mx");
+                        check(cudaMalloc(&wd_xn, (size_t) TW * D * sizeof(float)), "soaw xn");
+                        check(cudaMalloc(&wd_q, w_qbytes), "soaw q");
+                        check(cudaMemcpyAsync(wd_bo, wbo.data(), wbo.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soaw bo cp");
+                        check(cudaMemcpyAsync(wd_in, winj.data(), winj.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soaw in cp");
+
+                        std::vector<FusedGrArgs> wa(TW);
+                        for (int t = 0; t < TW; ++t) {
+                            wa[t].R = wd_r + (size_t) t * D;
+                            wa[t].R_out = wd_ro + (size_t) t * D;
+                            wa[t].apply = true;
+                            wa[t].bo_prev = wd_bo + (size_t) t * N;
+                            wa[t].inj_prev = wd_in + (size_t) t * HC;
+                            wa[t].w_norm = d_norm;
+                            wa[t].w_down = d_down;
+                            wa[t].w_up = d_up;
+                            wa[t].w_inject = d_inject;
+                            wa[t].eps = eps;
+                            wa[t].lo = wd_lo + (size_t) t * LR;
+                            wa[t].rs = wd_rs + (size_t) t * HC;
+                            wa[t].inject_out = wd_io + (size_t) t * HC;
+                            wa[t].mixed = wd_mx + (size_t) t * N;
+                            wa[t].q8_mixed = wd_q + (size_t) t * (N / 32) * 36;
+                            wa[t].q8_cnt = d_cnt;
+                        }
+                        std::vector<float> ref_mx((size_t) TW * N), soa_mx((size_t) TW * N);
+                        std::vector<float> ref_rs((size_t) TW * HC), soa_rs((size_t) TW * HC);
+                        std::vector<uint8_t> ref_q(w_qbytes), soa_q(w_qbytes);
+
+                        // Wide writes all normalized activations. Slices use only a prefix of each scratch region.
+                        float* tail = wd_xn + (size_t) TW * D - 1;
+                        float ref_tail, soa_tail;
+                        check(cudaMemsetAsync(tail, 0xff, sizeof(float), stream), "soaw poison ref");
+                        set_soa("0");
+                        for (int t = 0; t < TW; ++t) { wa[t].q8_down = d_qd; wa[t].q8_up = d_qu; }
+                        check(cudaMemcpyAsync(wd_r, wr.data(), wr.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soaw R ref");
+                        check(cudaMemsetAsync(wd_q, 0x5a, w_qbytes, stream), "soaw q ref");
+                        const bool w_ref = fused_gr_read_multi(wa.data(), TW, wd_xn, stream);
+                        check(cudaMemcpyAsync(&ref_tail, tail, sizeof(float), cudaMemcpyDeviceToHost, stream), "soaw ref tail");
+                        check(cudaStreamSynchronize(stream), "soaw ref sync");
+                        check(cudaMemcpy(ref_mx.data(), wd_mx, ref_mx.size() * sizeof(float), cudaMemcpyDeviceToHost), "soaw rmx");
+                        check(cudaMemcpy(ref_rs.data(), wd_rs, ref_rs.size() * sizeof(float), cudaMemcpyDeviceToHost), "soaw rrs");
+                        check(cudaMemcpy(ref_q.data(), wd_q, w_qbytes, cudaMemcpyDeviceToHost), "soaw rq");
+
+                        check(cudaMemsetAsync(tail, 0xff, sizeof(float), stream), "soaw poison opt");
+                        set_soa("1");
+                        for (int t = 0; t < TW; ++t) { wa[t].q8_down = d_qd_soa; wa[t].q8_up = d_qu_soa; }
+                        check(cudaMemcpyAsync(wd_r, wr.data(), wr.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soaw R soa");
+                        check(cudaMemsetAsync(wd_q, 0xa5, w_qbytes, stream), "soaw q soa");
+                        check(cudaMemsetAsync(wd_mx, 0xff, (size_t) TW * N * sizeof(float), stream), "soaw poison mixed");
+                        check(cudaMemsetAsync(wd_rs, 0xff, (size_t) TW * HC * sizeof(float), stream), "soaw poison rs");
+                        const bool w_soa = fused_gr_read_multi(wa.data(), TW, wd_xn, stream);
+                        check(cudaMemcpyAsync(&soa_tail, tail, sizeof(float), cudaMemcpyDeviceToHost, stream), "soaw opt tail");
+                        check(cudaStreamSynchronize(stream), "soaw soa sync");
+                        check(cudaMemcpy(soa_mx.data(), wd_mx, soa_mx.size() * sizeof(float), cudaMemcpyDeviceToHost), "soaw smx");
+                        check(cudaMemcpy(soa_rs.data(), wd_rs, soa_rs.size() * sizeof(float), cudaMemcpyDeviceToHost), "soaw srs");
+                        check(cudaMemcpy(soa_q.data(), wd_q, w_qbytes, cudaMemcpyDeviceToHost), "soaw sq");
+
+                        bool finite_ok = !wide || (std::isfinite(ref_tail) && std::isfinite(soa_tail));
+                        for (float v : soa_mx) if (!std::isfinite(v)) { finite_ok = false; break; }
+                        for (float v : soa_rs) if (!std::isfinite(v)) { finite_ok = false; break; }
+                        if (!w_ref || !w_soa || !finite_ok ||
+                            std::memcmp(soa_mx.data(), ref_mx.data(), ref_mx.size() * sizeof(float)) != 0 ||
+                            std::memcmp(soa_rs.data(), ref_rs.data(), ref_rs.size() * sizeof(float)) != 0 ||
+                            std::memcmp(soa_q.data(), ref_q.data(), w_qbytes) != 0) {
+                            std::printf("    *** STRATA_HC_SOA128 T=%d DIFFER (wide=%d finite=%d) ***\n", TW, wide, finite_ok);
+                            ++soa_bad;
+                        }
+                        cudaFree(wd_r); cudaFree(wd_ro); cudaFree(wd_bo); cudaFree(wd_in);
+                        cudaFree(wd_lo); cudaFree(wd_rs); cudaFree(wd_io); cudaFree(wd_mx);
+                        cudaFree(wd_xn); cudaFree(wd_q);
+                    }
+                }
+            }
+            fused_gr_hc_soa128_unregister(d_qd_soa);
+            fused_gr_hc_soa128_unregister(d_qu_soa);
+            set_soa(prev_soa ? saved_soa.c_str() : nullptr);
+            cudaFree(d_qd_soa); cudaFree(d_qu_soa);
+            std::printf("  fused GR STRATA_HC_SOA128 (%s): %s\n", wide ? "wide AoS retained" : "repack",
+                        soa_bad ? "FAIL" : use_soa || wide ? "pass" : "skipped");
+            bad += soa_bad;
+        }
+#endif
+        cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_qi);
 #if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && !defined(STRATA_HIP_GFX906)
         // Counter-free q8_mixed path (q8_cnt == nullptr, used by MTP when STRATA_QFUSE_HC_LOCAL=1 on wave32 HIP where
         // STRATA_GR_FAST_BUILD == 0): must return true and write identical q8_1 bytes across T=1..8 and graph replays,
@@ -740,6 +1218,337 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     return bad;
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && (STRATA_VERIFY_MAX_T >= 16)
+int fused_wide_hc_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
+                         const uint16_t* d_inject, float eps) {
+    using namespace strata::kernels;
+    constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;
+    constexpr int HC = (int) strata::core::kCompiledGeometry.hc;
+    constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;
+    constexpr int D = HC * N;
+    constexpr int MAX_W = 64;
+    if constexpr (LR != 256 || HC != 4 || (N % 256) != 0) {
+        (void) d_norm; (void) d_down; (void) d_up; (void) d_inject; (void) eps;
+        return 0;
+    } else {
+        int dev = 0, cc_maj = 0;
+        check(cudaGetDevice(&dev), "wide get dev");
+        check(cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev), "wide cc");
+        cc_maj = strata::cc_major_of(cc_maj);
+        if (cc_maj < 8) {
+            std::printf("  fused GR wide-64 K11-A (STRATA_HC_WIDE_FUSED): skipped (cc %d < 8)\n", cc_maj);
+            return 0;
+        }
+        const char* wide_env = std::getenv("STRATA_HC_WIDE");
+        if (wide_env != nullptr && wide_env[0] == '0') {
+            std::printf("  fused GR wide-64 K11-A (STRATA_HC_WIDE_FUSED): skipped (STRATA_HC_WIDE=0)\n");
+            return 0;
+        }
+
+        const char* prev_fused = std::getenv("STRATA_HC_WIDE_FUSED");
+        const std::string saved_fused = prev_fused ? prev_fused : "";
+        auto set_fused = [](const char* val) {
+#if defined(_WIN32)
+            _putenv_s("STRATA_HC_WIDE_FUSED", val ? val : "");
+#else
+            if (val) setenv("STRATA_HC_WIDE_FUSED", val, 1);
+            else unsetenv("STRATA_HC_WIDE_FUSED");
+#endif
+        };
+
+        std::mt19937 rng(20261206);
+        std::normal_distribution<float> gauss(0.0f, 1.0f);
+        std::vector<float> h_r((size_t) MAX_W * D);
+        std::vector<float> h_bo((size_t) MAX_W * N);
+        std::vector<float> h_inj_prev((size_t) MAX_W * HC);
+        for (int t = 0; t < MAX_W; ++t) {
+            for (int c = 0; c < HC; ++c) {
+                const float scale = std::pow(4.0f, (float) c);
+                for (int d = 0; d < N; ++d) h_r[((size_t) t * HC + c) * N + d] = gauss(rng) * scale;
+                h_inj_prev[(size_t) t * HC + c] = gauss(rng) * 1.5f;
+            }
+            for (int d = 0; d < N; ++d) h_bo[(size_t) t * N + d] = gauss(rng) * 0.5f;
+        }
+
+        cudaStream_t stream = nullptr;
+        check(cudaStreamCreate(&stream), "wide stream");
+        uint8_t *d_qd = nullptr, *d_qu = nullptr, *d_qi = nullptr;
+        check(cudaMalloc(&d_qd, (size_t) (LR * D / 32) * 34), "wide qd");
+        check(cudaMalloc(&d_qu, (size_t) (D * LR / 32) * 34), "wide qu");
+        check(cudaMalloc(&d_qi, (size_t) (HC * D / 32) * 34), "wide qi");
+        fused_gr_quantize_q8_0(d_down, d_qd, (int64_t) LR * D / 32, stream);
+        fused_gr_quantize_q8_0(d_up, d_qu, (int64_t) D * LR / 32, stream);
+        fused_gr_quantize_q8_0(d_inject, d_qi, (int64_t) HC * D / 32, stream);
+
+        const size_t qrow = (size_t) (N / 32) * 36u;
+        const size_t qbytes = (size_t) MAX_W * qrow;
+        float *d_r = nullptr, *d_r_out = nullptr, *d_bo = nullptr, *d_inj_prev = nullptr;
+        float *d_lo = nullptr, *d_rs = nullptr, *d_inj_out = nullptr, *d_mixed = nullptr, *d_xn = nullptr;
+        uint8_t *d_q = nullptr, *d_qref = nullptr;
+        check(cudaMalloc(&d_r, h_r.size() * sizeof(float)), "wide R");
+        check(cudaMalloc(&d_r_out, h_r.size() * sizeof(float)), "wide R_out");
+        check(cudaMalloc(&d_bo, h_bo.size() * sizeof(float)), "wide bo");
+        check(cudaMalloc(&d_inj_prev, h_inj_prev.size() * sizeof(float)), "wide inj_prev");
+        check(cudaMalloc(&d_lo, (size_t) MAX_W * LR * sizeof(float)), "wide lo");
+        check(cudaMalloc(&d_rs, (size_t) MAX_W * HC * sizeof(float)), "wide rs");
+        check(cudaMalloc(&d_inj_out, (size_t) MAX_W * HC * sizeof(float)), "wide inj_out");
+        check(cudaMalloc(&d_mixed, (size_t) MAX_W * N * sizeof(float)), "wide mixed");
+        check(cudaMalloc(&d_xn, (size_t) MAX_W * D * sizeof(float)), "wide xn");
+        check(cudaMalloc(&d_q, qbytes), "wide q");
+        check(cudaMalloc(&d_qref, qbytes), "wide qref");
+        check(cudaMemcpyAsync(d_bo, h_bo.data(), h_bo.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "wide cbo");
+        check(cudaMemcpyAsync(d_inj_prev, h_inj_prev.data(), h_inj_prev.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "wide cinj");
+
+        struct WideSnap {
+            std::vector<float> r_out, rs, lo, inj, mixed;
+            std::vector<uint8_t> q8;
+        };
+        auto build_args = [&](int tt, bool apply, bool has_inj, bool qinj, bool want_q8) {
+            std::vector<FusedGrArgs> a((size_t) tt);
+            for (int t = 0; t < tt; ++t) {
+                a[t].R = d_r + (size_t) t * D;
+                a[t].R_out = d_r_out + (size_t) t * D;
+                a[t].apply = apply;
+                a[t].bo_prev = d_bo + (size_t) t * N;
+                a[t].inj_prev = d_inj_prev + (size_t) t * HC;
+                a[t].w_norm = d_norm;
+                a[t].w_down = d_down;
+                a[t].w_up = d_up;
+                a[t].w_inject = (has_inj && !qinj) ? d_inject : nullptr;
+                a[t].q8_down = d_qd;
+                a[t].q8_up = d_qu;
+                a[t].q8_inject = (has_inj && qinj) ? d_qi : nullptr;
+                a[t].eps = eps;
+                a[t].lo = d_lo + (size_t) t * LR;
+                a[t].rs = d_rs + (size_t) t * HC;
+                a[t].inject_out = has_inj ? (d_inj_out + (size_t) t * HC) : nullptr;
+                a[t].mixed = d_mixed + (size_t) t * N;
+                a[t].q8_mixed = want_q8 ? (d_q + (size_t) t * qrow) : nullptr;
+                a[t].q8_cnt = nullptr;
+            }
+            return a;
+        };
+        auto capture_snap = [&](int tt, bool has_inj, bool want_q8) {
+            WideSnap s;
+            s.r_out.resize((size_t) tt * D);
+            s.rs.resize((size_t) tt * HC);
+            s.lo.resize((size_t) tt * LR);
+            s.mixed.resize((size_t) tt * N);
+            check(cudaMemcpy(s.r_out.data(), d_r_out, s.r_out.size() * 4, cudaMemcpyDeviceToHost), "w rd r_out");
+            check(cudaMemcpy(s.rs.data(), d_rs, s.rs.size() * 4, cudaMemcpyDeviceToHost), "w rd rs");
+            check(cudaMemcpy(s.lo.data(), d_lo, s.lo.size() * 4, cudaMemcpyDeviceToHost), "w rd lo");
+            check(cudaMemcpy(s.mixed.data(), d_mixed, s.mixed.size() * 4, cudaMemcpyDeviceToHost), "w rd mixed");
+            if (has_inj) {
+                s.inj.resize((size_t) tt * HC);
+                check(cudaMemcpy(s.inj.data(), d_inj_out, s.inj.size() * 4, cudaMemcpyDeviceToHost), "w rd inj");
+            }
+            if (want_q8) {
+                s.q8.resize((size_t) tt * qrow);
+                check(cudaMemcpy(s.q8.data(), d_q, s.q8.size(), cudaMemcpyDeviceToHost), "w rd q8");
+            }
+            return s;
+        };
+        auto max_abs = [](const std::vector<float>& a, const std::vector<float>& b) {
+            float md = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+            return md;
+        };
+
+        const bool prev_pdl = strata::kernels::pdl_scope();
+        strata::kernels::pdl_scope() = true;
+        int wbad = 0;
+        double worst_mix_rel = 0.0, worst_inj_rel = 0.0;
+        int mix_exact_cnt = 0, mix_total_cnt = 0;
+
+        const int ts_list[] = {12, 16, 24, 32, 48, 64};
+        for (int tt : ts_list) {
+            for (int qinj = 0; qinj < 2; ++qinj) {
+                auto a = build_args(tt, true, true, qinj != 0, true);
+                set_fused("0");
+                check(cudaMemcpyAsync(d_r, h_r.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice, stream), "w R0");
+                check(cudaMemsetAsync(d_r_out, 0x5a, (size_t) tt * D * 4, stream), "w p0");
+                check(cudaMemsetAsync(d_q, 0x5a, (size_t) tt * qrow, stream), "w pq0");
+                const bool w0 = fused_gr_read_multi(a.data(), tt, d_xn, stream);
+                check(cudaStreamSynchronize(stream), "w s0");
+                if (!w0) { ++wbad; continue; }
+                const WideSnap s0 = capture_snap(tt, true, true);
+
+                const int modes_n = (tt <= 32) ? 2 : 1;
+                for (int mi = 0; mi < modes_n; ++mi) {
+                    const int fm = (mi == 0) ? 1 : 2;
+                    set_fused(fm == 1 ? "1" : "2");
+                    check(cudaMemcpyAsync(d_r, h_r.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice, stream), "w R1");
+                    check(cudaMemsetAsync(d_r_out, 0x5a, (size_t) tt * D * 4, stream), "w p1");
+                    check(cudaMemsetAsync(d_q, 0x5a, (size_t) tt * qrow, stream), "w pq1");
+                    const bool w1 = fused_gr_read_multi(a.data(), tt, d_xn, stream);
+                    strata::kernels::native_quantize_q8_1(d_mixed, d_qref, N, tt, stream);
+                    check(cudaStreamSynchronize(stream), "w s1");
+                    const WideSnap s1 = capture_snap(tt, true, true);
+                    std::vector<uint8_t> hqref((size_t) tt * qrow);
+                    check(cudaMemcpy(hqref.data(), d_qref, hqref.size(), cudaMemcpyDeviceToHost), "w qref");
+
+                    const bool r_exact = std::memcmp(s1.r_out.data(), s0.r_out.data(), s0.r_out.size() * 4) == 0;
+                    const bool rs_exact = std::memcmp(s1.rs.data(), s0.rs.data(), s0.rs.size() * 4) == 0;
+                    const bool lo_exact = std::memcmp(s1.lo.data(), s0.lo.data(), s0.lo.size() * 4) == 0;
+                    const bool q8_exact = w1 && std::memcmp(s1.q8.data(), hqref.data(), hqref.size()) == 0;
+                    const double mix_rel = rel_diff(s0.mixed, s1.mixed);
+                    const float mix_abs = max_abs(s0.mixed, s1.mixed);
+                    const double inj_rel = rel_diff(s0.inj, s1.inj);
+                    const float inj_abs = max_abs(s0.inj, s1.inj);
+                    worst_mix_rel = std::max(worst_mix_rel, mix_rel);
+                    worst_inj_rel = std::max(worst_inj_rel, inj_rel);
+                    ++mix_total_cnt;
+                    if (std::memcmp(s1.mixed.data(), s0.mixed.data(), s0.mixed.size() * 4) == 0) ++mix_exact_cnt;
+
+                    const bool ok = r_exact && rs_exact && lo_exact && q8_exact &&
+                                    mix_rel <= 1e-5 && mix_abs <= 1e-4f &&
+                                    inj_rel <= 1e-5 && inj_abs <= 1e-4f;
+                    if (!ok) {
+                        std::printf("    *** WIDE FUSED=%d T=%d qinj=%d FAIL: r=%d rs=%d lo=%d q8=%d mix(rel=%.3e abs=%.3e) inj(rel=%.3e abs=%.3e) ***\n",
+                                    fm, tt, qinj, (int) r_exact, (int) rs_exact, (int) lo_exact, (int) q8_exact,
+                                    mix_rel, mix_abs, inj_rel, inj_abs);
+                        ++wbad;
+                    }
+                }
+            }
+        }
+
+        // Edge cases: apply=false, has_inj=false, want_q8=false at T=16 and T=64
+        for (int tt : {16, 64}) {
+            for (int ec = 0; ec < 3; ++ec) {
+                const bool apply = (ec != 0);
+                const bool has_inj = (ec != 1);
+                const bool want_q8 = (ec != 2);
+                auto a = build_args(tt, apply, has_inj, false, want_q8);
+                set_fused("0");
+                check(cudaMemcpyAsync(d_r, h_r.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice, stream), "we R0");
+                check(cudaMemsetAsync(d_r_out, 0x3c, (size_t) tt * D * 4, stream), "we p0");
+                const bool w0 = fused_gr_read_multi(a.data(), tt, d_xn, stream);
+                check(cudaStreamSynchronize(stream), "we s0");
+                const WideSnap s0 = capture_snap(tt, has_inj, want_q8);
+
+                set_fused("1");
+                check(cudaMemcpyAsync(d_r, h_r.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice, stream), "we R1");
+                check(cudaMemsetAsync(d_r_out, 0x3c, (size_t) tt * D * 4, stream), "we p1");
+                const bool w1 = fused_gr_read_multi(a.data(), tt, d_xn, stream);
+                check(cudaStreamSynchronize(stream), "we s1");
+                const WideSnap s1 = capture_snap(tt, has_inj, want_q8);
+
+                const bool ok = (w0 == want_q8) && (w1 == want_q8) &&
+                                std::memcmp(s1.r_out.data(), s0.r_out.data(), s0.r_out.size() * 4) == 0 &&
+                                std::memcmp(s1.rs.data(), s0.rs.data(), s0.rs.size() * 4) == 0 &&
+                                std::memcmp(s1.lo.data(), s0.lo.data(), s0.lo.size() * 4) == 0 &&
+                                rel_diff(s0.mixed, s1.mixed) <= 1e-5 &&
+                                (!has_inj || rel_diff(s0.inj, s1.inj) <= 1e-5);
+                if (!ok) {
+                    std::printf("    *** WIDE EDGE ec=%d T=%d FAIL (w0=%d w1=%d mix_rel=%.3e) ***\n",
+                                ec, tt, (int) w0, (int) w1, rel_diff(s0.mixed, s1.mixed));
+                    ++wbad;
+                }
+            }
+        }
+
+        // CUDA-Graph PDL capture + 2x replay bitwise determinism + --bench (STRATA_HC_WIDE_FUSED=0 vs 1 vs 2)
+        for (int tt : ts_list) {
+            auto a = build_args(tt, true, true, false, true);
+            set_fused("1");
+            // Eager reference (also ensures WideGrScratch is allocated outside capture)
+            check(cudaMemcpyAsync(d_r, h_r.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice, stream), "wg Re");
+            check(cudaMemsetAsync(d_r_out, 0x5a, (size_t) tt * D * 4, stream), "wg pe");
+            check(cudaMemsetAsync(d_q, 0x5a, (size_t) tt * qrow, stream), "wg pqe");
+            const bool we = fused_gr_read_multi(a.data(), tt, d_xn, stream);
+            check(cudaStreamSynchronize(stream), "wg se");
+            const WideSnap se = capture_snap(tt, true, true);
+
+            cudaGraph_t wg = nullptr;
+            cudaGraphExec_t wx = nullptr;
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "wg begin");
+            const bool wg_w = fused_gr_read_multi(a.data(), tt, d_xn, stream);
+            check(cudaStreamEndCapture(stream, &wg), "wg end");
+            check(cudaGraphInstantiate(&wx, wg, nullptr, nullptr, 0), "wg inst");
+
+            WideSnap srep[2];
+            for (int rep = 0; rep < 2; ++rep) {
+                check(cudaMemcpyAsync(d_r, h_r.data(), (size_t) tt * D * 4, cudaMemcpyHostToDevice, stream), "wg Rr");
+                check(cudaMemsetAsync(d_r_out, 0x5a, (size_t) tt * D * 4, stream), "wg pr");
+                check(cudaMemsetAsync(d_q, 0x5a, (size_t) tt * qrow, stream), "wg pqr");
+                check(cudaGraphLaunch(wx, stream), "wg replay");
+                check(cudaStreamSynchronize(stream), "wg sr");
+                srep[rep] = capture_snap(tt, true, true);
+            }
+            const bool g_ok = we && wg_w &&
+                std::memcmp(srep[0].r_out.data(), se.r_out.data(), se.r_out.size() * 4) == 0 &&
+                std::memcmp(srep[0].rs.data(), se.rs.data(), se.rs.size() * 4) == 0 &&
+                std::memcmp(srep[0].lo.data(), se.lo.data(), se.lo.size() * 4) == 0 &&
+                std::memcmp(srep[0].inj.data(), se.inj.data(), se.inj.size() * 4) == 0 &&
+                std::memcmp(srep[0].mixed.data(), se.mixed.data(), se.mixed.size() * 4) == 0 &&
+                std::memcmp(srep[0].q8.data(), se.q8.data(), se.q8.size()) == 0 &&
+                std::memcmp(srep[1].r_out.data(), srep[0].r_out.data(), se.r_out.size() * 4) == 0 &&
+                std::memcmp(srep[1].inj.data(), srep[0].inj.data(), se.inj.size() * 4) == 0 &&
+                std::memcmp(srep[1].mixed.data(), srep[0].mixed.data(), se.mixed.size() * 4) == 0 &&
+                std::memcmp(srep[1].q8.data(), srep[0].q8.data(), se.q8.size()) == 0;
+            if (!g_ok) {
+                std::printf("    *** WIDE GRAPH T=%d DETERMINISM FAIL ***\n", tt);
+                ++wbad;
+            }
+            check(cudaGraphExecDestroy(wx), "wg xdest");
+            check(cudaGraphDestroy(wg), "wg gdest");
+
+            if (g_gr_bench) {
+                auto time_mode = [&](const char* mstr) {
+                    set_fused(mstr);
+                    cudaGraph_t bg = nullptr;
+                    cudaGraphExec_t bx = nullptr;
+                    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "wb begin");
+                    (void) fused_gr_read_multi(a.data(), tt, d_xn, stream);
+                    check(cudaStreamEndCapture(stream, &bg), "wb end");
+                    check(cudaGraphInstantiate(&bx, bg, nullptr, nullptr, 0), "wb inst");
+                    for (int i = 0; i < 30; ++i) check(cudaGraphLaunch(bx, stream), "wb warm");
+                    check(cudaStreamSynchronize(stream), "wb wsync");
+                    cudaEvent_t ea, eb;
+                    check(cudaEventCreate(&ea), "wb ea");
+                    check(cudaEventCreate(&eb), "wb eb");
+                    check(cudaEventRecord(ea, stream), "wb ra");
+                    for (int i = 0; i < 100; ++i) check(cudaGraphLaunch(bx, stream), "wb run");
+                    check(cudaEventRecord(eb, stream), "wb rb");
+                    check(cudaEventSynchronize(eb), "wb sb");
+                    float ms = 0.0f;
+                    check(cudaEventElapsedTime(&ms, ea, eb), "wb el");
+                    check(cudaEventDestroy(ea), "wb da");
+                    check(cudaEventDestroy(eb), "wb db");
+                    check(cudaGraphExecDestroy(bx), "wb xdest");
+                    check(cudaGraphDestroy(bg), "wb gdest");
+                    return (double) ms * 1000.0 / 100.0;
+                };
+                const double us0 = time_mode("0");
+                const double us1 = time_mode("1");
+                if (tt <= 32) {
+                    const double us2 = time_mode("2");
+                    std::printf("  [bench] wide_hc T=%2d (80L): base=%.3f ms (%.2f us) | fused1=%.3f ms (%.2f us, %+.3f ms / %+.1f%%) | fused2=%.3f ms (%.2f us, %+.3f ms / %+.1f%%)\n",
+                                tt, us0 * 0.08, us0, us1 * 0.08, us1, (us1 - us0) * 0.08, (us1 - us0) * 100.0 / us0,
+                                us2 * 0.08, us2, (us2 - us0) * 0.08, (us2 - us0) * 100.0 / us0);
+                } else {
+                    std::printf("  [bench] wide_hc T=%2d (80L): base=%.3f ms (%.2f us) | fused1=%.3f ms (%.2f us, %+.3f ms / %+.1f%%)\n",
+                                tt, us0 * 0.08, us0, us1 * 0.08, us1, (us1 - us0) * 0.08, (us1 - us0) * 100.0 / us0);
+                }
+            }
+        }
+
+        strata::kernels::pdl_scope() = prev_pdl;
+        set_fused(prev_fused ? saved_fused.c_str() : nullptr);
+        std::printf("  fused GR wide-64 K11-A (T=12..64, BF16+Q8 inj, edges, PDL graph replay, mix_exact=%d/%d, worst mix=%.2e inj=%.2e): %s\n",
+                    mix_exact_cnt, mix_total_cnt, worst_mix_rel, worst_inj_rel, wbad ? "FAIL" : "pass");
+
+        cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_qi);
+        cudaFree(d_r); cudaFree(d_r_out); cudaFree(d_bo); cudaFree(d_inj_prev);
+        cudaFree(d_lo); cudaFree(d_rs); cudaFree(d_inj_out); cudaFree(d_mixed); cudaFree(d_xn);
+        cudaFree(d_q); cudaFree(d_qref);
+        cudaStreamDestroy(stream);
+        return wbad;
+    }
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -752,7 +1561,8 @@ int main(int argc, char** argv) {
     bool selftest = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
-        else { std::fprintf(stderr, "usage: gr_parity [--selftest]\n"); return 2; }
+        else if (std::string(argv[i]) == "--bench") g_gr_bench = true;
+        else { std::fprintf(stderr, "usage: gr_parity [--selftest] [--bench]\n"); return 2; }
     }
 
     const long long n_embd = 256, hc = 4, hc_lr = 32;
@@ -1020,7 +1830,8 @@ int main(int argc, char** argv) {
     // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at n_embd=2560, hc=4, hc_lr=320.
     // Workspace sizing and every full weight row must agree with the model geometry.
     {
-        const long long rn = 2560, rhc = 4, rlr = 320, rdim = rhc * rn;
+        const long long rn = strata::core::kCompiledGeometry.n_embd, rhc = strata::core::kCompiledGeometry.hc,
+                        rlr = strata::core::kCompiledGeometry.hc_lr, rdim = rhc * rn;
         std::mt19937 rrng(99);
         std::normal_distribution<float> rg(0.0f, 1.0f);
         auto rbf16 = [&](size_t n, float sigma) {
@@ -1081,6 +1892,9 @@ int main(int argc, char** argv) {
             if (!ok) ++bad;
         }
         bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && (STRATA_VERIFY_MAX_T >= 16)
+        bad += fused_wide_hc_parity(dN, dD, dU, dJ, eps);
+#endif
         select_activation_mode(0);
         cudaFree(rws_raw);
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);

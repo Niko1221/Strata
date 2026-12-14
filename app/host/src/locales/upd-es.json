@@ -15,5 +15,7 @@
  "upd14": "Iniciando {0} de nuevo",
  "upd15": "El modelo no se inició de nuevo",
  "upd16": "Puedes cargarlo de nuevo desde Modelos.",
- "upd17": "Hay un modelo en ejecución que no se inició desde esta aplicación, así que no se cambió nada. Deténlo y vuelve a actualizar el motor."
+ "upd17": "Hay un modelo en ejecución que no se inició desde esta aplicación, así que no se cambió nada. Deténlo y vuelve a actualizar el motor.",
+ "upd18": "Strata descarga la actualización, detiene el modelo cargado si hay uno, instala la actualización y se reinicia. Se conservan tus modelos, chats y ajustes, y después el modelo se vuelve a cargar.",
+ "upd19": "Otra actualización sigue en curso. Espera a que termine."
 }

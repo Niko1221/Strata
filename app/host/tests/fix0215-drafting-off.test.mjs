@@ -110,7 +110,7 @@ test('(b) offline with no other drafter: the owner\'s sentence, word for word, i
   const f = fixture({ plan: offlineLoad('off') });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', values: { drafting: 'mtp' } }).id);
+    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true, values: { drafting: 'mtp' } }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(installs(f).length, 1, 'the layer step ran once');
     assert.equal(job.drafterNote, "There is no internet connection, so the draft layer can't be downloaded now. The model starts without it.");
@@ -122,7 +122,7 @@ test('(b) offline but the DFlash2 drafter on this computer stands in: the senten
   const f = fixture({ plan: offlineLoad('dflash2') });
   try {
     await f.native.refresh(true);
-    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', values: { drafting: 'mtp' } }).id);
+    const job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true, values: { drafting: 'mtp' } }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(installs(f).length, 1);
     assert.notEqual(job.drafterNote, MTP_OFFLINE_NOTE);
@@ -141,10 +141,10 @@ test('a chosen MTP stays the saved choice over a later plain load, even when the
   const f = fixture({ plan });
   try {
     await f.native.refresh(true);
-    let job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', values: { drafting: 'mtp' } }).id);
+    let job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true, values: { drafting: 'mtp' } }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(JSON.parse(readFileSync(f.configPath, 'utf8')).drafting, 'mtp', 'the choice is saved as the person set it, not the fallback');
-    job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl' }).id);
+    job = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl', downloadDrafter: true }).id);
     assert.equal(job.state, 'done', job.error);
     assert.equal(JSON.parse(readFileSync(f.configPath, 'utf8')).drafting, 'mtp', 'a plain load keeps it');
     assert.equal(seen.at(-1), 'mtp', 'and asks Control about the chosen MTP, not Auto');

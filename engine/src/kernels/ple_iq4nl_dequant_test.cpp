@@ -8,6 +8,7 @@
 //     writes for such a row);
 //   - an odd row count (not a multiple of the 256-thread block).
 // Exit 77 without a CUDA device.
+#include "strata/artifact/dequant.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 
@@ -46,6 +47,41 @@ int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
         std::memcpy(&a, &got[i], 4);
         std::memcpy(&b, &want[i], 4);
         if (std::isnan(got[i]) && std::isnan(want[i])) continue;   // a NaN scale: any payload is a NaN
+        if (a != b) { if (first < 0) first = (long long) i; ++diff; }
+    }
+    std::printf("  %-52s %lld rows: %s\n", what, (long long) rows, diff ? "*** DIFFERS ***" : "bitwise equal");
+    if (diff) std::printf("      %lld values differ, first at %lld\n", diff, first);
+    return diff ? 1 : 0;
+}
+
+int check_q8_0(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
+    float* dout = nullptr;
+    uint8_t* draw = nullptr;
+    if (cudaMalloc((void**) &dout, (size_t) rows * PLE_HEAD_DIM * 4) != cudaSuccess ||
+        cudaMalloc((void**) &draw, raw.size()) != cudaSuccess ||
+        cudaMemcpy(draw, raw.data(), raw.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        std::printf("CUDA setup failed for %s\n", what);
+        return 1;
+    }
+    cudaMemset(dout, 0xff, (size_t) rows * PLE_HEAD_DIM * 4);
+    ple_q8_0_dequant(draw, rows, dout, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("CUDA error for %s: %s\n", what, cudaGetErrorString(cudaGetLastError())); return 1; }
+    std::vector<float> got((size_t) rows * PLE_HEAD_DIM), want(got.size());
+    cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+    cudaFree(dout);
+    cudaFree(draw);
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+            strata::dequantize_q8_0(raw.data() + (size_t) r * PLE_ROW_BYTES_Q8_0 + (size_t) b * 34,
+                                    want.data() + (size_t) r * PLE_HEAD_DIM + (size_t) b * 32);
+        }
+    }
+    long long diff = 0, first = -1;
+    for (size_t i = 0; i < got.size(); ++i) {
+        uint32_t a, b;
+        std::memcpy(&a, &got[i], 4);
+        std::memcpy(&b, &want[i], 4);
+        if (std::isnan(got[i]) && std::isnan(want[i])) continue;
         if (a != b) { if (first < 0) first = (long long) i; ++diff; }
     }
     std::printf("  %-52s %lld rows: %s\n", what, (long long) rows, diff ? "*** DIFFERS ***" : "bitwise equal");
@@ -94,6 +130,38 @@ int main() {
             uint32_t a;
             std::memcpy(&a, &v, 4);
             if (a != 0) { std::printf("  *** the out-of-table row does not decode to +0.0f\n"); ++bad; break; }
+        }
+    }
+    {   // Q8_0: all 65,536 fp16 scale patterns
+        const int blocks_per_row = PLE_HEAD_DIM / 32;
+        const int64_t rows = (65536 + blocks_per_row - 1) / blocks_per_row;
+        std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES_Q8_0);
+        for (auto& b : raw) b = (uint8_t) (rng() & 0xff);
+        uint32_t d = 0;
+        for (int64_t r = 0; r < rows; ++r)
+            for (int b = 0; b < blocks_per_row; ++b, ++d) {
+                const uint16_t h = (uint16_t) (d & 0xffff);
+                std::memcpy(&raw[(size_t) r * PLE_ROW_BYTES_Q8_0 + (size_t) b * 34], &h, 2);
+            }
+        bad += check_q8_0(raw, rows, "Q8_0 every fp16 scale pattern, random codes");
+    }
+    {   // Q8_0: random rows (odd count)
+        const int64_t rows = 4096 + 37;
+        std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES_Q8_0);
+        for (auto& b : raw) b = (uint8_t) (rng() & 0xff);
+        bad += check_q8_0(raw, rows, "Q8_0 random bytes (odd row count)");
+    }
+    {   // Q8_0: out-of-table row (zero-filled -> +0.0f)
+        const int64_t rows = 16;
+        std::vector<uint8_t> raw((size_t) rows * PLE_ROW_BYTES_Q8_0, 0);
+        bad += check_q8_0(raw, rows, "Q8_0 out-of-table row (zero-filled)");
+        std::vector<float> want(PLE_HEAD_DIM);
+        for (int b = 0; b < PLE_HEAD_DIM / 32; ++b)
+            strata::dequantize_q8_0(raw.data() + (size_t) b * 34, want.data() + (size_t) b * 32);
+        for (float v : want) {
+            uint32_t a;
+            std::memcpy(&a, &v, 4);
+            if (a != 0) { std::printf("  *** the Q8_0 out-of-table row does not decode to +0.0f\n"); ++bad; break; }
         }
     }
     std::printf("ple_iq4nl_dequant_test: %s\n", bad ? "FAILED" : "OK");

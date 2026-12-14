@@ -211,6 +211,11 @@ moves about 26 GB; bigger chunks read faster.
   cache holds every expert, else 0.
 - `STRATA_VERIFY_NO_HOST=1` is required whenever part of the experts is not in VRAM (`strata-sycl.sh` sets it). Without it the
   host/GPU handshake is not visible across the bus on `xe` and the logits turn NaN a few tokens in.
+- **`STRATA_VERIFY_NO_HOST=1` and the host arena refuse each other (#4698).** With the switch on and no `--stream-experts`, the experts the
+  VRAM cache does not hold sit in an ordinary pageable RAM arena that the device plan cannot read, and nothing else answers for them: a
+  reply came out as `!` x 256 on an Arc Pro B70. The engine now stops at the start with `REFUSED: STRATA_VERIFY_NO_HOST=1 with the host
+  expert arena`. Use `--stream-experts`, or `STRATA_VERIFY_NO_HOST=0` on a card that runs the arena (an `i915` card). A cache that holds
+  every expert never reads the arena and is not refused.
 - On `xe`, setup writes `terminal/data/expert-profile-sycl.bin`, a ranking built from the routing of 45 varied prompts, so the cache
   holds the experts a chat, code or non-English prompt uses (`terminal/tools/make_profile_mix.py`, `terminal/tools/collect_profile_traces.py`).
   An `i915` card keeps the shipped profile.
@@ -307,6 +312,29 @@ The Battlemage AOT build compiles with the trellis kernels and was not run.
 
 Decode is bound by the CPU pool and the PCIe link (10.4 GB/s), not by the card's kernels. `--prefill 1024` gave +13% decode and
 -24% prompt speed; the default stays `--prefill auto`.
+
+### Repeatable answers on an Alchemist card (Inkling 2 Mini)
+
+On an Arc A-series card (Alchemist, DG2: A380, A580, A750, A770), Intel's oneMKL matrix multiply, which the Inkling 2 Mini engine
+uses to read the prompt, gives last-bit differences between runs. Send the same prompt twice and the numbers behind the first answer
+token can differ in the last digits, so an answer can vary slightly from run to run. The model still answers correctly: first
+chats, a needle in a 32,000-token prompt and 9 parallel requests were right on an A750.
+
+For results that repeat, turn the XMX matrix path off:
+
+```sh
+STRATA_SYCL_NO_XMX=1        # the older name INK_SYCL_NO_XMX=1 works too
+```
+
+The price is prompt-reading speed: about 60% of it (45 tokens a second down to 17 on an A750 with Inkling-2-Mini UD-IQ1_S, four
+alternating runs, spread 0.1). Reading the answer out (decode) is unchanged at 2.1 tokens a second. The default stays XMX on, because
+most people want the speed.
+
+The Arc Pro B70 (Battlemage) repeats with XMX on: five runs of the same 64-token prompt gave one result with UD-Q4_K_XL and with SQ-20.
+AMD and Apple Metal repeat too.
+
+Also on an 8 GB card: the engine plans the memory for the `--parallel` and `--max-context` you ask for before it allocates, and if they
+do not fit it stops at start and names the largest `--parallel` that does (an A750 with UD-IQ1_S at 4,096 tokens: 9, not 32).
 
 ## Pictures on an Arc
 
@@ -414,9 +442,10 @@ All are environment variables for the engine. Put them in the config's `"env"` b
 | --- | --- | --- |
 | `STRATA_VERIFY_NO_HOST` | 1 (`strata-sycl.sh`); 0 on `i915` | See above |
 | `STRATA_MIRROR_MIB` | Free RAM less 4 GiB. On an integrated GPU: none with `--expert-cache auto`, the pool's rest less `--vram-reserve-mib` with a cache size you give | Size of the pinned host mirror for experts without a VRAM slot. Set `0` on a layer split where the mirror would not be used. |
-| `STRATA_UMA` | From the device | `1` / `0`: plan the GPU as one that shares the system's RAM (an integrated GPU), or as a card. Linux. See [INTEL_ARC.md](INTEL_ARC.md#integrated-arc-gpus-the-b390-panther-lake) |
+| `STRATA_UMA` | From the device | `1` / `0`: plan the GPU as one that shares the system's RAM (an integrated GPU), or as a card. Linux. See [INTEL_ARC.md](INTEL_ARC.md#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3) |
 | `STRATA_UMA_HEADROOM_GIB` | 6 | On such a GPU, the GiB of RAM the engine leaves free when it sizes its cache |
 | `STRATA_PF_XMX` | 2 on Alchemist | Grouped XMX expert launch; `0` off, `1` dequantize first |
+| `STRATA_SYCL_NO_XMX` | Off (XMX on) | Inkling 2 Mini engine: `1` turns the oneMKL XMX matrix path off. On an Alchemist card this makes prompt reading repeatable between runs, at about 60% of the prompt speed ([above](#repeatable-answers-on-an-alchemist-card-inkling-2-mini)). `INK_SYCL_NO_XMX=1` is the older name |
 | `STRATA_GDN_XE` | On for Alchemist | Sub-group GDN recurrence |
 | `STRATA_SYCL_GDN_PREFILL_REG_QK` | Automatic on Level Zero Battlemage for the 128-wide, 16-key/48-value-head recurrence at 128 or more tokens | Load two consecutive inputs into subgroup registers and update the FP32 state in token order. Unset enables automatic selection. A value beginning with `1` requests the register kernel on supported inputs. Other explicit values, including `0`, an empty string, `on` and `true`, select the original column kernel. |
 | `STRATA_COPY_ENGINE` | On for Battlemage | Expert copies on the copy engine |
@@ -581,3 +610,46 @@ decimals. Prompt speed is unchanged.
 
 The eight "no" controls measured neutral or slightly slower on that configuration (an internal measurement; the single-control table is not published); they stay available for other models and cards. Unsupported layouts retain their
 existing paths. Explicit projection overrides take precedence over shape selection.
+
+### Opt-in SYCL prompt, decode, and streaming switches
+
+Every optimization switch below is **off by default** so existing single-card and multi-card behavior is unchanged unless explicitly requested:
+
+| Switch | Default | Purpose |
+|---|---|---|
+| `STRATA_SYCL_TLA_ATTN=1` | off | Battlemage FP32 TLA sparse prompt attention for INT8 KV (`cap=2051`) when built with `third_party/sycl-tla` |
+| `STRATA_SELECT_XMX=1` | off | XMX `joint_matrix` QSA block-score GEMM in prompt sparse selection |
+| `STRATA_PROMPT_ATTN_UNION=1` | off | 8-query selection-union XMX prompt attention on Battlemage |
+| `STRATA_SYCL_IQ2_XXS_I8=1` | off | Experimental fused ESIMD INT8 DPAS prompt expert gate/up path for `IQ2_XXS` |
+| `STRATA_MMVQ_KREG=1` | off | Register-cached activation tiles in dense `native_mmvq` projections |
+| `STRATA_IQ_DECODE_FAST=1` | off | Bitwise-equal packed lookup/sign IQ table decode in grouped expert decode (`STRATA_IQ_DECODE_FAST_FMTS` filters GGUF types) |
+| `STRATA_BATCH_QSA_ATTN=1` | off | Batched multi-query QSA decode attention across verify-window rows |
+| `STRATA_QSA_TOPK_SCAN=1` | off | Parallel sub-group scan QSA top-k cell selection in decode verify windows |
+| `STRATA_QSA_SCORES_TRANSPOSED=1` | off | Transposed indexer block-score layout in QSA decode verify windows (`STRATA_ATTN_MERGE_ACTIVE=1` merges only active chunks) |
+| `STRATA_HC_Q8=1` | off (SYCL) | Read GGUF `Q8_0` hyper-connection down/up/inject projections directly in decode |
+| `STRATA_GR_FUSED=1` | off | Fused hyper-connection RMSNorm + projection read kernel in `fused_gr` |
+| `STRATA_PF_BATCH_COPY=1` | off | Coalesce adjacent prefill ring expert uploads into batched host-to-device DMA copies |
+| `STRATA_ARENA_COPY_REGISTER=1` | off | Register host expert arena chunks with Level Zero during expert cache fill |
+| `STRATA_AUX_CPUS=<list>` | unset | Pin non-compute helper threads (and `STRATA_AUX_STAGER=1` prefill stager workers) to dedicated logical CPUs (`--aux-cpus`) |
+| `STRATA_MIRROR_DROP_CACHE=before` | unset | Drop GGUF page cache via `posix_fadvise(POSIX_FADV_DONTNEED)` before host-mirror allocation on Linux |
+| `STRATA_MIRROR_STATS=1\|2` | off | Count per-layer verify-window expert hits (VRAM vs pinned mirror vs misses; `=2` prints every layer) |
+
+Rollback and platform safety switches:
+
+- `STRATA_WIN_L0_DIRECT_COPY=0` disables the Windows direct Level Zero immediate copy-command-list path (`zeCommandListAppendMemoryCopy`) that bypasses the `urEnqueueUSMMemcpy` per-call host handle leak (#6162).
+- `STRATA_OWNED_PRICE=0` reverts startup `--no-prefill-borrow` VRAM pricing from exact `Prefill::bytes_needed_owned` to the older linear formula (#6743).
+- `STRATA_SYCL_NO_GRAPH=1` forces eager verify-window execution without SYCL `command_graph` capture/replay (#5505).
+- `STRATA_ALCHEMIST_MIRROR=1` opts into pinned host-mirror streaming under `--stream-experts` on Arc A-series (`i915`).
+- `STRATA_UMA_PREFILL_BORROW=1` re-enables prefill cache-slot borrowing on integrated Intel Arc UMA GPUs (off by default so UMA systems use exact owned prefill buffers, #4712).
+- `STRATA_SYCL_FREE_MIB=<N>` overrides reported free device memory in MiB for budget testing.
+
+### Two cards computing each layer's experts together: `--expert-parallel-device`
+
+`--expert-parallel-device N` runs card `0` and card `N` (`N >= 1`) in expert-parallel mode rather than a layer split. Card `0` runs every layer's attention/GDN and shared expert while card `N` holds the experts card `0` does not; for each layer both cards compute their own routed experts simultaneously over Level Zero IPC regions (`ep_mem.hpp`), and card `0` combines the rows identically to single-card decode:
+
+- Each layer's experts are dealt hottest-first in a balanced `0,1 / 1,0` snake order so both cards serve an equal share of routed traffic.
+- Requires `--stream-experts` with every expert resident in one of the two cards' VRAM; mutually exclusive with `--layer-split`, `--peer-device`, and `--pipeline-windows`. In `server_intel.py`, `"gpu": [0, 1]` with `"--expert-parallel-device", "1"` in `"args"` suppresses automatic `--layer-split` injection.
+- Prompt chunks also compute card `N`'s experts on card `N` via its FP16 expert path (`STRATA_EP_PREFILL=0` disables peer prompt execution; `STRATA_EP_MIRROR=1` mirrors peer-owned experts in pinned RAM on card `0`).
+- **Opt-in prompt row reduction:** `STRATA_EP_PREFILL_REDUCE=1` reduces peer-owned routed expert outputs to one FP32 row per token on card `N` before returning (changes FP32 addition order); adding `STRATA_EP_PREFILL_PUSH=1` pushes the reduced sum directly into card `0`'s IPC region with system-scope release fences (bitwise identical to `STRATA_EP_PREFILL_REDUCE=1` alone).
+- **Diagnostic checks:** `STRATA_EP_VERIFY=1` (with `STRATA_EP_MIRROR=1`) computes every row on card `0` as well and compares card `N`'s rows word-for-word; `STRATA_EP_SELF=1` runs windows on card `0`'s rows alone; `STRATA_EP_SPIN_MAX` sets the inter-card wait spin bound (default `2000000`).
+- **Other opt-in two-GPU switches:** on a two-GPU `--layer-split`, `STRATA_PW_WITH_BATCH=1` keeps `--pipeline-windows` active alongside `--batch`, and `--batch-mtp` (`STRATA_BATCH_MTP=1`) runs one MTP draft per batch slot across the split. On `strata-hy4` (`engine/src/hy4flash/sycl`), `STRATA_HY4_PEER_XMX=1` overlaps dual-GPU peer MoE prefill and SG16 XMX decode asynchronously.

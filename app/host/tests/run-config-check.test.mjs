@@ -37,6 +37,12 @@ test('the checked configuration is parsed from the same captured text', () => {
   assert.equal(refused.issues[0].code, 'whole-range');
 });
 
+test('state_epoch, the generation of defaults setup stamps on every run config, is a known key (no "ignored" warning in the settings file panel)', () => {
+  assert.ok(KNOWN_KEYS.has('state_epoch'));
+  const text = JSON.stringify({ exe: 'e', args: ['--native', 'm'], state_epoch: 1, port: 8080 });
+  assert.deepEqual(checkRunConfig(text), { ok: true, issues: [] });
+});
+
 test('every key the app edits is a known key', () => {
   for (const field of NATIVE_FIELDS) assert.ok(KNOWN_KEYS.has(field.id), field.id);
 });
@@ -158,4 +164,22 @@ test('every issue sentence exists in all nine languages and keeps its slots', as
 
 test('the notes the app itself writes into the file (ui_resource_baseline, ui_vision_device, ...) are not reported', () => {
   assert.deepEqual(checkRunConfig('{"ui_resource_baseline": {"parallel": 2}, "ui_vision_device": "cpu", "ui_resource_profile": "work"}'), { ok: true, issues: [] });
+});
+
+test('inkling_thinking_budget (Inkling-2-Mini default thinking budget, 0.2.21) is a known key with a number from 0 up, not flagged', () => {
+  assert.ok(KNOWN_KEYS.has('inkling_thinking_budget'));
+  const text = JSON.stringify({ exe: 'component:strata-inkling', arch: 'inkling2_loop', args: ['--native', 'Inkling-2-Mini-SQ-10.strata'], inkling_thinking_budget: 400 });
+  const ok = checkRunConfig(text);
+  assert.equal(ok.ok, true, JSON.stringify(ok.issues));
+  assert.equal(ok.issues.filter(i => i.key === 'inkling_thinking_budget').length, 0);
+  const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_thinking_budget: -5 }));
+  assert.ok(bad.issues.some(i => i.key === 'inkling_thinking_budget'), 'a negative budget is reported');
+});
+
+test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) is a known key and must be true or false', () => {
+  assert.ok(KNOWN_KEYS.has('inkling_budget_cap'));
+  const ok = checkRunConfig(JSON.stringify({ exe: 'component:strata-inkling', arch: 'inkling2_loop', args: ['--native', 'Inkling-2-Mini-SQ-10.strata'], inkling_budget_cap: false }));
+  assert.equal(ok.issues.filter(i => i.key === 'inkling_budget_cap').length, 0, JSON.stringify(ok.issues));
+  const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_budget_cap: 'no' }));
+  assert.ok(bad.issues.some(i => i.key === 'inkling_budget_cap'), 'a string is reported');
 });

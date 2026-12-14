@@ -1,8 +1,9 @@
 import { tr } from '../lib/i18n';
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { IconBtn } from './ui';
-import { measureFrame } from '../lib/overlay-place';
+import { useSurfaceFocus } from '../lib/focus';
+import { measureFrame, placeAnchored } from '../lib/overlay-place';
 /** True when a pointer event outside the popover and its anchor should dismiss it.
  *  Clicks inside a portaled modal dialog (.dialog-layer / aria-modal) never dismiss an underlying popover (#6516). */
 export function shouldClosePopover(target: EventTarget | null, popover: Node | null, anchor: Node | null): boolean {
@@ -26,30 +27,55 @@ export function Popover({ anchor, title, detail, onClose, children, above = fals
     width?: number;
 }) {
     const ref = useRef<HTMLDivElement>(null);
-    const [position, setPosition] = useState({ left: 12, top: 12 });
-    const [maxWidth, setMaxWidth] = useState<number | string>('calc(100vw - 24px)');
+    const [placed, setPlaced] = useState<{ left: number; top: number; maxWidth?: number; maxHeight?: number }>({ left: 12, top: 12 });
+    useSurfaceFocus(!!anchor, ref);
+    const close = useCallback(() => {
+        onClose();
+        anchor?.focus({ preventScroll: true });
+    }, [onClose, anchor]);
     useLayoutEffect(() => {
-        // The numbers from the anchor are visual pixels and the numbers written on the panel are the page's own: they differ when the page is scaled (#4653).
-        const place = () => { const { scale, viewport } = measureFrame(); const r = anchor?.getBoundingClientRect(); const h = (ref.current?.offsetHeight ?? 200) * scale; const w = Math.min(width * scale, viewport.width - 24); const y = above ? (r?.top ?? h) - h - 10 : (r?.bottom ?? 12) + 8; setPosition({ left: Math.max(12, Math.min(r?.left ?? 12, viewport.width - w - 12)) / scale, top: Math.max(12, Math.min(y, viewport.height - h - 12)) / scale }); setMaxWidth((viewport.width - 24) / scale); };
+        const place = () => {
+            const { scale, viewport } = measureFrame();
+            const r = anchor?.getBoundingClientRect();
+            const el = ref.current;
+            const naturalH = el ? Math.max(el.getBoundingClientRect().height, el.scrollHeight * scale) : 200 * scale;
+            const home = { left: 12, top: 12, right: 12, bottom: 12 };
+            const p = placeAnchored({
+                anchor: r ?? home,
+                size: { width: width * scale, height: naturalH },
+                viewport,
+                scale,
+                gapBelow: above ? 9999 : 8,
+                gapAbove: 10,
+            });
+            setPlaced({ left: p.left, top: p.top, maxWidth: p.maxWidth, maxHeight: p.maxHeight });
+        };
         place();
-        ref.current?.focus({ preventScroll: true });
         const outside = (e: PointerEvent) => {
             if (shouldClosePopover(e.target, ref.current, anchor))
                 onClose();
         };
-        const resize = new ResizeObserver(place);
-        if (ref.current)
-            resize.observe(ref.current);
-        document.addEventListener('pointerdown', outside);
-        window.addEventListener('resize', place);
-        return () => { resize.disconnect(); document.removeEventListener('pointerdown', outside); window.removeEventListener('resize', place); };
-    }, [anchor, width, above]);
-    function close() { onClose(); anchor?.focus({ preventScroll: true }); }
-    return createPortal(<div ref={ref} role="dialog" aria-label={tr(title)} tabIndex={-1} className="telepop anchored-popover" style={{ ...position, zIndex: anchor?.closest('[role="dialog"]') ? 'var(--layer-dialog-popover)' : 'var(--layer-popover)', width, maxWidth }} onKeyDown={e => {
+        const onKey = (e: KeyboardEvent) => {
             if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
                 close();
             }
-        }}><div className="telepop__head"><strong>{tr(title)}</strong>{detail ? <span className="telepop__detail">{detail}</span> : null}<IconBtn name="x" title={tr("Close {0}", [title.toLowerCase()])} onClick={close}/></div>{tr(children)}</div>, document.body);
+        };
+        const resize = new ResizeObserver(place);
+        if (ref.current)
+            resize.observe(ref.current);
+        document.addEventListener('pointerdown', outside, true);
+        document.addEventListener('keydown', onKey);
+        window.addEventListener('resize', place);
+        window.addEventListener('scroll', place, true);
+        return () => {
+            resize.disconnect();
+            document.removeEventListener('pointerdown', outside, true);
+            document.removeEventListener('keydown', onKey);
+            window.removeEventListener('resize', place);
+            window.removeEventListener('scroll', place, true);
+        };
+    }, [anchor, width, above, onClose, close]);
+    return createPortal(<div ref={ref} role="dialog" aria-label={tr(title)} tabIndex={-1} className="telepop anchored-popover" style={{ left: placed.left, top: placed.top, zIndex: anchor?.closest('[role="dialog"]') ? 'var(--layer-dialog-popover)' : 'var(--layer-popover)', width, maxWidth: placed.maxWidth ?? 'calc(100vw - 24px)', maxHeight: placed.maxHeight ?? 'calc(100dvh - 24px)', overflowY: 'auto' }}><div className="telepop__head"><strong>{tr(title)}</strong>{detail ? <span className="telepop__detail">{detail}</span> : null}<IconBtn name="x" title={tr("Close {0}", [title.toLowerCase()])} onClick={close}/></div>{tr(children)}</div>, document.body);
 }

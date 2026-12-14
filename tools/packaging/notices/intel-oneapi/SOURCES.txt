@@ -1,0 +1,32 @@
+Intel oneAPI licence texts that go into every package that bundles an Intel oneAPI runtime library (SYCL engines: Ling-3.2-Air, Strata engine, Inkling-2, Hy4).
+They are required: lib_notices.ensure copies the set of the package platform into licenses/, and verify_pkg.py (tools/packaging/ling32) fails a SYCL package that lacks one.
+
+Sources (copied read-only and unmodified on 2026-12-02):
+- windows-2026.2: the full Intel oneAPI 2026.2 install on the B70 box (C:/strata-nvl/oneapi):
+    licensing/2026.2/licensing/2026.2/license.htm (the toolkit licence),
+    compiler/2026.2/share/doc/compiler/licensing/c/LICENSE.rtf, c/third-party-programs.txt and openmp/third-party-programs.txt (DPC++/C++ compiler runtime, OpenMP),
+    umf/1.2/share/doc/umf/LICENSE.TXT and licensing/third-party-programs.txt (Unified Memory Framework),
+    tcm/1.6/share/doc/tcm/licensing/license.txt and third-party-programs.txt (Thread Composability Manager, hwloc).
+- linux-2026.1: the Intel oneAPI install on p1006 (/opt/intel/oneapi): compiler 2026.1, umf 1.1, tcm 1.5, licensing 2026.0 (license.htm); the same files
+  (the compiler licence is the plain text file `LICENSE` there).
+The file names here are the names they get in the package (licenses/intel-oneapi-*). Do not edit the texts; replace a set only with the files of a newer install and update these lines.
+
+SHA-256 windows-2026.2:
+4e96f3006c9d51b38561f9802da896480dc48e7703a76c206292bf6d6d11a781  intel-oneapi-compiler-license.rtf
+a81491a0243fa1d072aa636c890a6dd082ca403aca4681672cf6f69d3d516f79  intel-oneapi-compiler-third-party-programs.txt
+aba5776fd08829612d4a111adefa64b8aea43863fe9dc69e6fe229f737075e75  intel-oneapi-license.htm
+f8ce918fe7311ce279e68380a2e233f8a42b1cd3dda8f4c48d6de97a0255c1d7  intel-oneapi-openmp-third-party-programs.txt
+6c00ae54b2a610ea009e0f5c5d3aa79023eb694c7fb72857654c53c6e99d7c97  intel-oneapi-tcm-license.txt
+0c359ebe1a1c58c3bb42eb228b6c3310361fe75d99ddb2fa29c536bf2a290955  intel-oneapi-tcm-third-party-programs.txt
+9a21e74ddca57247e13f2f595220155c703ae56c4b7afcf72e620d4208be0cd7  intel-oneapi-umf-license.txt
+3021ae8c23ef33ae97caaa9ed3bf18c7155ce98f612d1e17ea995df1b27ee4df  intel-oneapi-umf-third-party-programs.txt
+
+SHA-256 linux-2026.1:
+febfb69a5b058f55892dc7f341108a9ca29d50e9fe85723a57eebbb826436958  intel-oneapi-compiler-license.txt
+a81491a0243fa1d072aa636c890a6dd082ca403aca4681672cf6f69d3d516f79  intel-oneapi-compiler-third-party-programs.txt
+9bca3c7ee7f60640b15f9c19c8813f123944d2054ff43a542584a5df45f43b6c  intel-oneapi-license.htm
+f8ce918fe7311ce279e68380a2e233f8a42b1cd3dda8f4c48d6de97a0255c1d7  intel-oneapi-openmp-third-party-programs.txt
+6c00ae54b2a610ea009e0f5c5d3aa79023eb694c7fb72857654c53c6e99d7c97  intel-oneapi-tcm-license.txt
+0c359ebe1a1c58c3bb42eb228b6c3310361fe75d99ddb2fa29c536bf2a290955  intel-oneapi-tcm-third-party-programs.txt
+8e10a337d86f516fb49730c26995cf0215ebb39340b82c65e0246441a82da64b  intel-oneapi-umf-license.txt
+06666bca406e03627c81c1287678880801f717aa867ecb71cc39afd787a06e64  intel-oneapi-umf-third-party-programs.txt

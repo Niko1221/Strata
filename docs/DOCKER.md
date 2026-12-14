@@ -77,7 +77,7 @@ docker run -d --name strata --device /dev/dri --group-add $(getent group render 
 
 Every `0.2.20` image bundles all three engines (`strata`, `strata-hy4`, and `strata-inkling`), so switching model families only changes `FAMILY` and `MODEL` (or use `:latest-<flavor>` to track the newest release):
 
-- **Inkling-2-Mini (Strata native `.strata` or Unsloth Dynamic GGUF):** set `FAMILY=inkling-2-mini` with `MODEL=SQ-10`, `SQ-15`, or `SQ-20` (native `.strata`), or an Unsloth GGUF size such as `UD-Q4_K_XL`:
+- **Inkling-2-Mini (Strata native `.strata`, GSQ-RCO or Unsloth GGUF):** set `FAMILY=inkling-2-mini` with `MODEL=SQ-20`, `SQ-15`, or `SQ-10` (native `.strata`), `GSQ-RCO-IQ3_S`, or `UD-Q4_K_XL`:
 
   ```sh
   docker run -d --name strata --gpus all -p 127.0.0.1:8080:8080 \
@@ -138,7 +138,7 @@ screens; leave out what you do not care about.
 
 | Variable | What it does | Default |
 | --- | --- | --- |
-| `MODEL` | model size: `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `Q2_0`, `UD-Q4_K_XL`, `SQ-10` / `SQ-15` / `SQ-20` (Inkling-2-Mini), `SQ-64` / `SQ-96` / `SQ-128` (Hy4-Flash), ... ([MODELS.md](MODELS.md)) | Strata picks what suits the card, and says so in the log |
+| `MODEL` | model size: `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `Q2_0`, `UD-Q4_K_XL`, `SQ-20` / `SQ-15` / `SQ-10`, `GSQ-RCO-IQ3_S`, `UD-Q4_K_XL` (Inkling-2-Mini), `SQ-64` / `SQ-96` / `SQ-128` (Hy4-Flash), ... ([MODELS.md](MODELS.md)) | Strata picks what suits the card, and says so in the log |
 | `FAMILY` | `qwen`, `qwen36`, `hy4-flash`, `inkling-2-mini`, `unsloth`, `gyro`, `coder`, `swift`, `nvfp4`; use `qwen` for the original ISTA-DASLab packs | installer recommendation; may differ by hardware |
 | `MODEL_PATH` | model files you already have: a folder or one `.gguf`, `.strata`, or Hugging Face `.safetensors` file/folder, **inside the container** (mount it with `-v`, `:ro` is fine) | download |
 | `ALLOW_DOWNLOAD` | `1`: go on and download the model although model files of the older layout were left unread in `/data/models` (see [From the older image](#from-the-older-image)) | stop |
@@ -146,7 +146,8 @@ screens; leave out what you do not care about.
 | `PARALLEL` | requests answered at the same time, 1 to 8 | fitted to the card |
 | `VISION` | `off`, `on` (the model reads pictures), `gpu`, `cpu`; the picture-reader file (about 0.9 GB) is downloaded with the model | `off` |
 | `KV` | conversation memory format: `int8`, `q4_0` (half the memory), `k8v4`, `fp16` | `int8` |
-| `DRAFTING` | which drafter guesses ahead: `auto`, `mtp`, `dflash2` or `off` | `auto` |
+| `DRAFTING` | which drafter guesses ahead: `auto` (uses a drafter that is already in `/data`; a start never downloads one), `mtp` or `dflash2` (named: downloaded once, at the start that asks for it), `off` | `auto` |
+| `LOOP` | Loop (2 steps), Qwen4-35B-A3B only: `on` runs the model's recurrent-depth pass twice per word (the Loop file, 147 MB, is downloaded once); `off` turns it off and clears an earlier `on` from the saved preset. Another family ignores it (one line in the log). Left out: the preset keeps what it has, Off on a first start | `off` |
 | `DRAFT_VOCAB` | which tokens the drafter may guess: `cjk` (with Chinese, Japanese and Korean), `en`, `cyrillic`, `fr`, `latin` or `arabic` (each with English and code) | picked from the container's languages, else `cjk` |
 | `GPU` / `GPUS` | card numbers as the monitor lists them, `0` or `0,1`; empty or `all` = the engine's choice. Changing it later makes the model's run settings again (the files stay) | all that fit |
 | `GPU_ROLES` | a role for each card, `1=main,0=helper` (`main`, `helper`, `off`; cards you do not name are off; not together with `GPU` / `GPUS`). Passed to `launch --gpu-roles`; see [MULTI_GPU.md](MULTI_GPU.md) | none |

@@ -9,6 +9,29 @@ conversations at the same time instead of waiting for each other.
 
 It is opt-in and changes nothing when the options are absent (#465; the engine part is PR #559).
 
+**If your agent or app sends small side requests between turns (titles, summaries, suggestions), start the engine with `--parallel 2`
+(`"parallel": 2`) so the chat stays cached.** With one slot such a request replaces the cached conversation and the next turn reads the
+whole history again; the second slot holds the side request instead. On Inkling-2-Mini it costs about 164 MiB of video memory (measured at 64K
+context on an RTX PRO 5000; the slot's fixed state is the same size on a 12 GB card). The default stays one slot.
+
+**Two long conversations at once (Inkling-2-Mini, `--parallel 2`, #7226).** An agent client that alternates its main conversation with a large
+request of its own (Claude Code's auto mode sends a safety check between two steps) used to evict each chat from slot 0 on every request, so every
+request read its whole prompt again while slot 1 stayed empty. Now a request that continues nothing takes an empty or the least recently used
+slot, whatever its size, while slot 0 holds a chat of 2,048 tokens or more that was used in the last 10 minutes; both chats keep their slots. This
+also holds with the DSpark drafter, which used to prefer slot 0 for every such request. The price: the chat in slot 1 decodes without drafts (the
+drafter works in slot 0 only). With two slots a third conversation (a title request) still takes the least recently used one; `--parallel 3` keeps three.
+`STRATA_INKLING_KEEP_CHATS=0` brings back the earlier routing; `STRATA_INKLING_KEEP_IDLE_S` changes the 10 minutes.
+
+> **Measured on:** RTX A4000 16 GB, Inkling-2-Mini SQ-15, strata-inkling 0.1.67 (CUDA 13), `--parallel 2`, context 16,384, one GPU, 62 GB RAM. Workload:
+> two chats of about 2,500 tokens and a new one of about 8,700 tokens alternating, two short title requests, thinking off, temperature 0, 128 new tokens,
+> through the Strata server. Five runs per case, old and new routing alternating, drafter on and off (individual runs in the 0221 triage notes). New routing:
+> the 5 requests that could continue a chat read 2,611 to 8,861 cached tokens (old: 0 of every request); first token 2.2 to 2.4 s became 0.17 to 0.22 s at
+> 2,500 tokens and 7.4 to 7.8 s became 0.41 to 0.70 s at 8,700; the workload read 19.4K prompt tokens instead of 45.5K and its first tokens summed to 18 s
+> instead of 38 to 40 s. Decode of the chat in slot 1 against the same request in slot 0 with the old routing: 0.95 to 0.97 with the drafter off;
+> with the drafter on 0.72 on the first request, about 1.0 on the next, and 1.3 to 1.4 for the 8,700-token chat (on this card the drafter was slower than
+> no drafter at that length). Random-word text gives the drafter little to accept, so the cost on text a drafter predicts well, or on a card where DSpark
+> doubles decode speed, is not measured here.
+
 **Qwen3.6-35B-A3B** has the same option on its own engine path (`"parallel": N`, `--batch N`, `--batch-mtp`, up to 8 slots, the same
 engine protocol and the same server): its numbers, what a slot costs and where setup recommends it are in [QWEN36.md](QWEN36.md).
 
@@ -53,6 +76,8 @@ running in batch windows in the first two arms; the pipelined path of the third 
 | `--batch-mtp`, one group | **89.2** | 3, 60 | 3.3 rows, 34.6 ms, 66-67% of the proposals accepted |
 | no `--batch-mtp`, one serial group | 77.3 | 2, 40 | 2.0 rows, 23.7 ms |
 | no `--batch-mtp`, `--batch-groups` unset (the 0.1.41 default: two pipelined groups of one slot) | 77.7 | 1, 20 | one row per group step |
+
+On SYCL with 2x Arc Pro B70 and all experts in VRAM (Swift 1.5 Flash-Next IQ2_XS, `"layer_split": "26"`, `--batch 2`, `--spec 4`), `--batch-mtp` with `--batch-groups 1` against the pipelined default (`--batch-groups 2`), two greedy requests at once: 102.9 against 84.9 tok/s (prose and code) and 84.1 against 74.7 (maths and an edit), each request's text the same as alone.
 
 That is +15.4% for `--batch-mtp` against serial windows without it (95% bootstrap interval of the ratio of medians
 +12.5% to +17.9%) and +14.8% against the pipelined default; the two arms without it tie. One stream alone decodes the
@@ -183,6 +208,22 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
   2048-8192 tokens) they decode for half as long as the chunk took (`STRATA_BATCH_DECODE_SHARE`, default 0.5), so
   a long prompt slows the others down instead of stopping them. The chunks are the ones one uninterrupted read
   takes, so the prompt's arithmetic is unchanged.
+  - **Busy-aware piece cap (opt-in, one GPU):** `STRATA_BATCH_ITL_TARGET_MS=T` (for example `100`) caps both the
+    borrowed prefill layout (`lend()`) and each prefill piece on a single GPU to roughly `T` ms (`T * measured_tok_s`,
+    floored at `STRATA_BATCH_ITL_MIN_CHUNK` or `max(512, stream_floor)` and aligned to 256 tokens) only while at least
+    one slot is actively decoding; when all slots are idle, prompts borrow and read in full chunks as before. Because a
+    capped read cuts its prompt into smaller pieces, the admitted prompt's logits may differ from a full-chunk read
+    (same chunk-size reduction order as a smaller `--prefill` chunk; with `--no-prefill-borrow`, decoding slots stay
+    100% GPU-resident with unchanged arithmetic). (Latency-budget prefill sizing follows Perence's compute+BW chunk
+    sizing, MIT, and vLLM's chunked-prefill token budget, Apache-2.0.)
+  - **Two-way disjoint CUDA Green Contexts (opt-in, one GPU with `--no-prefill-borrow` + `STRATA_BATCH_CONCURRENT_READ=1`):**
+    `STRATA_GREEN_PREFILL_SMS=N` requests prefill SMs. Unset, empty or nonpositive disables the split.
+    Use `--serve` and set `--batch` to at least 2. The planner rounds up to alignment (at least 8 SMs) and caps the request
+    to leave room for decode. Check the startup log for the actual split. Decode streams and graphs use the rest.
+    `STRATA_GREEN_PREFILL_MIN_TOKENS` sets the minimum concurrent chunk size for the prefill partition (default
+    `512` tokens; zero or negative allows every eligible chunk). This needs CUDA 12.4+ headers and a driver with
+    Green Context support including `cuGreenCtxStreamCreate`. Otherwise the engine uses the default streams.
+    (Two-way disjoint partitioning follows Perence, MIT.)
 - **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
   half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
   so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
@@ -192,6 +233,16 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for
   a client that drops the reply's thinking from the history (the checkpoint matches up to the new turn). A new
   conversation takes an empty slot, else the one used longest ago.
+- **Inkling-2-Mini keeps one conversation per slot, and the server knows where it is** (0.2.21). The engine resumes a next turn
+  from the whole stream the slot holds or from the checkpoint at the end of the previous prompt (the reply's hidden thinking is
+  never sent back, so the stream alone rarely matches). The server records both for every slot, including slot 0, which is
+  the solo path (`GEN`, where the DSpark drafter works): a follow-up goes to the slot that holds its start, and with
+  `--parallel 2` or more a short request that continues nothing (a client's title or translation request between two turns,
+  under 2,048 tokens) goes to another slot while slot 0 holds a conversation of 2,048 tokens or more. With `--parallel 1`
+  there is no other slot: such a request replaces the conversation and the next turn reads it again. A second slot costs
+  little video memory (about 160 MiB at 64K context on an RTX PRO 5000), so `--parallel 2` is the way to keep an agent's
+  conversation next to a client's helper requests. Requests with tools replay the empty thinking turn the prompt ends with,
+  so their history extends the previous prompt too (`serve/inkling_dialect.py`).
 - Slots are assigned so that consecutive requests land in different pipeline groups (`--batch-groups`).
 - A client that disconnects stops its slot (`BSTOP`); the others go on.
 

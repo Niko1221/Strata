@@ -83,6 +83,7 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
   const [sentMessages, setSentMessages] = useState<HelperMessage[]>([]);
   const [updating, setUpdating] = useState(false);
   const [problem, setProblem] = useState('');
+  const [notice, setNotice] = useState('');
   const [stopping, setStopping] = useState(false);
   const ime = useImeKeys();
   const logRef = useRef<HTMLOListElement>(null);
@@ -124,7 +125,10 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
     if (!sessionId) { showLog(); return; }
     try {
       const { opened } = await api.post<{ opened: boolean }>('/api/chat/helper/window', { sessionId, helperId: a.id, name: a.name });
-      if (!opened) showLog();
+      if (!opened) {
+        setNotice(tr('Opened helper log here (separate windows require the desktop app).'));
+        showLog();
+      }
     } catch (e) {
       setProblem(plainFailureText(e instanceof Error ? e.message : String(e)).message);
     }
@@ -214,26 +218,28 @@ export function SubagentRow({ agent: a, now = Date.now(), sessionId, record, onR
       <p title={a.description}>{tr(a.description)}</p>
       <div className="subagent-row__actions">
         {!panel && (a.status === 'failed' || a.steps?.length || messages.length) ? <Btn size="sm" onClick={showLog}>{tr('View log')}</Btn> : null}
-        {!panel && sessionId && <Btn size="sm" onClick={() => void openNativeWindow()}>{tr('Open window')}</Btn>}
-        {sessionId && canStop && <Btn size="sm" variant="danger" disabled={stopping} onClick={() => void stop()}>{tr(stopping ? 'Stopping…' : 'Stop helper')}</Btn>}
         {canMessage && !panel && <Btn size="sm" aria-expanded={writing} onClick={() => setWriting(v => !v)}>{tr('Message this helper')}</Btn>}
-        {sessionId && !canStop && <Btn size="sm" disabled={updating || busy}
+        {sessionId && canStop && <Btn size="sm" variant="danger" disabled={stopping} onClick={() => void stop()}>{tr(stopping ? 'Stopping…' : 'Stop helper')}</Btn>}
+        {panel && sessionId && <Btn size="sm" variant="ghost" onClick={() => void openNativeWindow()}>{tr('Open window')}</Btn>}
+        {sessionId && !canStop && <Btn size="sm" variant="ghost" disabled={updating || busy}
           onClick={() => void changeArchive(archived ? 'restore' : 'archive')}>{tr(archived ? 'Restore' : 'Archive')}</Btn>}
         {onRemove && !canStop && <Btn size="sm" variant="ghost" disabled={updating || busy} onClick={onRemove}>{tr('Remove')}</Btn>}
       </div>
       {!panel && writing && replyForm}
       {tr(helperRanLong(a.status, duration) ? <p className="small subagent-row__note" role="status">{tr("This helper has been working for over 30 minutes.")}</p> : null)}
       {tr(sent ? <p className="small subagent-row__note" role="status">{tr('Sent to {0}.', [a.name])}</p> : null)}
+      {tr(notice ? <p className="small muted subagent-row__note" role="status">{notice}</p> : null)}
       {tr(problem ? <p className="small inline-error subagent-row__note" role="alert">{problem}</p> : null)}
     </div>
     <div className="subagent-row__metrics"><span>{tr(compactTokens(a.tokens))}{tr(' tok')}</span><span>{tr(elapsed(duration))}</span></div>
     {panel ? <>{threadHistory}{logEntries}<div className="subagent-work__composer">{replyForm}</div></> : !onOpenWork && <Dialog open={log} title={tr('{0} · log', [a.name])} wide onClose={() => setLog(false)} actions={<>{sessionId && canStop && <Btn size="sm" variant="danger" disabled={stopping} onClick={() => void stop()}>{tr(stopping ? 'Stopping…' : 'Stop helper')}</Btn>}<Btn onClick={() => setLog(false)}>{tr('Done')}</Btn></>}>
-      <p>{a.description}</p>
+      <p>{tr(a.description)}</p>
       <p className="small muted">{tr('Status: ')}{tr(state.label)} · {tr(elapsed(duration))} · {tr(compactTokens(a.tokens))}{tr(' tokens')}</p>
       {threadHistory}
       {logEntries}
       {replyForm}
       {tr(sent ? <p className="small subagent-row__note" role="status">{tr('Sent to {0}.', [a.name])}</p> : null)}
+      {tr(notice ? <p className="small muted subagent-row__note" role="status">{notice}</p> : null)}
       {tr(problem ? <p className="small inline-error subagent-row__note" role="alert">{problem}</p> : null)}
     </Dialog>}
   </div>;

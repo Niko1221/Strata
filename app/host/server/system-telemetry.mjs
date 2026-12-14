@@ -1,7 +1,7 @@
 /** Host counters. CPU sockets are measured only when their logical CPU IDs are known. */
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { createPowerShellLoop, endWithHost } from './windows-poll.mjs';
+import { createPowerShellLoop, endWithHost, untrackWithHost } from './windows-poll.mjs';
 import { readFile, readdir } from 'node:fs/promises';
 import { availableMemoryGb } from './hardware.mjs';
 import { probe } from './util.mjs';
@@ -70,7 +70,16 @@ function windowsDisks() {
   return windowsReader.read();
 }
 
-async function disks() {
+/** Ends the Windows disk-counter PowerShell loop when the Monitor has been idle. */
+export function stopSystemTelemetry() {
+  if (windowsReader) {
+    windowsReader.stop();
+    untrackWithHost(windowsReader);
+    windowsReader = null;
+  }
+}
+
+async function disks({ windowsPoll = true } = {}) {
   try {
     if(process.platform==='linux') {
       const [raw,devices]=await Promise.all([readFile('/proc/diskstats','utf8'),readdir('/sys/block')]);
@@ -78,6 +87,7 @@ async function disks() {
     }
     if(process.platform==='darwin')return parseMacDiskCounters(await probe('ioreg',['-r','-c','IOBlockStorageDriver','-l'],1500));
     if(process.platform==='win32') {
+      if (!windowsPoll) return null;
       return windowsDisks();
     }
   } catch { /* An unsupported counter stays unavailable. */ }
@@ -86,12 +96,12 @@ async function disks() {
 
 export function createSystemSampler() {
   let previousCpu=null,previousDisk=null,lastRate={readMbs:null,writeMbs:null};
-  return async processors => {
+  return async (processors, { windowsPoll = true } = {}) => {
     const current=os.cpus(),time=Date.now();
     const cpuLoad=cpuUtilization(previousCpu,current,current.map((_,i)=>i));
     const cpus=processors.map(p=>({id:p.id,utilizationPct:cpuUtilization(previousCpu,current,p.logicalIds??(processors.length===1?current.map((_,i)=>i):[]))}));
     previousCpu=current;
-    const [available,counters]=await Promise.all([availableMemoryGb(process.platform),disks()]);
+    const [available,counters]=await Promise.all([availableMemoryGb(process.platform),disks({ windowsPoll })]);
     let rate=lastRate;
     if(!(counters&&counters.at!==undefined&&previousDisk?.counters?.at===counters.at)) {
       rate=diskRate(previousDisk,counters,time);

@@ -1,3 +1,4 @@
+import '../styles/gpu-roles.css';
 import { tr } from '../lib/i18n';
 import { useId, useState } from 'react';
 import { Btn, Icon } from './ui';

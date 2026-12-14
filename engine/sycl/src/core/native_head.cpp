@@ -7,6 +7,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <climits>
 #include <cstdio>
@@ -164,8 +165,10 @@ const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
     if (host_) sycl::free(host_, dpct::get_in_order_queue());
-    else if (dev_)
+    else if (dev_) {
+        strata::device_alloc_unregister((void *) dev_);
         sycl::free((void *) dev_, dpct::get_in_order_queue()); // the VRAM fallback below
+    }
 }
 
 bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
@@ -205,7 +208,10 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
         in the migrated code and was removed or replaced with 0. You may need to
         check the migrated code.
         */
-        if (DPCT_CHECK_ERROR(host_ = (void *)sycl::malloc_host(
+        size_t free_b = 0, total_b = 0;
+        const bool want_vram = strata::core::kCompiledGeometry.n_embd != 2560 &&
+            (dpct::get_current_device().get_memory_info(free_b, total_b), free_b > bytes_ + (4ULL << 30));
+        if (want_vram || DPCT_CHECK_ERROR(host_ = (void *)sycl::malloc_host(
                                  bytes_, dpct::get_in_order_queue())) != 0) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
             // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
@@ -237,7 +243,8 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
                       " MiB, nor place it in VRAM";
                 return false;
             }
-            std::fprintf(stderr, "strata: native embedding: cannot pin %llu MiB, kept in VRAM instead\n",
+            std::fprintf(stderr, "strata: native embedding: %s (%llu MiB in VRAM)\n",
+                         want_vram ? "placed directly in VRAM" : "cannot pin, kept in VRAM instead",
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
         } else {

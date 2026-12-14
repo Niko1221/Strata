@@ -15,7 +15,8 @@
 #   PARALLEL      requests answered at the same time, 1 to 8 (empty: fit to the card)
 #   VISION        off | on | gpu | cpu  (pictures; the picture reader file is downloaded with the model)
 #   KV            int8 | q4_0 | k8v4 | fp16  (conversation memory format)
-#   DRAFTING      auto | mtp | dflash2 | off  (which drafter guesses ahead)
+#   DRAFTING      auto | mtp | dflash2 | off  (which drafter guesses ahead; auto uses one that is already in /data and never downloads at a start, mtp / dflash2 name it and fetch it once)
+#   LOOP          on | off  (Loop (2 steps), Qwen4-35B-A3B only; off unless asked; another family: ignored with one line)
 #   DRAFT_VOCAB   cjk | en | cyrillic | fr | latin  (which tokens the drafter may guess; every one but cjk keeps English and code)
 #   GPU / GPUS    card numbers, e.g. 0 or 0,1 (empty or "all": the engine's choice)
 #   GPU_ROLES     a role for each card, e.g. 1=main,0=helper (main, helper or off; cards you do not name are off; not together with GPU / GPUS)
@@ -189,16 +190,20 @@ preset_exists=""
 if "$STRATA" launch --list-presets --output json 2>/dev/null | grep -q "\"name\": *\"$PRESET\""; then preset_exists=1; fi
 
 model_path="${MODEL_PATH:-${GGUF_DIR:-}}"
+has_model_file() {
+  for candidate in "$@"; do
+    [ -f "$candidate" ] && return 0
+  done
+  return 1
+}
 if [ -n "$model_path" ]; then
   # a folder that is not mounted (or a typo) must not end as "missing /xxx.gguf" after a minute of setup, and must never turn into a download
   if [ ! -e "$model_path" ]; then
     die "MODEL_PATH=$model_path is not in the container, so no model file can be found there. Mount your folder at that place, for example: -v /srv/gguf/IQ3_XXS:$model_path:ro (docs/DOCKER.md, \"Files you already have\"). Nothing was downloaded." 2
   elif [ -d "$model_path" ] \
-    && ! ls "$model_path"/*.gguf >/dev/null 2>&1 \
-    && ! ls "$model_path"/*.strata >/dev/null 2>&1 \
-    && ! ls "$model_path"/*.safetensors >/dev/null 2>&1 \
-    && ! { [ -f "$model_path/model.safetensors.index.json" ] && ls "$model_path"/tensors/*.safetensors >/dev/null 2>&1; }; then
-    sub=$(find "$model_path" -maxdepth 2 \( -name '*.gguf' -o -name '*.strata' -o -name '*.safetensors' \) 2>/dev/null | head -1)
+    && ! has_model_file "$model_path"/*.gguf "$model_path"/*.strata "$model_path"/*.safetensors \
+    && ! { [ -f "$model_path/model.safetensors.index.json" ] && has_model_file "$model_path"/tensors/*.safetensors; }; then
+    sub=$(find "$model_path" -maxdepth 2 -xtype f \( -name '*.gguf' -o -name '*.strata' -o -name '*.safetensors' \) 2>/dev/null | head -1)
     if [ -n "$sub" ]; then
       die "MODEL_PATH=$model_path has no .gguf, .strata or .safetensors files directly in it, but there are some in ${sub%/*}. Set MODEL_PATH=${sub%/*} (the folder that holds the shards of one model). Nothing was downloaded." 2
     fi
@@ -243,6 +248,18 @@ if [ -n "$roles" ]; then
 fi
 [ -n "${STRATA_SET:-}" ] && { for kv in $STRATA_SET; do set -- "$@" --set "$kv"; done; have=1; }
 [ -n "${DRAFTING:-}" ] && { set -- "$@" --drafting "$DRAFTING"; have=1; }
+# LOOP=on|off: Loop (2 steps), Qwen4-35B-A3B only, off unless asked. It goes through `launch --loop`, the same path the app and the Terminal use, so off really clears an earlier on in the saved
+# preset (the key, the flags in both spellings and the person's copy of them). Another family: said once and left out (the launcher would say it too).
+if [ -n "${LOOP:-}" ]; then
+  case "$(printf '%s' "$LOOP" | tr 'A-Z' 'a-z')" in
+    off|no|false|0) loop_word=off ;; on|yes|true|1) loop_word=on ;;
+    *) die "LOOP=$LOOP is not one of on, off." 2 ;;
+  esac
+  case "$(printf '%s' "${FAMILY:-}" | tr 'A-Z' 'a-z')" in
+    ""|qwen4*) set -- "$@" --loop "$loop_word"; have=1 ;;
+    *) say "LOOP=$LOOP is for Qwen4-35B-A3B only, so it is ignored for FAMILY=$FAMILY." ;;
+  esac
+fi
 [ -n "${DRAFT_VOCAB:-}" ] && { set -- "$@" --draft-vocab "$DRAFT_VOCAB"; have=1; }
 [ -n "$key" ] && { set -- "$@" --api-key-env STRATA_LAUNCH_KEY; }
 

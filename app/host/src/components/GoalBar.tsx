@@ -6,7 +6,8 @@ import { plainFailureText } from '../lib/plain-errors';
 import { Btn, Dialog, Icon, IconBtn } from './ui';
 
 /** The words after the objective: where the goal is, in one short phrase. */
-export function goalStatusText(goal: Goal): string {
+export function goalStatusText(goal: Goal, awaitingQuestion = false): string {
+  if (awaitingQuestion && goal.phase !== 'complete') return tr('Waiting for your answer');
   switch (goal.phase) {
     case 'paused': return tr('Paused');
     case 'blocked': return goal.blocked || tr('Needs you');
@@ -22,6 +23,7 @@ export function goalStatusText(goal: Goal): string {
 export function GoalBar({ chatId }: { chatId: string | null | undefined }) {
   const goal = useGoal(chatId);
   const streaming = useStore(s => s.streaming);
+  const awaitingQuestion = useStore(s => !!(chatId && s.agentAsks[chatId]?.length));
   const [editing, setEditing] = useState(false), [removing, setRemoving] = useState(false), [text, setText] = useState(''), [busy, setBusy] = useState(false);
   useEffect(() => { setEditing(false); setRemoving(false); }, [chatId]);
   if (!chatId || !goal) return null;
@@ -35,7 +37,7 @@ export function GoalBar({ chatId }: { chatId: string | null | undefined }) {
   return <>
     <div className="goalbar" data-phase={goal.phase} role="group" aria-label={tr("Goal")}>
       <Icon name={goal.phase === 'complete' ? 'check' : 'bolt'} size={16}/>
-      <span className="goalbar__text" title={goal.objective}><strong>{tr("Goal")}</strong><span> · {goal.objective}</span><span className="goalbar__state"> · {goalStatusText(goal)}</span></span>
+      <span className="goalbar__text" title={goal.objective}><strong>{tr("Goal")}</strong><span> · {goal.objective}</span><span className="goalbar__state"> · {goalStatusText(goal, awaitingQuestion)}</span></span>
       {goal.phase !== 'complete' ? (resumable
         ? <IconBtn name="play" title={tr("Resume the goal")} size={16} disabled={busy || streaming} onClick={() => void run(() => resumeGoal())}/>
         : <IconBtn name="pause" title={tr("Pause the goal")} size={16} disabled={busy} onClick={() => void run(() => goalAction(chatId, 'pause'))}/>) : null}

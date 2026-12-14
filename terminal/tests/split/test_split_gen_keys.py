@@ -16,13 +16,13 @@ ACCEPTED = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty
             "pcie_frac", "spec_min_p", "pipe", "aux_cpus", "cvec", "img_keys"}
 # keys the server does not send to a split engine: pen_from is dropped (StrataEngine.pen_from_key), logprobs / allowed / logit_bias are refused with a 400 first
 # (refuse_for_split, logit_bias.validate_request)
-DROPPED = {"pen_from"}
+DROPPED = {"pen_from", "loop_passes", "loop_cd_omega", "loop_cd_thinking"}   # the loop keys: StrataEngine.sampling_keys(split=True) leaves them out (the split engine has no loop)
 REFUSED = {"logprobs", "allowed", "logit_bias"}
 # keys only other engines are sent: the prefill-only request of serve/split.py,
 # and hold (the thinking budget's GEN hold=N:ID): the server sends it only to an engine whose READY line says "hold" (a --batch engine: "holdb" too), which is the
 # single-card engine (src/program/generate.cpp prints "READY <ctx> stop hold holdb"); the split engine says "READY <ctx> stop" (sfnx.cpp), so it is never sent it, and
 # the server also refuses it for a split engine by name (Service._run).  Sent to a split engine anyway, parse_gen would end the request with "GEN: unknown key hold".
-OTHER_ENGINES = {"prefill", "hold", "image"}   # image: Hy4-Flash only (serve/hy4_kind.py): `image=<path>`, sent only when strata_hy4_images is set, i.e. to the strata-hy4 engine
+OTHER_ENGINES = {"prefill", "hold", "image", "loop_passes", "loop_cd_omega", "loop_cd_thinking"}   # loop_*: the Loop (2 steps) adapter of Qwen4-35B-A3B (Q4-LOOP), sent only to the qwen4exp engine when Loop is on; image: Hy4-Flash only (serve/hy4_kind.py): `image=<path>`, sent only when strata_hy4_images is set, i.e. to the strata-hy4 engine
 
 
 def server_keys() -> set[str]:
@@ -54,6 +54,15 @@ class SplitGenKeys(unittest.TestCase):
         self.assertEqual(sorted(sent - known), [], "a GEN key the server sends that nobody classified for the split engine")
         for must in ("pen_from", "logprobs", "allowed", "temperature", "penalty_last_n", "seed"):
             self.assertIn(must, sent, f"{must}: the parse of serve/server.py no longer finds it (update this test)")
+
+    def test_the_loop_keys_are_not_sent_to_a_split_engine_and_are_to_the_others(self):
+        from serve import server
+
+        req = {"loop_passes": 1, "loop_cd_omega": 0.5, "loop_cd_thinking": True}
+        self.assertEqual(server.StrataEngine.sampling_keys(req, split=True), "")
+        sent = server.StrataEngine.sampling_keys(req)
+        for key in ("loop_passes=1", "loop_cd_omega=0.5", "loop_cd_thinking=1"):
+            self.assertIn(key, sent)
 
     def test_hold_is_only_for_an_engine_that_says_hold_and_the_split_engine_never_does(self):
         """The server sends `hold` only to an engine whose READY line says "hold" (the --batch slots: "holdb"); the split engine's READY line says neither, and

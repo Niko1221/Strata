@@ -1,6 +1,9 @@
 /** The newest line of the model's reasoning, trimmed for one compact row (while it is still reasoning, the row shows what it is thinking about). */
 export function lastReasoningLine(text: string | undefined, max = 110): string {
-  const lines = String(text ?? '').split(/\r?\n/).map(l => l.replace(/^[\s>*#\-•\d.]+/, '').replace(/[*_`]/g, '').trim()).filter(Boolean);
+  const lines = String(text ?? '')
+    .split(/\r?\n/)
+    .map(l => l.replace(/^[\s>*#\-•\d.]+/, '').replace(/[*_`]/g, '').replace(/([a-z])\.([A-Z])/g, '$1. $2').trim())
+    .filter(Boolean);
   const line = lines.at(-1) ?? '';
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
