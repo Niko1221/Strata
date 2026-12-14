@@ -75,6 +75,13 @@ MAIN_ROUTE_FOR_LEGACY = False
 #:   RTX 5090 held at 16 GB, v2 Compact (fits):  main 7855 / -, 340.0 / 328.2 / 443.1 / 504.2   q4-lite 8370 / 7685, 338.0 / 319.9 / 308.8 / 319.2
 #: Intel (sycl) v2 follows after the picture-budget check; AMD (hip) is the owner's.  An engine without the word keeps v2 on q4-lite (its main route lost: 46 / 28 against 77 / 74 tok/s above).
 MAIN_ROUTE_FOR_LEGACY_BACKENDS = ("cuda",)
+#: ... and on the backends listed here a tier on the main route also runs several requests at once (`"parallel": N`, the engine's `--batch N` batch slots, written by the generic server path, up to MAIN_PARALLEL_MAX), the route
+#: rule above being the same with one request or several.  EMPTY today: ONE-ENG/PAR 2026-12-14 (RTX 4090 24 GB, Linux, v3 Compact, the real server, greedy, 200 tokens, N chats started together, STRATA_SLOT_KV_ELASTIC=1; table in
+#: docs/QWEN4_35B.md, "Several requests at once on the main route") found the main engine correct with slots, with the MTP drafter (one request) and with pictures, but behind strata-q4-lite: whole card N = 2 / 3 / 4, 1K prompt, aggregate
+#: tok/s 155 / 185 / 194 against 170 / 214 / 245 (8K prompt 81 / 84 / 85 against 84 / 98 / 103); card held to 16 GB: 41 / 47 / 58 against 102 / 86 / 65, per chat 22 / 18 / 17 against 71 / 42 / 25 tok/s.  The route goes to main for N > 1 only where
+#: main is at least as fast at every N; add "cuda" here when an engine does that.  Intel Arc and AMD keep strata-q4-lite for N > 1 (no slots measured there).
+MAIN_PARALLEL_BACKENDS = ()
+MAIN_PARALLEL_MAX = 8      # the engine's batch window holds eight rows without a layer split (docs/BATCHING.md); a larger request is capped there, with its own line
 
 
 def qwen4_on_main_forced(env: dict | None = None) -> bool | None:
@@ -178,7 +185,8 @@ def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=Non
 def uses_main_converter(build=None, backend=None, *, env: dict | None = None, components=None, parallel: int = 1, vram_gib=None, ctx=None, model_bytes=None, ram_gib=None, pictures: bool | None = None) -> bool:
     """Is this build a `.strata` tier running on the main `strata` engine on CUDA / HIP / SYCL (converted dense GGUF + in-place `.strata` experts)?  By the switch, else by the default rule (qwen4_on_main_enabled).
     `vram_gib`, `ctx` and `model_bytes` (the installed file's size) are what the rule judges the fit with; a caller that does not know them gets the card read where possible and the current pin.
-    Per plan §8 Q1, multi-request runs (`parallel > 1`) stay on `strata-q4-lite` until continuous batching is enabled on the main Qwen4 route."""
+    Several requests at once (`parallel > 1`): on the backends of MAIN_PARALLEL_BACKENDS (NVIDIA) the main route takes them too, as `--batch N` of the engine's batch slots (measured, MAIN_PARALLEL_BACKENDS below); on
+    the others (AMD, Intel Arc: not measured there) they stay on `strata-q4-lite`, as plan §8 Q1 said for every backend until continuous batching was enabled on the main Qwen4 route."""
     if build not in BUILDS:
         return False
     be = str(backend or "cuda").strip().lower()
@@ -188,7 +196,7 @@ def uses_main_converter(build=None, backend=None, *, env: dict | None = None, co
         par = int(parallel if parallel is not None else 1)
     except (TypeError, ValueError):
         par = 1
-    if par > 1:
+    if par > 1 and be not in MAIN_PARALLEL_BACKENDS:
         return False
     return qwen4_on_main_enabled(env=env, components=components, build=build, backend=be, vram_gib=vram_gib, ctx=ctx, model_bytes=model_bytes, ram_gib=ram_gib, pictures=pictures)
 
@@ -728,8 +736,17 @@ def strata_vision_ready() -> bool:
 
 
 def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
-    """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag."""
-    return uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs) and str(backend or "").lower() != "sycl"          # Intel Arc: no slots until a gate says so
+    """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag; or a tier on the main route on NVIDIA (main_parallel_offered)."""
+    if str(backend or "").lower() == "sycl":
+        return False                                          # Intel Arc: no slots until a gate says so
+    return (uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
+
+
+def main_parallel_offered(build=None, backend=None, *, env: dict | None = None, components=None) -> bool:
+    """Does this tier run on the main `strata` engine with the choice of several requests at once (its `--batch N` slots)?  A tier whose route is main (uses_main_converter, judged for one request: the route rule is the
+    same for N) on a backend of MAIN_PARALLEL_BACKENDS."""
+    be = str(backend or "cuda").strip().lower()
+    return be in MAIN_PARALLEL_BACKENDS and uses_main_converter(build, be, env=env, components=components)
 
 
 def parallel_free_gib(vram_gib) -> float:
@@ -798,6 +815,8 @@ def parallel_for(build=None, vram_gib=None, ctx=None, loop_on=False, backend=Non
     (an AMD card is not measured: 1 there, a person can still ask, also under `STRATA_HALO_Q4=1` on a Strix Halo)."""
     if loop_on or not parallel_offered(build, backend, env=env, archs=archs):
         return 1
+    if main_parallel_offered(build, backend, env=env):
+        return 1   # a tier on the main route: several requests at once are the person's choice (Concurrent requests, --parallel N); the rule below is strata-q4-lite's (its slots cost the experts' room, the main route's cost more: slot_sessions in the engine log)
     if str(backend or "cuda").lower() != "cuda":
         return 1   # an AMD card keeps the released one request, also under STRATA_HALO_Q4=1 (REVIEW-STRIX M8: a 128K multi-slot start was never shown; --parallel N is still honoured when a person asks)
     return parallel_default(build, vram_gib, ctx)
@@ -824,8 +843,8 @@ def parallel_args(n, build=None, backend=None, loop_on=False, *, env: dict | Non
         n = int(n)
     except (TypeError, ValueError):
         return []
-    if loop_on or n <= 1 or not parallel_offered(build, backend, env=env, archs=archs):
-        return []
+    if loop_on or n <= 1 or not parallel_offered(build, backend, env=env, archs=archs) or main_parallel_offered(build, backend, env=env):
+        return []                                             # (a tier on the main route gets its slots from the server's generic `--batch N`, serve/server_parts/engines.py parallel_args: never `--parallel N` of the standalone host)
     return [STRATA_BUILD_FLAGS["parallel"], str(min(n, PARALLEL_MAX))]
 
 

@@ -510,7 +510,28 @@ def with_exact_default_env(cfg: dict, env: dict, *, archs=None, announce: bool =
     return env
 
 
-EXACT_DEFAULT_NOTE = "this card runs the engine's EXACT form by default ({names}); set STRATA_HALO_Q4=0 or STRATA_RDNA23=0 in the config's env (or the environment) to turn it off"
+SLOT_KV_ENV = "STRATA_SLOT_KV_ELASTIC"
+SLOT_KV_ENV_NAMES = (SLOT_KV_ENV, "STRATA_SHARED_KV_POOL")
+
+
+def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = True) -> dict:
+    """env for a main-route Qwen4 start (a `.strata` tier converted for the main `strata` engine, NVIDIA) with several requests at once: STRATA_SLOT_KV_ELASTIC=1, so each batch slot maps K/V only for the cells its
+    chat reaches (the engine otherwise reserves the whole --max-context for every slot: 1.55 GiB a slot at 128K, which at 3 or 4 slots takes the experts' room on a 24 GB card and decode falls 4x; ONE-ENG/PAR 2026-12-14,
+    docs/QWEN4_35B.md).  Called with the config's own env already in `env`: a name of the engine's slot-K/V switches there (from the person's shell or the config, =0 too) leaves it alone.  Nothing for one request,
+    for strata-q4-lite (its slots grow on demand already), the GGUF build, a Mac or another backend."""
+    from strata_control import qwen4_family
+    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or not qwen4_family.is_main_converted_config(cfg, args):
+        return env
+    asked = _requested_parallel([str(a) for a in args], cfg)
+    if not asked or asked < 2 or any(name in env for name in SLOT_KV_ENV_NAMES):
+        return env
+    env[SLOT_KV_ENV] = "1"
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {asked} requests at once: each request slot keeps K/V only for the cells its chat uses ({SLOT_KV_ENV}=1; =0 in the config's env turns it off)", flush=True)
+    return env
+
+
+EXACT_DEFAULT_NOTE ="this card runs the engine's EXACT form by default ({names}); set STRATA_HALO_Q4=0 or STRATA_RDNA23=0 in the config's env (or the environment) to turn it off"
 
 
 def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> list:
