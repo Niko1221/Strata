@@ -212,6 +212,8 @@ def parser() -> argparse.ArgumentParser:
     models_move.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
     from strata_cli import tier_update_cmd
     tier_update_cmd.add_parser(models_sp)
+    from strata_cli import route_move_cmd
+    route_move_cmd.add_parser(models_sp)
     from strata_cli import drafting_cmd
     drafting_cmd.add_parser(sp)
     from strata_cli import split_cmd
@@ -621,6 +623,9 @@ def _models(a: argparse.Namespace) -> int:
     if a.models_command == "update":
         from strata_cli import tier_update_cmd
         return tier_update_cmd.run(a)
+    if a.models_command == "move-to-main":
+        from strata_cli import route_move_cmd
+        return route_move_cmd.run(a)
     if a.models_command == "remove":
         return _models_remove(a)
     if a.models_command == "reset":

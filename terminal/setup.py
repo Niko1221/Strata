@@ -869,7 +869,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
-from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit, qwen4_update  # noqa: E402
+from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
@@ -12558,6 +12558,99 @@ def update_tier_main(cfg_path: Path) -> int:
     return 2 if (res.get("failed") and not res.get("needed") and "could not be read" in str(res.get("note"))) else 0
 
 
+MOVE_RESULT_PREFIX = "MOVE-RESULT "
+
+
+def qwen4_move_tokenizer(cfg: dict, strata: Path) -> dict | None:
+    """The four published tokenizer files the conversion reads ({name: path}), found where the install left them and never downloaded: the model's own `packs/<tag>/tokenizer-hf`, a `tokenizer/` folder or the folder
+    of the tier file, and the three small ones as they ship with Strata.  None when one is nowhere (the move then stays where it is and says so)."""
+    runtime = Path(str(cfg.get("tokenizer") or ""))
+    dirs = [d for d in (runtime.parent / (qwen4_family.TOKENIZER_DIR + "-hf") if cfg.get("tokenizer") else None, strata.parent / qwen4_family.TOKENIZER_DIR, strata.parent) if d is not None]
+    shipped = ROOT / "tests" / "data" / "qwen4"
+    got: dict = {}
+    for name in qwen4_family.TOKENIZER_FILES:
+        p = qwen4_tokenizer_find(name, dirs)
+        if p is None and name != qwen4_family.TOKENIZER_FILE and (shipped / name).is_file():
+            p = shipped / name
+        if p is None:
+            return None
+        got[name] = p
+    return got
+
+
+def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None, components=None, vram_gib=None, ram_gib=None, reader=None, tok=None) -> dict:
+    """The one-time move of an installed Qwen4 .strata run config from `strata-q4-lite` to the main `strata` route, when the route rule says main for it now (qwen4_move.of_config: the rule, the files, the free disk,
+    the picture reader).  NOTHING IS DOWNLOADED (acquisition is forbidden for the whole move): the conversion (qwen4_main_prepare_if_needed: the dense GGUF, the engine pack, the profile, the draft layer, the
+    picture reader's mmproj) is made from the files that are on the disk; a step that is made already is skipped, so an interrupted move goes on where it stopped.  The run config is written only after all of it
+    worked, whole or not at all (a temporary file and os.replace; the earlier one is kept as <name>.bak): on a short disk, a failed conversion or a config that cannot be written the file is untouched and the
+    next run tries again.  What the config had stays: the picture setting (its budget: the kept vision section's max_tokens, else the reader's default), the draft layer's choice, every ui_* key, the person's own args.
+    Returns {"needed", "moved", "failed", "reason", "note", "minutes", "seconds", "build"}; `free_bytes`, `env`, `components`, `vram_gib`, `ram_gib`, `reader` and `tok` are for tests."""
+    res = {"needed": False, "moved": False, "failed": False, "reason": None, "note": "", "minutes": None, "seconds": None, "build": None}
+    try:
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        return {**res, "failed": True, "note": f"{cfg_path}: could not be read ({e})"}
+    info = qwen4_move.of_config(cfg, env=env, components=components, vram_gib=vram_gib, ram_gib=ram_gib, free_bytes=free_bytes, reader=reader)
+    if info is None:
+        return res
+    build = info["build"]
+    res.update(needed=True, build=build, minutes=info["minutes"])
+    if not info["ok"]:
+        warn(info["note"])
+        return {**res, "reason": info["reason"], "note": info["note"]}
+    args = [str(a) for a in (cfg.get("args") or [])]
+    strata = Path(qwen4_family.model_arg(args))
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    tok = tok if tok is not None else qwen4_move_tokenizer(cfg, strata)
+    if tok is None:
+        note = "The tokenizer files are not beside the model, so the faster engine cannot be prepared. The model keeps running as it is."
+        warn(note)
+        return {**res, "failed": True, "reason": "tokenizer", "note": note}
+    rd = reader if reader is not None else (qwen4_move.reader_path(be, components) if info["pictures"] else None)
+    say(qwen4_move.preparing_line(build))
+    t0 = time.monotonic()
+    folder = strata.parent
+    try:
+        with acquisition.forbidden():
+            out = qwen4_main_prepare_if_needed(cfg, models_folder=folder, tok=tok, reader=rd, free_bytes=free_bytes, env=env, components=components, vram_gib=vram_gib)
+    except (SystemExit, subprocess.SubprocessError, OSError, ValueError, acquisition.AcquisitionRefused) as e:
+        note = f"The model could not be prepared for the faster engine ({e}). It keeps running as it is, and the next Load tries again."
+        warn(note)
+        return {**res, "failed": True, "reason": "convert", "note": note, "seconds": round(time.monotonic() - t0, 1)}
+    res["seconds"] = round(time.monotonic() - t0, 1)
+    if out is cfg or not qwen4_family.is_main_converted_config(out):
+        note = "The model could not be prepared for the faster engine. It keeps running as it is, and the next Load tries again."
+        warn(note)
+        return {**res, "failed": True, "reason": "convert", "note": note}
+    if info["pictures"] and not isinstance(out.get("vision"), dict):                # pictures were on and the reader's files did not come out: not a move that drops them
+        note = "The picture reader could not be prepared for the faster engine. The model keeps running as it is, and the next Load tries again."
+        warn(note)
+        return {**res, "failed": True, "reason": "pictures", "note": note}
+    mine = user_args.capture(cfg)                                                    # the person's own options, taken from the old args before they change
+    user_args.stamp(out, mine)                                                       # args_written follows the new args: the move is setup's own change, not a hand edit
+    try:
+        qwen4_move.write_config(cfg_path, out)
+    except OSError as e:
+        note = f"The run config could not be written ({e}). The model keeps running as it is, and the next Load tries again."
+        warn(note)
+        return {**res, "failed": True, "reason": "write", "note": note}
+    ok(f"{build} now runs on the faster engine (took {res['seconds']:.0f} s)")
+    return {**res, "moved": True}
+
+
+def route_move_main(cfg_path: Path) -> int:
+    """`setup.py --move-to-main CONFIG`: the move above, run by the Control (the app's Load, `strata models move-to-main`, `strata update`) or by hand.  Exit 0 whatever happened (the MOVE-RESULT line says it); 2 for a config
+    that cannot be read."""
+    try:                                                     # the app host (or the Control that ran this) ended: stop with it; nothing is written before the conversion is whole, and a run again redoes what is not
+        from strata_control.parentwatch import exit_with_parent
+        exit_with_parent()
+    except Exception:                                        # noqa: BLE001
+        pass
+    res = qwen4_route_move(Path(cfg_path))
+    print(MOVE_RESULT_PREFIX + json.dumps(res), flush=True)
+    return 2 if (res.get("failed") and not res.get("needed") and "could not be read" in str(res.get("note"))) else 0
+
+
 def _shard_is_pinned(shard1: Path, build: str) -> bool:
     """The finish mark of this model file says it is the pinned (new) file."""
     kept = mark_text(shard1)
@@ -15514,6 +15607,9 @@ def main() -> int:
     ap.add_argument("--update-tier", metavar="CONFIG", default=None,
                     help="update the installed Qwen4-35B-A3B .strata v2 Compact or Balanced of this run config to the v3 file: downloaded beside the old one, checked, swapped in, the main-route conversion made again; "
                          "the old file goes only after all of that (strata models update)")
+    ap.add_argument("--move-to-main", metavar="CONFIG", default=None,
+                    help="move the installed Qwen4-35B-A3B .strata config of this run config from strata-q4-lite to the main strata engine when the route rule says main for it now: the model is prepared once from the files on "
+                         "the disk (nothing is downloaded, about 3 minutes for Compact), the run config is rewritten only when that worked and the earlier one is kept as <name>.bak (strata models move-to-main)")
     ap.add_argument("--rollback-engine", action="store_true",
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
@@ -15656,6 +15752,8 @@ def main() -> int:
         return refresh_stale_drafter(Path(a.refresh_draft_layer))
     if a.update_tier:
         return update_tier_main(Path(a.update_tier))
+    if a.move_to_main:
+        return route_move_main(Path(a.move_to_main))
     if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
     if a.inspect:                                      # headers only: nothing is installed
