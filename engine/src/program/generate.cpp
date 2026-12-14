@@ -22686,7 +22686,16 @@ int main(int argc, char** argv) {
                 if (S_mtp_uncapped < 0) S_mtp_uncapped = S_mtp;
                 const bool want_long = n >= o.spec_long_ctx && S_mtp_uncapped > 2;
                 S_mtp = want_long ? 2 : S_mtp_uncapped;
-                if (want_long != policy_is_long) { std::swap(policy, policy_long); policy_is_long = want_long; }
+                // STRATA_SPEC_LONG_POLICY: own (default) = a policy of their own from the first long request; copy = the shared policy's
+                // state at the first long request, then their own; shared = one policy for both (an A/B switch while the default is measured)
+                static const std::string long_pol = std::getenv("STRATA_SPEC_LONG_POLICY") ? std::getenv("STRATA_SPEC_LONG_POLICY") : "own";
+                static bool long_seeded = false;
+                if (want_long != policy_is_long && long_pol != "shared") {
+                    if (want_long && !long_seeded && long_pol == "copy") policy_long = policy;
+                    long_seeded = true;
+                    std::swap(policy, policy_long);
+                    policy_is_long = want_long;
+                }
                 mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
