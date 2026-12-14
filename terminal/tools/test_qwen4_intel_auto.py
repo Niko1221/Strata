@@ -424,6 +424,7 @@ class SyclTierDflash2WithoutTheFlags(unittest.TestCase):
                 self.assertIn("--draft-fallback", argv, build)
                 self.assertNotIn(self.NOTE, said, build)
 
+    @unittest.skip("one engine (owner 2026-12-14): the SYCL strata-q4-lite port is retired, a tier on Intel runs on the main strata where Auto drafts with MTP; only a saved config that still names the port reaches this rule, and its start is the old one")
     def test_the_choice_and_the_decision_follow_what_auto_starts(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
