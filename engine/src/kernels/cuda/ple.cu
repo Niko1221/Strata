@@ -417,7 +417,7 @@ __global__ void ple_q8_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t
     out[i] = (float) (int8_t) blk[2 + j] * d;
 }
 
-// one thread a value: row r (320 bytes: 160 little-endian BF16 values), element e.  BF16 is the top half of a float32,
+// one thread a value: row r (PLE_ROW_BYTES_BF16 bytes: PLE_HEAD_DIM little-endian BF16 values), element e.  BF16 is the top half of a float32,
 // so the value is its 16 bits shifted up: bitwise identical to bf16_dequant_row, no rounding anywhere.
 __global__ void ple_bf16_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;

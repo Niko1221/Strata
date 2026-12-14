@@ -2068,8 +2068,8 @@ bool Window::stream_arena(std::string& err) {
     }
     am.available = avail_now();
     if (main_ss_ && main_ss_->ple.table && main_ss_->ple.table->mode() == strata::kernels::PleIo::Mmap)
-        // 192 bytes a row covers IQ4_NL / Q5_1 / Q8_0 (the figure every earlier engine used); a BF16 table's rows are 320 bytes,
-        // so the table's own size counts when it is larger (a 41 GB BF16 table would otherwise be counted as 24.6 GB)
+        // 192 bytes a row covers IQ4_NL / Q5_1 / Q8_0 (the figure every earlier engine used); a BF16 table has two bytes a value (Qwen4: 256 B a row),
+        // so the table's own size counts when it is larger (a 41 GB BF16 table would otherwise be counted as 30.7 GB)
         am.ple_mapped = std::max((double) ss_->ple.table->rows() * 192.0, (double) ss_->ple.table->table_bytes());
     if (const char* e = std::getenv("STRATA_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
     if (const char* e = std::getenv("STRATA_METAL_ARENA_GB")) am.arena_gb = std::atof(e);

@@ -1802,7 +1802,7 @@ struct Prefill::Impl {
     std::vector<uint32_t> ple_rows[2];
     int ple_compact[2] = {0, 0};             // STRATA_PLE_COMPACT: 0=off, 1=IQ4_NL, 2=Q8_0, 3=BF16 raw rows in pinned buffer
     uint8_t* ple_raw_dev = nullptr;          // their device copy (cudaMalloc'd, the chunk's 16 rows a token)
-    size_t ple_raw_row_cap = 0;              // the bytes per row ple_raw_dev was sized for (170; 320 when the table is BF16)
+    size_t ple_raw_row_cap = 0;              // the bytes per row ple_raw_dev was sized for (PLE_ROW_BYTES_BF16 when the table is BF16)
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
     float* ple_norm = nullptr;
@@ -2852,7 +2852,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
         m.ple_rows[b].resize(T * strata::kernels::PLE_N_HEADS);
-        // the raw rows' device buffer: an IQ4_NL or Q8_0 row fits in 170 B as before; a BF16 table's 320 B rows only when the
+        // the raw rows' device buffer: max(IQ4_NL, Q8_0) bytes a row as before; a BF16 table's wider rows (two bytes a value) only when the
         // table is BF16 (every other table keeps the buffer it had)
         const bool ple_bf16_table = ss.ple.table != nullptr && std::strcmp(ss.ple.table->format(), "BF16") == 0;
         const size_t ple_raw_row_max =
