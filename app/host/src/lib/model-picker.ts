@@ -30,5 +30,5 @@ export function pickerNativeModels<M extends { model: string; model_name?: strin
 }
 /** The name the chat picker shows for an installed model: a custom build goes by the name its owner gave it. */
 export function pickerNativeName(m: { model: string; model_name?: string; custom?: boolean; display_name?: string }): string {
-  return (m.custom === true && m.display_name) || m.model_name || m.model;
+  return m.display_name || m.model_name || m.model;
 }

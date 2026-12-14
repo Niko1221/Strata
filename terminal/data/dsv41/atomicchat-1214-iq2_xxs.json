@@ -1,0 +1,16 @@
+{
+  "id": "dsv41-1214-gsq-rco-iq2_xxs",
+  "family": "deepseek-v4.1-flash",
+  "arch": "deepseek41",
+  "model": "IQ2_XXS-1214",
+  "display_name": "DeepSeek-V4.1-Flash-1214 Uncensored · GSQ-RCO IQ2_XXS",
+  "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+  "subdir": "IQ2_XXS",
+  "quant": "IQ2_XXS",
+  "shards": 7,
+  "total_gib": 231.89,
+  "engram_shard": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf",
+  "splitter": "tools/dsv41_split_gguf.py",
+  "engine": "strata-dsv41",
+  "hakua_features": ["STRATA_HP_RESIDUAL", "STRATA_HP_LIGHTCONE", "kIQ2_XXS"]
+}

@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.2
+﻿# Hakua / Strata 0.12.3
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,7 +8,21 @@
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.2) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.3) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+
+## 0.12.3 の変更点
+
+- **DeepSeek-V4.1-Flash (`dsv41` / GSQ-RCO `IQ2_XXS`) へ Hakua mHC & 光円錐 v2.3 を移植（`b66a8acd1`）**
+  - `engine/dsv41/include/strata/dsv41/ds4_hp_lightcone_mhc.cuh` を新設し、`ds4_kernels.cu` の `hc_post_kernel` / `hc_post_inplace_kernel`（4 ストリーム mHC ガード）と `index_score_kernel`（光円錐 v2.3 因果コーン＋2 連続 fail-open 自動リセット）へ結線。
+  - 既存 `ds4_iq.cu` のネイティブ GSQ-RCO `kIQ2_XXS` カーネルと併用し、CUDA（`sm_86` + `sm_120a`）で `ds4_hp_lightcone_mhc_test.cu` 実 GPU テスト `ALL PASS` を確認済み。
+  - `DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS` の 10 月版 `dsv41` 互換性を実ヘッダ検証し、Engram (n-gram) / MTP ストリーミング分離ツール（`dsv41_split_gguf.py`）を追加。
+- **周辺コンポーネント最新化・結線**
+  - **Hakua-memory**: `0.4.0 → 0.5.1`（SHA256 検証済み）
+  - **speech.cpp**: `0.17.0 → 0.18.1`（動的 ggml バックエンド対応、`app/host/server/speech.mjs` の `SPEECH_SHA256` 更新・実機確認済み）
+  - **RustXNG**: `v0.40.1` 実機起動確認済み（`http://127.0.0.1:29483/`）
+- **Lean 4.36.0 形式検証（全 15 定理・`sorry` 0）＋ SciPy 統計検証パイプライン**
+  - 異種 GPU・非対称 DDR4 チャネル・最小リセット証明書結合の 10 定理（`HeteroRoofline.lean`）および統計境界 5 定理（`StatsBounds.lean`）を Lean 4.36.0 で完全検証。
+- **検証結果**: `ruff check` PASS、`tools/test_hakua_assets.py` 11/11 OK、`tsc --noEmit` エラー 0、`vite build` (607 modules) PASS、Playwright E2E (`E2E_PASS`)、実 GPU `ds4_hp_lightcone_mhc_test` `ALL PASS`。
 
 ## 0.12.2 の変更点
 

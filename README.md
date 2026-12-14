@@ -1,12 +1,27 @@
-﻿# Hakua / Strata 0.12.2
+﻿# Hakua / Strata 0.12.3
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.2) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.3) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Hakua 0.12.2** wires **Strata-SafeConstellations** end-to-end across Strata Control, Host HTTP API (`/api/native/safe-constellations*`), and the Desktop Models GUI (`SafeConstellationsCard.tsx`), integrates upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) Expert mode (`load-decision.ts`) and `0.2.31` model picker/catalog updates, fixes `ReferenceError: dataDir is not defined` on `/api/native/safe-constellations*` and `/api/native/loop-adapter*`, and preserves **100% of Hakua's custom kernel, UI, and terminal features** — Windows-native **Pseudo-P2P/SI** (`267.45 tok/s` on 2-GPU Qwen4-35B-A3B), Ampere `sm_86` Blackwell compatibility, HC 4-stream residual soft-clamp, Light-Cone v2.3 fail-open auto-reset, strict FP32 GDN recurrence, `BtwReplies` / `ServedModels` / `WebSearch` / `ImageSelection` / `RefusalProjection`, and serve-model routing & `display_name` label fixes (also submitted upstream in [Niko1221/Strata#9765](https://github.com/Niko1221/Strata/pull/9765)).
+**Hakua 0.12.3** ports Hakua's **mHC 4-stream anti-divergence guard** (`STRATA_HP_RESIDUAL=1`) and **Light-Cone v2.3** (`STRATA_HP_LIGHTCONE=1`) into the **DeepSeek-V4.1-Flash (`dsv41` / GSQ-RCO `IQ2_XXS`)** CUDA engine (`ds4_hp_lightcone_mhc.cuh`, `ds4_kernels.cu`), upgrades bundled **`Hakua-memory`** (`0.5.1`) and **`speech.cpp`** (`0.18.1` dynamic ggml backends) alongside live-verified **`RustXNG`** (`0.40.1`), adds a **Lean 4.36.0** machine-checked heterogeneous Roofline + asymmetric DDR4 channel + SciPy statistical verification suite (15 theorems, zero `sorry`), and preserves **100% of Hakua's custom kernel, UI, SafeConstellations, and terminal features**.
+
+## What changed in 0.12.3
+
+- **DeepSeek-V4.1-Flash (`dsv41` / GSQ-RCO `IQ2_XXS`) mHC & Light-Cone v2.3 port (`b66a8acd1`).**
+  - Added `engine/dsv41/include/strata/dsv41/ds4_hp_lightcone_mhc.cuh` and wired `hc_post_kernel` (prefill), `hc_post_inplace_kernel` (decode 4-stream mHC), and `index_score_kernel` (sparse indexer) in `engine/dsv41/src/ds4_kernels.cu` alongside existing native GSQ-RCO `kIQ2_XXS` CUDA kernels (`ds4_iq.cu`).
+  - Verified live on CUDA (`sm_86` + `sm_120a`) with `engine/tests/kernels/ds4_hp_lightcone_mhc_test.cu` (`ALL PASS`, zero warnings in new code).
+  - Verified DeepSeek-V4.1-Flash-1214 `GSQ-RCO-IQ2_XXS` GGUF header compatibility with `dsv41` (`deepseek41`, 40 layers, 384 experts, `IQ2_XXS`) and added streaming Engram (n-gram) / MTP splitter (`dsv41_split_gguf.py`).
+- **Component upgrades & runtime wiring.**
+  - **Hakua-memory**: `0.4.0 → 0.5.1` (`zapabob/hakua-memory v0.5.1`, SHA256 verified).
+  - **speech.cpp**: `0.17.0 → 0.18.1` (`nyosegawa/speech.cpp v0.18.1`, dynamic ggml x64 CPU + Vulkan backends; updated `SPEECH_SHA256` in `app/host/server/speech.mjs`).
+  - **RustXNG**: verified live startup on `v0.40.1` (`http://127.0.0.1:29483/`).
+- **Formally verified heterogeneous Roofline + SciPy statistics.**
+  - Proved 10 physical lower-bound theorems in `HeteroRoofline.lean` (including `asymmetric_memory_channel_lower_bound` for DDR4-2400 Flex Mode and `speculative_window_with_reset_lower_bound`) + 5 empirical statistical theorems in `StatsBounds.lean` under **Lean 4.36.0** (0 errors, 0 warnings, 0 `sorry`), paired with SciPy `1.17.1` verification (`roofline_stats_verify.py`).
+- **Verification.**
+  - `ruff check` (`All checks passed!`), `py -3 -m unittest tools/test_hakua_assets.py` (11/11 OK), `pnpm run typecheck` (0 errors), `pnpm run build` (607 modules), Playwright E2E (`E2E_PASS`), and live CUDA `ds4_hp_lightcone_mhc_test` (`ALL PASS`).
 
 ## What changed in 0.12.2
 

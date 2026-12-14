@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
-export const SPEECH_SHA256 = 'cb95d735f811741568864b3f2e67fff3b60e43c6e337b66684dfc2f7725ec866';
+export const SPEECH_SHA256 = 'ee706dccb4173dc5fb9f09cc8a52dde87f2f0a1b680aaf12bf82a4caaa6df620';
 export const findSpeech = () => ['../../harness', '../../desktop/src-tauri/resources/harness']
   .map(dir => resolve(import.meta.dirname, dir, 'speech/speech.exe')).find(existsSync);
 
