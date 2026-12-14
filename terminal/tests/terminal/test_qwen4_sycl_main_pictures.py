@@ -9,6 +9,7 @@ tier on strata-q4-lite and pictures on, exactly as before.
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -178,6 +179,73 @@ class MovedConfigGetsTheReader(unittest.TestCase):
         cfg, out, _eng = self.run_prepare(OLD, with_reader=False)
         self.assertNotIn("vision", out)
         self.assertNotIn("--vision", out["args"])
+
+
+class UpdateFromAnIntelQ4LiteConfigWithPictures(unittest.TestCase):
+    """The 0.2.31 Intel install: a saved q4-lite config with Read pictures on (`--vision <Vision.strata>`) and the v2 file.  The v3 Update moves it to the main route only when the installed package holds
+    the reader; with an old package nothing about the route changes (and nothing is converted or downloaded for it)."""
+
+    V2, V3 = b"v2" * 500, b"v3" * 800
+
+    def setUp(self):
+        import hashlib
+        self.td = tempfile.TemporaryDirectory()
+        self.folder = Path(self.td.name) / "qwen4-35b-a3b"
+        self.folder.mkdir()
+        compact = "Qwen4-35B-A3B-Compact.strata"
+        self.patches = [mock.patch.dict(F.FILES, {compact: (len(self.V3), hashlib.sha256(self.V3).hexdigest())}),
+                        mock.patch.dict(F.FILES_V2, {compact: (len(self.V2), hashlib.sha256(self.V2).hexdigest())}),
+                        mock.patch.object(F, "route_ram_gib", return_value=64.0),
+                        mock.patch("strata_control.qwen4_update.engine_plan", lambda cfg, components=None: None)]
+        for p in self.patches:
+            p.start()
+        self.path = self.folder / compact
+        self.path.write_bytes(self.V2)
+        self.path.with_name(compact + ".done").write_text(f"sha256 {hashlib.sha256(self.V2).hexdigest()}", encoding="utf-8")
+        (self.folder / F.PLE_FILES["Q4"]).write_bytes(b"ple")
+        (self.folder / F.VISION_FILE).write_bytes(b"vis")
+        self.cfg_path = Path(self.td.name) / "strata-qwen4-35b-a3b-compact.json"
+        self.cfg = {"model_name": F.model_key("Compact"), "exe": "component:strata-q4-lite/strata-q4-lite", "backend": "sycl",
+                    "args": ["--model", str(self.path), "--ple-gguf", str(self.folder / F.PLE_FILES["Q4"]), "--max-ctx", "32768", "--vision", str(self.folder / F.VISION_FILE)]}
+        self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.td.cleanup()
+
+    def update(self, words):
+        def fetch(new):
+            Path(new).parent.mkdir(parents=True, exist_ok=True)
+            Path(new).write_bytes(self.V3)
+
+        def prepare(cfg, **kw):
+            mp = F.main_paths(self.folder, "Compact")
+            return {**cfg, "exe": "component:strata-q4-lite", "args": F.main_engine_args(mp, self.folder / F.PLE_FILES["Q4"], ctx=32768, kv="int8", vision=True, build="Compact", backend="sycl"),
+                    "vision": F.main_vision_section("strata-vision.exe", mp, 300, gpu=False)}
+        with declares(*words), mock.patch.object(setup, "qwen4_main_prepare_if_needed", side_effect=prepare) as prep:
+            res = setup.qwen4_update_tier(self.cfg_path, fetch=fetch, free_bytes=10 ** 12, running=lambda p: False, vram_gib=16.0, env={})
+        return res, prep
+
+    def test_an_old_package_keeps_the_route_and_the_pictures(self):
+        res, prep = self.update(OLD)
+        self.assertEqual((res["updated"], res["route_changed"], res["rebuilt"]), (True, False, False), res)
+        prep.assert_not_called()
+        self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8")), self.cfg)             # the config is as it was: q4-lite with `--vision <file>`
+        self.assertEqual(self.path.read_bytes(), self.V3)
+
+    def test_a_package_with_the_reader_moves_it_to_the_main_route(self):
+        res, prep = self.update(NEW)
+        self.assertEqual((res["updated"], res["route_changed"], res["rebuilt"]), (True, True, True), res)
+        prep.assert_called_once()
+        self.assertTrue(F.is_main_converted_config(json.loads(self.cfg_path.read_text(encoding="utf-8"))))
+
+    def test_a_package_with_the_reader_and_a_card_that_fits_stays_on_q4_lite(self):
+        with declares(*NEW), mock.patch.object(setup, "qwen4_main_prepare_if_needed") as prep:
+            setup.qwen4_update_tier(self.cfg_path, fetch=lambda new: (Path(new).parent.mkdir(parents=True, exist_ok=True), Path(new).write_bytes(self.V3)), free_bytes=10 ** 12,
+                                    running=lambda p: False, vram_gib=32.0, env={})
+        prep.assert_not_called()
+        self.assertEqual(json.loads(self.cfg_path.read_text(encoding="utf-8")), self.cfg)
 
 
 class PackagerWord(unittest.TestCase):

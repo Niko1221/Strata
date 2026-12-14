@@ -352,6 +352,11 @@ the GPU reader.
   and keeps the CPU reader. It needs the PC's oneAPI runtime, not the container. If it does not start, the server falls back to
   the CPU reader with one log line. It takes VRAM the experts would use, which is why the rule gives it to 24 GB cards only. Nobody
   has run it on a card of 24 GB or more.
+- **Qwen4-35B-A3B tiers on the main `strata` route (0.2.32).** The q4_lite engine package (component `strata-q4-lite`) carries `strata-vision`, the CPU reader above, beside
+  `strata` and `strata-q4-lite`, and its manifest declares the capability word `strata_vision`. A Compact / Balanced / Ultra tier that spills the card then runs on the main
+  `strata` route with Read pictures on: the run config's `vision` section starts `strata-vision` (CPU, no `--gpu`, at most 300 image tokens a picture) and `strata --vision`
+  takes its embeddings the way the CUDA engine does. An older package (0.1.79, 0.1.80) declares no word and holds no reader: the tier with pictures on stays on `strata-q4-lite`,
+  which reads pictures itself, exactly as before. The Control decides from the installed engine's manifest (`qwen4_family.main_route_reads_pictures`), never from the table alone.
 - **Known risk on Battlemage.** The first picture on the Arc Pro B70 (engine 0.1.45, IQ3_S, CPU reader) logged an xe engine
   reset (ccs + bcs) and `Fault response: Unsuccessful -EINVAL`, and the request ended 503. It has not been looked at since.
   Setup and `strata launch` print one plain line that the card is new to Strata and how to report a problem. `--vision no`
