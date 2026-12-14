@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.1a
+﻿# Hakua / Strata 0.12.2
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,7 +8,19 @@
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.1a) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.2) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+
+## 0.12.2 の変更点
+
+- **Strata-SafeConstellations を Control / Host API / GUI へ完全結線（`9d5ff8dec`）**
+  - Control (`control/tools/safe_constellations/`) へ `strata_sc.py` + `safe_constellations/` を配備し、Host API (`GET /api/native/safe-constellations`, `POST .../run`, `POST .../apply`) を `app/host/server/safe-constellations.mjs` に実装。
+  - Models 画面 (`NativeModels.tsx`) に `SafeConstellationsCard.tsx` を追加し、GUI から Dry run・`.gguf` コントロールベクタ生成・Scale 指定での Qwen4 モデル適用 (`--control-vector-scaled <path>:<scale> --cvec-mode add`) および解除を行えるようにしました。
+- **上流の上級モード整合 & `dataDir` 参照エラー修正（`9d5ff8dec`, `f664a5018`）**
+  - 上流 `load-decision.ts` (`loadsAsIs`) を `NativeModels.tsx` へ取り込みつつ、Hakua 独自機能（`ServedModels`, `SafeConstellationsCard`, `q38-dense`, `Spin8 K8V4`, `qwen4exp_q4_lite`、全 CUDA カーネル・光円錐/HC/GDN/疑似 P2P-SI）を 100% 維持。
+  - `/api/native/safe-constellations*` および `/api/native/loop-adapter*` の `ReferenceError: dataDir is not defined` を `store.DATA_DIR` へ修正し、実機 HTTP 200 を確認済み。
+- **2-GPU 実機計測（RTX 5060 Ti 16GB + RTX 3080 10GB / Qwen4-35B-A3B `Q4_K_M` / `--layer-split auto --ple-io direct`）**
+  - **Prefill: 約 `3,200 tok/s`** ・ **Decode: 約 `150 tok/s`**（Strata Desktop 実機・NaN ゼロ確認済み）。
+- **検証結果**: `ruff check` PASS、`tsc --noEmit` エラー 0、`vite build` (607 modules) PASS、Playwright E2E (`E2E_PASS`)、`tools/test_hakua_assets.py` 11/11 OK。
 
 ## 0.12.1a の変更点
 

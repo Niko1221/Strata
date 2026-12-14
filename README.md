@@ -1,12 +1,25 @@
-﻿# Hakua / Strata 0.12.1a
+﻿# Hakua / Strata 0.12.2
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.1a) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.2) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Hakua 0.12.1a** preserves **100% of Hakua's custom kernel, UI, and terminal features** — Windows-native **Pseudo-P2P/SI** (`267.45 tok/s` on 2-GPU Qwen4-35B-A3B), Ampere `sm_86` Blackwell compatibility, HC 4-stream residual soft-clamp, Light-Cone v2.3 fail-open auto-reset, strict FP32 GDN recurrence, `BtwReplies` / `ServedModels` / `WebSearch` / `ImageSelection` / `RefusalProjection`, and serve-model routing & `display_name` label fixes (also submitted upstream in [Niko1221/Strata#9765](https://github.com/Niko1221/Strata/pull/9765)) — while selectively aligning **only the model picker & native catalog** (`ChatModelPicker.tsx`, `model-picker.ts`, `native-catalog.ts`, `qwen4-sources.json`) with upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) `0.2.31` and verifying live 2-GPU serving of **Huihui Qwen4-35B-A3B Abliterated JP (`UD-IQ4_NL`) + BF16 n-gram PLE (`40.96 GB`)**.
+**Hakua 0.12.2** wires **Strata-SafeConstellations** end-to-end across Strata Control, Host HTTP API (`/api/native/safe-constellations*`), and the Desktop Models GUI (`SafeConstellationsCard.tsx`), integrates upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) Expert mode (`load-decision.ts`) and `0.2.31` model picker/catalog updates, fixes `ReferenceError: dataDir is not defined` on `/api/native/safe-constellations*` and `/api/native/loop-adapter*`, and preserves **100% of Hakua's custom kernel, UI, and terminal features** — Windows-native **Pseudo-P2P/SI** (`267.45 tok/s` on 2-GPU Qwen4-35B-A3B), Ampere `sm_86` Blackwell compatibility, HC 4-stream residual soft-clamp, Light-Cone v2.3 fail-open auto-reset, strict FP32 GDN recurrence, `BtwReplies` / `ServedModels` / `WebSearch` / `ImageSelection` / `RefusalProjection`, and serve-model routing & `display_name` label fixes (also submitted upstream in [Niko1221/Strata#9765](https://github.com/Niko1221/Strata/pull/9765)).
+
+## What changed in 0.12.2
+
+- **End-to-end Strata-SafeConstellations wiring (`9d5ff8dec`).**
+  - Installed `strata_sc.py` + `safe_constellations/` into Strata Control (`control/tools/safe_constellations/`) and added `app/host/server/safe-constellations.mjs` with `GET /api/native/safe-constellations`, `POST /api/native/safe-constellations/run` (dry-run & `.gguf` generation), and `POST /api/native/safe-constellations/apply` (`--control-vector-scaled <path>:<scale> --cvec-mode add` attach/clear on Qwen4 configs).
+  - Added `app/host/src/components/SafeConstellationsCard.tsx` to `NativeModels.tsx` for one-click dry-run evaluation, GGUF generation, scale configuration, and per-model control-vector attachment/clearing.
+- **Upstream Expert mode alignment (`9d5ff8dec`, `f664a5018`).**
+  - Integrated upstream `load-decision.ts` (`loadsAsIs`) into `NativeModels.tsx` alongside upstream Expert mode (`NativePresets`, `NativeTune`, `NativeSettings`) while preserving 100% of Hakua custom features (`ServedModels`, `SafeConstellationsCard`, `q38-dense`, `Spin8 K8V4`, `qwen4exp_q4_lite`).
+  - Fixed `ReferenceError: dataDir is not defined` by switching `/api/native/safe-constellations*` and `/api/native/loop-adapter*` to `store.DATA_DIR`.
+- **Live 2-GPU measured performance (`RTX 5060 Ti 16GB` + `RTX 3080 10GB`, Qwen4-35B-A3B `Q4_K_M`, `--layer-split auto --ple-io direct`, `STRATA_HP_LIGHTCONE=1`, `STRATA_PHOTON_KV=1`, `STRATA_HP_RESIDUAL=1`, `STRATA_GDN_STRICT_FP32=1`).**
+  - **Prefill: `~3,200 tok/s`** · **Decode: `~150 tok/s`** (verified live in Strata Desktop with zero NaN).
+- **Verification.**
+  - `ruff check` (`All checks passed!`), `pnpm run typecheck` (0 errors), `pnpm run build` (607 modules), Playwright E2E (`E2E_PASS`), `tools/test_hakua_assets.py` (11/11 OK), and live HTTP 200 verification on `/api/native/safe-constellations` and `/api/native/loop-adapter`.
 
 ## What changed in 0.12.1a
 
