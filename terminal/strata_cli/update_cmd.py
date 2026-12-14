@@ -190,6 +190,8 @@ def _line(name: str, result: dict) -> str:
         if status == "failed":
             return f"{name:<8}{before or 'none'}   NOT changed: {result.get('error')}"
         return f"{name:<8}{before or 'none installed (the Strata engine, which runs the Qwen models)'}   {result.get('note') or status}"
+    if result.get("component") == "model-move":          # the one-time move of an installed Qwen4 model to the main engine (updater._move_steps)
+        return f"{'Models':<8}{result.get('note') or status}"
     if result.get("shape"):                              # the engine of a model shape (strata_control/shape_engine.py)
         from strata_control import shape_engine
         if status == "failed":
