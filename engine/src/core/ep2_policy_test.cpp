@@ -41,6 +41,10 @@ void check(bool cond, const char* msg) {
 }  // namespace
 
 int main() {
+    check(!verify_window_can_shrink(true, 6, 1), "solo tensor serve must propagate the original error");
+    check(!verify_window_can_shrink(true, 6, 2), "tensor CLI must not replay after a failure");
+    check(verify_window_can_shrink(false, 2, 1) && !verify_window_can_shrink(false, 1, 1), "serve can shrink to one row");
+    check(verify_window_can_shrink(false, 3, 2) && !verify_window_can_shrink(false, 2, 2), "CLI can shrink to two rows");
     check(df2_batch_retry_cap(true, 8, 4, 32) == 0, "a two-rank failure must never replay a partially advanced window");
     check(df2_batch_retry_cap(false, 8, 4, 32) == 7, "a regular verifier retries with fewer rows");
     check(df2_batch_retry_cap(false, 8, 4, 7) == 0, "a retry must strictly reduce the cap");

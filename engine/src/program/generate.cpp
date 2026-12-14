@@ -25598,7 +25598,8 @@ int main(int argc, char** argv) {
 #else
                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
 #endif
-                while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
+                while (!run_ok && !drive.d.failed && req_df2 && strata::core::verify_window_can_shrink(ep2_req, T, 1) &&
+                       !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;
                     T_mtp = std::min(T_mtp, T);
@@ -28227,7 +28228,8 @@ int main(int argc, char** argv) {
             if (!run_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
-                if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
+                if (strata::core::verify_window_can_shrink(ep2_req, T, 2) && !first_window && !gated_proposal &&
+                    err.find("out of memory") != std::string::npos) {
                     win_cap = T - 1;
                     --window_hist[(size_t) T];
                     std::fprintf(stderr, "strata generate: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T, win_cap);

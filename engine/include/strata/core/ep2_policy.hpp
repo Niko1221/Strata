@@ -13,10 +13,14 @@
 
 namespace strata::core {
 
-// Zero propagates the original allocation failure. A tensor window can fail
-// after just one rank has advanced, so replaying it would risk stale state.
+// A tensor window can fail after just one rank has advanced. Propagate
+// the original error instead of replaying it against partially updated state.
+inline bool verify_window_can_shrink(bool tensor, int rows, int min_rows) {
+    return !tensor && rows > min_rows;
+}
+
 inline int df2_batch_retry_cap(bool tensor_slots, int rows, int active, int cap) {
-    return !tensor_slots && rows > active && rows <= cap ? rows - 1 : 0;
+    return verify_window_can_shrink(tensor_slots, rows, active) && rows <= cap ? rows - 1 : 0;
 }
 
 // Each rank owns a disjoint slice of the mapped flags. A narrower replay
