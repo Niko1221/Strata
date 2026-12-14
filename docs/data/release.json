@@ -1,7 +1,7 @@
 {
  "_about": "Current Hakua Windows fork source release. Upstream references and immutable historical installers are declared independently; the checker never rewrites their URLs.",
- "tag": "v0.11.21",
- "product_version": "0.11.21",
+ "tag": "v0.11.21a",
+ "product_version": "0.11.21a",
  "control_version": "0.8.2",
  "engine_version": "0.11.15",
  "planned_families": [
@@ -11,10 +11,10 @@
   "Strata-v{v}-windows-x64-setup.exe"
  ],
  "assets": [
-  "Strata-v0.11.21-windows-x64-setup.exe",
-  "Strata-Dense-v0.11.21-windows-x64-cuda13.zip",
-  "Strata-Q4-Lite-v0.11.21-windows-x64-cuda13.zip",
-  "Strata-SafeConstellations-v0.11.21.zip",
+  "Strata-v0.11.21a-windows-x64-setup.exe",
+  "Strata-Dense-v0.11.21a-windows-x64-cuda13.zip",
+  "Strata-Q4-Lite-v0.11.21a-windows-x64-cuda13.zip",
+  "Strata-SafeConstellations-v0.11.21a.zip",
   "SHA256SUMS"
  ],
  "upstream": {
@@ -481,8 +481,15 @@
    "assets": [
     "Strata-v0.11.20-windows-x64-setup.exe"
    ]
+  },
+  {
+   "tag": "v0.11.21",
+   "product_version": "0.11.21",
+   "assets": [
+    "Strata-v0.11.21-windows-x64-setup.exe"
+   ]
   }
  ],
- "terminal_version": "0.11.21",
+ "terminal_version": "0.11.21a",
  "engine_source_version": "0.1.79"
 }

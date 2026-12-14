@@ -1,3 +1,10 @@
+## 0.11.21a Windows
+
+[Hakua 0.11.21a](https://github.com/zapabob/Strata/releases/tag/v0.11.21a) integrates
+the Ampere sm_86 NVFP4 & Blackwell compatibility layer (sm86_blackwell_compat.hpp)
+and enables STRATA_VERIFY_DEVICE_HITS=1 automatically on >= 24 GiB mixed-arch
+sm_86 + sm_120 rigs (RTX 5060 Ti 16GB + RTX 3080 10GB). Q38 Dense stays at 0.11.15.
+
 ## 0.11.21 Windows
 
 [Hakua 0.11.21](https://github.com/zapabob/Strata/releases/tag/v0.11.21) integrates

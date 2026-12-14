@@ -1,8 +1,8 @@
-# Hakua / Strata 0.11.21
+# Hakua / Strata 0.11.21a
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
-**Hakua 0.11.21** integrates the Windows-native C++20 **Pseudo-P2P / Pseudo-SI** multi-GPU fabric (`engine/include/strata/comm/win_pseudo_p2p_si.hpp`, commit `d5feaa6a4` / `b851f168d`) into the Q4 Lite CUDA 13 engine alongside the Windows `--gpu` PCI-bus environment propagation fix (`SetEnvironmentVariableA` + `_putenv_s`) and verified 2-GPU `--layer-split auto` + `--ple-io direct` measurements on **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`trunk40` + `ngram-IQ4_NL` PLE on SSD, with `STRATA_PHOTON_KV=1` and `STRATA_HP_LIGHTCONE=1`).
+**Hakua 0.11.21a** integrates the Windows-native C++20 **Pseudo-P2P / Pseudo-SI** multi-GPU fabric (`engine/include/strata/comm/win_pseudo_p2p_si.hpp`, commit `d5feaa6a4` / `b851f168d`) into the Q4 Lite CUDA 13 engine alongside the Windows `--gpu` PCI-bus environment propagation fix (`SetEnvironmentVariableA` + `_putenv_s`) and verified 2-GPU `--layer-split auto` + `--ple-io direct` measurements on **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`trunk40` + `ngram-IQ4_NL` PLE on SSD, with `STRATA_PHOTON_KV=1` and `STRATA_HP_LIGHTCONE=1`).
 
 ## What changed in 0.11.21
 
