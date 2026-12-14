@@ -25,6 +25,7 @@ GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 GSQ_OLD = tuple(b for b in GSQ if b != "GSQ-RCO-Q2_K_XL")          # the three GSQ builds NVIDIA and AMD are offered (GSQ-RCO-Q2_K_XL is Intel Arc only in Control 0.1.78)
 UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); the Q2_K_XL one is Intel Arc only like ISTA's
 UKIS_OLD = tuple(b for b in UKIS if not b.endswith("Q2_K_XL"))
+KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")                # ISTA-DASLab's kquants (0.2.32), appended last; never offered while their repo is not public (test_qwen4_kquants.py)
 ABL = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")                # SC117's abliterated GSQ-RCO files, appended after ISTA's four: GSQ builds too (same engine rule, same backends)
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
 
@@ -52,12 +53,12 @@ def engine(version):
 
 class Rows(unittest.TestCase):
     def test_the_builds_are_appended_after_the_six_and_nothing_before_them_moved(self):
-        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS)
-        self.assertEqual(F.GSQ_BUILDS, GSQ + ABL + UKIS)
+        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS + KQ)
+        self.assertEqual(F.GSQ_BUILDS, GSQ + ABL + UKIS + KQ)
         self.assertEqual(F.UKIS_BUILDS, UKIS)
         self.assertEqual(F.ABL_BUILDS, ABL)
         self.assertEqual((F.GGUF_BUILD, F.DEFAULT_BUILD), ("UD-Q4_K_XL", "Compact"))
-        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS)
+        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS + KQ)
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
 
     def test_every_row_is_pinned(self):

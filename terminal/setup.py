@@ -11744,17 +11744,27 @@ def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
     return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.gguf_ple_bytes(build), "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.gguf_mtp_bytes(build)}[role]
 
 
-def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
-    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + qwen4_gguf_bytes("mmproj", build) + (qwen4_fit.gguf_mtp_fetch_bytes(build) if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
+def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None, ple: str | None = None) -> float:
+    """The download of a GGUF build: shard 1, the PLE table (the build's own, or the one the person chose: `ple`), the picture reader, the drafter's tensors and Loop."""
+    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes(qwen4_family.gguf_ple_role(build, ple), build) + qwen4_gguf_bytes("mmproj", build) + (qwen4_fit.gguf_mtp_fetch_bytes(build) if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
     return n / 1e9
 
 
-def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vision: bool = True, mtp: bool = True, loop: bool = False, disk_free_gb=None, kv: str | None = None, build: str | None = None) -> dict:
+def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vision: bool = True, mtp: bool = True, loop: bool = False, disk_free_gb=None, kv: str | None = None, build: str | None = None,
+                      ple: str | None = None, mac: bool = False) -> dict:
     """Where a GGUF build (default UD-Q4_K_XL) lives on this PC, the same answer as qwen4_fit.advise gives for the other builds (the rule never recommends these builds): the trunk on the card, what does not fit
     in RAM, the PLE table (shard 2) in RAM or in the one pool.  Estimates (qwen4_fit.GGUF_*) where a file has no pin."""
     F = qwen4_fit
     build = build if build in qwen4_family.GGUF_BUILDS else qwen4_family.GGUF_BUILD
+    choice = qwen4_family.gguf_ple_choice(build, ple)
     need, ram_need, mode = F.gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv or qwen4_family.kv_default(build), build=build)       # the one rule (qwen4_fit.gguf_plan)
+    ple_note = None
+    if choice != "default":                     # the full-precision table: in memory when this PC holds it, else read from the drive (the engine's own residency rule) with ONE plain line, never refused
+        chosen = F.gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, mtp=mtp, loop=loop, kv=kv or qwen4_family.kv_default(build), build=build, ple=choice)
+        if chosen[2] != "drive":
+            need, ram_need, mode = chosen
+        else:
+            ple_note = F.ple_stream_note(build, choice, vram_gib, ram_gib, unified=unified, mac=mac, ctx=ctx, kv=kv or qwen4_family.kv_default(build))
     warnings = []
     if mode == "drive":
         warnings.append(f"{build} needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
@@ -11763,11 +11773,16 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of {build}" + (f" (about {slots} of the {F.GGUF_EXPERT_SLOTS_TOTAL} expert slots)" if slots else "") + "; the rest of the model is read from RAM, which is slower.")
     if not unified and ram_gib is not None and float(ram_gib) < F.GGUF_RAM_NEED_GIB and mode != "drive":
         warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the 10.7 GiB PLE table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
-    dl = qwen4_gguf_download_gb(vision, mtp, loop, build)
+    if ple_note:
+        warnings.append(ple_note)
+    dl = qwen4_gguf_download_gb(vision, mtp, loop, build, ple=choice)
     if disk_free_gb is not None and disk_free_gb < dl + F.DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
-    return {"build": build, "ple": None, "mode": mode, "mode_words": F.MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2),
-            "download_gb": round(dl, 2), "files": qwen4_family.gguf_files_of(vision, build=build), "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
+    files = qwen4_family.gguf_files_of(vision, build=build)
+    if choice != "default":
+        files[1] = qwen4_family.gguf_files(build)[qwen4_family.gguf_ple_role(build, choice)][0]
+    return {"build": build, "ple": None, "ple_choice": choice, "ple_note": ple_note, "mode": mode, "mode_words": F.MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2),
+            "download_gb": round(dl, 2), "files": files, "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
 
 
 def qwen4_gguf_on_modelscope(build: str | None = None, role: str = "shard1") -> bool:
@@ -11938,6 +11953,11 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
     """A file of a GGUF build in the person's own folder under another name than the one Strata downloads (#7881): Unsloth's UD-IQ4_XS folder holds shard 2 as ...-UD-IQ4_XS-00002-of-00002.gguf, the same
     PLE table that Strata keeps under the Q4_K_XL name; the picture reader may be mmproj-F16.gguf or mmproj-F32.gguf.  The build's own name wins, then another quant's.  None when there is none."""
     try:
+        for opt in qwen4_family.GGUF_PLE_OPTIONS.values():        # a chosen PLE table (BF16): under its own name, beside the model or in ngram/ as it is in ISTA-DASLab's repo
+            if role == opt["role"]:
+                name = qwen4_family.gguf_files(build).get(role, ("",))[0].rsplit("/", 1)[-1]
+                hits = [p for d in (Path(folder), Path(folder) / "ngram") for p in [d / name] if name and p.is_file()]
+                return (hits or [None])[0]
         if role == "shard2":
             found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
             own_first = [p for p in found if f"-{build}-" in p.name]
@@ -11949,7 +11969,8 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
             return (own_first or found or [None])[0]
         if role == "mmproj":
             found = sorted(p for p in Path(folder).glob("mmproj-*.gguf") if p.is_file())
-            return (found or [None])[0]
+            alt = [p for p in found if p.name == qwen4_family.KQ_MMPROJ_ALT[0]]          # the kquants' own copy (tensor-identical to the pinned one) before any other picture file
+            return (alt or found or [None])[0]
     except OSError:
         pass
     return None
@@ -12034,6 +12055,9 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
                     warn(f"{base}: that source did not work; trying the next one ({urls[i + 1].split('/')[2]})")
         if last is not None:
             raise last
+    alt = qwen4_family.KQ_MMPROJ_ALT
+    if role == "mmproj" and dst.name == alt[0] and dst.is_file() and dst.stat().st_size == alt[1]:
+        size, sha = alt[1], alt[2]                               # the kquants' own picture reader: the same tensors as the pinned Unsloth file, checked against its own pin
     if size is not None and sha:
         verify_sha256(dst, size, sha, own=own, also=earlier, also_note=also_note)
     elif size is not None and dst.stat().st_size != size and not own:
@@ -12648,23 +12672,34 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
     qwen4_family.gguf_engine_args (the same for every quant)."""
     qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + model + " file for the engine", model)       # before anything is downloaded
-    if ple_asked:
-        warn(f"--ple does not apply to {model}: its second file holds the PLE table")
+    ple_cfg_path = home() / f"strata-{tag.lower()}.json"
+    ple_choice, ple_explicit = qwen4_gguf_ple_pick(a, model, (ple_cfg_path, adopted))
+    ple_role = qwen4_family.gguf_ple_role(model, ple_choice)
+    if ple_choice != "default" and not ple_explicit:                 # the saved choice: used when its table is on the disk; a start or a settings change never downloads a missing one (only the person's own word does)
+        pname, psize = qwen4_family.gguf_files(model)[ple_role][:2]
+        here = folder / pname.rsplit("/", 1)[-1]
+        if not qwen4_gguf_have(a, here, psize) and not (own and qwen4_gguf_own_file(ple_role, folder, model)):
+            say(f"  The full-precision word table ({pname.rsplit('/', 1)[-1]}) is not on this computer now, so the standard one is used. Choose it again to download it (--ple bf16).")
+            ple_choice, ple_role = "default", "shard2"
     kv = kv or qwen4_family.kv_default(model)
     kv_wanted = kv
     kv, _stepped = qwen4_fit.kv_step_down(model, ctx, vram_gib if not unified else None, ram_gib, kv=kv, chosen=bool(getattr(a, "kv", None)), unified=unified, mtp=mtp_mode != "off", loop=loop_on, ready=qwen4_family.kv_choices(qwen4_family.GGUF_BUILD, backend))
     if _stepped:
         say("  " + qwen4_fit.kv_step_note(model, kv_wanted, kv, ctx))
-    adv = qwen4_gguf_advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, vision=vision, mtp=mtp_mode != "off", loop=loop_on, kv=kv, build=model)
+    adv = qwen4_gguf_advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, vision=vision, mtp=mtp_mode != "off", loop=loop_on, kv=kv, build=model, ple=ple_choice,
+                            mac=str(backend or "").lower() == "metal")
     say()
     say(f"  {qwen4_family.gguf_about(model)}.")
+    if qwen4_family.gguf_ple_options(model):
+        psize = qwen4_family.gguf_files(model)[ple_role][1]
+        say(f"  Word table (PLE): {qwen4_family.PLE_CHOICE_LABELS[ple_choice].lower()} ({psize / 1e9:.1f} GB)." + ("" if ple_choice != "default" else " A full-precision one (BF16) is also offered: --ple bf16."))
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
-    roles = ["shard1", "shard2", "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says
+    roles = ["shard1", ple_role, "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says; the PLE table is the one chosen
     files = qwen4_family.gguf_files(model)
     main_here = True                                                                # the model's own two shards are already on the disk: a Load / Prepare of an existing model, not a fresh download
-    for r in ("shard1", "shard2"):
+    for r in ("shard1", ple_role):
         p = folder / files[r][0].rsplit("/", 1)[-1]
         if own and not qwen4_gguf_have(a, p, files[r][1]):
             p = qwen4_gguf_own_file(r, folder, model) or p
@@ -12733,7 +12768,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if tied and shard1 == shard1_was and prepared_files.source_state(trunk_was, shard1, split_was) == "changed" and model in qwen4_family.GSQ_BUILDS and _shard_is_pinned(shard1, model):
         # only the draft layer (blk.40, which the trunk view leaves out) changed in a GSQ-RCO file that was brought to the new draft layer: the trunk view is still exactly what it was cut from
         prepared_files.stamp(trunk_was, "qwen4_split_gguf", version=prepared_files.version_of(trunk_was), source=prepared_files.source_identity(shard1, split_was))
-    shard2 = qwen4_gguf_fetch(a, "shard2", folder, own, model)
+    shard2 = qwen4_gguf_fetch(a, ple_role, folder, own, model)          # the PLE table: the build's own (shard 2) or the one the person chose (fetched and checked before the run config points at it)
+    if qwen4_family.gguf_ple_options(model):
+        other_role = "shard2" if ple_role != "shard2" else qwen4_family.gguf_ple_role(model, "bf16")
+        other = folder / files[other_role][0].rsplit("/", 1)[-1] if other_role in files else None
+        if ple_explicit and other is not None and other != shard2 and other.is_file() and not own:
+            say(f"  The other word table ({other.name}, {other.stat().st_size / 1e9:.1f} GB) stays in {folder}; Strata does not delete it (other builds may use it). Delete it yourself if you want the space back.")
     mmproj = None
     try:                                                                  # always downloaded with the model (owner): the Read pictures box only decides USE
         mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
@@ -12800,6 +12840,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     run_env = qwen4_family.gguf_run_env(model)                         # a GSQ-RCO build's own env (STRATA_SPEC_COST=1); {} for the Unsloth builds
     if run_env:
         cfg["env"] = {**(cfg.get("env") or {}), **run_env}
+    if qwen4_family.gguf_ple_options(model):
+        cfg[qwen4_family.PLE_CHOICE_KEY] = ple_choice                   # the PLE table choice (default / bf16): kept by every later setup run until the person changes it
     if own:                                                            # the person's own folder: remembered, so a later load or a setting change uses the same files again (the model view is in Strata's folder now)
         cfg["own_gguf_dir"] = str(folder)
         mapped_files = own_file_map(a)
@@ -12875,6 +12917,26 @@ def qwen4_loop_wanted(a, build=None, backend=None) -> bool:
         warn(qwen4_family.loop_coming_note(build, backend))       # coming: --loop on behaves as off (no key, no flags, no download)
         return False
     return word == "on" if word in ("on", "off") else bool(qwen4_family.DEFAULT_LOOP)
+
+
+def qwen4_gguf_ple_pick(a, model: str, earlier=()) -> tuple[str, bool]:
+    """The PLE table a GGUF build runs with: (choice, explicit).  `--ple default|bf16` is the person's word now (explicit); without it the choice of the build's earlier run config (`qwen4_ple`) is kept, else the
+    build's own table.  bf16 only on a build that offers it (qwen4_family.gguf_ple_options); `--ple q4|q8` is the .strata builds' word and does not apply here (one line)."""
+    word = str(getattr(a, "ple", None) or "").strip().lower()
+    if word in qwen4_family.PLE_CHOICES:
+        if word != "default" and qwen4_family.gguf_ple_choice(model, word) == "default":
+            warn(f"--ple {word} is not offered for {model}: it runs with its own PLE table")
+        return qwen4_family.gguf_ple_choice(model, word), True
+    if word:
+        warn(f"--ple does not apply to {model}: its second file holds the PLE table")
+    for p in earlier:
+        try:
+            saved = json.loads(Path(p).read_text(encoding="utf-8")).get(qwen4_family.PLE_CHOICE_KEY) if p is not None and Path(p).is_file() else None
+        except (OSError, ValueError, AttributeError):
+            saved = None
+        if saved:
+            return qwen4_family.gguf_ple_choice(model, saved), False
+    return "default", False
 
 
 def qwen4_ple_choice(a) -> str | None:
@@ -13717,8 +13779,10 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     model = a.model
     if model and model not in qwen4_family.ALL_BUILDS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
-    if model in qwen4_family.GSQ_BUILDS and qwen4_family.gsq_hidden(model, backend):
-        fail(qwen4_family.gsq_hidden(model, backend), "choose another build")
+    if model in qwen4_family.KQ_BUILDS and not qwen4_family.KQ_PUBLIC and getattr(a, "gguf_dir", None):
+        say(f"  {model}: not published yet; using the files in {a.gguf_dir} (checked by size and SHA-256).")       # testers: the private files already on the disk; nothing is downloaded
+    elif model in qwen4_family.GSQ_BUILDS and qwen4_family.gsq_hidden(model, backend):
+        fail(qwen4_family.gsq_hidden(model, backend), "choose another build" + (", or give the files you have with --gguf-dir" if model in qwen4_family.KQ_BUILDS else ""))
     if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes
         if a.yes or getattr(a, "gguf_dir", None):
             model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or qwen4_family.build_of_gguf_file(a.gguf_dir) or rec["build"])
@@ -13767,6 +13831,14 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         say(f"  {model} takes up to {ctx // 1024}K tokens of context; using {ctx // 1024}K.")
     ok(f"context: {ctx} tokens")
     tag = run_tag(a, family, fam, model)
+    words = qwen4_family.ple_choice_words(model)
+    if words and not a.yes and not getattr(a, "ple", None) and not (home() / f"strata-{tag.lower()}.json").is_file():          # the word table (kquants, GSQ-RCO-IQ3_S): asked on a first install only; later runs keep the saved choice
+        say()
+        say("  Word table (PLE). " + qwen4_family.PLE_CHOICE_HINT)
+        for i, w in enumerate(words, 1):
+            note = qwen4_fit.ple_stream_note(model, w["id"], None if unified else vram_gib, ram_gib, unified=unified, mac=backend == "metal", ctx=ctx) if w["id"] != "default" else None
+            say(f"  {i}) {w['label']} ({w['kind']}, {w['bytes'] / 1e9:.1f} GB)" + ("   (recommended)" if w["id"] == "default" else "") + (f"   {note}" if note else ""))
+        a.ple = words[int(ask("Word table?", [str(i) for i in range(1, len(words) + 1)], "1", a.yes)) - 1]["id"]
     folder = qwen4_folder(a)
     own = bool(getattr(a, "gguf_dir", None))
     if qwen4_family.is_gguf_build(model):              # the fourth build: Unsloth's GGUF, prepared at install (its own steps 2-7 below)
@@ -15573,8 +15645,9 @@ def main() -> int:
                     help="Qwen4-35B-A3B only: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     ap.add_argument("--effort", choices=list(qwen4_family.EFFORTS), metavar="off|low|high|xhigh",
                     help="Qwen4-35B-A3B only: how much it thinks before it answers (default: " + qwen4_family.DEFAULT_EFFORT + ", the model's own; a request can ask the other way)")
-    ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS], metavar="q4|q8",
-                    help="Qwen4-35B-A3B only: the PLE table to download and use. Default: q4, or q8 (Q8_0, 21.8 GB) when the RAM holds it")
+    ap.add_argument("--ple", type=str.lower, choices=[k.lower() for k in qwen4_family.PLE_KINDS] + list(qwen4_family.PLE_CHOICES), metavar="q4|q8|default|bf16",
+                    help="Qwen4-35B-A3B only: the PLE (word) table to download and use. Compact / Balanced / Ultra: q4 (default), or q8 (Q8_0, 21.8 GB) when the RAM holds it. "
+                         "The kquants builds and GSQ-RCO-IQ3_S: default (their own Q8_0 table, 21.8 GB) or bf16 (full precision, 41.0 GB more download); the choice is kept for later runs")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the engine leaves free for other programs (a game, another model; the engine's "
                          "default: 700); the expert cache takes that much less")

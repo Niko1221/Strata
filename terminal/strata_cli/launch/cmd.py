@@ -169,9 +169,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
                    help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
-    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
-                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
-                        "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
+    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8|default|bf16",
+                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. Compact / Balanced / Ultra: q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
+                        "when the RAM holds it. The kquants builds and GSQ-RCO-IQ3_S: default (their own table) or bf16 (full precision, 41 GB more download; kept for later runs). "
+                        "The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
     g.add_argument("--tier", type=_tier, metavar="auto|A|B|C",
                    help="Ling-3.2-Air only: where its experts live. auto (the default) lets Strata choose from your video memory, RAM and disk; A = all in video memory, "
                         "B = the hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")

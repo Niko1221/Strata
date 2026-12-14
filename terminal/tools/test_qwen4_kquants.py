@@ -1,0 +1,240 @@
+"""ISTA-DASLab's GSQ-RCO kquants of Qwen4-35B-A3B (Q3_K_XXS, Q3_K, Q3_K_XL, Q4_K_S) and the PLE (word table) choice of 0.2.32: the four rows, the one repo constant, the offer rules (not public yet, the app
+and engine versions, the Mac gate), the full-precision BF16 table as a choice (where it comes from, its size in the fit and the download, the saved choice), and the kquants' own picture reader.
+
+    python -m pytest tools/test_qwen4_kquants.py
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent))
+import setup  # noqa: E402
+from strata_control import model_scan, qwen4_family as F, qwen4_fit  # noqa: E402
+
+KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")
+#: helcig/qwen4-35B-kquants at 76f53b1e (2026-12-14): the API's sizes and LFS SHA-256
+PINS = {"GSQ-RCO-Q3_K_XXS": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, "a14506ffd049926cfa7e3b15992c7c190759c1e1170f728fd7d33055f3e731bd"),
+        "GSQ-RCO-Q3_K": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16_614_736_160, "a1c3c47b3c37f4163e7618c92d5b2acab8d0d41300593e84bfaf1ad80bb7d06b"),
+        "GSQ-RCO-Q3_K_XL": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf", 18_772_705_568, "4e2eb154f46317735a9d6ab93e6dc20526b648d2e3840ce6e8e543e8dbd735ad"),
+        "GSQ-RCO-Q4_K_S": ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 20_924_383_520, "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374")}
+BF16 = ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49")
+WITH_CHOICE = KQ + ("GSQ-RCO-IQ3_S",)
+
+
+def engine(version):
+    return mock.patch.object(F, "installed_engine_version", lambda components=None: version)
+
+
+class Rows(unittest.TestCase):
+    def test_the_four_are_appended_last_and_are_gsq_rco_builds(self):
+        self.assertEqual(F.KQ_BUILDS, KQ)
+        self.assertEqual(F.GGUF_BUILDS[-4:], KQ)
+        self.assertEqual(F.GSQ_BUILDS[-4:], KQ)
+        self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
+        for b in KQ:
+            self.assertTrue(F.is_gsq_build(b), b)
+            self.assertIn(b, F.BUILD_ABOUT)
+
+    def test_every_row_reads_the_one_repo_constant_and_is_pinned(self):
+        self.assertRegex(F.KQ_REVISION, r"^[0-9a-f]{40}$")
+        for b, pin in PINS.items():
+            row = F.GGUF_QUANTS[b]
+            self.assertIs(row["repo"], F.KQ_REPO, b)
+            self.assertIs(row["revision"], F.KQ_REVISION, b)
+            self.assertEqual(row["shard1"], pin, b)
+            self.assertEqual(row["remote"], pin[0], b)
+            self.assertEqual(F.gguf_source(b), (F.KQ_REPO, F.KQ_REVISION), b)
+            self.assertEqual(F.gguf_source(b, "shard2"), (F.GGUF_REPO, F.GGUF_REVISION), b)           # the PLE table and the picture reader stay the pinned Unsloth files
+            self.assertEqual(F.gguf_files(b)["mmproj"], F.GGUF_FILES["mmproj"], b)
+            self.assertEqual(F.gguf_ple_kind(b), "Q8_0", b)
+            self.assertTrue(row["mtp_in_file"], b)
+            self.assertEqual(F.gguf_mtp_rt_name(b), F.GGUF_MTP_RT_FILE)
+            self.assertNotIn("mtp_patch", row)
+            self.assertLess(row["trunk_view"], pin[1], b)                                              # the trunk view leaves blk.40 (486,792,192 B) out
+            self.assertEqual(pin[1] - row["trunk_view"], 486_792_192 - 6_176, b)
+            self.assertEqual(setup.qwen4_gguf_on_modelscope(b, "shard1"), False, b)                     # Hugging Face only
+
+    def test_a_move_to_another_repo_is_one_constant(self):
+        src = (HERE.parent / "strata_control" / "qwen4_family.py").read_text(encoding="utf-8")
+        self.assertEqual(src.count('"helcig/qwen4-35B-kquants"'), 1)
+
+    def test_bits_per_weight_grow_with_the_files(self):
+        sizes = [F.GGUF_QUANTS[b]["shard1"][1] for b in KQ]
+        self.assertEqual(sizes, sorted(sizes))
+        self.assertEqual([F.GGUF_QUANTS[b]["bpw"] for b in KQ], [3.0, 3.5, 4.0, 4.5])
+
+
+class Offer(unittest.TestCase):
+    def test_not_public_means_never_offered_with_one_plain_reason(self):
+        self.assertFalse(F.KQ_PUBLIC)
+        with engine(None):
+            for be in ("cuda", "hip", "sycl", "metal"):
+                for b in KQ:
+                    why = F.gsq_hidden(b, be)
+                    self.assertIn("not published yet", why, (b, be))
+                self.assertFalse(set(KQ) & set(F.offered_builds(be)), be)
+
+    def test_once_public_they_run_on_nvidia_amd_and_intel_and_the_mac_waits_for_its_kernels(self):
+        with mock.patch.object(F, "KQ_PUBLIC", True), engine(None):
+            for be in ("cuda", "hip", "sycl"):
+                self.assertEqual([b for b in KQ if F.gsq_hidden(b, be)], [], be)
+                self.assertTrue(set(KQ) <= set(F.offered_builds(be)), be)
+            self.assertEqual(F.ENGINE_FEATURE_MIN["metal_kquants"], None)
+            for b in KQ:
+                self.assertIn("no kernels", F.gsq_hidden(b, "metal"), b)
+            with mock.patch.dict(F.ENGINE_FEATURE_MIN, {"metal_kquants": "0.1.81"}):        # the one change once the Mac engine has Q2_K / Q3_K expert kernels
+                self.assertEqual([b for b in KQ if F.gsq_hidden(b, "metal")], [])
+                with engine("0.1.80"):
+                    self.assertTrue(all(F.gsq_hidden(b, "metal") for b in KQ))
+                with engine("0.1.81"):
+                    self.assertEqual([b for b in KQ if F.gsq_hidden(b, "metal")], [])
+
+    def test_the_engine_and_app_versions(self):
+        with mock.patch.object(F, "KQ_PUBLIC", True):
+            with engine("0.1.80"):
+                for b in KQ:
+                    self.assertIn("needs engine 0.1.81", F.gsq_hidden(b, "cuda"), b)
+                self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"))                          # the earlier GSQ-RCO builds keep their own minimum
+            with engine("0.1.81"), mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.31"}):
+                for b in KQ:
+                    self.assertIn("app 0.2.32", F.gsq_hidden(b, "cuda"), b)
+            with engine("0.1.81"), mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.32"}):
+                self.assertEqual([b for b in KQ if F.gsq_hidden(b, "cuda")], [])
+
+    def test_setup_takes_the_files_on_the_disk_while_not_public(self):
+        """The Terminal's --gguf-dir with the private files a tester already has: not refused for being unpublished (nothing is downloaded)."""
+        src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
+        self.assertIn("model in qwen4_family.KQ_BUILDS and not qwen4_family.KQ_PUBLIC and getattr(a, \"gguf_dir\", None)", src)
+
+
+class PleChoice(unittest.TestCase):
+    def test_the_rows_that_offer_bf16(self):
+        self.assertEqual(sorted(b for b in F.GGUF_BUILDS if F.gguf_ple_options(b)), sorted(WITH_CHOICE))
+        self.assertEqual(F.gguf_ple_options("UD-Q4_K_XL"), ())
+        self.assertEqual(F.gguf_ple_options("GSQ-RCO-IQ3_XXS"), ())
+
+    def test_words(self):
+        for b in WITH_CHOICE:
+            self.assertEqual(F.gguf_ple_choice(b, "BF16"), "bf16")
+            self.assertEqual(F.gguf_ple_choice(b, "bf16"), "bf16")
+            self.assertEqual(F.gguf_ple_choice(b, None), "default")
+            self.assertEqual(F.gguf_ple_choice(b, "q8"), "default")
+            self.assertEqual(F.gguf_ple_role(b, "bf16"), "ple_bf16")
+            self.assertEqual(F.gguf_ple_role(b, "default"), "shard2")
+        self.assertEqual(F.gguf_ple_choice("UD-Q4_K_XL", "bf16"), "default")                       # a build without the choice runs with its own table
+        self.assertEqual(F.gguf_ple_role("UD-Q4_K_XL", "bf16"), "shard2")
+
+    def test_the_table_comes_from_ista_daslabs_public_repo(self):
+        b = "GSQ-RCO-Q4_K_S"
+        self.assertEqual(F.gguf_files(b)["ple_bf16"], BF16)
+        self.assertEqual(F.gguf_remote(b)["ple_bf16"], "ngram/" + BF16[0])
+        self.assertEqual(F.gguf_source(b, "ple_bf16"), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "57c1c9fe6aeb68330d48cbe970f17e514896ba88"))
+        self.assertFalse(setup.qwen4_gguf_on_modelscope(b, "ple_bf16"))
+        self.assertNotIn("ple_bf16", F.gguf_files("UD-Q4_K_XL"))
+        self.assertEqual(F.gguf_files_of(True, build=b)[1], F.GGUF_PLE_SHARDS["Q8_0"][0])            # the default download is unchanged
+        urls = setup.qwen4_gguf_urls("ple_bf16", b)
+        self.assertTrue(urls[-1].endswith("/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/57c1c9fe6aeb68330d48cbe970f17e514896ba88/ngram/" + BF16[0]), urls)
+
+    def test_sizes_in_the_fit_and_the_download(self):
+        b = "GSQ-RCO-Q3_K"
+        self.assertEqual(qwen4_fit.gguf_ple_bytes(b), 21_760_487_616)
+        self.assertEqual(qwen4_fit.gguf_ple_bytes(b, "bf16"), BF16[1])
+        self.assertEqual(qwen4_fit.gguf_ple_bytes("UD-Q4_K_XL", "bf16"), qwen4_fit.gguf_ple_bytes("UD-Q4_K_XL"))
+        d0, d1 = setup.qwen4_gguf_download_gb(build=b), setup.qwen4_gguf_download_gb(build=b, ple="bf16")
+        self.assertAlmostEqual(d1 - d0, (BF16[1] - 21_760_487_616) / 1e9, places=3)
+        big = qwen4_fit.gguf_plan(24.0, 256.0, build=b, ple="bf16")
+        small = qwen4_fit.gguf_plan(24.0, 256.0, build=b)
+        self.assertGreater(big[1], small[1])
+
+    def test_one_plain_line_when_the_pc_cannot_hold_it_never_a_refusal(self):
+        b = "GSQ-RCO-Q3_K_XXS"
+        line = qwen4_fit.ple_stream_note(b, "bf16", 16.0, 32.0)
+        self.assertEqual(line, "Uses about 41 GB more disk; on this PC it streams from the SSD and may be slower.")
+        self.assertIn("on this Mac", qwen4_fit.ple_stream_note(b, "bf16", None, 32.0, unified=True, mac=True))
+        self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, 256.0))
+        self.assertIsNone(qwen4_fit.ple_stream_note(b, "default", 16.0, 32.0))
+        self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, None))
+        with mock.patch.object(F, "PLE_BF16_STREAM_SLOWER", 12):
+            self.assertIn("about 12% slower", qwen4_fit.ple_stream_note(b, "bf16", 16.0, 32.0))
+        adv = setup.qwen4_gguf_advise(16.0, 32.0, build=b, ple="bf16")
+        self.assertEqual(adv["ple_choice"], "bf16")
+        self.assertIn(line, adv["warnings"])
+        self.assertEqual(adv["files"][1], BF16[0])
+        plain = setup.qwen4_gguf_advise(16.0, 32.0, build=b)
+        self.assertEqual((plain["mode"], plain["ram_need_gib"]), (adv["mode"], adv["ram_need_gib"]))     # streamed: the plan is the build's own (the table is read from the drive)
+
+    def test_choice_words_for_the_menus(self):
+        words = F.ple_choice_words("GSQ-RCO-IQ3_S")
+        self.assertEqual([w["id"] for w in words], ["default", "bf16"])
+        self.assertEqual([w["kind"] for w in words], ["Q8_0", "BF16"])
+        self.assertEqual(words[1]["bytes"], BF16[1])
+        self.assertEqual(F.ple_choice_words("UD-Q4_K_XL"), [])
+
+
+class SavedChoice(unittest.TestCase):
+    def pick(self, word, saved=None, build="GSQ-RCO-Q4_K_S"):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "strata-x.json"
+            if saved is not None:
+                cfg.write_text(json.dumps({F.PLE_CHOICE_KEY: saved}), encoding="utf-8")
+            with mock.patch.object(setup, "warn") as w:
+                got = setup.qwen4_gguf_ple_pick(SimpleNamespace(ple=word), build, (cfg, None))
+            return got, [c.args[0] for c in w.call_args_list]
+
+    def test_the_word_wins_then_the_saved_choice_then_default(self):
+        self.assertEqual(self.pick("bf16")[0], ("bf16", True))
+        self.assertEqual(self.pick("default", saved="bf16")[0], ("default", True))
+        self.assertEqual(self.pick(None, saved="bf16")[0], ("bf16", False))
+        self.assertEqual(self.pick(None, saved="default")[0], ("default", False))
+        self.assertEqual(self.pick(None)[0], ("default", False))
+
+    def test_words_that_do_not_apply_say_so(self):
+        got, said = self.pick("bf16", build="UD-Q4_K_XL")
+        self.assertEqual(got, ("default", True))
+        self.assertTrue(any("not offered" in s for s in said))
+        got, said = self.pick("q8")
+        self.assertEqual(got, ("default", False))
+        self.assertTrue(any("does not apply" in s for s in said))
+
+    def test_setup_and_launch_take_the_new_words(self):
+        ap_src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
+        self.assertIn("choices=[k.lower() for k in qwen4_family.PLE_KINDS] + list(qwen4_family.PLE_CHOICES)", ap_src)
+        from strata_cli.launch import settings as S
+        self.assertEqual(S.PLE_MODES, ("q4", "q8", "default", "bf16"))
+        self.assertIn("cfg[qwen4_family.PLE_CHOICE_KEY] = ple_choice", ap_src)                 # the run config keeps it
+
+
+class OwnFiles(unittest.TestCase):
+    def test_the_kquants_picture_reader_is_accepted_beside_the_files_and_never_downloaded(self):
+        alt = F.KQ_MMPROJ_ALT
+        self.assertEqual(alt, ("mmproj-Qwen4-35B-A3B-BF16.gguf", 902_822_048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a"))
+        self.assertNotEqual(F.gguf_files("GSQ-RCO-Q4_K_S")["mmproj"][0], alt[0])
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / alt[0]).write_bytes(b"GGUF")
+            self.assertEqual(setup.qwen4_gguf_own_file("mmproj", Path(d), "GSQ-RCO-Q4_K_S"), Path(d) / alt[0])
+            (Path(d) / "ngram").mkdir()
+            (Path(d) / "ngram" / BF16[0]).write_bytes(b"GGUF")
+            self.assertEqual(setup.qwen4_gguf_own_file("ple_bf16", Path(d), "GSQ-RCO-Q4_K_S"), Path(d) / "ngram" / BF16[0])
+
+    def test_the_scan_knows_both_picture_readers_and_the_bf16_table(self):
+        with mock.patch.object(F, "KQ_PUBLIC", True), engine(None):
+            sets = [s for s in model_scan.build_sets() if s["family"] == F.FAMILY and s["model"] in ("GSQ-RCO-Q4_K_S", "UD-Q4_K_XL")]
+        self.assertEqual(len(sets), 2)
+        for s in sets:
+            slots = {sl["role"]: sl for sl in s["slots"]}
+            self.assertEqual([p["name"] for p in slots["mmproj"]["pins"]], [F.GGUF_FILES["mmproj"][0], F.KQ_MMPROJ_ALT[0]])
+        kq = next(s for s in sets if s["model"] == "GSQ-RCO-Q4_K_S")
+        self.assertIn(BF16[0], [p["name"] for p in {sl["role"]: sl for sl in kq["slots"]}["shard2"]["pins"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

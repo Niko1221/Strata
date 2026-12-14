@@ -246,8 +246,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
                 from strata_control import qwen4_fit
                 gfiles = fam_mod.gguf_files(model)
-                st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", "shard2")) if p.is_file()) / 1e9
-                if not all((folder / gfiles[r][0]).is_file() for r in ("shard1", "shard2")):
+                ple_role = next((r for r in ("shard2", fam_mod.gguf_ple_role(model, "bf16")) if (folder / gfiles[r][0]).is_file()), "shard2")      # either PLE table is the table (the build's own, or the full-precision one chosen)
+                st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", ple_role)) if p.is_file()) / 1e9
+                if not all((folder / gfiles[r][0]).is_file() for r in ("shard1", ple_role)):
                     st.parts.append(Part("weights", "the model", max(st.total_gb - st.on_disk_gb, 0.0)))
                 if mtp != "off" and not (folder / fam_mod.gguf_mtp_rt_name(model) / "dense.bin").is_file():          # the drafter is built at install, not downloaded
                     st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.gguf_mtp_bytes(model) / 1e9, 2)))

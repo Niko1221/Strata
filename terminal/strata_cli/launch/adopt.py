@@ -323,6 +323,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         folder = Path(model_dir)
         trunk = folder / qwen4_family.gguf_trunk_view(model)
         shard2 = folder / qwen4_family.gguf_files(model)["shard2"][0]
+        bf16_role = qwen4_family.gguf_ple_role(model, "bf16")
+        ple_word = None
+        if not shard2.is_file() and bf16_role != "shard2" and (folder / qwen4_family.gguf_files(model)[bf16_role][0]).is_file():
+            shard2, ple_word = folder / qwen4_family.gguf_files(model)[bf16_role][0], "bf16"      # the full-precision table the person chose (a kquants build, GSQ-RCO-IQ3_S): it is the PLE table here
         tag = (pack_name or (qwen4_family.TAG + model)).lower()
         tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
         if not trunk.is_file():
@@ -350,6 +354,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
                "drafting": "off", **qwen4_family.effort_keys(qwen4_family.DEFAULT_EFFORT)}
         if qwen4_family.gguf_run_env(model):                 # a GSQ-RCO build's own env (STRATA_SPEC_COST=1), as setup writes it; nothing for an Unsloth build
             cfg["env"] = qwen4_family.gguf_run_env(model)
+        if qwen4_family.gguf_ple_options(model):
+            cfg[qwen4_family.PLE_CHOICE_KEY] = ple_word or "default"
         if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
             cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
