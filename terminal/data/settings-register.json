@@ -52607,6 +52607,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_SM75_DN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 2824,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9ca38e0388",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "3e7b2b7f80",
+   "last_date": "2026-12-07",
+   "status": "rollback",
+   "owner": "prefill",
+   "note": "On a Turing card with the Turing prompt-expert set on (STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1) the downs of the Qwen4 UD-IQ3_XXS pack (IQ3_S, IQ4_XS, and Q4_K behind IQ4_XS) and, with STRATA_PF_FUSED_KQ=1, of the UD-Q4_K_XL pack (Q5_K / Q6_K) run on the fused kernels. Not set: on. 0: off, those layers go back to the FP16 / int8 prompt kernels (a rollback for bug reports; users never set it).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_SM75_IQ",
    "backends": [
     "cuda-hip"
@@ -52779,6 +52812,39 @@
    "status": "research",
    "owner": "prefill",
    "note": "[DRAFT] CUDA and HIP gfx12 (phase 4): the Gyro trellis experts (TQK6 / TQK7, TQ2_T / TQ2_T), Hadamard-folded layers included, on the fused native kernels instead of MMQ. CUDA, unset: Gyro-S (TQK6 / TQK7) on compute capability 8.0, 8.6 and 8.9 cards with 80+ SMs (RTX A6000 class, gated on the 8.6 A6000 only; 8.0 and 8.9 by the same code since 11-12, no card of those two run; include/strata/prefill/fused_tq_default.hpp, tests/prefill/fused_tq_default_test.cpp), a diagnostic switch for bug reports, not a user setting; =1: Gyro-S and Gyro-M (TQ2_T / TQ2_T, no gate series) on any sm_80+ card and, on HIP, on gfx1200 / gfx1201 (HIP: opt-in, default off in a build with MMQ); =0: MMQ again. STRATA_PF_FUSED_SM86=0 turns the sm_86 default off too. In a build without llama.cpp's MMQ it is on by default on CUDA (sm_80+) and on HIP gfx1200 / gfx1201 (a value you set is kept). Goes with MMQ in release C.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_FUSED_W8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 4116,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9f3e9b8273",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "8d40ae11c",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "On a Turing card with the Turing prompt-expert set on (STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1), =1 runs the gate/up and down launches of the fused prompt experts in a warp-specialized form: producer warps decode the weights to int8 in shared memory while consumer warps run the int8 products, with the same products and sums as the plain form. Qwen4 UD-Q4_K_XL on a Quadro RTX 6000, one layer at 16K tokens: gate/up 13.2 -> 11.4 ms, down 6.9 -> 6.1 ms. Not set: off. Other cards ignore it.",
    "retire_after": "",
    "retired_in": ""
   },

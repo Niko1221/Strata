@@ -1192,7 +1192,12 @@ int main(int argc, char** argv) {
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, "IQ down IQ3_XXS"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ down IQ3_S"},
             // NVFP4 (ModelOpt packs: gate/up and down NVFP4, the blob's tail = the per-expert scales); STRATA_PF_FUSED=1 as the test sets it; CUDA sm_80+; against the reference alone
-            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
+            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"},
+            // Qwen4 UD-IQ3_XXS on Turing (STRATA_PF_FUSED_SM75: the IQ3_S / IQ4_XS / Q4_K downs)
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S"}, {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, "IQ3_S / IQ4_XS"},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+            // Qwen4 UD-Q4_K_XL (the K-quant downs, STRATA_PF_FUSED_KQ=1)
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, "Q4_K / Q5_K"}, {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K"}, {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
@@ -1247,10 +1252,15 @@ int main(int argc, char** argv) {
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
                 const bool turing_pair = p.gu == GGML_TYPE_Q2_0 && p.d == GGML_TYPE_Q2_0;
                 const bool q50_pair = p.d == GGML_TYPE_Q5_0;   // (STRATA_PF_FUSED_Q50=1 only: off by default on CUDA and gfx12)
+                // the six Qwen4 entries above (Turing's set; sm_80+ takes them only where its own switches set them up, e.g. STRATA_PF_FUSED_KQD):
+                // on sm_80+ skipped where not set up, also under --only (ctest _kq's "K / Q").  Exactly these pairs, so the other IQ-down entries still fail loudly
+                const bool dn_pair = (p.gu == GGML_TYPE_IQ3_XXS && p.d == GGML_TYPE_IQ3_S) || (p.gu == GGML_TYPE_IQ3_S && p.d == GGML_TYPE_IQ4_XS) ||
+                                     (p.gu == GGML_TYPE_IQ4_XS && p.d == GGML_TYPE_Q4_K) ||
+                                     ((p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) && (p.d == GGML_TYPE_Q5_K || p.d == GGML_TYPE_Q6_K));
                 int major = 0;
                 (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
                 major = strata::cc_major_of(major);   // (STRATA_EMULATE_CC=75 on a bigger card: the pairs Turing has no kernels for are skipped as on the real card)
-                if ((major < 8 || turing_pair || q50_pair) && (!only || turing_only)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
+                if (((major < 8 || turing_pair || q50_pair) && (!only || turing_only)) || (dn_pair && major >= 8)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
             }
             ++pairs_run;
