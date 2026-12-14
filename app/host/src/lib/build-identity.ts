@@ -1,6 +1,6 @@
-function majorMinor(version: unknown): string | null {
+function majorLine(version: unknown): string | null {
   if (typeof version !== 'string') return null;
-  const m = version.match(/^(\d+\.\d+)\./);
+  const m = version.match(/^(\d+)\./);
   return m ? m[1] : null;
 }
 
@@ -11,9 +11,9 @@ export function buildMismatch(renderer: string, identity: unknown): string | nul
   if (typeof host !== 'string' || host !== renderer)
     return `The screen (${renderer}) and app service (${String(host ?? 'unknown')}) are from different releases.`;
   if (shell !== null && shell !== renderer) {
-    // Allow same major.minor desktop shell (e.g. 0.11.19) to host patched 0.11.x screen+service releases.
-    const shellLine = majorMinor(shell);
-    const rendererLine = majorMinor(renderer);
+    // Allow same major desktop shell (e.g. 0.11.19) to host patched 0.x screen+service releases.
+    const shellLine = majorLine(shell);
+    const rendererLine = majorLine(renderer);
     if (!shellLine || shellLine !== rendererLine) {
       return `The desktop (${String(shell ?? 'unknown')}) and screen (${renderer}) are from different releases.`;
     }

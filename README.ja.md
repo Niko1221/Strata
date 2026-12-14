@@ -1,4 +1,4 @@
-# Hakua / Strata 0.11.23
+# Hakua / Strata 0.12.0
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,7 +8,15 @@
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.23) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.0) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+
+## 0.12.0 の変更点
+
+- **公式 `Niko1221/Strata` 最新 `0.2.31`（Control `0.1.80`）の全機能・脆弱性/バグ修正を取り込み（Python 決定論的マージ）**
+  - Engine / Control パッケージの並列レンジダウンローダ、SC117 abliterated GSQ-RCO / Unsloth UD-Q4_K_M ビルド対応、ModelScope + Hugging Face マルチホスト DL、MTP / 画像予算 / ローカル GGUF 再準備などの公式修正をすべて反映。
+- **Hakua 独自機能をすべて維持し公式 API へ追従**
+  - Windows ネイティブ C++20/CUDA 13.5 疑似 P2P/SI（2-GPU 267.45 tok/s）、Ampere `sm_86` Blackwell 互換層、HC/光円錐/GDN 3 発散防止ガード、Btw / ServedModels / WebSearch / ImageSelection / RefusalProjection、サーブモデル API 誤ルーティング＆表示名不一致修正（上流 PR [Niko1221/Strata#9765](https://github.com/Niko1221/Strata/pull/9765)）、`0.x` デスクトップシェル互換（`build-identity.ts`）をすべて維持。
+- **検証結果**: `ruff check` PASS、`tsc --noEmit` 警告 0、`vite build` PASS、Playwright E2E (`E2E_PASS`)、`verify_hakua_assets.py` PASS、`tools/test_hakua_assets.py` 11/11 PASS。
 
 ## 0.11.23 の変更点
 

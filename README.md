@@ -1,12 +1,21 @@
-# Hakua / Strata 0.11.23
+# Hakua / Strata 0.12.0
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.23) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.0) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Hakua 0.11.23** fixes local serve-model routing and display-name alignment in the host UI (`app/host/src/lib/store.ts`, `app/host/server/native-control.mjs`), adds a Playwright E2E regression suite (`app/host/tests/e2e-serve-model-routing.mjs`), and pairs with verified **Qwen4-35B-A3B BF16 n-gram PLE** (`40.96 GB`, shared across abliterated and base models) plus the standalone [win-dual-gpu-orchestrator](https://github.com/zapabob/win-dual-gpu-orchestrator) (`v0.2.0`) toolkit.
+**Hakua 0.12.0** merges upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) `main` (**0.2.31 / Control 0.1.80**) — bringing parallel ranged downloads for Engine & Control packages, SC117 abliterated GSQ-RCO & Unsloth UD-Q4_K_M builds, ModelScope + Hugging Face download sources, and MTP/vision/security fixes — while preserving every Hakua feature: Windows-native **Pseudo-P2P/SI** (`267.45 tok/s` on 2-GPU Qwen4-35B-A3B), Ampere `sm_86` Blackwell compatibility, HC/Light-Cone/GDN anti-divergence guards, serve-model routing & `display_name` label fixes (also submitted upstream in [Niko1221/Strata#9765](https://github.com/Niko1221/Strata/pull/9765)), Playwright E2E regression, and verified **Qwen4-35B-A3B BF16 n-gram PLE** (`40.96 GB`) + [win-dual-gpu-orchestrator v0.2.0](https://github.com/zapabob/win-dual-gpu-orchestrator).
+
+## What changed in 0.12.0
+
+- **Full upstream `0.2.31` / Control `0.1.80` sync (merged via deterministic Python resolver).**
+  - Absorbs parallel ranged downloader for Engine and Control packages, SC117 abliterated GSQ-RCO and Unsloth UD-Q4_K_M pickable Qwen4 builds, ModelScope + Hugging Face multi-host downloads, and all upstream bug/security fixes for MTP drafting, Qwen4 picture budgets, and local GGUF re-preparation.
+- **All Hakua custom features preserved and adapted to upstream APIs.**
+  - Windows-native C++20/CUDA 13.5 Pseudo-P2P/SI, Ampere `sm_86` NVFP4/Blackwell compat, `>=24 GiB` mixed-arch `STRATA_VERIFY_DEVICE_HITS=1`, HC/Light-Cone/GDN anti-divergence guards, `BtwReplies`, `ServedModels`, `WebSearch`, `ImageSelection`, `RefusalProjection`, local serve-model routing & `display_name` label fixes, and `0.x` desktop shell hot-patch compatibility (`build-identity.ts`).
+- **Verification.**
+  - `ruff check` (`All checks passed!`), `pnpm run typecheck` (0 errors), `pnpm run build`, Playwright E2E (`E2E_PASS`), `verify_hakua_assets.py` (PASS), and `tools/test_hakua_assets.py` (11/11 PASS).
 
 ## What changed in 0.11.23
 

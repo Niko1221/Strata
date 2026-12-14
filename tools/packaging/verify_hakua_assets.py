@@ -17,11 +17,11 @@ from strata_control import engine_component, q38_release, signing  # noqa: E402
 
 PRISM_NAME = "Strata-PrismML-0.4.1-v0.11.15a-windows-x64-cuda13-sm86-sm120.zip"
 PRISM_ROOT = "local-backends/prism-sm86-sm120/"
-SETUP_NAME = "Strata-v0.11.23-windows-x64-setup.exe"
-DENSE_NAME = "Strata-Dense-v0.11.23-windows-x64-cuda13.zip"
-Q4_NAME = "Strata-Q4-Lite-v0.11.23-windows-x64-cuda13.zip"
+SETUP_NAME = "Strata-v0.12.0-windows-x64-setup.exe"
+DENSE_NAME = "Strata-Dense-v0.12.0-windows-x64-cuda13.zip"
+Q4_NAME = "Strata-Q4-Lite-v0.12.0-windows-x64-cuda13.zip"
 Q4_KEY = "1daf8588d50b1049"
-Q4_PAYLOAD_SHA256 = "46f684bd4032ce68731aefdf5ab94bfc67a69b6c4823a14ec670f6948d0de45b"
+Q4_PAYLOAD_SHA256 = "76a96ee894b63694672e42adc36f21449e23166d4911d7f62b28687165c193d9"
 Q4_EXE_SHA256 = "257c9ccb110b8143fa4f7351c13f9bf38d610ea941c39b5edbacf289c5075b23"
 DENSE_DLL = "strata_dense.dll"
 DENSE_DLL_SIZE = 686080
@@ -45,7 +45,7 @@ DENSE_SOURCES = {
         )
     },
 }
-SC_NAME = "Strata-SafeConstellations-v0.11.23.zip"
+SC_NAME = "Strata-SafeConstellations-v0.12.0.zip"
 SC_FILES = ("strata_sc.py", "README.md", "safe_constellations/__init__.py", "safe_constellations/LICENSE", "safe_constellations/memory_bank.py", "safe_constellations/steering.py")
 SC_SOURCE = Path(__file__).resolve().parents[1] / "safe_constellations"
 
@@ -102,7 +102,7 @@ def verify_q4_lite(path: Path) -> None:
         if any(f.orig_filename != f.filename or f.flag_bits & 1 or stat.S_ISLNK(f.external_attr >> 16) for f in zf.infolist()):
             raise ValueError("Invalid Q4 Lite ZIP entry")
         manifest = json.loads(zf.read(name))
-        expected = {"version": "0.11.23", "shape": "q4_lite", "backend": "cuda", "variant": "cuda13", "platform": "windows-x86_64", "entrypoint": "strata.exe", "archs": ["sm_86", "sm_120"]}
+        expected = {"version": "0.12.0", "shape": "q4_lite", "backend": "cuda", "variant": "cuda13", "platform": "windows-x86_64", "entrypoint": "strata.exe", "archs": ["sm_86", "sm_120"]}
         if any(manifest.get(k) != value for k, value in expected.items()):
             raise ValueError("Unexpected Q4 Lite build")
         payload = engine_component.signing_payload(manifest)

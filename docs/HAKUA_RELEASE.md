@@ -1,3 +1,14 @@
+## 0.12.0 Windows
+
+[Hakua 0.12.0](https://github.com/zapabob/Strata/releases/tag/v0.12.0) merges
+upstream Niko1221/Strata `main` (`0.2.31` / Control `0.1.80`: parallel ranged
+downloader for Engine & Control packages, SC117 abliterated GSQ-RCO builds,
+ModelScope + HF download sources, MTP & Qwen4 picture-budget fixes) while
+preserving all Hakua features: Windows-native Pseudo-P2P/SI, Ampere `sm_86`
+Blackwell compat, HC/Light-Cone/GDN anti-divergence guards, local serve-model
+routing & `display_name` label fixes, Playwright E2E regression, and verified
+Qwen4-35B-A3B BF16 n-gram PLE support. Q38 Dense stays at 0.11.15.
+
 ## 0.11.23 Windows
 
 [Hakua 0.11.23](https://github.com/zapabob/Strata/releases/tag/v0.11.23) fixes

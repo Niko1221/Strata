@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.11.23
+﻿# Hakua / Strata 0.12.0
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -19,4 +19,4 @@
 
 结束进行中的请求，从托盘退出 Strata，并核对 SHA-256 校验值。
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.23) - [English](README.md) - [日本語](README.ja.md) - [安装指南](docs/HAKUA_INSTALL.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.0) - [English](README.md) - [日本語](README.ja.md) - [安装指南](docs/HAKUA_INSTALL.md)
