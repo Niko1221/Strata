@@ -13500,6 +13500,8 @@ def qwen4_main_prepare_if_needed(
             vision_strata = None
         if reader is None and isinstance(cfg.get("vision"), dict):
             reader = cfg["vision"].get("exe")
+    if reader is None and vision_strata is not None and be == "sycl" and qwen4_family.main_route_reads_pictures(be, components):
+        reader = qwen4_family.engine_reader_path(components)     # Intel Arc: a q4-lite config with pictures (`--vision <file>`) moves to the main route WITH its picture reader, the CPU `strata-vision` of the engine package
     mp = qwen4_family.main_paths(folder, build)
     # An explicit draft is the exception to fallback: cfg may still name a previous runtime.
     requested = mtp_strata if explicit else None
@@ -13538,7 +13540,8 @@ def qwen4_main_prepare_if_needed(
         out[qwen4_family.MTP_MODE_KEY] = cfg.get(qwen4_family.MTP_MODE_KEY) or "auto"
     if vision_ok:
         kept = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None          # the config being converted again (a v3 update, a re-prepare) keeps its picture budget
-        out["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(None, "gpu", kept))
+        rkind = qwen4_family.main_reader_kind(be)
+        out["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(None, rkind, kept), gpu=rkind == "gpu")
     return out
 
 
@@ -13669,7 +13672,8 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True
     if vision_ok:
-        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", qwen4_saved_vision(tag, adopted)))
+        rkind = qwen4_family.main_reader_kind(backend)
+        cfg["vision"] = qwen4_family.main_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), rkind, qwen4_saved_vision(tag, adopted)), gpu=rkind == "gpu")
     if a.host:
         cfg["host"] = a.host
     if a.api_key:

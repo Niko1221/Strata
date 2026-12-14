@@ -171,12 +171,20 @@ Q4_LITE_SHAPE = "q4_lite"
 MAIN_ROUTE_BACKENDS = ("cuda", "hip", "sycl")
 
 
-def capability_words(shape: str, backend: str, features: list[str] | None = None) -> list[str]:
+#: the capability word of a q4_lite SYCL package that carries the picture reader `strata-vision`: its main `strata` route reads pictures (qwen4_family.ENGINE_CAPABILITY_FLAGS["main_pictures"]).  A package without the reader
+#: (0.1.79, 0.1.80) declares no such word, and the Control keeps Read pictures on strata-q4-lite there.
+MAIN_PICTURES_FEATURE = "strata_vision"
+MAIN_PICTURES_BACKENDS = ("sycl",)
+
+
+def capability_words(shape: str, backend: str, features: list[str] | None = None, has_reader: bool = False) -> list[str]:
     """The manifest's `features` words: the ones the caller names, plus `strata_on_main` for every q4_lite shape package on cuda / hip / sycl (the SYCL `port` variant too: its `strata` is the same q4_lite
     geometry engine, with the Q4S expert route compiled in, and the Control's default main route on Intel needs the word; the port's own word `strata_tiers` is added by build_sycl_port_*)."""
     words = list(features or [])
     if shape == Q4_LITE_SHAPE and backend in MAIN_ROUTE_BACKENDS and MAIN_ROUTE_FEATURE not in words:
         words.append(MAIN_ROUTE_FEATURE)               # the q4_lite package's `strata` runs the Qwen4 .strata tiers on the main route (Q4S): the Control reads this word (qwen4_family.ENGINE_CAPABILITY_FLAGS["strata_on_main"])
+    if has_reader and shape == Q4_LITE_SHAPE and backend in MAIN_PICTURES_BACKENDS and MAIN_PICTURES_FEATURE not in words:
+        words.append(MAIN_PICTURES_FEATURE)            # the package holds strata-vision: the main route reads pictures with it (CUDA / HIP packages need no word: the table says it)
     return sorted(set(words))
 
 
@@ -242,7 +250,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
                     "entrypoint": entrypoint, "files": files, "signature": None}
         if shape:
             manifest["shape"] = shape
-        words = capability_words(shape, backend, features)
+        words = capability_words(shape, backend, features, has_reader=any(f["path"] in READER_NAMES for f in files))
         if words:
             manifest["features"] = words
         if variant:

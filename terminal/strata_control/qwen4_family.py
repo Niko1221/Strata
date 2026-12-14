@@ -119,9 +119,31 @@ def route_ram_gib() -> float | None:
         return None
 
 
-#: Does the main `strata` route read pictures on this backend?  NVIDIA and AMD: yes (strata-vision runs beside it).  Intel Arc: NO - the SYCL package holds `strata` and `strata-q4-lite` only, and strata-q4-lite reads
-#: pictures itself, so on Intel a tier with Read pictures on stays on strata-q4-lite (main_route_default) and vision_ready says no for the main route (a forced STRATA_QWEN4_ON_MAIN=1 starts without pictures, with its note).
-MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": False}
+#: Does the main `strata` route read pictures on this backend?  NVIDIA and AMD: yes (strata-vision runs beside it).  Intel Arc: yes, but only with an engine package that really holds the reader: the SYCL
+#: packages before the reader (0.1.79 and 0.1.80) hold `strata` and `strata-q4-lite` only (strata-q4-lite reads pictures itself), so the table's word is not enough there: MAIN_ROUTE_PICTURES_NEEDS_FLAG
+#: names the backends whose package must declare ENGINE_CAPABILITY_FLAGS["main_pictures"] (package_engine.py writes it into a q4_lite SYCL package that carries strata-vision).  An older package keeps the
+#: tier on strata-q4-lite while Read pictures is on (main_route_default), and vision_ready says no for its main route (a forced STRATA_QWEN4_ON_MAIN=1 starts without pictures, with its note).
+MAIN_ROUTE_PICTURES = {"cuda": True, "hip": True, "sycl": True}
+MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
+#: the picture reader of the main route on these backends runs on the CPU (the package holds the CPU `strata-vision`; the run config's "vision" section has no "gpu"), as Intel's reader rule has it
+#: (vision_reader.default_mode: an Arc stays on the CPU reader) and as the AMD / NVIDIA cards under 24 GB read.
+MAIN_ROUTE_CPU_READER = ("sycl",)
+
+
+def main_route_reads_pictures(backend=None, components=None) -> bool:
+    """Does the main `strata` route read pictures on this backend with the engine that is installed (or is about to be installed: engine_declares_for)?  The table's word, and on a backend of
+    MAIN_ROUTE_PICTURES_NEEDS_FLAG the engine package's own declaration of the reader."""
+    be = str(backend or "cuda").strip().lower()
+    if not MAIN_ROUTE_PICTURES.get(be, True):
+        return False
+    if be in MAIN_ROUTE_PICTURES_NEEDS_FLAG:
+        return engine_declares_for(ENGINE_CAPABILITY_FLAGS["main_pictures"], components, be)
+    return True
+
+
+def main_reader_kind(backend=None) -> str:
+    """"cpu" or "gpu": the reader the "vision" section of a main-route config starts (setup's VISION table has the picture budget of each)."""
+    return "cpu" if str(backend or "cuda").strip().lower() in MAIN_ROUTE_CPU_READER else "gpu"
 
 
 def config_pictures(cfg, args=None) -> bool:
@@ -142,8 +164,8 @@ def main_route_default(build=None, backend=None, *, vram_gib=None, ctx=None, mod
     be = str(backend or "cuda").strip().lower()
     if be not in MAIN_DEFAULT_BACKENDS or not engine_declares_for(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components, be):
         return False
-    if not MAIN_ROUTE_PICTURES.get(be, True) and (DEFAULT_VISION if pictures is None else bool(pictures)):
-        return False                                          # Intel Arc: the main route has no picture reader, so a tier that reads pictures (the default: `pictures` None) stays on strata-q4-lite
+    if not main_route_reads_pictures(be, components) and (DEFAULT_VISION if pictures is None else bool(pictures)):
+        return False                                          # Intel Arc with a package that holds no picture reader: a tier that reads pictures (the default: `pictures` None) stays on strata-q4-lite
     if not MAIN_ROUTE_FOR_LEGACY and model_bytes and generation_of(MODEL_FILES[build], model_bytes) == TIER_V2_NAME:
         return False                                          # an installed v2 file stays on strata-q4-lite until it is updated (MAIN_ROUTE_FOR_LEGACY)
     vram = vram_gib if vram_gib is not None else route_vram_gib(be)
@@ -326,6 +348,21 @@ def engine_has_program(components=None, program: str = STRATA_PROGRAM) -> bool |
         return True
     except Exception:                                        # noqa: BLE001 - a missing or damaged folder: not judged
         return None
+
+
+def engine_reader_path(components=None) -> Path | None:
+    """The picture reader program (`strata-vision`) of the newest installed q4_lite engine package, None when none is installed or it holds no reader.  Reads the folder only, never raises."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return None
+        path = ec.program_path(have[-1].exe, "strata-vision")
+        return path if path.is_file() else None
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
 TITLE = "Qwen Qwen4-35B-A3B"
 BY = "Strata's own quantization of Qwen's model"
 BUILDS = ("Compact", "Balanced", "Ultra")
@@ -444,7 +481,9 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 #: version cannot say; only the serving port will declare the flag.  The tier offer on Intel needs ALL of: the flag in the installed engine, the engine holding the strata-q4-lite program, and Windows this round
 #: (sycl_tiers_platform; Linux Intel keeps the UD-only offer).  The Control cannot see the feed before it installs an engine, so: an existing Intel user gets the tiers after the engine update that declares the flag
 #: has landed, a fresh Intel PC after its first engine install.  With any engine that does not declare it the offer is unchanged (UD builds only).
-ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main"}
+#: main_pictures = "strata_vision": the SYCL q4_lite package holds the CPU picture reader `strata-vision`, so the main `strata` route reads pictures there (MAIN_ROUTE_PICTURES_NEEDS_FLAG).  package_engine.py
+#: writes it into a q4_lite sycl package that carries the reader; the SYCL packages before it (0.1.79, 0.1.80) declare no such word and keep Read pictures on strata-q4-lite.
+ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers", "strata_on_main": "strata_on_main", "main_pictures": "strata_vision"}
 
 
 #: WHAT THE ENGINE OF THIS CONTROL DECLARES, for a decision taken BEFORE that engine is on the disk (a fresh install: the Pictures screen, the model list, the route preview; the install itself installs the engine first and then
@@ -1066,7 +1105,7 @@ def vision_ready(build, backend=None, *, env: dict | None = None, components=Non
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["vision"])
     if uses_main_converter(build, backend, env=env, components=components):
-        return bool(MAIN_ROUTE_PICTURES.get(str(backend or "cuda").strip().lower(), True))          # Intel Arc: the main route has no picture reader (the package holds no strata-vision)
+        return main_route_reads_pictures(backend, components)          # Intel Arc: only with a package that holds strata-vision (it declares "strata_vision")
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["vision"])
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
