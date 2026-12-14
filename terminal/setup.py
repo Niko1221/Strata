@@ -11834,6 +11834,8 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
     switch = max(1 << 20, 0.5 * alt) if alt and first and alt > first else None      # only toward a source that was measured faster
     # HF (252c8a4e) and ModelScope (0cf55b45) differ in blk.40 on Unsloth shard 1, so only byte-identical shared roles (shard2, mmproj) stitch .part chunks across mirrors.
     mirrors = () if qwen4_family.gguf_earlier_shas(build, role) else (hf, ms)
+    if not mirrors:
+        switch = None       # the two hosts hold different bytes: a switch could not go on from the .part, it would start the file again (up to 40 GB)
     return order, mirrors, switch
 
 
