@@ -10,6 +10,9 @@
 # Run inside an ubuntu:22.04 container (GLIBC <= 2.35) with Intel oneAPI DPC++ 2026.x mounted at $ONEAPI (default /opt/intel/oneapi) and `patchelf` on PATH.
 # Nothing is uploaded or signed.
 set -eu
+# RETIRED (owner decision 2026-12-14, one engine, release 0.2.32): a SYCL package holds `strata` alone, every Qwen4 .strata tier runs on it (SHAPE=q4_lite tools/packaging/build_sycl_linux.sh).  This script builds the
+# strata-q4-lite port, which package_engine.py now refuses in a sycl package (Q4LITE_PACKAGE_BACKENDS), so it stops here unless Q4LITE_SYCL_PORT_LAB=1 (a lab build that is never packaged).
+[ "${Q4LITE_SYCL_PORT_LAB:-0}" = 1 ] || { echo "build_sycl_port_linux.sh: retired: SYCL packages carry no strata-q4-lite; use SHAPE=q4_lite tools/packaging/build_sycl_linux.sh" >&2; exit 2; }
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 aot=${AOT:-}
 variant=${VARIANT:-port}

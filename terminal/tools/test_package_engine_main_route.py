@@ -74,5 +74,46 @@ class PortPackagersKeepTheWord(unittest.TestCase):
         self.assertNotRegex(text, r'd\["features"\] = \["strata_tiers"\]')
 
 
+class OneEnginePackages(unittest.TestCase):
+    """Owner decision 2026-12-14 (one engine, release 0.2.32): only a hip q4_lite package may carry strata-q4-lite (package_engine.Q4LITE_PACKAGE_BACKENDS)."""
+
+    def _src(self, root: Path, win: bool) -> Path:
+        src = root / "src"
+        src.mkdir()
+        for name in (("strata.exe", "strata-q4-lite.exe") if win else ("strata", "strata-q4-lite")):
+            (src / name).write_bytes(b"MZ" if win else b"\x7fELF")
+        return src
+
+    def test_the_switch_names_amd_only(self):
+        self.assertEqual(tuple(package_engine.Q4LITE_PACKAGE_BACKENDS), ("hip",))
+        from strata_control import qwen4_family
+        self.assertEqual(tuple(qwen4_family.Q4LITE_BACKENDS), tuple(package_engine.Q4LITE_PACKAGE_BACKENDS))
+        self.assertEqual(package_engine.Q4LITE_PROGRAM, qwen4_family.STRATA_PROGRAM)
+
+    def test_a_cuda_sycl_or_metal_q4_lite_package_with_the_program_is_refused(self):
+        import tempfile
+        for backend, target, archs in (("cuda", "linux-x86_64", ("sm_86",)), ("sycl", "linux-x86_64", ("spir64",)), ("cuda", "windows-x86_64", ("sm_86",)), ("sycl", "windows-x86_64", ("bmg-g31",))):
+            with self.subTest(backend=backend, target=target), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                src = self._src(root, target.startswith("windows"))
+                with self.assertRaises(SystemExit) as cm:
+                    package_engine.build(src, backend, "0.2.32", target, root / "out", archs=archs, shape="q4_lite", include=["strata-q4-lite*"], variant="cuda13" if backend == "cuda" else "")
+                self.assertIn("one engine", str(cm.exception))
+                self.assertIn("strata-q4-lite", str(cm.exception))
+                self.assertFalse(any(p for p in (root / "out").glob("*") if not p.name.startswith(".")), "nothing is left behind")
+
+    def test_the_words_the_control_reads_are_still_written(self):
+        self.assertEqual(package_engine.capability_words("q4_lite", "cuda"), ["strata_on_main", "strata_q4s_tier", "strata_spec_long_ctx"])
+        self.assertEqual(package_engine.capability_words("q4_lite", "sycl", ["strata_tiers"]), ["strata_on_main", "strata_tiers"])
+        self.assertEqual(package_engine.capability_words("q4_lite", "hip"), ["strata_on_main"])
+
+    def test_the_two_sycl_port_packagers_are_retired_and_the_cuda_ones_skip_the_program(self):
+        self.assertIn("retired", (PACK / "build_sycl_port_linux.sh").read_text(encoding="utf-8"))
+        self.assertIn("retired", (PACK / "build_sycl_port_windows.py").read_text(encoding="utf-8"))
+        self.assertIn('q4lite_in_cuda_package=${Q4LITE_IN_CUDA_PACKAGE:-0}', (PACK / "build_cuda_linux.sh").read_text(encoding="utf-8"))
+        self.assertIn('os.environ.get("Q4LITE_IN_CUDA_PACKAGE") == "1"', (PACK / "build_cuda_windows.py").read_text(encoding="utf-8"))
+        self.assertIn('q4lite_bin="$OUT/bq/strata-q4-lite"', (PACK / "build_hip_linux.sh").read_text(encoding="utf-8"))          # AMD still builds it
+
+
 if __name__ == "__main__":
     unittest.main()

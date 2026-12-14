@@ -200,7 +200,9 @@ def main(argv: list[str]) -> int:
             fail("the engine built here says --geometry %r, not %r (the header's kGeometryName must be the shape's name)" % (named[0] if named else "", shape))
         print("the engine is built for %s (strata.exe --geometry)" % shape, flush=True)
     q4lite_exe = None
-    if shape == "q4_lite" and (ENGINE_SRC / "src" / "q4lite" / "CMakeLists.txt").is_file():
+    # One engine (owner decision 2026-12-14, release 0.2.32): a CUDA package carries `strata` ALONE; strata-q4-lite is built for AMD only and package_engine.py refuses it here (Q4LITE_PACKAGE_BACKENDS).
+    # Q4LITE_IN_CUDA_PACKAGE=1 is a lab switch for a build that is never packaged.
+    if shape == "q4_lite" and os.environ.get("Q4LITE_IN_CUDA_PACKAGE") == "1" and (ENGINE_SRC / "src" / "q4lite" / "CMakeLists.txt").is_file():
         # the shape's package carries TWO programs: `strata` (the GGUF engine above) and `strata-q4-lite` (the standalone host of the owner's .strata files,
         # engine/src/q4lite, its own CMake project: the main engine CMake does not build it)
         qb = Path(os.environ.get("Q4LITE_BUILD") or src / ("build-q4lite-win-" + variant))

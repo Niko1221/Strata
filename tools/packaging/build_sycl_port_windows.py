@@ -117,6 +117,11 @@ def smoke(folder: Path, ver: str) -> int:
 
 
 def main(argv=None) -> int:
+    # RETIRED (owner decision 2026-12-14, one engine, release 0.2.32): a SYCL package holds `strata` alone (SHAPE=q4_lite build_sycl_windows.py); this script builds the strata-q4-lite port that package_engine.py
+    # now refuses in a sycl package (Q4LITE_PACKAGE_BACKENDS), so it stops unless Q4LITE_SYCL_PORT_LAB=1 (a lab build that is never packaged).
+    if os.environ.get("Q4LITE_SYCL_PORT_LAB") != "1":
+        print("build_sycl_port_windows.py: retired: SYCL packages carry no strata-q4-lite; use SHAPE=q4_lite build_sycl_windows.py", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--oneapi", required=True, help="the Intel oneAPI folder (setvars.bat, compiler/latest/bin; DPC++ icx 2026.x)")
     ap.add_argument("--vcvars", required=True, help="vcvars64.bat of Visual Studio")

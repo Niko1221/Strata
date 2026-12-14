@@ -2171,7 +2171,7 @@ class Strata:
         from strata_control import fit_label
         card_room = fit_label.card_room_gb(usable)
         have = {c.stem[len("strata-"):] for c in self.configs()}
-        q4_offered = None                                # Qwen4: the builds this PC's engine package can run (the .strata tiers only where it holds strata-q4-lite: not on Intel Arc yet); None = all
+        q4_offered = None                                # Qwen4: the builds this PC's engine package can run (the .strata tiers where it holds their program: `strata` on cuda / sycl / metal, `strata-q4-lite` on hip); None = all
         if ram is not None and usable:
             try:
                 from strata_control import qwen4_family
@@ -2181,7 +2181,10 @@ class Strata:
         out = []
         for f, fd in sorted(families.items(), key=lambda kv: bool(kv[1].get("feed"))):      # the signed feed's models after the built-in ones (False sorts first, the order is kept)
             sizes = []
-            for m in self.sizes_of(models, f):
+            all_sizes = self.sizes_of(models, f)
+            if q4_offered is not None and f == "qwen4-35b-a3b":          # the engine package's own order (Intel Arc: the UD builds first, the tiers after as options: qwen4_family.offered_builds)
+                all_sizes = [m for m in q4_offered if m in all_sizes] + [m for m in all_sizes if m not in q4_offered]
+            for m in all_sizes:
                 if q4_offered is not None and f == "qwen4-35b-a3b" and m not in q4_offered:
                     continue
                 own = self.own_size(f, m)

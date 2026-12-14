@@ -176,6 +176,11 @@ Q4S_TIER_BACKENDS = ("cuda",)
 #: the capability word of a CUDA q4_lite package whose `strata` takes --spec-long-ctx N (oneeng-0232): the Control's main route then runs --spec 3 --spec-long-ctx 3072 (qwen4_family.MAIN_SPEC_DEEP)
 SPEC_LONG_FEATURE = "strata_spec_long_ctx"
 SPEC_LONG_BACKENDS = ("cuda",)
+#: THE PACKAGING SWITCH of the one-engine decision (owner, 2026-12-14, release 0.2.32): only these backends' q4_lite packages may carry the program `strata-q4-lite`.  cuda, sycl and metal packages hold `strata` alone
+#: (every Qwen4 .strata tier runs on it, qwen4_family.Q4LITE_BACKENDS / PACKAGE_PROGRAMS); build() refuses a q4_lite package of another backend that contains it, and the CUDA and SYCL build scripts do not build it.
+#: terminal/tools/test_qwen4_offered_builds.py pins the three tables to each other.
+Q4LITE_PROGRAM = "strata-q4-lite"
+Q4LITE_PACKAGE_BACKENDS = ("hip",)
 
 
 def capability_words(shape: str, backend: str, features: list[str] | None = None) -> list[str]:
@@ -231,7 +236,11 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
     staging.mkdir(parents=True)
     try:
         files = []
-        for rel in select(src, entrypoint, tree=tree, include=include or []):
+        chosen = select(src, entrypoint, tree=tree, include=include or [])
+        if shape == Q4_LITE_SHAPE and backend not in Q4LITE_PACKAGE_BACKENDS and any(Path(rel).name.lower() in (Q4LITE_PROGRAM, Q4LITE_PROGRAM + ".exe") for rel in chosen):
+            raise SystemExit(f"refusing to package {Q4LITE_PROGRAM} in a {backend} {shape} package: one engine (owner decision 2026-12-14), only {', '.join(Q4LITE_PACKAGE_BACKENDS)} packages carry it; "
+                             "every Qwen4 .strata tier runs on `strata` there")
+        for rel in chosen:
             destination = staging / rel
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src / rel, destination)
