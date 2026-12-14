@@ -1717,8 +1717,10 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
 
     static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
     const bool use_gpu_sample = gpu_sample_on && N_max <= gpu::SpecGpuSamplerWs::kMaxN;
+    const bool use_vhead_topk = !sp.has_penalty() && sp.temperature > 0.0f &&
+                                bw::vhead_topk_on(eng.opt.device) && eng.vhead_topk_ok(N_max);
     std::vector<float> win_lg, copy;
-    if (!use_gpu_sample) win_lg.resize(static_cast<size_t>(N_max) * static_cast<size_t>(V));
+    if (!use_gpu_sample && !use_vhead_topk) win_lg.resize(static_cast<size_t>(N_max) * static_cast<size_t>(V));
     std::vector<int> scratch, hist;
     std::vector<gpu::SpecPenEntry> pen_host;
     gpu::SpecGpuSamplerWs gpu_ws;
@@ -1760,7 +1762,31 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
 
         const int pos0 = eng.pos();
         int keep = 1, next_tok = -1;
-        if (use_gpu_sample) {
+        if (use_vhead_topk && eng.vhead_topk_ok(N)) {
+            double u_rand[32] = {};
+            std::uniform_real_distribution<double> udist(0.0, 1.0);
+            for (int j = 0; j < nd; ++j) u_rand[j] = udist(rng);
+            for (int j = 0; j <= nd; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
+            const int topk = std::min(std::max(1, sp.top_k), gpu::SpecGpuSamplerWs::kMaxK);
+            if (!eng.spec_launch_topk(win, N, topk, err)) return false;
+            if (!gpu::spec_sample_window_gpu_topk(gpu_ws, eng.topk_val_dev(), eng.topk_idx_dev(), N, topk, win,
+                                                  sp.temperature, sp.top_p, sp.min_p, u_rand,
+                                                  eng.keep_dev(), eng.argmax_dev(), st)) {
+                err = "q4_dflash2_runner: spec_sample_window_gpu_topk failed";
+                return false;
+            }
+            if (!eng.spec_commit_dev(err)) return false;
+            int32_t h_keep_am[17] = {};
+            if (cudaMemcpyAsync(&h_keep_am[0], eng.keep_dev(), sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaMemcpyAsync(&h_keep_am[1], eng.argmax_dev(), static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                err = "q4_dflash2_runner: spec_sample D2H failed";
+                return false;
+            }
+            keep = h_keep_am[0];
+            if (keep < 1 || keep > N) { err = "q4_dflash2_runner: bad accepted count " + std::to_string(keep); return false; }
+            next_tok = h_keep_am[keep];
+        } else if (use_gpu_sample) {
             double u_rand[32] = {};
             std::uniform_real_distribution<double> udist(0.0, 1.0);
             for (int j = 0; j < nd; ++j) u_rand[j] = udist(rng);

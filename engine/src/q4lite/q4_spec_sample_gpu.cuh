@@ -375,4 +375,23 @@ inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, 
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Fast path when exact sorted Top-K (stride kMaxK = 64 per token, no penalties) was already produced on device
+// (e.g. by bw_vhead_topk64): skips k_spec_block_topk and feeds nb = 1 directly into k_spec_merge_and_reject.
+inline bool spec_sample_window_gpu_topk(SpecGpuSamplerWs& ws, const float* d_top_val, const int32_t* d_top_idx,
+                                        int N, int top_k, const int* win,
+                                        float temperature, float top_p, float min_p,
+                                        const double u_rand[32], int32_t* d_keep, int32_t* d_argmax, cudaStream_t s) {
+    if (N < 1 || N > SpecGpuSamplerWs::kMaxN || !d_top_val || !d_top_idx) return false;
+    int32_t win_pack[2 * SpecGpuSamplerWs::kMaxN] = {};
+    for (int i = 0; i < N; ++i) win_pack[i] = win[i];
+    if (!ws.ensure(0)) return false;
+    if (cudaMemcpyAsync(ws.d_win, win_pack, sizeof(win_pack), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(ws.d_u, u_rand, 2 * SpecGpuSamplerWs::kMaxN * sizeof(double), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
+
+    const int K = temperature <= 0.0f ? 1 : std::min(std::max(1, top_k), SpecGpuSamplerWs::kMaxK);
+    detail::k_spec_merge_and_reject<<<1, 256, 0, s>>>(
+        d_top_val, d_top_idx, N, /*nb=*/1, K, temperature, top_p, min_p, ws.d_win, ws.d_u, d_keep, d_argmax);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 }  // namespace strata::q4lite::gpu

@@ -1745,13 +1745,16 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const int maxN = host_src ? std::max(K + 1, lk_.max_t) : ((gpu_suf.d_ring || halo_pld_ != nullptr) ? std::max(K + 1, 16) : K + 1);
     static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
     const bool use_gpu_sample = use_graph && sampled && !force_host && gpu_sample_on && maxN <= gpu::SpecGpuSamplerWs::kMaxN;
+    const bool use_vhead_topk = use_graph && sampled && !force_host && !sp.has_penalty() && sp.temperature > 0.0f &&
+                                maxN <= gpu::SpecGpuSamplerWs::kMaxN &&
+                                bw::vhead_topk_on(eng_.opt.device) && eng_.vhead_topk_ok(maxN);
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
     std::vector<gpu::SpecPenEntry> pen_host;
     gpu::SpecGpuSamplerWs gpu_ws;
     struct WsGuard { gpu::SpecGpuSamplerWs& w; ~WsGuard() { w.release(); } } ws_guard{gpu_ws};
-    if (sampled && !use_gpu_sample) win_lg.resize(static_cast<size_t>(maxN) * V);
+    if (sampled && !use_gpu_sample && !use_vhead_topk) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
     auto win_cap_ok = [&](int wn) { return use_graph ? eng_.window_ok(wn) : eng_.eager_spec_ok(wn); };
@@ -1841,6 +1844,30 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 keep = rep[0];
                 if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
                 next_tok = rep[keep];   // the target's token of window row keep - 1
+                if (st && src == kSrcMtp) {
+                    const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
+                    for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
+                    const int lim_a = std::min<int>(std::min<int>(keep - 1, mtp_used), 8);
+                    for (int j = 0; j < lim_a; ++j) st->accepted[j]++;
+                }
+            } else if (use_vhead_topk && eng_.vhead_topk_ok(N)) {
+                double u_rand[32] = {};
+                std::uniform_real_distribution<double> udist(0.0, 1.0);
+                for (int j = 0; j < nd; ++j) u_rand[j] = udist(rng);
+                for (int j = 0; j <= nd; ++j) u_rand[gpu::SpecGpuSamplerWs::kMaxN + j] = udist(rng);
+                const int topk = std::min(std::max(1, sp.top_k), gpu::SpecGpuSamplerWs::kMaxK);
+                if (!eng_.spec_launch_topk(win, N, topk, err)) return false;
+                if (!gpu::spec_sample_window_gpu_topk(gpu_ws, eng_.topk_val_dev(), eng_.topk_idx_dev(), N, topk, win,
+                                                      sp.temperature, sp.top_p, sp.min_p, u_rand,
+                                                      eng_.keep_dev(), eng_.argmax_dev(), eng_.stream())) {
+                    err = "spec_sample_window_gpu_topk failed";
+                    return false;
+                }
+                if (!eng_.spec_commit_dev(err)) return false;
+                if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
+                keep = rep[0];
+                if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+                next_tok = rep[keep];
                 if (st && src == kSrcMtp) {
                     const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
                     for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
