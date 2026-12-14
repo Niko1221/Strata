@@ -140,11 +140,11 @@
  "q481": "La v3 peut être plus lente sur ce PC.",
  "q482": "La mise à jour installe d'abord le moteur Qwen4 plus récent, puis télécharge le nouveau fichier. Si le moteur ne peut pas être installé, rien d'autre ne change.",
  "q483": "Table des mots",
- "q484": "{0} · {1} Go",
- "q485": "{0} · {1} Go · lue depuis le disque ici",
- "q486": "Standard",
- "q487": "Pleine précision (BF16)",
- "q488": "La table dans laquelle le modèle cherche les mots. La pleine précision la garde exactement comme Qwen l'a faite ; le téléchargement est plus gros et il faut plus de mémoire pour la garder en RAM. La table standard est plus petite et c'est celle que la plupart des gens utilisent.",
+ "q484": "{0} · +{1} Go à télécharger",
+ "q485": "{0} · +{1} Go à télécharger · lue depuis le disque ici",
+ "q486": "Table des mots standard",
+ "q487": "Table des mots en pleine précision",
+ "q488": "En général aucune différence visible ; pour qui veut jusqu'au dernier bit.",
  "q489": "Utilise environ 41 Go de disque en plus ; sur ce PC, elle est lue depuis le SSD et peut être plus lente.",
  "q490": "Utilise environ 41 Go de disque en plus ; sur ce Mac, elle est lue depuis le SSD et peut être plus lente."
 }

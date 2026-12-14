@@ -1413,9 +1413,11 @@ GGUF_PLE_OPTIONS = {"BF16": {"role": "ple_bf16", "repo": "ISTA-DASLab/Qwen4-35B-
 PLE_CHOICE_KEY = "qwen4_ple"
 PLE_CHOICES = ("default", "bf16")
 PLE_CHOICE_KIND = {"bf16": "BF16"}
-PLE_CHOICE_LABELS = {"default": "Standard", "bf16": "Full precision (BF16)"}
-PLE_CHOICE_HINT = ("The word table the model looks words up in. Full precision keeps it exactly as Qwen made it; it is a bigger download and needs more memory to stay in RAM. "
-                   "The standard table is smaller and is what most people use.")
+PLE_CHOICE_LABELS = {"default": "Standard word table", "bf16": "Full-precision word table"}
+#: THE one line of what the full-precision table buys (coordinator-approved wording, 2026-12-14).  Measured: GSQ-RCO-Q3_K_XXS golden KL with the Q8_0 table 0.0985, with BF16 0.0990 (noise); the same speed
+#: and RSS with direct reads.  One string: replace it with a number if a later build shows a measurable gain.
+PLE_BF16_LINE = "Usually no visible difference; for people who want every last bit."
+PLE_CHOICE_HINT = PLE_BF16_LINE
 #: one plain line when this PC cannot keep the BF16 table in memory (the fit rule's "drive" with that table): it still runs, the table is read from the drive.  Recommend and warn, never hide or force.
 #: PLE_BF16_STREAM_SLOWER: the measured slowdown of decoding with the table streamed (a percentage, None until measured); when set, the line says it.
 PLE_BF16_STREAM_SLOWER = None

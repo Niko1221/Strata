@@ -12692,7 +12692,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     say(f"  {qwen4_family.gguf_about(model)}.")
     if qwen4_family.gguf_ple_options(model):
         psize = qwen4_family.gguf_files(model)[ple_role][1]
-        say(f"  Word table (PLE): {qwen4_family.PLE_CHOICE_LABELS[ple_choice].lower()} ({psize / 1e9:.1f} GB)." + ("" if ple_choice != "default" else " A full-precision one (BF16) is also offered: --ple bf16."))
+        say(f"  {qwen4_family.PLE_CHOICE_LABELS[ple_choice]} ({psize / 1e9:.1f} GB)." + ("" if ple_choice != "default" else f" A full-precision one is also offered (--ple bf16): {qwen4_family.PLE_BF16_LINE}"))
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
@@ -13837,10 +13837,11 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     words = qwen4_family.ple_choice_words(model)
     if words and not a.yes and not getattr(a, "ple", None) and not (home() / f"strata-{tag.lower()}.json").is_file():          # the word table (kquants, GSQ-RCO-IQ3_S): asked on a first install only; later runs keep the saved choice
         say()
-        say("  Word table (PLE). " + qwen4_family.PLE_CHOICE_HINT)
+        say("  Word table (PLE): the standard one, or the full-precision one. " + qwen4_family.PLE_BF16_LINE)
         for i, w in enumerate(words, 1):
             note = qwen4_fit.ple_stream_note(model, w["id"], None if unified else vram_gib, ram_gib, unified=unified, mac=backend == "metal", ctx=ctx) if w["id"] != "default" else None
-            say(f"  {i}) {w['label']} ({w['kind']}, {w['bytes'] / 1e9:.1f} GB)" + ("   (recommended)" if w["id"] == "default" else "") + (f"   {note}" if note else ""))
+            size = f"{w['bytes'] / 1e9:.1f} GB" if w["id"] == "default" else f"+{w['bytes'] / 1e9:.0f} GB download"
+            say(f"  {i}) {w['label']} ({size})" + ("   (recommended)" if w["id"] == "default" else "") + (f"   {note}" if note else ""))
         a.ple = words[int(ask("Word table?", [str(i) for i in range(1, len(words) + 1)], "1", a.yes)) - 1]["id"]
     folder = qwen4_folder(a)
     own = bool(getattr(a, "gguf_dir", None))

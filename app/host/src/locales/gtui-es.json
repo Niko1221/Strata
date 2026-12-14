@@ -140,11 +140,11 @@
  "q481": "Es posible que v3 funcione más lento en este PC.",
  "q482": "La actualización instala primero el motor Qwen4 más reciente y luego descarga el archivo nuevo. Si no se puede instalar el motor, nada más cambia.",
  "q483": "Tabla de palabras",
- "q484": "{0} · {1} GB",
- "q485": "{0} · {1} GB · aquí se lee desde el disco",
- "q486": "Estándar",
- "q487": "Precisión completa (BF16)",
- "q488": "La tabla de palabras en la que el modelo consulta las palabras. La precisión completa la conserva tal como la hizo Qwen; es una descarga mayor y necesita más memoria para quedarse en la RAM. La tabla estándar es más pequeña y es la que usa la mayoría.",
+ "q484": "{0} · +{1} GB de descarga",
+ "q485": "{0} · +{1} GB de descarga · aquí se lee desde el disco",
+ "q486": "Tabla de palabras estándar",
+ "q487": "Tabla de palabras de precisión completa",
+ "q488": "Normalmente no hay diferencia visible; para quien quiere hasta el último bit.",
  "q489": "Ocupa unos 41 GB más de disco; en este PC se lee desde el SSD y puede ser más lenta.",
  "q490": "Ocupa unos 41 GB más de disco; en este Mac se lee desde el SSD y puede ser más lenta."
 }

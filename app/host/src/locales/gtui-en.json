@@ -140,11 +140,11 @@
  "q481": "v3 may run slower on this PC.",
  "q482": "The update first installs the newer Qwen4 engine, then downloads the new file. If the engine cannot be installed, nothing else changes.",
  "q483": "Word table",
- "q484": "{0} · {1} GB",
- "q485": "{0} · {1} GB · streams from the drive here",
- "q486": "Standard",
- "q487": "Full precision (BF16)",
- "q488": "The word table the model looks words up in. Full precision keeps it exactly as Qwen made it; it is a bigger download and needs more memory to stay in RAM. The standard table is smaller and is what most people use.",
+ "q484": "{0} · +{1} GB download",
+ "q485": "{0} · +{1} GB download · streams from the drive here",
+ "q486": "Standard word table",
+ "q487": "Full-precision word table",
+ "q488": "Usually no visible difference; for people who want every last bit.",
  "q489": "Uses about 41 GB more disk; on this PC it streams from the SSD and may be slower.",
  "q490": "Uses about 41 GB more disk; on this Mac it streams from the SSD and may be slower."
 }
