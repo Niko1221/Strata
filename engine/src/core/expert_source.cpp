@@ -46,6 +46,7 @@
 #include <deque>
 #include <fstream>
 #include <filesystem>
+#include <future>
 #include <iterator>
 #include <sstream>
 #include <limits>
@@ -4868,7 +4869,133 @@ bool FileExpertSource::pin_cache_complement(
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
         }
     };
-    {
+    // #286 follow-up (2026-12-14): the complement's experts are a scattered subset of each layer, so the batch
+    // path's merge (read_direct's kGap) rarely lifts a request over ~0.4 MiB - the drive's small-request wall
+    // (measured: 6.79 GiB at 0.68 GiB/s, 10 s).  Read each layer's three role regions whole instead (>=98 MiB
+    // requests at ~2.7 GiB/s, the profile fill's shape) and copy the layer's complement experts out of the
+    // region buffers; the next wanted layer's read overlaps the current layer's copies.  A failed read resumes
+    // the batch path below at the first layer the pipeline did not finish - a drive quirk costs speed, never
+    // correctness.  Invalid bounds are deterministic and the batch path fails on the same offsets, so it
+    // resumes there too rather than being skipped.  No staging memory: the batch path, as before.
+    bool region_copied = false;
+    if (!direct_.empty() && layer_regions_supported()) {
+        size_t wave_bytes[3] = {};
+        for (int r = 0; r < 3; ++r) wave_bytes[r] = (size_t) max_role_region_bytes(r) + 2 * 4096;
+        uint8_t* wave_bufs[2][3] = {};
+        for (int p = 0; p < 2; ++p)
+            for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                wave_bufs[p][r] = (uint8_t*) VirtualAlloc(nullptr, wave_bytes[r], MEM_COMMIT | MEM_RESERVE,
+                                                          PAGE_READWRITE);
+#else
+                void* pbuf = nullptr;
+                wave_bufs[p][r] = posix_memalign(&pbuf, 4096, wave_bytes[r]) == 0 ? (uint8_t*) pbuf : nullptr;
+#endif
+            }
+        bool oom = false;
+        for (int p = 0; p < 2 && !oom; ++p)
+            for (int r = 0; r < 3 && !oom; ++r) oom = oom || wave_bufs[p][r] == nullptr;
+        if (oom) {
+            for (int p = 0; p < 2; ++p)
+                for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                    if (wave_bufs[p][r] != nullptr) VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
+#else
+                    free(wave_bufs[p][r]);
+#endif
+                    wave_bufs[p][r] = nullptr;
+                }
+        } else {
+            uint64_t skips[2][3] = {};
+            bool wave_ok = true;
+            int64_t resume = 0;   // the first layer the batch path must copy after a failed read
+            auto read_layer = [&](int64_t lay, int slot) {
+                uint8_t* d[3] = { wave_bufs[(size_t) slot][0], wave_bufs[(size_t) slot][1],
+                                  wave_bufs[(size_t) slot][2] };
+                if (!read_layer_regions(lay, d, skips[(size_t) slot])) wave_ok = false;
+            };
+            // a layer whose experts are all GPU-resident has no complement bytes: its regions are not read
+            std::vector<int64_t> wanted;
+            for (int64_t l = 0; l < n_layers_; ++l)
+                for (int64_t e = 0; e < n_expert_; ++e)
+                    if (offsets[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement) {
+                        wanted.push_back(l);
+                        break;
+                    }
+            if (wanted.empty()) {
+                for (int p = 0; p < 2; ++p)
+                    for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                        VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
+#else
+                        free(wave_bufs[p][r]);
+#endif
+                        wave_bufs[p][r] = nullptr;
+                    }
+            } else {
+                resume = wanted.front();
+                std::future<void> next_read;
+                read_layer(wanted.front(), 0);   // the prime: its read is synchronous, nothing to overlap yet
+                for (size_t wi = 0; wi < wanted.size() && wave_ok; ++wi) {
+                    const int64_t l = wanted[wi];
+                    if (wi > 0) {
+                        next_read.get();
+                        next_read = {};
+                        if (!wave_ok) {
+                            resume = l;   // this layer's read failed: the batch path redoes it
+                            break;
+                        }
+                    }
+                    const uint64_t blob_bytes = layer_blob_bytes_[(size_t) l];
+                    if (wi + 1 < wanted.size())
+                        next_read = std::async(std::launch::async, [&, l1 = wanted[wi + 1], s1 = (int) ((wi + 1) & 1)] {
+                            strata::aux_cpus::pin_current_thread();
+                            read_layer(l1, s1);
+                        });
+                    // the layer's copies run while the next wanted layer's regions are being read
+                    const uint64_t role_at[3] = { 0,
+                                                  role_bytes_[(size_t) (3 * l + 0)],
+                                                  role_bytes_[(size_t) (3 * l + 0)] + role_bytes_[(size_t) (3 * l + 1)] };
+                    for (int64_t e = 0; e < n_expert_; ++e) {
+                        const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                        const uint64_t offset = offsets[index];
+                        if (offset == kNoComplement) continue;
+                        if (offset > bytes || blob_bytes > bytes - offset) {
+                            fail("FileExpertSource: invalid blob bounds while building the cache complement");
+                            resume = l;   // deterministic: the batch path fails on the same offsets
+                            break;
+                        }
+                        uint8_t* dst = (uint8_t*) host + (size_t) offset;
+                        for (int r = 0; r < 3; ++r)
+                            std::memcpy(dst + role_at[r],
+                                        wave_bufs[(size_t) (wi & 1)][(size_t) r] + skips[(size_t) (wi & 1)][(size_t) r] +
+                                            (uint64_t) e * role_stride(l, r),
+                                        role_stride(l, r));
+                        copied.fetch_add(blob_bytes);
+                    }
+                    if (failed.load()) break;
+                    const int64_t done = layers_done.fetch_add(1) + 1;
+                    if (done % 8 == 0 || done == n_layers_)
+                        std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)\n",
+                                     (long long) done, (long long) n_layers_, (double) copied.load() / 1073741824.0,
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count());
+                }
+                if (next_read.valid()) next_read.get();
+                for (int p = 0; p < 2; ++p)
+                    for (int r = 0; r < 3; ++r) {
+#if defined(_WIN32)
+                        VirtualFree(wave_bufs[p][r], 0, MEM_RELEASE);
+#else
+                        free(wave_bufs[p][r]);
+#endif
+                        wave_bufs[p][r] = nullptr;
+                    }
+                if (failed.load() || !wave_ok) next_layer.store(resume);   // the batch path picks up at `resume`
+                else region_copied = true;
+            }
+        }
+    }
+    if (!region_copied) {
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
         std::vector<std::thread> pool;
         for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
