@@ -356,18 +356,20 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
 
-## 14. ISTA-DAS GSQ-RCO files (IQ2_S, IQ3_XXS, IQ3_S)
+## 14. ISTA-DAS GSQ-RCO files (IQ2_S, IQ3_XXS, IQ3_S, Q2_K_XL)
 
 [ISTA-DASLab's](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) GSQ-RCO GGUFs of Qwen4-35B-A3B (Apache-2.0, IST Austria) are
 ordinary GGUFs that give every tensor its own type: GSQ quantizes each tensor, RCO picks the type per tensor under a size budget.  The files
 are made with GSQ ([arXiv:2604.18556](https://arxiv.org/abs/2604.18556)) and RCO ([arXiv:2605.00649](https://arxiv.org/abs/2605.00649)); the
-model card asks users to cite both.  Strata runs three of the four sizes (the fourth, Q2_K_XL, has not been checked) on NVIDIA (CUDA) and AMD (HIP) cards:
+model card asks users to cite both.  Strata offers all four sizes on NVIDIA (CUDA), AMD (HIP) and Intel Arc (SYCL). IQ2_S, IQ3_XXS and IQ3_S are hardware-checked on NVIDIA and AMD; Q2_K_XL has been
+hardware-run by a user on CUDA (RTX 5070 Ti, Blackwell sm_120, engine 0.1.79) - its routed types are covered by the same source files as the IQ1_S gate/up and IQ2 downs - with no AMD run yet:
 
 | File | bpw | Size | Routed gate/up types (40 layers) | Routed down types (40 layers) |
 | --- | ---: | ---: | --- | --- |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` | 2.75 | 13.39 GB | IQ1_S 3, IQ1_M 3, IQ2_XXS 15, IQ2_XS 9, IQ2_S 3, IQ3_S 7 | IQ2_XXS 3, IQ2_XS 10, IQ2_S 9, IQ3_XXS 2, IQ3_S 16 |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 3.25 | 15.54 GB | IQ1_M 1, IQ2_XXS 5, IQ2_XS 4, IQ2_S 9, IQ3_XXS 3, IQ3_S 18 | IQ2_XXS 1, IQ2_XS 1, IQ2_S 4, IQ3_XXS 4, IQ3_S 30 |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf` | 3.50 | 16.61 GB | IQ1_M 1, IQ2_XXS 2, IQ2_XS 1, IQ2_S 2, IQ3_XXS 7, IQ3_S 27 | IQ2_S 1, IQ3_XXS 2, IQ3_S 37 |
+| `Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf` | 3.00 | 14.46 GB | IQ1_S 1, IQ2_XXS 9, IQ2_XS 8, IQ2_S 11, IQ3_S 10, IQ3_XXS 1, Q4_K 1 | IQ3_S 24, IQ2_XXS 3, IQ2_S 6, IQ3_XXS 3, IQ1_S 1, IQ2_XS 3, Q4_K 1 |
 
 Gate and up always share a type in a layer.  The attention and shared-expert tensors are IQ4_XS / Q4_K / Q5_K / Q6_K / Q8_0, the token embedding is
 BF16.  The file's "second shard" is the n-gram table, which the model card stores once in `ngram/` (BF16 40.96 GB or Q8_0 21.76 GB); the Q8_0
