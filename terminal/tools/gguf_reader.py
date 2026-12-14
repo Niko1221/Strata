@@ -15,6 +15,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import dataclasses
+import json
 import os
 import pathlib
 import struct
@@ -22,20 +23,9 @@ from typing import Any
 
 GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
 
-# ggml_type values. 42 = Q2_0, the GSQ-RCO routed-expert encoding, absent from gguf-py as of 0.19.
-GGML_TYPES: dict[int, str] = {
-    0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 4: "Q4_2", 5: "Q4_3", 6: "Q5_0", 7: "Q5_1",
-    8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
-    15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL",
-    21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64",
-    28: "F64", 29: "IQ1_M", 30: "BF16", 31: "Q4_0_4_4", 32: "Q4_0_4_8", 33: "Q4_0_8_8",
-    34: "TQ1_0", 35: "TQ2_0", 36: "IQ4_NL_4_4", 37: "IQ4_NL_4_8", 38: "IQ4_NL_8_8",
-    39: "MXFP4", 40: "NVFP4", 41: "Q4_0_8_8", 42: "Q2_0", 43: "F8_E4M3",
-    # Agention's llama.cpp fork (agentionai/llama.cpp): the APR trellis expert types (128-value blocks)
-    143: "PTQ1_0", 144: "TQ2_T", 145: "TQK6", 146: "TQK7",
-    # pair-trellis family added for Gyro-L (agentionai llama.cpp release/gyro-l)
-    147: "TQP5", 148: "TQP6", 149: "TQP7",
-}
+# ggml_type ids, names and block geometry (block elements, bytes per block): data/ggml_types.json, read by the Rust GGUF reader too
+_TYPES = json.loads((pathlib.Path(__file__).resolve().parents[1] / "data" / "ggml_types.json").read_text(encoding="utf-8"))["types"]
+GGML_TYPES: dict[int, str] = {t["id"]: t["name"] for t in _TYPES}
 
 # GGUF metadata value type ids
 GGUF_META = {
@@ -44,24 +34,8 @@ GGUF_META = {
     10: ("u64", 8), 11: ("i64", 8), 12: ("f64", 8),
 }
 
-# ggml block geometry for the encodings this model uses: (block elements, bytes per block)
-# This is what makes a per-tensor byte count checkable, and it is the contract the kernels share.
-BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
-    "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "F64": (1, 8), "F8_E4M3": (1, 1),
-    # one value per block: the ISTA-DAS DeepSeek-V4.1 first shard carries the Engram's hash parameters as integer tensors
-    "I8": (1, 1), "I16": (1, 2), "I32": (1, 4), "I64": (1, 8),
-    "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24),
-    "Q8_0": (32, 34), "Q8_1": (32, 36),
-    "Q2_K": (256, 84), "Q3_K": (256, 110), "Q4_K": (256, 144), "Q5_K": (256, 176),
-    "Q6_K": (256, 210), "Q8_K": (256, 292),
-    "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ3_XXS": (256, 98), "IQ1_S": (256, 50),
-    "IQ4_NL": (32, 18), "IQ3_S": (256, 110), "IQ2_S": (256, 82), "IQ4_XS": (256, 136),
-    "IQ1_M": (256, 56), "Q2_0": (64, 18), "MXFP4": (32, 17), "NVFP4": (64, 36),
-    # fp16 scale + trellis stream (32 steps x 8 / 6 / 7 bits); PTQ1_0: 26 B of trits + fp16 scale
-    "TQ2_T": (128, 34), "TQK6": (128, 26), "TQK7": (128, 30), "PTQ1_0": (128, 28),
-    # TQP5/6/7: fp16 scale + 8*K bytes of a 64-step x K-bit circular stream (K = 5/6/7)
-    "TQP5": (128, 42), "TQP6": (128, 50), "TQP7": (128, 58),
-}
+# what makes a per-tensor byte count checkable, and the contract the kernels share
+BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {t["name"]: tuple(t["block"]) for t in _TYPES if "block" in t}
 
 
 @dataclasses.dataclass

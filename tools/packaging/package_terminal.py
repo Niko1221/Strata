@@ -22,10 +22,10 @@ What goes in
 * the read-only tooling under `tools/` that the terminal paths import. Everything else under `tools/` is engine
   installation and preparation work and is deliberately excluded: the serving import graph must not pull it in
   (tests/terminal/test_no_acquisition.py checks that);
-* the launcher: `bin/strata` (`bin/strata.exe` on Windows), the Rust program of terminal/crates/strata-launcher, built with cargo at
-  BUILD time for the target (Cargo.lock as it is, `--locked`). It replaces the script launchers of earlier archives (strata.cmd,
-  strata-direct.ps1, the sh script). The build then runs `bin/strata --version` in a clean environment: it must start the bundled
-  interpreter.
+* the Rust programs of terminal/crates in `bin/`, built with cargo at BUILD time for the target (Cargo.lock as it is, `--locked`):
+  the launcher `bin/strata` (`bin/strata.exe` on Windows), which replaces the script launchers of earlier archives (strata.cmd,
+  strata-direct.ps1, the sh script), and the programs the Python code calls (strata_control/native_helpers.py), such as
+  `bin/strata-gguf`. The build then runs `bin/strata --version` in a clean environment: it must start the bundled interpreter.
 
 What does NOT go in
 -------------------
@@ -40,7 +40,7 @@ Usage
     python packaging/package_terminal.py --out /tmp/x --skip-deps                  # layout check only
 
 An archive for a target must be built on that target: the lock is installed with the bundled interpreter, which runs
-only there. The builder needs Rust 1.85 or newer, and on Linux the static musl target of the launcher (LAUNCHER_TARGETS):
+only there. The builder needs Rust 1.85 or newer, and on Linux the static musl target of the Rust programs (RUST_TARGETS):
 `rustup target add x86_64-unknown-linux-musl` (aarch64-unknown-linux-musl on the Spark).
 `packaging/smoke_terminal.py <archive>` extracts one into a clean environment and runs it.
 """
@@ -66,7 +66,7 @@ import smoke_terminal
 
 REPO = Path(__file__).resolve().parents[2]
 ROOT = REPO / "terminal"          # the Terminal's source tree: the same layout as the archive
-CRATES = ROOT / "crates"          # the Rust workspace the launcher is built from
+CRATES = ROOT / "crates"          # the Rust workspace bin/ is built from
 LOCKS = REPO / "tools" / "packaging" / "locks"
 
 PBS_RELEASE = "20261009"
@@ -103,9 +103,9 @@ for _pin in PYTHON_PINS.values():
 #: Kept for callers of the Mac-only script: the macOS pin.
 PYTHON_PIN = {**PYTHON_PINS["darwin-arm64"], "target": "darwin-arm64"}
 
-#: The Rust target the launcher is built for, per archive target. Linux is static (musl): the launcher needs no glibc, so it stays under
-#: every glibc floor of a release (the plan's `glibc_floor`, release/scan_tar_abi.py) whatever the builder's own glibc is.
-LAUNCHER_TARGETS = {
+#: The Rust target bin/ is built for, per archive target. Linux is static (musl): the programs need no glibc, so they stay under every
+#: glibc floor of a release (the plan's `glibc_floor`, release/scan_tar_abi.py) whatever the builder's own glibc is.
+RUST_TARGETS = {
     "windows-x86_64": "x86_64-pc-windows-msvc",
     "linux-x86_64": "x86_64-unknown-linux-musl",
     "linux-aarch64": "aarch64-unknown-linux-musl",
@@ -123,6 +123,7 @@ PAYLOAD = (
     "docs/MANAGEMENT_PROTOCOL.md",
     "docs/TERMINAL_LAUNCH.md",         # the README below points at it (`strata launch`); it used to be missing from the archive
     "data/gguf_fingerprints.json",     # `strata models import --plan` names a known file set from this table
+    "data/ggml_types.json",            # tools/gguf_reader.py reads its ggml type table here (bin/strata-gguf has it built in)
     "bench/prompts/standard-v1",       # `strata bench run` (the standard benchmark) sends these frozen requests; hashed byte for byte
 )
 
@@ -190,19 +191,23 @@ def launcher_name(target: str) -> str:
     return "strata.exe" if target.startswith("windows") else "strata"
 
 
-def build_launcher(target: str, work: Path) -> Path:
-    """Build the launcher for `target` with cargo into the folder `work`; the program's path."""
+def build_programs(target: str, work: Path) -> list[Path]:
+    """Build every program of the Rust workspace (terminal/crates) for `target` with cargo into the folder `work`; their paths."""
     cargo = shutil.which("cargo")
     if not cargo:
-        raise SystemExit("cargo was not found: bin/strata is built from terminal/crates with Rust 1.85 or newer (https://rustup.rs)")
-    triple = LAUNCHER_TARGETS[target]
-    print(f"building the launcher for {triple}")
-    done = subprocess.run([cargo, "build", "--release", "--locked", "-p", "strata-launcher", "--target", triple],
+        raise SystemExit("cargo was not found: bin/ is built from terminal/crates with Rust 1.85 or newer (https://rustup.rs)")
+    triple = RUST_TARGETS[target]
+    print(f"building the Rust programs for {triple}")
+    done = subprocess.run([cargo, "build", "--release", "--locked", "--workspace", "--bins", "--target", triple],
                           cwd=str(CRATES), env={**os.environ, "CARGO_TARGET_DIR": str(work)})
     if done.returncode != 0:
-        raise SystemExit(f"the launcher did not build for {triple} (exit {done.returncode}). "
+        raise SystemExit(f"the Rust programs did not build for {triple} (exit {done.returncode}). "
                          f"A Rust target that is not installed yet is added with: rustup target add {triple}")
-    return work / triple / "release" / launcher_name(target)
+    metadata = json.loads(subprocess.run([cargo, "metadata", "--no-deps", "--format-version", "1", "--locked"], cwd=str(CRATES),
+                                         capture_output=True, text=True, check=True).stdout)
+    names = sorted(t["name"] for package in metadata["packages"] for t in package["targets"] if "bin" in t["kind"])
+    suffix = ".exe" if target.startswith("windows") else ""
+    return [work / triple / "release" / (name + suffix) for name in names]
 
 
 def check_launcher(root: Path, launcher: Path, scratch: Path) -> str:
@@ -620,9 +625,12 @@ def main() -> int:
 
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
+        programs = []
+        for built in build_programs(target, staging / "cargo-target"):
+            programs.append(bin_dir / built.name)
+            shutil.copy2(built, programs[-1])
+            programs[-1].chmod(0o755)
         launcher = bin_dir / launcher_name(target)
-        shutil.copy2(build_launcher(target, staging / "cargo-target"), launcher)
-        launcher.chmod(0o755)
 
         installed: dict[str, str] = {}
         removed: list[str] = []
@@ -673,8 +681,8 @@ def main() -> int:
             "lock": {"file": lock.relative_to(REPO).as_posix(), "sha256": sha256(lock),
                      "install": "pip install --require-hashes --no-deps --only-binary=:all: (build time only)"},
             "installed": installed,
-            "launcher": {"file": f"bin/{launcher.name}", "sha256": sha256(launcher), "rust_target": LAUNCHER_TARGETS[target],
-                         "source": "terminal/crates/strata-launcher (cargo build --release --locked)", "version_check": launcher_version},
+            "rust": {"target": RUST_TARGETS[target], "build": "terminal/crates (cargo build --release --locked --workspace)",
+                     "programs": {f"bin/{program.name}": sha256(program) for program in programs}, "launcher_check": launcher_version},
             "launchers_removed": removed,
             "pip_removed": pip_removed,
             "payload": list(PAYLOAD),

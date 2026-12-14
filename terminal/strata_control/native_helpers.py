@@ -1,21 +1,15 @@
-"""Native helper programs (the Rust crates under crates/): one versioned contract for every Python <-> helper boundary (#5961 and the
-native-helper series #5970 #5972 #5973 #5974 #5975 #5978).
+"""The Terminal's Rust programs (terminal/crates) that the Python code calls, under one versioned contract.
 
-The rules, so that a helper's presence never changes behaviour by itself:
-
-* **Explicit opt-in, off by default.** A helper runs only when ``STRATA_NATIVE_HELPERS`` names it (a comma list, or ``all``); ``off``,
-  empty or unset means never. Nothing is discovered: no PATH lookup, no ``target/release`` or ``target/debug`` build of a checkout.
-* **One place.** The program is ``<STRATA_NATIVE_HELPER_DIR>/strata-<name>`` (``.exe`` on Windows), a regular file, else the helper is
-  unavailable.
+* **Required, in one place.** The program is ``<folder>/strata-<name>`` (``.exe`` on Windows). The folder is ``STRATA_NATIVE_HELPER_DIR``
+  when it is set, else the Terminal's own ``bin`` folder. Every Terminal archive carries the programs there
+  (tools/packaging/package_terminal.py); a source checkout builds one into it with
+  ``cargo install --locked --root terminal --path terminal/crates/strata-<name>``. Nothing else is searched, and there is no second
+  implementation in Python: a program that is missing or breaks the contract is an error.
 * **Versioned protocol.** It is called as ``strata-<name> --strata-protocol 1 <command> <args...>`` and answers with exactly one JSON
   object on stdout: ``{"protocol": 1, "ok": true, "result": {...}}`` or ``{"protocol": 1, "ok": false, "error": {"code": N, "message":
-  "..."}}``. Any other protocol number is a mismatch.
-* **Bounded.** A wall-clock timeout (the child is killed), at most ``MAX_OUTPUT`` bytes of output, a strict JSON parser (Python's own:
-  duplicate keys, NaN / Infinity and trailing data are refused), then the caller's schema check of ``result``.
-* **Exact fallback.** Anything that breaks the contract (missing, not runnable, timeout, crash, too much output, bad JSON, wrong protocol,
-  a result that fails the schema) raises ``Unavailable``: the caller then runs its Python path, whose answer is the answer. A well-formed
-  ``ok: false`` is the helper's own verdict and raises ``Rejected``: the caller treats it as its Python path would treat the same
-  rejection (it is never retried with a second implementation).
+  "..."}}``.
+* **Bounded.** A wall-clock timeout (the child is killed), at most ``MAX_OUTPUT`` bytes of output, a strict JSON parser (duplicate keys,
+  NaN / Infinity and trailing data are refused), then the caller's schema check of ``result``.
 """
 
 from __future__ import annotations
@@ -28,51 +22,26 @@ from pathlib import Path
 from typing import Callable
 
 PROTOCOL = 1
-ENABLE_ENV = "STRATA_NATIVE_HELPERS"
 DIR_ENV = "STRATA_NATIVE_HELPER_DIR"
-MAX_OUTPUT = 1 << 20
-DEFAULT_TIMEOUT = 10.0
+MAX_OUTPUT = 64 << 20
+DEFAULT_TIMEOUT = 120.0
 
 
-class Unavailable(Exception):
-    """The helper could not give a trusted answer; the caller uses its Python path. `reason` is short and machine-readable."""
+class HelperError(Exception):
+    """A helper gave no answer to trust (missing, timeout, broken contract), or refused the input (its own `ok: false`)."""
 
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
-
-
-class Rejected(Exception):
-    """The helper answered within the contract that the input is not acceptable (its `ok: false`)."""
-
-    def __init__(self, code: int, message: str):
+    def __init__(self, message: str, code: int = 5):
         super().__init__(message)
-        self.code = code
         self.message = message
+        self.code = code
 
 
-def enabled(name: str, environ=None) -> bool:
-    raw = str((os.environ if environ is None else environ).get(ENABLE_ENV, "")).strip().lower()
-    if raw in ("", "0", "off", "none", "no", "false"):
-        return False
-    names = {x.strip() for x in raw.split(",") if x.strip()}
-    return "all" in names or name in names
-
-
-def program(name: str, environ=None) -> Path | None:
-    """The helper's program when it is opted in and present at the one allowed place, else None."""
+def program(name: str, environ=None) -> Path:
+    """Where the helper `name` is: STRATA_NATIVE_HELPER_DIR, else the Terminal's bin folder."""
     env = os.environ if environ is None else environ
-    if not enabled(name, env):
-        return None
     folder = str(env.get(DIR_ENV, "")).strip()
-    if not folder:
-        return None
-    path = Path(folder) / (f"strata-{name}.exe" if os.name == "nt" else f"strata-{name}")
-    try:
-        details = path.stat()
-    except OSError:
-        return None
-    return path if stat.S_ISREG(details.st_mode) else None
+    base = Path(folder) if folder else Path(__file__).resolve().parents[1] / "bin"
+    return base / (f"strata-{name}.exe" if os.name == "nt" else f"strata-{name}")
 
 
 def _strict_object(pairs):
@@ -98,33 +67,38 @@ def parse(text: str) -> dict:
 
 def call(name: str, command: str, args: list[str], *, validate: Callable[[object], bool], timeout: float | None = None,
          environ=None) -> dict:
-    """Run one helper command under the contract and return its validated `result` (see the module text for Unavailable / Rejected)."""
+    """Run one helper command under the contract and return its validated `result`; HelperError otherwise."""
     exe = program(name, environ)
-    if exe is None:
-        raise Unavailable("not_enabled_or_missing")
-    argv = [str(exe), "--strata-protocol", str(PROTOCOL), command, *map(str, args)]
-    timeout = DEFAULT_TIMEOUT if timeout is None else timeout
     try:
-        done = subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except subprocess.TimeoutExpired:
-        raise Unavailable("timeout") from None
+        regular = stat.S_ISREG(exe.stat().st_mode)
     except OSError:
-        raise Unavailable("not_runnable") from None
+        regular = False
+    if not regular:
+        raise HelperError(f"{exe} is missing. Reinstall Strata; in a source checkout, build it: "
+                          f"cargo install --locked --root terminal --path terminal/crates/strata-{name}")
+    argv = [str(exe), "--strata-protocol", str(PROTOCOL), command, *map(str, args)]
+    try:
+        done = subprocess.run(argv, capture_output=True, timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
+                              stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise HelperError(f"{exe.name} did not answer in time") from None
+    except OSError as exc:
+        raise HelperError(f"{exe.name} could not be started: {exc}") from None
+    broken = HelperError(f"{exe.name} gave an answer that does not follow its protocol (exit {done.returncode})")
     if len(done.stdout) > MAX_OUTPUT:
-        raise Unavailable("output_too_large")
+        raise broken
     try:
         answer = parse(done.stdout.decode("utf-8"))
     except (UnicodeError, ValueError):
-        raise Unavailable("bad_output") from None
+        raise broken from None
     if answer.get("protocol") != PROTOCOL or type(answer.get("ok")) is not bool:
-        raise Unavailable("protocol_mismatch")
+        raise broken
     if answer["ok"]:
         if done.returncode != 0 or set(answer) != {"protocol", "ok", "result"} or not validate(answer["result"]):
-            raise Unavailable("bad_result")
+            raise broken
         return answer["result"]
     error = answer.get("error")
     if set(answer) != {"protocol", "ok", "error"} or not isinstance(error, dict) or type(error.get("code")) is not int or \
             not isinstance(error.get("message"), str) or not 1 <= error["code"] <= 255 or len(error["message"]) > 1000:
-        raise Unavailable("bad_error")
-    raise Rejected(error["code"], error["message"])
+        raise broken
+    raise HelperError(error["message"], error["code"])

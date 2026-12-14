@@ -111,11 +111,12 @@ class WheelLocks(unittest.TestCase):
 
 
 class Launchers(unittest.TestCase):
-    def test_every_target_builds_the_launcher(self):
-        """bin/strata is terminal/crates/strata-launcher, built for each archive target; its search order (the bundled runtime first, with
-        PYTHONNOUSERSITE) is tested in that crate. Linux builds are static (musl), so the launcher has no glibc floor to keep."""
-        self.assertEqual(set(pt.LAUNCHER_TARGETS), set(pt.PYTHON_PINS))
-        for target, triple in pt.LAUNCHER_TARGETS.items():
+    def test_every_target_builds_the_rust_programs(self):
+        """bin/ holds the programs of terminal/crates, built for each archive target: the launcher bin/strata, whose search order (the
+        bundled runtime first, with PYTHONNOUSERSITE) is tested in its crate, and the helpers. Linux builds are static (musl), so they have
+        no glibc floor to keep."""
+        self.assertEqual(set(pt.RUST_TARGETS), set(pt.PYTHON_PINS))
+        for target, triple in pt.RUST_TARGETS.items():
             with self.subTest(target):
                 if target.startswith("linux"):
                     self.assertTrue(triple.endswith("-unknown-linux-musl"), triple)

@@ -103,6 +103,10 @@ node_modules/
 /release/artifacts/
 /app/host/dist/
 /app/desktop/src-tauri/target/
+# the Terminal's Rust programs in a source checkout (terminal/crates/README.md)
+/terminal/bin/
+/terminal/.crates.toml
+/terminal/.crates2.json
 /app/desktop/src-tauri/resources/node/*
 !/app/desktop/src-tauri/resources/node/.gitignore
 # the Control component (bundled CPython + wheels + strata_control) is built by app/desktop/scripts/stage-control.py

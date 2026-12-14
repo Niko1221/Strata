@@ -80,6 +80,10 @@ passed, failed, skipped and not run. Run the **whole** step set, or at least eve
 | `host-typecheck`, `host-test`, `host-build` | `npm run typecheck`, `npm test`, `npm run build` in `app/host` |
 | `cmake-cpu` | the CPU CMake preset (MSVC on Windows), build and CTest |
 | `rust` | `terminal/crates`: `cargo fmt --check`, clippy with warnings as errors, `cargo test` (needs Rust 1.85 or newer) |
+
+The Python steps need Rust too: `tools/check` builds the programs of `terminal/crates` into its scratch folder first, because the Python
+code calls them (`strata_control/native_helpers.py`). To run pytest by hand, build them into `terminal/bin`
+([terminal/crates/README.md](../terminal/crates/README.md#where-the-programs-are)).
 | `snapshot`, `docs` | the config snapshot (needs Node 24) and the documentation checks |
 
 - Running only the test folder next to the code you changed is not enough. A switch, a default, a model table or a data file

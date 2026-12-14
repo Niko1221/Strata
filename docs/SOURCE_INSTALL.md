@@ -74,6 +74,14 @@ cd Strata
 this is still setup and can download and prepare a model. Inspect the printed paths and generated config before
 claiming to have tested a code change. A released engine cannot validate changes to your local C++ files.
 
+The Terminal calls Rust programs (`terminal/crates`). Build them into `terminal/bin` once, and again after a change there; this needs
+[Rust](https://rustup.rs) 1.85 or newer:
+
+```bash
+cargo install --locked --root terminal --path terminal/crates/strata-launcher
+cargo install --locked --root terminal --path terminal/crates/strata-gguf
+```
+
 For a direct NVIDIA build, with the required compiler and CUDA toolkit installed:
 
 ```bash

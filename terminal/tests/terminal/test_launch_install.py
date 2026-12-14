@@ -34,7 +34,7 @@ def real_install_problem() -> str | None:
         return "the real install.sh run needs POSIX sh, curl and tar"
     if not (shutil.which("cargo") and shutil.which("rustc")):
         return "the fixture's bin/strata is the Rust launcher, and cargo is not installed"
-    triple = pt.LAUNCHER_TARGETS[PLAT]
+    triple = pt.RUST_TARGETS[PLAT]
     libdir = subprocess.run(["rustc", "--print", "target-libdir", "--target", triple], capture_output=True, text=True).stdout.strip()
     if not (libdir and Path(libdir).is_dir()):
         return f"the fixture's bin/strata is built for {triple}, which is not installed (rustup target add {triple})"
@@ -79,7 +79,7 @@ class Feed(unittest.TestCase):
     def setUpClass(cls):
         cls.problem = real_install_problem()
         cls.builds = tempfile.TemporaryDirectory()
-        cls.launcher = None if cls.problem else pt.build_launcher(PLAT, Path(cls.builds.name))
+        cls.programs = [] if cls.problem else pt.build_programs(PLAT, Path(cls.builds.name))
 
     @classmethod
     def tearDownClass(cls):
@@ -94,11 +94,11 @@ class Feed(unittest.TestCase):
             src = ROOT / name
             (shutil.copytree(src, top / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")) if src.is_dir() else shutil.copy2(src, top / name))
         (top / "bin").mkdir(parents=True, exist_ok=True)
-        if self.launcher:
-            shutil.copy2(self.launcher, top / "bin" / "strata")
-        else:
+        for program in self.programs:
+            shutil.copy2(program, top / "bin" / program.name)
+        if not self.programs:
             (top / "bin" / "strata").write_text("not run here: " + self.problem + "\n", encoding="utf-8")
-        (top / "bin" / "strata").chmod(0o755)
+            (top / "bin" / "strata").chmod(0o755)
         (top / "VERSION").write_text("9.9.9\n", encoding="utf-8")
         archive = work / ("strata-terminal-9.9.9-" + PLAT + ".tar.gz")
         with tarfile.open(archive, "w:gz") as tf:

@@ -1,12 +1,29 @@
 # The Terminal's Rust programs
 
-One Cargo workspace. The Python Terminal stays the reference: each program here either does a job the scripts did, or answers
-one question for Python through a versioned contract, with Python's own code as the fallback.
+One Cargo workspace. Every program goes into the Terminal's `bin` folder. The Python code calls the helpers through one versioned
+contract (`strata_control/native_helpers.py`), and a job that moves here leaves Python: there is no second implementation to fall
+back to.
 
 | Crate | Program | What it does |
 |---|---|---|
-| `strata-launcher` | `strata` | Finds the Python that runs the Terminal and hands it the command line unchanged. It is `bin/strata` (`bin/strata.exe`) in every Terminal archive, built by `tools/packaging/package_terminal.py`. |
-| `strata-gguf-preflight` | `strata-gguf-preflight` | Reads a GGUF shard's metadata and tensor directory in bounded memory. A native helper of `strata_control/native_helpers.py`: off unless `STRATA_NATIVE_HELPERS` names it. |
+| `strata-launcher` | `strata` | Finds the Python that runs the Terminal and hands it the command line unchanged. |
+| `strata-gguf` | `strata-gguf` | Reads GGUF headers in bounded memory: `inspect` (import preview), `general-name`, `tensor-types`, `identity` (`strata scan`). Its ggml type table is `terminal/data/ggml_types.json`, which `tools/gguf_reader.py` reads too. |
+
+## Where the programs are
+
+- In a Terminal archive (and the desktop app's Control, which is one): `bin/`, built by `tools/packaging/package_terminal.py`
+  for the target (`RUST_TARGETS`: static musl on Linux, so no glibc floor). A Linux builder adds that target once:
+  `rustup target add x86_64-unknown-linux-musl`.
+- In a source checkout, build them into `terminal/bin` once, and again after a change here:
+
+  ```sh
+  cargo install --locked --root terminal --path terminal/crates/strata-launcher
+  cargo install --locked --root terminal --path terminal/crates/strata-gguf
+  ```
+
+  `terminal/bin/strata` then starts the checkout's `strata.py`, with its `.venv`.
+- `STRATA_NATIVE_HELPER_DIR` names another folder for the helpers. `tools/check` uses it: it builds the workspace into its scratch
+  folder before the Python steps.
 
 ## The launcher
 
@@ -32,26 +49,27 @@ What changed from the scripts that archives up to 0.2.31 carried (`bin/strata`, 
 An installation made before keeps its scripts: `strata update` changes Control, not the install's `bin` folder. Both start the
 same `strata.py`.
 
-In a source checkout, run `python terminal/strata.py`: the checkout has no `bin` folder.
+## The helper contract
+
+`strata-<name> --strata-protocol 1 <command> <args...>` prints exactly one JSON object: `{"protocol": 1, "ok": true, "result": {...}}`
+or `{"protocol": 1, "ok": false, "error": {"code": N, "message": "..."}}`. Any other command line is a usage error: exit 2, nothing
+on stdout. Python checks the shape of every `result`, bounds the time and the size of the answer, and shows the `message` of a
+refusal as it is.
 
 ## Rules
 
 - Edition 2024, Rust 1.85 or newer.
 - No unsafe code and no unused code: `unsafe_code` is forbidden and `unused` is an error for every crate (`Cargo.toml`).
 - Clippy with warnings as errors, and `cargo fmt`.
+- Only item documentation (`///`), short: no file headers, no inline comments.
 - Code, comments and messages in English.
 
-## Build and check
+## Check
 
 ```sh
-cd terminal/crates
-cargo build --release            # target/release/strata, target/release/strata-gguf-preflight
-python ../../tools/check --only rust
+python tools/check --only rust
 ```
 
-A Terminal archive builds the launcher itself (`package_terminal.py`, `LAUNCHER_TARGETS`): static musl on Linux, so it needs no
-glibc. A Linux builder adds that target once: `rustup target add x86_64-unknown-linux-musl`.
-
-The `rust` step of `tools/check` runs `cargo fmt --check`, clippy and `cargo test`; GitHub's Checks workflow runs it on Linux,
-Windows and macOS. The launcher's end-to-end tests (`strata-launcher/tests`) start the built program against fake installations
-and run on Linux and macOS. Its search order is tested on every system.
+It runs `cargo fmt --check`, clippy and `cargo test`; GitHub's Checks workflow runs it on Linux, Windows and macOS. The launcher's
+end-to-end tests (`strata-launcher/tests`) start the built program against fake installations and run on Linux and macOS; its search
+order is tested on every system.

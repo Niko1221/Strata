@@ -22,12 +22,13 @@ import hashlib
 import json
 import os
 import re
-import stat
 import struct
 import sys
 import time
 from pathlib import Path
 from typing import Callable
+
+from strata_control import gguf_preflight
 
 SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
@@ -45,46 +46,12 @@ ROLE_WORDS = {"model": "model", "shard1": "model, part 1", "shard2": "per-layer 
 # ------------------------------------------------------------------------------------------------ headers (bounded, read only)
 def _read_gguf(path: Path) -> dict:
     """The identity of one GGUF file from its header: architecture, name, file type, split index and count, tensor count and the interesting tensor
-    names. Only the header is read (never the weights); bounded like gguf_preflight."""
-    from strata_control.gguf_preflight import _Reader, MAX_METADATA_KEYS, MAX_TENSORS
-    with open(path, "rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        r = _Reader(stream, size)
-        if r.take(4) != b"GGUF":
-            raise ValueError("not a GGUF file")
-        version, tensors, keys = r.u32(), r.u64(), r.u64()
-        if version not in (2, 3):
-            raise ValueError("an unknown GGUF version")
-        if tensors > MAX_TENSORS or keys > MAX_METADATA_KEYS:
-            raise ValueError("a GGUF header that is too large to read")
-        want_str = {"general.architecture", "general.name", "general.basename", "clip.projector_type"}
-        want_int = {"general.file_type", "split.no", "split.count", "split.tensors.count"}
-        sizes = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}
-        meta: dict = {}
-        for _ in range(keys):
-            key = r.string(capture=True)
-            kind = r.u32()
-            if kind == 8:
-                value = r.string(capture=key in want_str)
-                if key in want_str:
-                    meta[key] = value
-            elif kind in sizes and key in want_int:
-                n = struct.calcsize(sizes[kind])
-                meta[key] = struct.unpack(sizes[kind], r.take(n))[0]
-            else:
-                r.value(kind)
-        names: list[str] = []
-        for i in range(tensors):
-            name = r.string(capture=True) or ""
-            dims = r.u32()
-            r.skip(8 * dims + 4 + 8)
-            if i < 6 or PLE_TENSOR.search(name) or MTP_TENSOR.search(name):
-                if len(names) < 40:
-                    names.append(name)
-    arch = meta.get("general.architecture")
-    return {"format": "gguf", "version": version, "arch": arch, "name": meta.get("general.name") or meta.get("general.basename"),
-            "file_type": meta.get("general.file_type"), "split_no": meta.get("split.no"), "split_count": meta.get("split.count"),
-            "projector": meta.get("clip.projector_type"), "tensors": int(tensors), "tensor_names": names}
+    names. Only the header is read (never the weights), by strata-gguf through gguf_preflight."""
+    head = gguf_preflight.header_identity(path)
+    names = [name for i, name in enumerate(head["tensor_names"]) if i < 6 or PLE_TENSOR.search(name) or MTP_TENSOR.search(name)]
+    return {"format": "gguf", "version": head["version"], "arch": head["architecture"], "name": head["name"] or head["basename"],
+            "file_type": head["file_type"], "split_no": head["split_no"], "split_count": head["split_count"],
+            "projector": head["projector"], "tensors": head["tensor_count"], "tensor_names": names[:40]}
 
 
 def _read_strata(path: Path) -> dict:
