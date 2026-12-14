@@ -14,7 +14,7 @@ export interface LoadInstalled {
   draftLayer?: boolean | null;
   q4Loop?: string | null;
   /** Control's word for a Qwen4 .strata model that runs on strata-q4-lite and that the route rule now sends to the main engine (strata_control/qwen4_move.py): `ok` = the free disk and the picture reader allow the one-time move now. */
-  move?: { ok?: boolean; note?: string | null; minutes?: number } | null;
+  move?: { ok?: boolean; note?: string | null; minutes?: number; pictures_dropped?: boolean } | null;
 }
 export interface LoadChoices {
   context: number;

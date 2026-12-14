@@ -16,8 +16,8 @@ export const qwen4LoopReady = (build?: string | null, backend?: string | null, t
 export const QWEN4_STRATA_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: false, loop: true, parallel: false });
 /** What a .strata tier takes on a Mac (Metal): converted at install and run on `strata`, so the draft layer and pictures work; Loop is coming (qwen4_family.py STRATA_METAL_READY; server/qwen4.mjs mirrors it too; the host test pins the three). */
 export const QWEN4_STRATA_METAL_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: true, loop: true });
-/** A .strata tier on Intel Arc: Drafting, Loop and pictures ON for the serving SYCL strata-q4-lite port (qwen4_family.py STRATA_SYCL_READY; server/qwen4.mjs mirrors it too; the host test pins the three). */
-export const QWEN4_STRATA_SYCL_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: true, loop: true });
+/** A .strata tier on Intel Arc runs on the main `strata` (one engine, owner 2026-12-14): the draft layer ON, Loop and pictures OFF as on the main route there (qwen4_family.py STRATA_SYCL_READY; server/qwen4.mjs mirrors it too; the host test pins the three). */
+export const QWEN4_STRATA_SYCL_READY: Readonly<Record<string, boolean>> = Object.freeze({ mtp: true, vision: false, loop: false });
 const qwen4StrataTable = (backend: string | null | undefined, table: Readonly<Record<string, boolean>>, metalTable: Readonly<Record<string, boolean>>) => String(backend ?? '').toLowerCase() === 'metal' ? metalTable : String(backend ?? '').toLowerCase() === 'sycl' ? QWEN4_STRATA_SYCL_READY : table;
 export const qwen4MtpReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY, backend?: string | null, metalTable: Readonly<Record<string, boolean>> = QWEN4_STRATA_METAL_READY): boolean => { const b = String(build ?? '').toLowerCase(); return isQwen4GgufBuild(b) ? true : ['compact', 'balanced', 'ultra'].includes(b) && qwen4StrataTable(backend, table, metalTable).mtp === true; };
 export const qwen4VisionReady = (build?: string | null, table: Readonly<Record<string, boolean>> = QWEN4_STRATA_READY, backend?: string | null, metalTable: Readonly<Record<string, boolean>> = QWEN4_STRATA_METAL_READY): boolean => { const b = String(build ?? '').toLowerCase(); return isQwen4GgufBuild(b) ? true : ['compact', 'balanced', 'ultra'].includes(b) && qwen4StrataTable(backend, table, metalTable).vision === true; };
@@ -99,14 +99,14 @@ export const QWEN4_RAM_RESERVE_WORK_HINT = 'Keeps 20% of memory free for other p
 export const QWEN4_RAM_RESERVE_PERFORMANCE_HINT = 'Keeps 2 GB of memory free for the system.';
 export const qwen4RamReserveHint = (profile?: string | null): string => String(profile ?? '').toLowerCase() === 'performance' ? QWEN4_RAM_RESERVE_PERFORMANCE_HINT : QWEN4_RAM_RESERVE_WORK_HINT;
 
-/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors server/qwen4.mjs and terminal/strata_control/qwen4_family.py). Unset: the Control chooses (the main engine when the model does not fit the card, NVIDIA and Intel, and the engine declares it); 1 forces it, 0 forces strata-q4-lite. */
+/** Opt-in switch to run Qwen4 `.strata` tiers on the main `strata` engine on CUDA/HIP/SYCL (mirrors server/qwen4.mjs and terminal/strata_control/qwen4_family.py). Unset: NVIDIA and Intel always run the tiers on the main engine (one engine, owner 2026-12-14; 0 changes nothing there), AMD keeps strata-q4-lite; 1 puts an AMD tier on the main engine, 0 keeps strata-q4-lite. */
 export const QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN';
 export const QWEN4_ON_MAIN_CAPABILITY = 'strata_on_main';
 export const QWEN4_ON_MAIN_SWITCH = Object.freeze({
   id: 'qwen4_on_main',
   label: 'Use main strata engine',
   group: 'Serving',
-  hint: 'Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Off: Strata chooses it by itself when the model does not fit the graphics card (NVIDIA and Intel).',
+  hint: 'Always use the main strata engine for Compact/Balanced/Ultra (sets STRATA_QWEN4_ON_MAIN=1). Only AMD needs it: on NVIDIA, Intel and Mac every tier runs on the main strata engine (one engine, 0.2.32).',
   default: 'off' as const,
   env: Object.freeze({ [QWEN4_ON_MAIN_ENV]: '1' }),
 });

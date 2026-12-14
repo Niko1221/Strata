@@ -1068,8 +1068,9 @@ STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this bui
 METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool that prepares it is not in this Strata, or it did not finish. Everything else works."
 
 
-#: Drafting (MTP), Loop and Read pictures for the .strata tiers on Intel Arc: enabled for the serving SYCL strata-q4-lite port.  The host mirrors it (QWEN4_STRATA_SYCL_READY, the host test pins them).
-STRATA_SYCL_READY = {"mtp": True, "vision": True, "loop": True}
+#: Drafting (MTP), Loop and Read pictures for a .strata tier on Intel Arc that is NOT on the main route (only a saved config that still names the retired SYCL strata-q4-lite port; a tier on `strata` follows the main route's own answers: draft layer yes,
+#: Loop no (LOOP_READY has no sycl row), pictures no (MAIN_ROUTE_PICTURES)).  Owner decision 2026-12-14: one engine, so these three follow what the main route does on Intel today.  The host mirrors it (QWEN4_STRATA_SYCL_READY, the host test pins them).
+STRATA_SYCL_READY = {"mtp": True, "vision": False, "loop": False}
 INTEL_TIER_NOTE = "Slower prompt reading on Intel for now."
 
 
