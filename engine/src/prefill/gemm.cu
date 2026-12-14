@@ -3,7 +3,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_DENSE_MMQ_BUILD) && defined(__HIPCC__)   // dense MMQ (HIP, -DSTRATA_MMQ=ON): an opt-in HIP build option
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -750,7 +750,7 @@ Gemm::~Gemm() {
     for (void* e : side_free_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
     if (side_stream_) (void) cudaStreamDestroy((cudaStream_t) side_stream_);
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_DENSE_MMQ_BUILD) && defined(__HIPCC__)   // dense MMQ (HIP, -DSTRATA_MMQ=ON): an opt-in HIP build option
     delete static_cast<strata::prefill::mmq::Context*>(mmq_ctx_);
     if (mmq_buf_) cudaFree(mmq_buf_);
 #endif
@@ -1388,7 +1388,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }
 
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_DENSE_MMQ_BUILD) && defined(__HIPCC__)   // dense MMQ (HIP, -DSTRATA_MMQ=ON): an opt-in HIP build option
 bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
                       int64_t ldy) {
     namespace mmq = strata::prefill::mmq;
@@ -1397,7 +1397,7 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         const char* e = std::getenv("STRATA_DENSE_MMQ");
         return e && e[0] == '1';
     }();
-    if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+    if (!enabled || mmq_failed_ || !mmq::dense_built() || !mmq::dense_fits(type, N)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
@@ -1427,6 +1427,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         mmq_ctx_ = new mmq::Context();
         mmq::iota((int32_t*) ((uint8_t*) mmq_buf_ + ident_off), (int64_t) ids_rows, stream_);
         std::fprintf(stderr, "prefill gemm: dense MMQ on (STRATA_DENSE_MMQ=1)\n");
+        // LOSSY: the activations are rounded to int8 (q8_1) before the product, so the text differs from the default
+        std::fprintf(stderr, "prefill gemm: STRATA_DENSE_MMQ is LOSSY: the dense prompt projections take int8 (q8_1) activations; the generated text can differ from the default\n");
     }
     void* xq = mmq_buf_;
     const int32_t* ident = (const int32_t*) ((uint8_t*) mmq_buf_ + ident_off);
@@ -1534,7 +1536,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
         std::exit(1);
     }
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+#if defined(STRATA_DENSE_MMQ_BUILD) && defined(__HIPCC__)   // dense MMQ (HIP, -DSTRATA_MMQ=ON): an opt-in HIP build option
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)

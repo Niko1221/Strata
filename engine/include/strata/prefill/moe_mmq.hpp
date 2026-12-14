@@ -22,6 +22,10 @@ bool supported(int ggml_type);
 /// `w_rows` rows that fits the card's shared memory - the same test its tile choice makes, which aborts the process
 /// ("J_best=0") when nothing fits.  false (said once per type) keeps that product on the non-MMQ path.
 bool fits(int ggml_type, int64_t w_rows);
+/// The DENSE path (Gemm::native_mmq, STRATA_DENSE_MMQ=1; HIP, -DSTRATA_MMQ=ON): this build compiled llama.cpp's MMQ for the dense prompt projections.
+/// built() stays false in such a build (the expert path is not restored); dense_fits is fits() with the K-quant types counted without STRATA_MMQ_KQ.
+bool dense_built();
+bool dense_fits(int ggml_type, int64_t w_rows);
 /// NVFP4 prompt precision, STRATA_PREFILL_NVFP4: w4a8 (default) - int8 tensor cores, Q8_1 activations, what decode
 /// runs at; w4a4 - Blackwell's FP4 x FP4 MMA, activations rounded to NVFP4 (faster, first-token KL up to 0.03 vs
 /// fp16); fp16 - the dequantize + FP16 GEMM path (the reference).

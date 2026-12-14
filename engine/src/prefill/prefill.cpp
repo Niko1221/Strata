@@ -2248,6 +2248,7 @@ const MmqPlan& mmq_plan() {
                 g_own_line.plan(layers, big, small, peer_off);
             }
             own_only_line_flush();
+#if !defined(STRATA_DENSE_MMQ_BUILD)   // a -DSTRATA_MMQ=ON build has the dense MMQ kernels: Gemm::native_mmq says what it does (gemm.cu)
             {   // #6269: a STRATA_DENSE_MMQ left on in a config does nothing here (no MMQ kernels): said once, not left to be tuned
                 static const bool dense_mmq_said = [] {
                     const std::string t = strata::prefill::dense_mmq_notice(std::getenv("STRATA_DENSE_MMQ"));
@@ -2256,6 +2257,7 @@ const MmqPlan& mmq_plan() {
                 }();
                 (void) dense_mmq_said;
             }
+#endif
             std::string sw;
             for (const std::string& k : own_only_switches()) sw += (sw.empty() ? "" : " ") + k;
             if (mf) strata::core::manifest::instance().path("prefill", "own-only-build", true,
