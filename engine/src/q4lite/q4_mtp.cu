@@ -686,6 +686,8 @@ struct Q4Mtp::Impl {
     int* ridx = nullptr;
     gpu::GroupWork gw;
     bool have_gw = false;
+    unsigned gu_code_mask = 0, dn_code_mask = 0;
+    bool tc_codes_ok = false;
     double load_seconds = 0;
     std::map<std::string, double> prof;
     long prof_calls = 0;
@@ -741,6 +743,15 @@ struct Q4Mtp::Impl {
     }
     void moe_routed(int n) {
         const int P = n * c.top_k;
+        static const bool mtp_moe_tc = std::getenv("STRATA_LOCAL_MTP_MOE_TC") != nullptr;
+        if (mtp_moe_tc && n >= 16 && have_gw && tc_codes_ok && gpu::g_pf_i8_moe > 0 && gpu::grouped_tc_available(device)) {
+            gpu::grouped_tc_route_rdna23(gw, ridx, d_experts, 0, slab_tab, P, s);
+            if (gpu::grouped_tc_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, 0, gu_code_mask, s)) {
+                gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, act, false, s, slab_tab);
+                if (gpu::grouped_tc_dn(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, act, ye, 0, dn_code_mask, s)) return;
+            }
+            gw.use_code_lists = false;
+        }
         const int grp_min = gpu::rdna23_mtp_on(device) ? 2 : 16;
         if ((n >= grp_min || (n >= 2 && bw::win_group_on(device))) && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
@@ -973,7 +984,14 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
             return false;
         I.expert_bytes = cur;
         std::vector<const uint8_t*> slabs(c.n_exp);
-        for (int e = 0; e < c.n_exp; ++e) slabs[e] = I.sec4 + desc[e].off;
+        I.gu_code_mask = I.dn_code_mask = 0;
+        I.tc_codes_ok = true;
+        for (int e = 0; e < c.n_exp; ++e) {
+            slabs[e] = I.sec4 + desc[e].off;
+            if (!gpu::grouped_tc_code_ok(desc[e].gu_code) || !gpu::grouped_tc_code_ok(desc[e].dn_code)) I.tc_codes_ok = false;
+            if (desc[e].gu_code >= 1 && desc[e].gu_code <= 8) I.gu_code_mask |= (1u << desc[e].gu_code);
+            if (desc[e].dn_code >= 1 && desc[e].dn_code <= 8) I.dn_code_mask |= (1u << desc[e].dn_code);
+        }
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_experts), desc.size() * sizeof(ExpertDesc)), "MTP expert table", err) ||
             !cu_ok(cudaMemcpy(I.d_experts, desc.data(), desc.size() * sizeof(ExpertDesc), cudaMemcpyHostToDevice), "MTP expert table H2D", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.slab_tab), slabs.size() * sizeof(void*)), "MTP slab table", err) ||

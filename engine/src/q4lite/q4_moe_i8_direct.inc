@@ -28,7 +28,7 @@ __device__ __forceinline__ iu8frag_t dir_frag(const uint4* v, int j) {
     return f;
 }
 
-template <int NQ, int NS>
+template <int NQ, int NS, bool SHARE_SCALE = false, bool COALESCED_OUT = false>
 __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, const float* __restrict__ ep, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
                                                 const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride) {
 #if defined(__GFX11__) || defined(__GFX12__)
@@ -62,12 +62,12 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
         b2p[q] = NS >= 2 ? x2 + static_cast<size_t>(tk) * K + boff : nullptr;
         xsr[q] = xs + static_cast<size_t>(tk) * ngr;
     }
-    const float* epr[2][8];
+    const float* epr[2][SHARE_SCALE ? 1 : 8];
 #pragma unroll
     for (int t = 0; t < 2; ++t)
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int r = row0 + 16 * t + dk::wmma_row_of(i, lane);
+        for (int i = 0; i < (SHARE_SCALE ? 1 : 8); ++i) {
+            const int r = row0 + 16 * t + (SHARE_SCALE ? l16 : dk::wmma_row_of(i, lane));
             epr[t][i] = ep + static_cast<size_t>(r < rows ? r : rows - 1) * ngr;
         }
     float tot[2][NQ][8];
@@ -86,9 +86,17 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
             for (int v = 0; v < kDirNV; ++v) va[t][v] = *reinterpret_cast<const uint4*>(ap[t] + g * 64 + v * 16);
         float eff[2][8];
 #pragma unroll
-        for (int t = 0; t < 2; ++t)
+        for (int t = 0; t < 2; ++t) {
+            if constexpr (SHARE_SCALE) {
+                // The first 16 lanes already cover these rows; broadcast the identical float bits.
+                const float own = epr[t][0][g];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) eff[t][i] = epr[t][i][g];
+                for (int i = 0; i < 8; ++i) eff[t][i] = __shfl(own, dk::wmma_row_of(i, lane));
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) eff[t][i] = epr[t][i][g];
+            }
+        }
         float is[NQ];
 #pragma unroll
         for (int q = 0; q < NQ; ++q) is[q] = xsr[q][g];
@@ -129,6 +137,25 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
                 for (int i = 0; i < 8; ++i) tot[t][q][i] += (eff[t][i] * is[q]) * static_cast<float>(cg[t][q][i]);
     }
     out += static_cast<size_t>(blockIdx.z) * zstride;
+    if constexpr (COALESCED_OUT) {
+        // The caller requires full 128-row blocks so every wave reaches the barrier.
+        __shared__ float tile[4][16][33];
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) tile[warp][l16][16*t + dk::wmma_row_of(i, lane)] = tot[t][q][i];
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int tok = tok0 + 16*q + i;
+                if (tok < N) out[static_cast<size_t>(tok) * out_stride + row0 + lane] = tile[warp][i][lane];
+            }
+            if (q + 1 < NQ) __syncthreads();
+        }
+        return;
+    }
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
         const int tk = tok0 + 16 * q + l16;
@@ -177,10 +204,10 @@ void dir_decode(const uint8_t* W, int rows, int K, int8_t* q, float* ep, cudaStr
     k_i8_deceff<C><<<static_cast<unsigned>((static_cast<size_t>(rows) * nsb * 4 + 255) / 256), 256, 0, s>>>(W, rows, nsb, ep);
 }
 
-template <int NQ, int NS>
+template <int NQ, int NS, bool SHARE_SCALE = false, bool COALESCED_OUT = false>
 void dir_run(const int8_t* qp, const float* ep, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
     const dim3 grid(static_cast<unsigned>((rows + 127) / 128), static_cast<unsigned>((N + NQ * 16 - 1) / (NQ * 16)), static_cast<unsigned>(nz));
-    k_i8_dir<NQ, NS><<<grid, 128, 0, s>>>(qp, ep, rows, K, N, reinterpret_cast<const int8_t*>(g.xh), reinterpret_cast<const int8_t*>(g.xl), g.xs, out, out_stride, zstride);
+    k_i8_dir<NQ, NS, SHARE_SCALE, COALESCED_OUT><<<grid, 128, 0, s>>>(qp, ep, rows, K, N, reinterpret_cast<const int8_t*>(g.xh), reinterpret_cast<const int8_t*>(g.xl), g.xs, out, out_stride, zstride);
 }
 template <int NS>
 void dir_nq(int nq, const int8_t* qp, const float* ep, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
@@ -357,7 +384,7 @@ __device__ __forceinline__ iu8frag_t dirx_afrag(const uint8_t* blk, int g, int h
     return f;
 }
 
-template <int C, bool DN, int NS, int NQ, int L = 0>
+template <int C, bool DN, int NS, int NQ, int L = 0, bool COALESCED_OUT = false>
 __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                           const int* __restrict__ perm, int e, int jt, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt, int top_k, int rows, int K,
                                           int I, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out,
@@ -474,6 +501,27 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
             }
         }
     }
+    if constexpr (COALESCED_OUT) {
+        // Caller guarantees rows % 128 == 0 so all 4 warps reach the barrier.
+        __shared__ float tile[4][16][33];
+        __shared__ int spair[4][16];
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            if (lane < 16) spair[warp][lane] = opair[q];
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) tile[warp][l16][16 * t + srow[i]] = tot[t][q][i];
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int p = spair[warp][i];
+                if (p >= 0) out[static_cast<size_t>(p) * rows + row0 + lane] = tile[warp][i][lane];
+            }
+            if (q + 1 < NQ) __syncthreads();
+        }
+        return;
+    }
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
         if (opair[q] >= 0) {
@@ -500,7 +548,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx(const uint8_t* __restrict__ sec
 }
 
 // STRATA_RDNA23: compacted per-code tile launch (zero wasted empty blocks for non-matching codes)
-template <int C, bool DN, int NS, int NQ, int L = 0>
+template <int C, bool DN, int NS, int NQ, int L = 0, bool COALESCED_OUT = false>
 __global__ void __launch_bounds__(128) k_i8_dirx_c(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                    const int* __restrict__ perm, const int* __restrict__ code_tile_e, const int* __restrict__ code_tile_j, int code_stride,
                                                    const int* __restrict__ exp_start, const int* __restrict__ exp_cnt, const int* __restrict__ code_ntiles, int top_k, int rows, int K, int I,
@@ -508,5 +556,5 @@ __global__ void __launch_bounds__(128) k_i8_dirx_c(const uint8_t* __restrict__ s
     const int tile = blockIdx.y;
     if (tile >= code_ntiles[C]) return;
     const int off = C * code_stride + tile;
-    dirx_body<C, DN, NS, NQ, L>(sec4, desc, layer_base, slab_ptrs, perm, code_tile_e[off], code_tile_j[off], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p);
+    dirx_body<C, DN, NS, NQ, L, COALESCED_OUT>(sec4, desc, layer_base, slab_ptrs, perm, code_tile_e[off], code_tile_j[off], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p);
 }

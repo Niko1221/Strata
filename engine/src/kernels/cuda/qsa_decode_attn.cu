@@ -1086,6 +1086,21 @@ bool pre75_slots_on() {
 #endif
 
 // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
+#if defined(__HIPCC__) && defined(STRATA_ATTN_PRE75_BUILT)
+bool gfx1100_prefill_pre75_on() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_LOCAL_PREFILL_PRE75");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if (!enabled) return false;
+    int dev = 0;
+    hipDeviceProp_t props{};
+    return hipGetDevice(&dev) == hipSuccess &&
+           hipGetDeviceProperties(&props, dev) == hipSuccess &&
+           std::strncmp(props.gcnArchName, "gfx1100", 7) == 0;
+}
+#endif
+
 bool lane_cell_attn() {
     static const bool on = [] { const char* v = std::getenv("STRATA_ATTN_LANECELL"); return v && v[0] == '1'; }();
     return on;
@@ -1133,7 +1148,11 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
+    const bool pre = kernel < 0 ? (pre75_attn()
+#if defined(__HIPCC__)
+        || (kv_mode == 1 && n_q >= 32 && gfx1100_prefill_pre75_on())
+#endif
+        ) : kernel == 1;
 #endif
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
     const bool lane_cell = kernel < 0 && lane_cell_attn();

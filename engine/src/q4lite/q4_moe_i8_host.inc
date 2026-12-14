@@ -10,8 +10,7 @@ bool tc8_available(int dev) {
 #endif
 
 // x [n_rows][K] floats -> the int8 slices (w.xh, w.xl reused as int8 buffers: the fp16 allocation has twice the room) and the scale of every 64-group (w.xs)
-bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaStream_t s) {
-    const size_t elems = n_rows * static_cast<size_t>(K);
+bool tc8_ensure_x(GroupWork& w, size_t elems) {
     if (elems > w.x_cap || !w.xh || !w.xl || !w.xs) {
         cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
         w.xh = w.xl = w.xm = nullptr;
@@ -22,6 +21,12 @@ bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaS
         if (!ok) { cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs); w.xh = w.xl = w.xm = nullptr; w.xs = nullptr; w.x_cap = 0; return false; }
         w.x_cap = cap;
     }
+    return true;
+}
+
+bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaStream_t s) {
+    const size_t elems = n_rows * static_cast<size_t>(K);
+    if (!tc8_ensure_x(w, elems)) return false;
     const size_t n_groups = elems / 64;
     const unsigned blocks = static_cast<unsigned>((n_groups + 7) / 8);
     if (ns >= 2) k_split_act_i8<2><<<blocks, 256, 0, s>>>(x, n_groups, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs);
@@ -41,9 +46,17 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
             const int max_tiles_d = h_cnt >= 0 ? h_cnt : std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
             if (max_tiles_d > 0) {
                 const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
-                auto kc = k_i8_dirx_c<C, DN, NS, TN / 16, 0>;
-                if constexpr (C == 1 || C == 7) {
-                    if (lut_mode() != 0) kc = k_i8_dirx_c<C, DN, NS, TN / 16, 1>;
+                static const bool moe_coal = std::getenv("STRATA_LOCAL_MOE_COALESCED_OUT") != nullptr;
+                auto kc = k_i8_dirx_c<C, DN, NS, TN / 16, 0, false>;
+                if (moe_coal && (a.rows % 128 == 0)) {
+                    kc = k_i8_dirx_c<C, DN, NS, TN / 16, 0, true>;
+                    if constexpr (C == 1 || C == 7) {
+                        if (lut_mode() != 0) kc = k_i8_dirx_c<C, DN, NS, TN / 16, 1, true>;
+                    }
+                } else {
+                    if constexpr (C == 1 || C == 7) {
+                        if (lut_mode() != 0) kc = k_i8_dirx_c<C, DN, NS, TN / 16, 1, false>;
+                    }
                 }
                 kc<<<grid_d, 128, 0, a.s>>>(
                     a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm,
@@ -176,5 +189,16 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
         if (ns >= 2) tc8_tn<false, 2>(a);
         else tc8_tn<false, 1>(a);
     }
+    return true;
+}
+
+bool tc8_act_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, const int* idx, int P, int top_k, int D, int I, const float* gu,
+                float* ye, int ns, unsigned mask, cudaStream_t s) {
+    if (!tc8_ensure_x(w, static_cast<size_t>(P) * I)) return false;
+    if (ns >= 2) k_act_split_i8<2><<<P, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs, slab_ptrs);
+    else k_act_split_i8<1><<<P, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs, slab_ptrs);
+    TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, I, ye, mask, s};
+    if (ns >= 2) tc8_tn<true, 2>(a);
+    else tc8_tn<true, 1>(a);
     return true;
 }
