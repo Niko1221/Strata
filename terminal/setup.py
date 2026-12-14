@@ -13706,7 +13706,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
                 part = p.with_name(p.name + ".part")
                 dl_left_bytes += max(0, qwen4_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0))
         eff_free = (free_bytes - dl_left_bytes) if free_bytes is not None else None
-        disk_ok, disk_msg = qwen4_family.main_disk_check(folder, model, mtp=mtp_mode != "off", vision=vision, free_bytes=eff_free)
+        disk_ok, disk_msg = qwen4_family.main_disk_check(folder, model, mtp=mtp_mode != "off", vision=vision, free_bytes=eff_free, backend=backend)
         if not disk_ok:
             warn(disk_msg)
             return None

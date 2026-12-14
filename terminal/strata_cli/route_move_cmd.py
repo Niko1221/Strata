@@ -21,7 +21,7 @@ RESULT_PREFIX = "MOVE-RESULT "
 
 
 def add_parser(models_sp) -> None:
-    p = models_sp.add_parser("move-to-main", help="move an installed Qwen4-35B-A3B Compact, Balanced or Ultra from strata-q4-lite to the main engine when the route rule says so (made once from the files on the disk; nothing is downloaded)")
+    p = models_sp.add_parser("move-to-main", help="move an installed Qwen4-35B-A3B Compact, Balanced or Ultra from its older engine to the main engine when the route rule says so (made once from the files on the disk; nothing is downloaded)")
     p.add_argument("name", nargs="?", metavar="MODEL", help="the model (qwen4-35b-a3b-compact, Compact, ...) when --config is not given")
     p.add_argument("--config", metavar="FILE", help="the model's run config")
     p.add_argument("--check", action="store_true", help="only say whether the model needs the move and whether this PC allows it now; nothing is changed")

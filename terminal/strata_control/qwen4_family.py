@@ -1610,7 +1610,7 @@ def main_disk_need_bytes(build: str, *, mtp: bool = True, vision: bool = True) -
     return int(dense + MAIN_PACK_OVERHEAD_BYTES + (MAIN_MTP_RT_BYTES if mtp else 0) + (MAIN_VISION_MMPROJ_BYTES if vision else 0))
 
 
-def main_disk_check(models_folder, build: str, *, mtp: bool = True, vision: bool = True, free_bytes: int | None = None) -> tuple[bool, str | None]:
+def main_disk_check(models_folder, build: str, *, mtp: bool = True, vision: bool = True, free_bytes: int | None = None, backend: str | None = None) -> tuple[bool, str | None]:
     """Check whether free disk space at `models_folder` is at least `main_disk_need_bytes(...) + 5 GB`.
     Returns `(True, None)` when sufficient, or `(False, plain_sentence)` when short so the caller stays cleanly on `strata-q4-lite`."""
     import shutil
@@ -1628,7 +1628,7 @@ def main_disk_check(models_folder, build: str, *, mtp: bool = True, vision: bool
         msg = (
             f"Not enough free disk space to prepare {build} for the main strata engine "
             f"(need {required / 1e9:.1f} GB including 5 GB headroom, {free_bytes / 1e9:.1f} GB free); "
-            f"staying on {STRATA_PROGRAM}."
+            + (f"staying on {STRATA_PROGRAM}." if has_q4lite(backend) else "free some disk space and run it again.")          # one engine: only AMD has another engine to stay on, and nobody else reads its name
         )
         return False, msg
     return True, None

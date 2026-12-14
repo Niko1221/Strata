@@ -111,7 +111,7 @@ class TestQwen4OnMainSwitchAndRouting(unittest.TestCase):
             need = F.main_disk_need_bytes("Compact", mtp=True, vision=True)
             ok_low, msg_low = F.main_disk_check(root, "Compact", mtp=True, vision=True, free_bytes=need + 4_999_999_999)
             self.assertFalse(ok_low)
-            self.assertIn("strata-q4-lite", msg_low)
+            self.assertIsNone(__import__("re").search(r"q4.?lite", msg_low or "", __import__("re").I))   # NVIDIA: no engine to stay on (the default backend is cuda); AMD keeps its text (test_qwen4_display_names)
             self.assertIn("5 GB headroom", msg_low)
             ok_hi, msg_hi = F.main_disk_check(root, "Compact", mtp=True, vision=True, free_bytes=need + 5_000_000_000)
             self.assertTrue(ok_hi)
@@ -182,7 +182,7 @@ class TestSetupMainPrepare(unittest.TestCase):
                 res = setup.qwen4_main_prepare(mp, strata, ple, self._tok_files(root), mtp, vis, free_bytes=1_000_000_000)
             self.assertFalse(res["ok"])
             self.assertEqual(res["reason"], "disk")
-            self.assertIn("strata-q4-lite", res["message"])
+            self.assertIn("free some disk space", res["message"])          # (no backend named: NVIDIA, which has no other engine to stay on)
             m_run.assert_not_called()
             m_warn.assert_called_once()
 
