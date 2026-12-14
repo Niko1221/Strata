@@ -106,7 +106,7 @@ test('ui-resume snapshots active route, chat, previewOpen, and unsent drafts acr
   }
 });
 
-test('SidebarUpdateCard is a minimal single-button control that triggers seamless update-strata', () => {
+test('SidebarUpdateCard asks for confirmation before starting the seamless update', () => {
   const card = src('../src/components/SidebarUpdateCard.tsx');
   const sidebar = src('../src/app/Sidebar.tsx');
   const css = src('../src/styles/liquid.css');
@@ -115,7 +115,12 @@ test('SidebarUpdateCard is a minimal single-button control that triggers seamles
 
   assert.match(card, /nav-update-btn/);
   const startUpdate = src('../src/lib/start-update.ts');
-  assert.ok(card.includes('startSeamlessUpdate()'), 'the sidebar button starts the shared one-click update');
+  assert.match(card, /onClick=\{isResumeOnly \? \(\) => void handleResume\(\) : \(\) => setConfirmOpen\(true\)\}/);
+  const dialog = card.slice(card.indexOf('<Dialog'));
+  assert.match(dialog, /onClose=\{closeConfirm\}/);
+  assert.match(dialog, /onClick=\{\(\) => void startUpdate\(\)\}/);
+  assert.match(dialog, /stops the loaded model/);
+  assert.ok(card.includes('startSeamlessUpdate()'), 'the confirm action starts the shared update');
   assert.ok(startUpdate.includes("nativeAction<NativeJob>('operations', { kind: 'update-strata', args: { seamless: true } })"));
   assert.doesNotMatch(card, /Get update/, 'no secondary subtitle clutter');
   assert.doesNotMatch(card, /Pause for update/, 'automatic pause replaces manual button');

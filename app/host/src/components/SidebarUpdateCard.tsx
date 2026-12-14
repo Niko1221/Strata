@@ -7,20 +7,23 @@ import { resumeAfterUpdate } from '../lib/agent-pause';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck, useStrataUpdateWaiting } from '../lib/update-check';
 import { pushToast } from '../lib/store';
 import { plainFailureText } from '../lib/plain-errors';
-import { Icon } from './ui';
+import { Btn, Dialog, Icon } from './ui';
 
 /**
- * Minimal one-click update button in the left sidebar footer.
+ * Minimal update button in the left sidebar footer with explicit confirmation.
  *
- * Shows a clean icon + text button when an update is waiting (`Update available`). Clicking starts
- * downloading in the background while the loaded model and open chat continue normally; once ready,
- * the host snapshots the loaded model configuration, pauses agents, unloads the model, installs the
- * update, restarts Strata, and restores the exact model configuration and open chat/window.
+ * Shows a clean icon + text button when an update is waiting (`Update available`). Confirming
+ * starts downloading in the background while the loaded model and open chat continue normally; once
+ * ready, the host snapshots the loaded model configuration, pauses agents, unloads the model,
+ * installs the update, restarts Strata, and restores the exact model configuration and open
+ * chat/window.
  */
 export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const [paused, setPaused] = useState(false);
   const [pausing, setPausing] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const startingRef = useRef(false);
   const watchedJobId = useRef<string | null>(null);
   const updateWaiting = useStrataUpdateWaiting();
   const installedVersions = useInstalledVersions();
@@ -38,6 +41,11 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   }, []);
 
   const runningJob = native?.jobs?.find(j => j.kind === 'update-strata' && j.state === 'running') ?? null;
+
+  const runningJobId = runningJob?.id;
+  useEffect(() => {
+    if (runningJobId || !updateWaiting) setConfirmOpen(false);
+  }, [runningJobId, updateWaiting]);
 
   // An update started from Settings is followed here too: its end (reload, toast with the reason) is handled by the effect below.
   useEffect(() => {
@@ -72,7 +80,9 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const applying = runningJob?.step === 'applying' || /pausing|applying|reloading|restart/i.test(runningJob?.summary ?? '');
 
   const startUpdate = async () => {
-    if (busy) return;
+    if (busy || startingRef.current) return;
+    startingRef.current = true;
+    setConfirmOpen(false);
     setStarting(true);
     try {
       const job = await startSeamlessUpdate();
@@ -80,9 +90,12 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     } catch (err) {
       pushToast('error', plainFailureText(err instanceof Error ? err.message : String(err)).message);
     } finally {
+      startingRef.current = false;
       setStarting(false);
     }
   };
+
+  const closeConfirm = () => setConfirmOpen(false);
 
   const handleResume = async () => {
     setPausing(true);
@@ -107,31 +120,48 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const progressStyle = busy && pct !== null ? ({ '--update-scale': (pct / 100).toFixed(3) } as CSSProperties) : undefined;
 
   return (
-    <button
-      type="button"
-      className={collapsed ? 'navitem nav-update-btn nav-update-btn--rail' : 'navitem nav-update-btn'}
-      data-loading={busy || undefined}
-      data-paused={isResumeOnly || undefined}
-      style={progressStyle}
-      disabled={busy || pausing}
-      aria-busy={busy || pausing || undefined}
-      title={title}
-      aria-label={collapsed ? title : undefined}
-      onClick={isResumeOnly ? () => void handleResume() : () => void startUpdate()}
-    >
-      <span className="nav-update-btn__icon" aria-hidden="true">
-        <Icon name={busy || isResumeOnly ? 'refresh' : 'download'} size={collapsed ? 17 : 14} className={busy ? 'nav-update-btn__spin' : 'nav-update-btn__glyph'}/>
-        {collapsed && !busy ? <span className="nav-update-btn__dot"/> : null}
-      </span>
-      {collapsed ? null : <span className="nav-update-btn__label">{label}</span>}
-      {!collapsed && busy && pct !== null && !applying ? (
-        <span className="nav-update-btn__pct">{pct}%</span>
-      ) : !collapsed && !busy ? (
-        <span className="nav-update-btn__meta" aria-hidden="true">
-          {versionBadge ? <span className="nav-update-btn__ver">{versionBadge}</span> : null}
-          <Icon name="chevron" size={12} className="nav-update-btn__arrow"/>
+    <>
+      <button
+        type="button"
+        className={collapsed ? 'navitem nav-update-btn nav-update-btn--rail' : 'navitem nav-update-btn'}
+        data-loading={busy || undefined}
+        data-paused={isResumeOnly || undefined}
+        style={progressStyle}
+        disabled={busy || pausing}
+        aria-busy={busy || pausing || undefined}
+        title={title}
+        aria-label={collapsed ? title : undefined}
+        aria-haspopup={isResumeOnly ? undefined : 'dialog'}
+        onClick={isResumeOnly ? () => void handleResume() : () => setConfirmOpen(true)}
+      >
+        <span className="nav-update-btn__icon" aria-hidden="true">
+          <Icon name={busy || isResumeOnly ? 'refresh' : 'download'} size={collapsed ? 17 : 14} className={busy ? 'nav-update-btn__spin' : 'nav-update-btn__glyph'}/>
+          {collapsed && !busy ? <span className="nav-update-btn__dot"/> : null}
         </span>
-      ) : null}
-    </button>
+        {collapsed ? null : <span className="nav-update-btn__label">{label}</span>}
+        {!collapsed && busy && pct !== null && !applying ? (
+          <span className="nav-update-btn__pct">{pct}%</span>
+        ) : !collapsed && !busy ? (
+          <span className="nav-update-btn__meta" aria-hidden="true">
+            {versionBadge ? <span className="nav-update-btn__ver">{versionBadge}</span> : null}
+            <Icon name="chevron" size={12} className="nav-update-btn__arrow"/>
+          </span>
+        ) : null}
+      </button>
+      <Dialog
+        open={confirmOpen && updateWaiting && !busy}
+        compact
+        title={tr('Update Strata?')}
+        onClose={closeConfirm}
+        actions={(
+          <>
+            <Btn onClick={closeConfirm}>{tr('Cancel')}</Btn>
+            <Btn variant="primary" disabled={busy} onClick={() => void startUpdate()}>{tr('Update')}</Btn>
+          </>
+        )}
+      >
+        <p>{tr('Strata downloads the update, stops the loaded model if there is one, installs the update and restarts. Your models, chats and settings are kept, and the model is loaded again afterwards.')}</p>
+      </Dialog>
+    </>
   );
 }
