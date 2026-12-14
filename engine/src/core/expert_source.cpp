@@ -5430,9 +5430,10 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 // ================================ THE ADAPTER ================================
 
 bool ExpertDispatch::fetch_can(int64_t layer) const {
+    // (not for a Q4S layout: its cache slots are sized per expert, while the admission copies the layer's largest blob into the victim slot)
     return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
            plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
-           src != nullptr && src->pcie_layer(layer);
+           src != nullptr && src->pcie_layer(layer) && !strata::kernels::cpu::expert_layout().sk;
 }
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
@@ -5725,7 +5726,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pinned(d.layers, e))
+                    d.src->pcie_pinned(d.layers, e))
                     mq[nm++] = q;
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
@@ -5756,7 +5757,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
                     if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
-                        const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
@@ -7777,8 +7778,88 @@ void Q4sExpertSource::close() {
         stage_buf_.clear();
         stage_next_ = 0;
     }
+    if (tier_host_ != nullptr) cudaFreeHost(tier_host_);
+    tier_host_ = nullptr;
+    tier_dev_ = nullptr;
+    tier_bytes_ = 0;
+    tier_blobs_ = 0;
+    tier_off_.clear();
+    tier_layer_.clear();
     reads_.store(0, std::memory_order_relaxed);
     strata_path_.clear();
+}
+
+bool Q4sExpertSource::pcie_pinned(int64_t layer, int64_t expert) const {
+    if (tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] >= 0;
+}
+
+const uint8_t* Q4sExpertSource::device_alias(int64_t layer, int64_t expert) const {
+    if (!pcie_pinned(layer, expert) || tier_dev_ == nullptr) return nullptr;
+    return tier_dev_ + (size_t) tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+}
+
+bool Q4sExpertSource::pcie_layer(int64_t layer) const {
+    return tier_host_ != nullptr && layer >= 0 && (size_t) layer < tier_layer_.size() && tier_layer_[(size_t) layer] != 0;
+}
+
+uint64_t Q4sExpertSource::pin_tier(const std::vector<std::pair<int32_t, int32_t>>& pairs, uint64_t budget, std::string& err) {
+    if (base_ == nullptr || tier_host_ != nullptr) {
+        err = base_ == nullptr ? "the .strata file is not mapped" : "the tier is already built";
+        return 0;
+    }
+    // each blob starts on a 256-byte boundary (as a cache slot does); the readers of the PCIe share copy the layer's LARGEST blob
+    // from a blob's start (verify fetch_blobs / the DMA staging), so the buffer ends with max_blob_ bytes of slack
+    constexpr uint64_t kAlign = 256;
+    const size_t n_all = (size_t) n_layers_ * (size_t) n_expert_;
+    std::vector<int64_t> off(n_all, -1);
+    std::vector<size_t> order;
+    uint64_t used = 0;
+    for (const auto& pr : pairs) {
+        if (pr.first < 0 || pr.first >= n_layers_ || pr.second < 0 || pr.second >= n_expert_) continue;
+        const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+        if (off[idx] >= 0) continue;
+        const uint64_t b = ((uint64_t) kQ4sHeaderBytes + body_bytes_[idx] + kAlign - 1) / kAlign * kAlign;
+        if (used + b + max_blob_ > budget) break;
+        off[idx] = (int64_t) used;
+        order.push_back(idx);
+        used += b;
+    }
+    if (order.empty()) {
+        err = "no blob fits the budget";
+        return 0;
+    }
+    const uint64_t total = used + (max_blob_ + kAlign - 1) / kAlign * kAlign;
+    void* host = nullptr;
+    const cudaError_t ae = cudaHostAlloc(&host, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (ae != cudaSuccess || host == nullptr) {
+        (void) cudaGetLastError();
+        err = std::string("cudaHostAlloc of ") + std::to_string(total >> 20) + " MiB failed: " + cudaGetErrorString(ae);
+        return 0;
+    }
+    void* dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess || dev == nullptr) {
+        (void) cudaGetLastError();
+        cudaFreeHost(host);
+        err = "cudaHostGetDevicePointer failed";
+        return 0;
+    }
+    uint8_t* h = static_cast<uint8_t*>(host);
+    std::memset(h + used, 0, (size_t) (total - used));
+    std::vector<uint8_t> layer_has((size_t) n_layers_, 0);
+    for (const size_t idx : order) {
+        uint8_t* p = h + off[idx];
+        std::memcpy(p, &headers_[idx], kQ4sHeaderBytes);
+        std::memcpy(p + kQ4sHeaderBytes, sec4_base_ + body_off_[idx], body_bytes_[idx]);
+        layer_has[idx / (size_t) n_expert_] = 1;
+    }
+    tier_host_ = h;
+    tier_dev_ = static_cast<uint8_t*>(dev);
+    tier_bytes_ = total;
+    tier_blobs_ = (int64_t) order.size();
+    tier_off_ = std::move(off);
+    tier_layer_ = std::move(layer_has);
+    return total;
 }
 
 const Q4sBlobHeader* Q4sExpertSource::q4s_header(int64_t layer, int64_t expert) const {
@@ -7816,6 +7897,10 @@ bool Q4sExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 const uint8_t* Q4sExpertSource::blob(int64_t layer, int64_t expert) {
     if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
     const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) {   // the page-locked tier: stable, and what the PCIe share's DMA reads
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        return tier_host_ + (size_t) tier_off_[idx];
+    }
     std::lock_guard<std::mutex> lk(stage_mu_);
     if (stage_buf_.empty()) stage_buf_.resize(kStageSlots);
     std::vector<uint8_t>& buf = stage_buf_[stage_next_];

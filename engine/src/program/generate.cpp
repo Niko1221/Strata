@@ -11210,6 +11210,46 @@ int main(int argc, char** argv) {
                              "slot 0 verified\n",
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
                      fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+#if defined(STRATA_HAVE_Q4S) && !defined(STRATA_USE_HIP)
+        // ONE-ENG (NVIDIA only; the AMD main route is unchanged): the .strata experts that did not get a slot go to a page-locked host tier (as strata-q4-lite keeps its spilled
+        // experts), hottest first, so the decode window's PCIe share reads them over the link instead of every miss waiting for the
+        // CPU pool.  Only within the RAM this PC can spare: the larger of the conversation cache's floor and a fifth of the RAM
+        // stays free; short of that (or STRATA_Q4S_PCIE_TIER=0) the misses stay on the CPU pool as before.
+        if (srcp == &q4s_src && !per_layer && !multi_gpu && stages.empty() && o.serve) {
+            const char* tv = std::getenv("STRATA_Q4S_PCIE_TIER");
+            const bool tier_on = !(tv != nullptr && tv[0] == '0' && tv[1] == '\0');
+            if (tier_on && (size_t) want < profile.size()) {
+                const auto mem = strata::core::sample_host_memory();
+                const uint64_t keep = mem ? std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20,
+                                                               mem->limit / 5) : 0;
+                uint64_t budget = (mem && mem->available > keep) ? mem->available - keep : 0;
+                if (const char* cap = std::getenv("STRATA_Q4S_PCIE_TIER_MIB"); cap != nullptr && cap[0] != '\0')
+                    budget = std::min<uint64_t>(budget, (uint64_t) std::max(0LL, std::atoll(cap)) << 20);
+                std::vector<std::pair<int32_t, int32_t>> rest(profile.begin() + (ptrdiff_t) want, profile.end());
+                const auto t0 = std::chrono::steady_clock::now();
+                std::string terr;
+                const uint64_t got = budget > 0 ? q4s_src.pin_tier(rest, budget, terr) : 0;
+                if (got > 0) {
+                    std::fprintf(stderr, "strata generate: Q4S page-locked tier: %lld of the %zu experts without a slot (%.2f GiB of RAM, %.1f s); "
+                                         "the decode window reads them over PCIe (STRATA_Q4S_PCIE_TIER=0 turns it off)\n",
+                                 (long long) q4s_src.tier_blobs(), rest.size(), (double) got / 1073741824.0,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                    // every miss the tier holds goes over the link (as strata-q4-lite reads its spilled experts); a miss it does not hold
+                    // stays a CPU miss.  Measured (RTX 5090 with 12 GB left, 5 pool workers, v2 / v3 Compact): short decode +25 % / +30 %
+                    // against the CPU pool, the default share (0.55) only +3 %.  A --pcie-frac you give wins.
+                    if (!pcie_given) {
+                        o.pcie_frac = 1.0;
+                        o.pcie_frac_auto = false;
+                        std::fprintf(stderr, "strata generate: Q4S page-locked tier: pcie_frac 1.00 (every missed expert the tier holds is read over PCIe; "
+                                             "--pcie-frac N sets a share)\n");
+                    }
+                } else
+                    std::fprintf(stderr, "strata generate: Q4S page-locked tier: off (%s; %.1f GiB of RAM available, %.1f GiB kept free): the "
+                                         "CPU pool computes every miss\n", budget == 0 ? "no RAM to spare" : terr.c_str(),
+                                 mem ? (double) mem->available / 1073741824.0 : 0.0, (double) keep / 1073741824.0);
+            }
+        }
+#endif
         if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) {
             // tests: the filled slots' checksum (each slot's blob read back and hashed, then the hashes in slot order)
             std::vector<std::pair<int32_t, int64_t>> sl;   // (slot, blob bytes)
