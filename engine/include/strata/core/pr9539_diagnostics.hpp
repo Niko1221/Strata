@@ -14,6 +14,10 @@ struct Counters {
     std::atomic<uint64_t> adaptive_fetch_admissions{0};
     std::atomic<uint64_t> dma_blobs_submitted{0};
     std::atomic<uint64_t> adaptive_dst2_blobs_submitted{0};
+    std::atomic<uint64_t> adaptive_file_pin_layers{0};
+    std::atomic<uint64_t> adaptive_file_pin_bytes{0};
+    std::atomic<uint64_t> adaptive_file_pin_dma_blobs{0};
+    std::atomic<uint64_t> adaptive_file_unpins{0};
 };
 
 inline Counters counters;
@@ -26,7 +30,11 @@ inline void report_at_exit() {
         (unsigned long long)counters.zero_copy_combine_tokens.load(std::memory_order_relaxed),
         (unsigned long long)counters.adaptive_fetch_admissions.load(std::memory_order_relaxed),
         (unsigned long long)counters.dma_blobs_submitted.load(std::memory_order_relaxed),
-        (unsigned long long)counters.adaptive_dst2_blobs_submitted.load(std::memory_order_relaxed));
+        (unsigned long long)counters.adaptive_dst2_blobs_submitted.load(std::memory_order_relaxed),
+        (unsigned long long)counters.adaptive_file_pin_layers.load(std::memory_order_relaxed),
+        (unsigned long long)counters.adaptive_file_pin_bytes.load(std::memory_order_relaxed),
+        (unsigned long long)counters.adaptive_file_pin_dma_blobs.load(std::memory_order_relaxed),
+        (unsigned long long)counters.adaptive_file_unpins.load(std::memory_order_relaxed));
     std::fflush(stderr);
 }
 
@@ -57,6 +65,20 @@ inline void note_dma_submission(uint64_t blobs, uint64_t dst2_blobs) {
     if (!enabled()) return;
     counters.dma_blobs_submitted.fetch_add(blobs, std::memory_order_relaxed);
     counters.adaptive_dst2_blobs_submitted.fetch_add(dst2_blobs, std::memory_order_relaxed);
+}
+
+inline void note_adaptive_file_pin(uint64_t bytes) {
+    if (!enabled()) return;
+    counters.adaptive_file_pin_layers.fetch_add(1, std::memory_order_relaxed);
+    counters.adaptive_file_pin_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+inline void note_adaptive_file_pin_dma_blob() {
+    if (enabled()) counters.adaptive_file_pin_dma_blobs.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void note_adaptive_file_unpin() {
+    if (enabled()) counters.adaptive_file_unpins.fetch_add(1, std::memory_order_relaxed);
 }
 
 
