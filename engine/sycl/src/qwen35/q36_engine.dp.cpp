@@ -584,12 +584,17 @@ void k_attn_part_gqa(const float* q, const int8_t* kq, const sycl::half* ksc, co
             float s = 0.f;
             for (int j = 0; j < 8; ++j) s += qv[j] * ks[k * HD + lane + 32 * j];
             s = sycl::reduce_over_group(item_ct1.get_sub_group(), s, sycl::plus<>()) * scale;
-            const float nm = sycl::fmax(m, s);
-            const float alpha = sycl::native::exp(m - nm);
-            const float w = sycl::native::exp(s - nm);
-            l = l * alpha + w;
-            for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + w * vs[k * HD + lane + 32 * j];
-            m = nm;
+            // One exp per cell: only a new maximum rescales the running softmax (the common path is a plain FMA).
+            if (s <= m) {
+                const float w = sycl::native::exp(s - m);
+                l += w;
+                for (int j = 0; j < 8; ++j) acc[j] += w * vs[k * HD + lane + 32 * j];
+            } else {
+                const float alpha = sycl::native::exp(m - s);
+                l = l * alpha + 1.f;
+                for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + vs[k * HD + lane + 32 * j];
+                m = s;
+            }
         }
         item_ct1.barrier();
     }
