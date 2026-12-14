@@ -3,6 +3,7 @@ import './sandbox-start.mjs';    // first: a start with a relocated profile (a s
 import { localBackendChoice, isLocalBackend } from './local-backends.mjs';
 import { localShapeInstall, shapeEngineFamily } from './local-shape.mjs';
 import { loadRefusal } from './load-refusal.mjs';
+import { applySafeConstellationVector, runSafeConstellations, safeConstellationsStatus } from './safe-constellations.mjs';
 import { loopAdapterStatus, downloadLoopAdapter } from './loop-adapter.mjs';
 import { engineProgressMark } from './agent/engine-progress.mjs';
 import { helperLimitMin } from './agent/children.mjs';
@@ -1649,6 +1650,9 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/ram-reserve'&&method==='GET')return json(res,200,native.ramReserve());
   if(path==='/api/native/loop-adapter'&&method==='GET')return json(res,200,loopAdapterStatus(dataDir));
   if(path==='/api/native/loop-adapter/download'&&method==='POST')return json(res,200,await downloadLoopAdapter(dataDir));
+  if(path==='/api/native/safe-constellations'&&method==='GET')return json(res,200,safeConstellationsStatus(dataDir,native.state()));
+  if(path==='/api/native/safe-constellations/run'&&method==='POST')return json(res,200,runSafeConstellations(dataDir,await readBody(req)));
+  if(path==='/api/native/safe-constellations/apply'&&method==='POST'){const applied=applySafeConstellationVector(native.state(),await readBody(req));await native.refresh(true);return json(res,200,{...applied,status:safeConstellationsStatus(dataDir,native.state())});}
   if(path==='/api/native/ram-reserve'&&method==='POST')return json(res,200,native.saveRamReserve((await readBody(req))?.gib));
   if(path==='/api/native/download-source'&&method==='GET')return json(res,200,native.downloadSource());
   if(path==='/api/native/download-source'&&method==='POST')return json(res,200,native.saveDownloadSource((await readBody(req))?.source));
