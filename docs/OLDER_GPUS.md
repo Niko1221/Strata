@@ -285,6 +285,8 @@ The cards boot at PCIe Gen1; P106-090 and P106L are x4 by design. On the measure
 `RmForceEnableGen2=1;RMPcieLinkSpeed=0x1` retrained the link to Gen1 x2 and made H2D 0.40 GB/s; the engine then measured
 0.4 GB/s host->device and set `pcie_frac 0.01`. This is a link/platform note, not an engine requirement.
 
+For reference, on the same card (P106L 6 GB, 31 GiB RAM) stock llama.cpp b13171 with Qwen4-35B-A3B UD-IQ4_XS (4.25 bpw) and `-ngl 99 -ncmoe 38 -t 6 -fa on -c 8192 --spec-type draft-mtp --spec-draft-n-max 1` measured 20.97-21.02 tok/s decode on a 1,066-token prompt (20.03 tok/s short) and 29.6 tok/s cold prefill, using 4.9 GiB VRAM and 17.9 GiB RSS. That is a larger quant than Compact (~2.13-bit experts) and a different engine, so it is not a like-for-like comparison; details are in [#9793](https://github.com/Niko1221/Strata/issues/9793).
+
 ## Quadro RTX 8000 and other Turing cards
 
 Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Two existing, opt-in switches are worth comparing
