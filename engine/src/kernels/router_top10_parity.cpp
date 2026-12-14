@@ -59,6 +59,74 @@ void reference(const float* logits, int n_expert, int k, int* ids, float* w) {
     for (int i = 0; i < k; ++i) w[i] = (float) ((double) w[i] / s);
 }
 
+// The host reference for the opt-in calibration (issue #9554, "Watch Your Norms" Eq. 4): the same sort and
+// gather, then the renormalised weights times alpha = mass(top-k) / mass(top-k_train), both masses the sums of
+// the selected softmax probabilities the kernel accumulates in double.
+void reference_calib(const float* logits, int n_expert, int k, int k_train, int* ids, float* w) {
+    double mx = logits[0];
+    for (int e = 1; e < n_expert; ++e) mx = std::max(mx, (double) logits[e]);
+    double sum = 0;
+    std::vector<double> p((size_t) n_expert);
+    for (int e = 0; e < n_expert; ++e) {
+        p[(size_t) e] = std::exp((double) logits[e] - mx);
+        sum += p[(size_t) e];
+    }
+    for (int e = 0; e < n_expert; ++e) p[(size_t) e] /= sum;
+    std::vector<int> idx((size_t) n_expert);
+    std::iota(idx.begin(), idx.end(), 0);
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](int a, int b) { return p[(size_t) a] > p[(size_t) b]; });
+    double m_r = 0, m_k = 0;
+    for (int i = 0; i < k; ++i) {
+        ids[i] = idx[(size_t) i];
+        w[i] = (float) p[(size_t) idx[(size_t) i]];
+        m_r += p[(size_t) idx[(size_t) i]];
+    }
+    for (int i = 0; i < k_train && i < n_expert; ++i) m_k += p[(size_t) idx[(size_t) i]];
+    const double sc = std::max(m_r, RENORM_CLAMP);
+    const double alpha = m_k > 0 ? m_r / m_k : 1.0;
+    for (int i = 0; i < k; ++i) w[i] = (float) ((double) ((double) w[i] / sc) * alpha);
+}
+
+int run_case_calib(const char* name, const std::vector<float>& logits, int n_tokens, int n_expert, int k,
+                   int k_train, double tol) {
+    std::vector<int> h_ids((size_t) n_tokens * k);
+    std::vector<float> h_w((size_t) n_tokens * k);
+    std::vector<int> r_ids((size_t) n_tokens * k);
+    std::vector<float> r_w((size_t) n_tokens * k);
+    for (int t = 0; t < n_tokens; ++t) {
+        reference_calib(&logits[(size_t) t * n_expert], n_expert, k, k_train, &r_ids[(size_t) t * k],
+                        &r_w[(size_t) t * k]);
+    }
+    float* d_l = nullptr;
+    int* d_ids = nullptr;
+    float* d_w = nullptr;
+    check(cudaMalloc(&d_l, logits.size() * sizeof(float)), "malloc logits");
+    check(cudaMalloc(&d_ids, h_ids.size() * sizeof(int)), "malloc ids");
+    check(cudaMalloc(&d_w, h_w.size() * sizeof(float)), "malloc w");
+    check(cudaMemcpy(d_l, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    strata::kernels::moe_route_calib_set(k_train, 1);
+    strata::kernels::router_top10(d_l, n_tokens, n_expert, k, d_ids, d_w, nullptr);
+    strata::kernels::moe_route_calib_set(0, 0);
+    check(cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * sizeof(int), cudaMemcpyDeviceToHost), "back ids");
+    check(cudaMemcpy(h_w.data(), d_w, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost), "back w");
+    long long id_bad = 0, w_bad = 0;
+    double worst = 0;
+    for (size_t i = 0; i < h_ids.size(); ++i) {
+        if (h_ids[i] != r_ids[i]) ++id_bad;
+        const double rel = std::fabs((double) h_w[i] - (double) r_w[i]) /
+                           (std::fabs((double) r_w[i]) > 1e-30 ? std::fabs((double) r_w[i]) : 1e-30);
+        worst = std::max(worst, rel);
+        if (!(rel <= tol)) ++w_bad;
+    }
+    std::printf("  %-26s ids %s (%lld bad)   weights worst rel %.3e (%lld over tol)\n", name,
+                id_bad ? "*** WRONG ***" : "exact", id_bad, worst, w_bad);
+    cudaFree(d_l);
+    cudaFree(d_ids);
+    cudaFree(d_w);
+    return (int) (id_bad + w_bad);
+}
+
 int run_case(const char* name, const std::vector<float>& logits, int n_tokens, int n_expert, int k,
              double tol) {
     std::vector<int> h_ids((size_t) n_tokens * k);
@@ -159,8 +227,43 @@ int main(int argc, char** argv) {
         ++bad;
     }
 
-    std::printf("\nrouter_top10: %d failures over 4 distributions x %d tokens x %d experts, top-%d\n", bad, NT, NE,
-                K);
+    // ---- the opt-in calibration (#9554, "Watch Your Norms" Eq. 4): a width above and below the trained one,
+    // rescaled by the mass ratio; k == k_train must leave the stock renormalisation untouched (alpha == 1).
+    const int KT = 8;
+    bad += run_case_calib("k=16 + token_alpha", a, 8, NE, 16, KT, 1e-5);
+    bad += run_case_calib("k=4 + token_alpha", a, 8, NE, 4, KT, 1e-5);
+    bad += run_case_calib("k=8 + token_alpha", a, 8, NE, KT, KT, 1e-5);
+    // the state must be back to stock after the calibration cases: the stock cases above passed with it off
+    std::vector<int> z_ids(8 * K);
+    std::vector<float> z_w(8 * K);
+    float* d_l = nullptr;
+    int* d_ids = nullptr;
+    float* d_w = nullptr;
+    check(cudaMalloc(&d_l, a.size() * sizeof(float)), "malloc logits");
+    check(cudaMalloc(&d_ids, z_ids.size() * sizeof(int)), "malloc ids");
+    check(cudaMalloc(&d_w, z_w.size() * sizeof(float)), "malloc w");
+    check(cudaMemcpy(d_l, a.data(), a.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    strata::kernels::router_top10(d_l, 8, NE, K, d_ids, d_w, nullptr);
+    check(cudaMemcpy(z_ids.data(), d_ids, z_ids.size() * sizeof(int), cudaMemcpyDeviceToHost), "back ids");
+    check(cudaMemcpy(z_w.data(), d_w, z_w.size() * sizeof(float), cudaMemcpyDeviceToHost), "back w");
+    for (int t = 0; t < 8; ++t) {
+        std::vector<int> r_ids(K);
+        std::vector<float> r_w(K);
+        reference(&a[(size_t) t * NE], NE, K, r_ids.data(), r_w.data());
+        for (int i = 0; i < K; ++i) {
+            if (z_ids[(size_t) t * K + i] != r_ids[(size_t) i]) ++bad;
+            const double rel = std::fabs((double) z_w[(size_t) t * K + i] - (double) r_w[i]) /
+                               (std::fabs((double) r_w[i]) > 1e-30 ? std::fabs((double) r_w[i]) : 1e-30);
+            if (!(rel <= 1e-5)) ++bad;
+        }
+    }
+    std::printf("  %-26s stock path after calibration cases: %s\n", "state reset", bad ? "*** WRONG ***" : "exact");
+    cudaFree(d_l);
+    cudaFree(d_ids);
+    cudaFree(d_w);
+
+    std::printf("\nrouter_top10: %d failures over 4 distributions x %d tokens x %d experts, top-%d (+3 calibration)\n",
+                bad, NT, NE, K);
     if (bad) return 1;
     if (selftest) std::printf("router_top10_parity OK\n");
     return 0;

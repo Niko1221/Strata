@@ -63,12 +63,17 @@
 namespace strata::kernels {
 namespace {
 
+// opt-in test-time calibration (issue #9554), set once at startup through moe_route_calib_set(); 0/0 = stock.
+int g_calib_k_train = 0;
+int g_calib = 0;
+
 constexpr int RT_MAX_THREADS = 512;
 
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 __global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                    int* __restrict__ ids, float* __restrict__ weights) {
+                                    int* __restrict__ ids, float* __restrict__ weights, int k_train,
+                                    int calib) {
     // **`s_taken` IS FIRST SO THE OTHER TWO KEEP THEIR ALIGNMENT WITHOUT AN OFFSET PARAMETER**, and `s_p`'s
     // existing `s_ex + n_expert` stays correct because it is relative to `s_ex`.  One byte per expert.
     extern __shared__ unsigned char s_raw[];
@@ -78,6 +83,8 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     __shared__ float s_red[RT_MAX_THREADS / 32];
     __shared__ int s_rid[RT_MAX_THREADS / 32];
     __shared__ double s_sum;
+    // calib only: running mass of the selected probabilities, and the two snapshots the alpha is the ratio of
+    __shared__ double s_mass[4];
 
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
@@ -141,9 +148,12 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     // LOWEST index on a tie, which is exactly the rule the rank loop spelled out as
     // `else if (f < e && pf == pe) ++rank`.  A stable descending top-k, ties by index.
     for (int e = tid; e < n_expert; e += nt) s_taken[e] = 0;
+    if (tid == 0 && calib) { s_mass[0] = 0.0; s_mass[1] = 0.0; s_mass[2] = 0.0; }
     __syncthreads();
 
-    for (int i = 0; i < k; ++i) {
+    // calib may run past k passes (r < k_train) to see the trained width's mass; only ranks < k are written.
+    const int passes = calib ? (k > k_train ? k : k_train) : k;
+    for (int i = 0; i < passes; ++i) {
         float bv = -INFINITY;
         int bi = n_expert;               // a sentinel that loses to every real index
         for (int e = tid; e < n_expert; e += nt) {
@@ -168,12 +178,19 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
                 if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
             }
             if (tid == 0 && ix < n_expert) {
-                ids[(size_t) t * k + i] = ix;
-                weights[(size_t) t * k + i] = v;
+                if (i < k) {
+                    ids[(size_t) t * k + i] = ix;
+                    weights[(size_t) t * k + i] = v;
+                }
                 s_taken[ix] = 1;
+                if (calib) s_mass[0] += v;
             }
         }
         __syncthreads();
+        if (calib && tid == 0) {
+            if (i + 1 == k) s_mass[1] = s_mass[0];         // mass of the r selected experts
+            if (i + 1 == k_train) s_mass[2] = s_mass[0];   // mass of the trained width's top-k_train
+        }
     }
     __syncthreads();
 
@@ -182,8 +199,12 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
         double s = 0.0;
         for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
         const double sc = fmax(s, 6.103515625e-05);       // 2**-14
+        // "Watch Your Norms" Eq. 4 (token_alpha, arXiv:2612.13386): the renormalised weights keep the trained
+        // width's probability-mass ratio, so the residual norm the MoE block adds matches training time.
+        // calib 0 leaves alpha at 1.0 and the expression below bit-identical to before.
+        const double alpha = calib && s_mass[2] > 0.0 ? s_mass[1] / s_mass[2] : 1.0;
         for (int i = 0; i < k; ++i)
-            weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
+            weights[(size_t) t * k + i] = (float) ((double) ((double) weights[(size_t) t * k + i] / sc) * alpha);
     }
 }
 
@@ -403,11 +424,18 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
         return;
     }
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights);
+        logits, n_tokens, n_expert, k, ids, weights, g_calib ? g_calib_k_train : 0, g_calib);
 }
 #endif
 
 }  // namespace
+
+void moe_route_calib_set(int k_train, int calib) {
+    g_calib_k_train = k_train;
+    g_calib = calib;
+}
+
+bool moe_route_calib_active() { return g_calib_k_train != 0; }
 
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                           void* stream, int variant) {
@@ -431,7 +459,8 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     static const bool old_cuda_router = std::getenv("STRATA_CUDA_ROUTER_OLD") != nullptr;
     // REVIEW-NV: the batched 256x8 route (#7812, merged with #8211) is opt-in with the #8211 parts (strata/core/nv8211.hpp); otherwise the
     // 0.1.75.1 kernel below
-    if (!old_cuda_router && n_tokens > 0 && n_expert == 256 && k == 8 && strata::nv8211_current()) {
+    if (!old_cuda_router && n_tokens > 0 && n_expert == 256 && k == 8 && g_calib == 0 &&
+        strata::nv8211_current()) {
         launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
@@ -451,7 +480,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
 #else
         static const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;
 #endif
-        if (!old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
+        if (!old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32 && g_calib == 0) {
             launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) {
@@ -480,7 +509,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         std::exit(1);
     }
 #if defined(STRATA_HIP_GFX906)
-    if (n_expert <= 64 * RW_PER && !std::getenv("STRATA_ROUTER_BLOCK")) {
+    if (n_expert <= 64 * RW_PER && g_calib == 0 && !std::getenv("STRATA_ROUTER_BLOCK")) {
         router_top10_wave_kernel<<<(unsigned) n_tokens, 64, 0, (cudaStream_t) stream>>>(logits, n_tokens, n_expert, k,
                                                                                        ids, weights);
         const cudaError_t e = cudaGetLastError();
@@ -500,7 +529,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
     const size_t smem =
         taken_bytes + (size_t) n_expert * sizeof(double) + (size_t) n_expert * sizeof(float);
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights);
+        logits, n_tokens, n_expert, k, ids, weights, g_calib ? g_calib_k_train : 0, g_calib);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));

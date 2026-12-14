@@ -102,6 +102,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top10.hpp"   // moe_route_calib_set: the opt-in test-time routed-expert calibration (#9554)
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -1258,6 +1259,12 @@ struct Options {
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
 #endif
+    /// --moe-top-k r (opt-in, issue #9554): run the router with r routed experts per token instead of the model's
+    /// trained width.  k_train (the compiled geometry / model file value) stays the reference for the calibration.
+    int moe_top_k = -1;
+    /// --moe-topk-norm-calibration none|token_alpha: with r != k_train, rescale the renormalised routed weights
+    /// by mass(top-r)/mass(top-k_train) ("Watch Your Norms" Eq. 4, arXiv:2612.13386).  Default none.
+    std::string moe_norm_cal = "none";
 };
 
 void usage() {
@@ -1410,6 +1417,12 @@ void usage() {
                  "  --spec N             the MTP drafter's verify window: how many tokens it proposes per check (setup\n"
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"
                  "  --spec-min-p P       how sure the draft layer must be to extend a verify window by another guess\n"
+                 "  --moe-top-k r        opt-in (issue #9554): route with r (1..16) routed experts per token instead of\n"
+                 "                       the model's trained width; runs without --spec / --mtp / --draft.  Answers and\n"
+                 "                       speed differ by design; the default (flag absent) is unchanged.\n"
+                 "  --moe-topk-norm-calibration none|token_alpha\n"
+                 "                       per-token mass rescale of the renormalised weights for a routed-expert override\n"
+                 "                       (Watch Your Norms Eq. 4, arXiv:2612.13386; default none)\n"
                  "                       (setup writes 0.5; --calibrate measures it on this PC, see docs/DETAILS.md)\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
@@ -4256,6 +4269,8 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+        else if (a == "--moe-top-k") o.moe_top_k = std::atoi(next("--moe-top-k"));
+        else if (a == "--moe-topk-norm-calibration") o.moe_norm_cal = next("--moe-topk-norm-calibration");
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
@@ -6166,6 +6181,47 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());
                 return 1;
+            }
+        }
+        // ---- opt-in test-time routed-expert override (issue #9554).  k_train is the trained width (compiled
+        // geometry, or the model file above); --moe-top-k r / STRATA_MOE_TOP_K runs the router with r routed
+        // experts per token, and --moe-topk-norm-calibration token_alpha / STRATA_MOE_TOKEN_ALPHA=1 rescales the
+        // renormalised weights by mass(top-r)/mass(top-k_train) ("Watch Your Norms" Eq. 4, arXiv:2612.13386).
+        // Default off: K, the weights and every downstream path stay exactly what they were.
+        {
+            int r = o.moe_top_k;
+            if (r < 0 && std::getenv("STRATA_MOE_TOP_K")) r = std::atoi(std::getenv("STRATA_MOE_TOP_K"));
+            std::string cal = o.moe_norm_cal;
+            if (cal == "none" && std::getenv("STRATA_MOE_TOKEN_ALPHA") &&
+                std::string(std::getenv("STRATA_MOE_TOKEN_ALPHA")) == "1")
+                cal = "token_alpha";
+            if (r > 0) {
+                if (cal != "none" && cal != "token_alpha") {
+                    std::fprintf(stderr, "strata generate: --moe-topk-norm-calibration must be none or token_alpha\n");
+                    return 1;
+                }
+                if (r < 1 || r > 16 || r > g.n_expert) {
+                    std::fprintf(stderr, "strata generate: --moe-top-k %d is outside 1..16 (and <= the model's %d experts)\n",
+                                 r, g.n_expert);
+                    return 1;
+                }
+                const int64_t k_train = K;
+                if (r != k_train) {
+                    if (!o.mtp.empty() || !o.draft.empty() || !o.draft_model.empty()) {
+                        std::fprintf(stderr, "strata generate: --moe-top-k runs without the MTP layer or a draft model for now "
+                                             "(they assume the trained width): drop --mtp / --draft\n");
+                        return 1;
+                    }
+                    K = r;
+                    g.n_expert_used = r;
+                    strata::kernels::moe_route_calib_set((int) k_train, cal == "token_alpha" ? 1 : 0);
+                    std::fprintf(stderr, "strata generate: opt-in MoE routed-expert override: k=%lld instead of the trained %lld "
+                                         "(norm calibration: %s; NOT the default: answers and speed differ by design)\n",
+                                 (long long) r, (long long) k_train, cal.c_str());
+                    if (cal == "none")
+                        std::fprintf(stderr, "strata generate: WARNING: without token_alpha the renormalised weights shift the residual "
+                                             "norm the MoE block adds (Watch Your Norms, arXiv:2612.13386): quality may drop\n");
+                }
             }
         }
         using RST = strata::kernels::RopeScalingType;

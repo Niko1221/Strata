@@ -54,6 +54,7 @@
 #include "strata/core/layout.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/router_top10.hpp"   // moe_route_calib_active: the decode-time routed-expert override (#9554)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -2635,7 +2636,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
-    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
+    // The fused prompt path is compiled for the trained width K and keeps running it: with the decode-time
+    // routed-expert override (#9554) the session routes generated tokens at the override's width while prompt
+    // tokens stay at K, so a session width above K is accepted only while the override is on.
+    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 ||
+        (ss.k != K && !strata::kernels::moe_route_calib_active())) {
         err = "prefill: geometry differs from the artifact's"; return false;
     }
     {   // a native pack's experts: this path's expert buffers and products (and so their Hadamard rotations) are

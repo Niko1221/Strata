@@ -34,7 +34,7 @@ bool peer_portable() { return g_peer_portable; }
 namespace {
 
 constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int64_t CAP = strata::kernels::kWindowMaxT * 10;   // entries per layer: a window's rows x top-10
+constexpr int64_t CAP = strata::kernels::kWindowMaxT * 16;   // entries per layer: a window's rows x the widest routed width (16, #9554)
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];
