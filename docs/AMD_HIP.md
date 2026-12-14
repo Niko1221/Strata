@@ -185,6 +185,16 @@ Before, about half the cold starts stopped after `captured the 1-token window` a
 value of your own (`STRATA_VERIFY_ASYNC_LAUNCH=0` in the model's environment) wins, and so does `STRATA_GFX12_DEFAULTS=0`, the engine's off switch for all its gfx12
 defaults (the engine of the next round makes this launch the default itself; Strata passes the same value, so the two agree).
 
+**Pictures on the Qwen4-35B-A3B .strata tiers (Compact, Balanced, Ultra).** They follow the rule in the table above: the CPU reads pictures on a card
+under 24 GB (the Terminal passes `--vision-device cpu`), and the card reads them from 24 GB. When the Terminal cannot read the card's memory (Windows, several
+cards), the CPU reads them. In 0.2.28 and 0.2.29 pictures were off on AMD, because the reader's memory kept free on the card cost an RX 7900 XT 20 GB most of
+its speed (70.3 to 22.9 tok/s, Ultra). `--vision-device gpu` or `--vision-device cpu` in the model's options picks the reader yourself.
+
+> **Measured on:** Radeon AI PRO R9700 32 GB, Ryzen 9 9950X, Fedora 45, engine 0.1.76 (hip-rx9070), Ultra, 128K context, draft layer off, one picture of
+> 1024x1024. Pictures off: 78.0, 81.5, 81.4 tok/s. The card's reader: 73.5, 76.1, 76.1 tok/s, the picture answered in 2.5 s. The CPU reader: 78.2, 81.2,
+> 81.2 tok/s, the picture answered in 7.7 s. `--vision-reserve-mib 0`, the setting NVIDIA cards use, made the first picture fail with "out of memory"
+> on this card, so the Terminal never passes it on AMD. A card under 24 GB was not run.
+
 **Building it yourself.** `terminal\tools\hip\build_windows.bat` (Visual Studio 2022 Build Tools with the C++ workload, Python, git; no
 admin, no AMD GPU) installs ROCm from AMD's TheRock wheels into `.rocm-win`, builds, and packages
 `dist\strata-windows-x64-hip.zip`. `START-HERE.bat --backend hip --prebuilt dist\` installs that one.
