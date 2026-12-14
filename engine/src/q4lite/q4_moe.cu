@@ -367,6 +367,42 @@ __global__ void k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __rest
     else *reinterpret_cast<float4*>(static_cast<float*>(out) + static_cast<size_t>(p) * I + b * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
+template <int NS>
+__global__ void k_act_split_i8(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu, int I,
+                               int8_t* __restrict__ q1, int8_t* __restrict__ q2, float* __restrict__ sc_out, const uint8_t* const* __restrict__ slab_ptrs) {
+    const int p = blockIdx.x, lane = threadIdx.x & 31, b = threadIdx.x >> 5;
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off;
+    if (!slab) return;
+    const __half* sxd = reinterpret_cast<const __half*>(slab);
+    const float* g = gu + static_cast<size_t>(p) * 2 * I;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = b * 128 + lane * 4 + i;
+        v[i] = q4_swiglu(g[e], g[I + e], 0.0f, 0) / __half2float(sxd[e]);
+    }
+    dk::fwht128_warp(v, lane);
+    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
+    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+    uint32_t h = 0, l = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float u = v[i] * inv;
+        const float r = rintf(u);
+        h |= (static_cast<uint32_t>(static_cast<int>(r)) & 0xFFu) << (8 * i);
+        if constexpr (NS >= 2) {
+            const float d = rintf((u - r) * 254.0f);
+            l |= (static_cast<uint32_t>(static_cast<int>(d)) & 0xFFu) << (8 * i);
+        }
+    }
+    const size_t off_out = static_cast<size_t>(p) * I + b * 128 + lane * 4;
+    *reinterpret_cast<uint32_t*>(q1 + off_out) = h;
+    if constexpr (NS >= 2) *reinterpret_cast<uint32_t*>(q2 + off_out) = l;
+    if ((lane & 15) == 0) sc_out[static_cast<size_t>(p) * (I / 64) + b * 2 + (lane >> 4)] = NS >= 2 ? am / (127.0f * 254.0f) : am / 127.0f;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------- one token, all three stages
 __device__ __forceinline__ int ld_volatile_int(const int* p) { return *reinterpret_cast<const volatile int*>(p); }
 
@@ -2143,7 +2179,9 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(K);
     if (split_mode == 1) {
-        if (halo_m == 0 || elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs) {
+        static const bool probe_reuse = std::getenv("STRATA_LOCAL_REUSE_DENSE_INPUT") != nullptr;
+        const bool explicit_pair = probe_reuse && N >= 128 && rdna23_exact_enabled() && rdna23_pf_direct_on(dev);
+        if ((halo_m == 0 && !explicit_pair) || elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs || (i8 >= 2 && !ws->g.xl)) {
             if (!tc8_split(ws->g, static_cast<const float*>(x_in), static_cast<size_t>(N), K, i8, s)) return false;
         }
     } else if (split_mode == 2 || split_mode == 3) {
@@ -2177,7 +2215,17 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
     if ((use_dir && N >= 16) || (!W && qp && ep)) {
         const int nsb_d = K >> 8;
-        const int nq = N >= 64 ? 4 : N >= 32 ? 2 : 1;
+        // Boxia A/B: two existing token tiles may improve occupancy for the
+        // raw-wire two-slice S8 kernel. Leave every other path and the arithmetic unchanged.
+        static const bool probe_nq2 = std::getenv("STRATA_LOCAL_DENSE_NQ2") != nullptr;
+        const bool use_nq2 = probe_nq2 && W && (!qp || !ep) && code == 8 && i8 >= 2 &&
+                             halo_m == 0 && rdna23_pf_direct_on(dev) && N >= 512;
+        // Only change the token tile on large packed projections already using a single K partition.
+        static const bool probe_packed_nq2 = std::getenv("STRATA_LOCAL_PACKED_NQ2") != nullptr;
+        const bool packed_nq2 = probe_packed_nq2 && qp && ep && code == 8 && i8 >= 2 &&
+                                halo_m == 0 && rdna23_pf_direct_on(dev) && N >= 512 &&
+                                ((rows + 127) / 128) * ((N + 63) / 64) >= 192;
+        const int nq = N >= 64 ? ((use_nq2 || packed_nq2) ? 2 : 4) : N >= 32 ? 2 : 1;
         const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
         const int z_target = (halo_m == 2) ? 80 : 192;   // FAST on 40-CU Strix Halo: 2 blocks/CU saturates CUs without split-K overhead
         int z = 1;
@@ -2238,7 +2286,18 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             q = ws->dq;
             e = ws->de;
         }
-        if (i8 >= 2) dir_nq<2>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+        static const bool probe_scale = std::getenv("STRATA_LOCAL_PACKED_SCALE_SHARE") != nullptr;
+        static const bool probe_store = std::getenv("STRATA_LOCAL_PACKED_COALESCED_OUT") != nullptr;
+        static const bool probe_dir_all = std::getenv("STRATA_LOCAL_DIR_COALESCED_ALL") != nullptr;
+        if (probe_dir_all && i8 >= 2 && (rows % 128 == 0)) {
+            if (nq >= 4) dir_run<4, 2, true, true>(q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else if (nq >= 2) dir_run<2, 2, true, true>(q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else dir_run<1, 2, true, true>(q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+        } else if (probe_store && probe_scale && packed_nq2 && z == 1 && rows % 128 == 0)
+            dir_run<2, 2, true, true>(q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+        else if (probe_scale && packed_nq2 && z == 1)
+            dir_run<2, 2, true>(q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+        else if (i8 >= 2) dir_nq<2>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
         else dir_nq<1>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
         if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
         return true;
@@ -2363,6 +2422,18 @@ bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s) {
     return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s);
+}
+bool grouped_tc_act_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, const int* idx, int P, int top_k, int D, int I, const float* gu,
+                       float* ye, int mode, unsigned code_mask, cudaStream_t s) {
+    (void)mode;
+    if (w.tn == 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (g_pf_i8_moe > 0 && tc8_available(dev)) {
+        const int ns_moe = bw::pf_ns1_on(dev) ? 1 : tc8_ns(g_pf_i8_moe);
+        return tc8_act_dn(w, sec4, desc, layer_base, slab_ptrs, idx, P, top_k, D, I, gu, ye, ns_moe, code_mask, s);
+    }
+    return false;
 }
 
 bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,

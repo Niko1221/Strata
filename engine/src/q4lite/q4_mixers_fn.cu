@@ -12,6 +12,7 @@
 #include "q4_halo.hpp"
 #include "q4_mixers.hpp"
 #include "q4_radix_arena.hpp"
+#include "q4_rdna23.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
 #include "q4_verify_bw.hpp"
@@ -686,8 +687,15 @@ public:
                 arch::gdn_fuse_in_exact(), s);
         }
         if (!gdn_in_fused) {
-            gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
-            if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
+            bool qkv_prepared = false;
+#if defined(STRATA_USE_HIP)
+            static const bool probe_reuse = std::getenv("STRATA_LOCAL_REUSE_DENSE_INPUT") != nullptr;
+            if (probe_reuse && !verify_mode_ && N >= 128 && gpu::rdna23_exact_enabled() && gpu::rdna23_pf_direct_on(device_) &&
+                W.qkv.rows > 8 && W.qkv.cols == W.z.cols)
+                qkv_prepared = gpu::dense_gemm(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, xr, N, pj_qkv_, c.conv_dim(), s);
+#endif
+            if (!qkv_prepared) gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+            if (!((reuse_n || qkv_prepared) && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
                 gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
             if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
             else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
@@ -704,7 +712,8 @@ public:
             if (verify_mode_) { err = "gdn: a verify window holds at most 16 tokens"; return false; }
             const uint16_t* y16 = nullptr;
             const bool out_code_ok = W.out.code == 4 || W.out.code == 5 || W.out.code == 6 || W.out.code == 8;
-            if (reuse_n && gpu::g_pf_i8_dense > 0 && out_code_ok && N >= 64 && (N & 63) == 0 &&
+            static const bool local_gdn_y16 = std::getenv("STRATA_LOCAL_GDN_Y16") != nullptr;
+            if ((reuse_n || (local_gdn_y16 && N >= 64)) && gpu::g_pf_i8_dense > 0 && out_code_ok && N >= 64 && (N & 63) == 0 &&
                 gdn_run_prefill_y16(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, y16, s, err)) {
                 pos_[il] = pos0 + N;
                 if (gpu::dense_gemm_fwht_h16(W.out.p, W.out.code, W.out.rows, W.out.cols, y16, N, y, D_, s)) return true;
@@ -714,7 +723,8 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             pos_[il] = pos0 + N;
         }
-        if (!(reuse_n && gpu::dense_gemm_fwht(W.out.p, W.out.code, W.out.rows, W.out.cols, W.out.qp, W.out.ep, pj_y_, N, y, D_, s))) {
+        static const bool local_fwht_fuse = std::getenv("STRATA_LOCAL_FWHT_FUSE") != nullptr;
+        if (!((reuse_n || (local_fwht_fuse && N >= 16 && gpu::g_pf_i8_dense > 0)) && gpu::dense_gemm_fwht(W.out.p, W.out.code, W.out.rows, W.out.cols, W.out.qp, W.out.ep, pj_y_, N, y, D_, s))) {
             L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
             gemv_dense(W.out, pj_r_, N, y, D_, s);
         }
@@ -734,19 +744,27 @@ public:
         }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
+        bool q_prepared = false;
+#if defined(STRATA_USE_HIP)
+        static const bool probe_reuse = std::getenv("STRATA_LOCAL_REUSE_DENSE_INPUT") != nullptr;
+        if (probe_reuse && !verify_mode_ && N >= 128 && gpu::rdna23_exact_enabled() && gpu::rdna23_pf_direct_on(device_) &&
+            W.q.rows > 8 && W.q.cols == W.k.cols && W.q.cols == W.v.cols && W.q.cols == W.ix_qk.cols)
+            q_prepared = gpu::dense_gemm(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, xr, N, pj_q_, 2 * c.q_dim(), s);
+#endif
+        if (!q_prepared) gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
         const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
-        if (!(reuse_n && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, N, pj_k_, c.kv_dim(), s)))
+        if (!((reuse_n || q_prepared) && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, N, pj_k_, c.kv_dim(), s)))
             gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
-        if (!(reuse_n && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, N, pj_v_, c.kv_dim(), s)))
+        if (!((reuse_n || q_prepared) && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, N, pj_v_, c.kv_dim(), s)))
             gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
-        if (!(reuse_n && gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, xr, N, pj_ix_, as_.ix_width(), s)))
+        if (!((reuse_n || q_prepared) && gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, xr, N, pj_ix_, as_.ix_width(), s)))
             gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
-        if (!(reuse_n && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, N, y, D_, s))) {
+        static const bool local_fwht_fuse = std::getenv("STRATA_LOCAL_FWHT_FUSE") != nullptr;
+        if (!((reuse_n || (local_fwht_fuse && N >= 16 && gpu::g_pf_i8_dense > 0)) && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, N, y, D_, s))) {
             L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
             gemv_dense(W.o, pj_r_, N, y, D_, s);
         }

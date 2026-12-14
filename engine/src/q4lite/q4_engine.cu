@@ -196,8 +196,11 @@ void moe_routed_rdna23(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int
             gpu::grouped_tc_route(ms.gw, d_idx, P, s);
         }
         gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
-        gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
+        static const bool moe_act_split = std::getenv("STRATA_LOCAL_MOE_ACT_SPLIT") != nullptr;
+        if (!(moe_act_split && gpu::grouped_tc_act_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, d_idx, P, c.top_k, c.D, c.I_moe, d_gu, d_ye, ms.tc_mode, ms.tc_mask, s))) {
+            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
+            gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
+        }
     } else if ((force_grouped || (grouped_min_n > 0 && N >= grouped_min_n)) && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
         gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
@@ -384,7 +387,10 @@ struct Q4Engine::Impl {
     std::vector<int> h_cpu_missed_pairs;
     bool rdna_pf_stage_tried = false, pf_stage_ready = false;   // RDNA23 prefill stage (the NVIDIA Stage 7/8 stager has its own pf_stage_tried above)
     uint8_t* d_pf_stage = nullptr;
-    size_t pf_stage_bytes = 0;
+    size_t pf_stage_bytes = 0, pf_retained_stride = 0;
+    std::vector<int> pf_retained_eid, pf_extra_slot, pf_extra_eid;
+    uint64_t pf_extra_hits = 0;
+    uint64_t pf_retained_hits = 0, pf_retained_fills = 0, pf_retained_saved = 0;
     const uint8_t** d_stage_slab_ptrs = nullptr;
     const uint8_t** h_stage_slab_ptrs = nullptr;   // pinned [64 * n_exp]
     int h_stage_slots = 0;
@@ -852,7 +858,17 @@ void Q4Engine::destroy() {
     if (I.h_stage_slab_ptrs) { cudaFreeHost(I.h_stage_slab_ptrs); I.h_stage_slab_ptrs = nullptr; }
     I.cpu_moe_tried = I.cpu_moe_ready = false;
     I.rdna_pf_stage_tried = I.pf_stage_ready = false;
-    I.pf_stage_bytes = 0;
+    if (I.pf_retained_hits || I.pf_retained_fills)
+        std::fprintf(stderr, "[prefill retained experts] hits=%llu fills=%llu saved_bytes=%llu\n",
+                     (unsigned long long)I.pf_retained_hits, (unsigned long long)I.pf_retained_fills,
+                     (unsigned long long)I.pf_retained_saved);
+    I.pf_retained_hits = I.pf_retained_fills = I.pf_retained_saved = 0;
+    if (I.pf_extra_hits) std::fprintf(stderr, "[prefill retained experts extra] hits=%llu\n", (unsigned long long)I.pf_extra_hits);
+    I.pf_extra_hits = 0;
+    I.pf_extra_eid.clear();
+    I.pf_extra_slot.clear();
+    I.pf_retained_eid.clear();
+    I.pf_stage_bytes = I.pf_retained_stride = 0;
     I.h_stage_slots = 0;
     I.spec_verify = false;
     m_ = nullptr;
@@ -1287,6 +1303,36 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
         }
         I.pf_stage_bytes = bytes;
+        if (env_int("STRATA_LOCAL_PF_RETAIN", 0) == 1 && c.n_layers > 0) {
+            size_t stride = 0;
+            for (const auto& e : m_->experts)
+                stride = std::max(stride, (static_cast<size_t>(e.body_bytes) + 255) & ~size_t(255));
+            // One immutable host expert per layer, carved out of the existing staging reserve.
+            if (stride > 0 && stride <= bytes / 2 / static_cast<size_t>(c.n_layers)) {
+                I.pf_retained_stride = stride;
+                I.pf_retained_eid.assign(c.n_layers, -1);
+                const size_t layers = static_cast<size_t>(c.n_layers);
+                I.pf_stage_bytes -= stride * layers;
+                if (env_int("STRATA_LOCAL_PF_RETAIN_EXTRA", 0) == 1) {
+                    const size_t slots = std::min(layers, bytes / 2 / stride - layers);
+                    if (slots) {
+                        I.pf_extra_eid.assign(layers, -1);
+                        I.pf_extra_slot.assign(layers, -1);
+                        I.pf_stage_bytes -= stride * slots;
+                        std::vector<std::pair<int,int>> layer_misses;
+                        for (size_t il = 0; il < layers; ++il) {
+                            int host = 0;
+                            for (int eid = 0; eid < c.n_exp; ++eid)
+                                host += m_->rdna23_host_slabs[il * c.n_exp + eid] != nullptr;
+                            layer_misses.emplace_back(-host, static_cast<int>(il));
+                        }
+                        std::sort(layer_misses.begin(), layer_misses.end());
+                        for (size_t n = 0; n < slots; ++n) I.pf_extra_slot[layer_misses[n].second] = static_cast<int>(n);
+                        std::fprintf(stderr, "[prefill retained experts extra] slots=%zu\n", slots);
+                    }
+                }
+            }
+        }
         I.h_stage_slots = slots;
         I.pf_stage_ready = true;
     };
@@ -1361,8 +1407,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
         }
 #endif
-        const bool sh_tc = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
-                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+        const bool shared_gate_ok = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2);
+        bool reuse_shared_split = false;
+#if defined(STRATA_USE_HIP)
+        static const bool probe_reuse = std::getenv("STRATA_LOCAL_REUSE_DENSE_INPUT") != nullptr;
+        reuse_shared_split = probe_reuse && N >= 128 && !is_verify && gpu::rdna23_exact_enabled() &&
+                            gpu::rdna23_pf_direct_on(opt.device) && e.sh_gate.rows > 8 &&
+                            e.sh_gate.cols == e.sh_up.cols;
+#endif
+        const bool sh_tc = shared_gate_ok && (reuse_shared_split
+                           ? gpu::dense_gemm_reuse(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2)
+                           : gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2));
         bool xr_q8_ready = false;
         if (sh_win_tc || sh_tc) {
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // verify & prefill batches: tensor-core GEMMs + SwiGLU
@@ -1485,6 +1540,26 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         }
                     }
 
+                    int keep = -1, keep2 = -1;
+                    bool hit = false, hit2 = false;
+                    uint8_t* keep_dst = nullptr;
+                    uint8_t* keep2_dst = nullptr;
+                    if (N >= 128 && I.pf_retained_stride && !stage_list.empty()) {
+                        const int old = I.pf_retained_eid[il];
+                        hit = std::find(stage_list.begin(), stage_list.end(), old) != stage_list.end();
+                        keep = hit ? old : *std::max_element(stage_list.begin(), stage_list.end(),
+                            [&](int a, int b) { return exp_cnt_h[a] < exp_cnt_h[b]; });
+                        keep_dst = I.d_pf_stage + I.pf_stage_bytes + size_t(il) * I.pf_retained_stride;
+                        if (!I.pf_extra_slot.empty() && I.pf_extra_slot[il] >= 0 && stage_list.size() > 1) {
+                            const int old2 = I.pf_extra_eid[il];
+                            hit2 = old2 != keep && std::find(stage_list.begin(), stage_list.end(), old2) != stage_list.end();
+                            if (hit2) keep2 = old2;
+                            else for (int eid : stage_list)
+                                if (eid != keep && (keep2 < 0 || exp_cnt_h[eid] > exp_cnt_h[keep2])) keep2 = eid;
+                            keep2_dst = I.d_pf_stage + I.pf_stage_bytes +
+                                        (size_t(c.n_layers) + size_t(I.pf_extra_slot[il])) * I.pf_retained_stride;
+                        }
+                    }
                     // Partition stage_list into chunks fitting within I.pf_stage_bytes.
                     struct StageChunk {
                         int slot = 0;
@@ -1500,7 +1575,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         size_t used = 0;
                         while (idx_s < stage_list.size()) {
                             const int eid = stage_list[idx_s];
-                            const size_t b = (static_cast<size_t>(m_->experts[lb + eid].body_bytes) + 255) & ~size_t(255);
+                            const size_t b = (eid == keep || eid == keep2) ? 0 : (static_cast<size_t>(m_->experts[lb + eid].body_bytes) + 255) & ~size_t(255);
                             if (used + b > I.pf_stage_bytes && !ch.exps.empty()) break;
                             if (b > I.pf_stage_bytes) {
                                 // Single slab somehow larger than staging buffer: fall back to cold CPU or host pointer directly
@@ -1554,14 +1629,29 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         StageChunk& ch = chunks[ci];
                         const uint8_t** h_tab = I.h_stage_slab_ptrs + static_cast<size_t>(ch.slot) * c.n_exp;
                         std::memset(h_tab, 0, static_cast<size_t>(c.n_exp) * sizeof(const uint8_t*));
-                        for (size_t k = 0; k < ch.exps.size(); ++k) h_tab[ch.exps[k]] = I.d_pf_stage + ch.offs[k];
+                        for (size_t k = 0; k < ch.exps.size(); ++k)
+                            h_tab[ch.exps[k]] = ch.exps[k] == keep ? keep_dst : ch.exps[k] == keep2 ? keep2_dst : I.d_pf_stage + ch.offs[k];
                         if (want_cnt) ch.active_tiles = fill_cnt(h_tab, ch.h_cnt);
 
                         const cudaStream_t dma_s = (ci == 0 && two && chunks.size() <= static_cast<size_t>(I.h_stage_slots)) ? s2 : st;
                         for (size_t k = 0; k < ch.exps.size(); ++k) {
                             const int eid = ch.exps[k];
-                            cudaMemcpyAsync(I.d_pf_stage + ch.offs[k], m_->rdna23_host_slabs[lb + eid], static_cast<size_t>(m_->experts[lb + eid].body_bytes),
-                                            cudaMemcpyHostToDevice, dma_s);
+                            const size_t body = static_cast<size_t>(m_->experts[lb + eid].body_bytes);
+                            if ((eid == keep && hit) || (eid == keep2 && hit2)) {
+                                if (eid == keep2) ++I.pf_extra_hits;
+                                ++I.pf_retained_hits;
+                                I.pf_retained_saved += body;
+                                continue;
+                            }
+                            auto* dst = eid == keep ? keep_dst : eid == keep2 ? keep2_dst : I.d_pf_stage + ch.offs[k];
+                            const auto copy = cudaMemcpyAsync(dst, m_->rdna23_host_slabs[lb + eid], body,
+                                                             cudaMemcpyHostToDevice, dma_s);
+                            if (eid == keep || eid == keep2) {
+                                if (copy != cudaSuccess) throw std::runtime_error("prefill retained expert copy failed");
+                                if (eid == keep) I.pf_retained_eid[il] = eid;
+                                else I.pf_extra_eid[il] = eid;
+                                ++I.pf_retained_fills;
+                            }
                         }
                         cudaMemcpyAsync(const_cast<const uint8_t**>(I.d_stage_slab_ptrs + lb), h_tab, static_cast<size_t>(c.n_exp) * sizeof(const uint8_t*),
                                         cudaMemcpyHostToDevice, dma_s);

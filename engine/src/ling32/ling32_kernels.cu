@@ -589,8 +589,10 @@ static bool gemv_f32_rows_on() {   // STRATA_L32_GATE_ROWS=0 turns the row-block
     return on;
 }
 void gemv_f32(const float* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+    static const bool gemv_r8 = std::getenv("STRATA_LOCAL_GEMV_F32_R8") != nullptr;
     if (N <= 1) gemv_f32_kernel<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(W, rows, K, x, N, out);
     else if (N <= 4) gemv_f32_kernel<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(W, rows, K, x, N, out);
+    else if (gemv_r8 && N >= 64 && rows % 8 == 0 && (K & 3) == 0 && gemv_f32_rows_on()) gemv_f32_rows_kernel<8, 8><<<dim3((rows + 31) / 32, (N + 7) / 8), 128, 0, s>>>(W, rows, K, x, N, out);
     else if (N >= 64 && rows % 4 == 0 && (K & 3) == 0 && gemv_f32_rows_on()) gemv_f32_rows_kernel<8, 4><<<dim3((rows + 15) / 16, (N + 7) / 8), 128, 0, s>>>(W, rows, K, x, N, out);
     else gemv_f32_kernel<8><<<dim3((rows + 3) / 4, (N + 7) / 8), 128, 0, s>>>(W, rows, K, x, N, out);
 }
