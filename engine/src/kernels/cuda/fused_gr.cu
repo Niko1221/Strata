@@ -7878,16 +7878,16 @@ __global__ void __launch_bounds__(512, 1) fused_gr_coop_r97_kernel(
             down_part[((size_t) ks * (size_t) n_tok + (size_t) tk) * LR + row0 + rr] = sum;
         }
 
-        // Inject (4 x 8192): split across CTAs 0..15 -> 16 K-splits x 1 SINGLE chunk of 16 blocks (ZERO loop!)
-        if (g.has_inj && cid < 16) {
+        // Inject (4 x 8192): balanced across ALL 64 CTAs (64 K-splits x 4 blocks = 4 waves, ZERO 48-CTA wait!)
+        if (g.has_inj) {
             __syncthreads();
             const int ks_inj = cid;
             const bool r_ok = (l16 < HC);
             const uint8_t* wi_my = r_ok ? (g.a0.q8_inject + (size_t) l16 * NB_D * 34u) : nullptr;
-            const int kb0 = ks_inj * 16;
-            for (int idx = tid; idx < kRows * 16; idx += 512) {
-                const int tk = idx >> 4;
-                const int b  = idx & 15;
+            const int kb0 = ks_inj * 4;
+            for (int idx = tid; idx < kRows * 4; idx += 512) {
+                const int tk = idx >> 2;
+                const int b  = idx & 3;
                 if (tk < n_tok) {
                     const WideGrQ81Block& xb = xn_q8[(size_t) tk * NB_D + (kb0 + b)];
                     u.x.s_xd[tk][b] = __low2float(xb.ds);
@@ -7902,29 +7902,32 @@ __global__ void __launch_bounds__(512, 1) fused_gr_coop_r97_kernel(
                     d2[2] = make_uint2(0u, 0u); d2[3] = make_uint2(0u, 0u);
                 }
             }
-            const uint8_t* blk = r_ok ? (wi_my + (size_t) (kb0 + wave) * 34u) : nullptr;
-            const float dw_my = r_ok ? q8_half(q8_ld16(blk)) : 0.0f;
-            const uint2 a0 = r_ok ? gr_ld64_u(blk + 2 + hi * 8) : make_uint2(0u, 0u);
-            const uint2 a1 = r_ok ? gr_ld64_u(blk + 18 + hi * 8) : make_uint2(0u, 0u);
+            const bool w_act = (wave < 4);
+            const uint8_t* blk = (r_ok && w_act) ? (wi_my + (size_t) (kb0 + wave) * 34u) : nullptr;
+            const float dw_my = (r_ok && w_act) ? q8_half(q8_ld16(blk)) : 0.0f;
+            const uint2 a0 = (r_ok && w_act) ? gr_ld64_u(blk + 2 + hi * 8) : make_uint2(0u, 0u);
+            const uint2 a1 = (r_ok && w_act) ? gr_ld64_u(blk + 18 + hi * 8) : make_uint2(0u, 0u);
             __syncthreads();
 
-            float dw_v[8];
+            if (w_act) {
+                float dw_v[8];
 #pragma unroll
-            for (int k = 0; k < 8; ++k) dw_v[k] = __shfl_sync(0xFFFFFFFFu, dw_my, hi * 8 + k);
+                for (int k = 0; k < 8; ++k) dw_v[k] = __shfl_sync(0xFFFFFFFFu, dw_my, hi * 8 + k);
 #pragma unroll
-            for (int mt = 0; mt < MTILE; ++mt) {
-                const int tk = mt * 16 + l16;
-                const int2 bv0 = *reinterpret_cast<const int2*>(&u.x.s_xq[tk][wave * 32 + hi * 8]);
-                const int2 bv1 = *reinterpret_cast<const int2*>(&u.x.s_xq[tk][wave * 32 + 16 + hi * 8]);
-                gr_i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
-                dot = gr_wmma_s8(gr_i8x8_t{(int) a0.x, (int) a0.y}, gr_i8x8_t{bv0.x, bv0.y}, dot);
-                dot = gr_wmma_s8(gr_i8x8_t{(int) a1.x, (int) a1.y}, gr_i8x8_t{bv1.x, bv1.y}, dot);
-                const float dx = u.x.s_xd[tk][wave];
+                for (int mt = 0; mt < MTILE; ++mt) {
+                    const int tk = mt * 16 + l16;
+                    const int2 bv0 = *reinterpret_cast<const int2*>(&u.x.s_xq[tk][wave * 32 + hi * 8]);
+                    const int2 bv1 = *reinterpret_cast<const int2*>(&u.x.s_xq[tk][wave * 32 + 16 + hi * 8]);
+                    gr_i32x8_t dot = {0, 0, 0, 0, 0, 0, 0, 0};
+                    dot = gr_wmma_s8(gr_i8x8_t{(int) a0.x, (int) a0.y}, gr_i8x8_t{bv0.x, bv0.y}, dot);
+                    dot = gr_wmma_s8(gr_i8x8_t{(int) a1.x, (int) a1.y}, gr_i8x8_t{bv1.x, bv1.y}, dot);
+                    const float dx = u.x.s_xd[tk][wave];
 #pragma unroll
-                for (int k = 0; k < 8; ++k) acc[mt][k] = (dw_v[k] * dx) * (float) dot[k];
+                    for (int k = 0; k < 8; ++k) acc[mt][k] = (dw_v[k] * dx) * (float) dot[k];
+                }
             }
             __syncthreads();
-            if (wave < 8) {
+            if (w_act) {
 #pragma unroll
                 for (int mt = 0; mt < MTILE; ++mt) {
                     const int tk = mt * 16 + l16;
@@ -7935,22 +7938,10 @@ __global__ void __launch_bounds__(512, 1) fused_gr_coop_r97_kernel(
                 }
             }
             __syncthreads();
-            if (wave >= 8) {
-#pragma unroll
-                for (int mt = 0; mt < MTILE; ++mt) {
-                    const int tk = mt * 16 + l16;
-                    if (tk < n_tok) {
-#pragma unroll
-                        for (int k = 0; k < 8; ++k) u.s_red[wave - 8][tk][hi * 8 + k] += acc[mt][k];
-                    }
-                }
-            }
-            __syncthreads();
             for (int idx = tid; idx < n_tok * HC; idx += 512) {
                 const int tk = idx / HC;
                 const int rr = idx - tk * HC;
-                const float sum = ((u.s_red[0][tk][rr] + u.s_red[1][tk][rr]) + (u.s_red[2][tk][rr] + u.s_red[3][tk][rr])) +
-                                  ((u.s_red[4][tk][rr] + u.s_red[5][tk][rr]) + (u.s_red[6][tk][rr] + u.s_red[7][tk][rr]));
+                const float sum = (u.s_red[0][tk][rr] + u.s_red[1][tk][rr]) + (u.s_red[2][tk][rr] + u.s_red[3][tk][rr]);
                 down_part[kInjBase + ((size_t) ks_inj * (size_t) n_tok + (size_t) tk) * HC + rr] = sum;
             }
         }
@@ -7958,31 +7949,41 @@ __global__ void __launch_bounds__(512, 1) fused_gr_coop_r97_kernel(
 
     coop_bar(1);
 
-    // ==================== PHASE 2: Reduce K-splits + SiLU + Q8_1 Quantize + Inject Reduce ====================
-    if (cid < n_tok && tid < 256) {
-        const int tk = cid;
-        float raw = (down_part[((size_t) 0 * n_tok + tk) * LR + tid] + down_part[((size_t) 1 * n_tok + tk) * LR + tid]) +
-                    (down_part[((size_t) 2 * n_tok + tk) * LR + tid] + down_part[((size_t) 3 * n_tok + tk) * LR + tid]);
-        const float x = raw / (float) HC;
-        const float v = x / (1.0f + __expf(-x));
-        g.a0.lo[(size_t) tk * LR + tid] = v;
-        float amax = fabsf(v), qsum = v;
+    // ==================== PHASE 2: Reduce K-splits + SiLU + Q8_1 + Inject Reduce (balanced across ALL 64 CTAs!) ====================
+    {
+        const int tot_blk = n_tok * (LR / 32);  // T * 8 blocks (128 @ T=16, 256 @ T=32)
+        if (wave == 0) {
+            for (int gb = cid; gb < tot_blk; gb += 64) {
+                const int tk  = gb >> 3;
+                const int b   = gb & 7;
+                const int col = b * 32 + lane;
+                const float raw = (down_part[((size_t) 0 * n_tok + tk) * LR + col] + down_part[((size_t) 1 * n_tok + tk) * LR + col]) +
+                                  (down_part[((size_t) 2 * n_tok + tk) * LR + col] + down_part[((size_t) 3 * n_tok + tk) * LR + col]);
+                const float x = raw / (float) HC;
+                const float v = x / (1.0f + __expf(-x));
+                g.a0.lo[(size_t) tk * LR + col] = v;
+                float amax = fabsf(v), qsum = v;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
-        const float d = q8_1_finite(q81_div(amax, 127.0f));
-        const int8_t qq = q8_1_quant(v, d, amax);
-        WideGrQ81Block& dst = lo_q8[(size_t) tk * (LR / 32) + wave];
-        dst.qs[lane] = qq;
-        if (lane == 0) dst.ds = q8_1_ds(d, qsum);
-
-        if (g.has_inj && tid < HC) {
-            float tot = 0.0f;
+                for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
+                const float d = q8_1_finite(q81_div(amax, 127.0f));
+                const int8_t qq = q8_1_quant(v, d, amax);
+                WideGrQ81Block& dst = lo_q8[(size_t) tk * (LR / 32) + b];
+                dst.qs[lane] = qq;
+                if (lane == 0) dst.ds = q8_1_ds(d, qsum);
+            }
+        } else if (g.has_inj && wave == 1 && cid < n_tok) {
+            // 32 lanes sum 64 K-splits in 2 loads + warp sum -> 4 streams = 128 ops total!
+            const int tk = cid;
 #pragma unroll
-            for (int ks_inj = 0; ks_inj < 16; ++ks_inj)
-                tot += down_part[kInjBase + ((size_t) ks_inj * (size_t) n_tok + (size_t) tk) * HC + tid];
-            g.a0.inject_out[(size_t) tk * HC + tid] = tot;
+            for (int rr = 0; rr < HC; ++rr) {
+                float p = down_part[kInjBase + ((size_t) lane * (size_t) n_tok + (size_t) tk) * HC + rr] +
+                          down_part[kInjBase + ((size_t) (lane + 32) * (size_t) n_tok + (size_t) tk) * HC + rr];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+                if (lane == 0) g.a0.inject_out[(size_t) tk * HC + rr] = p;
+            }
         }
     }
 
