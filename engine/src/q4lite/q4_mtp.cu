@@ -4,6 +4,7 @@
 
 #include "q4_attn.hpp"
 #include "q4_bw.hpp"
+#include "q4_gemv.hpp"
 #include "q4_glue.hpp"
 #include "q4_moe.hpp"
 #include "q4_mtp_bw.hpp"
@@ -26,6 +27,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <random>
@@ -695,6 +697,7 @@ struct Q4Mtp::Impl {
     int K = 2;
     bool use_graphs = true;
     int head_rows = 0;              // 0: the full vocabulary
+    bool head_rows_explicit = false;
     // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
     uint8_t* emb_dev = nullptr;
     int emb_rows = 0;
@@ -705,6 +708,7 @@ struct Q4Mtp::Impl {
     int* d_screen_idx = nullptr;
     int screen_rows = 0;
     bool use_screen = false;
+    int draft_mode = 0;             // 0: screen/off, 1: packed S8 indexed, 2: file-form S8 indexed
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
     int *d_dr = nullptr, *d_dr2 = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
@@ -724,6 +728,19 @@ struct Q4Mtp::Impl {
     float* d_Rtail = nullptr;       // [T][hc*D] the tail rows
     int* d_aux = nullptr;           // [2]: position of the first tail row, rows kept among the T
     int gstate_step[9] = {0}, gstate_ref[17] = {0};
+
+    void clear_graphs() {
+        for (cudaGraphExec_t& g : gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (cudaGraphExec_t& g : gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (cudaGraphExec_t& g : gref_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (cudaGraphExec_t& g : ground) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (cudaGraphExec_t& g : ground_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+        for (int& v : gstate_step) v = 0;
+        for (int& v : gstate_ref) v = 0;
+        for (int& v : gstate_ref_t) v = 0;
+        for (int& v : gstate_round) v = 0;
+        for (int& v : gstate_round_t) v = 0;
+    }
 
     bool body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err);
     bool draft_step_body(int j, cudaStream_t st, std::string& err);
@@ -1059,21 +1076,12 @@ void Q4Mtp::destroy() {
     Impl& I = *p_;
     cudaDeviceSynchronize();
     if (I.have_gw) { gpu::grouped_free(I.gw); I.have_gw = false; }
-    for (cudaGraphExec_t& g : I.gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (cudaGraphExec_t& g : I.gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (cudaGraphExec_t& g : I.gref_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (cudaGraphExec_t& g : I.ground) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (cudaGraphExec_t& g : I.ground_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    for (int& v : I.gstate_ref_t) v = 0;
-    for (int& v : I.gstate_round) v = 0;
-    for (int& v : I.gstate_round_t) v = 0;
+    I.clear_graphs();
     gpu::bw_mtp_free_shortlist_q4(I.shortlist_q4);
     I.shortlist_q4_rows = 0;
     gpu::bw_vhead_scratch_free(I.vhead_sc);
     if (I.d_Rtail) { cudaFree(I.d_Rtail); I.d_Rtail = nullptr; }
     I.tail = 0;
-    for (int& v : I.gstate_step) v = 0;
-    for (int& v : I.gstate_ref) v = 0;
     if (I.head_q4_buf) { cudaFree(I.head_q4_buf); I.head_q4_buf = nullptr; }
     if (I.head_q4_sc) { cudaFree(I.head_q4_sc); I.head_q4_sc = nullptr; }
     I.head_q4 = MtpMat{};
@@ -1086,6 +1094,8 @@ void Q4Mtp::destroy() {
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
     I.use_screen = false;
     I.screen_rows = 0;
+    I.draft_mode = 0;
+    I.head_rows_explicit = false;
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
     if (I.qarena) { cudaFree(I.qarena); I.qarena = nullptr; I.qarena_bytes = 0; }
@@ -1112,8 +1122,15 @@ std::string Q4Mtp::report() const {
     char b[256];
     const double w_mib = (p_->warena_bytes + p_->qarena_bytes) / 1048576.0;
     const char* fmt = p_->qarena_bytes == 0 ? (p_->use_q8_trunk ? "q8_g64" : (p_->mtp_bits == 16 ? "bf16" : "fp32")) : (p_->mtp_bits == 4 ? "Q4-MALL" : "Q8");
-    std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s", w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
-                  p_->use_screen ? ", screen head S4_K (64K)" : "", p_->load_seconds);
+    if (p_->use_screen && p_->draft_mode > 0) {
+        const char* dv = p_->draft_mode == 1 ? "indexed-s8p" : "indexed-s8f";
+        std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB, draft-vocab %d (%s), load %.1f s",
+                      w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0, p_->screen_rows, dv, p_->load_seconds);
+    } else {
+        std::snprintf(b, sizeof b, "MTP: weights %.1f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB%s, load %.1f s",
+                      w_mib, fmt, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+                      p_->use_screen ? ", screen head S4_K (64K)" : "", p_->load_seconds);
+    }
     return b;
 }
 
@@ -1204,8 +1221,14 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         hc_read(fhc, Rsel, 1, false, x);
         L::fwht128(x, xlast, 1, D, s);
         if (use_screen && screen_rows > 0) {
-            gemv_dense(screen, xlast, 1, lg, screen_rows, s);
-            if (halo) {
+            if (draft_mode == 1) {
+                gpu::gemv_s8_split_indexed(tgt->head.qp, tgt->head.ep, d_screen_ids, screen_rows, tgt->head.cols, xlast, 1, lg, screen_rows, s);
+            } else if (draft_mode == 2) {
+                gpu::gemv_s8f_indexed(tgt->head.p, d_screen_ids, screen_rows, tgt->head.cols, xlast, 1, lg, screen_rows, s);
+            } else {
+                gemv_dense(screen, xlast, 1, lg, screen_rows, s);
+            }
+            if (halo && draft_mode == 0) {
                 // STRATA_HALO_Q4: single-launch Wave32 Top-1 + Top-2 + min_p confidence gate (0 CPU syncs)
                 gpu::screen_top2_minp_gate(lg, d_screen_ids, screen_rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
             } else {
@@ -1230,7 +1253,7 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             gemv_mtp(head_q4, head_q4.rows, D, xlast, 1, lg, s, q8tmp);
             if (conf_dst) gpu::top1_prob(lg, head_q4.rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_q4.rows, d_tok_out, 2048, s);
-        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
+        } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep && (tgt->head.cols & 255) == 0) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
@@ -1238,8 +1261,8 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         } else if (!conf_dst && tgt->vhead_bp.valid() && vhead_sc.arena != nullptr) {
             // Blackwell lossless Bit-Plane S8_K full-vocab draft head (99.8% pruning)
             gpu::bw_vhead_argmax(tgt->vhead_bp, vhead_sc, xlast, 1, d_tok_out, s);
-        } else if ((gpu::rdna23_mtp_on(device) || halo) && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
-            // STRATA_RDNA23 / STRATA_HALO_Q4 (no packed S8_K copy): the draft head over the first head_rows token ids straight from the file-form S8_K (no tgt->head.qp)
+        } else if (((d_s8f_on() && head_rows_explicit) || gpu::rdna23_mtp_on(device) || halo) && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
+            // file-form S8_K draft head over the first head_rows token ids (no packed S8_K copy)
             gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
@@ -1311,8 +1334,9 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     head_q4.bits = 4;
 }
 
-void Q4Mtp::set_head_rows(int n) {
+void Q4Mtp::set_head_rows(int n, bool explicit_flag) {
     p_->head_rows = n;
+    p_->head_rows_explicit = explicit_flag;
     p_->build_head_q4(n);
 }
 void Q4Mtp::set_need_conf(bool on) { p_->need_conf = on; }
@@ -1345,8 +1369,71 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     I.screen.rows = rows;
     I.screen.cols = I.c.D;
     I.screen_rows = rows;
+    I.draft_mode = 0;
     I.use_screen = true;
     if (I.halo) std::printf("MTP screen head: %d / %d rows S4_K (%.2f MiB)\n", rows, full_rows, head_bytes / 1048576.0);
+    return true;
+}
+
+
+bool Q4Mtp::load_draft_vocab(const std::string& path, std::string& err) {
+    Impl& I = *p_;
+    if (!I.tgt || !I.arena) { err = "load_draft_vocab before init"; return false; }
+    const int max_ids = std::min(I.c.V, I.tgt->head.rows);
+    if (max_ids <= 0 || I.c.D <= 0 || I.tgt->head.cols != I.c.D) {
+        err = "draft vocab: target lm_head shape mismatch";
+        return false;
+    }
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) { err = "cannot open draft vocab file: " + path; return false; }
+    const std::streamoff sz = f.tellg();
+    if (sz < 4 || (sz % 4) != 0) { err = "draft vocab file size must be a positive multiple of 4 bytes"; return false; }
+    if (sz / 4 > static_cast<std::streamoff>(max_ids)) { err = "draft vocab has more ids than target vocabulary"; return false; }
+    const int n_ids = static_cast<int>(sz / 4);
+    std::vector<uint32_t> raw(static_cast<size_t>(n_ids));
+    f.seekg(0, std::ios::beg);
+    if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) { err = "failed to read draft vocab file: " + path; return false; }
+    std::vector<int> ids(static_cast<size_t>(n_ids));
+    std::vector<uint8_t> seen(static_cast<size_t>(max_ids), 0);
+    for (int i = 0; i < n_ids; ++i) {
+        if (raw[i] >= static_cast<uint32_t>(max_ids)) { err = "draft vocab id out of range [0, V)"; return false; }
+        if (seen[raw[i]]) { err = "draft vocab contains duplicate token id"; return false; }
+        seen[raw[i]] = 1;
+        ids[i] = static_cast<int>(raw[i]);
+    }
+    int mode = 0;
+    if (I.tgt->head.qp && I.tgt->head.ep && (I.tgt->head.cols % 256) == 0) mode = 1;
+    else if (I.tgt->head.p && I.tgt->head.code == 8 && (I.tgt->head.cols % 256) == 0) {
+        if (!d_s8f_on()) { err = "draft vocab file-form path disabled by STRATA_Q4_D_S8F=0"; return false; }
+        mode = 2;
+    } else {
+        err = "draft vocab requires target S8_K lm_head with cols % 256 == 0";
+        return false;
+    }
+    cudaStreamSynchronize(I.s);
+    I.clear_graphs();
+    I.use_screen = false;
+    I.screen_rows = 0;
+    I.draft_mode = 0;
+    if (I.head_q4_buf) { cudaFree(I.head_q4_buf); I.head_q4_buf = nullptr; }
+    if (I.head_q4_sc) { cudaFree(I.head_q4_sc); I.head_q4_sc = nullptr; }
+    I.head_q4 = MtpMat{};
+    gpu::bw_mtp_free_shortlist_q4(I.shortlist_q4);
+    I.shortlist_q4_rows = 0;
+    if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
+    if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+    if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
+    I.screen = DevMat{};
+    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), static_cast<size_t>(n_ids) * sizeof(int)), "draft vocab ids", err) ||
+        !cu_ok(cudaMemcpy(I.d_screen_ids, ids.data(), static_cast<size_t>(n_ids) * sizeof(int), cudaMemcpyHostToDevice), "draft vocab ids H2D", err) ||
+        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "draft vocab idx", err)) {
+        if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
+        if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+        return false;
+    }
+    I.screen_rows = n_ids;
+    I.use_screen = true;
+    I.draft_mode = mode;
     return true;
 }
 
