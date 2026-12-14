@@ -4091,7 +4091,9 @@ work-group size if needed.
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
         prof_mark(6);
-        if (drain_every && !prof_on && (li % (size_t) drain_every) == 0) st->wait_and_throw();
+        // (never while a command graph records: the serve path submits a whole token as one graph, which already
+        // avoids the back-pressure this drain exists for)
+        if (drain_every && !prof_on && !graph_mode && (li % (size_t) drain_every) == 0) st->wait_and_throw();
     }
     catch (sycl::exception const &exc) {
       std::cerr << exc.what() << "Exception caught at file:" << __FILE__
