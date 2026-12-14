@@ -927,7 +927,7 @@ def _cfg_context(cfg: dict) -> int | None:
 
 def launch_info(name: str | None = None) -> dict | None:
     """Address, key and model name of a launch that is running (or the named preset), for `connect` and the monitor's Connect view."""
-    from strata_cli.launch import store
+    from strata_cli.launch import access, store
     running = running_launches()
     pick = None
     if name:
@@ -945,7 +945,10 @@ def launch_info(name: str | None = None) -> dict | None:
     if pick is None and preset is None:
         return None
     port = (pick or {}).get("port") or (preset.port if preset else S.DEFAULT_PORT)
-    return {"url": (pick or {}).get("url") or f"http://127.0.0.1:{port}", "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
+    url = (pick or {}).get("url") or f"http://127.0.0.1:{port}"
+    urls = access.urls_for(S.LaunchSettings(access="lan", port=port)) if (pick or {}).get("host") == "0.0.0.0" else [url]
+    return {"url": url, "urls": urls, "lan_url": urls[1] if len(urls) > 1 else None,
+            "key": (cfg.get("api_key") if str(cfg.get("api_key") or "").strip().lower() != "none" else None) or (preset.api_key if preset else None),
             "model": cfg.get("model_name") or "strata", "context": _cfg_context(cfg), "running": bool(pick), "name": (pick or {}).get("name") or (preset.name if preset else None),
             "port": port, "access": preset.access if preset else None}
 
@@ -1062,6 +1065,12 @@ def run_launch(a: argparse.Namespace) -> int:
                     backend_note = (f"The engine for {made} cards is used, now and next time. "
                                     "`strata launch --backend auto` goes back to the PC's own choice.")
         try:
+            from strata_control import feed_models, intel_app
+            if intel_app.engine_is_intel():              # only an Intel PC needs it: the SYCL tier list is the one decision that waits for the feed's engine (the other backends use the release's own default)
+                feed_models.keep_feed()                   # read once, kept like the app's update check keeps it
+        except Exception:                                 # noqa: BLE001 - the list works without it
+            pass
+        try:
             catalog = Catalog()
         except CatalogUnavailable as e:
             catalog = None
@@ -1138,7 +1147,7 @@ def run_launch(a: argparse.Namespace) -> int:
                 _say(f"  download  {(plan.get('download') or {}).get('text', '')}")
                 if plan.get("drafting"):
                     _say(f"  drafting  {plan['drafting'].replace('Drafting: ', '', 1)}")
-                tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune
+                tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune if s.tune == "skip" or runner.tuning_applies() else "skipped (no tuning settings)"
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
                      + ("    API key on" if s.api_key else ""))
                 for n in notes:
@@ -1279,6 +1288,17 @@ def _connect_write(harness, out, a, machine: bool):
             return results, 1, f"Could not write {path}: {exc.strerror or exc}."
     return results, 0, ("Dry run: nothing was written." if dry_run else None)
 
+def _connect_vision(url: str, model: str) -> bool:
+    from strata_cli.client import ClientError, Endpoint
+    from strata_cli.launch.harness import server_root
+
+    try:
+        health = Endpoint(server_root(url), timeout=1.0).get("/health")
+    except (ClientError, ValueError):
+        return False
+    return health.get("service") == "strata" and health.get("model") == model and health.get("images") is True
+
+
 def run_connect(a: argparse.Namespace) -> int:
     from strata_cli.launch import harness
     machine = a.output == "json"
@@ -1306,7 +1326,7 @@ def run_connect(a: argparse.Namespace) -> int:
     key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
     model = a.model or info.get("model") or "strata"
     context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context)
+    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
     out = harness.render(h, tgt)
     shown_key = key if a.show_key else None
     if machine:

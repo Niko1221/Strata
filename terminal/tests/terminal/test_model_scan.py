@@ -203,6 +203,67 @@ class RenamedAndMissing(Base):
         self.assertEqual(len(list(self.folder.iterdir())), 1)
 
 
+class OwnSplitSets(Base):
+    """#8670, #8272, #8364, #8672: a two-shard set of the person's own whose shard 2 is only the per-layer table is complete, not "shard 2 missing"."""
+
+    first = "custom-00001-of-00002.gguf"
+    second = "custom-00002-of-00002.gguf"
+
+    def test_a_ple_only_shard_2_is_part_of_the_set(self):
+        self.put(self.first, gguf_bytes(arch="llama", split=(0, 2), tensors=(("token_embd.weight", 0),)))
+        self.put(self.second, gguf_bytes(arch="llama", split=(1, 2), tensors=(("per_layer_token_embd.weight", 0),)))
+        r = model_scan.scan(self.folder, registry=scaled_registry({}))
+        self.assertEqual({f["name"]: f["role"] for f in r["files"]}[self.second], "ple")
+        b = r["builds"][0]
+        self.assertEqual(b["missing"], [])
+        self.assertEqual(b["state"], "complete")
+        self.assertTrue(b["custom"])                      # the app offers "Use as my own build"; Start would post an install with no family
+        self.assertFalse(b["can_start"])
+        self.assertIsNone(r["use"])
+        self.assertEqual([f["name"] for f in b["files"]], [self.first, self.second])
+        self.assertNotIn(str(self.folder / self.second), r["other"])
+        self.assertFalse(any("companion" in p for p in r["problems"]))
+
+    def test_a_ple_file_with_other_split_numbers_does_not_fill_the_slot(self):
+        self.put(self.first, gguf_bytes(arch="llama", split=(0, 2), tensors=(("token_embd.weight", 0),)))
+        self.put(self.second, gguf_bytes(arch="llama", split=(0, 3), tensors=(("per_layer_token_embd.weight", 0),)))
+        r = model_scan.scan(self.folder, registry=scaled_registry({}))
+        b = r["builds"][0]
+        self.assertFalse(b["can_start"])
+        self.assertEqual([m["name"] for m in b["missing"]], [self.second])
+
+    def test_a_numbered_ple_file_alone_is_still_a_companion(self):
+        self.put(self.second, gguf_bytes(arch="llama", split=(1, 2), tensors=(("per_layer_token_embd.weight", 0),)))
+        r = model_scan.scan(self.folder, registry=scaled_registry({}))
+        self.assertEqual(r["builds"], [])
+        self.assertIn(str(self.folder / self.second), r["other"])
+
+    def test_a_set_with_no_known_family_never_offers_start(self):
+        """#8363: Start posted an install with family '' ("Family must be one of ... (got '')"); such a set is the person's own build."""
+        for i in (1, 2, 3):
+            self.put(f"mine-{i:05d}-of-00003.gguf", gguf_bytes(arch="llama", split=(i - 1, 3), tensors=(("token_embd.weight", 0),)))
+        r = model_scan.scan(self.folder, registry=scaled_registry({}))
+        b = r["builds"][0]
+        self.assertEqual(b["missing"], [])
+        self.assertFalse(b["can_start"])
+        self.assertTrue(b["custom"])
+        self.assertIsNone(r["use"])
+
+    def test_a_published_build_takes_the_other_per_layer_table(self):
+        """#8650: Unsloth's Q8_0 table under the UD-Q4_K_XL name (size of the Q6_K_XL table): the Q4_K_XL set is complete, setup is told that file."""
+        files = q4.gguf_files("UD-Q4_K_XL")
+        q8 = q4.GGUF_PLE_SHARDS["Q8_0"][0]
+        contents = {files["shard1"][0]: gguf_bytes(split=(0, 2), tensors=(("token_embd.weight", 0),), extra=b"trunk"),
+                    q8: gguf_bytes(arch="qwen4exp", split=(1, 2), tensors=(("per_layer_token_embd.weight", 0),), extra=b"the Q8_0 table")}
+        self.put(files["shard1"][0], contents[files["shard1"][0]])
+        self.put(files["shard2"][0], contents[q8])        # the Q8_0 table under the name of the IQ4_NL one
+        r = model_scan.scan(self.folder, registry=scaled_registry(contents))
+        b = next(x for x in r["builds"] if x["model"] == "UD-Q4_K_XL")
+        self.assertNotIn("shard2", [m["role"] for m in b["missing"]])
+        self.assertTrue(b["can_start"])
+        self.assertEqual(r["use"]["files"]["shard2"], str(self.folder / files["shard2"][0]))
+
+
 class RoleNames(Base):
     def test_the_second_file_of_a_ud_gguf_and_a_ple_gguf_are_per_layer_embeddings_never_an_n_gram_table(self):
         for role in ("shard2", "ple"):

@@ -117,9 +117,32 @@ def validate_overrides(overrides: object) -> dict:
     return overrides
 
 
+def hand_set_keys(profile: dict) -> list:
+    """The overrides a person set by hand (`strata profile set`, the control app, an edit). A launch never overwrites these (#8489).
+    A profile without the marker (made before it existed) has none: every value in it counts as written by a launch."""
+    overrides = profile.get("overrides") or {}
+    return [k for k in (profile.get("hand_set") or []) if k in overrides]
+
+
+def with_hand_set(current: dict, proposed: dict) -> dict:
+    """`proposed` (a person's change to `current`) with every override whose value the change set or changed marked as set by hand;
+    a key the change removed is no longer marked, so a launch may write it again."""
+    before, after = current.get("overrides") or {}, proposed.get("overrides") or {}
+    marked = {k for k in hand_set_keys(current) if k in after} | {k for k, v in after.items() if before.get(k) != v}
+    out = {k: v for k, v in proposed.items() if k != "hand_set"}
+    if marked:
+        out["hand_set"] = sorted(marked)
+    return out
+
+
 def validate_profile(value: object, *, expected_name: str | None = None) -> dict:
-    if not isinstance(value, dict) or set(value) != {"schema_version", "id", "source_config", "overrides"}:
+    if not isinstance(value, dict) or not {"schema_version", "id", "source_config", "overrides"} <= set(value) \
+            or set(value) - {"schema_version", "id", "source_config", "overrides", "hand_set"}:
         raise ProfileError("profile needs schema_version, id, source_config and overrides")
+    if "hand_set" in value:
+        marked = value["hand_set"]
+        if not isinstance(marked, list) or any(not isinstance(k, str) or k not in OVERRIDE_KEYS for k in marked) or len(set(marked)) != len(marked):
+            raise ProfileError("hand_set must list supported serving settings once each")
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         raise ProfileError("unsupported profile schema version")
     name = _name(value["id"] if isinstance(value["id"], str) else "")
@@ -322,7 +345,8 @@ def set_values(name: str, assignments: list[str]) -> tuple[dict, str, str]:
 def propose_values(name: str, assignments: list[str]) -> tuple[dict, str]:
     current, revision = load(name)
     changed = {key: value for key, value in (parse_assignment(item) for item in assignments)}
-    proposed = {**current, "overrides": {**current["overrides"], **changed}}
+    proposed = with_hand_set(current, {**current, "overrides": {**current["overrides"], **changed}})
+    proposed["hand_set"] = sorted(set(proposed.get("hand_set", [])) | set(changed))      # set by hand, also when the value was already there
     validate_profile(proposed, expected_name=name)
     return proposed, revision
 
@@ -387,6 +411,8 @@ def edit(name: str) -> tuple[dict, str, str]:
             keep_draft = True
             raise ProfileError(f"edited profile is not valid JSON ({type(exc).__name__}); draft kept at {temp_name}") from None
         try:
+            if isinstance(proposed, dict) and isinstance(proposed.get("overrides"), dict) and proposed.get("hand_set") == current.get("hand_set"):
+                proposed = with_hand_set(current, proposed)          # the person did not touch the marker: what they changed in the overrides is theirs
             saved, new_revision = save(name, proposed, expected_revision=revision)
         except ProfileError as exc:
             keep_draft = True

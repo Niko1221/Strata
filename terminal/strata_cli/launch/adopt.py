@@ -12,6 +12,7 @@ a qwen4exp model laid out like Unsloth's sets, or a model of its own shape on th
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -473,6 +474,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
                         notes.append(fr.line)
             if intel_driver() == "i915":
                 args += ["--ple-io", "ram", "--vram-reserve-mib", reserve]
+            elif os.environ.get("STRATA_INTEL_RESIDENT_ARENA") == "1":
+                args += ["--vram-reserve-mib", reserve]
             else:
                 args += ["--stream-experts", "--vram-reserve-mib", reserve]
     exe = "component:strata-engine"

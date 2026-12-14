@@ -353,15 +353,17 @@ class Install(unittest.TestCase):
 
     def test_the_menu_default_for_a_mac_follows_the_pool(self):
         rc, w, says, fetched, ran, root = self.run_install(model=None, ram=36)
-        self.assertEqual(w["cfg"]["model_name"], "qwen4-35b-a3b-balanced")          # a 36 GB Mac: the largest tier whose experts, dense half and cache fit what the pool keeps
+        self.assertEqual(w["cfg"]["model_name"], "qwen4-35b-a3b-compact")           # a 36 GB Mac: the largest tier whose experts, dense half and cache fit what the pool keeps (the v3 Balanced needs 40 GB)
+        rc, w, says, fetched, ran, root = self.run_install(model=None, ram=40)
+        self.assertEqual(w["cfg"]["model_name"], "qwen4-35b-a3b-balanced")
 
 
 class Fit(unittest.TestCase):
     def test_a_mac_tier_is_one_pool_with_the_ple_table_on_the_disk(self):
         rows = {r["build"]: r for r in qwen4_fit.rows(None, 36, unified=True, backend="metal")}
-        self.assertEqual({b: r["mode"] for b, r in rows.items()}, {"Compact": "unified", "Balanced": "unified", "Ultra": "drive"})       # nothing is refused: Ultra on a 36 GB Mac streams from the drive
+        self.assertEqual({b: r["mode"] for b, r in rows.items()}, {"Compact": "unified", "Balanced": "drive", "Ultra": "drive"})       # nothing is refused: the v3 Balanced and Ultra on a 36 GB Mac stream from the drive
         self.assertTrue(all(r["ple"] == "Q4" for r in rows.values()))
-        self.assertEqual([b for b, r in rows.items() if r["recommended"]], ["Balanced"])
+        self.assertEqual([b for b, r in rows.items() if r["recommended"]], ["Compact"])
         c, u = qwen4_fit.metal_pool_gib("Compact"), qwen4_fit.metal_pool_gib("Ultra")
         self.assertLess(c, u)
         self.assertGreater(c, 11.0)                                                     # about 8 GB of experts + 3.6 GB dense (Q4-METAL) + the cache and the work memory

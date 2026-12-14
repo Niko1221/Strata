@@ -53,13 +53,63 @@ inline uint64_t q4_mtp_reserve_mib_bw(int chunk, long long ctx, int slots, bool 
     return static_cast<uint64_t>(std::max(850.0, r));
 }
 
-// Blackwell DFlash2 reserve: pack weights (~145 MiB) + 5-layer KV ring & scratch (~85 MiB) = ~230 MiB
-// (0 MiB extra draft head VRAM because Ultra.strata's q4_vhead_bw S8_K bit-plane head is reused!), plus engine graphs/margin.
-constexpr double kDflash2WeightsAndScratchMib = 230.0;
-inline uint64_t q4_dflash2_reserve_mib(int chunk, int slots = 1) {
-    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
-    const double r = std::ceil(kDflash2WeightsAndScratchMib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
+// NVIDIA DFlash2 reserve: DF2P pack blob (~387 MiB for bf16-selector q4_0 pack, ~213 MiB for selq4 pack) +
+// 5-layer 2K KV rings (10 MiB) + block/head scratch (~22 MiB) + BwGpuSuffixIndex (4 MiB) + upload tile staging (12 MiB)
+// + 5 block-input tap rows per prefill chunk token (5 * 2048 * 4 B = 0.04 MiB/tok), plus verify-window graphs and margin.
+constexpr uint64_t kDflash2DefaultPackMib = 390;
+constexpr double kDflash2ScratchMib = 48.0;
+constexpr double kDflash2TapPerTokenMib = 0.04;
+
+// Additional VRAM (MiB) needed by Q4Dflash2 + Q4Dflash2Runner on top of an already-sized MTP reserve (which already holds graphs and margin).
+inline uint64_t q4_dflash2_extra_mib(int chunk, uint64_t pack_mib = kDflash2DefaultPackMib) {
+    const double c = static_cast<double>(std::max(chunk, 16));
+    const double p = static_cast<double>(std::max<uint64_t>(pack_mib, 64));
+    return static_cast<uint64_t>(std::ceil(p + kDflash2ScratchMib + kDflash2TapPerTokenMib * c));
+}
+
+inline uint64_t q4_dflash2_reserve_mib(int chunk, int slots = 1, uint64_t pack_mib = kDflash2DefaultPackMib, double lazy_per_token_mib = 0.0) {
+    const double c = static_cast<double>(std::max(chunk, 16));
+    const double p = static_cast<double>(std::max<uint64_t>(pack_mib, 64));
+    const double extra_chunk = std::max(0.0, c - 256.0) * (kMtpGraphsPerTokenMib + lazy_per_token_mib);
+    const double r = std::ceil(p + kDflash2ScratchMib + kDflash2TapPerTokenMib * c + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
     return static_cast<uint64_t>(std::max(720.0, r));
+}
+
+inline uint64_t q4_dflash2_resident_mib(int chunk, int slots = 1, uint64_t pack_mib = kDflash2DefaultPackMib, double lazy_per_token_mib = 0.0) {
+    return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_dflash2_reserve_mib(chunk, slots, pack_mib, lazy_per_token_mib);
+}
+
+struct Q4Dflash2Plan {
+    int chunk = 256;
+    uint64_t reserve_mib = 720;
+    bool drop_df2 = false;
+    std::vector<std::string> notes;
+};
+
+inline Q4Dflash2Plan q4_dflash2_plan(uint64_t free_mib, uint64_t model_mib, int chunk, bool chunk_explicit, uint64_t user_reserve_mib,
+                                     uint64_t pack_mib = kDflash2DefaultPackMib, double lazy_per_token_mib = 0.0) {
+    Q4Dflash2Plan p;
+    p.chunk = chunk;
+    auto line = [&](const std::string& s) { p.notes.push_back(s); };
+    if (!chunk_explicit && p.chunk > 256 && free_mib > 0 && free_mib < model_mib + 1500) {
+        line("prefill chunk " + std::to_string(p.chunk) + " -> 256 (the model does not fit the card's " + std::to_string(free_mib) + " MiB free memory: a bigger chunk would cost experts on the card)");
+        p.chunk = 256;
+    }
+    auto fits = [&](int c) { return free_mib == 0 || q4_dflash2_resident_mib(c, 1, pack_mib, lazy_per_token_mib) <= free_mib; };
+    if (!fits(p.chunk) && !chunk_explicit) {
+        int c = p.chunk;
+        while (c > 256 && !fits(c)) c /= 2;
+        if (c < p.chunk) { line("prefill chunk " + std::to_string(p.chunk) + " -> " + std::to_string(c) + " (the card's " + std::to_string(free_mib) + " MiB free memory is short for the DFlash2 drafter)"); p.chunk = c; }
+    }
+    if (!fits(p.chunk)) {
+        line("DFlash2 drafter off (the card's " + std::to_string(free_mib) + " MiB free memory cannot hold it beside the trunk at chunk " + std::to_string(p.chunk) + ")");
+        p.drop_df2 = true;
+        return p;
+    }
+    p.reserve_mib = std::max<uint64_t>(user_reserve_mib, q4_dflash2_reserve_mib(p.chunk, 1, pack_mib, lazy_per_token_mib));
+    if (p.reserve_mib > user_reserve_mib)
+        line("VRAM reserve " + std::to_string(user_reserve_mib) + " -> " + std::to_string(p.reserve_mib) + " MiB for the DFlash2 drafter (prefill chunk " + std::to_string(p.chunk) + ", pack " + std::to_string(pack_mib) + " MiB)");
+    return p;
 }
 
 // What must stay on the card besides the experts: the dense trunk and the engine's own buffers (measured on a 4090: 3273 MiB + 0.72 MiB per chunk token, about 350 MiB per extra slot) plus the reserve.

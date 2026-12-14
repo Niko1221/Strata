@@ -14,22 +14,35 @@
  */
 import { homedir, userInfo } from 'node:os';
 import { win32, posix } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { documentsFolder } from './model-directory-default.mjs';
+import { utf8Script } from './powershell-utf8.mjs';
+
+/** Windows: the Roaming and Local AppData folders as the SYSTEM names them. A folder redirected to another drive (a corporate Known Folder redirect, #7768) is not under <home>\AppData, and it is the account's own, not a sandbox's. */
+export function windowsKnownFolders() {
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', utf8Script("[Environment]::GetFolderPath('ApplicationData'); [Environment]::GetFolderPath('LocalApplicationData')")], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+  const [appData, localAppData] = out.split(/\r?\n/).map(s => s.trim());
+  return { appData: win32.isAbsolute(appData ?? '') ? appData : null, localAppData: win32.isAbsolute(localAppData ?? '') ? localAppData : null };
+}
 
 const TRUE = new Set(['1', 'true', 'yes', 'on']);
 
 /** The account's real home and the Strata folders in it, from the system's own answer (os.userInfo), not from the environment. */
-export function realProfile({ platform = process.platform, home = (() => { try { return userInfo().homedir; } catch { return homedir(); } })(), documents } = {}) {
+export function realProfile({ platform = process.platform, home = (() => { try { return userInfo().homedir; } catch { return homedir(); } })(), documents, known = null } = {}) {
   const p = platform === 'win32' ? win32 : posix;
   const folders = [p.join(home, '.strata')];
-  if (platform === 'win32') folders.push(p.join(home, 'AppData', 'Local', 'Strata'), p.join(home, 'AppData', 'Roaming', 'Strata'));
+  if (platform === 'win32') {
+    folders.push(p.join(home, 'AppData', 'Local', 'Strata'), p.join(home, 'AppData', 'Roaming', 'Strata'));
+    if (known?.localAppData) folders.push(p.join(known.localAppData, 'Strata'));      // the account's own folders when Windows redirects them
+    if (known?.appData) folders.push(p.join(known.appData, 'Strata'));
+  }
   else if (platform === 'darwin') folders.push(p.join(home, 'Library', 'Application Support', 'Strata'));
   else folders.push(p.join(home, '.local', 'share', 'strata'), p.join(home, '.config', 'strata'));
   const standard = p.join(home, 'Documents');
   const docs = documents ?? standard;
   folders.push(p.join(docs, 'Strata'));
   if (docs !== standard) folders.push(p.join(standard, 'Strata'));
-  return { platform, home, documents: docs, folders };
+  return { platform, home, documents: docs, folders, known };
 }
 
 const norm = (platform, value) => {
@@ -48,7 +61,7 @@ export function isRelocated(env, real) {
   const p = real.platform === 'win32' ? win32 : posix;
   const differs = (value, expected) => !!value && norm(real.platform, value) !== norm(real.platform, expected);
   if (real.platform === 'win32') {
-    return differs(env.LOCALAPPDATA, p.join(real.home, 'AppData', 'Local')) || differs(env.APPDATA, p.join(real.home, 'AppData', 'Roaming')) || differs(env.USERPROFILE, real.home);
+    return differs(env.LOCALAPPDATA, real.known?.localAppData ?? p.join(real.home, 'AppData', 'Local')) || differs(env.APPDATA, real.known?.appData ?? p.join(real.home, 'AppData', 'Roaming')) || differs(env.USERPROFILE, real.home);
   }
   return differs(env.HOME, real.home) || differs(env.XDG_DATA_HOME, p.join(real.home, '.local', 'share')) || differs(env.XDG_CONFIG_HOME, p.join(real.home, '.config'));
 }
@@ -97,8 +110,14 @@ export function applySandboxLayout(env = process.env, real = null, options = {})
   if (!real) {                                                   // the real Documents folder (the system's answer, OneDrive redirects included) is only asked for when the start is relocated
     const first = realProfile();
     if (!isRelocated(env, first)) return { relocated: false, base: null, derived: {}, folders: {}, problems: [] };
+    /* #7768: APPDATA / LOCALAPPDATA that differ from <home>\AppData\... may be the account's own redirected folders: ask Windows before calling this a sandbox. */
+    let known = null;
+    if (first.platform === 'win32') {
+      try { known = (options.knownFolders ?? windowsKnownFolders)(); } catch { known = null; }
+      if (known && !isRelocated(env, realProfile({ home: first.home, known }))) return { relocated: false, base: null, derived: {}, folders: {}, problems: [] };
+    }
     let docs; try { docs = (options.realDocuments ?? (() => documentsFolder({ env: {}, home: first.home })))(); } catch { docs = undefined; }   // the account's own home, not the relocated $HOME
-    real = realProfile({ documents: docs });
+    real = realProfile({ documents: docs, known });
   }
   const layout = sandboxLayout(env, real, options);
   if (!layout.relocated) return layout;

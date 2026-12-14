@@ -32,6 +32,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -227,15 +228,19 @@ struct PromptBufs {
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
     int ms = 1;
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
-    bool sxhl = false;           // sxmm: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
+    bool sxhl = false;           // sxmm/sxsg: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
     bool sxmm = false;           // the .strata experts of a chunk as matmul2d GEMMs on S_K weights (q4m_mm.metal); else the pair kernels
+    bool sxsg = false;           // M1-M4 simdgroup_half8x8 .strata prompt expert GEMMs (q4m_moe.metal, no MPP)
+    bool gwy = false;            // PR 2.4 Q4M_GDN_WY: WY chunked GC=32 simdgroup_matrix GDN prompt scan (gdn_cprep2 + gdn_cstate2)
+    bool rot_act = false;        // PR 2.4 Q4S_ROT_ACT: rotate fp16 prompt activations instead of de-rotating dense weights
     int C = 0, maxrows = 0, tm = 16;   // tm: the expert plan's tile height
     double gpu_ms = 0, host_ms = 0, mtp_ms = 0, hidden_ms = 0, emb_ms = 0, ple_ms = 0;   // hidden_ms: the host rows computed beside the GPU (pc_host_rows)
     int gu3[4] = {}, dn3[4] = {};
     mtl::Buffer R, R2, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
         stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
-        Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr, GU;
+        Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr, GU,
+        gwy_U, gwy_W, gwy_lg, gwy_M;
     // Buffer has no releasing destructor. Keep each allocation once for workspace growth.
     std::vector<mtl::Buffer> owned;
 };
@@ -307,7 +312,7 @@ public:
                    float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
     // ---- DFlash2 (dflash2.inc): the taps of the tapped layers and the drafter
-    bool taps_enable(const std::vector<int>& layers, std::string& err);
+    bool taps_enable(const std::vector<int>& layers, std::string& err, bool block_input = false);
     void taps_set_cb(int64_t first_pos, const std::function<bool(const float*, int64_t, int64_t, std::string&)>& cb) { tap_first_ = first_pos; tap_cb_ = cb; }
     const float* tap_dec_ptr() const { return tap_dec_.as<float>(); }
     bool tap_deliver(const mtl::Buffer& buf, int rows, int64_t pos0, std::string& err);
@@ -460,6 +465,7 @@ private:
     void df2_dump_write(int64_t s, int32_t anchor);
     void df2_prof(const std::vector<mtl::Dispatch>& ds);
     bool taps_on_ = false;
+    bool tap_block_input_ = false;
     std::vector<int> tap_layers_;
     int tap_slot_[64] = {};
     int ldf2_ = -1;
@@ -469,6 +475,7 @@ private:
     int64_t tap_first_ = 0;
     std::function<bool(const float*, int64_t, int64_t, std::string&)> tap_cb_;
     void tap_dispatch(std::vector<mtl::Dispatch>& ds, int l, const mtl::Buffer& R, const mtl::Buffer& bo, const mtl::Buffer& inj, const mtl::Buffer& out, int rows);
+    void tap_block_dispatch(std::vector<mtl::Dispatch>& ds, int l, const mtl::Buffer& x, uint32_t in_stride, const mtl::Buffer& out, int rows);
     mtl::Buffer& tap_pro_buf(int rows);
     int max_t_ = 1;
     int nexp_ = NEXP;   // the trunk's routed experts per layer (512, or 256 for the Coder); the MTP layer is always NEXP
@@ -1313,6 +1320,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     const std::string b = "blk." + std::to_string(l) + ".";
     // ---- the mixer: layer 1's read after the PLE is not applied again (its pending write was applied before it)
     gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !r_live_, XA_, false, ntok);
+    if (taps_on_ && tap_block_input_ && tap_slot_[l] >= 0 && loop_tap_here(l))
+        tap_block_dispatch(ds, l, XA_.b, N, tap_dec_, ntok);   // DFlash2: --draft-tap block-input (unrotated post-HC-mix input)
     act_rot(ds, XA_, N, ntok);
     r_live_ = false;
     if (l % G_QI != G_QI - 1) {
@@ -1531,7 +1540,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         fw.tg[0] = 128;
         if (!rot_) push(ds, fw);   // (rot_: plane 0 of XF_ is already FWHT128(x), the experts' input)
         const mtl::Buffer& xrb = rot_ ? XF_.b : sxr_;
-        static const bool sx_tiled = std::getenv("Q4M_DECODE_TILED") != nullptr;   // experts grouped by expert for decode windows too (dev switch)
+        static const int sx_tiled_env = [] {
+            const char* e = std::getenv("Q4M_DECODE_TILED");
+            if (!e) return -1;
+            if (!e[0]) return 1;
+            return std::atoi(e) != 0 ? 1 : 0;
+        }();
+        const bool sx_tiled = sx_tiled_env >= 0 ? (sx_tiled_env != 0) : (strata::core::q4_arch_enabled() && ntok > 1);   // multi-token verify windows group routed experts under STRATA_Q4_ARCH=1 (Q4M_DECODE_TILED=0/1 overrides)
         if (sx_tiled) {
             auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
                 mtl::Dispatch d;
@@ -1701,7 +1716,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, d);
     }
     loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);   // (strata_dual_coda_loop_v1: the MoE input to the MoE output)
-    if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
+    if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
 }
 
 namespace {
@@ -3578,6 +3593,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     for (int l = 0; l < G_NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
         hc_read(b + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        if (taps_on_ && tap_block_input_ && tap_slot_[l] >= 0) tap_block_dispatch(ds, l, p.mixed, N, tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2 block-input
         if (l % 4 != 3) {
             const int gi = l - l / 4;
             dq(TN(b + "attn_qkv.weight"), p.Wqkv);
@@ -3747,7 +3763,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const uint32_t oa[2] = {(uint32_t) T, N};
         D(PP(p.lib, "moe_out"), {mtl::Arg::B(p.yr), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv), mtl::Arg::B(p.bo), mtl::Arg::V(oa)},
           (T * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
+        if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window, for T rows)
             const gguf::Tensor& tn = TN("blk.1.hc_attn_norm.weight");

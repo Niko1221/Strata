@@ -11,6 +11,7 @@
 //   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -32,7 +33,9 @@
 #include "q4_mtp_reserve.hpp"
 #include "q4_rdna23.hpp"
 #include "q4_moe_cpu_rdna23.hpp"
+#include "q4_specmoeoff.hpp"
 #include "strata/core/rdna23_opt.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "q4_halo.hpp"
 
 #ifdef _WIN32
@@ -64,18 +67,19 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
-    std::string draft_kind, dflash2, draft_vocab, draft_tap, lookup_sizes;
+    std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
     int suffix_draft = 4;               // --suffix-draft N
     int draft_cap = 16;                 // --draft-cap N
-    float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; bool mtp_screen = false;
+    bool draft_cap_set = false, spec_set = false;
+    float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; int mtp_screen = -1;   // -1 = auto when STRATA_Q4_ARCH=1/STRATA_Q4_SCREEN_AUTO=1, 0 = off, 1 = forced on
     int mtp_vocab = 65536;
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
     int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
-    bool lookup_set = false, rdna23_selftest = false;
+    bool lookup_set = false, rdna23_selftest = false, specmoeoff_selftest = false;
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
@@ -90,7 +94,7 @@ struct Opts {
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
 #endif
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
-    bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
+    bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
     std::string eos_csv, bench_win;
@@ -102,6 +106,7 @@ struct Opts {
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
     bool vram_reserve_set = false;
     int parallel = 1;                   // --parallel N (--batch / --slots): batch slots
+    long long prefill_yield_tokens = -1;   // --prefill-yield-tokens N: -1 = not given (STRATA_PREFILL_YIELD_TOKENS decides; unset = off), 0 = off
     bool par_test = false;
     bool mtp_q4_selftest = false;       // --mtp-q4-selftest: the Q4_G64 draft-head GEMV against references (random data, no model)
     int embed_host = -1;                // --embed-host on|off|auto
@@ -124,6 +129,7 @@ int ignored_flag_arity(const std::string& a) {
     static const struct { const char* f; int n; } tab[] = {
         {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
         {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--threads", 1},   // (--ple-io is a real flag since strp; --batch is --parallel's alias)
+        {"--draft-mtp-spec", 1}, {"--draft-rule", 1}, {"--draft-mtp-min-p", 1},
         {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
     for (const auto& t : tab) if (a == t.f) return t.n;
     return -1;
@@ -181,6 +187,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--ram-reserve-mib") g_ram_reserve_mib = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next())));
         else if (a == "--ring-slots") o.ring_slots = std::atoi(next());
         else if (a == "--parallel" || a == "--batch" || a == "--slots") o.parallel = std::atoi(next());   // batch slots (continuous batching); 1 = one request at a time
+        else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max<long long>(0, std::atoll(next()));   // --parallel: a prompt pass beside decoding slots reads at most N tokens (prefill_yield.hpp)
         else if (a == "--par-test") o.par_test = true;   // --prompts FILE --gen N --parallel P: the prompts alone, then in batch slots together: per-slot ids compared, aggregate tok/s
         else if (a == "--ids") o.ids_csv = next();
         else if (a == "--ids-file") o.ids_file = next();
@@ -190,14 +197,15 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--draft") o.draft_kind = next();
         else if (a == "--draft-model" || a == "--dflash2") o.dflash2 = next();
-        else if (a == "--draft-vocab") o.draft_vocab = next();
+        else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
+        else if (a == "--draft-fallback") o.draft_fallback = next();
         else if (a == "--draft-tap") o.draft_tap = next();
         else if (a == "--draft-conf") o.draft_conf = static_cast<float>(std::atof(next()));
-        else if (a == "--draft-cap") o.draft_cap = std::atoi(next());
+        else if (a == "--draft-cap" || a == "--mtp-max-t") { o.draft_cap = std::atoi(next()); o.draft_cap_set = true; }
         else if (a == "--tree") { const int v = std::atoi(next()); o.df2_tree_n = (v <= 0) ? 8 : (v == 1 ? 16 : std::min(16, std::max(2, v))); }
         else if (a == "--suffix-draft") o.suffix_draft = std::atoi(next());
         else if (a == "--lookup-sizes") o.lookup_sizes = next();
-        else if (a == "--spec") o.spec = std::atoi(next());
+        else if (a == "--spec") { o.spec = std::atoi(next()); o.spec_set = true; }
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
@@ -208,7 +216,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--rdna23-selftest") o.rdna23_selftest = true;
-        else if (a == "--mtp-screen") o.mtp_screen = true;
+        else if (a == "--specmoeoff-selftest") o.specmoeoff_selftest = true;
+        else if (a == "--mtp-screen") o.mtp_screen = 1;
+        else if (a == "--no-mtp-screen") o.mtp_screen = 0;
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(next()));
         else if (a == "--top-k") o.top_k = std::atoi(next());
@@ -229,6 +239,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
+        else if (a == "--qsa-lsa") o.qsa_lsa = true;
         else if (a == "--version") o.version = true;
         else if (a == "--features") o.features = true;
         else if (a == "--mtp-q4-selftest") o.mtp_q4_selftest = true;
@@ -307,9 +318,16 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+    if (o.qsa_lsa) strata::kernels::qsa_ward_lsa_set(true);
     if (o.rdna23_selftest || (gpu::rdna23_master_enabled() && std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {   // the variable only with STRATA_RDNA23=1 (a server with it set must not exit)
         std::string rep;
         const bool ok = cpu::rdna23_cpu_moe_selftest(rep);
+        std::printf("%s\n", rep.c_str());
+        return ok ? 0 : 1;
+    }
+    if (o.specmoeoff_selftest) {
+        std::string rep;
+        const bool ok = specmoeoff::specmoeoff_selftest(o.device, rep);
         std::printf("%s\n", rep.c_str());
         return ok ? 0 : 1;
     }
@@ -323,11 +341,6 @@ int main(int argc, char** argv) {
     }
     // REVIEW-NV M3: the #8211 suffix index (8 ways + the 6-gram table) only with the switch on; otherwise the 0.1.75.1 index
     strata::spec::SuffixDrafter::set_v2_default(bw::enabled(o.device));
-    const bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
-    if (want_df2 && o.mtp.empty()) {
-        const uint64_t df2_res = q4_dflash2_reserve_mib(o.max_tokens, std::max(1, o.parallel));
-        if (o.vram_reserve_mb < df2_res) o.vram_reserve_mb = df2_res;
-    }
     // the CPU side of STRATA_RDNA23 in the shared code (ngram.cpp's row dedup reads strata::core::rdna23_cpu_active) follows this card's guard, as generate.cpp does it for strata
     if (gpu::rdna23_master_enabled() && !gpu::rdna23_check_device(o.device).active) strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
     if (o.mtp.empty() && !o.vram_reserve_set && gpu::rdna23_check_device(o.device).active) {
@@ -342,15 +355,19 @@ int main(int argc, char** argv) {
     if (o.serve && !o.mtp.empty() && o.spec > 0 && !gpu::rdna23_mtp_on(o.device)) {
 #ifdef _WIN32
         if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
-        if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
+        if (!strata::core::q4_arch_enabled() && !std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
 #else
         setenv("STRATA_Q4_GRAPH", "1", 0);
-        setenv("STRATA_Q4_ONE_STREAM", "1", 0);
+        if (!strata::core::q4_arch_enabled()) setenv("STRATA_Q4_ONE_STREAM", "1", 0);
 #endif
     }
 #endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
+#if defined(STRATA_USE_HIP)
     if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=%s\n", Q4LITE_VERSION); return 0; }
+#else
+    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=%s\n", Q4LITE_VERSION); return 0; }
+#endif
     if (o.mtp_q4_selftest) { std::string rep; const bool ok = mtp_q4_selftest(o.device, rep); std::printf("%smtp-q4-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL"); return ok ? 0 : 1; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
@@ -429,6 +446,19 @@ int main(int argc, char** argv) {
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
+    bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
+    if (want_df2 && (!o.loop_file.empty() || o.loop_passes >= 2)) {
+        std::fprintf(stderr, "q4lite: --loop: the DFlash2 drafter is off while the Loop runs\n");
+        want_df2 = false;
+    }
+    if (want_df2 && o.parallel > 1) {
+        std::fprintf(stderr, "strata-q4-lite: DFlash2 does not run with --parallel %d yet; falling back to %s\n",
+                     o.parallel, !o.mtp.empty() ? "MTP" : "batched decode");
+        want_df2 = false;
+    }
+    if (want_df2 && o.draft_fallback == "none" && !o.mtp.empty()) {
+        o.mtp.clear();
+    }
     if (!o.mtp.empty()) {   // CUDA and HIP
         // The drafter's scratch + KV, its weights and experts, the verify-window graphs and the engine's prefill workspace are allocated AFTER the experts took the card, so they come out of the VRAM reserve,
         // and the reserve of 1000 MiB above (measured with chunk 256 and a short context on a 12 GB RTX 3060) does not cover them once the chunk is 512 / 1024 or the context is 128K ("MTP init: cudaMalloc (MTP
@@ -455,6 +485,33 @@ int main(int argc, char** argv) {
             o.vram_reserve_mb = res;
         }
     }
+    if (want_df2 && !o.info) {
+        std::error_code df_ec;
+        const std::uintmax_t df_b = std::filesystem::file_size(o.dflash2, df_ec);
+        const uint64_t pack_mib = (!df_ec && df_b > 0) ? static_cast<uint64_t>((df_b + (1ull << 20) - 1) >> 20) : kDflash2DefaultPackMib;
+        if (o.mtp.empty()) {
+            uint64_t tot_b = 0;
+            const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
+            uint64_t plan_free_mib = free_b >> 20;
+            if (o.vram_cap_mib > 0 && plan_free_mib > static_cast<uint64_t>(o.vram_cap_mib)) {
+                plan_free_mib = static_cast<uint64_t>(o.vram_cap_mib);
+            }
+            std::error_code fec;
+            const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
+            const Q4Dflash2Plan plan_d = q4_dflash2_plan(plan_free_mib, fec ? 0 : static_cast<uint64_t>(file_b >> 20),
+                                                         o.max_tokens, o.chunk_set, o.vram_reserve_mb, pack_mib,
+                                                         halo == 2 ? kHaloLazyPerTokenMib : 0.0);
+            for (const std::string& n : plan_d.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
+            o.max_tokens = plan_d.chunk;
+            if (plan_d.drop_df2) want_df2 = false;
+            else o.vram_reserve_mb = plan_d.reserve_mib;
+        } else {
+            const uint64_t extra_mib = q4_dflash2_extra_mib(o.max_tokens, pack_mib);
+            o.vram_reserve_mb += extra_mib;
+            std::fprintf(stderr, "strata-q4-lite: note: VRAM reserve +%llu MiB for DFlash2 beside MTP (now %llu MiB)\n",
+                         static_cast<unsigned long long>(extra_mib), static_cast<unsigned long long>(o.vram_reserve_mb));
+        }
+    }
     // STRATA_RDNA23's prefill stage buffer (q4_engine.cu ensure_pf_stage) is taken on the first prompt chunk, after the experts filled the card down to the reserve, so it
     // comes on top of the reserve computed above (the drafter's plan, or the RDNA23 bump).  An explicit --vram-reserve is the person's and is left as given.
     if (!o.vram_reserve_set && gpu::rdna23_pf_stage_on(o.device)) {
@@ -462,6 +519,12 @@ int main(int argc, char** argv) {
         o.vram_reserve_mb += st_mib;
         std::fprintf(stderr, "strata-q4-lite: note: VRAM reserve +%llu MiB for the STRATA_RDNA23 prefill stage buffer (now %llu MiB)\n", static_cast<unsigned long long>(st_mib),
                      static_cast<unsigned long long>(o.vram_reserve_mb));
+    }
+    if (!o.vram_reserve_set && (specmoeoff::specmoeoff_on() || specmoeoff::more_prefetch_on())) {
+        const uint64_t sm_mib = 64;   // double-buffered 2x24 MiB staging slab + MoRE/table scratch
+        o.vram_reserve_mb += sm_mib;
+        std::fprintf(stderr, "strata-q4-lite: note: VRAM reserve +%llu MiB for SpecMoEOff++ staging (now %llu MiB)\n",
+                     static_cast<unsigned long long>(sm_mib), static_cast<unsigned long long>(o.vram_reserve_mb));
     }
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
     Q4Vision vision;
@@ -509,13 +572,13 @@ int main(int argc, char** argv) {
     }
     bool auto_embed_host = (total0 < (20ull << 30));
     if (auto_embed_host) {
-        // Keep embed_tokens on GPU on 12-16 GB cards when --dflash2 is requested (DFlash2 requires GPU-resident
-        // embed_tokens and reserves VRAM via q4_dflash2_reserve_mib) or when STRATA_NV_Q4/STRATA_BW_Q4 is active
-        // and the entire model fits in VRAM with >= 1.5 GiB headroom (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080).
+        // Keep embed_tokens on GPU on 16 GB cards when the entire model fits in VRAM with >= 1.5 GiB headroom
+        // (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080). On 12 GB or partial-VRAM runs, embed_tokens stays
+        // in pinned host memory (preserving 520 MiB VRAM for hot experts) and Q4Dflash2 reads its rows via UVA.
         std::error_code ef_ec;
         const std::uintmax_t ef_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, ef_ec);
-        if ((want_df2 && free0 >= (4ull << 30)) ||
-            (bw::enabled(o.device) && !ef_ec && ef_b > 0 && free0 > static_cast<uint64_t>(ef_b) + (1536ull << 20))) {
+        const uint64_t eff_free0 = (o.vram_cap_mib > 0) ? std::min(free0, total0) : free0;
+        if ((want_df2 || bw::enabled(o.device)) && !ef_ec && ef_b > 0 && eff_free0 > static_cast<uint64_t>(ef_b) + (1536ull << 20)) {
             auto_embed_host = false;
         }
     }
@@ -542,6 +605,7 @@ int main(int argc, char** argv) {
     eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
+    eo.warm_df2_windows = want_df2;
     if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
     else if (!o.jobs.empty() && !o.capture && bw::enabled(o.device)) eo.logits_rows = std::min(o.max_tokens, 256);   // teacher-forced jobs use <= 160 rows; cap logits buffer so 2048/4096 chunks don't waste 2-4 GiB VRAM
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
@@ -610,9 +674,10 @@ int main(int argc, char** argv) {
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB (elastic)\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
-        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(eopt.floor_bytes, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
         const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
@@ -625,9 +690,10 @@ int main(int argc, char** argv) {
         if (!model.load_experts(f, plan, err)) { std::fprintf(stderr, "load experts: %s\n", err.c_str()); return 1; }
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
-        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        const bool allow_host_pack = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+        if (!std::getenv("STRATA_Q4_NO_PACK") && !(halo && !halo_pack) && (allow_host_pack || model.experts_host == 0) && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
         if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
-        std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
+        std::printf("%s, packed S8 %s %.2f GiB%s\n", model.report().c_str(), (model.packed_bytes > 0 && !model.head.p) ? "in-place" : "copies", model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
 
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
@@ -688,9 +754,20 @@ int main(int argc, char** argv) {
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
-        if (o.mtp_screen) {
+        const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
+        const bool no_screen_env = std::getenv("STRATA_Q4_NO_SCREEN") && std::getenv("STRATA_Q4_NO_SCREEN")[0] == '1';
+#if defined(STRATA_USE_HIP)
+        const bool auto_screen_dflt = false;
+#else
+        const bool auto_screen_dflt = (model.head.code != 8);
+#endif
+        const bool auto_screen = (strata::core::q4_arch_env_set("STRATA_Q4_SCREEN_AUTO")
+                                     ? strata::core::q4_arch_env_on("STRATA_Q4_SCREEN_AUTO")
+                                     : (strata::core::q4_arch_fast() && auto_screen_dflt)) && !no_screen_env;
+        const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen);
+        if (want_screen) {
             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
-        } else if (halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
+        } else if (o.mtp_screen != 0 && halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
             std::string serr;
             if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
         }
@@ -698,14 +775,25 @@ int main(int argc, char** argv) {
     }
     Q4Dflash2 df2;
     Q4Dflash2Runner df2_runner;
-    const bool use_df2 = want_df2;
-    const int eff_df2_tree_n = (o.df2_tree_n > 0) ? o.df2_tree_n : (bw::tree16_on(o.device) ? 16 : 8);
-    const float eff_draft_conf = (o.draft_conf >= 0.0f) ? o.draft_conf : (bw::enabled(o.device) ? 0.35f : 0.0f);
+    bool use_df2 = want_df2;
+    int eff_df2_tree_n = (o.df2_tree_n > 0) ? o.df2_tree_n : (bw::tree16_on(o.device) ? 16 : (o.spec_set ? std::max(2, std::min(16, o.spec)) : 8));
+    if (o.draft_cap_set && o.draft_cap > 0) eff_df2_tree_n = std::max(2, std::min(eff_df2_tree_n, o.draft_cap));
+    const float eff_draft_conf = (o.draft_conf >= 0.0f) ? o.draft_conf : 0.35f;
     if (use_df2) {
-        if (!df2.load(o.dflash2, o.device, err)) { std::fprintf(stderr, "DFlash2 load: %s\n", err.c_str()); return 1; }
-        if (!df2.init(model, eng.stream(), err)) { std::fprintf(stderr, "DFlash2 init: %s\n", err.c_str()); return 1; }
-        if (!o.serve && !df2_runner.init(eng, df2, err)) { std::fprintf(stderr, "DFlash2 runner: %s\n", err.c_str()); return 1; }
-        std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
+        bool df2_ok = df2.load(o.dflash2, o.device, err);
+        if (df2_ok && !o.draft_tap.empty()) df2.set_tap_style(o.draft_tap);
+        if (df2_ok) df2_ok = df2.init(model, eng.stream(), err);
+        if (df2_ok) df2_ok = df2_runner.init(eng, df2, err);
+        if (!df2_ok) {
+            std::fprintf(stderr, "strata-q4-lite: DFlash2 unavailable (%s); falling back to %s\n",
+                         err.c_str(), use_mtp ? "MTP" : "plain decode");
+            df2_runner.destroy();
+            df2.destroy();
+            use_df2 = false;
+            err.clear();
+        } else {
+            std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
+        }
     }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);
@@ -822,10 +910,18 @@ int main(int argc, char** argv) {
         }
         if (use_df2) {
             sc.dflash2 = &df2;
+            sc.df2_runner = &df2_runner;
             sc.df2_tree_n = eff_df2_tree_n;
             sc.draft_conf = eff_draft_conf;
         }
         sc.slots = eng.slots();
+        // STRATA_PREFILL_YIELD_TOKENS / --prefill-yield-tokens (opt-in; off = the passes read cfg.chunk tokens, as before)
+        sc.prefill_yield_tokens = strata::program::prefill_yield::tokens_setting(o.prefill_yield_tokens, std::getenv("STRATA_PREFILL_YIELD_TOKENS"), std::getenv("STRATA_Q4_ARCH"));
+        sc.prefill_yield_exact = strata::program::prefill_yield::exact_setting(std::getenv("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
+        if (sc.prefill_yield_tokens > 0 && sc.slots > 1)
+            std::fprintf(stderr, "strata-q4-lite: prefill yield: a prompt pass beside decoding slots reads %d tokens (of %d)%s\n",
+                         strata::program::prefill_yield::q4_pass_tokens(sc.chunk, sc.prefill_yield_tokens, sc.prefill_yield_exact, true), sc.chunk,
+                         sc.prefill_yield_exact ? " (exact: whole chunks)" : "");
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;
         // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
@@ -943,7 +1039,7 @@ int main(int argc, char** argv) {
             if (sampled) {
                 SpecSampling sp;
                 sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-                if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+                if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err, o.spec_host)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
             } else if (!spec_generate_greedy(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sout, st, err, !o.spec_eager)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
             const double sp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() - st.total_ms / 1000.0;
             size_t first_diff = 0;

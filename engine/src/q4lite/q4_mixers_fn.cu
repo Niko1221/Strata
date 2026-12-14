@@ -5,6 +5,7 @@
 // state and the conv history are NOT written; the inputs are kept) and every attention layer with an undo record for the indexer's raw tail.  rollback(pos0, n_keep)
 // then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
 #include "q4_attn.hpp"
+#include "q4_arch_switches.hpp"
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_gdn.hpp"
@@ -80,15 +81,19 @@ public:
         size_t total = 0;
         auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
         const size_t M = (size_t) maxn_;
-        const size_t proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
-                            al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
+        const size_t gdn_proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * c.val_dim() * 4);
+        const size_t attn_proj = al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) + al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
+        const bool alias_mix = arch::scratch_alias_on();
+        const size_t mix_union = alias_mix ? std::max(gdn_proj + gsc, attn_proj + asc) : 0;
+        const size_t proj = alias_mix ? 0 : (al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
+                            al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4));
         max_ver_n_ = (opt.allow_wide_win && bw::wide_win_on(opt.device) && maxn_ >= kGdnVerifyWideMax) ? kGdnVerifyWideMax : kGdnVerifyMax;
         const size_t gdn_st_b = use_gdn_bf16_ ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
         size_t per_gdn = al(gdn_st_b) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
         ke_ = opt.kv_elastic;
         device_ = opt.device;
-        elastic_ix_ = (ke_ != nullptr) && bw::elastic_on(opt.device);
+        elastic_ix_ = (ke_ != nullptr) && (bw::elastic_on(opt.device) || q4_elastic_ix_enabled());
         const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
                                             : (ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_));
@@ -100,7 +105,7 @@ public:
         const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_, max_ver_n_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_, max_ver_n_));
         KW_ = (S_ > 1 && !use_batched_) ? std::min(8, S_) : 0;   // worker streams of the batched recurrences (0 when STRATA_HALO_Q4 single-stream batched path is active)
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
-        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
+        total = (alias_mix ? mix_union : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
@@ -109,19 +114,44 @@ public:
         }
         uint8_t* p = (uint8_t*) arena_;
         auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return (void*) r; };
-        pj_qkv_ = (float*) take((size_t) maxn_ * c.conv_dim() * 4);
-        pj_z_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
-        pj_a_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
-        pj_b_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
-        pj_y_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
-        pj_q_ = (float*) take((size_t) maxn_ * 2 * c.q_dim() * 4);
-        pj_k_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
-        pj_v_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
-        pj_ix_ = (float*) take((size_t) maxn_ * as_.ix_width() * 4);
-        pj_o_ = (float*) take((size_t) maxn_ * c.q_dim() * 4);
-        pj_r_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
-        gdn_assign_scratch(take(gsc));
-        if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
+        if (alias_mix) {
+            // Phase 2 PR 2.4: GDN and QSA layers have strictly disjoint lifetimes -> alias projections & scratch in one union slab!
+            uint8_t* ubase = (uint8_t*) take(mix_union);
+            uint8_t* pg = ubase;
+            auto take_g = [&](size_t b) { uint8_t* r = pg; pg += al(b); return (void*) r; };
+            pj_qkv_ = (float*) take_g((size_t) maxn_ * c.conv_dim() * 4);
+            pj_z_   = (float*) take_g((size_t) maxn_ * c.val_dim() * 4);
+            pj_a_   = (float*) take_g((size_t) maxn_ * gs_.hv * 4);
+            pj_b_   = (float*) take_g((size_t) maxn_ * gs_.hv * 4);
+            pj_y_   = (float*) take_g((size_t) maxn_ * c.val_dim() * 4);
+            pj_r_   = (float*) take_g((size_t) maxn_ * c.val_dim() * 4);
+            gdn_assign_scratch(take_g(gsc));
+            uint8_t* pa = ubase;
+            auto take_a = [&](size_t b) { uint8_t* r = pa; pa += al(b); return (void*) r; };
+            pj_q_   = (float*) take_a((size_t) maxn_ * 2 * c.q_dim() * 4);
+            pj_k_   = (float*) take_a((size_t) maxn_ * c.kv_dim() * 4);
+            pj_v_   = (float*) take_a((size_t) maxn_ * c.kv_dim() * 4);
+            pj_ix_  = (float*) take_a((size_t) maxn_ * as_.ix_width() * 4);
+            pj_o_   = (float*) take_a((size_t) maxn_ * c.q_dim() * 4);
+            // attn also uses pj_r_ for fwht128(pj_o_, pj_r_) - place after pj_o_ inside QSA union slice (non-overlapping with pj_o_)
+            if (!attn_scratch_assign(as_, maxn_, max_ctx_, take_a(asc), asc_)) { err = "attn scratch"; return false; }
+            // Keep pj_r_ safely disjoint from pj_o_: reserve maxn_ * val_dim after pj_o_ in QSA layout as well
+            // (pj_r_ in GDN layout starts at conv+val+2*hv+val = 8192+4096+64+4096 = 16448 floats; QSA pj_q+k+v+ix+o = 8192+512+512+640+4096 = 13952 floats < 16448!)
+        } else {
+            pj_qkv_ = (float*) take((size_t) maxn_ * c.conv_dim() * 4);
+            pj_z_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+            pj_a_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
+            pj_b_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
+            pj_y_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+            pj_q_ = (float*) take((size_t) maxn_ * 2 * c.q_dim() * 4);
+            pj_k_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
+            pj_v_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
+            pj_ix_ = (float*) take((size_t) maxn_ * as_.ix_width() * 4);
+            pj_o_ = (float*) take((size_t) maxn_ * c.q_dim() * 4);
+            pj_r_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+            gdn_assign_scratch(take(gsc));
+            if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
+        }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
         if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
         wst_.assign(KW_, nullptr); wev_.assign(KW_, nullptr); wg_.assign(KW_, {}); wa_.assign(KW_, {}); wd_.assign(KW_, {});
@@ -318,12 +348,14 @@ public:
                 cudaMemset(pj_v_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) max_ver_n_ * as_.ix_width() * 4);
                 // REVIEW-NV M6a: n = 2..4 as in 0.1.75.1 (the MTP K=2 / 3 windows); 8, 12, 16 (and 32 / 64) only when STRATA_NV_Q4 is on for this card
-                // (DFlash2, Tree16, the TC verify and the wide windows use them).  A failure above 4 turns off only the windows above 4.
+                // or when DFlash2 was explicitly selected (`opt.warm_df2_windows`).  A failure above 4 turns off only the windows above 4.
                 std::vector<int> warm_ns = {2, 3, 4};
-                if (bw::enabled(device_)) {
+                if (bw::enabled(device_) || opt.warm_df2_windows) {
                     for (int n : {8, 12, 16}) warm_ns.push_back(n);
-                    if (max_ver_n_ >= 32) warm_ns.push_back(32);
-                    if (max_ver_n_ >= 64) warm_ns.push_back(64);
+                    if (bw::enabled(device_)) {
+                        if (max_ver_n_ >= 32) warm_ns.push_back(32);
+                        if (max_ver_n_ >= 64) warm_ns.push_back(64);
+                    }
                 }
                 for (int n : warm_ns) {
                     if (!win_ok_ || (n > 4 && !win_wide_ok_)) break;
@@ -423,7 +455,8 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
-        if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        else if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
         gpu::bw_gdn_batch_step(gs_, gdn_[il].w, d_gdn_S_tab_ + static_cast<size_t>(il) * S_,
                                d_gdn_hist_tab_ + static_cast<size_t>(il) * S_, d_bslot_, B,
@@ -475,7 +508,8 @@ public:
         if (!(use_halo_ && B >= 16 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n &&
               gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, B, pj_z_, c.val_dim(), s)))
             gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
-        if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        else if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
         if (use_batched_ && B > 1) {
             std::vector<const GdnState*> sts(static_cast<size_t>(B));
@@ -575,7 +609,8 @@ public:
         const bool reuse_s = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
         if (!(reuse_s && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
             gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+        if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+        else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
@@ -642,14 +677,24 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
-        if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
-            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else {
-            L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
-            L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        bool gdn_in_fused = false;
+        if (!verify_mode_ && N >= 32 && arch::gdn_fuse_in_on(device_)) {
+            gdn_in_fused = gpu::dense_gemm_gdn_in_fused(
+                W.qkv.p, W.qkv.code, W.qkv.rows, W.z.p, W.z.code, W.z.rows,
+                W.a, W.b, gs_.hv, D_, xr, x, N, pj_qkv_, pj_z_, pj_a_, pj_b_,
+                arch::gdn_fuse_in_exact(), s);
+        }
+        if (!gdn_in_fused) {
+            gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+            if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
+                gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+            if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else {
+                L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
+                L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+            }
         }
         if (verify_mode_ && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
@@ -709,6 +754,7 @@ public:
     }
 
     bool decode_graph_ok() const override { return m_ != nullptr && !verify_mode_ && dec_ok_; }
+    void set_decode_active_blocks(int64_t active_blocks) override { decode_active_blocks_ = active_blocks; }
 
     // the position of the next decode token goes to the device (one 1-thread kernel); the host trackers move to the position after it
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
@@ -737,7 +783,7 @@ public:
         gemv_dense(W.k, xr, 1, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
-        if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
+        if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err, decode_active_blocks_)) return false;
         L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, 1, y, D_, s);
         return true;
@@ -790,7 +836,9 @@ public:
             gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
             gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
         }
-        if (n <= 16) {
+        if (W.a_bf16 && W.b_bf16) {
+            gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
+        } else if (n <= 16) {
             gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
         } else if (bw::exact_mode(device_)) {
             for (int off = 0; off < n; off += 16) {
@@ -895,7 +943,8 @@ public:
             gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
             gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
         }
-        if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
+        if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
+        else if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
         if (!gdn_verify_tree(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, d_parent, d_gdn_save, d_gdn_load, pj_y_, s, err)) return false;
         L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
@@ -1141,6 +1190,7 @@ private:
     int max_ver_n_ = kGdnVerifyMax;
     int device_ = 0;
     bool elastic_ix_ = false;
+    int64_t decode_active_blocks_ = -1;
     void* gdn_l2_base_ = nullptr;
     size_t gdn_l2_bytes_ = 0;
     cudaStream_t l2_pin_stream_ = nullptr;

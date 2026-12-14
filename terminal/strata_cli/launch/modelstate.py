@@ -31,6 +31,7 @@ class ModelState:
     folder: Path | None = None       # where the model lives now (its data folder), None when not installed
     on_disk_gb: float = 0.0          # weights already in the model's folder (a partial download)
     notes: list[str] = field(default_factory=list)
+    update: dict | None = None       # Qwen4-35B-A3B Compact / Balanced still the v2 file: qwen4_family.tier_update (the v3 file is offered; v2 stays valid and runs)
 
     @property
     def remaining_gb(self) -> float:
@@ -203,6 +204,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         fp = discovery.footprint(cfg, Path(config))
         st.installed = True
         st.folder = fp.data_dir
+        if family == "qwen4-35b-a3b":
+            from strata_control import qwen4_update
+            st.update = qwen4_update.update_for_config(cfg)             # the v2 Compact / Balanced is a whole install: the v3 update is offered (the mark of the Folder step and the models screen)
         gone = [m for m in fp.missing() if m.kind == "weights"]
         if gone:
             st.installed = False
@@ -261,7 +265,10 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 p = folder / n
                 part = folder / (n + ".part")
                 try:
-                    if p.is_file() and p.stat().st_size == expected and not part.exists():
+                    if p.is_file() and not part.exists() and family == "qwen4-35b-a3b" and fam_mod.generation_of(n, p.stat().st_size) == fam_mod.TIER_V2_NAME:
+                        got_weights += p.stat().st_size          # the earlier v2 Compact / Balanced: a whole, valid install (offered the v3 update, never called missing)
+                        st.update = fam_mod.tier_update(folder, fam_mod.build_of_file(n))
+                    elif p.is_file() and p.stat().st_size == expected and not part.exists():
                         got_weights += expected
                     elif part.is_file():
                         got_weights += min(part.stat().st_size, expected)

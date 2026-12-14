@@ -101,7 +101,8 @@ import { nativeGateway } from './native-gateway.mjs';
 import { nativeModelEntries } from './native-models.mjs';
 import { proxyCompletion } from './inference.mjs';
 import { apiPath } from './api-paths.mjs';
-import { findFreePort, listenProblem } from './ports.mjs';
+import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
+import { copyTree } from './copy-tree.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { createTimeSkip, measureFolder, timeskipRevisionMessage, imageTypeOf, forgetTrial } from './timeskip.mjs';
 
@@ -1395,6 +1396,8 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native'&&method==='PATCH')return json(res,200,await native.configure(await readBody(req)));
   if(path==='/api/native/ram-reserve'&&method==='GET')return json(res,200,native.ramReserve());
   if(path==='/api/native/ram-reserve'&&method==='POST')return json(res,200,native.saveRamReserve((await readBody(req))?.gib));
+  if(path==='/api/native/download-source'&&method==='GET')return json(res,200,native.downloadSource());
+  if(path==='/api/native/download-source'&&method==='POST')return json(res,200,native.saveDownloadSource((await readBody(req))?.source));
   if(path==='/api/native/model-port'&&method==='GET')return json(res,200,native.modelPort());
   if(path==='/api/native/model-port'&&method==='POST')return json(res,200,native.saveModelPort((await readBody(req))?.port??null));
   if(path==='/api/native/prompt-cache-spread'&&method==='GET')return json(res,200,native.promptCacheSpread());
@@ -1414,6 +1417,7 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/models-folder/resume'&&method==='POST'){const body=await readBody(req);return json(res,202,await native.finishInterruptedMove({stopRunning:body.stopRunning===true}));}
   if(path==='/api/native/models-folder/leave'&&method==='POST')return json(res,200,await native.leaveInterruptedMove());
   if(path==='/api/native/plan'&&method==='POST')return json(res,200,await native.plan(await readBody(req)));
+  if(path==='/api/native/reset-plan'&&method==='POST')return json(res,200,await native.resetPlan(await readBody(req)));
   if(path==='/api/native/operations'&&method==='POST'){if(storageChanging)return error(res,409,'Wait for the model folder check to finish.');const body=await readBody(req);return json(res,202,native.operation(body.kind,body.args));}
   if(path==='/api/native/engine-restart/dismiss'&&method==='POST')return json(res,200,native.dismissRestart());
   if(path==='/api/native/logs'&&method==='GET')return json(res,200,{logs:native.logs()});
@@ -2013,7 +2017,7 @@ async function api(req, res, path, method, url) {
     catch(e) { return error(res, 400, e.message); }
   }
   if (path === '/api/serving/share' && method === 'POST') {
-    try { const body = await readBody(req); if (body.enabled === true) await localShare.start(); else await localShare.stop(); return json(res, 200, serving.state()); }
+    try { const body = await readBody(req); if (body.enabled === true) await localShare.start(); else await localShare.stop(); serving.rememberSharing(body.enabled === true); return json(res, 200, serving.state()); }
     catch(e) { return error(res, 400, e.message); }
   }
   if (path === '/api/serving' && method === 'GET') return json(res, 200, serving.state());
@@ -2321,7 +2325,7 @@ async function api(req, res, path, method, url) {
         return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
       }
       mkdirSync(join(WORKSPACE, 'skills'), { recursive: true });
-      cpSync(chosen, dest, { recursive: true });
+      copyTree(chosen, dest);      // (not cpSync: a recursive cpSync of a path with non-Latin characters ends the host on Windows, #8466, copy-tree.mjs)
       return json(res, 200, { added: base });
     } catch (e) {
       // Dismissing the dialog is { cancelled: true } above; anything thrown here is a real problem.
@@ -3087,12 +3091,23 @@ server.on('error', error => {
   if (server.listening) { console.error(`[strata] ${error.message}`); return; }
   // a taken or Windows-reserved port: one plain sentence instead of a stack trace
   console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+  if (error?.code === 'EADDRINUSE') {
+    // #8819: the port is held by an App Host an earlier session left behind. It answers /api/health like a healthy host: leave it running and exit 0, and the shell
+    // that started this process attaches to it (desktop start_host) instead of showing "START FAILED". Anything else on the port stays the failure it was.
+    void appHostAnswers(PORT, HOST).then(answers => {
+      if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
+      process.exit(answers ? 0 : 1);
+    });
+    return;
+  }
   process.exit(1);
 });
 server.listen(PORT, HOST, () => {
   if (process.send) process.send({ type: 'strata-ready', port: PORT });
   // Engines a lost owner left behind (an earlier crash, an older version): ended after a PID + start time + command-line check.
   if (control && process.env.STRATA_PACKAGED === '1') control.cleanup().catch(() => {});
+  // #8065: sharing the person switched on stays on after a restart (the switch is off on a fresh install and after they turned it off).
+  if (serving.sharingWasOn()) localShare.start().catch(error => console.error(`[strata] sharing was not brought back: ${error.message}`));
   // A9: the first read of this PC (the graphics cards, the engine, the models: a few seconds) starts now, while the window is still opening,
   // instead of when the first page asks. The first-run "Your model" step then often finds the list ready. It reads only; nothing is downloaded.
   if (control && process.env.STRATA_PACKAGED === '1') Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
@@ -3127,6 +3142,16 @@ if (process.env.STRATA_EXIT_WITH_PARENT === '1') {
     try { process.kill(parent, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
   };
   setInterval(() => { if (gone()) void shutdown(); }, 1000).unref();
+}
+// #8819: the same, without guessing from a process id. The Windows/macOS shell starts the host with a pipe as its stdin and keeps the write end open for as long as it lives; the
+// system closes it when the shell ends in any way (window closed, crash, killed in Task Manager, logoff), which a probe of the parent's pid cannot promise (a pid the system gave to another
+// program, or one this user may not open, looks like a parent that is still there). End of input = the shell is gone: stop what this app started and leave.
+if (process.env.STRATA_EXIT_WITH_STDIN === '1') {
+  const lost = () => void shutdown();
+  process.stdin.on('end', lost);
+  process.stdin.on('close', lost);
+  process.stdin.on('error', lost);
+  process.stdin.resume();
 }
 
 export { server, VARIANTS };

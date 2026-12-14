@@ -2,6 +2,7 @@
 // what src/prefill/kernels.cu gives the header (constants, cp.async helpers), and the host function is gdn_rec_tc of kernels.cu without the fused-norm variants.
 #include "q4_gdn_tc.hpp"
 #include "q4_bw.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 
 #include <cuda_runtime.h>
 
@@ -63,23 +64,44 @@ template <int NTL>
 void tc_set_attr(size_t smem) {
     cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, NTL>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
 }
+void tc_set_attr_norm(size_t smem) {
+    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+}
 template <int NP, int NTL>
 void tc_set_attr_bw() {
     cudaFuncSetAttribute(gdn_tc_scan_kernel_bw<NP, NTL>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kTcScanSmemBw<NP, NTL>));
 }
 
+struct TcDevCaps {
+    int ready = 0;
+    int major = 0, sms = 0, smem = 0;
+};
+
 }  // namespace
 
-bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, cudaStream_t s) {
+bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, cudaStream_t s,
+                 const float* z, const float* gamma, float eps, float* y, bool* norm_done) {
+    if (norm_done) *norm_done = false;
     if (T < 128) return false;
-    int dev = 0, major = 0, sms = 0, smem = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    static TcDevCaps caps[64] = {};
+    if (!caps[dev].ready) {
+        int major = 0, sms = 0, smem = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        caps[dev].major = major; caps[dev].sms = sms; caps[dev].smem = smem; caps[dev].ready = 1;
     }
-    if (major < 8 || dev < 0 || dev >= 64 || static_cast<size_t>(smem) < kTcScanSmemSplit) return false;   // the split plan (single-buffered v / T / P) runs on every sm_80+ card
+    const int major = caps[dev].major, sms = caps[dev].sms, smem = caps[dev].smem;
+    if (major < 8 || static_cast<size_t>(smem) < kTcScanSmemSplit) return false;   // the split plan (single-buffered v / T / P) runs on every sm_80+ card
     static const int forced = [] { const char* v = std::getenv("STRATA_Q4_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
+    static const bool norm_fuse_want = strata::core::q4_arch_env_set("STRATA_Q4_GDN_TC_NORM")
+        ? strata::core::q4_arch_env_on("STRATA_Q4_GDN_TC_NORM")
+        : strata::core::q4_arch_flag("STRATA_Q4_M_NORM_FUSE");
     const GtcScratch sc = gdn_tc_scratch();
     if (sc.ti == nullptr) return false;
     static bool attrs[64] = {};
@@ -87,6 +109,7 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
         tc_set_attr<1>(kTcScanSmemSplit);
         tc_set_attr<2>(kTcScanSmemSplit);
         tc_set_attr<4>(kTcScanSmemSplit);
+        if (static_cast<size_t>(smem) >= kTcScanSmemSplitNorm) tc_set_attr_norm(kTcScanSmemSplitNorm);
         tc_set_attr_bw<3, 2>();
         tc_set_attr_bw<3, 4>();
         tc_set_attr_bw<3, 8>();
@@ -127,20 +150,26 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
         return true;
     }
     // value tiles a head: as many as keep the blocks in one wave on this card (a block of a tile has GTC_CW / NTL warps)
-    int ntl = forced == 1 || forced == 2 || forced == 4 ? forced : (sms >= 2 * HV ? 2 : 1);   // measured on a 4090 (128 SMs, 16K prompt): 1 tile 5129 tok/s, 2 tiles 5245, 4 tiles 5159
+    int ntl = forced == 1 || forced == 2 || forced == 4 ? forced : (norm_fuse_want ? 1 : (sms >= 2 * HV ? 2 : 1));   // measured on a 4090 (128 SMs, 16K prompt): 1 tile 5129 tok/s, 2 tiles 5245, 4 tiles 5159
+    const bool fuse_norm = norm_fuse_want && ntl == 1 && z != nullptr && gamma != nullptr && y != nullptr && static_cast<size_t>(smem) >= kTcScanSmemSplitNorm;
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = static_cast<int>((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         gdn_tc_prep_kernel<<<dim3(static_cast<unsigned>(nch), HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-        if (ntl == 4) gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+        if (fuse_norm) gdn_tc_scan_kernel<true, true, 3, 1><<<HV, GTC_CW * 32, kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T, z, gamma, eps, nullptr, 0, y);
+        else if (ntl == 4) gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
         else if (ntl == 2) gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
         else gdn_tc_scan_kernel<false, true, 3, 1><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
     }
+    if (norm_done) *norm_done = fuse_norm;
     return true;
 }
 
 }  // namespace strata::q4lite
 #else   // HIP: the FP32 chunk scan stays
 namespace strata::q4lite {
-bool gdn_tc_scan(float*, const float*, const float*, const float*, float*, int64_t, cudaStream_t) { return false; }
+bool gdn_tc_scan(float*, const float*, const float*, const float*, float*, int64_t, cudaStream_t, const float*, const float*, float, float*, bool* norm_done) {
+    if (norm_done) *norm_done = false;
+    return false;
+}
 }  // namespace strata::q4lite
 #endif

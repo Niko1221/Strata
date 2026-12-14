@@ -32,7 +32,7 @@
 #   --app-version V / --control-version V   expected versions (default: Cargo.toml and the staged Control decide; a given value must agree)
 #   --jobs N             cargo jobs (default: cores)               --manifest FILE   (default: inputs.manifest.json next to this script)
 #   --base-tarball FILE  a .tar.gz of a finished jammy base (stage jammy extracts it instead of debootstrap)
-#   --mirror URL         ubuntu mirror (default: the fastest of the manifest's candidates and the host's own)
+#   --mirror URL         ubuntu mirror, probed (dists/jammy/InRelease must be 200 + Codename: jammy) and then used alone (default: the fastest of the manifest's candidates; the host's apt files are never read)
 #   --rust-toolchain T   default: the manifest
 #   --from STAGE | --only STAGE | --force STAGE   run from / only / redo a stage (a stage that runs invalidates every later stage)
 #   --list               print the stage names and which are done
@@ -72,6 +72,12 @@ die() { echo "ABORT: $*" >&2; exit 2; }
 mf() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]));
 for k in sys.argv[2].split("."): d=d[k]
 print(d)' "$MANIFEST" "$1"; }
+mirror_ok() { # URL: <URL>/dists/jammy/InRelease must answer 200 and be the jammy release file (no pipes: pipefail + grep -q would SIGPIPE the writer)
+  local u=${1%/}/dists/jammy/InRelease code body nl=$'\n'
+  body=$(curl -sS --max-time 60 -o - -w "${nl}%{http_code}" "$u" 2>/dev/null) || return 1
+  code=${body##*"$nl"}
+  [ "$code" = 200 ] && [[ "$body" == *"${nl}Codename: jammy${nl}"* ]]
+}
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 need_sha() { # file expected label
   local got; got=$(sha "$1"); [ "$got" = "$2" ] || die "$3: sha256 $got, expected $2"; echo "verified $3 sha256 $2"; }
@@ -119,11 +125,18 @@ stage_jammy() {
       echo "extracting base tarball $BASE_TGZ"; tar -C "$J" -xzf "$BASE_TGZ" || die "base tarball"
     else
       local best="" bt=999999 m s e
-      local cands; cands="${MIRROR:-$(mf apt.mirror_candidates | tr -d "[]',")} $(grep -hoE 'https?://[^ ]*ubuntu[^ /]*(/ubuntu)?' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | head -1)"
-      if [ -n "$MIRROR" ]; then best=$MIRROR; else
+      # A mirror counts only if <m>/dists/jammy/InRelease answers HTTP 200 and names jammy (Codename: jammy). Any other answer (a 200 page of some
+      # unrelated site, a redirect, a 404) is not a mirror. The host's own apt files are NOT consulted. --mirror is probed the same way and then used alone.
+      if [ -n "$MIRROR" ]; then
+        MIRROR=${MIRROR%/}
+        mirror_ok "$MIRROR" || die "--mirror $MIRROR: $MIRROR/dists/jammy/InRelease is not a jammy release file (HTTP 200 + Codename: jammy needed)"
+        best=$MIRROR
+      else
+        local cands; cands=$(mf apt.mirror_candidates | tr -d "[]',")
         for m in $cands; do
           m=${m%/}; s=$(date +%s%N)
-          if curl -fsS --max-time 60 -o /dev/null "$m/dists/jammy/main/binary-amd64/Packages.gz"; then e=$(( ($(date +%s%N) - s) / 1000000 )); echo "mirror $m: Packages.gz in ${e} ms"; [ "$e" -lt "$bt" ] && { bt=$e; best=$m; }; fi
+          if mirror_ok "$m"; then e=$(( ($(date +%s%N) - s) / 1000000 )); echo "mirror $m: jammy InRelease in ${e} ms"; [ "$e" -lt "$bt" ] && { bt=$e; best=$m; }
+          else echo "mirror $m: no usable jammy InRelease, skipped"; fi
         done
       fi
       [ -n "$best" ] || die "no usable ubuntu mirror"

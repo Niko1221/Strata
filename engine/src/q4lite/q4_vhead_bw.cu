@@ -62,6 +62,26 @@ __global__ void __launch_bounds__(256) k_pack_s8k_bitplane(
     }
 }
 
+__global__ void __launch_bounds__(256) k_pack_qp_bitplane(
+    const int8_t* __restrict__ qp,
+    int V,
+    uint8_t* __restrict__ hi_out) {
+    const int row = blockIdx.x;
+    if (row >= V) return;
+    const int sb = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 3;
+    const int idx0 = g * 64 + (lane & 7) * 8;
+    const int8_t* qs = qp + (static_cast<size_t>(row) * kNsb + sb) * 256 + idx0;
+    uint8_t* dst = hi_out + static_cast<size_t>(row) * 1024 + sb * 128 + (idx0 >> 1);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int h0 = (static_cast<int>(qs[2 * i + 0]) >> 4) + 8;
+        const int h1 = (static_cast<int>(qs[2 * i + 1]) >> 4) + 8;
+        dst[i] = static_cast<uint8_t>((h0 & 0x0F) | ((h1 & 0x0F) << 4));
+    }
+}
+
 // Stage 0: Per-token group bounds P^+_g and P^-_g + reset per-token accumulators.
 // Grid: (N), Block: 256 (8 warps; each warp processes 4 groups of 64 elements).
 __global__ void __launch_bounds__(256) k_bp_prep(
@@ -1066,7 +1086,7 @@ bool bw_vhead_build(BwVheadBitplane& bp, const uint8_t* wire_s8k, const int8_t* 
     (void)wire_s8k; (void)qp; (void)ep; (void)V; (void)K; (void)keep_free; (void)device; (void)err;
     return true;
 #else
-    if (!bw::vhead_on(device) || !wire_s8k || K != 2048 || V <= 0) return true;
+    if (!bw::vhead_on(device) || (!wire_s8k && !(qp && ep)) || K != 2048 || V <= 0) return true;
     const size_t hi_bytes = static_cast<size_t>(V) * 1024;
     const size_t ep_bytes = ep ? 0 : static_cast<size_t>(V) * kGroups * sizeof(float);
     const uint64_t need = hi_bytes + ep_bytes;
@@ -1101,7 +1121,11 @@ bool bw_vhead_build(BwVheadBitplane& bp, const uint8_t* wire_s8k, const int8_t* 
     bp.K = K;
     bp.bytes = need;
 
-    k_pack_s8k_bitplane<<<V, 256>>>(wire_s8k, V, bp.hi_nibbles, bp.borrowed_ep ? nullptr : bp.group_scales);
+    if (wire_s8k) {
+        k_pack_s8k_bitplane<<<V, 256>>>(wire_s8k, V, bp.hi_nibbles, bp.borrowed_ep ? nullptr : bp.group_scales);
+    } else {
+        k_pack_qp_bitplane<<<V, 256>>>(qp, V, bp.hi_nibbles);
+    }
     e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
         err = std::string("bw_vhead_build: ") + cudaGetErrorString(e);

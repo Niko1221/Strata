@@ -539,7 +539,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         from strata_control import qwen4_family, qwen4_fit
         build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
         ple = str(s.ple).upper() if s.ple else None
-        adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=disk_free_gb, ctx=s.context, build=build,
+        adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=None if s.model_path else disk_free_gb, ctx=s.context, build=build,
                                ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be),
                                kv=qwen4_family.kv_word(s.kv, build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be)[0], kv_auto=not s.kv, backend=be)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
@@ -553,6 +553,10 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
             row = qwen4_fit.engine_pick(backend or "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
+    if s.model_path and disk_free_gb is not None:             # the person's own files are used where they are (#8261): only what is not beside them is a download
+        left = _qwen4_download_left_gb(s.model_path, adv["files"])
+        if left >= 0.05 and disk_free_gb < left + qwen4_fit.DISK_MARGIN_GB:
+            adv["warnings"].append(f"The download is {left:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
     out += [Notice("warn", w, "") for w in adv["warnings"] if w.startswith("The download is")]      # only the disk-space line: no memory plan or fit notes
     if s.mtp == "on":
         out.append(Notice("warn", "MTP drafts several tokens per step: the model's own multi-token-prediction layer proposes them and the model checks them in one pass, so the answers are the same.",
@@ -570,6 +574,25 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         else:
             out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))
     return out
+
+
+def _qwen4_download_left_gb(model_path: str, files: list[str]) -> float:
+    """What of a Qwen4 plan's `files` is not on this computer yet when the person gave their own files (--model-path: a file or its folder), in GB.  The file itself is the model;
+    the others (PLE table, Vision, MTP, Loop) count as there when they sit beside it.  Files that setup finds elsewhere in its own folders are counted as missing: the number only errs high."""
+    from strata_control import qwen4_fit
+    try:
+        path = Path(model_path).expanduser()
+        folder = path if path.is_dir() else path.parent
+        left = 0
+        for i, n in enumerate(files):
+            if i == 0 and path.is_file():                     # the build file is first in the plan; a file that is given is that build, whatever it is called
+                continue
+            ple_here = n in (qwen4_fit.ple_file_of(k) for k in qwen4_fit.PLE_BYTES) and any((folder / qwen4_fit.ple_file_of(k)).is_file() for k in qwen4_fit.PLE_BYTES)
+            if not (folder / n).is_file() and not ple_here:   # (either PLE table is a table: the plan's choice between them is not a download)
+                left += qwen4_fit.file_bytes(n)
+        return left / 1e9
+    except OSError:
+        return 0.0
 
 
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:

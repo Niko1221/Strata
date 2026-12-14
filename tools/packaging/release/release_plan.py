@@ -34,7 +34,7 @@ REQUIRED = {
     "feed_sequence_min": "{feed file name: lowest sequence this release may carry} (live sequence + 1)",
 }
 FEEDS = ("strata-feed.json", "strata-feed-linux-aarch64.json")
-WITHOUT = {"installers", "appimage", "dmg", "aarch64"}
+WITHOUT = {"installers", "appimage", "dmg", "aarch64", "macapp"}
 
 
 class PlanError(ValueError):
@@ -156,7 +156,9 @@ def plain_files(plan: dict) -> list:
     if "aarch64" not in w:
         out += ["strata-feed-linux-aarch64.json", "strata-feed-linux-aarch64.json.sig"]
     if "installers" not in w:
-        out += [n["windows"], n["windows"] + ".sig", n["mac_app"], n["mac_app"] + ".sig", "latest.json"]
+        out += [n["windows"], n["windows"] + ".sig", "latest.json"]
+        if "macapp" not in w:
+            out += [n["mac_app"], n["mac_app"] + ".sig"]
         if "appimage" not in w:
             out += [n["appimage"], n["appimage"] + ".sig"]
         if "dmg" not in w:

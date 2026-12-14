@@ -24,13 +24,13 @@ function FreeMeter({ label, total, free }: { label: string; total: number; free:
  * from the SSD, how fast it reads right now. Before anything is loaded the card says what the chosen version would take. That a version does not fit in
  * memory is said once, under the version picker ("may run slower"), not again here. (The n-gram table, which always sits on the SSD, is not counted.)
  */
-export function PcFitCard({ gpuName, ramGb, vramGb, fit, inUse = null, live = null, loaded = [], selectedLoaded = false }: { gpuName?: string | null; ramGb: number | null; vramGb: number; fit: Fit | null; inUse?: { ramGb: number; vramGb: number } | null; live?: PcLive | null; loaded?: PcLoaded[]; selectedLoaded?: boolean }) {
+export function PcFitCard({ gpuName, ramGb, vramGb, fit, inUse = null, live = null, loaded = [], selectedLoaded = false, engineMissing = false }: { /** No engine is installed yet: the card cannot be reported, which is not the card's fault (A21). */ engineMissing?: boolean; gpuName?: string | null; ramGb: number | null; vramGb: number; fit: Fit | null; inUse?: { ramGb: number; vramGb: number } | null; live?: PcLive | null; loaded?: PcLoaded[]; selectedLoaded?: boolean }) {
   const showFit = !!fit?.known && !selectedLoaded;
   const isLoaded = loaded.length > 0;
   const streamed = Math.max(0, ...loaded.map(m => (m.fit.known ? m.fit.spillGb : 0)));
   return <section className="st-card pc-card" data-loaded={isLoaded ? true : undefined}>
     {isLoaded ? <h2 className="h4">{tr("This computer")}</h2> : <div><h2 className="h4">{tr("This computer")}</h2>
-      <p className="small muted">{tr(gpuName ? tr("{0} · {1} graphics memory", [gpuName, gb(vramGb)]) : tr("No supported graphics card reported by this installation."))}{ramGb ? tr(" · {0} RAM", [gb(ramGb)]) : ''}</p></div>}
+      <p className="small muted">{tr(gpuName ? tr("{0} · {1} graphics memory", [gpuName, gb(vramGb)]) : engineMissing ? tr("The graphics card shows here once this model's engine is downloaded. It comes with the model.") : tr("No supported graphics card reported by this installation."))}{ramGb ? tr(" · {0} RAM", [gb(ramGb)]) : ''}</p></div>}
     {tr(live && (live.freeVramGb !== null || live.freeRamGb !== null) ? <div className="pc-free">
       <h3 className="pc-label">{tr("Free right now")}</h3>
       {tr(live.freeVramGb !== null && vramGb > 0 ? <FreeMeter label="Graphics memory" total={live.vramTotalGb ?? vramGb} free={live.freeVramGb}/> : null)}

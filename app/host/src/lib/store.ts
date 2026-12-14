@@ -1,6 +1,7 @@
 import { moveSessionToWorkspace, workspaceIdForSession } from './session-workspace';
 import { shortTitle } from './title-text';
 import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, savedSizes } from './default-sizes';
+import { TRANSPARENCY_CHOSEN_KEY, effectiveTransparency, isLinuxDesktop } from './linux-glass';
 import { detectLanguage } from './language-detect';
 import { HIDE_FAILED_TOOLS_BY_DEFAULT } from './features';
 import { validWhileBusy, type WhileBusy } from './while-busy';
@@ -350,6 +351,7 @@ function loadPrefs(): Prefs {
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
         chatDefaults: validChatDefaults(parsed.chatDefaults),
+        transparency: linuxTransparency(parsed.transparency === 'opaque' ? 'opaque' : 'translucent'),
       };
     } catch {
       /* fall through to the next key */
@@ -357,7 +359,13 @@ function loadPrefs(): Prefs {
   }
   // Nothing saved: a first start. It opens in the language of the computer; a choice made on the first screen is saved like any other.
   const tags = typeof navigator === 'undefined' ? [] : navigator.languages?.length ? navigator.languages : [navigator.language];
-  return { ...PREFS_DEFAULTS, language: detectLanguage(tags) ?? 'en' };
+  return { ...PREFS_DEFAULTS, language: detectLanguage(tags) ?? 'en', transparency: linuxTransparency(PREFS_DEFAULTS.transparency) };
+}
+
+/** Linux: the glass blur is off until the person chooses Translucent (linux-glass.ts, #7670). */
+function linuxTransparency(saved: 'translucent' | 'opaque'): 'translucent' | 'opaque' {
+  try { return effectiveTransparency(saved, isLinuxDesktop(typeof navigator === 'undefined' ? '' : navigator.userAgent), localStorage.getItem(TRANSPARENCY_CHOSEN_KEY) === '1'); }
+  catch { return saved; }
 }
 
 const prefs = loadPrefs();
@@ -726,7 +734,7 @@ export function resetAppearance() {
     density: PREFS_DEFAULTS.density,
     replyWidth: PREFS_DEFAULTS.replyWidth,
     motion: PREFS_DEFAULTS.motion,
-    transparency: PREFS_DEFAULTS.transparency,
+    transparency: (() => { try { localStorage.removeItem(TRANSPARENCY_CHOSEN_KEY); } catch { /* nothing saved */ } return linuxTransparency(PREFS_DEFAULTS.transparency); })(),
     uiScale: PREFS_DEFAULTS.uiScale,
   });
   savePrefs();
@@ -767,6 +775,7 @@ export function setMotion(motion: 'system' | 'full' | 'reduced') {
 }
 
 export function setTransparency(transparency: 'translucent' | 'opaque') {
+  try { localStorage.setItem(TRANSPARENCY_CHOSEN_KEY, '1'); } catch { /* the choice still applies this run */ }
   set({ transparency });
   savePrefs();
 }
@@ -2063,6 +2072,8 @@ export async function retryLast(messageId?: string) {
   const end = messageId ? source.messages.findIndex(m => m.id === messageId) : source.messages.length - 1;
   const user = source.messages.slice(0, end + 1).reverse().find(m => m.role === 'user');
   if (!user) return;
+  // Compaction runs on the current Harness session. A branch has no such session yet.
+  if (/^\/compact$/i.test(user.content.trim())) return sendMessage('/compact');
   const prompt = rewindTo(user.id);
   if (prompt !== null) {
     // Retry sends immediately; only Edit should leave the prompt in the composer.
