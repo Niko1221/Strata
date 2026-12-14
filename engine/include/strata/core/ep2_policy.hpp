@@ -13,6 +13,26 @@
 
 namespace strata::core {
 
+// Zero propagates the original allocation failure. A tensor window can fail
+// after just one rank has advanced, so replaying it would risk stale state.
+inline int df2_batch_retry_cap(bool tensor_slots, int rows, int active, int cap) {
+    return !tensor_slots && rows > active && rows <= cap ? rows - 1 : 0;
+}
+
+// Each rank owns a disjoint slice of the mapped flags. A narrower replay
+// overwrites only its live rows, so the stride remains the graph capacity.
+inline uint32_t ep2_nonfinite_mask(const volatile uint32_t* flags, int rows, int capacity, int blocks) {
+    uint32_t mask = 0;
+    for (int rank = 0; rank < 2; ++rank)
+        for (int t = 0; t < rows; ++t)
+            for (int b = 0; b < blocks; ++b)
+                if (flags[(rank * capacity + t) * blocks + b]) {
+                    mask |= 1u << t;
+                    break;
+                }
+    return mask;
+}
+
 inline bool ep2_env_on(const char* v) {
     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
 }
@@ -674,6 +694,24 @@ inline void ep2_fill_commit_buf(int64_t pos0, int n_keep, int max_t, int32_t* ou
     for (int t = 0; t < max_t; ++t) out[2 + t] = t < n_keep ? (int32_t) (pos0 + t) : -1;
 }
 
+// Four bits identify a slot. Absolute positions change at replay and are never
+// part of a graph key. Require contiguous rows within every sequence.
+inline uint64_t ep2_slot_layout(const int* rows, const int64_t* pos, int T, int slots, int64_t cells) {
+    if (T < 1 || T > 8 || slots < 1 || slots > 8) return 0;
+    uint64_t key = 0;
+    unsigned seen = 0;
+    for (int t = 0; t < T; ++t) {
+        const int b = rows[t];
+        if (b < 0 || b >= slots || pos[t] < 0 || pos[t] >= cells) return 0;
+        if (t && rows[t - 1] == b) {
+            if (pos[t] != pos[t - 1] + 1) return 0;
+        } else if (seen & (1u << b)) return 0;
+        seen |= 1u << b;
+        key = (key << 4) | (b + 1);
+    }
+    return key;
+}
+
 struct Ep2PolicyInput {
     bool enabled = false;
     int device_count = 0;
@@ -706,7 +744,8 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
     if (in.multi_gpu) return {false, "STRATA_EP2=1 cannot be combined with --layer-split"};
     if (in.has_peer_device) return {false, "STRATA_EP2=1 cannot be combined with --peer-device"};
     if (in.pipeline_windows > 0) return {false, "STRATA_EP2=1 cannot be combined with --pipeline-windows"};
-    if (in.batch > 1) return {false, "STRATA_EP2=1 supports single-stream decode only (--batch 1)"};
+    if (in.batch > 8 || (in.batch > 1 && !in.has_mtp && !in.has_dflash2))
+        return {false, "STRATA_EP2=1 supports up to eight slots with a batch drafter"};
     if (!in.native_pack) return {false, "STRATA_EP2=1 requires a native (IQ/GGUF) pack"};
     if (!in.has_native_head) return {false, "STRATA_EP2=1 requires the native output head"};
     if (in.loop_on) return {false, "STRATA_EP2=1 does not support looped adapters"};

@@ -41,6 +41,22 @@ void check(bool cond, const char* msg) {
 }  // namespace
 
 int main() {
+    check(df2_batch_retry_cap(true, 8, 4, 32) == 0, "a two-rank failure must never replay a partially advanced window");
+    check(df2_batch_retry_cap(false, 8, 4, 32) == 7, "a regular verifier retries with fewer rows");
+    check(df2_batch_retry_cap(false, 8, 4, 7) == 0, "a retry must strictly reduce the cap");
+    check(df2_batch_retry_cap(false, 4, 4, 7) == 0, "one row per slot cannot shrink further");
+    {
+        constexpr int cap = 8, blocks = 16;
+        uint32_t flags[2 * cap * blocks]{};
+        flags[blocks + 1] = 1;
+        flags[(cap + 3) * blocks + blocks - 1] = 1;
+        flags[(cap + 6) * blocks] = 1;
+        check(ep2_nonfinite_mask(flags, cap, cap, blocks) == 0x4a, "both vocabulary shards flag independent rows");
+        check(ep2_nonfinite_mask(flags, 4, cap, blocks) == 0xa, "narrow replay skips stale rows");
+        flags[blocks + 1] = 0;
+        check(ep2_nonfinite_mask(flags, 4, cap, blocks) == 8, "only the second shard failed");
+        check(ep2_nonfinite_mask(flags, 1, cap, blocks) == 0, "clean solo replay after a failed batch");
+    }
     // Scale, Q4, INT8 and FP16 stripes. Cross a scratch boundary, clip both
     // endpoints and verify the two owners independently of the inverse gather.
     for (size_t stripe : {32u, 576u, 1024u, 2048u}) {
@@ -103,7 +119,22 @@ int main() {
     {
         Ep2PolicyInput bad = ok_in;
         bad.batch = 2;
-        check(!ep2_check(bad).ok, "batch > 1 refused");
+        bad.has_mtp = false;
+        check(!ep2_check(bad).ok, "undrafted batching refused");
+        bad.has_mtp = true;
+        bad.batch = 8;
+        check(ep2_check(bad).ok, "eight MTP slots");
+        bad.batch = 9;
+        check(!ep2_check(bad).ok, "more than eight slots refused");
+        const int rows[] = {5,5,6,6,7,7,0,0};
+        int64_t pos[] = {3,4,21,22,15,16,1,2};
+        check(ep2_slot_layout(rows, pos, 8, 8, 23) == 0x66778811ull, "rotated slot key");
+        check(!ep2_slot_layout(rows, pos, 8, 8, 22), "context limit on every slot");
+        check(!ep2_slot_layout(rows, pos, 8, 4, 23), "out-of-range slot");
+        pos[1] = 5;
+        check(!ep2_slot_layout(rows, pos, 8, 8, 23), "nonconsecutive slot positions");
+        const int interleaved[] = {1, 2, 1};
+        check(!ep2_slot_layout(interleaved, pos, 3, 4, 23), "interleaved slots refused");
     }
     {
         Ep2PolicyInput bad = ok_in;

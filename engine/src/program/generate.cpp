@@ -8700,8 +8700,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --batch-groups auto: %d group%s of %d slot%s\n", r.groups,
                          r.groups == 1 ? "" : "s", o.batch / r.groups, o.batch / r.groups == 1 ? "" : "s");
     };
+    const bool tensor_slots = o.batch > 0 && strata::core::ep2_requested();
+    const int tensor_requested_slots = tensor_slots ? o.batch : 0;
     if (o.batch > 0) resolve_groups_auto();
-    if (o.batch > 0 && o.batch_groups > 1 && (stages.empty() || o.batch % o.batch_groups != 0)) {
+    if (tensor_slots && (!batch_mtp || o.batch > 8 || o.batch_groups < 1 || o.batch % o.batch_groups ||
+                         o.batch / o.batch_groups > strata::kernels::kVerifyNarrowT / 2)) {
+        std::fprintf(stderr, "strata generate: tensor slots need batch drafting and groups of up to four slots dividing --batch\n");
+        return 2;
+    }
+    if (o.batch > 0 && o.batch_groups > 1 && ((stages.empty() && !tensor_slots) || o.batch % o.batch_groups != 0)) {
         std::fprintf(stderr, "strata generate: WARNING: --batch-groups %d needs a layer split and to divide --batch %d; "
                              "one group\n", o.batch_groups, o.batch);
         o.batch_groups = 1;
@@ -8729,7 +8736,17 @@ int main(int argc, char** argv) {
             const char* re = std::getenv("STRATA_SLOT_RAM_RESERVE_GIB");
             const bool reserve_asked = re != nullptr && re[0] != '\0';   // the slots are cut only when it is given
             const double reserve_gib = reserve_asked ? std::atof(re) : 8.0;
-            const uint64_t slot_host = (uint64_t) strata::core::qsa_kv_host_bytes();
+            uint64_t slot_host = (uint64_t) strata::core::qsa_kv_host_bytes();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            // Tensor sessions have no local K/V allocation. Both rank-local
+            // pools, including the solo session's, are pinned later.
+            if (tensor_slots && o.kv_resident > 0 && o.kv_resident < o.max_context && g.n_qsa_layers() > 0) {
+                const auto shapes = strata::core::qsa_shapes(g);
+                const auto& q = ss.qsa_states[ss.qsa_primary()];
+                slot_host = (uint64_t) g.n_qsa_layers() * ((uint64_t) q.n_pages *
+                    strata::kernels::kv_block_bytes(shapes, strata::core::qsa_kv_format(q)) + 2 * 4 * 256);
+            }
+#endif
             strata::core::detail::HostMemory hm;
             if (reserve_gib > 0.0 && slot_host > 0 && strata::core::detail::host_available_memory(hm)) {
                 // (the arena holds every expert once: each layer's blobs at that layer's size)
@@ -8747,6 +8764,7 @@ int main(int argc, char** argv) {
                     later += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
 #endif
                 if (o.prompt_cache > 0 && o.conversation_cache_mib > 0) later += (uint64_t) o.conversation_cache_mib << 20;
+                if (tensor_slots) later += slot_host;
                 const uint64_t base = (uint64_t) (reserve_gib * 1073741824.0);
                 const uint64_t avail = (uint64_t) hm.available;
                 const uint64_t reserve = avail >= later + base ? later + base : base;
@@ -8781,6 +8799,7 @@ int main(int argc, char** argv) {
             }
         }
         uint64_t bytes0 = 0;
+        if (tensor_slots) strata::core::qsa_set_kv_external(true);
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
@@ -8810,6 +8829,13 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&fb, &tb);
             std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
+        }
+        if (tensor_slots) {
+            strata::core::qsa_set_kv_external(false);
+            if (fit != tensor_requested_slots) {
+                std::fprintf(stderr, "strata generate: cannot fit the requested tensor slots\n");
+                return 1;
+            }
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 2) {
@@ -9108,7 +9134,8 @@ int main(int argc, char** argv) {
                 auto d = std::make_unique<strata::core::MtpDrafter>();
                 // STRATA_PIPED_MTP: the slot's proposal is drafted as an asynchronous chain (chain_launch), so the
                 // pipeline goes on while it runs: the chain graphs carry the forcing kernel (a no-op here)
-                if (piped_mtp) d->set_force_capture(true);
+                if (piped_mtp || tensor_slots) d->set_force_capture(true);
+                if (tensor_slots) d->set_trim_unused_tail(true);
                 // (mtp_first: the solo drafter is on the first stage's card, so slot b's is carved from its first-stage session)
                 strata::core::SessionState& slot_s = mtp_first ? *bslot_ss[0][(size_t) b] : *bslot_ss.back()[(size_t) b];
                 if (!d->load(o.mtp, draft_geometry, slot_s, pm_drafter_rows(), err, o.mtp_window, &mtp)) {
@@ -11320,6 +11347,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         strata::core::Ep2Decode::Config ecfg{};
+        if (tensor_slots) {
+            if (o.batch != tensor_requested_slots || !batch_mtp) {
+                std::fprintf(stderr, "strata generate: requested tensor slots or drafter unavailable\n");
+                return 1;
+            }
+            for (auto& slot : bslot_ss.front()) ecfg.slots.push_back(slot.get());
+            std::fprintf(stderr, "strata ep2: %d rotating groups of up to %d slots per two-rank window\n",
+                         o.batch_groups, o.batch / o.batch_groups);
+        }
         ecfg.dev0 = primary_device;
         ecfg.dev1 = (primary_device == 0) ? 1 : 0;
         ecfg.max_t = strata::kernels::kVerifyNarrowT;
@@ -11327,8 +11363,17 @@ int main(int argc, char** argv) {
         ecfg.reserve0_extra_bytes = (!o.mtp.empty() && native_head.loaded())
                                         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                                         : 0ull;
+        for (const auto& drafter : slot_mtp)
+            ecfg.reserve0_extra_bytes += drafter->bind_bytes(native_head.row_bytes(), n_vocab);
+        if (tensor_slots && !pf_borrow && o.prefill_chunk > 0)
+            ecfg.reserve0_extra_bytes += strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, true);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ecfg.reserve0_extra_bytes += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);
+        if (use_df2) {
+            ecfg.reserve0_extra_bytes += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);
+            // Clones already own their rings. clone_bind shares the head but allocates
+            // private logits, bounded by the full vocabulary for a native draft head.
+            ecfg.reserve0_extra_bytes += slot_df2.size() * strata::core::Dflash2Drafter::kDrafts * n_vocab * sizeof(float);
+        }
 #endif
         ecfg.graph_headroom0_bytes = (strata::core::ep2_check_mode() == 0)
                                          ? (64ull << 20)
@@ -15014,15 +15059,15 @@ int main(int argc, char** argv) {
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
-                    (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
+                    ((piped_mtp || tensor_slots) && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
                 }
             }
         }
-        // each stage's verifier gets its stage's slot sessions
-        if (o.batch > 0) {
+        // Tensor slots are attached to the two decode ranks before cache sizing.
+        if (o.batch > 0 && !tensor_slots) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 std::vector<strata::core::SessionState*> ptrs;
                 for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
@@ -15963,7 +16008,7 @@ int main(int argc, char** argv) {
         // #879: this request met a window whose head logits were not all finite (nonfinite_hit): it ends with
         // DONE ... nonfinite, emitting none of that window's tokens
         bool nf_hit = false;
-        auto nonfinite_hit = [&](const strata::core::Verifier& v, const char* what) -> bool {
+        auto nonfinite_hit = [&](const auto& v, const char* what) -> bool {
             const int row = v.nonfinite_row();
             if (row < 0) return false;
             std::fprintf(stderr, "strata serve: non-finite logits (#879) in a %s window at position %lld (row %d): its "
@@ -18716,7 +18761,7 @@ int main(int argc, char** argv) {
             // the running state and the K/V of the Metal window, not the session's device buffers
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
 #endif
-            if (slot_copy_direct) {
+            if (slot_copy_direct || tensor_slots) {
                 if (!direct_slot_copy(true, b, ids, e)) return false;
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -18783,9 +18828,9 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_SLOT_CKPT_KV_DIRECT");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
-            if (slot_copy_direct && at == nullptr) {
+            if ((slot_copy_direct || tensor_slots) && at == nullptr) {
                 if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
-            } else if (slot_copy_direct && ckpt_kv_direct) {
+            } else if ((slot_copy_direct || tensor_slots) && ckpt_kv_direct) {
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                     strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                     strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
@@ -18962,7 +19007,7 @@ int main(int argc, char** argv) {
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
             // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16 or 32 rows across active slots!)
-            const int win_cap = batch_df2
+            const int win_cap = tensor_slots ? (int) strata::kernels::kVerifyNarrowT : batch_df2
                                     ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
                                     : batch_mtp ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
@@ -19057,7 +19102,16 @@ int main(int argc, char** argv) {
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
-                const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
+                // Both ranks process each group together. Rotate from the last
+                // admitted row, packing active slots across holes after departures.
+                // Adjacent MTP groups that fit one reduction share a replay.
+                // Larger groups rotate as units (4 x two-row slots on this build).
+                if (tensor_slots) {
+                    const int width = o.batch / o.batch_groups;
+                    const int pack = batch_df2 ? 1 : std::min(o.batch_groups, win_cap / (2 * width));
+                    if (A >= width * pack) break;
+                }
+                const int extra = tensor_slots && bs[b].p + 1 >= o.max_context ? 0 : batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
                 if (S + 1 + extra > win_cap) break;
                 BSlot& q = bs[(size_t) b];
                 if (batch_mtp && !q.draft_ready && !batch_df2) {
@@ -19152,12 +19206,22 @@ int main(int argc, char** argv) {
                 const BSlot& ps = bs[(size_t) rows[t]];
                 if (ps.pen_n <= 0 || (t > 0 && rows[t - 1] == rows[t])) continue;
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
-                ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                if (tensor_slots) ep2.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
+                else
+#endif
+                    ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
             const Clock::time_point w0 = Clock::now();
-            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
-                if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
-                    batch_df2_win_cap = S - 1;
+            const bool group_ok =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                tensor_slots ? ep2.run_slots(rows, S, tok, pos, drive.d, outb, err) :
+#endif
+                ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
+            if (!group_ok || drive.d.failed) {
+                const int retry_cap = strata::core::df2_batch_retry_cap(tensor_slots, S, A, batch_df2_win_cap);
+                if (batch_df2 && !drive.d.failed && retry_cap > 0 && err.find("out of memory") != std::string::npos) {
+                    batch_df2_win_cap = retry_cap;
                     std::fprintf(stderr, "strata batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
                                  S, batch_df2_win_cap);
                     err.clear();
@@ -19206,9 +19270,14 @@ int main(int argc, char** argv) {
                 return v != nullptr ? v[0] != '0' : g_nv8211_main;
 #endif
             }();
-            const bool async_commit_active = batch_mtp && batch_async_commit;
-            if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
-                                      : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
+            const bool async_commit_active = !tensor_slots && batch_mtp && batch_async_commit;
+            const bool committed =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                tensor_slots ? ep2.commit_slots(keep.data(), err) :
+#endif
+                async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
+                                    : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err));
+            if (!committed) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
@@ -19231,14 +19300,6 @@ int main(int argc, char** argv) {
             bt_commit += msd(w1, w2);
             ++bt_windows;
             ++co_windows;
-            for (int a = 0; a < A; ++a) {
-                bt_rows += keep[active[a]];
-                bt_accepted += keep[active[a]] - 1;
-                if (batch_mtp) {   // #5890: the slot's own counters, for its BDONE (the response's draft_n / draft_n_accepted)
-                    bs[(size_t) active[a]].drafts_off += nrow[a] - 1;
-                    bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
-                }
-            }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
             // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
             // multi-slot forward pass on solo `mtp` (1x MTP + draft-head weight read instead of A separate passes).
@@ -19258,7 +19319,13 @@ int main(int argc, char** argv) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[t]; r < first[t] + (batch_mtp ? nrow[t] : 1); ++r) nf = nf || ver.nonfinite_in(r);
+                for (int r = first[t]; r < first[t] + nrow[t] && !nf; ++r) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                    nf = tensor_slots ? ep2.nonfinite_in(r) : ver.nonfinite_in(r);
+#else
+                    nf = ver.nonfinite_in(r);
+#endif
+                }
                 if (nf) {
                     std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -19270,6 +19337,14 @@ int main(int argc, char** argv) {
                     sl.checks.clear();
                     nan_flush = true;
                     continue;
+                }
+                // A discarded window contributes neither tokens nor proposals.
+                bt_rows += keep[b];
+                if (batch_mtp) {
+                    bt_tokens += nrow[t] - 1;
+                    bt_accepted += keep[b] - 1;
+                    sl.drafts_off += nrow[t] - 1;
+                    sl.drafts_acc += keep[b] - 1;
                 }
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
@@ -19286,6 +19361,12 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                        if (tensor_slots && sl.cached && !ep2.sync_slot(b, (int64_t) sl.ids.size(), false, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return false;
+                        }
+#endif
                         prepare_finished_pad(b);
                         break;
                     }
@@ -19352,7 +19433,19 @@ int main(int argc, char** argv) {
                 }
 #endif
                 if (batch_mtp && !batch_df2 && sl.active) {
-                    if (try_fused_mtp) {
+                    if (tensor_slots && !try_fused_mtp) {
+                        auto& draft = *slot_mtp[(size_t) b];
+                        const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                        draft.set_source_R(serve_mtp_R + (size_t) first[t] * stride);
+                        if (!draft.chain_launch(nrow[t], outb + first[t], pos[first[t]], keep[b] - 1,
+                                                nullptr, 0, 1, 0, err)) {
+                            std::printf("ERR tensor MTP slot %d: %s\n", b, err.c_str());
+                            return false;
+                        }
+                        draft.set_source_R(nullptr);
+                        sl.draft_ready = false;
+                        pending_mtp.push_back({b, first[t], keep[b]});
+                    } else if (try_fused_mtp) {
                         pending_mtp.push_back({b, first[t], keep[b]});
                     } else {
                         // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
@@ -19361,7 +19454,7 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                         const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                         if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
-                                            ver.final_R_all() + (size_t) first[t] * stride,
+                                            serve_mtp_R + (size_t) first[t] * stride,
                                             2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                             slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
                             !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
@@ -19396,7 +19489,7 @@ int main(int argc, char** argv) {
                         const PendingSlotMtp& pm = pending_mtp[i];
                         BSlot& sl = bs[(size_t) pm.b];
                         items[i].slot = slot_mtp[(size_t) pm.b].get();
-                        items[i].R_rows = ver.final_R_all() + (size_t) pm.first * stride;
+                        items[i].R_rows = serve_mtp_R + (size_t) pm.first * stride;
                         items[i].tokens = outb + pm.first;
                         items[i].pos0 = pos[pm.first];
                         items[i].keep = pm.keep;
@@ -19415,7 +19508,7 @@ int main(int argc, char** argv) {
                             BSlot& sl = bs[(size_t) pm.b];
                             const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
                             if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
-                                                ver.final_R_all() + (size_t) pm.first * stride,
+                                                serve_mtp_R + (size_t) pm.first * stride,
                                                 2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                                 slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
                                 !slot_mtp[(size_t) pm.b]->draft(2, outb + pm.first, pos[pm.first], pm.keep - 1,
@@ -19429,6 +19522,20 @@ int main(int argc, char** argv) {
                 }
             } else {
                 std::fflush(stdout);
+            }
+            // Each slot uses its own stream, ring and chain event. Join the
+            // group before reusing the shared final residuals on either rank.
+            if (tensor_slots && !try_fused_mtp) for (const auto& pm : pending_mtp) {
+                auto& draft = *slot_mtp[(size_t) pm.b];
+                int ready;
+                while (!(ready = draft.chain_poll(err))) std::this_thread::yield();
+                if (ready < 0) {
+                    std::printf("ERR tensor MTP slot %d: %s\n", pm.b, err.c_str());
+                    return false;
+                }
+                auto& slot = bs[(size_t) pm.b];
+                slot.draft[0] = draft.chain_tok()[0];
+                slot.draft_ready = true;
             }
             const Clock::time_point w3 = Clock::now();
             bt_emit += msd(w2, w3);
@@ -19503,10 +19610,10 @@ int main(int argc, char** argv) {
                                  (long long) dr, (long long) cu, (long long) cr, cm, cu > 0 ? cm / (double) cu : 0.0);
                 }
 #endif
-                if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
-                    std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
-                                 (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
-                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                if (batch_mtp)
+                    std::fprintf(stderr, "strata batch: %s proposals accepted %lld of %lld (%.1f%%)\n",
+                                 batch_df2 ? "DFlash2" : "MTP", (long long) bt_accepted, (long long) bt_tokens,
+                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_tokens, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
@@ -23132,7 +23239,7 @@ int main(int argc, char** argv) {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
-                    if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty()) {
+                    if (!tensor_slots && !co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty()) {
                         co_tried = true;
                         run_ok = co_run(q, r, e);
                     } else {
@@ -23159,7 +23266,7 @@ int main(int argc, char** argv) {
                     return v != nullptr && std::atoi(v) != 0;
                 }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
-                    if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
+                    if (!conc1 || tensor_slots || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
                         !req_imgs.empty() || kvg.on || (!co_set.empty() && !co_tried && admit_slot >= 0))
                         // co_run mutates follower slot sessions and may synchronize the device; do it before
                         // starting a reader alongside batch windows (which may also pad those idle slots).
@@ -24038,18 +24145,24 @@ int main(int argc, char** argv) {
                 drive.d.layers = drive.d.experts = 0;
                 drive.d.failed = false;
                 if (!ep2.sync_from_prefill(ss, ep2_tail, err) ||
-                    !ep2.run(T, tail.data(), ep2_tail, drive.d, unused.data(), err) || drive.d.failed ||
-                    !ep2.commit(T, err) || !ep2.wait_commit(err) ||
-                    (use_mtp && !mtp.prefill(ep2.final_R_all(), tail.data() + 1, T, ep2_tail, err))) {
+                    !ep2.run(T, tail.data(), ep2_tail, drive.d, unused.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
-                pp_reached = n - 1;
-                pp_exact = true;
-                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-                std::printf("PP %lld %lld %.0f %.1f\n", (long long) pp_reached, (long long) pp_total, ms,
-                            ms > 0.0 ? 1000.0 * (double) (pp_reached - pp_from) / ms : 0.0);
-                strata::core::progress_beat();
+                if (nonfinite_hit(ep2, "prompt")) {
+                    cancelled = true;
+                } else if (!ep2.commit(T, err) || !ep2.wait_commit(err) ||
+                           (use_mtp && !mtp.prefill(ep2.final_R_all(), tail.data() + 1, T, ep2_tail, err))) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                } else {
+                    pp_reached = n - 1;
+                    pp_exact = true;
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                    std::printf("PP %lld %lld %.0f %.1f\n", (long long) pp_reached, (long long) pp_total, ms,
+                                ms > 0.0 ? 1000.0 * (double) (pp_reached - pp_from) / ms : 0.0);
+                    strata::core::progress_beat();
+                }
             }
 #endif
             tr("prompt done (slots refilled)");
@@ -25603,7 +25716,13 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
+                const char* phase = first_window ? "first decode" : "decode";
+                const bool bad_logits =
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                    ep2.active() ? nonfinite_hit(ep2, phase) :
+#endif
+                    nonfinite_hit(ver, phase);
+                if (bad_logits) {   // #879: none of its tokens goes out
                     if (adapt_thr.joinable()) adapt_thr.join();
                     if (!adapt_ok) {
                         std::printf("ERR an adaptive refill failed\n");
@@ -26174,8 +26293,16 @@ int main(int argc, char** argv) {
                 const auto tc1 = Clock::now();
                 if (cont) {
                     bs[(size_t) admit_slot].pad_ready = false;
-                    ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
-                    if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                    if (tensor_slots) {
+                        if (!ep2.sync_slot(admit_slot, p, true, err) ||
+                            !ep2.set_slot_sampling(admit_slot, req_sp, req_bias, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                    } else
+#endif
+                    if ((ver.set_slot_sampling(admit_slot, req_sp), !ver.set_slot_logit_bias(admit_slot, req_bias, err))) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -26217,7 +26344,7 @@ int main(int argc, char** argv) {
 #endif
                     if (batch_mtp) {
                         int nd = 1;   // (STRATA_PIPED_MTP: up to its proposals per window, as --spec-min-p allows)
-                        if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
+                        if (!slot_mtp[(size_t) admit_slot]->draft_first(1, serve_mtp_R, sl.x,
                                                                         sl.p - 1, sl.draft.data(), err, nullptr,
                                                                         piped_mtp ? (float) o.spec_min_p : 0.0f, &nd)) {
                             std::fprintf(stderr, "strata batch: MTP admission for slot %d failed: %s\n",
@@ -28090,6 +28217,12 @@ int main(int argc, char** argv) {
             const bool run_ok = round_is_tree
                 ? ver.run_tree(T, cur_tree, p, decode_pool_fn, &drive, outv.data(), err)
                 : ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (run_ok && ep2.active() && ep2.nonfinite_row() >= 0) {
+                std::fprintf(stderr, "strata: non-finite logits (#879) at position %lld\n", (long long) ep2.nonfinite_pos());
+                return 1;
+            }
 #endif
             if (!run_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs

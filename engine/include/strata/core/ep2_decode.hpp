@@ -30,6 +30,7 @@ public:
     Ep2Decode& operator=(const Ep2Decode&) = delete;
 
     struct Config {
+        std::vector<SessionState*> slots;
         int dev0 = 0;
         int dev1 = 1;
         int max_t = strata::kernels::kVerifyNarrowT;
@@ -53,6 +54,9 @@ public:
 
     void close();
     bool active() const { return active_; }
+    int nonfinite_row() const { return nf_row_; }
+    int64_t nonfinite_pos() const { return nf_pos_; }
+    bool nonfinite_in(int t) const { return t >= 0 && t < max_t_ && (nf_mask_ & (1u << t)); }
     bool dropped_native_dense() const { return dropped_native_dense_; }
     uint64_t native_dense_freed_bytes() const { return vram_native_freed_; }
     int dev0() const { return r_[0].dev; }
@@ -91,6 +95,14 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch,
              int32_t* out, std::string& err);
     bool commit(int n_keep, std::string& err);
+
+    bool run_slots(const int* rows, int T, const int32_t* tokens, const int64_t* pos,
+                   ExpertDispatch& cpu_dispatch, int32_t* out, std::string& err);
+    bool commit_slots(const int* keep, std::string& err);
+    bool sync_slot(int slot, int64_t cells, bool admit, std::string& err);
+    bool set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp,
+                           const std::vector<float>& bias, std::string& err);
+    void set_slot_history(int slot, const int32_t* tail, int64_t n);
     bool wait_commit(std::string& err);
     bool wait_adapt(std::string& err);
     bool copy_logits(int row, float* host_dst) const;
@@ -168,6 +180,35 @@ private:
         bool owned = false;
     };
 
+    // Slots own only persistent state. A group shares both ranks' weight shards,
+    // expert caches, workspaces and transport with the solo session.
+    struct Slot {
+        SessionState* session = nullptr;
+        std::vector<Ep2KvSplit> splits;
+        std::vector<QsaState> qsa[2];
+        float* gdn[2]{};
+        float* ple[2]{};
+        float* bias = nullptr;
+        strata::kernels::SamplerParams sampling{};
+        std::vector<int32_t> tail;
+    };
+    struct Span { int slot, first, count; };
+    struct SlotGraphs {
+        uint64_t key = 0;
+        uint64_t used = 0;
+        cudaGraphExec_t forward[2]{}, commit[2]{};
+    };
+    std::vector<Slot> slots_;
+    std::vector<Span> spans_;
+    int slot_rows_[strata::kernels::kVerifyNarrowT]{};
+    int64_t slot_pos_[strata::kernels::kVerifyNarrowT]{};
+    SlotGraphs graphs_[12]{};
+    SlotGraphs* current_ = nullptr;
+    int32_t* slot_history_ = nullptr;
+    int32_t* h_selection_ = nullptr;
+    bool init_slots(const Config& cfg, std::string& err);
+    bool sample_slots(int T, std::string& err);
+    void free_graphs(SlotGraphs& graphs);
     struct RankState {
         int dev = -1;
         cudaStream_t cs = nullptr;
@@ -282,10 +323,12 @@ private:
         int32_t* m_step = nullptr;
         int32_t* m_pos = nullptr;
         int32_t* m_commit = nullptr;
+        int32_t* m_selection = nullptr;
         float* m_ple = nullptr;
         uint32_t* m_ple_ready = nullptr;
         uint32_t* m_prof_go = nullptr;   // STRATA_EP2_PROFILE: host-opened gate in front of pre-queued replay
         int32_t* m_out = nullptr;
+        uint32_t* m_nf = nullptr;
         float* m_x = nullptr;
         int32_t* m_ids = nullptr;
         int32_t* m_miss_layer = nullptr;
@@ -484,6 +527,10 @@ private:
     uint32_t* h_ple_ready_ = nullptr;
     uint32_t* h_prof_go_ = nullptr;
     int32_t* h_out_ = nullptr;
+    uint32_t* h_nf_ = nullptr;
+    uint32_t nf_mask_ = 0;
+    int nf_row_ = -1;
+    int64_t nf_pos_ = -1;
     float* h_x_ = nullptr;
     int32_t* h_ids_ = nullptr;
     int32_t* h_miss_layer_ = nullptr;

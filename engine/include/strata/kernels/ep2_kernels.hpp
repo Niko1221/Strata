@@ -63,6 +63,9 @@ void ep2_logits_merge_select_prob(const float* stat0, const float* stat1,
                                   int32_t* tok_dst, int32_t* m_out,
                                   int j, float* m_prob, void* stream);
 
+void ep2_share_selection(int32_t* ids, const int32_t* steps, int32_t* mailbox, int width, int rows, int rank,
+                         uint32_t* error, const uint32_t* generation, unsigned long long timeout, void* stream);
+
 void ep2_copy_kv_head_bytes(uint8_t* dst, const uint8_t* src, int64_t n_pages, int64_t head_stride_bytes,
                             int head_idx, bool pack_to_single, void* stream);
 

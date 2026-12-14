@@ -1,3 +1,4 @@
+#include "strata/kernels/qsa.hpp"
 #include "strata/kernels/ep2_kernels.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/kernels/q8_1_finite.hpp"
@@ -707,6 +708,44 @@ void ep2_logits_merge_select_prob(const float* stat0, const float* stat1,
     ep2_logits_merge_select_prob_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
         stat0, stat1, R_src, R_stride, row_dev, R_dst, out_ids, out_probs, tok_dst, m_out, j, m_prob);
     check("ep2_logits_merge_select_prob");
+}
+
+// One mailbox per row and layer. Rank zero publishes the selected blocks,
+// so a slot only needs one copy of its full-context pooled index. Both ranks
+// complete the mixer reduction before any following window reuses the row.
+__global__ void share_selection_kernel(int32_t* ids, const int32_t* steps, int32_t* mailbox, int width, int rank,
+                                       volatile uint32_t* error, const uint32_t* generation,
+                                       unsigned long long timeout) {
+    volatile int32_t* dst = mailbox + blockIdx.x * (width + 16);
+    ids += blockIdx.x * width;
+    const auto* step = steps + blockIdx.x * kStepCount;
+    if (step[kStepNKv] <= step[kStepWidth]) {
+        // Every cell is selected in order. Neither rank needs the mailbox.
+        if (rank == 1) for (int i = threadIdx.x; i < step[kStepWidth]; i += blockDim.x) ids[i] = i;
+        return;
+    }
+    const uint32_t tag = *generation;
+    if (rank == 0) {
+        for (int i = threadIdx.x; i < width; i += blockDim.x) dst[i + 16] = ids[i];
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) *dst = (int32_t) tag;
+    } else {
+        if (threadIdx.x == 0) {
+            const auto start = clock64();
+            while ((uint32_t) *dst != tag && !*error) {
+                if (clock64() - start > timeout) { *error = 1; break; }
+            }
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < width; i += blockDim.x) ids[i] = dst[i + 16];
+    }
+}
+
+void ep2_share_selection(int32_t* ids, const int32_t* steps, int32_t* mailbox, int width, int rows, int rank,
+                         uint32_t* error, const uint32_t* generation, unsigned long long timeout, void* stream) {
+    share_selection_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(ids, steps, mailbox, width, rank, error, generation, timeout);
+    check("ep2_share_selection");
 }
 
 void ep2_copy_kv_head_bytes(uint8_t* dst, const uint8_t* src, int64_t n_pages, int64_t head_stride_bytes,
