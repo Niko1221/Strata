@@ -349,7 +349,11 @@ bool spec_avx2_supported() {
         return false;
 #else
         __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+        // ROCm 5.7's clang 17 has no "f16c" in __builtin_cpu_supports (newer clang does), so the
+        // probe cannot name it. Every CPU with AVX2 + FMA also has F16C, and the kernels below are
+        // compiled with __attribute__((target("avx2,fma,f16c"))) anyway, so the code would fail to
+        // build or run on a CPU without it. Dropping only the runtime probe keeps the same behaviour.
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #endif
     }();
     return ok;

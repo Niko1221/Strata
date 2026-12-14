@@ -2818,7 +2818,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ++gg.n;
                     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_GFX906)                    // no deferred-GDN kernels in the wave64 build: take the plain path
+                    bool deferred = false;
+#else
                     bool deferred = batch_gdn_deferred_on() && keep_rows;
+#endif
                     for (int t = tb; deferred && t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -2835,8 +2839,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             dg.first[dg.n] = t;
                             dg.ntok[dg.n++] = 1;
                         }
+#if !defined(STRATA_HIP_GFX906)
                         strata::kernels::gdn_step_norm_groups_deferred(dg, hb, (int) C, gate, beta, z_,
                             (const float*) wnm->data, EPS, y_, (int) HK, (int) HV, cs);
+#endif
                     } else {
                         for (int t = tb; t < te;) {
                             const int first = t;
@@ -3103,7 +3109,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             run_ntok[n_runs] = t - first;
                             ++n_runs;
                         }
-                        if (ok && n_runs > 0) {
+#if !defined(STRATA_HIP_GFX906)                   // the wave64 build has no grouped indexer append (the kernel is
+                        if (ok && n_runs > 0) {   // CUDA-only): fall through to the unbatched path, return and all
                             for (int r0 = 0; r0 < n_runs; r0 += QsaIndexerAppendGroups::kMax) {
                                 QsaIndexerAppendGroups groups{};
                                 const int r1 = std::min(n_runs, r0 + QsaIndexerAppendGroups::kMax);
@@ -3120,6 +3127,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             }
                             return;
                         }
+#endif
                     }
 #endif
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
@@ -3483,7 +3491,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         run_ntok[n_runs] = t - first;
                         ++n_runs;
                     }
-                    if (ok && n_runs > 0) {
+#if !defined(STRATA_HIP_GFX906)                   // the wave64 build has no grouped Q8 append (CUDA-only kernel):
+                    if (ok && n_runs > 0) {            // appended_q8_groups stays false, so the plain path below runs
                         for (int r0 = 0; r0 < n_runs; r0 += kKvAppendMaxGroups) {
                             KvAppendQ8Groups groups{};
                             const int r1 = std::min(n_runs, r0 + kKvAppendMaxGroups);
@@ -3500,6 +3509,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                 vcur_ + c_tb * NKV * HD, (int) (NKV * HD), c_te - c_tb, s, cs);
                         }
                         appended_q8_groups = true;
+                    }
+#endif
                     }
                 }
 #endif

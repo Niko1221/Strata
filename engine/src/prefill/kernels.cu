@@ -4919,8 +4919,8 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
     check("kv_append");
 }
 void set_act_f16(bool on) {
-#if !defined(__HIPCC__)
-    (void) on;   // CUDA: the activation image is always BF16
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    (void) on;   // CUDA, and the wave64 HIP build: the activation image is always BF16
     return;
 #else
     const int v = on ? 1 : 0;
@@ -4931,7 +4931,7 @@ void set_act_f16(bool on) {
 #endif
 }
 void set_f16_range(bool on) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     const int v = on ? 1 : 0;
     if (cudaMemcpyToSymbol(g_f16_range_on, &v, sizeof v) != cudaSuccess) {
         std::fprintf(stderr, "prefill: setting the FP16 range check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
@@ -4942,7 +4942,7 @@ void set_f16_range(bool on) {
 #endif
 }
 bool f16_range_read(float& max_abs, unsigned long long& over, bool reset) {
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
     (void) max_abs; (void) over; (void) reset;
     return false;
 #else

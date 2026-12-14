@@ -18,9 +18,17 @@
 #define CUBLAS_OP_T HIPBLAS_OP_T
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
+// #ifndef so a build against an older hipBLAS can pre-empt these: hipBLAS 1.x (ROCm 5.x) has no
+// unified hipDataType - hipblasGemmEx() takes hipblasDatatype_t values, and bfloat16 is HIPBLAS_R_16B.
+#ifndef CUDA_R_32F
 #define CUDA_R_32F HIP_R_32F
+#endif
+#ifndef CUDA_R_16F
 #define CUDA_R_16F HIP_R_16F
+#endif
+#ifndef CUDA_R_16BF
 #define CUDA_R_16BF HIP_R_16BF
+#endif
 // rocBLAS picks its own math and workspace; the NVIDIA-only knobs are accepted and ignored
 #define CUBLAS_DEFAULT_MATH 0
 #define cublasSetMathMode(handle, mode) HIPBLAS_STATUS_SUCCESS
