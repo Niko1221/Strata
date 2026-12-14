@@ -50,8 +50,8 @@ def run_setup_over(old: dict, run_install, **kw) -> dict:
     cleaners = []
     real = setup.qwen4_off_cleaner
 
-    def spy(a, loop_on):
-        cleaners.append(real(a, loop_on))
+    def spy(a, loop_on, **kw):
+        cleaners.append(real(a, loop_on, **kw))
         return cleaners[-1]
     with mock.patch.object(setup, "qwen4_off_cleaner", side_effect=spy):
         rc, written, *_ = run_install(**kw)

@@ -127,6 +127,7 @@ class ModelRow:
     mem_words: str = ""
     offered: bool = True          # False: a quant 0.2.23 no longer offers (Inkling-2-Mini); it is listed only because it is installed, never recommended, never downloaded
     update: bool = False          # installed, and the installed file is an older one than the one offered now (SQ-20 of 0.2.22 against SQv2-20): never deleted, offered on request
+    update_hint: str = ""         # a Qwen4 Compact / Balanced v2 on an AMD card the v3 file no longer fits: "v3 may run slower on this PC." (qwen4_family.tier_update_hint)
     credit: str = ""              # the line of credit shown with the model (GSQ-RCO: "GSQ + RCO by IST Austria DASLab, Apache-2.0")
     custom: bool = False          # a custom build: the person's own compatible .strata / .gguf files; `id` is its run config's id, `model` its base model
     display_name: str = ""        # ... and the name they gave it
@@ -535,7 +536,8 @@ class Catalog:
                     installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
-                    offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available"))))
+                    offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available")),
+                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else ""))
         self.apply_disk(out, hw, own)
         for row in self.custom_rows(out, hw):                  # under the family of their base model, after its official builds
             at = max((i for i, r in enumerate(out) if r.family == row.family), default=len(out) - 1)

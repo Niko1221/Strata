@@ -3024,6 +3024,88 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
 #endif
 }
 
+uint64_t FileExpertSource::evict_vram_resident_page_cache(
+    const std::function<bool(int64_t, int64_t)>& keep,
+    uint64_t* coalesced_ranges_out) {
+    if (coalesced_ranges_out != nullptr) *coalesced_ranges_out = 0;
+#if defined(__linux__)
+    if (unmapped_) return 0;
+    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    if (page == 0) return 0;
+
+    // Collect dropped (fd, base, file_off, len) spans, then sort & coalesce contiguous ranges per file.
+    // Clean-room range-eviction pattern credited to MIT PcificLtd/perence (flat_image.rs).
+    struct Range {
+        int fd;
+        const uint8_t* base;
+        uint64_t off;
+        uint64_t len;
+    };
+    std::vector<Range> spans;
+    spans.reserve((size_t) (n_layers_ * n_expert_ * (role_ptr_.empty() ? 1 : 3)));
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            if (keep && keep(l, e)) continue;
+            if (!role_ptr_.empty()) {
+                for (int r = 0; r < 3; ++r) {
+                    const size_t i = (size_t) (3 * l + r);
+                    const uint64_t per = role_bytes_[i];
+                    const size_t f = (size_t) role_file_[i];
+                    if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+                    const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
+                    spans.push_back({maps_[f].fd, maps_[f].base, (uint64_t) (p - maps_[f].base), per});
+                }
+            } else if (const uint8_t* b = mapped_blob(l, e)) {
+                spans.push_back({fd_, base_, (uint64_t) (b - base_), layer_blob_bytes_[(size_t) l]});
+            }
+        }
+    }
+    if (spans.empty()) return 0;
+
+    std::sort(spans.begin(), spans.end(), [](const Range& a, const Range& b) {
+        if (a.fd != b.fd) return a.fd < b.fd;
+        if (a.base != b.base) return a.base < b.base;
+        return a.off < b.off;
+    });
+
+    // Coalesce contiguous or overlapping dropped byte spans on the same mapping/fd.
+    std::vector<Range> merged;
+    merged.reserve(spans.size() / 64 + 16);
+    for (const Range& r : spans) {
+        if (!merged.empty() && merged.back().fd == r.fd && merged.back().base == r.base &&
+            r.off <= merged.back().off + merged.back().len) {
+            const uint64_t end = std::max(merged.back().off + merged.back().len, r.off + r.len);
+            merged.back().len = end - merged.back().off;
+        } else {
+            merged.push_back(r);
+        }
+    }
+
+    uint64_t released = 0;
+    uint64_t n_ranges = 0;
+    for (const Range& r : merged) {
+        // Inward page alignment: never evict a boundary page shared with any kept (non-VRAM) neighbor.
+        const uint64_t a = (r.off + page - 1) & ~(page - 1);
+        const uint64_t b = (r.off + r.len) & ~(page - 1);
+        if (b <= a) continue;
+        const uint64_t len = b - a;
+        if (r.base != nullptr) {
+            (void) madvise((void*) (r.base + (size_t) a), (size_t) len, MADV_DONTNEED);
+        }
+        if (r.fd >= 0) {
+            (void) posix_fadvise(r.fd, (off_t) a, (off_t) len, POSIX_FADV_DONTNEED);
+        }
+        released += len;
+        ++n_ranges;
+    }
+    if (coalesced_ranges_out != nullptr) *coalesced_ranges_out = n_ranges;
+    return released;
+#else
+    (void) keep;
+    return 0;
+#endif
+}
+
 bool FileExpertSource::drop_mapping_verified(std::string& why) {
 #if defined(_WIN32)
     if (direct_.empty()) { why = "the reads are not unbuffered"; return false; }
