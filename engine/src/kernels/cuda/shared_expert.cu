@@ -22,6 +22,7 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/peft_lora.hpp"
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -701,7 +702,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #endif
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
 #ifdef STRATA_WITH_LOOP
-    const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
+    const bool has_loop_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
+    const bool has_peft_sh_lora = loop_layer >= 0 && peft_lora().has_shared(loop_layer);
+    const bool has_sh_lora = has_loop_sh_lora || has_peft_sh_lora;
 #endif
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
@@ -748,12 +751,19 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
 #ifdef STRATA_WITH_LOOP
-    if (has_sh_lora) {
+    if (has_loop_sh_lora) {
         loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
         loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
     }
-    const bool has_down_lora =
-        has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
+    if (has_peft_sh_lora) {
+        peft_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_layer, PeftTarget::kShGate, n_tok, stream, true, 2);
+        peft_lora_add(x, (int) n_embd, up, (int) n_ff, loop_layer, PeftTarget::kShUp, n_tok, stream, true, 2);
+    }
+    const bool has_loop_down_lora =
+        has_loop_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
+    const bool has_peft_down_lora =
+        has_peft_sh_lora && peft_lora().has_target(loop_layer, PeftTarget::kShDown);
+    const bool has_down_lora = has_loop_down_lora || has_peft_down_lora;
 #endif
     const int n = (int) (n_ff * n_tok);
 #ifdef STRATA_WITH_LOOP
@@ -773,8 +783,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     }
 #ifdef STRATA_WITH_LOOP
-    if (has_down_lora) {
+    if (has_loop_down_lora) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
+    }
+    if (has_peft_down_lora) {
+        peft_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_layer, PeftTarget::kShDown, n_tok, stream, true, 2);
     }
 #endif
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
