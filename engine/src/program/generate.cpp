@@ -10358,9 +10358,8 @@ int main(int argc, char** argv) {
             if (auto_cache && pf_borrow && (o.prefill_auto || (nb_force && o.prefill_chunk > 0)) && nb_class && !multi_gpu && stages.empty() &&
                 all_fit &&
                 std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
-                const char* e1 = std::getenv("STRATA_AUTO_NOBORROW");
                 const char* e2 = std::getenv("STRATA_PREFILL_BORROW");
-                if (!(e1 != nullptr && e1[0] == '0') && !(e2 != nullptr && e2[0] == '1')) {
+                if (!(e_force != nullptr && e_force[0] == '0') && !(e2 != nullptr && e2[0] == '1')) {
                     const char* ek = std::getenv("STRATA_NOBORROW_KEEP_MIB");
                     const int64_t kNoBorrowChunk = o.prefill_auto ? 8192 : o.prefill_chunk;
                     const int64_t kNoBorrowKeepMib = ek != nullptr && ek[0] != '\0' ? std::max<int64_t>(0, std::atoll(ek)) : 3072;
