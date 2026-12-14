@@ -900,6 +900,57 @@ def profile_shape(path: str) -> tuple[int, int] | None:
     return (nl, ne) if size >= 24 + 4 * n else None
 
 
+_AUTO_RESIDENCY_SNAPSHOTS: set[str] = set()
+
+
+def _cleanup_auto_residency_snapshots() -> None:
+    for p in list(_AUTO_RESIDENCY_SNAPSHOTS):
+        unlink_auto_residency_snapshot(p)
+
+
+def is_auto_residency_snapshot(path: str | None) -> bool:
+    return bool(path) and path in _AUTO_RESIDENCY_SNAPSHOTS
+
+
+def unlink_auto_residency_snapshot(path: str | None) -> None:
+    if not path or path not in _AUTO_RESIDENCY_SNAPSHOTS:
+        return
+    _AUTO_RESIDENCY_SNAPSHOTS.discard(path)
+    for cand in (path, path + ".tmp"):
+        try:
+            os.unlink(cand)
+        except OSError:
+            pass
+
+
+import atexit as _atexit
+_atexit.register(_cleanup_auto_residency_snapshots)
+
+
+def residency_snapshot_args(cfg: dict, args: list[str], exe: str | None = None) -> list[str]:
+    """Pass --expert-residency-snapshot when configured or auto-enable it for engines that support live
+    VRAM-vs-RAM residency snapshots, so Strata's built-in Experts Web UI lights up automatically with exact
+    live residency without blocking active decode requests."""
+    if "--expert-residency-snapshot" in args:
+        return args
+    snap = cfg.get("expert_residency_snapshot")
+    binary = exe or cfg.get("exe")
+    if isinstance(snap, str) and snap.strip():
+        if binary and engine_has_text(binary, b"--expert-residency-snapshot") is False:
+            return args
+        return args + ["--expert-residency-snapshot", snap.strip()]
+    if cfg.get("expert_residency_snapshot") is False:
+        return args
+    if binary and engine_has_text(binary, b"--expert-residency-snapshot") is True:
+        import tempfile, uuid
+        auto_path = os.path.join(
+            tempfile.gettempdir(), f"strata-residency-{os.getpid()}-{uuid.uuid4().hex[:8]}.json"
+        )
+        _AUTO_RESIDENCY_SNAPSHOTS.add(auto_path)
+        return args + ["--expert-residency-snapshot", auto_path]
+    return args
+
+
 def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
     """#477 (opt-in): "expert_profile_save": "<path>" in the config has the engine (0.1.36+) save what its adaptive
     tier learned there - on QUIT and every "expert_profile_save_every" minutes (10 by default, 0 = at QUIT only) -

@@ -74,6 +74,39 @@ int main() {
     check(!strata::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(strata::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
+    // Live residency snapshot JSON + bitset hex + dummy identity detector
+    {
+        std::vector<Pair> ident;
+        for (int32_t l = 0; l < L; ++l)
+            for (int32_t e = 0; e < E; ++e) ident.emplace_back(l, e);
+        check(strata::core::profile_is_dummy_identity(L, E, ident), "identity profile detected as dummy");
+        check(!strata::core::profile_is_dummy_identity(L, E, r), "ranked profile is not dummy");
+        std::vector<int32_t> hres(12, strata::core::kNotResident);
+        hres[0] = 0;
+        hres[5] = 1;
+        hres[10] = 2;
+        const std::vector<uint64_t> lbytes = {2000000ull, 1000000ull, 1000000ull};
+        const std::string spath = (dir / "residency.json").string();
+        std::string serr;
+        check(strata::core::write_residency_snapshot(spath, L, E, hres, lbytes, heat, 3, 16384, true, true, false,
+                                                     "/tmp/p.bin", "unit_test", serr),
+              "residency snapshot written");
+        check(!std::filesystem::exists(spath + ".tmp"), "no snapshot temp file left");
+        std::FILE* sf = std::fopen(spath.c_str(), "rb");
+        std::string sbuf;
+        if (sf) {
+            char tmpb[4096];
+            size_t nr = std::fread(tmpb, 1, sizeof tmpb, sf);
+            sbuf.assign(tmpb, nr);
+            std::fclose(sf);
+        }
+        check(sbuf.find("\"resident_count\":3") != std::string::npos, "snapshot reports exact resident_count");
+        check(sbuf.find("\"offloaded_count\":9") != std::string::npos, "snapshot reports exact offloaded_count");
+        check(sbuf.find("\"resident_bits_hex\":\"2104\"") != std::string::npos, "snapshot encodes exact VRAM bitset");
+        check(sbuf.find("\"layer_bytes\":[2000000,1000000,1000000]") != std::string::npos, "snapshot encodes layer_bytes");
+        check(sbuf.find("\"layer_resident\":[1,1,1]") != std::string::npos, "snapshot encodes layer_resident");
+    }
+
     std::filesystem::remove_all(dir);
     if (fails == 0) std::puts("expert_profile_save_test: OK");
     return fails == 0 ? 0 : 1;

@@ -86,9 +86,30 @@ main { flex: 1; min-height: 0; display: flex; }
 .view--monitor, .view--about, .view--experts { overflow-y: auto; }
 /* #5723: the Experts view, a grid of the learned expert ranks (experts.js) */
 .experts { width: 100%; max-width: 1200px; margin: 0 auto; padding: 16px; box-sizing: border-box; }
-.experts-card { display: flex; flex-direction: column; gap: 8px; }
+.experts-card { display: flex; flex-direction: column; gap: 10px; }
+.experts-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.experts-mode-wrap { display: inline-flex; gap: 4px; }
+.experts-mode-btn { opacity: 0.7; }
+.experts-mode-btn.is-active { opacity: 1; border-color: var(--st-accent, #4f6bed); }
+.experts-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.experts-kpi { padding: 8px 10px; border-radius: 6px; background: var(--st-surface-2, rgba(127,127,127,0.08)); border: 1px solid var(--st-border, rgba(127,127,127,0.2)); }
+.experts-kpi-label { font-size: 11px; opacity: 0.72; display: block; }
+.experts-kpi-val { font-size: 15px; font-weight: 600; }
+.experts-kpi--vram .experts-kpi-val { color: #10b981; }
+.experts-kpi--ram .experts-kpi-val { color: #f59e0b; }
+.experts-alert { padding: 8px 12px; border-radius: 6px; font-size: 12px; line-height: 1.45; border: 1px solid transparent; }
+.experts-alert--warn { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.45); color: #f59e0b; }
+.experts-alert--ok { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.35); color: #10b981; }
+.experts-alert--info { background: rgba(79, 107, 237, 0.12); border-color: rgba(79, 107, 237, 0.35); }
+.experts-legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; opacity: 0.85; }
+.experts-leg-item { display: inline-flex; align-items: center; gap: 6px; }
+.experts-swatch { display: inline-block; width: 11px; height: 11px; border-radius: 2px; }
+.experts-swatch--vram { background: #10b981; }
+.experts-swatch--ram { background: #ef4444; }
 .experts-grid-wrap { width: 100%; overflow: hidden; }
 #experts-grid { display: block; border-radius: 4px; background: var(--st-surface-2, transparent); }
+.experts-layers-wrap { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+#experts-layers { display: block; border-radius: 4px; background: var(--st-surface-2, rgba(127,127,127,0.06)); }
 .experts-tip { min-height: 1.4em; font-variant-numeric: tabular-nums; }
 .monitor, .about { max-width: min(100%, 1920px); width: 100%; margin: 0 auto; padding: var(--st-s-6); display: flex; flex-direction: column;
                    gap: var(--st-s-5); }
