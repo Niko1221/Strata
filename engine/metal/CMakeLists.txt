@@ -232,7 +232,10 @@ if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: generate.cpp names the loop adapter
 endif()
 add_library(strata_metal_host STATIC ${STRATA_METAL_HOST_SOURCES})
 target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/core ${STRATA_ROOT}/third_party/ggml)
-target_compile_definitions(strata_metal_host PUBLIC STRATA_NATIVE_EXPERTS=1 STRATA_HAVE_DFLASH2=1 STRATA_VERSION="0.1.75.1-metal")
+# `strata --version`: the release script passes the engine version (tools/packaging/mac/build_engine.sh: -DSTRATA_METAL_VERSION=<version>-metal), as the
+# other backends take theirs from the build; a plain cmake build keeps the default below.
+set(STRATA_METAL_VERSION "0.1.75.1-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")
+target_compile_definitions(strata_metal_host PUBLIC STRATA_NATIVE_EXPERTS=1 STRATA_HAVE_DFLASH2=1 STRATA_VERSION="${STRATA_METAL_VERSION}")
 target_compile_options(strata_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
 target_link_libraries(strata_metal_host PUBLIC strata_gpu_metal)
 if(TARGET ggml-base)   # the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF) or a test build: ggml's headers and libraries, as before

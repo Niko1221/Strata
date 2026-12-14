@@ -22,7 +22,7 @@ class MacBuildEngineShape(unittest.TestCase):
 
     def test_the_shape_reaches_cmake_the_manifest_and_build_json(self):
         self.assertIn('GEOM_CMAKE="-DSTRATA_GEOMETRY=$SHAPE"', self.sh)
-        self.assertIn('-DSTRATA_BUILD_ID="$BUILD_ID" $GEOM_CMAKE $sym_cmake', self.sh)
+        self.assertIn('-DSTRATA_BUILD_ID="$BUILD_ID" -DSTRATA_METAL_VERSION="$VERSION-metal" $GEOM_CMAKE $sym_cmake', self.sh)
         self.assertIn('SHAPE_ARGS=(--shape "$SHAPE")', self.sh)
         self.assertIn('--platform macos-arm64 --tree "${SHAPE_ARGS[@]}"', self.sh)
         self.assertIn('GEOM_JSON=\', "geometry": "\'"$SHAPE"\'"\'', self.sh)

@@ -40,7 +40,11 @@ class VersionBump(unittest.TestCase):
         self.assertEqual(strata_cli.PRODUCT_VERSION, "0.2.31")
         self.assertEqual(strata_cli.version(), "0.1.80")             # the CMake project version: Control
         self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.1.80")
-        self.assertIn('STRATA_VERSION="0.1.75.1-metal"', (ROOT.parent / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8"))
+        # the Metal engine's --version: the release script passes <engine version>-metal (tools/packaging/mac/build_engine.sh); a plain cmake build keeps this default
+        metal = (ROOT.parent / "engine" / "metal" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('set(STRATA_METAL_VERSION "0.1.75.1-metal" CACHE STRING', metal)
+        self.assertIn('STRATA_VERSION="${STRATA_METAL_VERSION}"', metal)
+        self.assertIn('-DSTRATA_METAL_VERSION="$VERSION-metal"', (ROOT.parent / "tools" / "packaging" / "mac" / "build_engine.sh").read_text(encoding="utf-8"))
 
     def test_every_place_the_app_version_lives_says_0_2_3(self):
         self.assertEqual(first("../app/desktop/src-tauri/Cargo.toml", r'^version = "([^"]+)"'), "0.2.31")
