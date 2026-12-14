@@ -35,12 +35,12 @@ unset or set to `0` for the unchanged default behavior.
 
 On Linux CUDA builds, `STRATA_ADAPT_FILE_PIN=1` opts into a bounded
 `experts.bin` mmap path for `STRATA_ADAPT_FETCH=1` / `STRATA_ADAPT_FETCH_DMA=1`.
-It registers one contiguous layer range at a time; the default budget is 512 MiB
+It registers only the routed experts' page ranges in the current layer, merging overlapping ranges before calling CUDA; the default aggregate budget is 512 MiB
 and `STRATA_ADAPT_FILE_PIN_MB` can lower or raise it (capped at 4096 MiB).
 The feature is OFF by default and does not apply to GGUF role mappings, staged
 buffers, unbuffered sources, HIP, or Windows.
 
-The range is kept registered until a CUDA event recorded after the DMA submissions
+The selected page ranges are kept registered until a CUDA event recorded after the DMA submissions
 reports completion. If the event is not complete at the next layer boundary, the
 old range remains registered and the new layer is not admitted; the implementation
 does not unregister memory that may still be read by the copy engine. At source
