@@ -7604,7 +7604,7 @@ int serve_split(Engine& E0, Engine& E1, int ckpt_token) {
 }
 
 /// --serve --split: load both halves once and serve on them (the bench's loading, without tokens).
-int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int ckpt_token) {
+int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int ckpt_token, double expert_vram) {
     std::string err;
     dpct::select_device(0);
     Model m0;
@@ -7616,7 +7616,7 @@ int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int c
     const int C = chunk > 0 ? std::min(chunk, 4096) : 4096;
     E0.init(m0, ctx, C, 1, false);
     E0.alloc_checkpoint();   // before place_experts: the expert budget must see it
-    if (!place_experts(m0, E0, -1.0, 8, 128, 0, err)) {
+    if (!place_experts(m0, E0, expert_vram, 8, 128, 0, err)) {
         std::fprintf(stderr, "strata-q36: first half: %s\n", err.c_str());
         return 1;
     }
@@ -7629,7 +7629,7 @@ int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int c
     Engine E1;
     E1.init(m1, ctx, C, 1, false);
     E1.alloc_checkpoint();
-    if (!place_experts(m1, E1, -1.0, 8, 128, 0, err)) {
+    if (!place_experts(m1, E1, expert_vram, 8, 128, 0, err)) {
         std::fprintf(stderr, "strata-q36: second half: %s\n", err.c_str());
         return 1;
     }
@@ -7642,7 +7642,7 @@ int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int c
 /// the prompt/next token, runs its layers and hands the normed hidden state to the second half; the second half
 /// runs its layers and the head.  One process, two Models/Engines, one queue per device.
 int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const std::string& tokens, int n_gen,
-                   int mtp_draft) {
+                   int mtp_draft, double expert_vram) {
     auto ids = parse_ids(tokens.c_str());
     if (ids.empty()) {
         std::fprintf(stderr, "strata-q36: --split needs --tokens IDS\n");
@@ -7658,7 +7658,7 @@ int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const
     Engine E0;
     const int C = chunk > 0 ? std::min(chunk, 4096) : 4096;
     E0.init(m0, ctx, C, 1, false);
-    if (!place_experts(m0, E0, -1.0, 8, 128, 0, err)) {
+    if (!place_experts(m0, E0, expert_vram, 8, 128, 0, err)) {
         std::fprintf(stderr, "strata-q36: first half: %s\n", err.c_str());
         return 1;
     }
@@ -7671,7 +7671,7 @@ int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const
     }
     Engine E1;
     E1.init(m1, ctx, C, 1, false);
-    if (!place_experts(m1, E1, -1.0, 8, 128, 0, err)) {
+    if (!place_experts(m1, E1, expert_vram, 8, 128, 0, err)) {
         std::fprintf(stderr, "strata-q36: second half: %s\n", err.c_str());
         return 1;
     }
@@ -7928,9 +7928,9 @@ int strata::qwen35::run(int argc, char** argv) {
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
     if (split_at > 0 && serve_mode)
-        return serve_pipeline(model, split_at, ctx, chunk ? chunk : 512, ckpt_token);
+        return serve_pipeline(model, split_at, ctx, chunk ? chunk : 512, ckpt_token, expert_vram);
     if (split_at > 0)
-        return pipeline_bench(model, split_at, ctx, chunk ? chunk : 512, tokens, n_gen, mtp_d);
+        return pipeline_bench(model, split_at, ctx, chunk ? chunk : 512, tokens, n_gen, mtp_d, expert_vram);
     Model m;
     std::string err;
     try {
