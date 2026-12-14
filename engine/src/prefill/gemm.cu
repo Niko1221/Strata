@@ -1707,24 +1707,27 @@ void Gemm::native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& s
                      (long long) need, (long long) scratch_elems_, (long long) N, (long long) K, sp.split_axis);
         std::exit(1);
     }
-    if (side_scratch_) {
-        (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_free_[0], 0);
-    }
+    // Stage the remote half and reconstruct the weight while the primary finishes
+    // independent work. As in native(), alternate whole scratch buffers so the
+    // previous GEMM can still read its own weight during this reconstruction.
+    const auto compute = (cudaStream_t) stream_;
+    const auto stage_stream = side_scratch_ ? (cudaStream_t) side_stream_ : compute;
+    if (side_scratch_) (void) cudaStreamWaitEvent(stage_stream, (cudaEvent_t) side_free_[side_cur_], 0);
     auto align128 = [](int64_t e) { return (e + 127) & ~127ll; };
-    uint16_t* const dst_w = scratch_;
+    uint16_t* const dst_w = side_scratch_ && side_cur_ ? side_scratch_ : scratch_;
     int64_t off = align128(N * K);
     uint16_t* tmp0 = nullptr;
     uint16_t* tmp1 = nullptr;
     if (sp.split_axis == 1) {
-        tmp0 = scratch_ + off;
+        tmp0 = dst_w + off;
         off += align128(N * sp.rank_cols);
-        tmp1 = scratch_ + off;
+        tmp1 = dst_w + off;
         off += align128(N * sp.rank_cols);
     }
-    uint8_t* const stage1 = reinterpret_cast<uint8_t*>(scratch_ + off);
+    uint8_t* const stage1 = reinterpret_cast<uint8_t*>(dst_w + off);
     const cudaError_t cp_err = sp.p2p
-        ? cudaMemcpyPeerAsync(stage1, sp.dev0, sp.rank_data[1], sp.dev1, (size_t) sp.rank_bytes[1], (cudaStream_t) stream_)
-        : cudaMemcpyAsync(stage1, sp.rank_data[1], (size_t) sp.rank_bytes[1], cudaMemcpyDefault, (cudaStream_t) stream_);
+        ? cudaMemcpyPeerAsync(stage1, sp.dev0, sp.rank_data[1], sp.dev1, (size_t) sp.rank_bytes[1], stage_stream)
+        : cudaMemcpyAsync(stage1, sp.rank_data[1], (size_t) sp.rank_bytes[1], cudaMemcpyDefault, stage_stream);
     if (cp_err != cudaSuccess) {
         std::fprintf(stderr, "prefill gemm: native_split rank1 copy failed (%s)\n", cudaGetErrorString(cp_err));
         std::exit(1);
@@ -1734,21 +1737,26 @@ void Gemm::native_split(const uint16_t* X, const strata::core::Ep2WeightSplit& s
             const auto& pc = sp.pieces[i];
             const void* qsrc = (pc.rank == 0) ? sp.rank_data[0] : static_cast<const void*>(stage1);
             strata::kernels::dequant_f16(sp.type, qsrc, pc.src_off, pc.count, K,
-                                         dst_w + (int64_t) pc.dst_off * K, stream_);
+                                         dst_w + (int64_t) pc.dst_off * K, stage_stream);
         }
     } else {
-        strata::kernels::dequant_f16(sp.type, sp.rank_data[0], 0, N, sp.rank_cols, tmp0, stream_);
-        strata::kernels::dequant_f16(sp.type, stage1, 0, N, sp.rank_cols, tmp1, stream_);
+        strata::kernels::dequant_f16(sp.type, sp.rank_data[0], 0, N, sp.rank_cols, tmp0, stage_stream);
+        strata::kernels::dequant_f16(sp.type, stage1, 0, N, sp.rank_cols, tmp1, stage_stream);
         for (int i = 0; i < sp.n_pieces; ++i) {
             const auto& pc = sp.pieces[i];
             const uint16_t* fsrc = (pc.rank == 0) ? tmp0 : tmp1;
             strata::kernels::ep2_scatter_cols_f16(fsrc, dst_w, (int) N, sp.rank_cols, (int) K,
-                                                  pc.src_off, pc.dst_off, pc.count, stream_);
+                                                  pc.src_off, pc.dst_off, pc.count, stage_stream);
         }
+    }
+    if (side_scratch_) {
+        (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], stage_stream);
+        (void) cudaStreamWaitEvent(compute, (cudaEvent_t) side_ready_[side_cur_], 0);
     }
     f16(X, dst_w, Y, T, N, K, ldy, beta);
     if (side_scratch_) {
-        (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+        (void) cudaEventRecord((cudaEvent_t) side_free_[side_cur_], compute);
+        side_cur_ ^= 1;
     }
 #endif
 }
