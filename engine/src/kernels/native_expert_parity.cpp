@@ -745,6 +745,43 @@ int check_bf16_embd(cudaStream_t s) {
     std::printf("bf16 embedding: %lld gathered rows, %zu differ; dequant of %lld values, %zu differ in any bit\n",
                 (long long) NT, rows_differ, (long long) (V * H), values_differ);
     if (rows_differ || values_differ) ++failures;
+
+    // A token list longer than grid.y's 65535: iq_embed_rows launches it in pieces and every row is still the table's (the one
+    // launch failed with "invalid configuration argument" and exited).  Rows of 256 values keep the buffers near 70 MB.
+    {
+        const int64_t H2 = 256, NT2 = 65535 + 301;
+        std::vector<uint16_t> table2((size_t) (V * H2));
+        for (auto& v : table2) {
+            do v = (uint16_t) (rng() & 0xffff); while ((v & 0x7f80) == 0x7f80 && (v & 0x7f));
+        }
+        std::vector<int32_t> tok2((size_t) NT2);
+        for (auto& t : tok2) t = (int32_t) (rng() % V);
+        void* dt2 = nullptr;
+        int32_t* dtok2 = nullptr;
+        float* dout2 = nullptr;
+        if (cudaMalloc(&dt2, table2.size() * 2) != cudaSuccess || cudaMalloc((void**) &dtok2, tok2.size() * 4) != cudaSuccess ||
+            cudaMalloc((void**) &dout2, (size_t) (NT2 * H2) * 4) != cudaSuccess) {
+            std::printf("bf16 embedding, long token list: cannot allocate the buffers\n");
+            cudaFree(dt2); cudaFree(dtok2); cudaFree(dout2);
+            return failures + 1;
+        }
+        cudaMemset(dout2, 0xFF, (size_t) (NT2 * H2) * 4);   // NaN first: a row no launch wrote cannot match
+        cudaMemcpy(dt2, table2.data(), table2.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dtok2, tok2.data(), tok2.size() * 4, cudaMemcpyHostToDevice);
+        strata::kernels::iq_embed_rows(kBf16, dt2, (size_t) H2 * 2, dtok2, NT2, H2, dout2, s);
+        cudaStreamSynchronize(s);
+        std::vector<float> got2((size_t) (NT2 * H2));
+        cudaMemcpy(got2.data(), dout2, got2.size() * 4, cudaMemcpyDeviceToHost);
+        size_t long_rows_differ = 0;
+        for (int64_t r = 0; r < NT2; ++r)
+            for (int64_t d = 0; d < H2; ++d) {
+                const float want = widen(table2[(size_t) (tok2[(size_t) r] * H2 + d)]);
+                if (std::memcmp(&got2[(size_t) (r * H2 + d)], &want, 4) != 0) { ++long_rows_differ; break; }
+            }
+        cudaFree(dt2); cudaFree(dtok2); cudaFree(dout2);
+        std::printf("bf16 embedding, %lld tokens (past grid.y's 65535): %zu rows differ\n", (long long) NT2, long_rows_differ);
+        if (long_rows_differ) ++failures;
+    }
     return failures;
 }
 

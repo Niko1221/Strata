@@ -5,6 +5,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
@@ -383,8 +384,13 @@ constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
 constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (80 B = 32 keys + 8 pad)
 constexpr int PS_H = 40;    // 16-byte aligned FP16 P[q][t] stride (80 B = 32 keys + 8 pad)
 
+// the fetch registers of attn_part_wmma_gfx11_kernel: fp32 (upstream) or fp16 pairs (KV_F16)
+template <bool KV_F16> struct Df2KvReg { using T = float4; };
+template <> struct Df2KvReg<true> { using T = uint2; };
+
+template <bool KV_F16 = false>
 __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
-    const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+    const float* __restrict__ q, const void* __restrict__ kring, const void* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, int kv_heads, int groups_per_kv, float* __restrict__ part,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, bool causal) {
@@ -429,6 +435,8 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     for (int dt = 0; dt < 4; ++dt) O[dt] = df2_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     const int k_end = min(k_begin + kDf2Chunk, nkeys);
+    // KV_F16 (STRATA_DF2_KV_F16=1: an FP16 ring) converts at fetch time and keeps fp16 in registers; the default <false> instance
+    // is upstream's float4 fetch with the conversion at the LDS store
     auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
@@ -439,22 +447,47 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
             reg[u] = v;
         }
     };
-    float4 kreg[8], vreg[8];
-    fetch(k_begin, kreg, kring, kblk);
+    auto fetch_h = [&](int k0, uint2 (&reg)[8], const void* ring, const float* blk) {
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
+            uint2 h2 = make_uint2(0u, 0u);
+            if (k < nctx) {
+                const _Float16* rh = reinterpret_cast<const _Float16*>(ring);
+                h2 = *reinterpret_cast<const uint2*>(rh + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
+            } else if (k < nkeys) {
+                const float4 v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kv_heads + kvh) * HD + d4 * 4);
+                _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
+                h2 = *reinterpret_cast<const uint2*>(h4);
+            }
+            reg[u] = h2;
+        }
+    };
+    using KvReg = typename Df2KvReg<KV_F16>::T;
+    KvReg kreg[8], vreg[8];
+    const float* __restrict__ kring_f = reinterpret_cast<const float*>(kring);   // (upstream's kernel took these as const float* __restrict__)
+    const float* __restrict__ vring_f = reinterpret_cast<const float*>(vring);
+    if constexpr (KV_F16) fetch_h(k_begin, kreg, kring, kblk);
+    else fetch(k_begin, kreg, kring_f, kblk);
     for (int k0 = k_begin; k0 < k_end; k0 += 32) {
         __syncthreads();
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            if constexpr (KV_F16) {
+                *reinterpret_cast<uint2*>(&KV.Ks[t * AS_H + d4 * 4]) = kreg[u];
+            } else {
             const float4 v = kreg[u];
             _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
             *reinterpret_cast<uint2*>(&KV.Ks[t * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
+            }
         }
         if (tid < 32) {
             const int k = k0 + tid;
             kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
         }
-        fetch(k0, vreg, vring, vblk);
+        if constexpr (KV_F16) fetch_h(k0, vreg, vring, vblk);
+        else fetch(k0, vreg, vring_f, vblk);
         __syncthreads();
 
         // S = Q * K^T: all 4 Wave32s active on 2x2 grid of 16x16 tiles, 8 K-steps of 16
@@ -508,13 +541,22 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
+            if constexpr (KV_F16) {
+                const _Float16* h4 = reinterpret_cast<const _Float16*>(&vreg[u]);
+                KV.Vt[(d4 * 4 + 0) * VS_H + t] = h4[0];
+                KV.Vt[(d4 * 4 + 1) * VS_H + t] = h4[1];
+                KV.Vt[(d4 * 4 + 2) * VS_H + t] = h4[2];
+                KV.Vt[(d4 * 4 + 3) * VS_H + t] = h4[3];
+            } else {
             const float4 v = vreg[u];
             KV.Vt[(d4 * 4 + 0) * VS_H + t] = (_Float16) v.x;
             KV.Vt[(d4 * 4 + 1) * VS_H + t] = (_Float16) v.y;
             KV.Vt[(d4 * 4 + 2) * VS_H + t] = (_Float16) v.z;
             KV.Vt[(d4 * 4 + 3) * VS_H + t] = (_Float16) v.w;
+            }
         }
-        if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring, kblk);
+        if constexpr (KV_F16) { if (k0 + 32 < k_end) fetch_h(k0 + 32, kreg, kring, kblk); }
+        else if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring_f, kblk);
         __syncthreads();
 
         // Rescale O and accumulate O += P * V via 2 K-steps of 16 keys across 4 dim tiles (64 dims/wave)
@@ -1119,6 +1161,157 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_rows_kernel(Df2Segs segs, co
     df2_reduce_store_cols<R>(acc, lane, ncols, sg, row0 + sub * R);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// Wave32 FP16 WMMA DFlash2 GEMM (gfx1100..gfx1151, STRATA_DF2_GEMM_WMMA=1):
+// Computes 16 output rows x ncols (<= 8) per 128-thread CTA with 4 warps split-K over each 512-K step.
+// Activations are pre-scaled to FP16 in bank-conflict-free LDS (s_x[8][520], ~8.1 KB) and fed as WMMA A;
+// weights stay exact integer FP16 ([-128..127] for Q8_0, [-8..7] for Q4_0) fed as WMMA B with half-wave
+// load sharing via v_permlanex16 so each lane loads/dequants only 16 weights per 32-block and owns one row's scale dw.
+typedef _Float16 df2_h2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ void df2_u8x4_to_h2x2(uint32_t u, df2_h2 off, uint32_t& out0, uint32_t& out1) {
+#if STRATA_DF2_WMMA_GFX11
+    const uint32_t p0 = __builtin_amdgcn_perm(0x64646464u, u, 0x07010700u);
+    const uint32_t p1 = __builtin_amdgcn_perm(0x64646464u, u, 0x07030702u);
+    out0 = __builtin_bit_cast(uint32_t, __builtin_bit_cast(df2_h2, p0) + off);
+    out1 = __builtin_bit_cast(uint32_t, __builtin_bit_cast(df2_h2, p1) + off);
+#else
+    (void) u; (void) off; out0 = 0; out1 = 0;
+#endif
+}
+
+template <bool Q4>
+__global__ void __launch_bounds__(128) gemm_wmma_gfx11_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
+                                                              const float* __restrict__ xd, int n_in, int ncols) {
+#if STRATA_DF2_WMMA_GFX11
+    constexpr int XS = 520;   // 512 + 8 _Float16 pad (16B aligned, bank-conflict-free)
+    union alignas(16) Df2WmmaSmem {
+        _Float16 x[8][XS];    // 8,320 B
+        float out[4][16][8];  // 2,048 B
+    };
+    __shared__ Df2WmmaSmem smem;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+
+    const int row_g = blockIdx.x * 16;
+    const Df2Seg sg = df2_pick(segs, row_g);
+    const int row0 = row_g - sg.row0;
+    const int nb = n_in >> 5;
+    const int steps = nb >> 4;
+    const int n_in_i4 = n_in >> 4;
+    const int4* xq4 = reinterpret_cast<const int4*>(xq);
+
+    const uint8_t* base_q0 = reinterpret_cast<const uint8_t*>(sg.q) + (size_t) row0 * (Q4 ? (n_in >> 1) : n_in);
+    const uint8_t* grp_q = base_q0 + (l16 >= 8 ? (size_t) 8 * (Q4 ? (n_in >> 1) : n_in) : 0);
+    const __half* grp_d = sg.d + (size_t) (row0 + (l16 >= 8 ? 8 : 0)) * nb;
+    const int r8 = l16 & 7;
+
+    const df2_h2 q_off = Q4 ? df2_h2{(_Float16) -1032.0f, (_Float16) -1032.0f}
+                            : df2_h2{(_Float16) -1152.0f, (_Float16) -1152.0f};
+    const df2_h16 zero_h16 = df2_h16{(_Float16) 0, (_Float16) 0, (_Float16) 0, (_Float16) 0,
+                                     (_Float16) 0, (_Float16) 0, (_Float16) 0, (_Float16) 0,
+                                     (_Float16) 0, (_Float16) 0, (_Float16) 0, (_Float16) 0,
+                                     (_Float16) 0, (_Float16) 0, (_Float16) 0, (_Float16) 0};
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int tot_i4 = ncols * 32;
+
+    for (int st = 0; st < steps; ++st) {
+        for (int i = tid; i < tot_i4; i += 128) {
+            const int c = i >> 5;
+            const int k4 = i & 31;
+            const int bi = k4 >> 1;
+            const int4 xv = xq4[(size_t) c * n_in_i4 + st * 32 + k4];
+            const float dx = xd[(size_t) c * nb + st * 16 + bi];
+            const int8_t* xb = reinterpret_cast<const int8_t*>(&xv);
+            _Float16 h16[16];
+#pragma unroll
+            for (int e = 0; e < 16; ++e) h16[e] = (_Float16) ((float) xb[e] * dx);
+            uint4* dst = reinterpret_cast<uint4*>(&smem.x[c][k4 * 16]);
+            dst[0] = reinterpret_cast<const uint4*>(h16)[0];
+            dst[1] = reinterpret_cast<const uint4*>(h16)[1];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int bi = warp + s * 4;
+            const df2_h16 a_lo = (l16 < ncols) ? df2_ld_h16(&smem.x[l16][bi * 32 + 0]) : zero_h16;
+            const df2_h16 a_hi = (l16 < ncols) ? df2_ld_h16(&smem.x[l16][bi * 32 + 16]) : zero_h16;
+
+            uint32_t own[8];
+            if constexpr (Q4) {
+                const uint2 raw = *reinterpret_cast<const uint2*>(grp_q + (size_t) st * 2048 + r8 * 256 + (bi * 2 + hi) * 8);
+                df2_u8x4_to_h2x2(raw.x & 0x0F0F0F0Fu, q_off, own[0], own[1]);
+                df2_u8x4_to_h2x2((raw.x >> 4) & 0x0F0F0F0Fu, q_off, own[2], own[3]);
+                df2_u8x4_to_h2x2(raw.y & 0x0F0F0F0Fu, q_off, own[4], own[5]);
+                df2_u8x4_to_h2x2((raw.y >> 4) & 0x0F0F0F0Fu, q_off, own[6], own[7]);
+            } else {
+                const uint4 raw = *reinterpret_cast<const uint4*>(grp_q + (size_t) st * 4096 + r8 * 512 + bi * 32 + hi * 16);
+                df2_u8x4_to_h2x2(raw.x ^ 0x80808080u, q_off, own[0], own[1]);
+                df2_u8x4_to_h2x2(raw.y ^ 0x80808080u, q_off, own[2], own[3]);
+                df2_u8x4_to_h2x2(raw.z ^ 0x80808080u, q_off, own[4], own[5]);
+                df2_u8x4_to_h2x2(raw.w ^ 0x80808080u, q_off, own[6], own[7]);
+            }
+            const float dw = __half2float(grp_d[(size_t) st * 128 + r8 * 16 + bi]);
+            uint32_t peer[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                peer[k] = (uint32_t) __builtin_amdgcn_permlanex16((int) own[k], (int) own[k], 0x76543210u, 0xfedcba98u, false, false);
+            struct { uint32_t w[8]; } blo, bhi;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                blo.w[k] = hi == 0 ? own[k] : peer[k];
+                bhi.w[k] = hi == 0 ? peer[k] : own[k];
+            }
+            const df2_h16 b_lo = __builtin_bit_cast(df2_h16, blo);
+            const df2_h16 b_hi = __builtin_bit_cast(df2_h16, bhi);
+            df2_f8 blk_acc = df2_f8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            blk_acc = df2_wmma_f16(a_lo, b_lo, blk_acc);
+            blk_acc = df2_wmma_f16(a_hi, b_hi, blk_acc);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[i] = fmaf(dw, blk_acc[i], acc[i]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) smem.out[warp][l16][2 * i + hi] = acc[i];
+    __syncthreads();
+
+    const int r = tid >> 3;
+    const int c = tid & 7;
+    if (c < ncols) {
+        sg.y[(size_t) c * sg.n_out + row0 + r] =
+            (smem.out[0][r][c] + smem.out[1][r][c]) + (smem.out[2][r][c] + smem.out[3][r][c]);
+    }
+#else
+    (void) segs; (void) xq; (void) xd; (void) n_in; (void) ncols;
+    __builtin_trap();
+#endif
+}
+
+static int df2_gemm_wmma_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_DF2_GEMM_WMMA");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+        return std::atoi(v);
+    }();
+    if (mode <= 0) return 0;
+    static strata::core::PerDeviceFlag<> g11_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+    const bool g11 = g11_dev.get(dev, [](int d) {
+        cudaDeviceProp p;
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+    });
+    return g11 ? mode : 0;
+}
+#endif  // __HIP_PLATFORM_AMD__
+
 // Clean-room MIT sm_80+ INT8 Tensor Core DFlash2 GEMM (Ampere RTX 3090 + Blackwell RTX 5090 / PRO 5000).
 // Uses PTX mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 matching DFlash2's exact ncols <= 8 shape:
 // each 128-thread CTA owns 16 output rows (two 8-row tiled groups), stages the 512-K activation step in smem (4.5 KB),
@@ -1525,15 +1718,16 @@ __global__ void norm_rope_qk_kernel(const float* q_, const float* k_, const floa
 }
 
 // the context update's ring write: K norm + rope of (row, head) and the V copy, both into the head-major ring slot pos % slots
+template <bool KV_F16 = false>
 __global__ void kv_ring_kernel(const float* kin_, const float* vin_, const float* gk, const int32_t* pos_,
-                               const float* table_, float* kring_, float* vring_, int slots, int heads, float eps,
+                               const float* table_, void* kring_, void* vring_, int slots, int heads, float eps,
                                int64_t* tag_, const int32_t* epoch_ptr_) {
     const float* DF2_PDL_RESTRICT kin = kin_;
     const float* DF2_PDL_RESTRICT vin = vin_;
     const int32_t* DF2_PDL_RESTRICT pos = pos_;
     const float* DF2_PDL_RESTRICT table = table_;
-    float* DF2_PDL_RESTRICT kring = kring_;
-    float* DF2_PDL_RESTRICT vring = vring_;
+    void* DF2_PDL_RESTRICT kring = kring_;
+    void* DF2_PDL_RESTRICT vring = vring_;
     int64_t* DF2_PDL_RESTRICT tag = tag_;
     const int32_t* DF2_PDL_RESTRICT epoch_ptr = epoch_ptr_;
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
@@ -1554,8 +1748,15 @@ __global__ void kv_ring_kernel(const float* kin_, const float* vin_, const float
     const int slot = (int) (pos[r] % slots);
     const size_t at = ((size_t) h * slots + slot) * HD + d;
     pdl_trigger();
-    kring[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
-    vring[at] = vin[((size_t) r * heads + h) * HD + d];
+    const float kr = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+    const float vr = vin[((size_t) r * heads + h) * HD + d];
+    if constexpr (KV_F16) {
+        reinterpret_cast<__half*>(kring)[at] = __float2half_rn(kr);
+        reinterpret_cast<__half*>(vring)[at] = __float2half_rn(vr);
+    } else {
+        reinterpret_cast<float*>(kring)[at] = kr;
+        reinterpret_cast<float*>(vring)[at] = vr;
+    }
     if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
 }
 
@@ -1789,13 +1990,16 @@ __device__ __forceinline__ float q4row_at(const uint8_t* row, int i) {
 template <bool Q4>
 __global__ void select_kernel(const float* hp_, const float* unary_, const int32_t* tok_,
                               const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                              const int32_t* anchor_tok_, int32_t* out_tok_, float* out_prob_) {
+                              const int32_t* anchor_tok_, int32_t* out_tok_, float* out_prob_,
+                              const int32_t* anchor_pos_, const int32_t* sample_meta_) {
     const float* DF2_PDL_RESTRICT hp = hp_;
     const float* DF2_PDL_RESTRICT unary = unary_;
     const int32_t* DF2_PDL_RESTRICT tok = tok_;
     const int32_t* DF2_PDL_RESTRICT anchor_tok = anchor_tok_;
     int32_t* DF2_PDL_RESTRICT out_tok = out_tok_;
     float* DF2_PDL_RESTRICT out_prob = out_prob_;
+    const int32_t* DF2_PDL_RESTRICT anchor_pos = anchor_pos_;
+    const int32_t* DF2_PDL_RESTRICT sample_meta = sample_meta_;
     __shared__ float vp[256];
     __shared__ float sc[kDf2TopK];
     __shared__ int prev;
@@ -1829,15 +2033,120 @@ __global__ void select_kernel(const float* hp_, const float* unary_, const int32
         __syncthreads();
         if (i == rows - 1) pdl_trigger();
         if (tid == 0) {
-            int bj = 0;
-            float bv = sc[0];
-            for (int j = 1; j < kDf2TopK; ++j)
-                if (sc[j] > bv) { bv = sc[j]; bj = j; }
-            float z = 0.0f;
-            for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
-            out_tok[i] = tok[i * kDf2TopK + bj];
-            out_prob[i] = 1.0f / z;
-            prev = out_tok[i];
+            const bool coupled = sample_meta != nullptr && anchor_pos != nullptr && sample_meta[6] != 0;
+            const float tau = coupled ? __int_as_float(sample_meta[2]) : 0.0f;
+            bool did_coupled = false;
+            if (coupled && isfinite(tau) && tau > 0.0f) {
+                // Sort the 16 candidates descending by score, breaking ties by lower token id (matching sampler.cu).
+                // Non-finite scores sink to the end so finite candidates are always ranked first.
+                auto comes_before = [&](int a, int b) -> bool {
+                    const float va = sc[a], vb = sc[b];
+                    const bool fa = isfinite(va), fb = isfinite(vb);
+                    if (fa != fb) return fa;
+                    if (va != vb) return va > vb;
+                    return tok[i * kDf2TopK + a] < tok[i * kDf2TopK + b];
+                };
+                int ord[kDf2TopK];
+                for (int j = 0; j < kDf2TopK; ++j) ord[j] = j;
+                for (int a = 1; a < kDf2TopK; ++a) {
+                    const int key = ord[a];
+                    int b = a - 1;
+                    while (b >= 0 && comes_before(key, ord[b])) { ord[b + 1] = ord[b]; --b; }
+                    ord[b + 1] = key;
+                }
+                const float mx0 = sc[ord[0]];
+                if (isfinite(mx0)) {
+                    const float top_p = __int_as_float(sample_meta[3]);
+                    const float min_p = __int_as_float(sample_meta[4]);
+                    const int top_k = sample_meta[5];
+                    // Exact sampler.cu::sampled_tail_warp filter order: top_k -> top_p (raw) -> min_p (raw) -> temperature -> Gumbel-max.
+                    int n_keep = (top_k > 0 && top_k < kDf2TopK) ? top_k : kDf2TopK;
+                    if (top_p < 1.0f) {
+                        double raw_ex[kDf2TopK];
+                        double raw_sum = 0.0;
+                        for (int k = 0; k < n_keep; ++k) {
+                            const float sv = sc[ord[k]];
+                            raw_ex[k] = isfinite(sv) ? exp((double) sv - (double) mx0) : 0.0;
+                            raw_sum += raw_ex[k];
+                        }
+                        int cut = n_keep;
+                        if (raw_sum > 0.0 && isfinite(raw_sum)) {
+                            double cum = 0.0;
+                            for (int k = 0; k < n_keep; ++k) {
+                                cum += raw_ex[k] / raw_sum;
+                                if (cum >= (double) top_p) { cut = k + 1; break; }
+                            }
+                        } else {
+                            cut = 1;
+                        }
+                        n_keep = cut > 0 ? cut : 1;
+                    }
+                    if (min_p > 0.0f) {
+                        const float thresh = mx0 + logf(min_p);
+                        int nk = 0;
+                        while (nk < n_keep && isfinite(sc[ord[nk]]) && sc[ord[nk]] >= thresh) ++nk;
+                        n_keep = nk > 0 ? nk : 1;
+                    }
+                    // Center finite logits in double before dividing by tau so tiny tau cannot trigger inf - inf -> NaN.
+                    double wts[kDf2TopK];
+                    double kept_sum = 0.0;
+                    const double inv_tau = 1.0 / (double) tau;
+                    for (int k = 0; k < n_keep; ++k) {
+                        const float sv = sc[ord[k]];
+                        const double d = isfinite(sv) ? ((double) sv - (double) mx0) * inv_tau : -INFINITY;
+                        wts[k] = isfinite(d) ? exp(d) : 0.0;
+                        kept_sum += wts[k];
+                    }
+                    if (kept_sum > 0.0 && isfinite(kept_sum)) {
+                        const uint64_t seed = ((uint64_t) (uint32_t) sample_meta[0]) | (((uint64_t) (uint32_t) sample_meta[1]) << 32);
+                        const uint64_t ctr = (uint64_t) (int64_t) (*anchor_pos) + (uint64_t) i;
+                        int best_k = 0;
+                        double best_r = -1.0;
+                        for (int k = 0; k < n_keep; ++k) {
+                            const int32_t cand_tok = tok[i * kDf2TopK + ord[k]];
+                            const double r = (wts[k] / kept_sum) / strata::core::gumbel_exp(seed, ctr, (uint32_t) cand_tok);
+                            if (r > best_r) { best_r = r; best_k = k; }
+                        }
+                        const int bj = ord[best_k];
+                        out_tok[i] = tok[i * kDf2TopK + bj];
+                        // Note: in coupled mode out_prob[i] is the sampled token's probability under the tempered, truncated selector distribution.
+                        out_prob[i] = (float) (wts[best_k] / kept_sum);
+                        prev = out_tok[i];
+                        did_coupled = true;
+                    }
+                }
+            }
+            if (!did_coupled) {
+                if (coupled) {
+                    // Finite deterministic fallback if coupled sampling hit non-finite scores or underflowed weights.
+                    int bj = 0;
+                    float bv = sc[0];
+                    for (int j = 1; j < kDf2TopK; ++j)
+                        if (isfinite(sc[j]) && (!isfinite(bv) || sc[j] > bv || (sc[j] == bv && tok[i * kDf2TopK + j] < tok[i * kDf2TopK + bj]))) {
+                            bv = sc[j];
+                            bj = j;
+                        }
+                    float z = 0.0f;
+                    if (isfinite(bv)) {
+                        for (int j = 0; j < kDf2TopK; ++j)
+                            if (isfinite(sc[j])) z += __expf(sc[j] - bv);
+                    }
+                    out_tok[i] = tok[i * kDf2TopK + bj];
+                    out_prob[i] = (isfinite(z) && z > 0.0f) ? (1.0f / z) : 1.0f;
+                    prev = out_tok[i];
+                } else {
+                    // Default uncoupled path: bit-for-bit identical to upstream (preserves shortlist-order tie-breaking).
+                    int bj = 0;
+                    float bv = sc[0];
+                    for (int j = 1; j < kDf2TopK; ++j)
+                        if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                    float z = 0.0f;
+                    for (int j = 0; j < kDf2TopK; ++j) z += __expf(sc[j] - bv);
+                    out_tok[i] = tok[i * kDf2TopK + bj];
+                    out_prob[i] = 1.0f / z;
+                    prev = out_tok[i];
+                }
+            }
         }
         __syncthreads();
     }
@@ -2022,6 +2331,20 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
     check("copy_rows");
 }
 
+bool df2_kv_f16_enabled() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_DF2_KV_F16");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] != '0' ? 1 : 0;
+    }();
+    if (env == 0) return false;
+    return env == 1 && df2_attn_wmma_enabled();
+#else
+    return false;
+#endif
+}
+
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch, bool causal) {
     df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kDf2Kv * kDf2Gqa, kDf2Kv, part, xq, xd, stream, tag, epoch, causal);
@@ -2047,7 +2370,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(__HIP_PLATFORM_AMD__)
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
-        attn_part_wmma_gfx11_kernel<<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
+        attn_part_wmma_gfx11_kernel<false><<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
@@ -2090,6 +2413,28 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
 #endif
 }
 
+void df2_attention_f16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                       int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                       const int64_t* tag, const int32_t* epoch, bool causal) {
+    // Bench-only g_attn_variant is ignored here: FP16 ring storage is exclusive to the gfx11 WMMA attention kernel.
+#if defined(__HIP_PLATFORM_AMD__)
+    const int groups = q_heads / 4;
+    if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
+        throw std::invalid_argument("df2_attention_f16: each KV head must serve whole groups of four query heads");
+    const int groups_per_kv = groups / kv_heads;
+    const dim3 grid(groups, kDf2MaxChunks);
+    cudaStream_t st = (cudaStream_t) stream;
+    attn_part_wmma_gfx11_kernel<true><<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
+    check("attn_part_wmma_gfx11_f16");
+    launch_pdl(attn_merge_kernel<false>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+    check("attn_merge");
+#else
+    (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
+    (void) ring_slots; (void) window; (void) q_heads; (void) kv_heads; (void) part; (void) xq; (void) xd; (void) stream; (void) tag; (void) epoch; (void) causal;
+    throw std::runtime_error("df2_attention_f16: only available on HIP gfx11 WMMA");
+#endif
+}
+
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream) {
     if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
@@ -2105,7 +2450,7 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
 
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
-    launch_pdl(kv_ring_kernel, dim3(rows, heads), dim3(HD), 0, (cudaStream_t) stream, kin, vin, gk, pos, table, kring, vring, slots, heads, eps, tag, epoch);
+    launch_pdl(kv_ring_kernel<false>, dim3(rows, heads), dim3(HD), 0, (cudaStream_t) stream, kin, vin, gk, pos, table, static_cast<void*>(kring), static_cast<void*>(vring), slots, heads, eps, tag, epoch);
     check("kv_ring");
 }
 
@@ -2119,6 +2464,12 @@ void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const
     (void) slots; (void) rows; (void) heads; (void) eps; (void) stream; (void) tag; (void) epoch;
     throw std::runtime_error("df2_kv_ring_bf16: unsupported on HIP");
 #endif
+}
+
+void df2_kv_ring_f16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
+                     int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
+    launch_pdl(kv_ring_kernel<true>, dim3(rows, heads), dim3(HD), 0, (cudaStream_t) stream, kin, vin, gk, pos, table, static_cast<void*>(kring), static_cast<void*>(vring), slots, heads, eps, tag, epoch);
+    check("kv_ring_f16");
 }
 
 void df2_rope_inv(float theta, double* inv, void* stream) {
@@ -2230,7 +2581,20 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         }
         return;
     }
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(__HIP_PLATFORM_AMD__)
+    const int wmma_mode = df2_gemm_wmma_mode();
+    const int wmma_min_rows = wmma_mode >= 2 ? 1024 : 256;
+    if (wmma_mode > 0 && g_gemm_variant == 0 && ncols >= 2 && rows >= wmma_min_rows && (rows & 15) == 0) {
+        if (mats[0].q4) {
+            gemm_wmma_gfx11_kernel<true><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            check("gemm4_wmma_gfx11");
+        } else {
+            gemm_wmma_gfx11_kernel<false><<<rows / 16, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
+            check("gemm8_wmma_gfx11");
+        }
+        return;
+    }
+#elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     static const bool tc_gemm_env = [] {
         const char* e = std::getenv("STRATA_DF2_GEMM_TC");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
@@ -2380,15 +2744,17 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
-    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4, nullptr);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4,
+                const int32_t* anchor_pos, const int32_t* sample_meta) {
+    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4, nullptr, anchor_pos, sample_meta);
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch) {
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch,
+                const int32_t* anchor_pos, const int32_t* sample_meta) {
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     cudaStream_t st = (cudaStream_t) stream;
-    if (pair_scratch != nullptr && rows > 1) {
+    if (pair_scratch != nullptr && sample_meta == nullptr && rows > 1) {
         const int nblocks = 1 + (rows - 1) * kDf2TopK;
         if (cb_q4) launch_pdl(select_pair_kernel<true>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
         else launch_pdl(select_pair_kernel<false>, dim3(nblocks), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, anchor_tok, pair_scratch);
@@ -2397,8 +2763,8 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
         check("select_walk");
         return;
     }
-    if (cb_q4) launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
-    else launch_pdl(select_kernel<false>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob);
+    if (cb_q4) launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, anchor_pos, sample_meta);
+    else launch_pdl(select_kernel<false>, dim3(1), dim3(256), 0, st, hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, anchor_pos, sample_meta);
     check("select");
 }
 

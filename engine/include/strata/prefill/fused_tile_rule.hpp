@@ -193,6 +193,15 @@ constexpr bool q36_takes(int env, const Card& c, int sm40_env, bool gate_staged,
 // a build with llama.cpp's MMQ keeps its route.  A build without MMQ has strata-q36 read an unset STRATA_PF_FUSED as 1 (q36_start_env), which is the default there; =0 is the way back (the int8
 // kernels, then the grouped ones).
 constexpr bool q36_takes_gfx12(int env, bool gfx12, bool covered) { return covered && gfx12 && env > 0; }
+// STRATA_Q36_FUSED_W11 (default off, opt-in): the same fused kernels (native_w11_kernel, v_wmma_i32_16x16x16_iu8, gfx11 fragment layout) for the Qwen3.6 engine on an RDNA3 / RDNA3.5 card
+// (gfx1100 .. gfx1151: the kernels are written for gfx11 and gfx12 alike, and were never routed on gfx11 at this shape).  A gfx11 layer takes them only when the user set the switch to a value
+// starting with '1', STRATA_PF_FUSED is on (q36_start_env: 1 in a build without MMQ) and the pair is covered; every other card and every layer keeps the rule above.
+constexpr int q36_w11_env(const char* v) { return v != nullptr && v[0] == '1' ? 1 : 0; }
+constexpr bool q36_takes_w11(int pf_env, int w11_env, bool gfx11_wmma, bool gfx12, bool covered) { return covered && gfx11_wmma && !gfx12 && w11_env > 0 && pf_env > 0; }
+/// Either rule: gfx12 by q36_takes_gfx12 alone, gfx11 by q36_takes_w11.
+constexpr bool q36_takes_any(int pf_env, int w11_env, bool gfx11_wmma, bool gfx12, bool covered) {
+    return q36_takes_gfx12(pf_env, gfx12, covered) || q36_takes_w11(pf_env, w11_env, gfx11_wmma, gfx12, covered);
+}
 // The value strata-q36 works with after its start: an unset STRATA_PF_FUSED (env -1) becomes 1 in a build without MMQ, a value the user set (0 or 1) is kept, a build with MMQ keeps what it had.
 constexpr int q36_start_env(bool mmq_built, int env) { return !mmq_built && env < 0 ? 1 : env; }
 

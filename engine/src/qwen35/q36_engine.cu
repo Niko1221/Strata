@@ -26,6 +26,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/q36_prompt_route.hpp"
+#include "strata/kernels/q36_requant.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
@@ -878,6 +879,307 @@ __global__ void k_gate_mul(float* att, const float* gate, int64_t n) {
     if (i < n) att[i] *= sigm(gate[i]);
 }
 
+// ---- STRATA_Q36_ATT_GROUPED=1 (storm-ace f74984a171, opt-in; FP16-GEMM-level differences: other GEMM shapes): the
+// prompt attention's G query heads of a KV head as ONE product of nt * G columns instead of G narrow ones.
+/// The prompt's queries as FP16 in GQA groups: q [t][h][HD] -> q16 [kvh][t][g][HD] (h = kvh * G + g), so the G heads of
+/// a KV head are the consecutive columns (t, g) of one product.  grid1(T * H * HD).
+__global__ void k_q_f16_grouped(const float* q, __half* q16, int T, int H, int HKV, int HD) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) T * H * HD) return;
+    const int G = H / HKV;
+    const int d = (int) (i % HD);
+    const int64_t col = i / HD;   // (kvh, t, g)
+    const int g = (int) (col % G), t = (int) ((col / G) % T), kvh = (int) (col / ((int64_t) G * T));
+    q16[i] = __float2half(q[((size_t) t * H + kvh * G + g) * HD + d]);
+}
+/// k_attn_softmax16 over the grouped rows: row (kvh, n) of S with n = t * G + g, query t at cell pos0 + t; the row's
+/// probabilities over the cells [0, pos0 + t], 0 past them up to P.  grid (N, HKV), block 256.
+__global__ void k_attn_softmax16g(const float* S, __half* S16, int ld, int P, int pos0, int G, float scale) {
+    __shared__ float sh[kThreads];
+    const size_t r = (size_t) blockIdx.y * gridDim.x + blockIdx.x;
+    const int t = (int) blockIdx.x / G;
+    const float* row = S + r * ld;
+    __half* out = S16 + r * ld;
+    const int n = min(P, pos0 + t + 1);
+    float mx = -INFINITY;
+    for (int p = threadIdx.x; p < n; p += blockDim.x) mx = fmaxf(mx, row[p] * scale);
+    mx = block_max(mx, sh);
+    float sum = 0.f;
+    for (int p = threadIdx.x; p < n; p += blockDim.x) sum += expf(row[p] * scale - mx);
+    sum = block_sum(sum, sh);
+    const float inv = 1.0f / sum;
+    for (int p = threadIdx.x; p < P; p += blockDim.x) out[p] = __float2half(p < n ? expf(row[p] * scale - mx) * inv : 0.f);
+}
+/// att [t][h][HD] = att2 [kvh][t][g][HD] * sigmoid(gate), the grouped product's output back in head order.  grid1(T * H * HD).
+__global__ void k_att_ungroup_gate(const float* att2, const float* gate, float* att, int T, int H, int HKV, int HD) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) T * H * HD) return;
+    const int G = H / HKV;
+    const int d = (int) (i % HD);
+    const int64_t col = i / HD;
+    const int g = (int) (col % G), t = (int) ((col / G) % T), kvh = (int) (col / ((int64_t) G * T));
+    const size_t o = ((size_t) t * H + kvh * G + g) * HD + d;
+    att[o] = att2[i] * sigm(gate[o]);
+}
+// ---- STRATA_Q36_FA=1 (storm-ace e4fc07ee57 / 161309c707, opt-in; with STRATA_Q36_ATT_GROUPED=1; lossy at FP16
+// level): the grouped prompt attention fused on the matrix cores (RDNA3 / RDNA3.5 WMMA, wave32): flash attention.
+//
+// Replaces the scores GEMM, the softmax and the values GEMM of a prompt chunk: no T x P score matrix is written, the
+// scores of a 16-cell tile live in registers and go through an online softmax (running max m and sum l per row, the
+// output rescaled by exp2(m_old - m_new) when the max grows).  Rows are the grouped queries of one KV head (row
+// r = t * G + g of q16 [kvh][t][g][HD], query t at cell p0 + t; the causal mask cuts each row at its own cell).
+// Block: 4 waves (128 threads), FA_ROWS = 64 rows; wave w owns rows [16w, 16w + 16) and all 256 dims of their output
+// (16 accumulator fragments).  Per 16-cell tile the block stages K (row-major) and V (transposed: [dim][cell]) in LDS,
+// shared by the 64 rows.  The products are v_wmma_f32_16x16x16_f16 with gfx11's fragment layout:
+//   A (16 x 16): lane l holds the 16 k of row l % 16 (lanes 16..31 repeat lanes 0..15)
+//   B (16 x 16): lane l holds the 16 k of column l % 16
+//   C / D:       lane l holds D[2i + l / 16][l % 16], i = 0..7
+// Numerics: FP16 operands (as the GEMM path), FP32 scores and accumulation, FP32 online softmax in log2 space; the
+// probabilities are rounded to FP16 relative to the running max instead of the row's final max, so the result is not
+// the GEMM path's bits (the author checked KL).
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
+    defined(__gfx1151__)
+#define Q36_FA_WMMA 1
+#else
+#define Q36_FA_WMMA 0
+#endif
+#if defined(__HIPCC__)   // clang vector types: HIP only (the CUDA build keeps the kernel's empty body)
+typedef _Float16 fa_h16 __attribute__((ext_vector_type(16)));
+typedef float fa_f8 __attribute__((ext_vector_type(8)));
+#endif
+constexpr int FA_ROWS = 64, FA_CELLS = 16, FA_HD = 256;
+constexpr int FA_LS = FA_HD + 8;           // LDS row stride of Q / K in halves (16-byte aligned rows, banks spread)
+constexpr int FA_VS = FA_CELLS + 8;        // LDS row stride of the transposed V tile
+constexpr int FA_PS = FA_CELLS + 8;        // LDS row stride of a wave's P tile
+
+/// 1 in `out` when this build's device code has the WMMA flash attention for the running GPU, else 0.
+__global__ void k_fa_supported(int* out) { *out = Q36_FA_WMMA; }
+
+#if defined(__HIPCC__)
+__device__ __forceinline__ fa_h16 fa_load16(const _Float16* p) {   // 16 halves from 16-byte aligned LDS
+    fa_h16 v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+#endif
+
+/// grid ((T * G + FA_ROWS - 1) / FA_ROWS, HKV), block 128.  q16 [kvh][T * G][HD], k16 / v16 [kvh][P][HD] (FP16), out
+/// att2 [kvh][T * G][HD] (FP32).  scale_log2 = log2(e) / sqrt(HD).
+__global__ void __launch_bounds__(128) k_attn_fa_wmma(const __half* __restrict__ q16, const __half* __restrict__ k16,
+                                                      const __half* __restrict__ v16, float* __restrict__ att2, int T, int G,
+                                                      int P, int p0, float scale_log2, int heavy_first) {
+#if Q36_FA_WMMA
+    __shared__ __attribute__((aligned(16))) _Float16 qs[FA_ROWS][FA_LS];
+    __shared__ __attribute__((aligned(16))) _Float16 ks[FA_CELLS][FA_LS];
+    __shared__ __attribute__((aligned(16))) _Float16 vt[FA_HD][FA_VS];
+    __shared__ __attribute__((aligned(16))) _Float16 ps[4][16][FA_PS];
+    // STRATA_Q36_FA_HEAVY_FIRST=1 : the grid is walked from its last block, the longest under the causal mask, to its
+    // first; a bijection of the blocks (include/strata/kernels/causal_order.hpp block_index, tested on the host), so every block computes the
+    // rows it always did and the output is the same bits, only the order the blocks start in changes
+    const int bx = heavy_first ? (int) gridDim.x - 1 - (int) blockIdx.x : (int) blockIdx.x;
+    const int kvh = blockIdx.y, R = T * G, r0 = bx * FA_ROWS;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, col = lane & 15, hi = lane >> 4;
+    const _Float16* qg = reinterpret_cast<const _Float16*>(q16) + ((size_t) kvh * R + r0) * FA_HD;
+    const _Float16* kg = reinterpret_cast<const _Float16*>(k16) + (size_t) kvh * P * FA_HD;
+    const _Float16* vg = reinterpret_cast<const _Float16*>(v16) + (size_t) kvh * P * FA_HD;
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    for (int i = tid; i < FA_ROWS * FA_HD / 8; i += 128) {   // the block's queries, 8 halves per load
+        const int r = i / (FA_HD / 8), c8 = (i % (FA_HD / 8)) * 8;
+        *reinterpret_cast<uint4*>(&qs[r][c8]) =
+            r0 + r < R ? *reinterpret_cast<const uint4*>(qg + (size_t) r * FA_HD + c8) : zero4;
+    }
+    // this lane's 8 rows (2i + hi of the wave's 16): their query cell, the online softmax state
+    int lim[8];
+    float m[8], l[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = r0 + 16 * w + 2 * i + hi;
+        lim[i] = r < R ? p0 + r / G : -1;   // the last cell the row sees (-1: a padding row)
+        m[i] = -INFINITY;
+        l[i] = 0.f;
+    }
+    fa_f8 o[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) o[j] = fa_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int r_last = min(R, r0 + FA_ROWS) - 1;
+    const int c_end = min(P, p0 + r_last / G + 1);   // cells past the block's last row are never seen
+    for (int c0 = 0; c0 < c_end; c0 += FA_CELLS) {
+        __syncthreads();   // the previous tile's K / V / P reads are done
+        // neighbouring threads take neighbouring cells: their transposed V writes vt[d][c] are then neighbouring halves
+        for (int i = tid; i < FA_CELLS * FA_HD / 8; i += 128) {
+            const int c = i % FA_CELLS, d8 = (i / FA_CELLS) * 8;
+            const bool in = c0 + c < P;
+            const size_t src = (size_t) (c0 + c) * FA_HD + d8;
+            *reinterpret_cast<uint4*>(&ks[c][d8]) = in ? *reinterpret_cast<const uint4*>(kg + src) : zero4;
+            uint4 v = in ? *reinterpret_cast<const uint4*>(vg + src) : zero4;
+            const _Float16* vh = reinterpret_cast<const _Float16*>(&v);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) vt[d8 + e][c] = vh[e];
+        }
+        __syncthreads();
+        // S = Q K^T: the wave's 16 rows x the tile's 16 cells, k over the 256 dims
+        fa_f8 s = fa_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int kk = 0; kk < FA_HD / 16; ++kk)
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa_load16(&qs[16 * w + col][kk * 16]), fa_load16(&ks[col][kk * 16]), s);
+        // online softmax per row (a row's 16 cells are the 16 lanes of this lane's half: reduce over xor 1, 2, 4, 8)
+        const int cell = c0 + col;
+        float alpha[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const bool ok = cell <= lim[i] && cell < P;
+            const float sv = ok ? s[i] * scale_log2 : -INFINITY;
+            float mx = sv;
+#pragma unroll
+            for (int x = 1; x < 16; x <<= 1) mx = fmaxf(mx, __shfl_xor(mx, x, 32));
+            const float mn = fmaxf(m[i], mx);
+            const bool none = mn == -INFINITY;   // no cell of this row seen yet (a padding row)
+            const float p = ok && !none ? exp2f(sv - mn) : 0.f;
+            float sum = p;
+#pragma unroll
+            for (int x = 1; x < 16; x <<= 1) sum += __shfl_xor(sum, x, 32);
+            alpha[i] = none ? 1.f : exp2f(m[i] - mn);
+            l[i] = l[i] * alpha[i] + sum;
+            m[i] = mn;
+            ps[w][2 * i + hi][col] = (_Float16) p;
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) o[j][i] *= alpha[i];
+        __syncthreads();   // P written by the whole wave (the block-wide barrier also covers the wave)
+        // O += P V: A = P (row col's 16 cells), B = V (dim 16j + col's 16 cells, from the transposed tile)
+        const fa_h16 pa = fa_load16(&ps[w][col][0]);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, fa_load16(&vt[16 * j + col][0]), o[j]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = r0 + 16 * w + 2 * i + hi;
+        if (r >= R) continue;
+        const float inv = 1.f / l[i];
+        float* dst = att2 + ((size_t) kvh * R + r) * FA_HD;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) dst[16 * j + col] = o[j][i] * inv;
+    }
+#else
+    (void) q16; (void) k16; (void) v16; (void) att2; (void) T; (void) G; (void) P; (void) p0; (void) scale_log2; (void) heavy_first;
+#endif
+}
+
+// ---- STRATA_Q36_FA_FAST=1 (prefill-speed program 2026-12-05, default off, with STRATA_Q36_FA=1 acting, E0):
+// k_attn_fa2_wmma is k_attn_fa_wmma with two changes in the per-tile work, the LDS layout, grid, tile and WMMA calls unchanged:
+//  (1) the V tile is written to its transposed LDS rows two cells at a time (one 32-bit write per pair, 8 writes per cell pair and
+//      thread where the single-cell version issues 16 16-bit writes): the same halves end up in the same places;
+//  (2) skip: when every lane of the wave has alpha == 1.0f exactly (the running max did not move on this tile, the usual case after
+//      the first tiles), the 128 multiplies o *= alpha are skipped (a multiply by exactly 1.0f is the identity for every float, so
+//      this is bit-identical to the unskipped rule);
+// The output equals k_attn_fa_wmma's bit for bit (the running max rule is the exact one; the lossy lazy-max variant STRATA_Q36_FA_LAZY is not in this tree).
+__global__ void __launch_bounds__(128) k_attn_fa2_wmma(const __half* __restrict__ q16, const __half* __restrict__ k16,
+                                                       const __half* __restrict__ v16, float* __restrict__ att2, int T, int G,
+                                                       int P, int p0, float scale_log2, int heavy_first) {
+#if Q36_FA_WMMA
+    __shared__ __attribute__((aligned(16))) _Float16 qs[FA_ROWS][FA_LS];
+    __shared__ __attribute__((aligned(16))) _Float16 ks[FA_CELLS][FA_LS];
+    __shared__ __attribute__((aligned(16))) _Float16 vt[FA_HD][FA_VS];
+    __shared__ __attribute__((aligned(16))) _Float16 ps[4][16][FA_PS];
+    const int bx = heavy_first ? (int) gridDim.x - 1 - (int) blockIdx.x : (int) blockIdx.x;
+    const int kvh = blockIdx.y, R = T * G, r0 = bx * FA_ROWS;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, col = lane & 15, hi = lane >> 4;
+    const _Float16* qg = reinterpret_cast<const _Float16*>(q16) + ((size_t) kvh * R + r0) * FA_HD;
+    const _Float16* kg = reinterpret_cast<const _Float16*>(k16) + (size_t) kvh * P * FA_HD;
+    const _Float16* vg = reinterpret_cast<const _Float16*>(v16) + (size_t) kvh * P * FA_HD;
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    for (int i = tid; i < FA_ROWS * FA_HD / 8; i += 128) {
+        const int r = i / (FA_HD / 8), c8 = (i % (FA_HD / 8)) * 8;
+        *reinterpret_cast<uint4*>(&qs[r][c8]) =
+            r0 + r < R ? *reinterpret_cast<const uint4*>(qg + (size_t) r * FA_HD + c8) : zero4;
+    }
+    int lim[8];
+    float m[8], l[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = r0 + 16 * w + 2 * i + hi;
+        lim[i] = r < R ? p0 + r / G : -1;
+        m[i] = -INFINITY;
+        l[i] = 0.f;
+    }
+    fa_f8 o[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) o[j] = fa_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int r_last = min(R, r0 + FA_ROWS) - 1;
+    const int c_end = min(P, p0 + r_last / G + 1);
+    for (int c0 = 0; c0 < c_end; c0 += FA_CELLS) {
+        __syncthreads();
+        // a cell pair (c, c + 1) and 8 dims per item: K rows as before, V transposed with one 32-bit write per (dim, pair)
+        for (int i = tid; i < (FA_CELLS / 2) * (FA_HD / 8); i += 128) {
+            const int cp = i % (FA_CELLS / 2), d8 = (i / (FA_CELLS / 2)) * 8;
+            const int c = 2 * cp;
+            const bool in0 = c0 + c < P, in1 = c0 + c + 1 < P;
+            const size_t s0 = (size_t) (c0 + c) * FA_HD + d8, s1 = s0 + FA_HD;
+            *reinterpret_cast<uint4*>(&ks[c][d8]) = in0 ? *reinterpret_cast<const uint4*>(kg + s0) : zero4;
+            *reinterpret_cast<uint4*>(&ks[c + 1][d8]) = in1 ? *reinterpret_cast<const uint4*>(kg + s1) : zero4;
+            const uint4 v0 = in0 ? *reinterpret_cast<const uint4*>(vg + s0) : zero4;
+            const uint4 v1 = in1 ? *reinterpret_cast<const uint4*>(vg + s1) : zero4;
+            const unsigned a0[4] = {v0.x, v0.y, v0.z, v0.w}, a1[4] = {v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {   // word q holds dims d8 + 2q (low half) and d8 + 2q + 1 (high half) of one cell
+                *reinterpret_cast<unsigned*>(&vt[d8 + 2 * q][c]) = (a0[q] & 0xffffu) | (a1[q] << 16);
+                *reinterpret_cast<unsigned*>(&vt[d8 + 2 * q + 1][c]) = (a0[q] >> 16) | (a1[q] & 0xffff0000u);
+            }
+        }
+        __syncthreads();
+        fa_f8 s = fa_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int kk = 0; kk < FA_HD / 16; ++kk)
+            s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa_load16(&qs[16 * w + col][kk * 16]), fa_load16(&ks[col][kk * 16]), s);
+        const int cell = c0 + col;
+        float alpha[8];
+        bool unit = true;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const bool ok = cell <= lim[i] && cell < P;
+            const float sv = ok ? s[i] * scale_log2 : -INFINITY;
+            float mx = sv;
+#pragma unroll
+            for (int x = 1; x < 16; x <<= 1) mx = fmaxf(mx, __shfl_xor(mx, x, 32));
+            const float mn = fmaxf(m[i], mx);
+            const bool none = mn == -INFINITY;
+            const float p = ok && !none ? exp2f(sv - mn) : 0.f;
+            float sum = p;
+#pragma unroll
+            for (int x = 1; x < 16; x <<= 1) sum += __shfl_xor(sum, x, 32);
+            alpha[i] = none ? 1.f : exp2f(m[i] - mn);
+            unit = unit && alpha[i] == 1.f;
+            l[i] = l[i] * alpha[i] + sum;
+            m[i] = mn;
+            ps[w][2 * i + hi][col] = (_Float16) p;
+        }
+        if (!__all(unit)) {   // some row's max moved (a wave-uniform branch): rescale; otherwise every alpha is 1.0f and the multiply is the identity
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[j][i] *= alpha[i];
+        }
+        __syncthreads();
+        const fa_h16 pa = fa_load16(&ps[w][col][0]);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, fa_load16(&vt[16 * j + col][0]), o[j]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = r0 + 16 * w + 2 * i + hi;
+        if (r >= R) continue;
+        const float inv = 1.f / l[i];
+        float* dst = att2 + ((size_t) kvh * R + r) * FA_HD;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) dst[16 * j + col] = o[j][i] * inv;
+    }
+#else
+    (void) q16; (void) k16; (void) v16; (void) att2; (void) T; (void) G; (void) P; (void) p0; (void) scale_log2; (void) heavy_first;
+#endif
+}
+
 /// Picture rows over the embeddings of a chunk: x[r] = img[map[r]] for the rows with map[r] >= 0 (the rows of a picture's
 /// <|image_pad|> cells).  grid (T), block 256.
 __global__ void k_put_rows(float* x, const float* img, const int32_t* map, int n) {
@@ -1274,6 +1576,7 @@ struct Layer {
     // the GGUF's expert tensors (the mapped file stays open): place_experts builds the blobs from them
     const uint8_t *src_g = nullptr, *src_u = nullptr, *src_d = nullptr;
     size_t src_gsz = 0, src_dsz = 0;
+    std::vector<uint8_t> d_conv;   // STRATA_Q36_REQUANT_DOWN=1: the down tensor rewritten at load (src_d points here); empty = the file's own bytes
     uint8_t* hblobs = nullptr;  // hybrid mode: every expert's blob in host memory, `stride` apart
     int n_slots = 0;            // hybrid mode: the experts resident in VRAM
 };
@@ -1504,14 +1807,35 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
                   "do not take (build with -DSTRATA_Q6K_EXPERTS=ON for Q6_K)";
             return false;
         }
-        y.L = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff);
+        // STRATA_Q36_REQUANT_DOWN=1 : a down tensor of a type with no fast
+        // prompt route (IQ4_XS, Q4_K) is rewritten once to IQ4_NL / Q5_K (q36_requant.hpp) when the native kernels take the new pair
+        static const bool requant_on = K::q36_requant_parse(std::getenv("STRATA_Q36_REQUANT_DOWN"));
+        int d_type = (int) td->type;
+        if (requant_on) {
+            const int nt = K::q36_requant_target(d_type);
+            const int64_t kk = td->shape.empty() ? 0 : (int64_t) td->shape[0];
+            int64_t rows = td->shape.size() > 1 ? 1 : 0;
+            for (size_t di = 1; di < td->shape.size(); ++di) rows *= (int64_t) td->shape[di];
+            if (nt != 0 && kk == g.n_ff && K::native_expert_supported((int) tg->type, nt, g.n_embd, g.n_ff)) {
+                y.d_conv.resize((size_t) rows * K::q36_requant_row_bytes(nt, kk));
+                if (K::q36_requant_rows(d_type, gm.shard(sd).tensor_data(*td), y.d_conv.data(), rows, kk)) {
+                    d_type = nt;
+                    if (l == 0)
+                        std::fprintf(stderr, "strata-q36: STRATA_Q36_REQUANT_DOWN=1: the routed down experts are rewritten at load, type %d -> %d (%s)\n",
+                                     (int) td->type, nt, nt == K::kReqIq4Nl ? "IQ4_XS -> IQ4_NL: the scale is rounded to fp16 (lossy, tiny)" : "Q4_K -> Q5_K: exact");
+                } else {
+                    y.d_conv.clear();
+                }
+            }
+        }
+        y.L = K::native_expert_layout((int) tg->type, d_type, g.n_embd, g.n_ff);
         const size_t gsz = (size_t) g.n_ff * y.L.gu_row, dsz = (size_t) g.n_embd * y.L.d_row;
         // a stride in whole blocks of both parts' types (MMQ steps over the experts by blocks), 16-byte aligned
         const size_t al = lcm_sz(lcm_sz(block_bytes(y.L.gu_type), block_bytes(y.L.d_type)), 16);
         y.stride = (y.L.bytes + al - 1) / al * al;
         y.src_g = gm.shard(sg).tensor_data(*tg);
         y.src_u = gm.shard(su).tensor_data(*tu);
-        y.src_d = gm.shard(sd).tensor_data(*td);
+        y.src_d = y.d_conv.empty() ? gm.shard(sd).tensor_data(*td) : y.d_conv.data();
         y.src_gsz = gsz;
         y.src_dsz = dsz;
     }
@@ -1656,6 +1980,16 @@ struct Engine {
     float* sk_part = nullptr;          // the split-K partials of the F32 projections: [kSplitK][tmax][<= 257]
     __half* att_p16 = nullptr;         // the probabilities in FP16 (kAttScoreFloats halves)
     __half *k16 = nullptr, *v16 = nullptr, *q16 = nullptr;   // the prompt attention's FP16 operands
+    // STRATA_Q36_ATT_GROUPED=1 (storm-ace f74984a171, opt-in, default off): the prompt attention's G heads of a KV head as one product
+    bool att_grouped = [] { const char* v = std::getenv("STRATA_Q36_ATT_GROUPED"); return v != nullptr && v[0] == '1'; }();
+    float* att2 = nullptr;   // the grouped prompt attention's output [kvh][t][g][HD]
+    // STRATA_Q36_FA=1 (storm-ace e4fc07ee57, opt-in, default off; with ATT_GROUPED): the grouped prompt attention fused on the matrix
+    // cores (k_attn_fa_wmma) where the device code has it (RDNA3 / RDNA3.5)
+    bool att_fa = false;
+    // STRATA_Q36_FA_HEAVY_FIRST=1 : the flash kernel's blocks start longest first
+    const bool att_fa_heavy = [] { const char* v = std::getenv("STRATA_Q36_FA_HEAVY_FIRST"); return v != nullptr && v[0] == '1'; }();
+    // STRATA_Q36_FA_FAST=1 (prefill-speed program, opt-in, with STRATA_Q36_FA acting, E0: bit-identical to k_attn_fa_wmma)
+    const bool att_fa_fast = [] { const char* v = std::getenv("STRATA_Q36_FA_FAST"); return v != nullptr && v[0] == '1'; }();
     size_t kAttScoreFloats = (size_t) 64 << 20;   // 256 MB (16 M floats when the experts' fit is close)
     // the prompt's experts on Strata's fused int8 kernels (moe_fused_iq_q36.cu, CUDA): per layer (fused_on), the rest on MMQ
     // where it has a tile, else the native grouped kernels.  use_pf: every layer's prompt chunks have one of the two, so the
@@ -1664,6 +1998,7 @@ struct Engine {
     // our int8 expert kernels (native_expert_i8) for the layers neither the fused kernels nor MMQ take (q36_layer_route, include/strata/kernels/q36_prompt_route.hpp): the layer's
     // rows are quantized once, the groups come from group_entries, the output is the grouped kernels' (eparts by entry); a chunk with few rows per expert takes the grouped kernels
     std::vector<char> i8_on;      // by state index
+    std::vector<char> grp_on;     // STRATA_Q36_PF_GROUPED=1: a layer with no faster prompt route, run on the grouped kernels inside the prompt path (by state index)
     size_t n_i8 = 0;
     int i8_few = 0;               // native_expert_i8_few_rows_limit()
     void* i8x = nullptr;          // the activation image native_expert_i8 reads (native_expert_i8_quantize)
@@ -1993,6 +2328,30 @@ struct Engine {
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
+        if (att_grouped) att2 = dalloc(T * g.n_head * g.head_dim);
+        if (att_grouped && g.head_dim == FA_HD) {   // STRATA_Q36_FA=1: only where this build's device code has the kernel
+            const char* fa = std::getenv("STRATA_Q36_FA");
+            if (fa != nullptr && fa[0] == '1') {
+                int* d_ok = nullptr;
+                int ok = 0;
+                CK(cudaMalloc((void**) &d_ok, sizeof(int)));
+                k_fa_supported<<<1, 1, 0, st>>>(d_ok);
+                CK(cudaMemcpyAsync(&ok, d_ok, sizeof(int), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                CK(cudaFree(d_ok));
+                att_fa = ok != 0;
+            }
+            if (att_fa)   // (the proof line of the flash prompt attention itself)
+                std::fprintf(stderr, "strata-q36: STRATA_Q36_FA=1: prompt attention on the WMMA flash kernel%s (FP16-level lossy)\n",
+                             att_fa_fast ? " (k_attn_fa2_wmma: STRATA_Q36_FA_FAST, bit-identical to the plain flash kernel)" : "");
+            if (att_fa_fast && !att_fa)
+                std::fprintf(stderr, "strata-q36: STRATA_Q36_FA_FAST ignored (it needs STRATA_Q36_FA=1 acting)\n");
+            if (att_fa_heavy)
+                std::fprintf(stderr, att_fa ? "strata-q36: STRATA_Q36_FA_HEAVY_FIRST=1: the flash attention's blocks start longest first\n"
+                                            : "strata-q36: STRATA_Q36_FA_HEAVY_FIRST=1 ignored (it needs STRATA_Q36_FA=1 acting)\n");
+        }
+        if (att_fa_fast && !att_grouped)
+            std::fprintf(stderr, "strata-q36: STRATA_Q36_FA_FAST ignored (it needs STRATA_Q36_ATT_GROUPED=1 and STRATA_Q36_FA=1 acting)\n");
         const bool mmq_avail = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
@@ -2015,6 +2374,8 @@ struct Engine {
         if (mmq_free) K::native_expert_i8_set_mmq_free();
         const int i8_raw = K::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
         i8_on.assign(n_state, 0);
+        grp_on.assign(n_state, 0);
+        const bool pf_grouped = K::q36_pf_grouped_parse(std::getenv("STRATA_Q36_PF_GROUPED"));
         i8_few = K::native_expert_i8_few_rows_limit();
         use_pf = true;
         bool any_mmq = false;
@@ -2025,13 +2386,16 @@ struct Engine {
             const K::Q36Route r = K::q36_layer_route(fused_on[i] != 0, i8_raw, mmq_free, mmq_takes, !fused_on[i] && K::native_expert_i8_supported(Li.L));
             const bool mq = r == K::Q36Route::Mmq;
             i8_on[i] = r == K::Q36Route::Int8 ? 1 : 0;
-            if (r == K::Q36Route::Grouped) ++n_grouped;
+            if (r == K::Q36Route::Grouped) { ++n_grouped; grp_on[i] = 1; }
             any_mmq = any_mmq || mq;
             n_fused += fused_on[i] ? 1 : 0;
             n_i8 += i8_on[i];
         }
-        use_pf = K::q36_prompt_path_ok((int) n_state, (int) n_grouped);
-        if (!use_pf) {   // a layer has no route faster than the grouped kernels: every prompt chunk on the native grouped kernels, as before
+        use_pf = K::q36_prompt_path_ok((int) n_state, (int) n_grouped, pf_grouped);
+        if (pf_grouped && use_pf && n_grouped > 0)
+            std::fprintf(stderr, "strata-q36: STRATA_Q36_PF_GROUPED=1: %zu of %zu layers have no faster prompt route; their prompt chunks run on the grouped kernels inside the prompt path (the streamed hybrid path stays on)\n", n_grouped, n_state);
+        if (!use_pf) {
+            std::fill(grp_on.begin(), grp_on.end(), 0);   // a layer has no route faster than the grouped kernels: every prompt chunk on the native grouped kernels, as before
             std::fill(fused_on.begin(), fused_on.end(), 0);
             std::fill(i8_on.begin(), i8_on.end(), 0);
             n_fused = 0;
@@ -2084,6 +2448,14 @@ struct Engine {
                          n_fused, n_state);
         else
             std::fprintf(stderr, "strata-q36: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
+        {   // STRATA_Q36_FUSED_W11=1 (gfx11; the proof line of the stage specs): the fused kernels' gfx11 form, int8 activation rounding like the other int8 kernels
+            const char* w11 = std::getenv("STRATA_Q36_FUSED_W11");
+            if (w11 != nullptr && w11[0] == '1')
+                std::fprintf(stderr, "strata-q36: STRATA_Q36_FUSED_W11=1: %zu of %zu layers on the fused int8 WMMA kernels (gfx11 form; int8 activation rounding, LOSSY against the FP16 path)\n", n_fused, n_state);
+        }
+        if (K::q36_requant_parse(std::getenv("STRATA_Q36_REQUANT_DOWN")))   // the X23 check: a layer on the grouped kernels sends every chunk there
+            std::fprintf(stderr, "strata-q36: prompt route census: %zu of %zu layers have no route faster than the grouped kernels (n_grouped); the prompt path is %s\n",
+                         n_grouped, n_state, K::q36_prompt_path_ok((int) n_state, (int) n_grouped) ? "on" : "OFF");
         {
             std::string gerr;
             int64_t big = 0;
@@ -2824,8 +3196,43 @@ struct Engine {
                                                                             (__half*) ksc[li], (__half*) vsc[li],
                                                                             k16, v16, ctx, P, HD, HKV);
                 }
-                k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
-                for (int t0 = 0; t0 < T; t0 += tq) {
+                // STRATA_Q36_ATT_GROUPED=1 (storm-ace f74984a171): the G query heads of a KV head as one product - columns
+                // (t, g) of q16 [kvh][t][g][HD], one GEMM per KV head (a batch of HKV) of N = nt * G columns instead of G
+                // narrow ones; each slice only over the cells its rows see.
+                const bool grouped = att_grouped && att2 != nullptr;
+                if (grouped) {
+                    k_q_f16_grouped<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, T, H, HKV, HD);
+                    if (att_fa && att_fa_fast)   // STRATA_Q36_FA_FAST: the same kernel with the cheaper per-tile work (bit-identical output)
+                        k_attn_fa2_wmma<<<dim3((unsigned) ((T * G + FA_ROWS - 1) / FA_ROWS), (unsigned) HKV), 128, 0, st>>>(
+                            q16, k16, v16, att2, T, G, P, (int) p0, 1.4426950408889634f / sqrtf((float) HD), att_fa_heavy ? 1 : 0);
+                    else if (att_fa)   // STRATA_Q36_FA=1: the flash kernel in place of the two GEMMs and the softmax
+                        k_attn_fa_wmma<<<dim3((unsigned) ((T * G + FA_ROWS - 1) / FA_ROWS), (unsigned) HKV), 128, 0, st>>>(
+                            q16, k16, v16, att2, T, G, P, (int) p0, 1.4426950408889634f / sqrtf((float) HD), att_fa_heavy ? 1 : 0);
+                    for (int t0 = 0; t0 < T && !att_fa; t0 += tq) {
+                        const int nt = std::min(tq, T - t0), N = nt * G, Ps = (int) p0 + t0 + nt;
+                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, Ps, N, HD, &one, k16, CUDA_R_16F, HD,
+                                                       (long long) P * HD, q16 + (size_t) t0 * G * HD, CUDA_R_16F, HD,
+                                                       (long long) T * G * HD, &zero, att_s, CUDA_R_32F, ldp, (long long) N * ldp,
+                                                       HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                            std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                            std::exit(1);
+                        }
+                        k_attn_softmax16g<<<dim3(N, HKV), kThreads, 0, st>>>(att_s, att_p16, ldp, Ps, (int) p0 + t0, G,
+                                                                            1.0f / sqrtf((float) HD));
+                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, N, Ps, &one, v16, CUDA_R_16F, HD,
+                                                       (long long) P * HD, att_p16, CUDA_R_16F, ldp, (long long) N * ldp, &zero,
+                                                       att2 + (size_t) t0 * G * HD, CUDA_R_32F, HD, (long long) T * G * HD, HKV,
+                                                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                            std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
+                            std::exit(1);
+                        }
+                    }
+                    k_att_ungroup_gate<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att2, gate, att, T, H, HKV, HD);
+                }
+
+                if (!grouped)   // (the grouped path writes q16 in its own layout)
+                    k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
+                for (int t0 = 0; t0 < T && !grouped; t0 += tq) {
                     const int nt = std::min(tq, T - t0);
                     for (int kvh = 0; kvh < HKV; ++kvh) {
                         const __half* Kh = k16 + (size_t) kvh * P * HD;
@@ -2854,6 +3261,7 @@ struct Engine {
                         }
                     }
                 }
+                if (!grouped)   // (the grouped path applied the gate as it put the heads back in order)
                 k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
             } else {
                 // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
@@ -2930,7 +3338,8 @@ struct Engine {
                              T, li, peer.device, on_peer, ne, peer.device);
             }
             const bool fz = fused_on[li] != 0;
-            const bool i8l = i8_on[li] != 0;   // our int8 kernels (no sorted-row tables: they collect their own groups)
+            const bool gl = grp_on[li] != 0;   // STRATA_Q36_PF_GROUPED=1: no faster route for this layer: the grouped kernels, inside the prompt path
+            const bool i8l = i8_on[li] != 0 || gl;   // our int8 kernels (no sorted-row tables: they collect their own groups)
             const bool mql = !fz && !i8l;       // MMQ
             int64_t maxr = 0;
             if (mql || lhy(li)) {
@@ -2970,7 +3379,7 @@ struct Engine {
                 // our int8 expert kernels: the layer's rows quantized once, the groups per expert (blobs from wbase: the streamed ring in the hybrid mode), gate/up + SwiGLU + H to int8 and
                 // the down rows into eparts by entry (prow stays null, as the grouped kernels).  A chunk whose experts average few rows takes the grouped kernels (the few-rows route).
                 group_entries(L, nullptr, T, wbase);
-                if (K::q36_i8_chunk_takes(n_ent, ne, i8_few)) {
+                if (!gl && K::q36_i8_chunk_takes(n_ent, ne, i8_few)) {
                     K::native_expert_i8_quantize(h, T, N, i8x, st);
                     K::native_expert_i8(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, std::min<int64_t>(n_ent, g.n_expert), n_ent, i8x, escr, eparts, st);
                 } else {

@@ -505,11 +505,18 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
                 }
                 // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
-                // copy stays: the prompt path's GEMMs read it).
+                // copy stays: the prompt path's GEMMs read it).  STRATA_Q8_PACKED_BUDGET_MIB caps the extra VRAM so
+                // 24 GB cards can keep 100% expert residency alongside packed dense projections.
+                static const uint64_t pack_budget = [] {
+                    const char* v = std::getenv("STRATA_Q8_PACKED_BUDGET_MIB");
+                    return (v != nullptr && v[0] != '\0') ? (uint64_t) std::max(0, std::atoi(v)) * 1024ull * 1024ull : 0ull;
+                }();
+                static uint64_t pack_used = 0;
                 DevicePtr packed;
                 if (!do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
                     strata::kernels::native_q8_0_packed_enabled() &&
-                    strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
+                    strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1) &&
+                    (pack_budget == 0 || pack_used + bytes <= pack_budget)) {
                     std::vector<uint8_t> host(bytes);
                     strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
                                                            (int) ref.ne1);
@@ -522,6 +529,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense packed upload " + tensor.name + ": " + cudaGetErrorString(packed_status);
                         return false;
                     }
+                    pack_used += bytes;
                 }
                 if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense formats as held, and the packed copies
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);

@@ -5,6 +5,7 @@
 #endif
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>   // MSVC: `for (int cc : {...})` needs it spelled out
 
 using strata::Sm120Sku;
 using strata::nv8211_rule;

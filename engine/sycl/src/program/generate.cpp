@@ -8816,6 +8816,9 @@ int main(int argc, char **argv) try {
         // Unlike the CUDA engine's, this write runs on the serve thread: this engine has no BackgroundWriter, so the
         // request that evicts a conversation waits for the file.  SpillCost is what keeps that from being a loss - only a
         // conversation whose prefill costs more than the disk round trip is written, so a cheap re-read never pays for it.
+        if (conversations.enabled() && strata::core::conversation_rewritten_tail_on())
+            std::fprintf(stderr, "[strata] STRATA_CONV_REWRITTEN_TAIL=1: a parked snapshot whose re-rendered tail (<= 25%% of its tokens) "
+                                 "follows a checkpoint the outgoing chain holds is dropped as superseded (RAM and SSD tier)\n");
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;
@@ -8952,6 +8955,10 @@ int main(int argc, char **argv) try {
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
             {
+                if (std::getenv("STRATA_SUPERSEDE_DEBUG") != nullptr)
+                    std::fprintf(stderr, "strata serve: supersede debug: parking %zu tokens, chain of %zu checkpoints, %zu parked\n%s",
+                                 src.ids.size(), src.checks.size(), conversations.size(),
+                                 conversations.debug_supersede(src.ids, src.imgs, src.checks, src.cvec).c_str());
                 std::vector<size_t> gone;
                 const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
                 if (dropped)
@@ -8960,7 +8967,7 @@ int main(int argc, char **argv) try {
                 // a longer snapshot of the same conversation makes the older ones useless, in RAM and on the SSD tier alike
                 // (never spilled, and a spilled one is deleted with its index file)
                 if (spill.enabled()) {
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec);
+                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.checks);
                     gone.insert(gone.end(), on_ssd.begin(), on_ssd.end());
                 }
                 for (const size_t n : gone)

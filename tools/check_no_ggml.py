@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """check_no_ggml.py: the release check that Strata holds no ggml / llama.cpp code it has not declared.  Two looks, next to tools/check_no_mmq.py.
 
-  binaries   check_no_ggml.py [--nm NM] [--allow FILE] <binary or library> ...
+  binaries   check_no_ggml.py [--dense-mmq-allowed] [--nm NM] [--allow FILE] <binary or library> ...
   sources    check_no_ggml.py --sources [--root DIR] [--allowlist FILE] [--write-allowlist] [--similar-ref DIR ...]
 
 BINARIES.  For every file: the raw bytes (a Windows .exe keeps its strings without a symbol table) and, where nm exists, the symbol table.
@@ -14,6 +14,9 @@ Every token that holds `ggml`, `GGML`, `llama_`, `llama.cpp`, `LLAMA_` or `mtmd`
     the few identifiers of our own code that still carry the name (`ggml_hsum8`, `row_dot_ggml_one`, `ggml_type_name`, ...), and the lines of --allow FILE
     (one regular expression per line, `#` starts a comment).
 Exit 0 clean, 1 with hits, 2 usage error, 3 clean but a look named on the command line (--nm) did not run.
+OWNER RE-DECISION OF T-1942, 2026-12-07: a -DSTRATA_MMQ=ON build (dense MMQ, HIP) holds llama.cpp's MMQ kernels and links ggml-base for the type table, on purpose.
+--dense-mmq-allowed accepts the ggml_* / GGML_* / mul_mat_q names of those two (DENSE_OK); llama.cpp's API (llama_*, mtmd_*, gguf_init_from_file) is still a hit.
+A default build is checked without the flag, as before.
 
 SOURCES.  Every tracked code file outside engine/third_party and docs is read for provenance wording (adapted / transcribed / ported / ...
 from llama.cpp or ggml, "The ggml authors", ...).  A file that carries it must be named in the allowlist (tools/no_ggml_allowlist.txt: one path per
@@ -68,10 +71,18 @@ def load_allowed(path):
     return pats
 
 
-def classify(tokens, allowed, strict_mentions=False):
+# the llama.cpp API proper: never accepted, with or without --dense-mmq-allowed
+LLAMA_API = re.compile(r"llama_(model|context|batch|sampler|vocab|token|init|free|load|decode|n_)|mtmd_|gguf_init_from_file")
+# owner re-decision of  (2026-12-07): what the dense-MMQ build carries by design (ggml-base's runtime and type table, the vendored MMQ kernels and their host glue)
+DENSE_OK = re.compile(r"ggml_|GGML_|mul_mat_q")
+
+
+def classify(tokens, allowed, strict_mentions=False, dense_ok=False):
     """-> (hits, mentions): hits are forbidden tokens and tokens no allowed pattern covers; mentions are bare names in messages (hits only when strict)."""
     hits, mentions = [], []
     for t in sorted(tokens):
+        if dense_ok and DENSE_OK.search(t) and not LLAMA_API.search(t):
+            continue
         if FORBIDDEN.search(t):
             hits.append(t)
         elif MENTION.match(t):
@@ -98,7 +109,7 @@ def tool_lines(cmd, timeout=900):
     return r.stdout.splitlines(), None
 
 
-def check_binaries(files, nm, nm_named, allowed, timeout, strict_mentions=False):
+def check_binaries(files, nm, nm_named, allowed, timeout, strict_mentions=False, dense_ok=False):
     bad = unchecked = 0
     for f in files:
         if not os.path.isfile(f):
@@ -107,7 +118,7 @@ def check_binaries(files, nm, nm_named, allowed, timeout, strict_mentions=False)
         with open(f, "rb") as fh:
             data = fh.read()
         looks, skipped, mentions = [], [], set()
-        hits, ment = classify(byte_tokens(data), allowed, strict_mentions)
+        hits, ment = classify(byte_tokens(data), allowed, strict_mentions, dense_ok)
         looks.append(("bytes", hits))
         mentions |= set(ment)
         if nm:
@@ -116,7 +127,7 @@ def check_binaries(files, nm, nm_named, allowed, timeout, strict_mentions=False)
                 toks = set()
                 for ln in lines:
                     toks |= byte_tokens(ln.encode("utf-8", "replace"))
-                hits, ment = classify(toks, allowed, strict_mentions)
+                hits, ment = classify(toks, allowed, strict_mentions, dense_ok)
                 looks.append(("nm", hits))
                 mentions |= set(ment)
             else:
@@ -228,6 +239,7 @@ def main():
     ap.add_argument("--allow", default=None, help="a file of regular expressions for further allowed names in binaries")
     ap.add_argument("--tool-timeout", type=float, default=900)
     ap.add_argument("--strict-mentions", action="store_true", help="a message that names llama.cpp or ggml is a hit too (default: listed only)")
+    ap.add_argument("--dense-mmq-allowed", action="store_true", help="owner re-decision of T-1942 (2026-12-07): the dense-MMQ build's ggml / MMQ names are accepted in a binary")
     ap.add_argument("--sources", action="store_true")
     ap.add_argument("--root", default=DEFAULT_ROOT)
     ap.add_argument("--allowlist", default=DEFAULT_ALLOWLIST)
@@ -257,7 +269,7 @@ def main():
             rc = 1 if problems else 0
     if a.files:
         nm = a.nm if a.nm is not None else shutil.which("nm")
-        rc = max(rc, check_binaries(a.files, nm, a.nm is not None and a.nm != "", load_allowed(a.allow), a.tool_timeout, a.strict_mentions))
+        rc = max(rc, check_binaries(a.files, nm, a.nm is not None and a.nm != "", load_allowed(a.allow), a.tool_timeout, a.strict_mentions, a.dense_mmq_allowed))
     return rc
 
 

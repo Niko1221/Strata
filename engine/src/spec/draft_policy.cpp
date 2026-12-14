@@ -61,6 +61,24 @@ const FixedEnv& fixed_env() {
     return cfg;
 }
 
+// STRATA_DRAFT_PROBE_FULL=1 / STRATA_DRAFT_GUESS_NO1=1 (both off by default): read once per process; one stderr line for each switch that is on.
+struct ProbeEnv {
+    bool probe_full = false, guess_no1 = false;
+};
+const ProbeEnv& probe_env() {
+    static const ProbeEnv cfg = [] {
+        ProbeEnv c;
+        const char* a = std::getenv("STRATA_DRAFT_PROBE_FULL");
+        c.probe_full = a != nullptr && a[0] == '1';
+        const char* b = std::getenv("STRATA_DRAFT_GUESS_NO1");
+        c.guess_no1 = b != nullptr && b[0] == '1';
+        if (c.probe_full) std::fprintf(stderr, "[draft-policy] STRATA_DRAFT_PROBE_FULL=1: a winning lookup window still probes the full-size window (up to %d rounds per size)\n", kProbes);
+        if (c.guess_no1) std::fprintf(stderr, "[draft-policy] STRATA_DRAFT_GUESS_NO1=1: the guessed cost of an unmeasured window size ignores size 1\n");
+        return c;
+    }();
+    return cfg;
+}
+
 double trimmed_mean(std::vector<float> v) {
     std::sort(v.begin(), v.end());
     const size_t k = (size_t) ((double) v.size() * CostLearner::kTrim);
@@ -456,6 +474,9 @@ DraftPolicy::DraftPolicy(int max_t, double margin)
     const FixedEnv& f = fixed_env();
     if (f.on)
         for (int k = 0; k < kCtxBuckets; ++k) set_fixed_costs(f.n > 0 ? f.ms : nullptr, f.n, k);
+    const ProbeEnv& pe = probe_env();
+    probe_full_ = pe.probe_full;
+    guess_no1_ = pe.guess_no1;
 }
 
 void DraftPolicy::set_fixed_costs(const double* ms, int n, int bucket) {
@@ -508,8 +529,11 @@ double DraftPolicy::cost_ms(int t) const {
     if (cost_n_[bk_][t] > 0) return cost_[bk_][t];
     // scale from the measured sizes, weighting each by how often it was seen
     double num = 0.0, den = 0.0;
+    bool skip1 = false;   // STRATA_DRAFT_GUESS_NO1: size 1 does not enter the guess when a larger size is measured
+    if (guess_no1_)
+        for (int u = 2; u <= kMaxT && !skip1; ++u) skip1 = cost_n_[bk_][u] > 0;
     for (int u = 1; u <= kMaxT; ++u)
-        if (cost_n_[bk_][u] > 0) {
+        if (cost_n_[bk_][u] > 0 && !(skip1 && u == 1)) {
             const double w = std::min(cost_n_[bk_][u], 20.0);
             num += w * cost_[bk_][u] * kShape[t] / kShape[u];
             den += w;
@@ -615,6 +639,11 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
         p.t = best_t;
         // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
         if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
+        // STRATA_DRAFT_PROBE_FULL: the probe rule below, also for a winning lookup window (it was skipped by this return, so a guessed price of
+        // the full window that is too high was never corrected: the narrower window kept winning)
+        else if (probe_full_ && !fixed_ && best_t < t_full && q >= 0.85 &&
+                 cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes)
+            p.t = t_full;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would

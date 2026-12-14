@@ -611,8 +611,11 @@ int main(int argc, char** argv) {
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
         {   // HIP: the Qwen3.6 copy's kernels are gfx12's (native_w11_kernel); another AMD card skips
             cudaDeviceProp prop{};
-            if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
-                std::printf("the Qwen3.6 fused kernels on HIP are gfx12's (%s: skipped)\n", prop.gcnArchName);
+            const char* w11 = std::getenv("STRATA_Q36_FUSED_W11");   // gfx11 runs the same kernels in its own form with STRATA_Q36_FUSED_W11=1
+            const bool w11_on = w11 != nullptr && w11[0] == '1';
+            if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+                (std::strncmp(prop.gcnArchName, "gfx12", 5) != 0 && !(w11_on && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0))) {
+                std::printf("the Qwen3.6 fused kernels on HIP are gfx12's, or gfx11's with STRATA_Q36_FUSED_W11=1 (%s: skipped)\n", prop.gcnArchName);
                 return 77;
             }
         }

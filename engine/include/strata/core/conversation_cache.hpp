@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -297,6 +299,67 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
     return (size_t) mib << 20;
 }
 
+/// The conversation `e` snapshots was continued by the request whose tokens are `ids` (checkpoint chain `checks`), but not by
+/// appending: a client (an agent harness) re-renders the reply the engine generated, so `e`'s live tokens agree with `ids` up to
+/// a point L and differ after it, and `e`'s checkpoints deeper than L (taken in that rewritten tail) can never be a prefix of a
+/// request that follows `ids`.  Then `e` adds nothing the outgoing chain does not hold when
+///  - the rewritten tail is a minority of `e` (at most a quarter of its live tokens: a conversation that only shares a system
+///    prompt with `e` differs after that prompt and is kept), and
+///  - the deepest checkpoint of `e` that `ids` extends exists and the chain holds it (or `ids` is it): every resume `e` could
+///    give a request that follows `ids` is then given by the chain, as for a deepest checkpoint held (#342).
+/// Same pictures below that checkpoint; a pinned shared prefix is kept.  `e` is a SavedConversation or a spill Entry.
+/// Opt-in: the RAM cache (drop_superseded, supersedes_richer) and the SSD tier (superseded_by) apply it only with
+/// STRATA_CONV_REWRITTEN_TAIL=1 (conversation_rewritten_tail_on); off, both keep the prefix / deepest-checkpoint rules alone.
+inline std::atomic<int>& conversation_rewritten_tail_state() {
+    static std::atomic<int> s{-1};   // -1: the environment not read yet
+    return s;
+}
+/// STRATA_CONV_REWRITTEN_TAIL=1: the rule above is on.  The environment is read once and cached; default off.
+inline bool conversation_rewritten_tail_on() {
+    int v = conversation_rewritten_tail_state().load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* s = std::getenv("STRATA_CONV_REWRITTEN_TAIL");
+        v = (s != nullptr && s[0] == '1') ? 1 : 0;
+        conversation_rewritten_tail_state().store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+/// Tests: sets the switch as the environment would (the cached value is replaced).
+inline void conversation_rewritten_tail_set(bool on) {
+    conversation_rewritten_tail_state().store(on ? 1 : 0, std::memory_order_relaxed);
+}
+template<class E>
+bool conversation_rewritten_tail_held(const E& e, const std::vector<int32_t>& ids,
+                                      const std::vector<ConversationImageKey>& images,
+                                      const std::vector<ConversationCheckpoint>& checks) {
+    const size_t n = e.live.ids.size();
+    if (n == 0) return false;
+    for (const auto& c : e.checkpoints) if (c.pinned) return false;
+    const size_t lim = std::min(n, ids.size());
+    size_t l = 0;
+    while (l < lim && e.live.ids[l] == ids[l]) ++l;
+    if (n - l > n / 4) return false;
+    const ConversationCheckpoint* p = nullptr;
+    for (const auto& c : e.checkpoints) {
+        if (c.ids.empty() || c.ids.size() > l || (p && c.ids.size() <= p->ids.size())) continue;
+        if (!std::equal(c.ids.begin(), c.ids.end(), ids.begin())) continue;
+        size_t within = 0;
+        for (const auto& m : images) if (m.start < (int64_t) c.ids.size()) ++within;
+        if (within != c.imgs.size()) continue;
+        bool ok = true;
+        for (const auto& k : c.imgs) {
+            bool found = false;
+            for (const auto& m : images) if (m == k) { found = true; break; }
+            if (!found) { ok = false; break; }
+        }
+        if (ok) p = &c;
+    }
+    if (!p) return false;
+    if (p->ids.size() == ids.size() && p->imgs == images) return true;
+    for (const auto& k : checks) if (k.ids == p->ids && k.imgs == p->imgs) return true;
+    return false;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -493,6 +556,7 @@ public:
     void guard(uint64_t serial) { guarded_ = serial; guard_blocked_ = false; }
     void unguard() { guarded_ = 0; }
     bool guard_blocked() const { return guard_blocked_; }
+    bool guarding() const { return guarded_ != 0; }
     size_t borrowed() const { return borrowed_; }
     void count_borrow() { ++borrowed_; }
 
@@ -600,6 +664,27 @@ public:
         }
         return true;
     }
+    /// STRATA_SUPERSEDE_DEBUG: one line per parked entry saying how it relates to the outgoing conversation (`ids`, `checkpoints`):
+    /// live tokens, the common prefix with `ids`, its checkpoint sizes, whether each rule would drop it.  Changes nothing.
+    std::string debug_supersede(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        std::string out;
+        char b[160];
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            size_t l = 0;
+            while (l < e.live.ids.size() && l < ids.size() && e.live.ids[l] == ids[l]) ++l;
+            std::snprintf(b, sizeof b, "  entry %zu: live %zu, common prefix %zu, cvec %d, prefix-ext %d, tail-held %d, checkpoints [", i,
+                          e.live.ids.size(), l, (int) (e.cvec == cvec), (int) live_extended_by(e, ids, images),
+                          (int) conversation_rewritten_tail_held(e, ids, images, checkpoints));
+            out += b;
+            for (const auto& c : e.checkpoints) { std::snprintf(b, sizeof b, "%zu ", c.ids.size()); out += b; }
+            out += "]; chain [";
+            for (const auto& c : checkpoints) { std::snprintf(b, sizeof b, "%zu ", c.ids.size()); out += b; }
+            out += "]\n";
+        }
+        return out;
+    }
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
 #ifdef STRATA_WITH_LOOP
@@ -613,6 +698,7 @@ public:
                 if (k.ids == c.ids && k.imgs == c.imgs) return true;
             return false;
         };
+        const bool rewritten_tail = conversation_rewritten_tail_on();   // STRATA_CONV_REWRITTEN_TAIL=1 (default off)
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
@@ -624,7 +710,8 @@ public:
 #else
             if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
 #endif
-                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
+                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images) ||
+                 (rewritten_tail && conversation_rewritten_tail_held(e, ids, images, checkpoints)))) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 bytes_ -= e.bytes();
                 erase(i);
@@ -655,6 +742,7 @@ public:
                 if (k.ids == c.ids && k.imgs == c.imgs) return true;
             return false;
         };
+        const bool rewritten_tail = conversation_rewritten_tail_on();   // STRATA_CONV_REWRITTEN_TAIL=1 (default off)
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
@@ -665,8 +753,15 @@ public:
 #else
             if (e.cvec != cvec || !deepest || deepest->ids.empty() || !held(*deepest) ||
 #endif
-                (guarded_ != 0 && serials_[i] == guarded_))
-                continue;
+                (guarded_ != 0 && serials_[i] == guarded_)) {
+                // STRATA_CONV_REWRITTEN_TAIL=1 only: a rewritten tail whose deepest matching checkpoint the chain holds counts as held
+                if (!rewritten_tail || e.cvec != cvec ||
+#ifdef STRATA_WITH_LOOP
+                    e.loop_key != loop_key ||
+#endif
+                    (guarded_ != 0 && serials_[i] == guarded_) || !conversation_rewritten_tail_held(e, ids, images, checkpoints))
+                    continue;
+            }
             for (const auto& c : e.checkpoints)
                 if (!held(c)) return true;
         }
@@ -712,8 +807,15 @@ public:
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
         if (!make_room(n, held)) return false;
-        entries_.push_back(std::move(image));
-        serials_.push_back(next_serial_++);
+        // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
+        // first and is undone when the image's push throws; the image moves last (a deque's push_back has no effect when its
+        // allocation throws, so the caller keeps its image); next_serial_ advances only when both are in.  Before, a bad_alloc
+        // in serials_.push_back after entries_.push_back left entries_ and serials_ out of step (find / index_of / guard then
+        // read the wrong entry) with the image already moved.  Same state as before on success.
+        serials_.push_back(next_serial_);
+        try { entries_.push_back(std::move(image)); }
+        catch (...) { serials_.pop_back(); throw; }
+        ++next_serial_;
         bytes_ += n;
         return true;
     }

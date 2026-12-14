@@ -764,6 +764,29 @@ int selftest(const std::string& dir, uint32_t rb) {
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         CHECK(rd.snapshot().keepalive_reads == 0, "keep-alive without the worker thread");
     }
+    // basalt edd09ff3f: a re-open that opens the file but fails the size check must not wait forever in close() for reads of
+    // the previous open (close() kept max_inflight, so its drain loop waited on slots that were never in flight: file.wait(-1)
+    // on an empty completion queue).  A watchdog turns the hang into a failure instead of a ctest timeout.
+    for (bool thr : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, thr, rb), "open: %s", err.c_str());
+        rd.close();
+        std::atomic<bool> done{false};
+        std::thread watchdog([&done, thr] {
+            for (int i = 0; i < 300 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!done.load()) {
+                std::fprintf(stderr, "FAIL: a failed re-open hung in close() for 30 s (io_thread=%d)\n", (int) thr);
+                std::fflush(stderr);
+                std::_Exit(1);
+            }
+        });
+        const bool reopened = rd.open(path, HEADER, (uint64_t) N * 1000, 16, 0, err, thr, rb);
+        rd.close();                                        // returned: no hang
+        done = true;
+        watchdog.join();
+        CHECK(!reopened, "a table past the end of the file opened");
+    }
     std::filesystem::remove(path);
     std::printf("ple_reader selftest (row_bytes=%u): %s\n", rb, g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;
