@@ -10394,6 +10394,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_GFX11",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8058,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "The native expert down kernel for IQ3_S rows (the grouped-expert path) takes the Strix-Halo-style sub-warp row split (the HALO_SUB512 template form, also used by STRATA_HALO_Q4) when the value is 2 or more: sums are added in another order, so the output may differ in the last bits. 0 / unset / 1 = the plain kernel. Not tied to one architecture: any card that reaches this path reads it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EXPERT_I8",
    "backends": [
     "cuda-hip"
