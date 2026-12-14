@@ -5429,11 +5429,23 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 
 // ================================ THE ADAPTER ================================
 
+namespace {
+/// The expert layout is Q4S (.strata Section 4 slabs).  `ExpertLayout::sk` exists only in a build with Q4S
+/// (STRATA_HAVE_Q4S: the CUDA / HIP q4_lite shape and the SYCL engine); Metal, CPU-only and Flash-Next builds have no Q4S layout.
+bool q4s_layout() {
+#if defined(STRATA_HAVE_Q4S)
+    return strata::kernels::cpu::expert_layout().sk;
+#else
+    return false;
+#endif
+}
+}  // namespace
+
 bool ExpertDispatch::fetch_can(int64_t layer) const {
     // (not for a Q4S layout: its cache slots are sized per expert, while the admission copies the layer's largest blob into the victim slot)
     return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
            plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
-           src != nullptr && src->pcie_layer(layer) && !strata::kernels::cpu::expert_layout().sk;
+           src != nullptr && src->pcie_layer(layer) && !q4s_layout();
 }
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
