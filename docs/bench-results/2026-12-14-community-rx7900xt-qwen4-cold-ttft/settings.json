@@ -1,0 +1,56 @@
+{
+  "notes": "Measured launch settings, not an importable Strata profile. No paths, API keys or account data.",
+  "common": {
+    "model": "Qwen4-35B-A3B-Ultra",
+    "ple": "Q4",
+    "mtp": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e",
+    "spec": 2,
+    "context": 131072,
+    "parallel": 1,
+    "kv": "int8",
+    "kv_init_cells": 8192,
+    "usage_swaps": 8,
+    "STRATA_Q4_TC_TN": 16,
+    "STRATA_RDNA23_EXACT": 1
+  },
+  "released": {
+    "q4_lite": "0.1.79-linux-x86_64-hip-rx7900",
+    "chunk": 1536,
+    "stock": {},
+    "wmma": { "STRATA_HIP_WMMA": 1, "STRATA_PA_FAST": 1 },
+    "wmma-simt": { "STRATA_HIP_WMMA": 1, "STRATA_PA_FAST": 1, "STRATA_SELECT_SIMT": 2 },
+    "stock-repeat": {}
+  },
+  "experimental": {
+    "base_commit": "bda5304696718c4a7b19e081e5a43fb08d1f97ae",
+    "all_arms": {
+      "STRATA_LOCAL_PREFILL_TIMING": 1,
+      "STRATA_LOCAL_PREFILL_PRE75": 1,
+      "STRATA_LOCAL_DENSE_NQ2": 1,
+      "STRATA_LOCAL_PF_RETAIN": 1,
+      "STRATA_Q4_PACK_S8": 1,
+      "STRATA_LOCAL_PACKED_NQ2": 1,
+      "STRATA_LOCAL_PACKED_SCALE_SHARE": 1,
+      "STRATA_LOCAL_PACKED_COALESCED_OUT": 1,
+      "STRATA_LOCAL_PF_RETAIN_EXTRA": 1,
+      "STRATA_LOCAL_REUSE_DENSE_INPUT": 1
+    },
+    "exact_stack_additions": {
+      "STRATA_LOCAL_MOE_COALESCED_OUT": 1,
+      "STRATA_LOCAL_DIR_COALESCED_ALL": 1,
+      "STRATA_LOCAL_GEMV_F32_R8": 1,
+      "STRATA_HIP_WMMA": 1,
+      "STRATA_PA_FAST": 1,
+      "STRATA_SELECT_SIMT": 2,
+      "STRATA_LOCAL_FWHT_FUSE": 1,
+      "STRATA_LOCAL_MTP_MOE_TC": 1,
+      "STRATA_LOCAL_GDN_Y16": 1,
+      "STRATA_LOCAL_MOE_ACT_SPLIT": 1
+    },
+    "control-a": { "chunk": 1536 },
+    "exact": { "chunk": 1536 },
+    "chunk-only": { "chunk": 3072, "STRATA_LOCAL_MTP_MAX_CHUNK": 1536 },
+    "chunk-ns1": { "chunk": 3072, "STRATA_LOCAL_MTP_MAX_CHUNK": 1536, "STRATA_Q4_PF_I8": 2 },
+    "control-b": { "chunk": 1536 }
+  }
+}
