@@ -351,6 +351,16 @@ bool under_wddm() {
 // How many cache slots a prompt-path loan leaves behind (128 on a card with room; a card too short for that lends against 16, see the cache sizing).
 static int64_t g_lend_keep = 128;
 
+// The expert layout is Q4S (a .strata tier's experts read in place, the "sk" layout).  `ExpertLayout::sk` exists only in a build with Q4S
+// (STRATA_HAVE_Q4S: the CUDA / HIP q4_lite shape and the SYCL engine); a Metal, CPU-only or Flash-Next build has no Q4S layout.
+static bool q4s_layout() {
+#if defined(STRATA_HAVE_Q4S)
+    return strata::kernels::cpu::expert_layout().sk;
+#else
+    return false;
+#endif
+}
+
 // May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
 static bool spill_discrete_gpu() {
 #if defined(STRATA_GPU_METAL)
@@ -8986,7 +8996,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         const bool slot_kv_default = false;     // the default is NVIDIA's (measured on an RTX 4090); the HIP engine keeps what it did
 #else
-        const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && strata::kernels::cpu::expert_layout().sk;
+        const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && q4s_layout();
 #endif
         if (slot_kv_default) asked = true;
         if (asked && !shared_kv_arenas.empty()) {
@@ -10817,7 +10827,7 @@ int main(int argc, char** argv) {
         // expert was streamed from the mapped file during each chunk (Q4S has no pinned arena) - RTX 5090, Compact v2 / v3 on
         // the whole card, 4K prompt 5.3K / 6.0K tok/s with the loan, 11.3K / 11.5K without; decode unchanged.
         // Windows: the .strata single-user case only (the batch case was never measured there; 0.2.10 left it Linux-only).
-        const bool q4s_solo = strata::kernels::cpu::expert_layout().sk && o.serve && o.batch < 2;
+        const bool q4s_solo = q4s_layout() && o.serve && o.batch < 2;
 #if defined(_WIN32)
         const bool nb_batch = false;
 #else
