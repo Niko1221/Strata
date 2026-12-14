@@ -29,7 +29,6 @@ PICTURE_SHORT = {"off": "off", "on": "on", "cpu": "on, read by the processor", "
 ACCESS_WORDS = {"local": "This computer only", "lan": "My local network", "address": "One address only", "cloudflare": "Cloudflare tunnel",
                 "tailscale": "Tailscale"}
 TUNE_MODES = ("quick", "thorough", "skip")
-SPEED_MODES = ("faster", "full")
 VISION_MODES = ("off", "on", "gpu", "cpu")
 MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B-A3B only (the engine decides at start; the default there); the other models take it as nothing said
 #: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it)
@@ -50,7 +49,6 @@ DRAFTING_MODES = ("auto", "mtp", "dflash2", "off")
 #: setup.py DRAFT_VOCABS (tests/terminal/test_launch_draft_vocab.py keeps the two the same)
 DRAFT_VOCAB_MODES = ("cjk", "en", "cyrillic", "fr", "latin", "arabic")
 KV_MODES = ("int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8")
-HP_LIGHTCONE_MODES = ("on", "off", "auto")
 INKLING_KV_MODES_CUDA = ("fp16", "fp8", "k8v8", "k8v4")
 INKLING_KV_MODES_SAFE = ("fp16", "fp8")        # #6681: HIP/Metal/SYCL support fp16 and fp8 only (k8v4/k8v8 OOM on HIP)
 
@@ -118,7 +116,7 @@ def parse_context(text: Any) -> int:
 def context_label(tokens: int | None) -> str:
     if not tokens:
         return "default"
-    if tokens >= 1048576 and tokens % 1048576 == 0:        # DeepSeek-V4.1-Flash reads 1,048,576 positions: "1M"
+    if tokens >= 1048576 and tokens % 1048576 == 0:        # 1,048,576 positions: "1M"
         return f"{tokens // 1048576}M"
     if tokens % 1024 == 0:
         return f"{tokens // 1024}K"
@@ -166,7 +164,6 @@ class LaunchSettings:
     family: str | None = None                  # catalog family id (qwen, swift, coder, unsloth, gyro, nvfp4...)
     model: str | None = None                   # catalog size (IQ3_XXS ...)
     model_path: str | None = None              # "Use model files I already have": a .gguf file or a folder
-    dsv41_package: str | None = None           # DeepSeek: the engine package the person downloaded by hand (checked, then installed)
     custom_id: str | None = None               # a custom build (the person's own .strata / .gguf files): its run config's id (strata-<id>.json); family / model are its base model
     custom_label: str | None = None            # the display name the person gave that build (--custom-label); setup writes it into the run config
     engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
@@ -180,13 +177,10 @@ class LaunchSettings:
     gpu_roles: dict[str, str] | None = None    # {"1": "main", "0": "helper", "2": "off"}: a role for every card; None = the recommendation
     context: int | None = None
     kv: str | None = None                      # None = int8 above 8K, as setup
-    hp_lightcone: str | None = None            # auto respects a saved or inherited value, otherwise on
-    photon_kv: str | None = None               # Q4 Lite has its own CUDA selector
-    output_language: str | None = None         # owned dense only: ja or model-default
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
     parallel: int | None = None                # None = fit to the card
-    speed: str | None = None                   # DeepSeek only: None = the default for this PC (faster up to 16 GB of graphics memory); faster | full
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
+    draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
     split_engine: str | None = None            # None = auto (the all-cards split engine runs by itself where it is supported); on | off. Saved in the preset and the launch config
     thinking: str | None = None                # Ling-3.2-Air: on | off (None = the model's default, off: it answers at once; a request can ask the other way)
     tier: str | None = None                    # Ling-3.2-Air: auto | A | B | C (None = auto: Strata chooses from video memory, RAM and disk)
@@ -201,6 +195,7 @@ class LaunchSettings:
     tune: str = "skip"                         # quick | thorough | skip
     tune_allow_small: bool = False             # the "answer-changing" tick, off by default, as in the app
     access: str = "local"
+    listen: str | None = None                  # access "address" (#5917): the one address of this computer the server listens on
     port: int = DEFAULT_PORT
     api_key: str | None = None                 # never shown whole; stored only in the private preset file
     no_key: bool = False                       # served beyond this computer without a key, on purpose (--no-api-key); a warning, never a refusal
@@ -269,6 +264,31 @@ def closest(word: str, options: list[str]) -> str | None:
     if not hit:
         return None
     return next(o for o in options if o.lower() == hit[0])
+
+
+def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
+    """Whether something answers on host:port (the check the launch makes before it starts: Runner.check_port_free)."""
+    import socket
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def next_free_port(port: int, host: str = "127.0.0.1", tries: int = 50) -> int | None:
+    """The first port after `port` that nothing answers on (and that a server could take), or None within `tries` ports (T11)."""
+    import socket
+    for p in range(int(port) + 1, min(65535, int(port) + tries) + 1):
+        if port_in_use(p, host):
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind((host if host not in ("", "0.0.0.0") else "127.0.0.1", p))
+        except OSError:
+            continue
+        return p
+    return None
 
 
 def check_port(port: Any) -> Notice | None:
@@ -613,16 +633,8 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     return out
 
 
-def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None, deepseek: bool = False, pack_limit: int | None = None) -> list[Notice]:
+def check_context(s: LaunchSettings, *, max_fit_tokens: int | None = None) -> list[Notice]:
     out: list[Notice] = []
-    if deepseek:                                   # DeepSeek-V4.1-Flash: 8K to 1M, its own words (strata_control/dsv41_context.py), no rope scaling of ours
-        from strata_control import dsv41_context
-        if s.context is not None:
-            why = dsv41_context.problem(int(s.context), pack_limit)
-            if why:
-                out.append(Notice("error", why, "Choose a smaller context."))
-            elif dsv41_context.note(s.context):
-                out.append(Notice("warn", f"{context_label(s.context)}: {dsv41_context.note(s.context)}", ""))
     if is_hy4_gguf(s):
         if s.context and s.context > 131072:
             out.append(Notice("warn", f"{context_label(s.context)} is more than Hy4-Flash is set up for (128K).", ""))
@@ -668,7 +680,7 @@ def settings_from_pairs(pairs: list[str]) -> dict[str, str]:
 #: Options whose value is a WORD the engine reads (on, off, auto, none): the word goes through as typed (none since DeepSeek's --dspark left, #3959).
 #: --draft (Inkling-2-Mini): `on` asks for DFlash 2 by name, so the engine never leaves it out to keep the model on the card; without this the word "on" read as "the flag is present"
 #: and the engine got a bare `--draft` (`strata launch --set draft=on`, the Advanced screen).
-WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft", "--dspark", "--prefetch"})        # --prefetch on|off is Ling-3.2-Air's engine option (the lookahead prefetch): a bare --prefetch would swallow the next flag
+WORD_VALUE_FLAGS: frozenset[str] = frozenset({"--draft", "--prefetch"})        # --prefetch on|off is Ling-3.2-Air's engine option (the lookahead prefetch): a bare --prefetch would swallow the next flag
 
 
 def as_argv_changes(extra: dict[str, str], bool_flags: frozenset[str],
@@ -713,7 +725,7 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         else:
             if s.model_path:
                 parts.append(f'--model-path "{s.model_path}"')
-            if s.model and s.family != "qwen38_dense":                               # own files the table recognised say which model they are, so the line stays exact
+            if s.model:                               # own files the table recognised say which model they are, so the line stays exact
                 parts.append(f"--model {s.model.lower()}" + (f" --family {s.family}" if s.family and s.family != "qwen" else ""))
         if s.data_dir:
             parts.append(f'--data-dir "{s.data_dir}"')
@@ -727,8 +739,6 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
             parts.append(f"--kv {s.kv}")
-        if s.output_language:
-            parts.append(f"--output-language {s.output_language}")
         if s.vision:
             parts.append(f"--vision {s.vision}")
         if s.parallel:
@@ -737,12 +747,10 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--mtp {s.mtp}")
         if s.drafting:
             parts.append(f"--drafting {s.drafting}")
+        if s.draft_vocab:
+            parts.append(f"--draft-vocab {s.draft_vocab}")
         if s.split_engine:
             parts.append(f"--split-engine {s.split_engine}")
-        if s.speed == "full":
-            parts.append("--full-quality")
-        elif s.speed == "faster":
-            parts.append("--speed faster")
         if s.thinking:
             parts.append(f"--thinking {s.thinking}")
         if s.effort:
@@ -764,7 +772,7 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
         parts.append(f"--tune {s.tune}")
         if s.tune_allow_small:
             parts.append("--tune-allow-small")
-        parts.append(f"--access {s.access}")
+        parts.append(f"--listen {s.listen}" if s.access == "address" and s.listen else f"--access {s.access}")
         parts.append(f"--port {s.port}")
         if s.gpu_roles:
             parts.append("--gpu-roles " + ",".join(f"{k}={v}" for k, v in sorted(s.gpu_roles.items(), key=lambda kv: int(kv[0]))))

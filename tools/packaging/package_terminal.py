@@ -15,13 +15,14 @@ What goes in
   `packaging/lock_wheels.py`), installed into that interpreter with
   `pip install --require-hashes --no-deps --only-binary=:all:` at BUILD time only: every package, direct or
   transitive, is named with an exact version and the SHA-256 of the wheel(s) accepted, so nothing else can land in
-  the bundle. pip itself is the one the interpreter shipped with (not upgraded);
+  the bundle. pip itself is the one the interpreter shipped with (not upgraded), and it is removed from the bundle
+  after that install, with ensurepip's spare wheel (drop_pip, #5303): the bundle never runs pip;
 * the application: `strata.py`, `strata_control`, `strata_cli`, `serve`, a `VERSION` file and the docs the CLI
   references;
 * the read-only tooling under `tools/` that the terminal paths import. Everything else under `tools/` is engine
   installation and preparation work and is deliberately excluded: the serving import graph must not pull it in
   (tests/terminal/test_no_acquisition.py checks that);
-* launchers: `bin/strata.cmd` and `bin/strata.ps1` (Windows), `bin/strata` (Linux, macOS).
+* launchers: `bin/strata.cmd` and `bin/strata-direct.ps1` (Windows; the PowerShell one is not called strata.ps1, which PowerShell would run before strata.cmd), `bin/strata` (Linux, macOS).
 
 What does NOT go in
 -------------------
@@ -56,24 +57,9 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-#: New layout: this script moved from packaging/ to tools/packaging/, so the
-#: repository root is parents[2] (was parents[1] in the old layout).
-ROOT = Path(__file__).resolve().parents[2]
-#: The Terminal application lives under terminal/, while shared packaging
-#: inputs (locks, vendor, docs, packaging, CONTROL_VERSION) stay at the root.
-#: Resolve an application path from terminal/ first and fall back to the root.
-APP_ROOT = ROOT / "terminal"
-def app_path(*parts: str) -> Path:
-    # Application files moved under terminal/; engine-side helper tools moved
-    # under engine/. Try terminal/, then engine/, then the legacy root path.
-    for base in (APP_ROOT, ROOT / "engine", ROOT):
-        candidate = base.joinpath(*parts)
-        if candidate.exists():
-            return candidate
-    return ROOT.joinpath(*parts)
-#: Shared packaging inputs also moved under tools/ in the new layout.
-PKG = ROOT / "tools" / "packaging"
-LOCKS = PKG / "locks"
+REPO = Path(__file__).resolve().parents[2]
+ROOT = REPO / "terminal"          # the Terminal's source tree: the same layout as the archive
+LOCKS = REPO / "tools" / "packaging" / "locks"
 
 PBS_RELEASE = "20261009"
 PYTHON_VERSION = "3.12.15"
@@ -128,8 +114,6 @@ PAYLOAD = (
 TOOLS_SUBSET = (
     "strata_tokenizer.py",
     "gguf_reader.py",
-    "hakua_hermes_memory_stack.py",
-    "strata_memory_mcp.py",
     "dflash2_pack.py",     # the DFlash2 drafter: strata_control/drafting_fetch.py packs the download with it (numpy only)
 )
 
@@ -147,7 +131,7 @@ INSTALLER_TOOLS = ("strata_mcp", "iq_pack", "strata_pack", "pack_index", "mtp_fe
 #: tools run BY PATH (`python tools/.../x.py`) by setup.py, strata_cli or strata_control: no import names them, so setup_tool_imports() cannot find
 #: them.  setup.py's by-path tools (nvfp4_local_pack, strata_bench, strata_inspect) were missing from the bundle once.
 #: tests/terminal/test_bundle_tools_paths.py reads the by-path references out of the source and fails when one is missing from the bundle.
-INSTALLER_SCRIPTS = ("nvfp4_local_pack", "strata_bench", "strata_inspect", "dsv41/pack_gguf", "dsv41/smoke", "dsv41/tune", "qwen4_split_gguf", "mtp_qwen4_rt", "qwen4_mtp_rt", "gsq_mtp_patch", "qwen4_strata_to_gguf", "qwen4_mtp_strata_to_gguf", "qwen4_strata_pack_fix", "qwen4_vision_strata_to_gguf", "qwen4_mtp_strata_rt")      # the Qwen4-35B-A3B preparation tools strata_control/qwen4_family.py runs by path (UD-Q4_K_XL, the Metal .strata route, and the main-engine .strata route's drafter runtime)
+INSTALLER_SCRIPTS = ("nvfp4_local_pack", "strata_bench", "strata_inspect", "qwen4_split_gguf", "mtp_qwen4_rt", "qwen4_mtp_rt", "gsq_mtp_patch", "qwen4_strata_to_gguf", "qwen4_mtp_strata_to_gguf", "qwen4_strata_pack_fix", "qwen4_vision_strata_to_gguf", "qwen4_mtp_strata_rt")      # the Qwen4-35B-A3B preparation tools strata_control/qwen4_family.py runs by path (UD-Q4_K_XL, the Metal .strata route, and the main-engine .strata route's drafter runtime)
 INSTALLER_DATA = "data"           # draft vocabularies, expert profiles: 2 MB
 #: gguf-py and llama.cpp's HF converter at the llama.cpp pin (third_party/strata-gguf-py, 1.8 MB, MIT): the preparation tools import them, so
 #: no llama.cpp download is needed to prepare a model (before 0.2.15 the installed Terminal fetched the 170 MB zip for this)
@@ -156,7 +140,7 @@ INSTALLER_THIRD_PARTY = ("third_party/strata-gguf-py",)
 INSTALLER_METAL_TOOLS = ("metal_repack", "stream_experts")
 
 #: packages the bundle must import after the install (the API server's and the CLI's).
-PROBE = "import jinja2, yaml, regex, psutil, requests, numpy, PIL, tqdm; from hakua_memory.ebbinghaus.store import EbbinghausMemoryStore; print('deps ok')"
+PROBE = "import jinja2, yaml, regex, psutil, requests, numpy, PIL, tqdm; print('deps ok')"
 
 
 def run_probe(py: Path, root: Path, code: str = PROBE) -> "subprocess.CompletedProcess[str]":
@@ -221,66 +205,6 @@ def ignore(directory: str, names: list[str]) -> set[str]:
             or n.endswith("_golden.json")
         )
     return out
-
-
-def drop_pip(root: Path, target: str) -> dict:
-    """#5303: pip leaves the bundle once the lock is installed. Only the build runs it (install_locked); at user time the bundle never
-    does (setup.run refuses `python -m ...` in the app's install mode, pip_install returns before pip there, and the start / serve side
-    may not import pip at all: tests/terminal/test_no_acquisition.py). What it carried was dead weight a scanner flags: its own old
-    copies of certifi, urllib3, msgpack and setuptools under pip/_vendor, and ensurepip's spare pip wheel with older ones still.
-    Removed: site-packages/pip and its dist-info, pip launchers left in the interpreter's bin / Scripts, and ensurepip/_bundled/*.whl
-    (the ensurepip module stays; `python -m venv` from the bundle then needs --without-pip, which nothing in Strata does).
-    -> {"version": the removed pip's version or None, "paths": the removed paths relative to root}."""
-    windows = target.startswith("windows")
-    lib = root / "python" / ("Lib" if windows else f"lib/python{PYTHON_VERSION.rsplit('.', 1)[0]}")
-    site = lib / "site-packages"
-    gone: list[str] = []
-    version = None
-
-    def remove(path: Path) -> None:
-        gone.append(path.relative_to(root).as_posix())
-        shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
-
-    for info in sorted(site.glob("pip-*.dist-info")):
-        version = info.name[len("pip-"):-len(".dist-info")]
-        remove(info)
-    if (site / "pip").is_dir():
-        remove(site / "pip")
-    bundled = lib / "ensurepip" / "_bundled"
-    if bundled.is_dir():
-        for wheel in sorted(bundled.glob("*.whl")):
-            remove(wheel)
-    bindir = root / "python" / ("Scripts" if windows else "bin")
-    if bindir.is_dir():
-        for f in sorted(bindir.iterdir()):
-            if re.fullmatch(r"pip(3(\.\d+)*)?(\.exe)?", f.name, re.IGNORECASE):
-                remove(f)
-    return {"version": version, "paths": gone}
-
-
-SITECUSTOMIZE = '''"""Strata Terminal bundle: CPython 3.12's WMI helper must never run in a Strata process.
-
-On Windows `platform.system()` / `uname()` ask WMI through `_wmi.exec_query`. When WMI refuses the account (a standard user over an ssh logon,
-0x80041003) the query takes seconds, `exec_query` gives up after 100 ms and returns, and its worker thread later reads a struct on the caller's
-gone stack: an access violation that ends the whole process (0xC0000005). Without `_wmi`, `platform` answers from the registry, `ver` and the
-environment, as it did before Python 3.12. See strata_control/sysinfo.py.
-"""
-import sys
-if sys.platform == "win32":
-    sys.modules["_wmi"] = None
-'''
-
-
-def add_sitecustomize(root: Path, target: str) -> str:
-    """Write the bundle's sitecustomize.py (above) into its site-packages; returns its path relative to root. Never overwrites another one."""
-    windows = target.startswith("windows")
-    lib = root / "python" / ("Lib" if windows else f"lib/python{PYTHON_VERSION.rsplit('.', 1)[0]}")
-    path = lib / "site-packages" / "sitecustomize.py"
-    if path.exists() and path.read_text(encoding="utf-8") != SITECUSTOMIZE:
-        raise SystemExit(f"{path} already exists and is not Strata's: refusing to replace it")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(SITECUSTOMIZE, encoding="utf-8", newline="\n")
-    return path.relative_to(root).as_posix()
 
 
 def prune_python_stdlib(root: Path, target: str) -> list[str]:
@@ -355,18 +279,9 @@ def install_locked(py: Path, lock: Path, root: Path, wheelhouse: Path | None = N
     for name in ("PYTHONHOME", "PYTHONPATH", "PIP_REQUIRE_VIRTUALENV", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL"):
         env.pop(name, None)
     source = ["--no-index", "--find-links", str(wheelhouse)] if wheelhouse else []
-    # Select the reviewed repository wheel explicitly: PyPI may have another
-    # build of the same version. --find-links alone does not prefer local bytes.
-    vendor = PKG / "vendor/hakua-memory/hakua_memory-0.4.0-py3-none-any.whl"
-    resolved = re.sub(r"^hakua-memory==0[.]4[.]0(?=\s)",
-                      lambda _match: f"hakua-memory @ {vendor.resolve().as_uri()}",
-                      lock.read_text(encoding="utf-8"), flags=re.M)
-    with tempfile.TemporaryDirectory(prefix="strata-runtime-lock-") as work:
-        build_lock = Path(work) / "runtime.txt"
-        build_lock.write_text(resolved, encoding="utf-8")
-        subprocess.run([str(py), "-m", "pip", "install", "--isolated", "--no-cache-dir", "--no-warn-script-location",
-                        "--require-hashes", "--no-deps", "--only-binary=:all:", *source, "-r", str(build_lock)],
-                       check=True, cwd=str(root), env=env)
+    subprocess.run([str(py), "-m", "pip", "install", "--isolated", "--no-cache-dir", "--no-warn-script-location",
+                    "--require-hashes", "--no-deps", "--only-binary=:all:", *source, "-r", str(lock)],
+                   check=True, cwd=str(root), env=env)
     subprocess.run([str(py), "-m", "pip", "check"], check=True, cwd=str(root), env=env)
     listed = subprocess.run([str(py), "-m", "pip", "list", "--format=json", "--isolated"], check=True,
                             cwd=str(root), env=env, capture_output=True, text=True).stdout
@@ -383,20 +298,6 @@ def drop_build_path_launchers(root: Path, staging: Path, target: str) -> list[st
     """pip writes console-script launchers that name the build-time interpreter by absolute path: they break the
     moment the archive is extracted elsewhere. `python -m <module>` and the `strata` launchers replace them."""
     gone = []
-    # A local-wheel install writes an absolute developer path into PEP 610
-    # metadata. It has no runtime purpose and must not enter a public bundle.
-    import csv
-
-    for origin in (root / "python").rglob("*.dist-info/direct_url.json"):
-        record = origin.parent / "RECORD"
-        if record.is_file():
-            with record.open(encoding="utf-8", newline="") as stream:
-                rows = list(csv.reader(stream))
-            name = origin.relative_to(origin.parent.parent).as_posix()
-            with record.open("w", encoding="utf-8", newline="") as stream:
-                csv.writer(stream).writerows(row for row in rows if row and row[0] != name)
-        gone.append(origin.relative_to(root).as_posix())
-        origin.unlink()
     if target.startswith("windows"):
         scripts = root / "python" / "Scripts"
         if scripts.is_dir():
@@ -417,6 +318,69 @@ def drop_build_path_launchers(root: Path, staging: Path, target: str) -> list[st
     return gone
 
 
+def drop_pip(root: Path, target: str) -> dict:
+    """#5303: pip leaves the bundle once the lock is installed. Only the build runs it (install_locked); at user time the bundle never
+    does (setup.run refuses `python -m ...` in the app's install mode, pip_install returns before pip there, and the start / serve side
+    may not import pip at all: tests/terminal/test_no_acquisition.py). What it carried was dead weight a scanner flags: its own old
+    copies of certifi, urllib3, msgpack and setuptools under pip/_vendor, and ensurepip's spare pip wheel with older ones still.
+    Removed: site-packages/pip and its dist-info, pip launchers left in the interpreter's bin / Scripts, and ensurepip/_bundled/*.whl
+    (the ensurepip module stays; `python -m venv` from the bundle then needs --without-pip, which nothing in Strata does).
+    -> {"version": the removed pip's version or None, "paths": the removed paths relative to root}."""
+    windows = target.startswith("windows")
+    lib = root / "python" / ("Lib" if windows else f"lib/python{PYTHON_VERSION.rsplit('.', 1)[0]}")
+    site = lib / "site-packages"
+    gone: list[str] = []
+    version = None
+
+    def remove(path: Path) -> None:
+        gone.append(path.relative_to(root).as_posix())
+        shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+
+    for info in sorted(site.glob("pip-*.dist-info")):
+        version = info.name[len("pip-"):-len(".dist-info")]
+        remove(info)
+    if (site / "pip").is_dir():
+        remove(site / "pip")
+    bundled = lib / "ensurepip" / "_bundled"
+    if bundled.is_dir():
+        for wheel in sorted(bundled.glob("*.whl")):
+            remove(wheel)
+    bindir = root / "python" / ("Scripts" if windows else "bin")
+    if bindir.is_dir():
+        for f in sorted(bindir.iterdir()):
+            if re.fullmatch(r"pip(3(\.\d+)*)?(\.exe)?", f.name, re.IGNORECASE):
+                remove(f)
+    return {"version": version, "paths": gone}
+
+
+#: The bundled interpreter's own start-up file (site-packages/sitecustomize.py, imported by `site` in every process of this python, also
+#: `python -c` and `-I`): no process of the bundle may reach CPython 3.12's `_wmi` (DIAG-WINHOST-0216). Every Strata entry point also does it
+#: itself (tests/terminal/test_wmi_guard.py); this covers a process nothing of ours starts first (a `python -c`, a tool run by path).
+SITECUSTOMIZE = '''"""Strata Terminal bundle: CPython 3.12's WMI helper must never run in a Strata process.
+
+On Windows `platform.system()` / `uname()` ask WMI through `_wmi.exec_query`. When WMI refuses the account (a standard user over an ssh logon,
+0x80041003) the query takes seconds, `exec_query` gives up after 100 ms and returns, and its worker thread later reads a struct on the caller's
+gone stack: an access violation that ends the whole process (0xC0000005). Without `_wmi`, `platform` answers from the registry, `ver` and the
+environment, as it did before Python 3.12. See strata_control/sysinfo.py.
+"""
+import sys
+if sys.platform == "win32":
+    sys.modules["_wmi"] = None
+'''
+
+
+def add_sitecustomize(root: Path, target: str) -> str:
+    """Write the bundle's sitecustomize.py (above) into its site-packages; returns its path relative to root. Never overwrites another one."""
+    windows = target.startswith("windows")
+    lib = root / "python" / ("Lib" if windows else f"lib/python{PYTHON_VERSION.rsplit('.', 1)[0]}")
+    path = lib / "site-packages" / "sitecustomize.py"
+    if path.exists() and path.read_text(encoding="utf-8") != SITECUSTOMIZE:
+        raise SystemExit(f"{path} already exists and is not Strata's: refusing to replace it")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(SITECUSTOMIZE, encoding="utf-8", newline="\n")
+    return path.relative_to(root).as_posix()
+
+
 def local_imports(folder: Path, entry: tuple[str, ...]) -> list[str]:
     """The tools/ modules `entry` imports, transitively (static: import and from-import statements)."""
     import ast
@@ -427,7 +391,7 @@ def local_imports(folder: Path, entry: tuple[str, ...]) -> list[str]:
         if name in seen:
             continue
         seen.add(name)
-        source = app_path("tools", f"{name}.py")
+        source = folder / "tools" / f"{name}.py"
         if not source.exists():
             raise SystemExit(f"installer tool missing: tools/{name}.py")
         sub = name.rsplit("/", 1)[0] + "/" if "/" in name else ""     # (a nested tool imports its neighbours first)
@@ -435,14 +399,14 @@ def local_imports(folder: Path, entry: tuple[str, ...]) -> list[str]:
             names = [a.name.split(".")[0] for a in node.names] if isinstance(node, ast.Import) else                 [node.module.split(".")[0]] if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 else []
             for m in names:
                 for rel in ((sub + m,) if sub else ()) + (m,):
-                    if app_path("tools", f"{rel}.py").exists():
+                    if (folder / "tools" / f"{rel}.py").exists():
                         if rel not in seen:
                             todo.append(rel)
                         break
     return sorted(seen)
 
 
-def setup_tool_imports(source: Path = APP_ROOT) -> list[str]:
+def setup_tool_imports(source: Path = ROOT) -> list[str]:
     """The `tools/<name>.py` modules that the installer files import (any import statement, at any depth: setup.py imports most of them
     inside functions after putting tools/ on sys.path). tools/hip and tools/image hold engine-install code that Control's mode never runs."""
     import ast
@@ -451,34 +415,45 @@ def setup_tool_imports(source: Path = APP_ROOT) -> list[str]:
         for node in ast.walk(ast.parse((source / name).read_text(encoding="utf-8-sig"))):
             names = [a.name.split(".")[0] for a in node.names] if isinstance(node, ast.Import) else \
                 [node.module.split(".")[0]] if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 else []
-            found.update(m for m in names if (APP_ROOT / "tools" / f"{m}.py").exists() or (ROOT / "tools" / f"{m}.py").exists())
+            found.update(m for m in names if (source / "tools" / f"{m}.py").exists())
     return sorted(found)
 
 
-def add_installer(folder: Path, source: Path = APP_ROOT) -> dict:
+def engine_part(source: Path) -> Path:
+    """Where the engine-side installer files (metal/tools, third_party/strata-gguf-py) are: engine/ of the checkout, or a tree in the
+    archive's layout (a test's fake tree, a staged Terminal)."""
+    return REPO / "engine" if Path(source).resolve() == ROOT.resolve() else source
+
+
+def source_of(item: str) -> Path:
+    """The source of one PAYLOAD item: the archive keeps the Terminal's paths; docs/ is the repository's."""
+    return (REPO if item.startswith("docs/") else ROOT) / item
+
+
+def add_installer(folder: Path, source: Path = ROOT) -> dict:
     """Copy the installer's files from the source tree into a staged terminal folder (after the terminal payload is in place)."""
     tools = local_imports(source, tuple(sorted(set(INSTALLER_TOOLS) | set(INSTALLER_SCRIPTS) | set(setup_tool_imports(source)))))
     copied = []
     for name in INSTALLER_FILES:
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(app_path(name), folder / name)
+        shutil.copy2(source / name, folder / name)
         copied.append(name)
     (folder / "tools").mkdir(exist_ok=True)
     for name in tools:
         (folder / "tools" / f"{name}.py").parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(app_path("tools", f"{name}.py"), folder / "tools" / f"{name}.py")
+        shutil.copy2(source / "tools" / f"{name}.py", folder / "tools" / f"{name}.py")
         copied.append(f"tools/{name}.py")
     (folder / "metal" / "tools").mkdir(parents=True, exist_ok=True)
     for name in INSTALLER_METAL_TOOLS:
-        shutil.copy2(app_path("metal", "tools", f"{name}.py"), folder / "metal" / "tools" / f"{name}.py")
+        shutil.copy2(engine_part(source) / "metal" / "tools" / f"{name}.py", folder / "metal" / "tools" / f"{name}.py")
         copied.append(f"metal/tools/{name}.py")
     if (folder / INSTALLER_DATA).exists():
         shutil.rmtree(folder / INSTALLER_DATA)
-    shutil.copytree(app_path(INSTALLER_DATA), folder / INSTALLER_DATA, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(source / INSTALLER_DATA, folder / INSTALLER_DATA, ignore=shutil.ignore_patterns("__pycache__"))
     for name in INSTALLER_THIRD_PARTY:
         if (folder / name).exists():
             shutil.rmtree(folder / name)
-        shutil.copytree(app_path(*name.split("/")), folder / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(engine_part(source) / name, folder / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         copied.append(name + "/")
     return {"files": copied, "data": INSTALLER_DATA, "setup_sha256": sha256(folder / "setup.py"),
             "mode": "STRATA_CONTROL_INSTALL=1: downloads the chosen model, prepares it, installs no package and no engine"}
@@ -573,7 +548,7 @@ def main() -> int:
 
         print("copying the application")
         for item in PAYLOAD:
-            src = app_path(item)
+            src = source_of(item)
             dst = root / item
             if not src.exists():
                 raise SystemExit(f"missing payload item: {item}")
@@ -585,7 +560,7 @@ def main() -> int:
         tools_dir = root / "tools"
         tools_dir.mkdir(exist_ok=True)
         for item in TOOLS_SUBSET:
-            src = app_path("tools", item)
+            src = ROOT / "tools" / item
             if not src.exists():
                 raise SystemExit(f"missing tools module: {item}")
             shutil.copy2(src, tools_dir / item)
@@ -597,14 +572,15 @@ def main() -> int:
 
         bin_dir = root / "bin"
         bin_dir.mkdir(exist_ok=True)
-        launchers = ["strata.cmd", "strata.ps1"] if target.startswith("windows") else ["strata"]
+        launchers = ["strata.cmd", "strata-direct.ps1"] if target.startswith("windows") else ["strata"]
         for launcher in launchers:
-            shutil.copy2(app_path("bin", launcher), bin_dir / launcher)
+            shutil.copy2(ROOT / "bin" / launcher, bin_dir / launcher)
             if launcher == "strata":
                 (bin_dir / launcher).chmod(0o755)
 
         installed: dict[str, str] = {}
         removed: list[str] = []
+        pip_removed: dict | None = None
         if not args.skip_deps:
             print("installing the locked runtime wheels into the bundled interpreter (build time only)")
             installed = install_locked(py, lock, root, Path(args.wheelhouse).resolve() if args.wheelhouse else None)
@@ -619,24 +595,6 @@ def main() -> int:
             # nothing the bundle writes while it is built may stay: compiled files are rebuilt on first use
             for cache_dir in list(root.rglob("__pycache__")):
                 shutil.rmtree(cache_dir, ignore_errors=True)
-
-        # New layout (0.2.16): the source uses `from terminal.strata_control import ...`
-        # because the checkout's root is on sys.path. The packaged Terminal/Control are
-        # flat (strata_control/ at the top), so strip the now-bogus `terminal.` prefix.
-        import re as _re
-        _rewrite = _re.compile(r'\b(from|import)\s+terminal\.')
-        _rewritten = 0
-        for _f in root.rglob("*.py"):
-            try:
-                _text = _f.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            _new = _rewrite.sub(lambda m: m.group(1) + " ", _text)
-            if _new != _text:
-                _f.write_text(_new, encoding="utf-8")
-                _rewritten += 1
-        if _rewritten:
-            print(f"  rewrote the terminal. import prefix in {_rewritten} files for the flat bundle")
 
         probe = run_probe(py, root)
         print("  " + (probe.stdout.strip() or probe.stderr.strip()[:200]))
@@ -662,10 +620,11 @@ def main() -> int:
             "sha256": digest,
             "python": {"version": PYTHON_VERSION, "build": PBS_RELEASE, "url": pin["url"], "sha256": pin["sha256"],
                        "target": target},
-            "lock": {"file": lock.relative_to(ROOT).as_posix(), "sha256": sha256(lock),
+            "lock": {"file": lock.relative_to(REPO).as_posix(), "sha256": sha256(lock),
                      "install": "pip install --require-hashes --no-deps --only-binary=:all: (build time only)"},
             "installed": installed,
             "launchers_removed": removed,
+            "pip_removed": pip_removed,
             "payload": list(PAYLOAD),
             "tools_subset": list(TOOLS_SUBSET),
             "installer": installer,
@@ -683,16 +642,7 @@ def main() -> int:
 
 def _source_version() -> str:
     """The version the source reports, so the artifact name cannot disagree with the code."""
-    control = ROOT / "CONTROL_VERSION"
-    if control.is_file():
-        version = control.read_text(encoding="utf-8").strip()
-        if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
-            raise ValueError("CONTROL_VERSION must be a three-part release version")
-        return version
-    cmake = ROOT / "CMakeLists.txt"
-    if not cmake.is_file():
-        cmake = ROOT / "engine" / "CMakeLists.txt"   # new layout
-    text = cmake.read_text(encoding="utf-8", errors="replace")
+    text = (REPO / "engine" / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
     # `project(strata VERSION 0.1.44.1 LANGUAGES C CXX ...)` - the version is a dotted run of numbers and must be
     # read as one. Taking "everything after VERSION" yields "0.1.44.1.LANGUAGES.CXX".
     m = re.search(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)", text, re.MULTILINE)

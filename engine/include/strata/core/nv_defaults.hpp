@@ -49,15 +49,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 /// Sets `nv_default_env(major, minor)` in this process's environment where the user has not set the variable, prints one line to
 /// stderr when it set anything, and returns the names it set.  main_vram_bytes: the engine's main card's memory (see nv_default_env); 0 = not given.
 std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes = 0, int cudart_version = 0);
-
-// Mixed compute-capability multi-GPU rigs (e.g. RTX 5060 Ti sm_120 + RTX 3080 sm_86):
-// computes the safe intersection of bit-exact defaults across all visible cards (excluding
-// card-divergent switches like STRATA_QFUSE and STRATA_PREFILL_NVFP4), and enables
-// STRATA_VERIFY_DEVICE_HITS=1 / STRATA_ADAPT_LAG=2 when aggregate VRAM exceeds 16 GiB.
-std::vector<std::pair<std::string, std::string>> nv_mixed_default_env(
-    const std::vector<std::pair<int, int>>& ccs, bool defaults026, uint64_t total_vram_bytes = 0);
-std::vector<std::string> apply_nv_mixed_defaults(
-    const std::vector<std::pair<int, int>>& ccs, uint64_t total_vram_bytes = 0);
 /// Whether the engine's main card takes the #8211 (0.1.76) sm_120 additions of the table (STRATA_GRAPH_PRIO, STRATA_LFUSE_PAIR=0, the three STRATA_BATCH_*
 /// switches, STRATA_DF_PLE): strata/core/nv8211.hpp decides per card (the measured desktop SKUs, STRATA_NV8211 / STRATA_SM120_5070 / STRATA_SM120_UNMEASURED).
 /// The engine sets it before apply_nv_defaults (0 no, 1 yes); -1 (not set, the table tests) reads as yes.

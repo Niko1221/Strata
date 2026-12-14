@@ -5,7 +5,6 @@
 #endif
 #include <cassert>
 #include <cstdio>
-#include <initializer_list>
 
 using strata::Sm120Sku;
 using strata::nv8211_rule;

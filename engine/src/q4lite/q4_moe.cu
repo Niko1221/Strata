@@ -242,12 +242,6 @@ __device__ __forceinline__ float qval(uint32_t wp, int j) {
     if constexpr (code_signed(C)) return f - 8388736.0f;
     else return (f - 8388608.0f) - sk_half(C);
 }
-template <int C>
-__device__ __forceinline__ float qval_raw(uint32_t wp, int j) {
-    const float f = __uint_as_float(((wp >> (8 * j)) & 0xFFu) | 0x4B000000u);
-    if constexpr (code_signed(C)) return f - 8388736.0f;
-    else return f - 8388608.0f;
-}
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the row dot
 // rowp[r]: the first superblock of RB rows; act[t]: the activation row of token t (float [K] or Q8Blk [K/64]); only the first ntok tokens are used.  acc[r][t] gets the butterfly-summed row dots.
@@ -271,51 +265,23 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
             unpack8<C, L>(blk, lane, tab, w0[r], w1[r]);
         }
         if constexpr (!Q8) {
-            if constexpr (NT == 1) {
-                if (0 < ntok) {
-                    const float4* xp = reinterpret_cast<const float4*>(static_cast<const float*>(act[0]) + sb * 256 + idx0);
+            float q[RB][8];
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) q[r][j] = qval<C>(qprep<C>(j < 4 ? w0[r] : w1[r]), j & 3);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < ntok) {
+                    const float4* xp = reinterpret_cast<const float4*>(static_cast<const float*>(act[t]) + sb * 256 + idx0);
                     const float4 xa = xp[0], xb = xp[1];
+                    const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
 #pragma unroll
                     for (int r = 0; r < RB; ++r) {
-                        const uint32_t p0 = qprep<C>(w0[r]), p1 = qprep<C>(w1[r]);
-                        float s0 = qval<C>(p0, 0) * xa.x;
-                        float s1 = qval<C>(p0, 1) * xa.y;
-                        s0 = fmaf(qval<C>(p0, 2), xa.z, s0);
-                        s1 = fmaf(qval<C>(p0, 3), xa.w, s1);
-                        s0 = fmaf(qval<C>(p1, 0), xb.x, s0);
-                        s1 = fmaf(qval<C>(p1, 1), xb.y, s1);
-                        s0 = fmaf(qval<C>(p1, 2), xb.z, s0);
-                        s1 = fmaf(qval<C>(p1, 3), xb.w, s1);
-                        acc[r][0] = fmaf(eff[r], s0 + s1, acc[r][0]);
-                    }
-                }
-            } else {
-                float q[RB][8];
+                        float s = 0.0f;
 #pragma unroll
-                for (int r = 0; r < RB; ++r) {
-                    const uint32_t p0 = qprep<C>(w0[r]), p1 = qprep<C>(w1[r]);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) q[r][j] = qval<C>(p0, j);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) q[r][4 + j] = qval<C>(p1, j);
-                }
-#pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    if (t < ntok) {
-                        const float4* xp = reinterpret_cast<const float4*>(static_cast<const float*>(act[t]) + sb * 256 + idx0);
-                        const float4 xa = xp[0], xb = xp[1];
-#pragma unroll
-                        for (int r = 0; r < RB; ++r) {
-                            float s0 = q[r][0] * xa.x;
-                            float s1 = q[r][1] * xa.y;
-                            s0 = fmaf(q[r][2], xa.z, s0);
-                            s1 = fmaf(q[r][3], xa.w, s1);
-                            s0 = fmaf(q[r][4], xb.x, s0);
-                            s1 = fmaf(q[r][5], xb.y, s1);
-                            s0 = fmaf(q[r][6], xb.z, s0);
-                            s1 = fmaf(q[r][7], xb.w, s1);
-                            acc[r][t] = fmaf(eff[r], s0 + s1, acc[r][t]);
-                        }
+                        for (int j = 0; j < 8; ++j) s = fmaf(q[r][j], xs[j], s);
+                        acc[r][t] = fmaf(eff[r], s, acc[r][t]);
                     }
                 }
             }
@@ -1180,7 +1146,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
                 }
             }
 #endif
-            const float effA = okA ? DhA * div255(blkA[2 + g]) * kHalfScale : 0.0f, effB = okB ? DhB * div255(blkB[2 + g]) * kHalfScale : 0.0f;
+            const float effA = okA ? DhA * (static_cast<float>(blkA[2 + g]) / 255.0f) * kHalfScale : 0.0f, effB = okB ? DhB * (static_cast<float>(blkB[2 + g]) / 255.0f) * kHalfScale : 0.0f;
 #pragma unroll
             for (int jj = 0; jj < TN / 8; ++jj) {
                 const float c0 = Sx[jj * 8 + 2 * tq], c1 = Sx[jj * 8 + 2 * tq + 1];

@@ -66,7 +66,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
                           src/kernels/cuda/qsa.cu
-                          src/kernels/cuda/hp_lightcone_bridge.cu
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
@@ -129,14 +128,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
     target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
     target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
-  else()
-    # This fork's engine sources call the loop adapter's entry points on every shape, not only q4_lite: verify.cpp,
-    # prefill.cpp, session.cpp, generate.cpp and conversation_state.cpp name build_loop_schedule,
-    # loop_extra_gdn_slots / loop_extra_qsa_slots, loop_adapter_load and the rest.  Upstream 0.2.26 introduced
-    # STRATA_WITH_LOOP_BUILD and gated the real .cu behind it, and left this branch empty, so a CUDA or HIP build
-    # of any other shape links 13 unresolved loop_* symbols.  The stub is upstream's own answer to exactly this
-    # (its comment: "for backends that do not compile src/kernels/cuda/loop_adapter.cu"), so it is compiled here.
-    target_sources(strata_kernels PRIVATE src/kernels/loop_adapter_stub.cpp)
   endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
@@ -616,20 +607,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
   if(NOT STRATA_HIP_GFX906)
-  # Fork feature: src/qwen35/expert_store.cpp holds the hybrid expert store (q36_require_host_headroom,
-  # ExpertPinPool, ExpertCpuStaging) that this fork's q36_engine.cu calls.  Upstream has neither the file
-  # nor those symbols, so its source list for this target omits it and a link against this fork's
-  # q36_engine.cu fails with LNK2019 on q36_require_host_headroom / ExpertPinPool::mark_h2d / release /
-  # ExpertCpuStaging::run.  The target keeps upstream's shape and gains this fork's translation unit.
-  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/expert_store.cpp)
+  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
-  # Fork feature: expert_store.cpp's Sha256 (BCryptOpenAlgorithmProvider and friends) and its
-  # VerificationCache (CryptProtectData / CryptUnprotectData) are Windows-only, so the target carries the two
-  # import libraries.  Upstream has neither the file nor those calls, so its source list and link line omit them.
-  if(WIN32)
-    target_link_libraries(strata_qwen35 PRIVATE bcrypt crypt32)
-  endif()
   if(STRATA_NATIVE_EXPERTS)
     # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
@@ -985,7 +965,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # the hyper-connection read's fused up projection + mix (gr_upmix, STRATA_HC_UPMIX) against cuBLAS + gr_mix_r,
     # bitwise where cuBLAS sums K in the same order, else within FP32 rounding and as close to FP64 (GPU, synthetic,
     # no model; --bench adds timings)
-    add_executable(gr_upmix_parity EXCLUDE_FROM_ALL src/prefill/gr_upmix_parity.cu)
+    add_executable(gr_upmix_parity src/prefill/gr_upmix_parity.cu)
     target_link_libraries(gr_upmix_parity PRIVATE strata_prefill )
     add_test(NAME gr_upmix_parity COMMAND gr_upmix_parity)
     set_tests_properties(gr_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
@@ -997,7 +977,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(gr_write_norm_parity PROPERTIES SKIP_RETURN_CODE 77)
     # the two kernels of the layer-major prompt path (STRATA_PREFILL_LAYER_MAJOR=1, #3976): moe_shared_init and
     # moe_scatter_add against a host reference, bitwise for the scatter (GPU, synthetic, no model)
-    add_executable(lm_kernels_parity EXCLUDE_FROM_ALL src/prefill/lm_kernels_parity.cu)
+    add_executable(lm_kernels_parity src/prefill/lm_kernels_parity.cu)
     target_link_libraries(lm_kernels_parity PRIVATE strata_prefill )
     add_test(NAME lm_kernels_parity COMMAND lm_kernels_parity)
     set_tests_properties(lm_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
@@ -1010,13 +990,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   # native_expert_grouped's group stride and fused SwiGLU + q8_1, bitwise vs the launches before them (GPU, synthetic,
   # no model; --bench adds v1/new timings of a window's 48 calls in a graph)
-  add_executable(native_grouped_parity EXCLUDE_FROM_ALL src/kernels/native_grouped_parity.cpp)
+  add_executable(native_grouped_parity src/kernels/native_grouped_parity.cpp)
   target_include_directories(native_grouped_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
   # native_expert_grouped (gate/up, SwiGLU, q8_1 of H, down) against ggml's own dequantization, for the IQ2_XXS / IQ2_XS / IQ2_S
   # downs next to the down types that were already supported (GPU, synthetic, no model)
-  add_executable(native_expert_down_ref_test EXCLUDE_FROM_ALL tests/cuda/native_expert_down_ref_test.cpp)
+  add_executable(native_expert_down_ref_test tests/cuda/native_expert_down_ref_test.cpp)
   target_include_directories(native_expert_down_ref_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_expert_down_ref_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
   add_test(NAME native_expert_down_ref_test COMMAND native_expert_down_ref_test)
@@ -1096,7 +1076,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_parity COMMAND gr_parity --selftest)
 
-  add_executable(gdn_parity EXCLUDE_FROM_ALL src/kernels/gdn_parity.cpp)
+  add_executable(gdn_parity src/kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gdn_parity COMMAND gdn_parity --selftest)
@@ -1216,7 +1196,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(kv_steps_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_steps_parity COMMAND kv_steps_parity)
   if(STRATA_ENABLE_CUDA)
-    add_executable(qsa_append_groups_parity EXCLUDE_FROM_ALL src/kernels/qsa_append_groups_parity.cpp)
+    add_executable(qsa_append_groups_parity src/kernels/qsa_append_groups_parity.cpp)
     target_include_directories(qsa_append_groups_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(qsa_append_groups_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME qsa_append_groups_parity COMMAND qsa_append_groups_parity)
@@ -1349,7 +1329,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(verify_batch_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME verify_batch_parity COMMAND verify_batch_parity)
   # #2234: the batch window's one-launch-for-all-rows kernels vs the per-row launches, bitwise (GPU, synthetic)
-  add_executable(batch_rows_parity EXCLUDE_FROM_ALL src/kernels/batch_rows_parity.cpp)
+  add_executable(batch_rows_parity src/kernels/batch_rows_parity.cpp)
   target_include_directories(batch_rows_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(batch_rows_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME batch_rows_parity COMMAND batch_rows_parity)

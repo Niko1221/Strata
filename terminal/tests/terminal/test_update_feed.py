@@ -233,6 +233,7 @@ class Selection(unittest.TestCase):
         import json
         import tempfile
         from pathlib import Path
+        from unittest import mock
         from strata_control import engine_component as ec, updater
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "strata-model.json"

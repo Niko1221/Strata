@@ -135,7 +135,7 @@ export function NativeSettings({ model }: {
     const isHy4 = family === HY4_FAMILY || /^hy4-flash/i.test(model);
     const isInkling = family === INKLING_FAMILY || /^inkling-2-mini/i.test(model);
     const isLing = family === LING_FAMILY || /^ling-3\.2-air/i.test(model);
-    const isQwen4 = family === QWEN4_FAMILY || /^qwen4/i.test(family ?? '') || /^qwen4-35b/i.test(model);        // this fork's catalog ids the family by its arch (`qwen4exp_q4_lite`), and the size ids drop the "-a3b"
+    const isQwen4 = family === QWEN4_FAMILY || /^qwen4-35b-a3b/i.test(model);
     const withCustom = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);        // the person's own builds are versions here too (#8588): the raw catalog does not know them
     const ownQuant4 = isQwen4 && !withCustom.some(f => f.sizes.some(s => s.id === model && s.custom));        // Loop (2 steps) is for Strata's own Qwen4 quantization only
     const q4Size = withCustom.flatMap(f => f.sizes).find(s => s.id === model);
@@ -144,9 +144,7 @@ export function NativeSettings({ model }: {
     const q4ParallelOffered = ownQuant4 && qwen4ParallelOffered(q4Size?.model, q4Size?.qwen4?.backend);        // Concurrent requests: a .strata build on the standalone host, (the engine takes --parallel since 0.2.27)
     const q4ParallelLocked = q4ParallelOffered && values.q4_loop === 'on';        // Loop (2 steps) runs one request at a time
     // Fields that belong to one family only: Ling's (thinking default, draft layer, expert skip) and Qwen4's (effort, draft layer, loop)
-    const isDense = family === 'qwen38_dense' || /^q38-dense-/.test(model);
-    const ownField = (id: string) => ['dense_kv','output_language'].includes(id) ? isDense :
-        !(isDense && ['drafting','parallel','mtp','batchMtp','layer_split','gpu_layers','prompt_cache_spread','vram_reserve_mib'].includes(id)) && nativeFieldShown(id, { isLing, isQwen4, ownQuant4 });
+    const ownField = (id: string) => nativeFieldShown(id, { isLing, isQwen4, ownQuant4 });
     const draftingOpts = isHy4 ? ['dfly2', 'off'] : isInkling ? ['dflash2', 'off'] : draftingChoices(family, native?.capabilities?.dflash2);
     const draftingOffered = !!draftingOpts;
     const rows = (native?.fields ?? []).filter(f => (f.id !== 'drafting' || draftingOffered) && (!isHy4 || !HY4_HIDDEN_FIELDS.has(f.id)) && (!isInkling || !INKLING_HIDDEN_FIELDS.has(f.id)) && (!isLing || !LING_HIDDEN_FIELDS.has(f.id)) && (!isQwen4 || !LING_HIDDEN_FIELDS.has(f.id) || (f.id === 'parallel' && q4ParallelOffered)) && ownField(f.id) && `${tr(f.label)} ${f.id} ${tr(f.group)}`.toLowerCase().includes(query.toLowerCase())).map(f => f.id === 'drafting' && draftingOpts ? { ...f, choices: draftingOpts } : f);
@@ -190,7 +188,7 @@ function NativeFieldInput({ field, value, onChange, loopReady, mtpReady, dflash2
     if (field.id === 'q4_loop')    // Loop (2 steps): Off (the default) or On; disabled ("coming soon") until the engine supports it
         return <Select disabled={field.supported === false || !loopReady} ariaLabel={tr(field.label)} value={loopReady ? value ?? 'off' : 'off'} options={[{ value: 'off', label: tr("Off") }, { value: 'on', label: tr("On") }]} onChange={v => onChange(String(v))}/>;
     if (field.type === 'enum')
-        return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? ''} options={[{ value: '', label: 'Default' }, ...(field.choices ?? []).map(v => ({ value: v, label: v === 'spin8_k8v4' ? 'Spin8 K8V4' : v }))]} onChange={v => onChange(v || null)}/>;
+        return <Select disabled={field.supported === false} ariaLabel={tr(field.label)} value={value ?? ''} options={[{ value: '', label: 'Default' }, ...(field.choices ?? []).map(v => ({ value: v, label: v }))]} onChange={v => onChange(v || null)}/>;
     if (field.type === 'number')
         return <DecimalInput disabled={field.supported === false} ariaLabel={tr(field.label)} placeholder={tr("Default")} value={value === null || value === undefined || value === '' || !Number.isFinite(Number(value)) ? null : Number(value)} onChange={onChange}/>;
     return <input disabled={field.supported === false} className="st-input" aria-label={tr(field.label)} placeholder={tr("Default")} value={Array.isArray(value) ? value.join(', ') : value ?? ''} onChange={e => onChange(e.target.value === '' ? null : field.type === 'array' ? e.target.value.split(',').map(s => s.trim()).filter(Boolean) : field.type === 'number' ? Number(e.target.value) : e.target.value)}/>;

@@ -140,50 +140,6 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 
-
-/// Optional hierarchical QSA scorer (STRATA_PHOTON_KV=1).
-/// L2 (256 blocks) -> L1 (16 blocks) -> L0 uses outward geometric bounds plus
-/// an absolute-product error enclosure for the existing FP32 warp scorer.
-/// Uncertifiable arithmetic disables pruning; equal-score candidates are retained.
-/// Exact mode requires STRATA_PHOTON_ROUTER_EPS=0 (the default). Positive router
-/// epsilon opts into approximate midpoint scoring and is outside that contract.
-/// The state/work API uses preallocated buffers and asynchronous launches.
-bool qsa_photon_on();
-uint64_t qsa_photon_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
-uint64_t qsa_photon_state_bytes(int64_t max_blocks);
-uint64_t qsa_photon_work_bytes(int64_t nq_cap, int64_t max_blocks);
-bool qsa_photon_build_coarse(const float* pooled, int64_t start_block, int64_t n_blocks, int64_t max_blocks,
-                             void* scratch, uint64_t scratch_bytes, void* stream);
-/// O(1) CUDA-Graph-native tail update: refreshes the last 2 L1 groups and 2 L2 nodes from device steps[nq-1].n_bid.
-bool qsa_photon_update_tail_steps(const float* pooled, const int32_t* steps, int64_t nq, int64_t max_blocks,
-                                  void* state_buf, uint64_t state_bytes, void* stream);
-bool qsa_block_scores_photon(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
-                             int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap, const QsaShapes& s,
-                             float* scores, void* scratch, uint64_t scratch_bytes, void* stream,
-                             int64_t active_blocks = -1);
-/// Three-level scorer with caller-owned persistent state and preallocated work.
-/// State must describe all keys referenced by steps; update it after key changes.
-/// Work buffers must not overlap across simultaneously executing streams. State
-/// may be shared for reads only when no build/update overlaps those reads.
-/// active_blocks is a performance hint, not a limit on which steps are evaluated;
-/// the corrected implementation scans the allocated reach to avoid stale bounds.
-bool qsa_block_scores_photon_state(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
-                                   int64_t nq, int64_t nq_cap, int64_t max_blocks, int64_t cap, const QsaShapes& s,
-                                   float* scores, const void* state_buf, uint64_t state_bytes,
-                                   void* work_buf, uint64_t work_bytes, void* stream, int64_t active_blocks = -1);
-/// One monotonically increasing decode window. Rebuild coarse groups from device
-/// steps on each replay. The verifier owns scratch until all its graphs retire.
-bool qsa_block_scores_photon_steps(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
-                                   int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
-                                   void* scratch, uint64_t scratch_bytes, void* stream);
-/// Compatibility entry point: returns false so the caller uses its baseline.
-/// The former device-global scratch allocation was unsafe across streams. Use
-/// qsa_block_scores_photon_state with independently owned buffers for pruning.
-bool qsa_block_scores_photon_auto(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
-                                  int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
-                                  void* stream);
-
-
 /// PR 3.2 (STRATA_QSA_LSA_SCAN): LSA (arXiv:2610.42147) Zero-Materialization 3-Pass QSA Indexer.
 ///   Pass 1 (k_qsa_sample_threshold): Floyd-Rivest stride-24 register/SMEM histogram (0 HBM score writes -> theta_i).
 ///   Pass 2 (k_qsa_tc_shortlist / k_qsa_fp32_shortlist): Tiled scan filtering score >= theta_i - 1e-4 in registers,

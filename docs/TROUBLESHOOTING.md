@@ -1,20 +1,5 @@
 # Troubleshooting
 
-## A local reply stops after a long quiet interval
-
-The app's agent watchdog normally stops a local turn after thirty minutes without
-activity. Engine progress can keep a local prompt read alive, but some local
-servers do not report progress. To change the local quiet interval, set
-`STRATA_LOCAL_STALL_MS` in the environment before starting the app. For example,
-`3600000` allows one hour. Restart the app after changing it. The value must be a
-positive whole number of milliseconds, up to `86400000` (one day). Invalid values
-are rejected; leaving it unset or empty keeps the thirty-minute local default.
-
-Remote models retain their four-minute silence limit, and running tools retain
-their twenty-minute limit. Stop remains available. This is an inactivity limit,
-not a guarantee that a model will finish. Other server or transport timeouts can
-still end a turn sooner.
-
 This page is for anyone whose install or startup fails, or whose answers go wrong. Find your symptom below. Each entry gives one fix.
 Start from the route you installed: [desktop app or Terminal](INSTALL.md), or [source checkout](SOURCE_INSTALL.md).
 The normal release uses the app or `strata launch` and needs no `.bat` file. Detailed engine errors are in the
@@ -33,7 +18,7 @@ strata launch --status
 **I cannot find `START-HERE.bat` or `SETUP.bat`.**
 Open the installed Strata app, or run `strata launch`. Those wrappers are in the source repository and are not the
 startup path for the app. For a fresh desktop install, download the one installer for your system
-(`Strata-0.2.30-windows-x64-setup.exe`, `Strata-0.2.30-linux-x86_64.AppImage` or `Strata-0.2.30-macos-arm64.dmg`), not a
+(`Strata-0.2.31-windows-x64-setup.exe`, `Strata-0.2.31-linux-x86_64.AppImage` or `Strata-0.2.31-macos-arm64.dmg`), not a
 `strata-engine-…` archive.
 
 **`strata` is not found.**
@@ -274,15 +259,6 @@ from 100 to 14 tok/s with only a few hundred slots too many. Use `--expert-cache
 **A low-RAM PC (about 32 GB) stalls with `--resident-budget-gib N` (#649).**
 The budget is pinned (locked) in RAM, which leaves the OS and the CPU workers little room. `STRATA_RESIDENT_PIN=0` keeps
 it pageable (also the RAM copy the engine makes on its own when the expert arena does not fit); a smaller budget works too.
-
-**On a 32 GB PC the Windows commit limit (RAM plus the page file) cuts the RAM budget, and the start says so.**
-The engine keeps `min(physical RAM, commit limit)` less a 4 GiB headroom for the expert copy, so a small page file cuts
-a budget that fits the free RAM alone. When setup or the start sees that, it says what the engine will grant and what
-gives the room back: a page file set to "system managed", or closing the programs that hold the most commit (they are
-named). Before it loads a model that asks for a RAM budget, the start can also free RAM first: it asks the other
-programs of this session to move their pages to the page file (nothing is closed; every page comes back when its
-program uses it). `STRATA_RAM_SQUEEZE=off` turns that off, `=on` frees RAM before every model load (the default,
-`auto`, frees it only for a start with `--resident-budget-gib`).
 
 **Decode got slower in 0.1.40 on a 32 GB PC with `--resident-budget-gib N`, and the drive is read hard (#1194, #1116, #1085).**
 The start line "the file tier reads unbuffered" means the experts outside the RAM copy are read straight from the drive.

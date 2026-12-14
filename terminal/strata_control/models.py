@@ -21,7 +21,6 @@ import re
 import stat
 import sys
 from pathlib import Path
-from typing import Any
 
 from strata_control import custom_models, discovery, strata_manifest
 from strata_control.doctor import inspect as inspect_components
@@ -37,12 +36,8 @@ MAX_CONFIG_BYTES = 1024 * 1024
 MAX_CONFIGS = 128
 MAX_IMPORT_SHARDS = 128
 SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf\Z", re.I)
-STRATA_MAGIC = b"STRATA\x00\x01"
 INKLING_ARCHS = frozenset({"inkling2", "inkling2_loop"})
-SUPPORTED_ARCHITECTURES = INKLING_ARCHS | frozenset({
-    "hy_v4_flash",
-    "qwen4exp", "qwen35", "qwen2", "qwen", "deepseek2", "deepseek", "dsv41", "deepseek41", "qwen35moe"
-})
+STRATA_MAGIC = b"STRATA\x00\x01"
 SUPPORTED_SELECTIONS = frozenset({"qwen/Q2_0", "qwen/IQ2_XS", "qwen/IQ3_XXS", "qwen/IQ3_S",
                                    "swift/IQ2_XS", "swift/IQ3_XXS", "swift/IQ3_S", "coder/IQ1_M",
                                    "unsloth/UD-IQ4_XS", "unsloth/UD-Q4_K_XL", "unsloth/UD-Q5_K_XL", "unsloth/UD-Q6_K_XL",
@@ -168,8 +163,32 @@ def _missing_parts(report: dict) -> list[dict]:
     return found[:12]
 
 
+def context_flags(arch) -> tuple[str, ...]:
+    """The flags a run config of this engine spells its context with, in the order they are tried (each engine spells it its own way).  The Qwen4-35B-A3B engine (`qwen4exp_q4_lite`) takes it three ways:
+    `--max-ctx` (the .strata tiers, qwen4_family.STRATA_BUILD_FLAGS), `--max-context` (the GGUF builds and the main route) and `--ctx`; it was read as `--ctx` only, so the app saw no context for any of
+    them and its Load model ran the whole setup again (W1-14: a re-run that also fetched a newer engine).  The ONE table of both readers (this file and tools/strata_mcp.py)."""
+    if arch == "hy4-flash":
+        return ("--context",)
+    if arch == "ling32":
+        return ("--ctx",)
+    if arch == "qwen4exp_q4_lite":
+        return ("--max-ctx", "--max-context", "--ctx")
+    return ("--max-context",)
+
+
+def context_word(cfg: dict, args=None) -> str | None:
+    """The context a run config names, as the word in its args (None when it names none)."""
+    args = args if args is not None else cfg.get("args")
+    args = [str(x) for x in args] if isinstance(args, list) else []
+    for flag in context_flags(cfg.get("arch")):
+        word = _arg(args, flag)
+        if word is not None:
+            return word
+    return None
+
+
 def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> dict:
-    context = str(cfg.get("max_context")) if cfg.get("arch") == "qwen38_dense" else _arg(cfg["args"], "--context" if cfg.get("arch") == "hy4-flash" else "--ctx" if cfg.get("arch") in ("ling32", "qwen4exp_q4_lite") else "--max-context")        # each engine spells its context its own way
+    context = context_word(cfg, cfg["args"])
     context_tokens = int(context) if isinstance(context, str) and 1 <= len(context) <= 8 and \
         context.isascii() and context.isdecimal() and 1 <= int(context) <= 16_777_216 else None
     backend = cfg.get("backend")
@@ -191,6 +210,14 @@ def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> 
 
 def _inspect_one(model_id: str, path: Path) -> tuple[dict, dict]:
     raw, cfg = _read(path)
+    from strata_control import retired
+    if retired.config_reason(cfg) or retired.config_file_reason(path):
+        # DeepSeek: listed so the person sees it and where its files are, never inspected, started or written (strata_control/retired.py)
+        report = {"ok": False, "issues": []}
+        summary = _summary(model_id, path, raw, cfg, report)
+        summary.update(component_status="retired", retired="deepseek", name=retired.title(cfg, path), retired_line=retired.row_line(cfg),
+                       refusal=retired.refusal(cfg, retired.title(cfg, path)), execution_compatibility="retired")
+        return summary, report
     try:
         report = inspect_components(path)
         after, _ = _read(path)
@@ -313,14 +340,6 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
     return None
 
 
-def _swift_quant_hint(shards: list[Path]) -> str | None:
-    """Only explicit, supported Swift quant names are selection hints."""
-    if not any(re.search(r"(?:^|[-_.])swift(?:[-_.]|$)", p.name, re.I) for p in shards):
-        return None
-    return next((q for q in ("IQ2_XS", "IQ3_XXS", "IQ3_S")
-                 if f"swift/{q}" in SUPPORTED_SELECTIONS and
-                 any(re.search(r"(?:^|[-_.])" + re.escape(q) + r"(?:[-_.]|$)", p.name, re.I)
-                     for p in shards)), None)
 def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -> dict | None:
     """A qwen35moe file set (#5869): every tensor's type checked against what the Qwen3.6 engine's loader takes (strata_control/q36_types.py);
     any tensor it would refuse makes the set unsupported (the existing words), otherwise family qwen36 at the size setup installs it as.
@@ -360,13 +379,7 @@ def _inkling_build_for_bytes(total_bytes: int, name: str = "") -> str:
         return "SQ-15"
     if "sq-10" in low or "sq_10" in low:
         return "SQ-10"
-    from strata_control import inkling_family, inkling_fit
-    unbound = inkling_family.unbound_build_for_file(name)
-    if unbound:
-        return unbound
-    cyber = inkling_family.cyber_build_for_file(name)
-    if cyber:
-        return cyber
+    from strata_control import inkling_fit
     for b in inkling_fit.GGUF_ORDER:                    # every GGUF build the engine reads: the offered ones and the quants that are no longer offered
         if b.lower() in low:
             return b
@@ -570,6 +583,8 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "strata",
             "custom": bool(candidate and candidate.get("custom")),
+            # Qwen4 setup needs the checked filename to use a .strata file with an alternate name.
+            **({"setup_path": str(shards[0])} if candidate and family == "qwen4-35b-a3b" else {}),
             "metadata": {"architecture": arch, "tokenizer_model": "gpt2", "tokenizer_tokens_present": True,
                          "tokenizer_merges_present": True, "strata_layout": identity.get("layout"),
                          "manifest_read": identity.get("manifest_read", False)} if arch else None,
@@ -672,8 +687,6 @@ def hy4_gguf_runs_here() -> bool:
 
 
 ISSUE_WORDS = {
-    "not_on_this_mac": "Unsloth's UD-IQ1_M set doesn't run on a Mac yet; the UD-IQ1_S, 2.00 and 2.25 sets do",
-    "not_on_this_spark": "Unsloth's 1-bit DeepSeek sets were not tested on a DGX Spark yet; the 2.00 and 2.25 sets were",
     "multiple_model_groups": "the folder holds more than one model",
     "incomplete_or_invalid_shard_set": "some parts of the model are missing",
     "unrecognized_or_unsupported_model_variant": "this is not a model size Strata knows",
@@ -707,11 +720,6 @@ _REASON_WORDS = (
     ("unsupported_architecture", "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)"),
     ("symlink", "this is a shortcut (symbolic link) that cannot be followed"),
 )
-
-
-def _not_here(model: str) -> str | None:
-    from strata_control import dsv41_fit
-    return dsv41_fit.not_here(model)
 
 
 def plain_issue(code: str) -> str:
@@ -786,9 +794,7 @@ def _assess_projector(path: Path) -> dict:
         size = path.stat().st_size
     except OSError:
         size = -1
-    pinned_size = PINNED_PROJECTORS.get(path.name.lower())
-    is_pinned = pinned_size is not None and abs(pinned_size - size) <= 4096
-    row = {"name": path.name, "status": "unreadable", "pinned": is_pinned}
+    row = {"name": path.name, "status": "unreadable", "pinned": PINNED_PROJECTORS.get(path.name.lower()) == size}
     try:
         info = inspect_metadata(path)
     except ProfileError:
@@ -895,42 +901,6 @@ def _folders_with_models(root: Path) -> list[Path]:
     return found
 
 
-def existing_model_folder(root: Path, family: str, model: str, *, managed: Path | None = None) -> Path | None:
-    """Reuse one validated local set before setup downloads another copy.
-
-    Only the selected data folder is searched, with the importer's existing
-    depth/directory bounds. The canonical download folder keeps its pinned hash
-    verification and partial-download recovery. Ambiguous sets require a file
-    choice instead of silently picking a different fine-tune.
-    """
-    matches: list[Path] = []
-    inspected = 0
-    wanted = (family.casefold(), model.casefold())
-    for folder in _folders_with_models(root):
-        if managed and folder.resolve() == managed.resolve():
-            continue
-        shards, _, _ = _list_gguf(folder)
-        for members in _split_groups(shards).values():
-            inspected += 1
-            if inspected > 32:
-                raise ProfileError("Too many local model sets to choose automatically. Use a local GGUF and select its file.")
-            try:
-                preview = plan_import(str(sorted(members)[0]))
-            except ProfileError:
-                continue
-            choice = preview.get("candidate_selection") or {}
-            if (str(choice.get("family", "")).casefold(), str(choice.get("model", "")).casefold()) != wanted:
-                continue
-            if preview.get("file_set_status") != "plausible":
-                raise ProfileError("Existing model files need attention. Use a local GGUF to check their missing or invalid parts; no new copy was downloaded.")
-            candidate = Path(preview.get("model_dir") or folder)
-            if candidate not in matches:
-                matches.append(candidate)
-    if len(matches) > 1:
-        raise ProfileError("More than one matching model is already on this computer. Use a local GGUF to choose its file; no new copy was downloaded.")
-    return matches[0] if matches else None
-
-
 def _split_groups(shards: list[Path]) -> dict:
     """Model files by set: (name before -0000i-of-0000N, N) -> files. A file with no shard number is a set of its own."""
     groups: dict = {}
@@ -966,140 +936,38 @@ def absolute(picked: str) -> str:
 
 
 def import_target(picked: str, plan: dict) -> str:
-    """What to hand on as the person's model files: the file when they picked a file (a folder of several sizes needs the name), else the
-    folder the model files are really in (they may have picked the folder above it)."""
+    """What to hand on as the person's model files: the picked file, the file the plan names for setup, or the model folder."""
     picked = absolute(picked)
     try:
         if Path(picked).is_file():
             return picked
     except OSError:
         pass
-    return plan.get("model_dir") or picked
+    return plan.get("setup_path") or plan.get("model_dir") or picked
 
 
 def own_path_problem(picked: str) -> tuple[str, str] | None:
     """(what is wrong, what to do) when the path a person gave for their own model files is not there or holds no model file, in plain
     words; None when there is something to look at. Said before anything is installed or downloaded, with the path the person typed."""
     path = Path(absolute(picked))
-    kind = "file" if path.name.lower().endswith(".gguf") else "folder"
+    kind = "file" if path.name.lower().endswith((".gguf", ".strata")) else "folder"
     try:
         if not path.exists():
             if path.is_symlink():
                 return (f"This {kind} is a shortcut to something that is not there any more: {path}.",
-                        "Point it at the real folder, or at the .gguf file itself. Nothing was downloaded or changed.")
+                        "Point it at the real folder, or at the .gguf or .strata file itself. Nothing was downloaded or changed.")
             return (f"This {kind} does not exist: {path}.",
                     "Check the spelling, and that the drive or folder is connected (in Docker or a virtual machine it has to be shared with it). "
                     "Nothing was downloaded or changed.")
         if path.is_dir():
-            has_files = any(entry.name.lower().endswith(".gguf") for entry in os.scandir(path))
+            has_files = any(entry.name.lower().endswith((".gguf", ".strata")) for entry in os.scandir(path))
             if not has_files and not _folders_with_models(path):
-                return (f"There are no .gguf model files in {path}, nor in the folders inside it.",
-                        "Point it at the folder that holds the model's .gguf files (names like ...-00001-of-00002.gguf), or at one of the files. "
+                return (f"There are no .gguf or .strata model files in {path}, nor in the folders inside it.",
+                        "Point it at the folder that holds the model's .gguf or .strata files (names like ...-00001-of-00002.gguf), or at one of the files. "
                         "Nothing was downloaded or changed.")
     except OSError:
         return None
     return None
-
-
-def _dsv41_files(folder: Path) -> dict[str, int]:
-    """{name: bytes} of the .gguf files in one folder (a link to a file is followed)."""
-    found: dict[str, int] = {}
-    try:
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if not entry.name.lower().endswith(".gguf"):
-                    continue
-                try:
-                    found[entry.name] = entry.stat().st_size
-                except OSError:
-                    continue
-    except OSError:
-        pass
-    return found
-
-
-def _dsv41_plan(path: Path, details) -> dict | None:
-    """The preview of a folder (or one file) of an official DeepSeek-V4.1-Flash set: the ISTA-DAS 1.75 / 2.00 / 2.25 shards, under their
-    official names or the first release's, with or without the n-gram table (Engram). Recognised from the pinned names and sizes
-    (strata_control/dsv41_sets.py); None when nothing here is a DeepSeek file, so every other preview is exactly what it was."""
-    from strata_control import dsv41_sets
-    picked = path if stat.S_ISREG(details.st_mode) else None
-    if picked is not None and not picked.name.lower().endswith(".gguf"):
-        return None
-    if dsv41_sets.tables() is None:
-        return None
-    places = [path.parent] if picked is not None else [path]
-    found: list[tuple[Path, dict]] = []
-    for place in places:
-        for row in dsv41_sets.match(_dsv41_files(place)):
-            if picked is None or picked.name in row["present"] or picked.name == row["engram"]:
-                found.append((place, row))
-    if not found and picked is None:
-        try:
-            for place in _folders_with_models(path)[:8]:
-                for row in dsv41_sets.match(_dsv41_files(place)):
-                    found.append((place, row))
-        except OSError:
-            pass
-    if not found:
-        return None
-    complete = [(place, row) for place, row in found if row["complete"]]
-    issues: list[str] = []
-    messages: list[str] = []
-    folder_holds: list[dict] = []
-    missing_shards: list[str] = []
-    candidate = None
-    place, row = (complete[0] if complete else found[0])
-    if len(complete) > 1:
-        issues.append("multiple_model_groups")
-        folder_holds = [{"file": r["present"][0], "files": len(r["present"]), "folder": str(p), "family": dsv41_sets.FAMILY, "model": r["model"]}
-                        for p, r in complete]
-        names = [f"DeepSeek-V4.1-Flash {r['label']} ({r['present'][0]})" for _p, r in complete]
-        messages.append(f"The folder holds {len(complete)} DeepSeek sets: " + "; ".join(names) +
-                        ". Choose the .gguf file of the one you want.")
-    elif not complete:
-        issues.append("incomplete_or_invalid_shard_set")
-        missing_shards = list(row["missing"]) + list(row["wrong_size"])
-    else:
-        candidate = {"family": dsv41_sets.FAMILY, "model": row["model"], "basis": "known_names_and_sizes", "expected_expert_types": [],
-                     "expected_tensor_count": None,
-                     "setup_args_hint": ["--family", dsv41_sets.FAMILY, "--model", row["model"], "--gguf-dir", str(place)]}
-        line = _not_here(row["model"])
-        if line:       # recommend, never force: say what does work and stop before anything is copied or packed (Mac: no Metal IQ1_S kernel; DGX Spark: never run)
-            issues.append("not_on_this_mac" if sys.platform == "darwin" else "not_on_this_spark")
-            candidate = None
-            messages.append(line)
-        messages.append(f"This is DeepSeek-V4.1-Flash, {row['label']}: all {len(row['present'])} model files are here"
-                        + (", and the n-gram table." if row["engram"] else "."))
-        if not row["engram"]:
-            messages.append("The n-gram table (111 GB) is not in this folder: setup downloads it, or put engram-IQ4_NL.gguf beside the model files.")
-        if row["legacy"]:
-            messages.append("These are the file names of the first release; Strata uses them as they are.")
-        if row.get("layout") == "six":
-            messages.append("These are ISTA-DASLab's six-shard files of 27 October 2026 (the Engram is the sixth part); Strata uses them as they are.")
-        if row.get("newer_first"):
-            messages.append("The first part is the version ISTA-DASLab re-published on 26 October 2026 (a larger chat template); Strata uses it as it is.")
-        messages.append("Strata checks the files once when it sets them up (about 5 minutes on a fast drive); nothing is copied or downloaded for them.")
-    sizes = _dsv41_files(place)
-    wanted = list(row["present"]) + ([row["engram"]] if row["engram"] else [])
-    files = [{"name": n, "path": str(place / n), "bytes": sizes.get(n, 0), "gguf_version": None} for n in sorted(wanted)]
-    shards = [place / n for n in sorted(row["present"])]
-    already = None
-    if candidate is not None and shards:
-        try:
-            already = _already_set_up(shards, candidate)
-        except Exception:                               # noqa: BLE001 - only a convenience for the screen
-            already = None
-    return {"source": str(path), "model_dir": str(place), "scope": "local_gguf_candidate", "files": files, "file_count": len(files),
-            "total_bytes": sum(item["bytes"] for item in files), "metadata": None, "candidate_selection": candidate,
-            "plain_issues": list(dict.fromkeys((missing_words(missing_shards) if (i == "incomplete_or_invalid_shard_set" and missing_shards)
-                                                else plain_issue(i)) for i in issues)),
-            "observed_expert_types": [], "observed_tensor_count": 0, "ignored_auxiliary_files": [], "projectors": [], "messages": messages,
-            "already_set_up": already, "reads_pictures": False, "folder_holds": folder_holds, "missing_shards": missing_shards,
-            "file_set_status": "plausible" if not issues else "invalid_or_incomplete", "issues": issues,
-            "adoption_status": "requires_name_size_sha256_and_engine_checks", "execution_compatibility": "unverified", "would_write": False,
-            "notes": ["The names and sizes are the pinned ones of the official sets; setup checks every SHA-256 once before it adopts them",
-                      "No model is adopted or copied by this preview"]}
 
 
 def plan_import(raw_path: str) -> dict:
@@ -1116,9 +984,9 @@ def plan_import(raw_path: str) -> dict:
         details = path.stat()
     except OSError:
         raise ProfileError("model import path does not exist (or is a link to something that is gone)", 5) from None
-    official_deepseek = _dsv41_plan(path, details)         # ISTA-DAS sets under their official or first-release names
-    if official_deepseek is not None:
-        return official_deepseek
+    from strata_control import retired
+    if retired.folder_reason(path):                    # DeepSeek files: named, never set up (strata_control/retired.py)
+        raise ProfileError(retired.own_files(path), 5)
     notes: list[str] = []
     folder_holds: list[dict] = []
     issues: list[str] = []
@@ -1161,8 +1029,6 @@ def plan_import(raw_path: str) -> dict:
                                  if c.name.lower().startswith("mmproj") and c.name.lower().endswith(".gguf")][:8]
         except OSError:
             pass
-        if path.name.lower().startswith(("dspark", "imatrix")):
-            raise ProfileError("this is a model companion file; choose the primary model GGUF", 5)
         if path.name.lower().startswith("mmproj"):
             raise ProfileError("this is a picture reader (mmproj), not a model. Choose the model's own "
                                ".gguf file; Strata finds the reader next to it", 5)
@@ -1182,7 +1048,7 @@ def plan_import(raw_path: str) -> dict:
         else:
             shards = [path]
     else:
-        raise ProfileError("model import needs a .strata or .gguf file or directory", 5)
+        raise ProfileError("model import needs a GGUF or .strata file or directory", 5)
     if not shards:
         raise ProfileError("no GGUF files found at the model import path", 5)
     shards.sort(key=lambda item: item.name)
@@ -1232,11 +1098,19 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in SUPPORTED_ARCHITECTURES:
+            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
                 issues.append(f"{item.name}: unsupported_architecture")
+    q36_candidate = None
+    inkling_candidate = None
+    total_bytes = sum(item["bytes"] for item in files)
+    model_dir = shards[0].parent
     if metadata is not None:
         arch = metadata["architecture"]
-        if arch not in SUPPORTED_ARCHITECTURES:
+        if arch == "qwen35moe" and not issues:
+            q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
+        elif arch in INKLING_ARCHS and not issues:
+            inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
+        elif arch not in ("qwen4exp", "hy_v4_flash"):
             issues.append("unsupported_or_missing_architecture")
         if arch in INKLING_ARCHS:
             if metadata["tokenizer_model"] not in ("gpt2", "bpe", "tiktoken", None) or (
@@ -1244,10 +1118,7 @@ def plan_import(raw_path: str) -> dict:
                 issues.append("unsupported_or_incomplete_tokenizer_metadata")
         elif metadata["tokenizer_model"] != "gpt2" or not metadata["tokenizer_tokens_present"] or \
                 not metadata["tokenizer_merges_present"]:
-            if arch == "qwen4exp":
-                issues.append("unsupported_or_incomplete_tokenizer_metadata")
-    total_bytes = sum(item["bytes"] for item in files)
-    model_dir = shards[0].parent
+            issues.append("unsupported_or_incomplete_tokenizer_metadata")
     is_inkling = metadata is not None and metadata["architecture"] in INKLING_ARCHS
     if is_inkling:
         projectors = []
@@ -1272,33 +1143,7 @@ def plan_import(raw_path: str) -> dict:
         messages.append(UNSUPPORTED_MODEL_TYPE)
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
-    if is_inkling and not issues:
-        candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, messages)
-    elif metadata is not None and metadata["architecture"] == "qwen35moe":
-        candidate = _qwen36_candidate(shards, issues, messages) if not issues else None
-    else:
-        candidate = _candidate_selection(shards)
-    native_pq2 = False
-    if metadata and metadata["architecture"] in INKLING_ARCHS and observed_experts == {"PQ2_0"} and len(shards) == 1:
-        from strata_control.inkling_pq2 import inspect_model
-        try:
-            inspect_model(shards[0])
-        except (OSError, ValueError) as exc:
-            issues.append(str(exc))
-        else:
-            native_pq2 = True
-            candidate = dict(family="inkling-2-mini", model="PQ2_0", basis="inkling_pq2_hadamard",
-                             expected_expert_types=["PQ2_0"], expected_tensor_count=observed_tensor_count,
-                             setup_args_hint=["--family", "inkling-2-mini", "--model-path", str(shards[0])])
-    dense = metadata is not None and metadata.get("architecture") == "qwen35"
-    if dense:
-        from strata_control.qwen38_dense import preview
-        candidate, reason = preview(metadata, len(shards))
-        if reason:
-            issues.append(reason)
-        else:
-            label = "Qwen3.8-27B" if (candidate or {}).get("geometry") != "q38-9b" else "Qwen3.5/3.8 dense 9B"
-            messages.append(f"Plausible {label} native model. Native tensor admission and answer quality remain unverified. Original weights stay in place; MTP is off.")
+    candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
@@ -1325,95 +1170,18 @@ def plan_import(raw_path: str) -> dict:
             messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
-    if candidate is None and not dense:
-        candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
-        if candidate is not None:
-            messages.append(f"These files are not exactly a build Strata has tested; they have the layout of {candidate['family']} "
-                            f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
-    # A known layout is stronger evidence than a generic architecture descriptor.
-    if candidate is None and metadata is not None and not issues:
-        arch = metadata.get("architecture")
-        if arch in ("dsv41", "deepseek", "deepseek2", "deepseek41"):
-            candidate = {
-                "family": "deepseek41",
-                "model": "IST-DAS-2.00bpw",
-                "basis": "deepseek_v4_1_descriptor",
-                "expected_expert_types": list(observed_experts),
-                "expected_tensor_count": observed_tensor_count,
-                "setup_args_hint": ["--family", "deepseek41", "--model", "IST-DAS-2.00bpw", "--gguf-dir", str(shards[0].parent)],
-            }
-        elif arch == "qwen4exp":
-            dims = metadata.get("dense_dimensions") or {}
-            quant = next((q for q in ("Q4_K_M", "Q3_K_M", "IQ4_XS", "Q5_K_M", "Q6_K", "Q8_0", "BF16")
-                          if any(re.search(r"(?:^|[-_.])" + re.escape(q) + r"(?:[-_.]|$)", p.name, re.I)
-                                 for p in shards)), None)
-            if dims.get("block_count") in (40, 41) and dims.get("expert_count") == 256:
-                # A previously split file can still carry the original 41-layer metadata.
-                # Setup writes only to the managed data root and checks its source stamp.
-                from strata_control.qwen4_family import needs_trunk_view
-                needs_split = needs_trunk_view(gguf_preflight.tensor_types(shards[0]))
-                candidate = {
-                    "family": "qwen4exp_q4_lite",
-                    "model": quant or "Q4_K_M",
-                    "basis": "qwen4exp_q4_lite_dense_descriptor" if needs_split else "qwen4exp_q4_lite_trunk40_descriptor",
-                    "expected_expert_types": list(observed_experts),
-                    "expected_tensor_count": observed_tensor_count,
-                    "needs_split": needs_split,
-                    "split_source": str(shards[0]) if needs_split else None,
-                    "native_path": None if needs_split else str(shards[0]),
-                    "setup_args_hint": ["--family", "qwen4exp_q4_lite", "--model", quant or "Q4_K_M",
-                                        "--gguf-dir", str(shards[0])],
-                }
-            elif (quant := _swift_quant_hint(shards)) is not None:
-                # A name supplies a preview hint, never a compatibility verdict.
-                candidate = {
-                    "family": "swift", "model": quant, "basis": "qwen4exp_descriptor",
-                    "expected_expert_types": list(observed_experts),
-                    "expected_tensor_count": observed_tensor_count,
-                    "setup_args_hint": ["--family", "swift", "--model", quant, "--gguf-dir", str(shards[0].parent)],
-                }
-        elif arch in ("qwen35moe",):
-            candidate = {
-                "family": "qwen36",
-                "model": "UD-Q4_K_XL",
-                "basis": "qwen35moe_descriptor",
-                "expected_expert_types": list(observed_experts),
-                "expected_tensor_count": observed_tensor_count,
-                "setup_args_hint": ["--family", "qwen36", "--model", "UD-Q4_K_XL", "--gguf-dir", str(shards[0].parent)],
-            }
-        elif arch in ("qwen2", "qwen") and any("flash" in p.name.lower() or "swift" in p.name.lower() for p in shards):
-            is_swift = any("swift" in p.name.lower() for p in shards)
-            fam = "swift" if is_swift else "qwen"
-            mod = "IQ2_XS"
-            for q_name in ("IQ2_XS", "IQ3_XXS", "IQ3_S", "Q2_0", "Q2_K", "Q4_K", "Q8_0"):
-                if any(q_name.lower() in p.name.lower() for p in shards):
-                    mod = q_name
-                    break
-            candidate = {
-                "family": fam,
-                "model": mod,
-                "basis": "qwen4exp_descriptor",
-                "expected_expert_types": list(observed_experts),
-                "expected_tensor_count": observed_tensor_count,
-                "setup_args_hint": ["--family", fam, "--model", mod, "--gguf-dir", str(shards[0].parent)],
-            }
-    # Prism tensor encodings are not native Q2_0, even under a known shard name.
-    # Leave them to the app's local llama-server path instead of preparing an
-    # unrelated Flash-Next pack (which also reports the wrong disk requirement).
-    local_runtime = "PrismML" if not native_pq2 and metadata is not None and {"PQ2_0", "PTQ1_0"} & metadata.get("tensor_types", {}).keys() else None
-    if local_runtime and not (candidate and candidate.get("family") == "qwen38_dense"):
-        candidate = None
-        messages.append(
-            "These model files run on Strata’s PrismML engine (bundled with the app). "
-            "Use Load with Strata — no native Qwen Q2_0 pack preparation is needed."
-        )
+        if candidate is None:
+            candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
+            if candidate is not None:
+                messages.append(f"These files are not exactly a build Strata has tested; they have the layout of {candidate['family']} "
+                                f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
-    elif candidate is not None and metadata is not None:
+    elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
         expected = set(candidate["expected_expert_types"])
-        if expected and (not observed_experts or observed_experts - expected):
+        if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
     if candidate is not None:
         basis = candidate.get("basis")
@@ -1425,7 +1193,7 @@ def plan_import(raw_path: str) -> dict:
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "gguf",
             "custom": bool(candidate and candidate.get("custom")),
-            "metadata": metadata, "candidate_selection": candidate, "local_runtime": local_runtime,
+            "metadata": metadata, "candidate_selection": candidate,
             "plain_issues": list(dict.fromkeys((missing_words(missing_shards) if (i == "incomplete_or_invalid_shard_set" and missing_shards) else plain_issue(i)) for i in issues)),
             "observed_expert_types": sorted(observed_experts),
             "observed_tensor_count": observed_tensor_count,

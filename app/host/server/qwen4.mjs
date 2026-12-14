@@ -19,9 +19,9 @@ export const QWEN4_MODELS = ['Compact', 'Balanced', 'Ultra'];
 /** Unsloth's GGUF builds (owner, 2026-12-04: "all quants able to be picked"; qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD), run by the same engine with the same flow for every quant. Never the recommended
  *  build, no PLE file of their own (shard 2 holds the table), the picture reader is mmproj-BF16.gguf; the host reads `--vision` and `--loop` from the args exactly as for the other builds. The model's name in a run config is
  *  qwen4-35b-a3b-ud-q4_k_xl / -ud-iq4_xs / -ud-iq3_xxs. */
-export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']);
+export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S']);
 export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
-export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)' });
+export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'UD-Q5_K_XL': 'UD-Q5_K_XL (Unsloth GGUF)', 'UD-Q6_K_XL': 'UD-Q6_K_XL (Unsloth GGUF)', 'UD-Q8_K_XL': 'UD-Q8_K_XL (Unsloth GGUF)', 'UD-Q4_K_M': 'UD-Q4_K_M (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS-abliterated': 'GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)', 'GSQ-RCO-IQ2_S-abliterated': 'GSQ-RCO-IQ2_S uncensored (SC117 GGUF)', 'UkisAI-GSQ-RCO-IQ2_S': 'UkisAI-GSQ-RCO-IQ2_S (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-Q2_K_XL': 'UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_XXS': 'UkisAI-GSQ-RCO-IQ3_XXS (Swift, UkisAI GGUF)', 'UkisAI-GSQ-RCO-IQ3_S': 'UkisAI-GSQ-RCO-IQ3_S (Swift, UkisAI GGUF)' });
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 export const QWEN4_ALL_BUILDS = [...QWEN4_MODELS, ...QWEN4_GGUF_BUILDS];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
@@ -97,11 +97,11 @@ export const qwen4LoopReady = (build, backend, table = QWEN4_LOOP_READY) => {
 };
 /** The build name of a saved run config: from its model name (qwen4-35b-a3b-<build>), else from the model file it names (Qwen4-35B-A3B-<Build>.strata, or a .gguf trunk = UD-Q4_K_XL), else null. */
 export function qwen4BuildOfConfig(config) {
-  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|gsq-rco-iq2_s|gsq-rco-q2_k_xl|gsq-rco-iq3_xxs|gsq-rco-iq3_s)$/i.exec(String(config?.model_name ?? ''));
+  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|ud-q4_k_m|gsq-rco-iq2_s|gsq-rco-q2_k_xl|gsq-rco-iq3_xxs|gsq-rco-iq3_s|gsq-rco-iq3_xxs-abliterated|gsq-rco-iq2_s-abliterated|ukisai-gsq-rco-iq2_s|ukisai-gsq-rco-q2_k_xl|ukisai-gsq-rco-iq3_xxs|ukisai-gsq-rco-iq3_s)$/i.exec(String(config?.model_name ?? ''));
   if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[named[1].toLowerCase()] ?? qwen4GgufBuildOf(named[1]);
   const file = String(qwen4ModelArg(config) ?? ''), strata = /Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata$/i.exec(file);
   if (strata) return strata[1][0].toUpperCase() + strata[1].slice(1).toLowerCase();
-  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL|GSQ-RCO-IQ2_S|GSQ-RCO-Q2_K_XL|GSQ-RCO-IQ3_XXS|GSQ-RCO-IQ3_S)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
+  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL|UD-Q4_K_M|GSQ-RCO-IQ2_S|GSQ-RCO-Q2_K_XL|GSQ-RCO-IQ3_XXS|GSQ-RCO-IQ3_S|GSQ-RCO-IQ3_XXS-abliterated|GSQ-RCO-IQ2_S-abliterated|UkisAI-GSQ-RCO-IQ2_S|UkisAI-GSQ-RCO-Q2_K_XL|UkisAI-GSQ-RCO-IQ3_XXS|UkisAI-GSQ-RCO-IQ3_S)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
   return /\.gguf$/i.test(file) ? (trunk ? qwen4GgufBuildOf(trunk[1]) : QWEN4_GGUF_BUILD) : null;
 }
 /** Loop is supported for the build and backend this run config names. */
@@ -202,11 +202,8 @@ export const qwen4ModelArg = config => {
 export const QWEN4_READY_S = 900;
 /** How long the engine may take to end when it is stopped (seconds, the run's --shutdown-timeout): the PLE table is released with it. */
 export const QWEN4_DRAIN_S = 45;
-/* A GSQ-shaped engine binary is Qwen4-family too: without this, a custom config that carries no arch key slipped past the buildConfig exclusion, the load grew a --batch 2 and the prompt-cache spread it cannot afford, and the engine died on Windows commit exhaustion (the RAM-arena path no --mmap-experts config takes). */
-export const isQwen4 = config => config?.arch === QWEN4_ARCH || String(config?.exe ?? '').split('/')[0] === `component:${QWEN4_COMPONENT}` || /(^|[\\/:])strata-q4-lite(\.exe)?$/i.test(String(config?.exe ?? '')) || /(^|[\\/:])strata-gsq-[a-z0-9_-]+(\.exe)?$/i.test(String(config?.exe ?? ''));
-/* This fork's catalog ids the family by its engine arch (qwen4exp_q4_lite), and the app sends that id to /api/native/plan
-   and /api/native/operations; upstream's display id stays accepted so an upstream-shaped caller keeps working. */
-export const isQwen4Family = family => family === QWEN4_FAMILY || family === QWEN4_ARCH;
+export const isQwen4 = config => config?.arch === QWEN4_ARCH || String(config?.exe ?? '').split('/')[0] === `component:${QWEN4_COMPONENT}` || /(^|[\\/:])strata-q4-lite(\.exe)?$/i.test(String(config?.exe ?? ''));
+export const isQwen4Family = family => family === QWEN4_FAMILY;
 /** A loaded instance (or a model id / API model id): Qwen4-35B-A3B. */
 export const isQwen4Instance = instance => instance?.arch === QWEN4_ARCH || /^qwen4-35b-a3b/i.test(String(instance?.model ?? instance?.apiModelId ?? ''));
 /** Return the `--vision <shard.strata>` path from a Qwen4 run config's args, or null if absent. */

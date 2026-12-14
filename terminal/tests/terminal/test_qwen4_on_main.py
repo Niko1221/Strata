@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sys
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -261,6 +262,73 @@ class TestSetupMainPrepare(unittest.TestCase):
             self.assertTrue(F.is_main_converted_config(converted))
             self.assertEqual(converted["vision"]["mmproj"], str(F.main_paths(root, "Compact")["mmproj"]))
             self.assertEqual(converted[F.MTP_CONFIG_KEY], str(F.main_paths(root, "Compact")["mtp_rt"]))
+
+
+class TestPictureBudgetIsKept(unittest.TestCase):
+    """W1-15: a `.strata` tier's picture budget (vision.max_tokens) survives a setup run again and the v3 conversion; it became the 1024 default because only the GGUF builds (#9362) read the earlier config."""
+
+    def convert(self, old_vision):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            strata, ple, mtp, vis, reader = (root / n for n in ("Qwen4-35B-A3B-Compact.strata", "Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-MTP.strata", "Qwen4-35B-A3B-Vision.strata", "strata-vision.exe"))
+            for p in (strata, ple, mtp, vis, reader):
+                p.write_bytes(b"x")
+            tok = TestSetupMainPrepare._tok_files(None, root)
+
+            def fake_run(cmd, cwd=None, env=None, check=True, quiet=False):
+                tool = Path(cmd[1]).name
+                out = Path(cmd[cmd.index("--out") + 1]) if "--out" in cmd else None
+                if tool == "qwen4_strata_to_gguf.py":
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"GGUF")
+                elif tool == "iq_pack.py":
+                    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+                    (out / "native_experts.txt").write_text("# v4\n", encoding="utf-8")
+                elif tool == "qwen4_strata_pack_fix.py":
+                    (Path(cmd[2]) / "native_experts.txt").write_text("# strata native experts v6 (n_expert 256)\n", encoding="utf-8")
+                elif tool == "qwen4_mtp_strata_rt.py":
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "dense.bin").write_bytes(b"d")
+                    (out / "dense.txt").write_text("t f32 1 1 0 4\n", encoding="utf-8")
+                    (out / "experts.txt").write_text(f"format q4s\nstrata_file {mtp}\n", encoding="utf-8")
+                elif tool == "qwen4_vision_strata_to_gguf.py":
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_bytes(b"MMPROJ")
+            old = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", "backend": "cuda",
+                   "args": ["--model", str(strata), "--ple-gguf", str(ple), "--max-ctx", "131072", "--kv", "int8", "--vision", str(vis)], F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"}
+            if old_vision is not None:
+                old["vision"] = old_vision
+            with mock.patch.object(setup, "run", side_effect=fake_run), mock.patch.object(setup, "qwen4_ensure_zstd"):
+                return setup.qwen4_main_prepare_if_needed(old, tok=tok, reader=reader, free_bytes=50_000_000_000, env={F.QWEN4_ON_MAIN_ENV: "1"})
+
+    def test_a_saved_budget_stays_through_the_conversion_again(self):
+        got = self.convert({"gpu": True, "max_tokens": 700, "exe": "x", "mmproj": "y", "model": "z"})
+        self.assertEqual(got["vision"]["max_tokens"], 700)
+        self.assertIs(got["vision"]["gpu"], True)
+
+    def test_no_saved_budget_is_the_default_as_before(self):
+        self.assertEqual(self.convert(None)["vision"]["max_tokens"], setup.VISION["gpu"]["max_tokens"])
+        self.assertEqual(self.convert({"gpu": True, "max_tokens": 1024})["vision"]["max_tokens"], 1024)
+
+    def test_the_install_reads_the_earlier_config_of_the_model_or_the_adopted_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "install"
+            adopted_dir = Path(td) / "adopted"
+            home.mkdir()
+            adopted_dir.mkdir()
+            tag = "qwen4-35b-a3b-compact"
+            with mock.patch.object(setup, "home", return_value=home):
+                self.assertIsNone(setup.qwen4_saved_vision(tag, None))
+                adopted = adopted_dir / f"strata-{tag}.json"
+                adopted.write_text(json.dumps({"vision": {"gpu": True, "max_tokens": 700}}), encoding="utf-8")
+                self.assertEqual(setup.qwen4_saved_vision(tag, adopted)["max_tokens"], 700)
+                self.assertIsNone(setup.qwen4_saved_vision(tag, adopted_dir / "strata-another-model.json"), "an adopted config of another model is not this one's")
+                (home / f"strata-{tag}.json").write_text(json.dumps({"vision": {"gpu": True, "max_tokens": 512}}), encoding="utf-8")
+                self.assertEqual(setup.qwen4_saved_vision(tag, adopted)["max_tokens"], 512, "the model's own config comes first")
+                self.assertEqual(setup.vision_tokens(None, "gpu", setup.qwen4_saved_vision(tag, adopted)), 512)
+                self.assertEqual(setup.vision_tokens(2048, "gpu", setup.qwen4_saved_vision(tag, adopted)), 2048, "an explicit --vision-tokens wins")
+                self.assertEqual(setup.vision_tokens(None, "cpu", setup.qwen4_saved_vision(tag, adopted)), 300, "another reader device does not take a GPU budget")
 
 
 class TestServeMainDialectAndHealth(unittest.TestCase):

@@ -38,8 +38,6 @@ export function SettingsUpdates() {
     useEffect(() => () => request.current?.abort(), []);
     const active = native?.jobs.find(j => j.state === 'running');
     const result = checking || error ? null : (fresh ?? last);
-    // The available/non-native row already renders its release link. Keep failures actionable too.
-    const manualReleaseUrl = result?.strata.releaseUrl && (result.strata.status !== 'available' || native?.available) ? result.strata.releaseUrl : null;
     // An update that finished after the check shown makes it out of date: check again, once per update (lane 3 finding 6, 11-09).
     const finished = updateFinishedAfter(native?.jobs ?? [], result?.checkedAt), rechecked = useRef('');
     useEffect(() => { if (finished && !checking && rechecked.current !== finished) { rechecked.current = finished; void check(); } }, [finished, checking]);
@@ -94,6 +92,7 @@ export function SettingsUpdates() {
       {tr(!checking && update?.status === 'available' ? (native?.available ? <Btn size="sm" variant="primary" disabled={!!active || (name === 'Engine' && !native.installed?.models.length && !native.capabilities.componentUpdates)} onClick={() => { setConfirmError(''); setConfirm(name === 'Strata' ? 'update-strata' : 'update-engine'); }}>{tr("Update available")}</Btn> : update.releaseUrl ? <a className="st-btn st-btn--secondary st-btn--sm" href={update.releaseUrl} target="_blank" rel="noreferrer" title={tr("Open the release page to update this installation")}>{tr("Update available")}<Icon name="download" size={15}/></a> : <span className="settings-version__label">{tr(labels[update.status])}</span>) : <span className="settings-version__label">{tr(checking ? 'Checking…' : update ? labels[update.status] : version === 'Not installed' ? 'Not installed' : 'Installed')}</span>)}
     </div>;
     }
+    const modelEngines = native?.engine?.shapes?.map(s => s.version ? `${s.shape} ${s.version}` : s.shape).join(' · ');
     const failure = currentUpdateFailure(native?.jobs ?? []);
     const rawFailureText = failure ? jobErrorText(failure, native?.jobs ?? []) : '';
     const failureText = /^A model is running, so nothing was changed\. Unload the model in Models, then press Update (?:Strata|engine) in Settings\.$/.test(rawFailureText)
@@ -102,8 +101,8 @@ export function SettingsUpdates() {
     return <>
     <div className="settings-versions" aria-busy={checking}>
       {tr(versionRow('Strata', appVersion, result?.strata))}
-      {tr(versionRow('Engine', native?.available ? (native.installed?.engine?.version ?? 'Not installed') : shownEngineVersion(native, engineVersion), result?.engine))}
-      <div className="settings-update-actions"><Btn size="sm" icon="refresh" disabled={checking} className={checking ? 'settings-update-checking' : undefined} onClick={() => void check()}>{tr(checking ? 'Checking…' : error || result?.strata.status === 'error' ? 'Try again' : result ? 'Check again' : 'Check for updates')}</Btn>{tr(manualReleaseUrl ? <a className="st-btn st-btn--secondary st-btn--sm" href={manualReleaseUrl} target="_blank" rel="noopener noreferrer"><Icon name="download" size={15}/>{tr("Open the release page to update this installation")}</a> : null)}</div>
+      {tr(versionRow('Engine', native?.available ? (native.installed?.engine?.version ?? (modelEngines || 'Not installed')) : shownEngineVersion(native, engineVersion), result?.engine))}
+      <div className="settings-update-actions"><Btn size="sm" icon="refresh" disabled={checking} className={checking ? 'settings-update-checking' : undefined} onClick={() => void check()}>{tr(checking ? 'Checking…' : error || result?.strata.status === 'error' ? 'Try again' : result ? 'Check again' : 'Check for updates')}</Btn></div>
       <div className="settings-update-inline" role="status" aria-live="polite">{tr(checking ? 'Checking for new versions…' : error ? <span className="inline-error">{tr(error)}</span> : result ? <><span className="sr-only">{tr(result.strata.message)} {tr(result.engine.message)} </span>{tr("Checked at ")}{tr(checkedLabel(result.checkedAt))}</> : null)}</div>
       {tr(failure ? <div role="alert" key={failure.id} className="settings-update-notice"><Icon name="info" size={14}/><span>{tr(failureText)}</span></div> : null)}
     </div>
@@ -113,7 +112,7 @@ export function SettingsUpdates() {
   </>;
 }
 
-/** "Strata 0.2.30 · Engine 0.1.74 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
+/** "Strata 0.2.31 · Engine 0.1.74 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
 export function AboutVersions() {
     const native = useNative();
     const app = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));

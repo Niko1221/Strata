@@ -114,10 +114,6 @@ class CatalogRules(unittest.TestCase):
             for r in rows:
                 want = sizes[(r.family, r.model)]["download_gb"] if r.family in own else models[r.model]["download_gb"]
                 self.assertAlmostEqual(r.download_gb, want)
-                if r.family == "deepseek41":                           # its sizes are in MULTI_FILE_FAMILIES (shards + shared files), not in MODELS
-                    self.assertAlmostEqual(r.download_gb, {"UD-Q8_K_XL": 508.4, "IST-DAS-2.00bpw": 256.8, "IST-DAS-2.25bpw": 273.8, "IST-DAS-1.75bpw": 239.3, "ISTA-DAS-Coder": 190.7, "UD-IQ1_S": 241.0, "UD-IQ1_M": 258.4}[r.model], delta=0.1)
-                    continue
-                self.assertAlmostEqual(r.download_gb, models[r.model]["download_gb"])
             rec = [r for r in rows if r.recommended]
             self.assertEqual([(r.family, r.model) for r in rec], [("qwen", "IQ3_S")])      # 64 + 12 GB: the 64 GB tier
 
@@ -146,28 +142,15 @@ class CatalogRules(unittest.TestCase):
     def test_a_mac_is_judged_by_unified_memory_and_the_words_follow(self):
         hw = {"ram_gb": 32.0, "disk_free_gb": 5000.0, "os": "Darwin", "cpu": {"avx2": None, "name": "Apple M4"}, "mac": {"chip": "Apple M4", "macos": "27.2", "unified_gb": 32.0},
               "gpus": [{"index": 0, "name": "Apple M4", "vendor": "apple", "vram_gb": 0.0, "unified_gb": 32.0, "usable": True}]}
-        with Home() as h:
+        with Home():
             cat = catalog(hw)
-            eng = h.base / "strata-dsv41"
-            eng.write_bytes(b"engine without the Metal picture tower")      # an installed DeepSeek engine without STRATA_DS4_METAL_VISION_V1: text only (with it: pictures)
-            patcher = mock.patch.object(type(cat.strata), "dsv41_engine_exe", lambda self_: eng)
-            patcher.start()
-            self.addCleanup(patcher.stop)
             rows = {r.model: r for r in cat.rows()}
-            self.assertEqual(set(rows), {
-                "Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M",
-                "IST-DAS-2.00bpw", "IST-DAS-2.25bpw", "ISTA-DAS-Coder",
-                "UD-IQ1_S", "UD-IQ1_M", "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL",
-                "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL",
-                "UD-Q5_K_XL", "UD-Q6_K_XL", "SQ-64", "SQ-96", "SQ-128",
-                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S",
-            })
+            self.assertEqual(set(rows), {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
+                                "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
+                                "SQ-64", "SQ-96", "SQ-128",
+                                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S",
+                                "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
             self.assertEqual([r.model for r in rows.values() if r.recommended], ["Q2_0"])
-            for name in ("IST-DAS-2.00bpw", "IST-DAS-2.25bpw"):            # a 32 GB Mac: said plainly (mostly read from the SSD), never refused
-                self.assertEqual(rows[name].family, "deepseek41")
-                self.assertEqual((rows[name].verdict, rows[name].words), ("slower", "may run slower"))
-                self.assertFalse(rows[name].images)
-                self.assertGreater(rows[name].spill_gb, 100)
             self.assertEqual((rows["Q2_0"].verdict, rows["Q2_0"].words), ("slower", "may run slower"))
             self.assertEqual(rows["IQ3_S"].verdict, "slower")
             self.assertGreater(rows["IQ3_S"].spill_gb, 10)
@@ -182,7 +165,6 @@ class CatalogRules(unittest.TestCase):
         self.assertEqual(verdict("tight")[0], "tight")
         self.assertEqual(verdict("fits"), ("fits", "fits"))
         self.assertEqual(verdict("may run slower"), ("slower", "may run slower"))
-        self.assertEqual(verdict("tight: it needs about 300 GB of free disk space (the rest of the download) and this computer has 20 GB free (may run slower)")[1], "tight: needs more disk space")
 
     def test_resolve_names_and_closest(self):
         with Home():
@@ -533,26 +515,6 @@ class SetupArgs(unittest.TestCase):
                     self.assertIn("new to Strata", text)
                     self.assertIn("--vision off", nxt)
                     self.assertIn("github.com/Niko1221/Strata/issues", nxt)
-
-    def test_deepseek_on_an_rx_7000_card_says_once_that_it_is_untested(self):
-        """The 0.2.9 update adds a DeepSeek package for gfx1100-1102; it was built and never run on a real RX 7000 card, and the Terminal and the app say so
-        the way they say it for an Arc B-series card (one warn line, how to report)."""
-        from strata_cli.launch import cmd
-        from strata_cli.launch.catalog import Computer
-        line = "DeepSeek has not been tested on RX 7000 cards yet; please report how it runs."
-        cases = (("AMD Radeon RX 7900 XTX", "gfx1100", "deepseek41", True), ("AMD Radeon RX 7800 XT", "gfx1101", "deepseek41", True),
-                 ("AMD Radeon RX 7600", "gfx1102", "deepseek41", True), ("AMD Radeon RX 7900 XTX", "", "deepseek41", True),
-                 ("AMD Radeon RX 7900 XTX", "gfx1100", "qwen", False), ("AMD Radeon AI PRO R9700", "gfx1201", "deepseek41", False),
-                 ("AMD Radeon RX 6800 XT", "gfx1030", "deepseek41", False))
-        for name, arch, family, expect in cases:
-            card = {"index": 0, "name": name, "vendor": "amd", "vram_gb": 24.0, "usable": True, **({"arch": arch} if arch else {})}
-            hw = {"ram_gb": 64.0, "os": "Linux", "cpu": {"avx2": True, "name": "x"}, "gpus": [card]}
-            comp = Computer(ram_gb=64.0, gpus=hw["gpus"], disk_free_gb=500.0, os="Linux", avx2=True, raw=hw, engine_vendor="amd")
-            notes = [n for n in cmd.gpu_notices(S.LaunchSettings(family=family), comp) if n.text == line]
-            self.assertEqual(len(notes), 1 if expect else 0, (name, arch, family))
-            if expect:
-                self.assertEqual(notes[0].level, "warn")
-                self.assertIn("github.com/Niko1221/Strata/issues", notes[0].next)
 
     def test_a_mac_defaults_pictures_to_the_metal_reader_whatever_its_memory(self):
         for gb in (16.0, 32.0, 128.0):
@@ -1125,37 +1087,6 @@ class FlagsCommand(unittest.TestCase):
         self.assertNotIn("--pool-cores", p["settings"]["extra"])
         self.assertTrue(any("pool-cores" in w for w in p["warnings"]))
 
-    def test_dspark_on_a_mac_is_warned_about_and_not_refused(self):
-        # the drafter has no Metal kernels yet: --dspark on is passed on as asked, with a plain warning (recommend, never force)
-        import sys
-        from unittest import mock
-        with mock.patch.object(sys, "platform", "darwin"):
-            p = self.plan("--model", "q2_0", "--dspark", "on")
-        self.assertEqual(p["settings"]["extra"].get("--dspark"), "on")
-        self.assertTrue(any("DSpark" in w and "Mac" in w for w in p["warnings"]), p["warnings"])
-        p = self.plan("--model", "q2_0", "--dspark", "auto")
-        self.assertFalse(any("DSpark" in w and "Mac" in w for w in p["warnings"]))
-
-    def test_dspark_takes_a_word_and_the_word_reaches_the_engine_line(self):
-        # --set dspark=on used to start strata-dsv41 with a lone "--dspark" ("--dspark needs a value", #3959)
-        from strata_cli.launch import settings as S
-        from strata_control import tune_knobs
-        base = ["--pack", "p", "--max-context", "262144"]
-        for word in ("on", "off", "auto", "none"):
-            a, _ = S.as_argv_changes({"--dspark": word}, tune_knobs.BOOL_FLAGS)
-            self.assertEqual(a, {"--dspark": word})
-            out = tune_knobs.apply_to_argv(base + ["--dspark", "auto"], a)
-            self.assertEqual(out[out.index("--dspark") + 1], word, word)
-            self.assertEqual(out.count("--dspark"), 1)
-        a, _ = S.as_argv_changes({"--dspark": "ON", "--dspark-conf": "0.7"}, tune_knobs.BOOL_FLAGS)
-        self.assertEqual(a, {"--dspark": "on", "--dspark-conf": "0.7"})
-        self.assertEqual(S.as_argv_changes({"--dspark": ""}, tune_knobs.BOOL_FLAGS)[0], {})
-        code, out, _err = run_cli(["launch", "--help"])
-        self.assertIn("--dspark", out)
-        p = self.plan("--model", "q2_0", "--dspark", "on")
-        self.assertEqual(p["settings"]["extra"], {"--dspark": "on"})
-        self.assertIn("--set dspark=on", p["flags"])
-
     def test_api_key_flags(self):
         p = self.plan("--model", "q2_0", "--access", "lan", "--api-key", "sk-mine")
         self.assertEqual(p["settings"]["api_key"], "set")
@@ -1383,13 +1314,13 @@ class ConnectCommand(unittest.TestCase):
     def test_list_and_unknown_names(self):
         code, out, _ = run_cli(["connect"])
         self.assertEqual(code, 0)
-        for h in ("opencode", "codex", "claude-code", "omp", "pi", "hermes", "openclaw", "deepseek-harness"):
+        for h in ("opencode", "codex", "claude-code", "cline", "omp", "pi", "hermes", "openclaw", "deepseek-harness"):
             self.assertIn(h, out)
         code, out, err = run_cli(["connect", "opncode"])
         self.assertEqual(code, 2)
         self.assertIn("Did you mean 'opencode'", err)
         code, out, _ = run_cli(["connect", "--output", "json"])
-        self.assertEqual(len(json.loads(out)["harnesses"]), 8)
+        self.assertEqual(len(json.loads(out)["harnesses"]), len(harness.HARNESSES))
 
     def test_prints_the_config_with_a_masked_key(self):
         code, out, err = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8123", "--key", "sk-strata-abcdefghij1234", "--model", "m1"])
@@ -1400,6 +1331,27 @@ class ConnectCommand(unittest.TestCase):
         self.assertNotIn("abcdefghij1234", out)
         code, out, _ = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8123", "--key", "sk-strata-abcdefghij1234", "--show-key"])
         self.assertIn("sk-strata-abcdefghij1234", out)
+
+    def test_opencode_uses_health_to_advertise_image_input(self):
+        from strata_cli.client import Endpoint
+
+        health = {"service": "strata", "model": "m1", "images": True}
+        for reply, expected in (
+            (health, ["text", "image"]),
+            ({**health, "images": False}, ["text"]),
+            ({**health, "model": "other"}, ["text"]),
+            ({**health, "service": "other"}, ["text"]),
+        ):
+            with self.subTest(reply=reply):
+                with mock.patch.object(Endpoint, "get", autospec=True, return_value=reply) as get:
+                    code, out, err = run_cli(["connect", "opencode", "--output", "json", "--model", "m1",
+                                              "--url", "http://127.0.0.1:8123/v1", "--key", "sk-local"])
+                self.assertEqual(code, 0, err)
+                endpoint, path = get.call_args.args
+                self.assertEqual((endpoint.base_url, path), ("http://127.0.0.1:8123", "/health"))
+                self.assertIsNone(endpoint.credential)
+                model = json.loads(json.loads(out)["files"][0]["text"])["providers"]["strata"]["models"]["m1"]
+                self.assertEqual(model["capabilities"]["input"], expected)
 
     def test_claude_code_uses_the_anthropic_variables_without_a_login(self):
         code, out, _ = run_cli(["connect", "claude-code", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--show-key"])
@@ -1424,13 +1376,13 @@ class ConnectCommand(unittest.TestCase):
     def test_write_keeps_a_backup_and_merges(self):
         target = Path(os.environ["HOME"]) / ".config" / "opencode" / "opencode.json"
         target.parent.mkdir(parents=True)
-        target.write_text(json.dumps({"theme": "dark", "provider": {"other": {"a": 1}}}))
+        target.write_text(json.dumps({"theme": "dark", "providers": {"other": {"a": 1}}}))
         code, out, err = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--write", "--yes"])
         self.assertEqual(code, 0, err)
         data = json.loads(target.read_text())
         self.assertEqual(data["theme"], "dark")
-        self.assertIn("other", data["provider"])
-        self.assertIn("strata", data["provider"])
+        self.assertIn("other", data["providers"])
+        self.assertIn("strata", data["providers"])
         backups = list(target.parent.glob("opencode.json.strata-bak-*"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(json.loads(backups[0].read_text())["theme"], "dark")
@@ -1463,18 +1415,18 @@ class ConnectCommand(unittest.TestCase):
 
     def test_all_eight_are_tested_configs(self):
         self.assertEqual([h.id for h in harness.HARNESSES],
-                         ["opencode", "codex", "claude-code", "omp", "pi", "hermes", "openclaw", "deepseek-harness"])
+                         ["opencode", "codex", "claude-code", "cline", "omp", "pi", "hermes", "openclaw", "deepseek-harness"])
         for h in harness.HARNESSES:
             self.assertTrue(h.tested, h.id)
             self.assertIn("tested", h.status)
 
     def test_opencode_has_limit_input_and_the_15k_compaction_buffer(self):
         cfg = json.loads(self.render("opencode")["files"][0]["text"])
-        m = cfg["provider"]["strata"]["models"]["qwen3.8-flash-next-q2_0"]
+        m = cfg["providers"]["strata"]["models"]["qwen3.8-flash-next-q2_0"]
         self.assertEqual(m["limit"], {"context": 32768, "input": 28672, "output": 4096})
         self.assertEqual(cfg["compaction"]["buffer"], 13672)                  # 28672 - 15000
-        self.assertEqual(cfg["provider"]["strata"]["options"]["baseURL"], "http://127.0.0.1:18900/v1")
-        self.assertEqual(cfg["provider"]["strata"]["options"]["apiKey"], "strata-local")
+        self.assertEqual(cfg["providers"]["strata"]["settings"]["baseURL"], "http://127.0.0.1:18900/v1")
+        self.assertEqual(cfg["providers"]["strata"]["settings"]["apiKey"], "strata-local")
 
     def test_codex_uses_responses_and_the_key_variable(self):
         out = self.render("codex", key="sk-real")

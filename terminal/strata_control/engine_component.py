@@ -211,29 +211,16 @@ def cached_notice(root: Path | None = None) -> str | None:
     offers = cached_offers(root)
     parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + \
             [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in (offers.get("shapes") or {}).items()] + \
-            ([f"DeepSeek engine {offers['dsv41']}"] if offers.get("dsv41") else []) + \
             ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
 
-def _installed_dsv41_version(profile_configs=None) -> str | None:
-    """The newest DeepSeek engine package the saved profiles name (a local read), or None."""
-    from strata_control import dsv41_paths
-    newest = None
-    for r in dsv41_paths.roots_of(profile_configs if profile_configs is not None else dsv41_paths.saved_configs()):
-        for exe in dsv41_paths.installed(r):
-            v = exe.parent.name.split("-")[0]
-            if newest is None or _version_key(v) > _version_key(newest):
-                newest = v
-    return newest
-
-
 def cached_offers(root: Path | None = None) -> dict:
-    """What the last explicit check found newer, as {"engine": version|None, "dsv41": version|None, "app": version|None}; local reads only (the cached
+    """What the last explicit check found newer, as {"engine": version|None, "app": version|None}; local reads only (the cached
     check, the installed packages), never the network.  The same rules as `cached_notice`: it belongs to the Control and the packages it was made for,
     and a package that is not newer than the installed one is never offered."""
     base = root or components_dir()
-    none = {"engine": None, "dsv41": None, "app": None, "shapes": {}}
+    none = {"engine": None, "app": None, "shapes": {}}
     try:
         last = (json.loads((base / UPDATE_STATE).read_text(encoding="utf-8-sig")).get("last_check") or {})
     except (OSError, ValueError, AttributeError):
@@ -243,17 +230,13 @@ def cached_offers(root: Path | None = None) -> dict:
     control = runtime_version()
     if "control" in last and last["control"] != control:
         return none
-    engine, app, dsv41 = last.get("engine"), last.get("app"), last.get("dsv41")
+    engine, app = last.get("engine"), last.get("app")
     installed = newest_installed_version(base)
     if "engine_installed" in last and last["engine_installed"] != installed:
         engine = None
     if engine and installed and _version_key(str(engine)) <= _version_key(installed):
         engine = None
-    if dsv41:
-        have = _installed_dsv41_version()
-        if have is None or "dsv41_installed" in last and last["dsv41_installed"] != have or _version_key(str(dsv41)) <= _version_key(have):
-            dsv41 = None
-    return {"engine": engine or None, "dsv41": dsv41 or None, "app": app or None, "shapes": _cached_shape_offers(last, base)}
+    return {"engine": engine or None, "app": app or None, "shapes": _cached_shape_offers(last, base)}
 
 
 def app_offers(root: Path | None = None) -> dict:
@@ -533,16 +516,8 @@ def verify(component: EngineComponent, *, full: bool = False, structure_only: bo
 
 
 def runtime_version() -> str | None:
-    """Numeric Control ABI version; a product preview is never a component version."""
     try:
-        value = RUNTIME_VERSION_FILE.read_text(encoding="utf-8").strip()
-        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", value):
-            return value
-        # Source checkouts keep the product preview in VERSION; staged Control
-        # packages keep the numeric ABI there. Read the source ABI from CMake.
-        source = RUNTIME_VERSION_FILE.with_name("CMakeLists.txt").read_text(encoding="utf-8")
-        match = re.search(r"^\s*project\([^)]*?VERSION\s+([0-9]+(?:\.[0-9]+)+)", source, re.MULTILINE)
-        return match.group(1) if match else None
+        return RUNTIME_VERSION_FILE.read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
 
@@ -1500,29 +1475,7 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
                                               title=(cfg or {}).get("shape_title"), plain=shape_engine.needs_newer_words(shape, (cfg or {}).get("shape_title")))
     if program:
         raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
-    runner = (cfg or {}).get("native_runner")
-    if runner is not None and runner != "qwen38_dense":
-        raise EngineIntegrityError("unknown dedicated native runner", root)
-    if runner == "qwen38_dense":
-        from strata_control import shape_engine
-        dedicated = shape_engine.root(runner, root)
-        if engine_dir(dedicated).is_dir():
-            package = resolve(dedicated, backend=backend or "cuda", full=True,
-                              component_id=shape_engine.component_id(runner))
-            if verify_signature(package) != "verified":
-                raise EngineIntegrityError("Q38 Dense requires a signed component", package.root)
-            return str(package.exe)
-    selected = resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=True if runner else full, cuda_devices=cuda_devices_of_config(cfg))
-    if runner:
-        if verify_signature(selected) != "verified":
-            raise EngineIntegrityError("dedicated runner requires a verified signed parent component", selected.root)
-        name = "strata-q38.exe" if selected.platform.startswith("windows-") else "strata-q38"
-        helper = selected.root / name
-        covered = {entry[0] for entry in selected.files}
-        if name not in covered or helper.is_symlink() or not helper.is_file() or helper.resolve().parent != selected.root.resolve():
-            raise EngineIntegrityError("dedicated runner is missing, uncovered or escapes component", selected.root)
-        return str(helper)
-    return str(selected.exe)
+    return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg)).exe)
 
 
 def status(root: Path | None = None, *, backend: str | None = None, full: bool = False) -> dict:

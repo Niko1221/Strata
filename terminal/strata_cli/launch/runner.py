@@ -80,20 +80,6 @@ def python_failure(lines: list[str]) -> str | None:
     return None
 
 
-DEEPSEEK_ENGINE_LINE = re.compile(r"(A newer DeepSeek engine (?:is available|may be available)[^\r\n]*|DeepSeek engine updated from [^\r\n]*)")
-
-
-def deepseek_engine_note(line: str) -> tuple[str, str] | None:
-    """setup's line about the DeepSeek engine upgrade ("A newer DeepSeek engine is available but could not be installed: ...; still using X",
-    or "DeepSeek engine updated from X to Y"): ("warn" | "info", the sentence), None for any other line. The failure line must reach the
-    person: the model starts with the engine they have, and they should know there is a newer one."""
-    found = DEEPSEEK_ENGINE_LINE.search(line)
-    if not found:
-        return None
-    text = found.group(1).strip()
-    return ("info" if text.startswith("DeepSeek engine updated") else "warn", text)
-
-
 def argparse_failure(lines: list[str]) -> str:
     """setup.py's own refusal of an option ("setup.py: error: argument --kv: invalid choice: ..."), which is neither an [X] line nor a
     traceback (#3785): the words after "error:" are the cause."""
@@ -126,6 +112,14 @@ class LaunchError(RuntimeError):
         self.text, self.next, self.code = text, next, code
 
 
+#: said on a Mac's first start (the engine kernels are built on the first answer; measured 9.5 s on an M5 Max, 0.8 s later)
+MAC_FIRST_ANSWER = " The first answer on this Mac takes about 10 seconds longer, because it prepares its graphics code once."
+
+#: appended when the picture reader is what could not be fetched (an offline start with Pictures on and every model file already here)
+PICTURES_WAY_ON = (" To start now without it, turn pictures off (the Pictures step, or --vision off). "
+                   "Or put the picture reader file (mmproj) next to your model files.")
+
+
 def setup_failure(lines: list[str], err: str, hint: str, details: str | None, own_files: bool) -> LaunchError:
     """The error for a setup.py run that exited non-zero. setup.py's own `[X]` line (err) is the message when there is one; when it
     stopped with a Python error instead, that error's last line is (#3613, #3467: a file missing from the Terminal's tools/ ended every
@@ -149,10 +143,11 @@ def setup_failure(lines: list[str], err: str, hint: str, details: str | None, ow
                                "Pick a folder you own for the model files (the Folder step, or --data-dir D:\\Strata-models) and start again. "
                                "Nothing was downloaded." + where, 6)
         return LaunchError(f"The model could not be installed. Setup stopped with an error ({crashed}).", "Run it again." + where, 6)
+    way_on = PICTURES_WAY_ON if "picture reader" in err.lower() else ""
     return LaunchError("The model could not be installed." + (f" {capital(err.rstrip('.'))}." if err else ""),
                        (hint or ("Run it again: finished steps are skipped." if own_files else
                                  "Run it again: finished steps are skipped and a download continues where it stopped."))
-                       + (f" Details: {details}" if details else ""), 6)
+                       + way_on + (f" Details: {details}" if details else ""), 6)
 
 
 class Cancelled(LaunchError):
@@ -169,6 +164,10 @@ class Event:
     data: dict = field(default_factory=dict)
 
 
+def _on_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
 @dataclass
 class Result:
     profile: str
@@ -182,6 +181,7 @@ class Result:
     engine_problem: str | None = None      # the plain reason there is no engine, when serving is False
     final_text: str = ""                   # what to tell the person when serving is False
     reused: bool = False                   # the same choices were already serving: nothing was stopped or started
+    last_run: str = ""                     # the paragraph about a last run that did not end normally (serve/lastrun.py), for the monitor to show once
 
 
 NO_ENGINE_NEXT = ("Update Strata (`strata update`) and run `strata launch` again. Nothing was downloaded, and any model files you already have are kept.")
@@ -274,7 +274,8 @@ def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
     images = desc.get("images") or "off"
     if s.vision is None:
         return True                                          # no preference yet: the run settles it before it compares
-    if (s.vision == "off") != (images == "off"):
+    want_off = s.vision in ("off", "no")
+    if want_off != (images == "off"):
         return False
     if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b") and s.vision in ("gpu", "cpu") and images != s.vision:
         return False
@@ -290,8 +291,8 @@ def files_present(cfg: dict) -> list[str]:
     """The model files a run config names that are missing (empty list: all there)."""
     missing = []
     for tok in cfg.get("args") or []:
-        if isinstance(tok, str) and tok.lower().endswith(".gguf") and not Path(tok).exists():
-            missing.append(tok)
+        if isinstance(tok, str) and tok.lower().endswith((".gguf", ".strata")) and not Path(tok).exists():
+            missing.append(tok)                               # (.strata: Hy4-Flash's build and its Engram shard)
     for flag in ("--pack", "--mtp"):
         args = [str(a) for a in cfg.get("args") or []]
         if flag == "--mtp" and cfg.get("arch") == "hy4-flash":
@@ -390,9 +391,6 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             cfg["kv"] = s.kv
     elif "--kv" in args or s.kv:
         put("--kv", kv)
-    if cfg.get("arch") == "deepseek41":                      # the engine's own tower: --vision on / off is its whole picture setting
-        if s.vision:
-            put("--vision", "off" if s.vision == "off" else "on")
     if cfg.get("arch") == "hy4-flash":
         if s.vision == "off" and "--vision-shard" in args:
             i = args.index("--vision-shard")
@@ -406,10 +404,22 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     return cfg
 
 
+def as_started(cfg: dict) -> dict:
+    """A copy of the run config as the server starts it where that changes what the drafter decision reads: serve.server.apply_vision_defaults (the
+    picture reader on demand, and on a card that keeps room for it a larger --vram-reserve-mib). #5810: the fetch had read the config before that
+    step and the start after it, on either side of the tuned pack's slot line, so setup fetched one pack and the start asked for the other."""
+    try:
+        from serve import server as _server
+        return _server.apply_vision_defaults(json.loads(json.dumps(cfg)))
+    except Exception:                                    # noqa: BLE001 - the config as it is
+        return cfg
+
+
 def card_signals(cfg: dict, gpus: Any, want: dict) -> dict:
     """Runner.drafting_signals for a run config and the launch's cards ``gpus``: the arguments with the person's own options over them, and the ONE card's memory."""
     try:
         from strata_control import drafting, user_args
+        cfg = as_started(cfg)
         args = [str(a) for a in cfg.get("args") or []]
         if cfg.get("user_args"):
             args = user_args.merge(args, cfg["user_args"])
@@ -493,12 +503,11 @@ def apply_q36_peer(cfg: dict, gpus: "list[int] | None") -> None:
 
 def installed_cards(base: dict | None, usable: list[dict] | None = None) -> list[int] | None:
     """The cards the installed model's own config names after a choice (setup --gpu / --gpus, the app's card pick: "gpus_asked"), in its order;
-    None when it names none or was never asked, or when setup picked them itself (strata_control/gpu_pick.py: a DeepSeek config of setup 0.2.8
-    and earlier marks setup's one-card pick as asked; `usable`: the cards that count on this PC, needed to tell the two apart)."""
+    None when it names none or was never asked, or when setup picked them itself ("gpus_by": "setup").  `usable` is not used any more (it told a
+    DeepSeek config's own pick apart) and is kept for the callers."""
     if not isinstance(base, dict) or not (base.get("gpus_asked") or base.get("gpu_roles")):
         return None
-    from strata_control import gpu_pick
-    if not gpu_pick.chosen_by_person(base, usable):
+    if not base.get("gpu_roles") and base.get("gpus_by") == "setup":
         return None
     g = base.get("gpu")
     if g is None or g == "":
@@ -588,46 +597,10 @@ def cards_for_launch(s: S.LaunchSettings, catalog, ram_gb: float | None = None, 
         if len(comp.usable_gpus) < 2:
             return None
         cards = gpu_roles.rows(comp.gpus, comp.engine_vendor)
-        if comp.engine_vendor == "amd" and ((isinstance(base, dict) and base.get("arch") == "deepseek41")
-                                            or getattr(s, "family", None) == "deepseek41"):
-            # DeepSeek on AMD: the cards setup and `--plan` use (strata_control/dsv41_fit.run_cards): one card on Windows, only cards the engine
-            # package runs, no integrated chip beside a card with memory of its own
-            from strata_control import dsv41_fit
-            ids = [int(c["index"]) for c in dsv41_fit.run_cards(comp.usable_gpus, comp.engine_vendor)[0]]
-            if len(ids) < 2:
-                return ids or None                           # pinned to that card, exactly as setup pins it
-            cards = [c for c in cards if int(c.get("index", 0)) in ids]
         rec = gpu_roles.recommend(cards, comp.engine_vendor)["roles"]
         return gpu_roles.order(rec, cards) or None
     except Exception:                                        # noqa: BLE001 - never block a launch over the choice of cards
         return None
-
-
-EXPERTS_MIN_ENGINE = (0, 1, 50)      # the first DeepSeek engine that accepts --experts (0.1.49.2, the one shipped before, does not)
-
-
-def dsv41_engine_version(exe) -> tuple:
-    """The version of a DeepSeek engine: from its package folder's name ("0.1.50-windows-x86_64-cuda-cuda13"), else what `--version` prints;
-    () when neither says."""
-    if not exe:
-        return ()
-    from strata_control import dsv41_engine
-    folder = Path(str(exe)).parent.name
-    version = dsv41_engine.version_key(folder) if folder[:1].isdigit() else ()
-    if version:
-        return version
-    try:
-        done = subprocess.run([str(exe), "--version"], capture_output=True, text=True, errors="replace", timeout=10, stdin=subprocess.DEVNULL)
-        found = re.search(r"(\d+\.\d+\.\d+(?:\.\d+)?)", (done.stdout or "") + (done.stderr or ""))
-        return tuple(int(x) for x in found.group(1).split(".")) if found else ()
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return ()
-
-
-def engine_takes_experts(exe) -> bool:
-    """Does this DeepSeek engine accept --experts (0.1.50 or newer)? An engine whose version cannot be told counts as not: nothing is passed,
-    nothing is shown, no error."""
-    return dsv41_engine_version(exe) >= EXPERTS_MIN_ENGINE
 
 
 def used_cards(computer, s: "S.LaunchSettings") -> list:
@@ -643,64 +616,15 @@ def used_cards(computer, s: "S.LaunchSettings") -> list:
     return cards
 
 
-def used_vram_gb(computer, s: "S.LaunchSettings") -> float:
-    """Graphics memory (GiB) of the cards this launch uses, summed as the engine sums it."""
-    return sum(float(c.get("vram_gb") or 0) for c in used_cards(computer, s))
-
-
 def uses_integrated_gpu(computer, s: "S.LaunchSettings") -> bool:
     """Does the launch run on an integrated / unified-memory GPU (Strix Halo, gfx1151, Radeon 8060S: the hardware probe marks it uma, integrated or
-    unified_memory)? A Mac is left out: DeepSeek is not on the Mac."""
+    unified_memory)? A Mac is left out."""
     for c in used_cards(computer, s):
         if str(c.get("vendor")) == "apple" or c.get("unified_gb"):
             continue
         if c.get("integrated") or c.get("uma") or c.get("unified_memory"):
             return True
     return False
-
-
-def faster_by_default(computer, s: "S.LaunchSettings") -> bool:
-    """The engine's `--experts auto` rule: Faster (5 experts) on an integrated GPU, on a single RDNA4 card, or when the cards used total 16 GiB or less."""
-    cards = used_cards(computer, s)
-    if uses_integrated_gpu(computer, s) or S.single_rdna4(cards) or S.faster_default(used_vram_gb(computer, s)):
-        return True
-    if len(cards) < 2 or not s.model:
-        return False
-    from strata_control import dsv41_fit                 # several RDNA4 cards: the engine's other rule (they hold half of the experts), the plan's numbers
-    try:
-        return dsv41_fit.rdna4_faster(cards, s.model, getattr(computer, "engine_vendor", None), named=bool(s.gpus or s.gpu_roles))
-    except Exception:                                    # noqa: BLE001 - the screens' words must not break a launch; the engine says what it did
-        return False
-
-
-EXPERTS_LINE = re.compile(r"experts per word: (\d+)")
-
-
-def experts_from_log(path) -> int | None:
-    """The engine's own answer, read back from its startup line "experts per word: N" (the last one in the log), None when it is not there."""
-    try:
-        data = Path(path).read_bytes()[-262144:].decode("utf-8", "replace")
-    except (OSError, TypeError, ValueError):
-        return None
-    found = EXPERTS_LINE.findall(data)
-    return int(found[-1]) if found else None
-
-
-def apply_experts(cfg: dict, experts: int | None) -> None:
-    """DeepSeek's speed choice as the engine flag: --experts 5 (Faster) or --experts 6 (Full quality), replacing one already in the saved args."""
-    if experts is None or not isinstance(cfg.get("args"), list):
-        return
-    args, out, i = [str(x) for x in cfg["args"]], [], 0
-    while i < len(args):
-        if args[i] == "--experts":
-            i += 2
-            continue
-        if args[i].startswith("--experts="):
-            i += 1
-            continue
-        out.append(args[i])
-        i += 1
-    cfg["args"] = out + ["--experts", str(int(experts))]
 
 
 _SETUP_LOG_NAME = re.compile(r"^strata-[A-Za-z0-9_.-]+\.log$")
@@ -886,10 +810,6 @@ def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, bas
             cfg["sampling"] = merged
 
 
-def is_reader_file(name: object) -> bool:
-    """Is this download line's file the picture reader's (setup labels it "vision encoder", the file is an mmproj)? progress_words says "the picture reader" by the same words."""
-    return any(w in str(name or "").lower() for w in ("vision", "picture", "mmproj"))
-
 def _pairs(argv: list[str]) -> dict[str, str]:
     """["--tier", "nvme", "--turbo-ssd"] -> {"--tier": "nvme", "--turbo-ssd": ""}: the engine flags as the Advanced table's key / value pairs."""
     out: dict[str, str] = {}
@@ -905,13 +825,14 @@ def _pairs(argv: list[str]) -> dict[str, str]:
 
 
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
-                  experts: int | None = None, prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False) -> dict:
+                  prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
-    `prev` is the config this launch wrote last time: its calibrated values and hand edits are kept (strata_control/arg_layers.py: explicit
-    launch values, then persisted overrides, then calibrated values, then Auto)."""
+    `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
+    saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
+    persisted overrides, then calibrated values, then Auto)."""
     from strata_control import arg_layers, tune_knobs
     cfg = json.loads(json.dumps(base))
-    cfg["host"] = acc.host_for(s.access)
+    cfg["host"] = acc.host_for(s.access, s.listen)
     cfg["port"] = int(s.port)
     if s.api_key:
         cfg["api_key"] = s.api_key
@@ -919,15 +840,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg["api_key"] = "none"                              # served without a key on purpose (the server warns once at start)
     else:
         cfg.pop("api_key", None)
-    chosen = None if s.family == "deepseek41" else s.drafting   # DeepSeek has its own DSpark and no MTP or DFlash2: a Drafting choice left from another model is not written
+    chosen = s.drafting
     if chosen:                                               # strata_control/drafting.py: serve/server.py applies it at every start
         cfg["drafting"] = chosen
     if s.split_engine:                                       # strata_control/split_engine.py: read by apply_split_engine; "off" survives every update
         cfg["split_engine"] = s.split_engine
     cfg.setdefault("exe", "component:strata-engine")
-    for mode, key in ((s.hp_lightcone, "STRATA_HP_LIGHTCONE"), (s.photon_kv, "STRATA_PHOTON_KV")):
-        if mode in ("on", "off"):
-            cfg.setdefault("env", {})[key] = "1" if mode == "on" else "0"
     cfg["open_browser"] = False                              # strata launch never opens a browser by itself (only `--open` does, after the start)
     if isinstance(cfg.get("args"), list):
         cfg["args"] = [a for a in cfg["args"] if a != "--open"]
@@ -983,15 +901,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         from strata_control import intel_spec                # own choices (user_args, an extra option below) come after it and win
         intel_spec.apply_for_launch(cfg)
     # #6469: match app/host's --prompt-cache-spread default on Flash-Next/Gyro engines so all entry points agree and CLI/TUI gets spread cache compaction.
-    if not is_native_strata and cfg.get("arch") not in ("hy4-flash", "deepseek41") and isinstance(cfg.get("args"), list):
+    if not is_native_strata and cfg.get("arch") != "hy4-flash" and isinstance(cfg.get("args"), list):
         if cfg.get("prompt_cache_spread") is False:
             cfg["args"] = [a for a in cfg["args"] if a != "--prompt-cache-spread"]
         elif "--prompt-cache-spread" not in cfg["args"]:
             cfg["args"] = [*cfg["args"], "--prompt-cache-spread"]
     word_flags = S.WORD_VALUE_FLAGS
-    if cfg.get("arch") == "deepseek41":                      # strata-dsv41 takes --mmap-experts on|off|auto: "off" must reach it as a word (#5027)
-        bool_flags = bool_flags - tune_knobs.DSV41_WORD_FLAGS
-        word_flags = word_flags | tune_knobs.DSV41_WORD_FLAGS
     extra = s.extra
     if is_ling32:                                            # --thinking is serve's (the chat template's switch), the rest are the engine's flags (strata_control/ling32_fit.py tier_args)
         from strata_control import ling32_fit
@@ -1049,7 +964,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg.pop("mtp", None)
         q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
         asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
-        mtp_word = asked_mtp if qwen4_family.mtp_ready(q4_build, cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
+        mtp_word = asked_mtp if qwen4_family.mtp_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
         if mtp_word == "off":
             cfg.pop(qwen4_family.MTP_CONFIG_KEY, None)
             cfg.pop(qwen4_family.MTP_MODE_KEY, None)
@@ -1112,7 +1027,6 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.pop(key, None)
         else:
             cfg[key] = value
-    apply_experts(cfg, experts)
     return cfg
 
 
@@ -1182,6 +1096,11 @@ def saved_launch_word(name: str) -> str | None:
 
 
 # ----------------------------------------------------------------------------------------------- the runner
+
+
+def is_reader_file(name: object) -> bool:
+    """Is this download line's file the picture reader's (setup labels it "vision encoder", the file is an mmproj)? progress_words says "the picture reader" by the same words."""
+    return any(w in str(name or "").lower() for w in ("vision", "picture", "mmproj"))
 
 
 def download_text(dl: dict, already: bool, label: str | None = None) -> str:
@@ -1292,11 +1211,13 @@ class Runner:
         self.restart = restart                # --restart: a server that serves other choices (or holds this port) is stopped and replaced without asking
         self.confirm_restart = confirm_restart  # the screens: asked (question, detail) once; True = restart. None (no screens) and no --restart: refuse in one line
         self._stop_first: list[str] = []      # other launch profiles that hold this port; stopped before the measuring and the start
+        self._stop_own: str | None = None     # this launch's own running server, when the restart replaces it: stopped before the model is prepared (#5625)
         self.retune = retune                  # --retune: measure again even when a tuning result for this model on this computer is stored
         self.move_data = move_data            # --move-data / the answer "move": the model files already here go to the new --data-dir
         self.confirm = confirm                # asked (title, text) before a model is downloaded with no engine; True = go on
         self.assume_yes = assume_yes          # --yes: no questions
         self.engine_problem: str | None = None
+        self.engine_fresh = False             # the engine was fetched by this run
         self.key_written_notice: str | None = None   # the sentence "a new API key was made", held by the command until the run config that holds the key is on disk
         self.key_written = False
         self._catalog = catalog
@@ -1308,11 +1229,13 @@ class Runner:
         self.hardware_override = hardware
         self.children: list[subprocess.Popen] = []
         self.notices: list[str] = []
-        self._engine_notes: set[str] = set()
         self.identity_notes: list[str] = []
         self.tune_result: dict | None = None
         self.config_path: Path | None = None
         self._own_checked = False
+        self.look_up_feed = False             # the plan asks the signed feed whether the small tuned drafter is listed (only the real screens and --plan turn this on; a unit test never reaches the network)
+        self.tuned_offered: dict = {}         # (engine family, tuned file) -> True / False / None: what the feed said (drafting_fetch.tuned_offered)
+        self.tuned_wanted: tuple | None = None   # the (engine family, tuned file) the last plan could not size without the feed
 
     # ---- small helpers
     def emit(self, stage: str, text: str, pct: float | None = None, level: str = "info", **data: Any) -> None:
@@ -1384,20 +1307,12 @@ class Runner:
 
     # ---- 1. the engine
     def ensure_engine(self) -> None:
-        if self.s.family == "qwen38_dense":
-            from strata_control import engine_component
-            exe = engine_component.expand("component:strata-engine", {"native_runner": "qwen38_dense", "backend": "cuda"})
-            self.emit("engine", f"Using the verified Q38 Dense runner: {exe}", 100)
-            return
         if S.is_hy4_gguf(self.s):
             from strata_control import hy4_flash
             exe = hy4_flash.engine_path(self.s, self.catalog.src)
             self.emit("engine", f"Using local hy4-flash engine: {exe}", 100)
             return
         self.warn_wsl_amd()
-        if self.multi_file():                                # DeepSeek: its own engine package (setup fetches it); the Strata engine is not used
-            self.emit("engine", "DeepSeek runs on its own engine package, so the Strata engine is not downloaded for it.", 100)
-            return
         shape = self.model_shape()
         if shape:                                            # a Qwen4 model of its own shape: its engine is a separate component (strata_control/shape_engine.py)
             self.ensure_shape_engine(shape)
@@ -1489,6 +1404,7 @@ class Runner:
             why = capital(why)                         # (joined after a sentence: "the update feed could not be read ..." starts a new one)
             raise LaunchError("The engine could not be installed." + (f" {why}" if why else ""),
                               "Check your internet connection, or point Strata at an update source with --feed, then try again.", 6)
+        self.engine_fresh = True                             # fetched in this run: a Mac builds its graphics code on the first answer (T22)
         self.emit("engine", "The engine is installed.", 100)
 
     def stale_update_blocked(self, stale: str) -> str | None:
@@ -1536,7 +1452,7 @@ class Runner:
         return self.s.family == hy4_family.FAMILY and not S.is_hy4_gguf(self.s)
 
     def is_inkling(self) -> bool:
-        """The chosen model is Thinking Machines Inkling-2-Mini: native Inkling engine (strata-inkling), optional DFlash 2 drafter, Vision, and continuous batching (--parallel 1..64)."""
+        """The chosen model is Thinking Machines Inkling-2-Mini: native .strata v1.1 engine (strata-inkling) with built-in DSpark drafter, built-in Vision, and continuous batching (--parallel 1..64)."""
         from strata_control import inkling_family
         return self.s.family == inkling_family.FAMILY
 
@@ -1686,7 +1602,7 @@ class Runner:
         and the GPU encoder from 24 GB (any make of card), and downloads the pinned picture-reader file (mmproj) with the model."""
         s = self.s
         self.resolved_vision()
-        if s.vision == "off":
+        if s.vision in ("off", "no"):
             return "no"
         if self.is_ling32():                                 # Ling-3.2-Air: `gpu` / `cpu` choose the picture encoder's device (the engine's --vision-device), `on` leaves it to the engine
             return "yes" if s.vision == "on" else s.vision
@@ -1697,7 +1613,7 @@ class Runner:
     def check_pictures(self, path: Path) -> None:
         """Pictures were asked for: say so in plain words when the installed settings still have them off."""
         s = self.s
-        if s.vision == "off":
+        if s.vision in ("off", "no"):
             return
         try:
             desc = self.catalog.strata.describe_config(path)
@@ -1752,6 +1668,8 @@ class Runner:
             args += ["--backend", "sycl"]
         if fam in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
+        if s.draft_vocab and fam in modelstate.HELPER_FAMILIES:
+            args += ["--draft-vocab", s.draft_vocab]
         layer_fetch = getattr(self, "_layer_fetch", False)  # the start's safety net (fetch_missing_drafter): setup fetches the draft layer
         resolved = "mtp" if layer_fetch else self.resolved_drafting(fam)
         mtp_word = s.mtp if resolved != "off" else "off"
@@ -1759,6 +1677,12 @@ class Runner:
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
         if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air and Qwen4-35B-A3B: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
             mtp_word = s.mtp
+            if self.is_qwen4() and mtp_word is None and (layer_fetch or self.qwen4_first_install()):
+                # Qwen4's drafter IS its MTP layer, so at a FIRST install `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is setup's --mtp
+                # question, the same mapping derive_config uses for the run config. Without it setup got no word, read "auto", and a model whose main files were already on
+                # the disk deferred the draft layer: the start said "Drafting: MTP" and ran with no drafter. An installed model is left alone here (a named layer that is
+                # gone is mac_qwen4_layer_needed's case below; one that is present must not send setup a new word, or every start would run setup again).
+                mtp_word = "on" if layer_fetch else {"off": "off", "mtp": "on", "on": "on"}.get(str(s.drafting or "").strip().lower())
             if self.is_qwen4() and self.mac_qwen4_layer_needed():
                 mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
         if self.is_qwen4() and s.ple:
@@ -1782,10 +1706,10 @@ class Runner:
                 args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
+        elif self.is_qwen4():
+            args += self.installed_gguf_args(model)
         if s.custom_label:                                # the person's own files, named: setup writes a run config of its own (strata-<family>custom-<name>.json), never the official one
             args += ["--custom-label", s.custom_label]
-        if s.dsv41_package and s.family == "deepseek41":
-            args += ["--dsv41-package", s.dsv41_package]
         if self.feed:                                     # --feed / STRATA_UPDATE_FEED: setup reads the signed feed from there too
             args += ["--feed", str(self.feed)]
         if s.gpu_roles:
@@ -1796,8 +1720,8 @@ class Runner:
             args += self.installed_card_args()
         if sys.platform == "darwin":
             # a Mac's setup (Control mode, strata_control/mac_fit.py) takes fewer options (no --kv, --gpu, speed projection)
-            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--move-data",
-                    "--set-default-data-dir", "--feed", "--drafter", "--dsv41-package", "--mtp", "--draft-vocab", "--custom-label"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
+            keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--gguf-file", "--move-data",
+                    "--set-default-data-dir", "--feed", "--drafter", "--mtp", "--draft-vocab", "--custom-label"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
                                                                                   # start runs the MTP, and not after a Drafting Off (`--mtp off`)
             flags = ("--yes", "--no-start", "--move-data", "--set-default-data-dir")
             out, i = [], 0
@@ -1811,6 +1735,30 @@ class Runner:
                     i += 2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1
             args = out
         return args
+
+    def installed_gguf_args(self, model: str | None) -> list[str]:
+        """A Qwen4 GGUF install can keep the prepared view and pack in Strata's data folder while the original shards live elsewhere.
+        When setup runs again, give it the source folder and file names it recorded, just as on the first install."""
+        from strata_control import qwen4_family
+        if not qwen4_family.is_gguf_build(model):
+            return []
+        try:
+            path = self.catalog.installed_config(self.catalog.tag_of(self.s.family, model, self.s.custom_id))
+            if path is None or not self.installed_serves_request(path):
+                return []
+            cfg = read_config(path)
+            folder = cfg.get("own_gguf_dir")
+            if not isinstance(folder, str) or not folder or not Path(folder).is_dir() or qwen4_family.build_of_config(cfg) != model:
+                return []
+            args = ["--gguf-dir", folder]
+            files = cfg.get("own_gguf_files")
+            if isinstance(files, dict):
+                for role in ("shard1", "shard2", "mmproj", "mtp"):
+                    if isinstance(files.get(role), str) and files[role]:
+                        args += ["--gguf-file", f"{role}={files[role]}"]
+            return args
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return []
 
     def installed_card_args(self) -> list[str]:
         """--gpu-roles / --gpus of the installed config when the launch names no cards itself. A change of context or pictures runs setup again;
@@ -1842,6 +1790,14 @@ class Runner:
             return None, None
         desc = self.catalog.strata.describe_config(path)
         return path, desc
+
+    def qwen4_first_install(self) -> bool:
+        """No run config of this Qwen4 model yet: the start that follows is its first install (setup decides what to fetch and build from the words it is given)."""
+        s = self.s
+        try:
+            return self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None))) is None
+        except Exception:                                    # noqa: BLE001 - an unreadable catalog is setup's to report; nothing changes here
+            return False
 
     def mac_qwen4_layer_needed(self, path: Path | None = None) -> bool:
         """A UD GGUF build (any backend) whose person NAMED the draft layer (`--mtp on`, `--drafting mtp|on`) while the installed model has none for this backend (no key; on CUDA / HIP its mtp-rt / dense.bin is
@@ -1897,8 +1853,10 @@ class Runner:
             if s.model_path:
                 want = Path(s.model_path).expanduser().resolve()
                 folder = want if want.is_dir() else want.parent
-                ggufs = [Path(a) for a in args if a.lower().endswith(".gguf")]
-                if not ggufs or not all(_inside(g.resolve(), folder) for g in ggufs):
+                model_files = [Path(a) for a in args if a.lower().endswith((".gguf", ".strata"))]
+                if not model_files or not all(_inside(g.resolve(), folder) for g in model_files):
+                    return False
+                if want.is_file() and not any(g.resolve() == want for g in model_files):
                     return False
                 if s.data_dir:
                     packs = [Path(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--pack"]
@@ -2083,10 +2041,6 @@ class Runner:
     def ensure_model(self) -> Path:
         s, cat = self.s, self.catalog
         self.check_own_files()
-        if s.family == "qwen38_dense":
-            from strata_control.qwen38_dense import register
-            result = register(s.model_path, context=s.context, kv=s.kv, language=getattr(s, "output_language", None))
-            return Path(result["config"])
         if S.is_hy4_gguf(s):
             from strata_control import hy4_flash
             hy4_flash.defaults(s, cat.computer(), cat.src)
@@ -2115,7 +2069,7 @@ class Runner:
             raise LaunchError("No model was chosen.", "Choose a model, or use --model NAME (strata launch --help lists them).", 2)
         path, desc = self.installed_state()
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
-                and not getattr(self, "_layer_fetch", False) and not self.dsv41_engine_missing(read_config(path)):
+                and not getattr(self, "_layer_fetch", False):
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
@@ -2154,7 +2108,7 @@ class Runner:
         env.pop("STRATA_NEED_ENGINE", None)
         if self.engine_problem:
             env["STRATA_ALLOW_NO_ENGINE"] = "1"              # the person said go on: setup warns about the engine instead of stopping
-        elif not self.multi_file():                          # (DeepSeek does not use the Strata engine: nothing to require)
+        else:
             env["STRATA_NEED_ENGINE"] = "1"
         for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
             env.pop(k, None)
@@ -2175,7 +2129,8 @@ class Runner:
             if line is None:                                 # nothing printed for a while: the long steps (packing, converting) are silent
                 if said and time.monotonic() - quiet_since >= self.HEARTBEAT_S:     # (the download phase too: a server that does not answer is silent)
                     quiet_since = time.monotonic()
-                    self.emit("model", f"{said[0]} (still working, {_elapsed(time.monotonic() - step_since)} so far)", None, step=step_seen)
+                    ending = pace.finishing(last_dl) if last_dl is not None and said[1] == "download" else ""
+                    self.emit("model", f"{said[0]} (still working, {_elapsed(time.monotonic() - step_since)} so far)" + ending, None, step=step_seen)
                 continue
             quiet_since = time.monotonic()
             line = line.rstrip()
@@ -2183,12 +2138,6 @@ class Runner:
                 continue
             lines.append(line)
             lines[:] = lines[-1500:]
-            note = deepseek_engine_note(line)
-            if note and note[1] not in self._engine_notes:   # setup's DeepSeek engine lines are shown, not condensed away (0.2.5 list)
-                self._engine_notes.add(note[1])
-                if note[0] == "warn":
-                    self.notices.append(note[1])
-                self.emit("model", note[1], None, level=note[0], step=step_seen)
             prog = cat.mcp.install_progress(lines)
             prog = cat.mcp.combined_progress(prog, job)
             dl, phase, label = prog.get("download"), prog.get("phase"), prog.get("label")
@@ -2206,7 +2155,12 @@ class Runner:
                 if phase == "download" and already is None:
                     already = float(dl["percent"]) >= 99.5
                 text = download_text(dl, bool(already) and phase == "download", label)
-                self.emit("model", text, float(dl["percent"]), step=prog.get("step"))
+                if phase == "download" and not already:
+                    pace.add(float(dl.get("done_gb") or 0))
+                    last_dl = dl
+                    text += pace.finishing(dl)
+                text, pct = steady.apply(phase, dl, bool(already), text)         # S13: never back
+                self.emit("model", text, pct, step=prog.get("step"))
             elif label:
                 self.emit("model", label, None, step=prog.get("step"))
             elif prog.get("step"):
@@ -2288,7 +2242,7 @@ class Runner:
             args = [str(a) for a in read_config(path).get("args") or []]
             want = Path(s.data_dir).expanduser().resolve()
             elsewhere = []
-            for flag, label in (("--pack", "the prepared pack"), ("--mtp", "the draft layer")):
+            for flag, label in (("--pack", "the model's prepared data"), ("--mtp", "the draft layer")):
                 if flag in args and args.index(flag) + 1 < len(args):
                     value = args[args.index(flag) + 1]
                     if value.isdigit():
@@ -2298,8 +2252,9 @@ class Runner:
                         elsewhere.append((label, place))
             if elsewhere:
                 folders = sorted({str(pl.parent.parent if pl.parent.name in ("packs", "mtp") else pl.parent) for _l, pl in elsewhere})
-                text = (f"{' and '.join(l for l, _p in elsewhere).capitalize()} {'is' if len(elsewhere) == 1 else 'are'} read from "
-                        f"{', '.join(folders)}, not from {want}; nothing was copied.")
+                # S9: plain words: what is stored where, and that the folder the person named is not the one in use for it
+                text = (f"{' and '.join(l for l, _p in elsewhere).capitalize()} {'is' if len(elsewhere) == 1 else 'are'} already stored in "
+                        f"{', '.join(folders)}, so {'it is' if len(elsewhere) == 1 else 'they are'} used from there, not from {want} (the folder you named). Nothing was copied.")
                 self.notices.append(text)
                 self.emit("model", text, 100)
         except (OSError, ValueError):
@@ -2350,7 +2305,7 @@ class Runner:
     def intel_chosen(self) -> bool:
         """The engine for this launch is the Intel Arc one (chosen with --backend intel, saved, or the only make here), and the model is one
         the built-in downloader sets up for NVIDIA and AMD only: Strata prepares the model files itself instead (adopt_prepared_files)."""
-        if self.multi_file() or self.is_native_strata_family() or sys.platform == "darwin":
+        if self.is_native_strata_family() or sys.platform == "darwin":
             return False
         if WINDOWS and not self.intel_route_here():            # Windows: only the Qwen packs that were gated on a Windows Arc (intel_app.QWEN_SYCL_WINDOWS_PACKS)
             return False
@@ -2362,14 +2317,14 @@ class Runner:
 
     def prepare_pack(self, model_dir: Path, pack: Path, shards: list) -> None:
         """Build the pack an Intel Arc run needs from the GGUF files (the step setup.py runs for NVIDIA and AMD cards): setup.py --prepare-pack
-        fetches llama.cpp's gguf-py by itself and runs tools/iq_pack.py. Takes seconds to a few minutes; the draft layer is not built."""
+        runs tools/iq_pack.py on Strata's own GGUF reader (tools/strata_gguf.py), so nothing is downloaded. Takes seconds to a few minutes; the draft layer is not built."""
         cat = self.catalog
         fam, model = self.s.family, self.s.model
         try:
             fam, model = cat.resolve(str(model), None if fam is None else str(fam))      # setup's own spelling (IQ2_XS, not iq2_xs)
         except Exception:                                    # noqa: BLE001
             pass
-        self.emit("model", "Preparing the model files for this graphics card (once, a few minutes; nothing is downloaded except a small helper)…", 0)
+        self.emit("model", "Preparing the model files for this graphics card (once, a few minutes; nothing is downloaded)…", 0)
         argv = [self.python, str(cat.src / "setup.py"), "--prepare-pack", str(pack), "--gguf-dir", str(model_dir),
                 "--family", str(fam), "--model", str(model)]
         env = self._env()
@@ -2393,7 +2348,7 @@ class Runner:
             err = next((ln.strip()[3:].strip() for ln in reversed(lines) if ln.strip().startswith("[X]")), "")
             raise LaunchError("Strata could not prepare the model files for this graphics card" + (f": {err}" if err else "."),
                               "The last lines of the preparation are in " + (self.keep_setup_output(lines) or "the launch log")
-                              + ". If it says the helper could not be downloaded, check the internet connection (proxy: set HTTPS_PROXY) and try again.", 5)
+                              + ".", 5)
 
     def adopt_prepared_files(self, setup_error: str, chosen: bool = False) -> Path | None:
         """The installer cannot set this graphics card up (Intel Arc, for one): if the model's files and prepared pack are already on disk,
@@ -2460,69 +2415,6 @@ class Runner:
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
         return path
 
-    @staticmethod
-    def deepseek_set_in(mod, model_path, prefer: str | None = None):
-        """(set name, its catalog entry, the folder) when `model_path` (a folder, the folder above the set's own folder, or one shard) holds shards
-        of an official DeepSeek-V4.1-Flash set - recognised by the pinned shard names (the first release's names too), never by the generic GGUF
-        fingerprint table, which does not know DeepSeek (its shard 8 is a table, not a layer: "could not be read", #3914) - else None."""
-        fam = getattr(mod, "MULTI_FILE_FAMILIES", {}).get("deepseek41")
-        if fam is None or not model_path:
-            return None
-        p = Path(model_path)
-        legacy = getattr(mod, "DSV41_LEGACY_NAMES", {})
-        order = ([prefer] if prefer in fam["models"] else []) + [m for m in fam["models"] if m != prefer]
-        for m in order:
-            d = fam["models"][m]
-            subs = [d.get("subdir"), d.get("legacy_subdir"), m]
-            folders = [p, *[p / x for x in subs if x]] if p.is_dir() else [p.parent]
-            names = [n for s in d["shards"] for n in (s, legacy.get(s)) if n] + list(d.get("shards6") or [])      # (+ the six-shard layout of 2026-10-27)
-            sizes = getattr(mod, "DSV41_ALL_FILES", {})
-
-            def there(f, n):      # a set whose files have generic names (model-00002-of-00004.gguf: the ISTA-DAS Coder's) is only claimed by files of the pinned size
-                if not (f / n).exists():
-                    return False
-                return not d.get("generic_names") or ((f / n).is_file() and n in sizes and (f / n).stat().st_size == sizes[n][0])
-            folder = next((f for f in folders if any(there(f, n) for n in names)), None)
-            if folder is not None:
-                return m, d, folder
-        return None
-
-    def deepseek_files(self) -> bool:
-        """--model-path names DeepSeek-V4.1-Flash's shards (a folder, the repository's folder with the set's own folder inside - UD-Q8_K_XL,
-        2.00bpw, 2.25bpw - or one shard): they are that model, whatever the fingerprint table of the Flash-Next files says.  True when it did
-        (s.family / s.model / s.model_path set); a shard missing from the folder is said now, in plain words, before an engine or a download
-        is touched."""
-        s = self.s
-        try:
-            mod = self.catalog.strata.setup_module()
-            fam = getattr(mod, "MULTI_FILE_FAMILIES", {}).get("deepseek41")
-            if fam is None or not s.model_path:
-                return False
-            found = self.deepseek_set_in(mod, s.model_path, s.model)
-        except Exception:                                    # noqa: BLE001 - not DeepSeek's: the usual check goes on
-            return False
-        if found is None:
-            return False
-        model, d, folder = found
-        from strata_control import dsv41_fit
-        if dsv41_fit.not_here(model):     # Mac: no Metal IQ1_S kernel yet; DGX Spark: never run; said before an engine or a download is touched
-            raise LaunchError(dsv41_fit.not_here(model),
-                              "Use the 2.00 or 2.25 files (--model ist-das-2.00bpw or --model ist-das-2.25bpw, or --model-path to those files). "
-                              "Nothing was downloaded or changed.", 2)
-        if s.family and s.family != "deepseek41":
-            raise LaunchError(f"These are DeepSeek-V4.1-Flash's files, not {s.family} {s.model}'s.",
-                              "Leave --model out, or use --model " + model + ".", 2)
-        _layout, others, missing = mod.dsv41_parts(d, lambda n: (folder / n).exists())      # the pinned four-shard layout, or ISTA's six-shard one (0.2.8.1)
-        if missing:
-            parts = {4: "four", 5: "five", 9: "nine"}.get(len(others), str(len(others)))
-            raise LaunchError(f"DeepSeek-V4.1-Flash {d.get('label', model)} is in {parts} parts and {len(missing)} of them are not in {folder} "
-                              f"(first missing: {missing[0]}).",
-                              "Put every part in the folder (or drop --model-path and let Strata download them). "
-                              "Nothing was downloaded or changed.", 5)
-        s.family, s.model, s.model_path = "deepseek41", model, str(folder)
-        self.emit("model", f"These files are DeepSeek-V4.1-Flash {d.get('label', model)}; they are used where they are.", None)
-        return True
-
     def check_own_files(self) -> None:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
         files are matched to the catalog model (resolve_own_files). Nothing else is done with a path that was already checked."""
@@ -2559,8 +2451,9 @@ class Runner:
         problem = models.own_path_problem(s.model_path)
         if problem:                                          # before the engine or setup are touched, with the path as typed
             raise LaunchError(problem[0], problem[1], 2)
-        if self.deepseek_files():
-            return
+        from strata_control import retired
+        if retired.folder_reason(models.absolute(s.model_path)):   # DeepSeek files: named, never used (strata_control/retired.py)
+            raise LaunchError(retired.own_files(models.absolute(s.model_path)), "", 2)
         path = Path(s.model_path).expanduser()
         if path.is_file() and path.suffix.lower() == ".strata" and s.family in (None, "hy4-flash"):
             from strata_control import hy4_fit
@@ -2577,12 +2470,6 @@ class Runner:
             if given and not S.is_hy4_gguf(s):
                 return
             raise LaunchError(f"These model files cannot be used: {e}.", "Pick the folder with every shard of one model, or a .gguf file of it.", 5) from None
-        if (plan.get("candidate_selection") or {}).get("family") == "qwen38_dense" and not plan.get("issues"):
-            if given and s.family != "qwen38_dense":
-                raise LaunchError("The explicit family conflicts with this dense GGUF.", "Use --model-path without the unrelated family.", 5)
-            s.family, s.model = "qwen38_dense", "local"
-            s.model_path = plan["files"][0]["path"]
-            return
         if given:
             sel = plan.get("candidate_selection") or {}
             if S.is_hy4_gguf(s):
@@ -2671,7 +2558,7 @@ class Runner:
         try:
             from strata_control import split_engine as SE
             s = self.s
-            if s.family in modelstate.HELPER_FAMILIES and not self.multi_file() and not self.intel_chosen():
+            if s.family in modelstate.HELPER_FAMILIES and not self.intel_chosen():
                 base = dict(cfg or {})
                 if s.split_engine:
                     base["split_engine"] = s.split_engine
@@ -2698,7 +2585,7 @@ class Runner:
     def drafting_inputs(self, cfg: dict) -> dict:
         """What strata_control/drafting.py needs to decide for this launch: the choice, the card class, the model and the data folder."""
         from strata_control import drafting
-        backend, archs = drafting.hardware_for(cfg.get("backend"))
+        backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
         mode = self.s.drafting if self.s.drafting is not None else cfg.get("drafting")
         args = cfg.get("args") or []
         if cfg.get("mtp") is False and drafting.normalize(mode) == "auto":
@@ -2721,7 +2608,8 @@ class Runner:
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
                 "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
                 "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
-                "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0))}
+                "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
+                "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
 
     def drafting_signals(self, cfg: dict, want: dict) -> dict:
         """The two signals drafting.tuned_applies reads besides the backend and the card: the arguments (--expert-cache and the others the confidence reads, with the person's own
@@ -2795,11 +2683,26 @@ class Runner:
         except Cancelled:
             raise
         except Exception as e:                               # noqa: BLE001 - the MTP still runs
-            then = "starts with the MTP instead" if want.get("mtp_here") is not False else "starts without a drafter"
+            then = "starts with the draft layer instead" if want.get("mtp_here") is not False else "starts without a drafter"       # S7: "the MTP" is a technical word
             text = f"{e} The model {then}." if isinstance(e, drafting_fetch.DraftingError) else \
                 f"The DFlash2 drafter could not be downloaded. The model {then}."
+            if isinstance(e, drafting_fetch.OfflineError) and getattr(e, "files_note", ""):
+                text = text.replace("starts without a drafter", "starts without it") + " " + e.files_note       # the exact file to copy in, as `strata drafting fetch` says it (0217 item 9)
+                self._df2_offline = text
             self.notices.append(text)
             self.emit("model", text, None, level="warn")
+
+    def say_drafter_offline(self, want: dict, sig: dict) -> None:
+        """No internet and the DFlash2 drafter is not on this computer: one sentence in the drafter's own words, what the model starts with, and the file to copy in."""
+        from strata_control import drafting, drafting_fetch
+        then = "starts with the draft layer instead" if want.get("mtp_here") is not False else "starts without it"
+        tuned = drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig)
+        note = drafting_fetch.offline_files_note(want["data_dir"], tuned=tuned, variant=drafting.tuned_variant(want["backend"], want["model_name"]),
+                                                 engine_reads_q4=want["backend"] != "sycl")
+        text = f"There is no internet connection, so the DFlash2 drafter can't be downloaded now. The model {then}. {note}"
+        self._df2_offline = text
+        self.notices.append(text)
+        self.emit("model", text, None, level="warn")
 
     def check_saved_state_readable(self) -> None:
         """Before anything is written: a profile or run config of THIS launch that exists but cannot be read (permissions, a damaged profile) stops the
@@ -2836,20 +2739,6 @@ class Runner:
     def build_config(self, base_path: Path) -> Path:
         from strata_control import tune_knobs
         base = read_config(base_path)
-        if base.get("arch") == "qwen38_dense":
-            from strata_control.qwen38_dense import arguments
-            cfg = dict(base)
-            cfg.update(host=acc.host_for(self.s.access), port=int(self.s.port), open_browser=False)
-            if self.s.api_key:
-                cfg["api_key"] = self.s.api_key
-            if self.s.parallel not in (None, 1) or self.s.vision not in (None, "off") or self.s.mtp == "on" or self.s.drafting not in (None, "off") or self.s.extra or self.s.gpus not in (None, [], [0], ["0"]):
-                raise LaunchError("Dense native accepts one text session on GPU 0 with drafting off.", "Remove unsupported options; edit only reviewed options in its run configuration.", 2)
-            arguments(cfg)
-            out = launch_dir() / f"{self.name}.json"
-            refuse_other_models_launch(read_config(out) if out.exists() else None, cfg, out)
-            write_private(out, cfg)
-            self.config_path = out
-            return out
         if base.get("arch") == "hy4-flash":
             from strata_control import hy4_flash
             hy4_flash.defaults(self.s, self.catalog.computer(), self.catalog.src)
@@ -2865,7 +2754,6 @@ class Runner:
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
                             prev=previous, defaults=defaults, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()))
-        refuse_other_models_launch(previous, cfg, launch_dir() / f"{self.name}.json")
         if self.is_inkling():                                # a --kv the Inkling engine does not take is said, never dropped quietly
             kv_note = S.inkling_kv_note(self.s.kv, cfg.get("backend"))
             if kv_note:
@@ -2879,10 +2767,7 @@ class Runner:
             hy4_flash.apply_runtime_defaults(cfg, self.s, self.catalog.computer())
         self.say_remembered_cards(base)
         self.apply_four_card(cfg)
-        self.use_own_dsv41_engine(cfg)
         self.apply_split_engine(cfg)
-        self.gate_parallel(cfg)
-        apply_experts(cfg, self.experts_flag(cfg.get("exe")))   # after the engine is settled: only a 0.1.50+ engine is given --experts
         wait = self.start_wait()
         if wait > 600 and not cfg.get("engine_ready_s"):     # the server's own wait for the engine (900 s) must not end before the start's
             cfg["engine_ready_s"] = wait + 60
@@ -2899,7 +2784,7 @@ class Runner:
         strata_control/split_engine.py's rule, never when the run config says "split_engine": "off" (`--split-engine off`, STRATA_SPLIT_ENGINE=0).
         In auto a "no" is silent and the config stays as it is; with "on" it gets one plain line. It never stops a launch."""
         from strata_control import split_engine as SE
-        if cfg.get("arch") == "deepseek41" or SE.mode(cfg) == "off":
+        if SE.mode(cfg) == "off" or self.is_native_strata_family():
             return
         exe_for = SE.exe_finder(cfg)                         # strata-split-N beside the run config's engine (shared with the app's start)
 
@@ -2955,25 +2840,12 @@ class Runner:
         self.notices.append(text)
         self.emit("config", text, None)
 
-    def gate_parallel(self, cfg: dict) -> None:
-        """DeepSeek `--parallel N` and the engine this launch will run (settled just above, a self-upgrade included): an engine package from before the
-        flag stops at its start on it, so it is asked (`--help` names the flag) and, when it cannot, the launch goes on one at a time and says so in
-        one line.  The choice stays in the preset.  Unknown (the engine could not be asked): the flag is passed on, as for any engine."""
-        self.parallel_dropped = False
-        if cfg.get("arch") != "deepseek41" or not (self.s.parallel and self.s.parallel > 1):
-            return
-        from strata_control import dsv41_flags
-        if dsv41_flags.takes_parallel(cfg.get("exe")) is False:
-            self.parallel_dropped = True
-            text = (f"This DeepSeek engine ({Path(str(cfg.get('exe'))).parent.name or 'installed'}) is from before --parallel, so it answers one request at "
-                    f"a time and --parallel {self.s.parallel} is not used. Update the engine with `strata update` and start again to answer several at once.")
-            self.notices.append(text)
-            self.emit("config", text, None, level="warn")
-
     def apply_four_card(self, cfg: dict) -> None:
         """Four Radeon AI PRO R9700 cards and Qwen3.8-Flash-Next IQ3_S: the measured serving profile (strata_control/amd_four_card.py), filled
         in where the person chose nothing. Never stops a launch."""
         self.four_card_parallel = None
+        if self.is_native_strata_family():
+            return
         try:
             from strata_control import amd_four_card
             picked = cfg.get("gpu")
@@ -2993,8 +2865,6 @@ class Runner:
         from strata_control import profiles
         name = self.profile
         parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
-        if getattr(self, "parallel_dropped", False):         # DeepSeek: the engine in use is from before the flag (gate_parallel)
-            parallel = None
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
         if self.is_qwen4():
@@ -3005,7 +2875,7 @@ class Runner:
             parallel = None                                  # the slots Strata fills in by itself would keep the MTP: DFlash2 answers one request at a time
         if parallel and self.run_config_owns_slots(config):
             parallel = None                                  # the all-cards split engine's run config carries its lanes (--batch N, from --parallel N or its default): a profile override would only collide with them
-        sets = [f"host={acc.host_for(self.s.access)}", f"port={int(self.s.port)}"] + ([f"parallel={parallel}"] if parallel else [])
+        sets = [f"host={acc.host_for(self.s.access, self.s.listen)}", f"port={int(self.s.port)}"] + ([f"parallel={parallel}"] if parallel else [])
         try:
             current, _rev = profiles.load(name)
         except profiles.ProfileError:
@@ -3051,13 +2921,6 @@ class Runner:
             return False
         return "--batch" in args or "--slots" in args
 
-    def multi_file(self) -> bool:
-        """The chosen model is DeepSeek-V4.1-Flash (setup.py MULTI_FILE_FAMILIES): nine shards, its own engine; its own short tuner, and several conversations at once only when --parallel N is asked for."""
-        try:
-            return bool(self.s.family and self.catalog.strata.multi_family(self.s.family))
-        except Exception:                                    # noqa: BLE001
-            return False
-
     def run_backend(self, config: Path | None = None) -> str | None:
         """The backend this launch's engine runs on: the run config's own `backend` (setup writes it for everything but cuda), else the one detected on this computer; None counts as cuda."""
         if config is not None:
@@ -3070,8 +2933,6 @@ class Runner:
         return self.loop_backend()
 
     def catalog_parallel(self, config: Path | None = None) -> int | None:
-        if self.multi_file():                                # DeepSeek: one at a time unless --parallel N is asked for (never fitted to the card; and never --batch)
-            return None
         try:
             comp = self.catalog.computer()
             return fit_parallel_for(self.catalog, self.s, comp.main_vram_gb, self.run_backend(config)) if comp.usable_gpus else None
@@ -3079,49 +2940,6 @@ class Runner:
             return None
 
     # ---- 4. tuning
-    def tune_deepseek(self) -> None:
-        """DeepSeek-V4.1-Flash has its own short tuner (tools/dsv41/tune.py: the drafter on or off, the CPU threads; the RAM store sizes itself):
-        a few test runs of the engine, a result written into this launch's config, and the standard settings on any failure."""
-        s = self.s
-        cfg = getattr(self, "config_path", None)
-        if cfg is None:
-            self.emit("tune", "There are no DeepSeek settings to tune yet, so it starts with the standard ones.", 100, level="warn")
-            return
-        mode = "thorough" if s.tune == "thorough" else "quick"
-        argv = [sys.executable, str(Path(__file__).resolve().parents[2] / "tools" / "dsv41" / "tune.py"), "--config", str(cfg), "--mode", mode,
-                "--output", "json"]
-        self.emit("tune", "Tuning DeepSeek: it times a short question with your standard settings, then with the DSpark drafter on (and, if that helps, a shorter "
-                          "draft block) and the CPU threads set to your physical cores; each run loads the model once. It keeps only a clear gain. Close other heavy programs.", 0)
-        try:
-            p = self._spawn(argv)
-        except Exception as e:                           # noqa: BLE001 - a tune never stops a launch
-            self.emit("tune", f"The DeepSeek tuner could not start ({type(e).__name__}), so the standard settings run.", 100, level="warn")
-            return
-        lines: list[str] = []
-        reader = threading.Thread(target=lambda: lines.extend(p.stdout.readlines()), daemon=True)   # type: ignore[union-attr]
-        reader.start()
-        while p.poll() is None:
-            if self.cancel.is_set():
-                self._stop_children()
-                raise Cancelled()
-            time.sleep(1.0)
-        reader.join(timeout=3)
-        result = None
-        for line in reversed(lines):
-            try:
-                result = json.loads(line).get("result")
-                break
-            except (ValueError, AttributeError):
-                continue
-        if result is None:
-            self.tune_word = "failed"
-            self.emit("tune", "The DeepSeek tuner did not finish, so the standard settings run. Nothing was changed.", 100, level="warn")
-            return
-        self.tune_result = result
-        self.tune_word = "faster" if result.get("changed") else "already fastest"
-        s.tuned_at = time.strftime("%Y-%m-%d")
-        self.emit("tune", " ".join(result.get("lines") or ["Tuning finished."]), 100, level="info", word=self.tune_word)
-
     def tuning_applies(self) -> bool:
         """The launch can run "strata tune auto" for this model: the standard engines and the Qwen4 GGUF builds (UD-IQ3_XXS ...; the same tune works on their profile).
         Not Hy4-Flash, Inkling-2-Mini, Ling or the Qwen4 .strata builds: they have no tuning settings."""
@@ -3139,9 +2957,6 @@ class Runner:
         if not self.tuning_applies():                        # Hy4-Flash, Inkling-2-Mini, Ling and the Qwen4 .strata builds have no tuning knobs (#R1: it used to return here without a word and the launch went on as if tuned)
             if s.family not in ("hy4-flash", "inkling-2-mini"):
                 self.emit("tune", "Tuning skipped: this model has no tuning settings.", 100)
-            return
-        if self.multi_file():
-            self.tune_deepseek()
             return
         from strata_control import presets
         if not self.retune:
@@ -3376,6 +3191,7 @@ class Runner:
                 raise LaunchError(f"A model is already running: {what}. These choices are different.",
                                   "Add --restart to stop it and start these, or run `strata launch --stop` first.", 6)
         self._stop_first = [r["profile"] for r in same_port]
+        self._stop_own = own["profile"] if own and not self.retune else None
         self.checked()
         return None
 
@@ -3476,14 +3292,19 @@ class Runner:
             self.emit("start", f"Loading the model… {int(time.monotonic() - t0)} s", None)
         if "e" in box:
             self.end_failed_start()
-            raise LaunchError(f"The server could not start: {box['e']}", _log_hint(self.config_path, box["e"]), 6)
+            raise LaunchError(f"The server could not start: {box['e']}", self.helper_gone_next(box["e"]) or _log_hint(self.config_path, box["e"]), 6)
         r = box["r"]
+        if r.get("engine_fallback"):                        # #5400: the new engine could not start the model; the previous one was used again
+            self.emit("start", str(r.get("note") or ""), None, level="warn")
         if not r.get("ok"):
             text, nxt = explain_engine_exit(r, self.config_path, marks=self._marks, server_log=self.server_log_path(),
                                             shared_memory=self.shares_memory())
             self.end_failed_start()
             raise LaunchError(text, nxt, 6)
-        self.emit("start", "The model is loaded and answering.", 100)
+        # 0217 item 15: the start's own one-token answer (strata_control/readiness.py generation_ready) already built the graphics code, so the first answer of a person is not slow
+        # (m1002: 0.9 s); the note is only for a start that did not make one
+        warmed = bool(r.get("generation_ready"))
+        self.emit("start", "The model is loaded and answering." + (MAC_FIRST_ANSWER if not warmed and self.mac_first_start() else ""), 100)
         self.report_drafting()
 
     def probe_drafting(self) -> None:
@@ -3520,6 +3341,61 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - an explanation only
             return False
 
+    def helper_gone_next(self, error: object) -> str | None:
+        """The next step when the helper process that owns the engine was lost (T21), else None. The engine's log has nothing to say then."""
+        from strata_control import runtime
+        if runtime.HELPER_GONE not in str(error):
+            return None
+        try:
+            log = str(runtime._paths(self.profile)[2])      # noqa: SLF001 - the host log's own path
+        except Exception:                                    # noqa: BLE001
+            log = "the host log"
+        return (f"Run `strata launch` again. If it stops again, run `strata doctor` and send what it prints, together with the file {log}, "
+                "when you ask for help. Nothing was changed on your computer.")
+
+    def mac_first_start(self) -> bool:
+        """A Mac on the first start of a fresh engine (T22): the first answer builds the graphics code and takes about 10 seconds longer."""
+        if sys.platform != "darwin":
+            return False
+        if getattr(self, "engine_fresh", False):
+            return True
+        return self.engine_first_start_here()
+
+    def engine_first_start_here(self) -> bool:
+        """S11: the engine was installed by something else (the one-line installer, the app) and this is the first time it starts on this Mac: its graphics
+        code is built on the first answer, whoever fetched it. Remembered per engine file (path, size, time) in the launch state folder, so the note is
+        said once per engine and never again; False when the engine cannot be found."""
+        try:
+            found = self.engine_exe_path()
+            if not found:
+                return False
+            exe = Path(found)
+            st = exe.stat()
+            key = f"{exe}|{st.st_size}|{st.st_mtime_ns}"
+            mark = launch_dir() / "mac-engines-started.json"
+            try:
+                seen = json.loads(mark.read_text(encoding="utf-8"))
+                seen = seen if isinstance(seen, list) else []
+            except (OSError, ValueError):
+                seen = []
+            if key in seen:
+                return False
+            write_private(mark, [*seen[-20:], key])
+            return True
+        except Exception:                                    # noqa: BLE001 - a note is never a reason to stop a launch
+            return False
+
+    def engine_exe_path(self) -> str:
+        """The installed engine's program (the one a start uses): the run config's, else the installed engine component's."""
+        try:
+            exe = read_config(self.config_path).get("engine") if self.config_path else None
+            if exe:
+                return str(exe)
+        except (OSError, ValueError, TypeError):
+            pass
+        from strata_control import engine_component as ec
+        return str((ec.status().get("engine") or {}).get("exe") or "")
+
     def server_log_path(self) -> Path | None:
         try:
             from strata_control import runtime
@@ -3548,7 +3424,7 @@ class Runner:
         import socket
         port = int(self.s.port)
         busy = False
-        for host in ("127.0.0.1",):
+        for host in (("127.0.0.1",) if not (self.s.access == "address" and self.s.listen) else (self.s.listen,)):
             try:
                 with socket.create_connection((host, port), timeout=1.0):
                     busy = True
@@ -3576,7 +3452,7 @@ class Runner:
         try:
             import urllib.request
             headers = {"Authorization": f"Bearer {self.s.api_key}"} if self.s.api_key else {}
-            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{int(self.s.port)}/metrics", headers=headers), timeout=4) as resp:
+            with urllib.request.urlopen(urllib.request.Request(acc.local_url(self.s) + "/metrics", headers=headers), timeout=4) as resp:
                 info = (json.loads(resp.read().decode("utf-8", "replace")).get("engine") or {})
         except Exception:                                    # noqa: BLE001 - the line is a convenience
             return
@@ -3640,6 +3516,43 @@ class Runner:
         s = self.s
         return pick_row(self.catalog.rows(), s)
 
+    def drafter_part(self) -> dict | None:
+        """The DFlash2 drafter's row of the download plan, or None when nothing of it comes. ONE rule, the one the launch follows (ensure_drafter -> drafting_fetch.ensure_for), read from the
+        same run config the launch reads: a drafter file that is here is no download; the small tuned file is a download only while it is missing and the signed feed lists it for this
+        engine family; otherwise the standard drafter is downloaded (1.2 GB) and packed on this computer. ``gb``: what is downloaded, ``disk_gb``: what stays on the disk afterwards.
+        (0217 item 3: the plan used the installed model's summary, which has no arguments, so it looked for the drafter in another folder and listed one that was installed; and on a feed
+        without the tuned file it said 0.34 GB where the launch fetched 1.21 GB.)"""
+        from strata_control import drafting, drafting_fetch
+        _b, _cfg = self.installed_state()
+        if _b is not None and self.other_copy() is not None:
+            _cfg = None                                      # another data folder's copy: its drafter is not the one this launch uses
+        elif _b is not None:
+            _cfg = read_config(_b)                           # the run config itself (installed_state gives a summary without --pack, so the drafting folder was not found)
+        want = self.drafting_inputs(_cfg or {})
+        want["data_dir"] = want["data_dir"] or self.existing_data_dir() or self.catalog.data_dir()
+        sig = self.drafting_signals(_cfg or {}, want)
+        missing_stock = drafting.needs_pack(**want, **sig)
+        if not (missing_stock or drafting.needs_tuned(**want, **sig)):
+            return None                                      # a drafter is here: nothing to list
+        label = "the DFlash2 drafter"
+        offered = None
+        variant = None
+        if drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig):
+            variant = drafting.tuned_variant(want["backend"], want["model_name"])
+            key = (want["backend"], variant)
+            self.tuned_wanted = key
+            offered = self.tuned_offered.get(key)
+            if offered is None and self.look_up_feed:
+                offered = self.tuned_offered[key] = drafting_fetch.tuned_offered(feed=self.feed, backend=want["backend"], variant=variant)
+            if offered is not False:                         # listed by the feed, or not asked yet: the small file the launch tries first
+                gb = drafting.tuned_pack(variant).gb
+                return {"kind": "dflash2", "label": label, "gb": gb, "disk_gb": gb, "tuned": True, "variant": variant, "data_dir": str(want["data_dir"])}
+        if not missing_stock:
+            return None                                      # the standard pack is here and the feed has no tuned file: nothing comes
+        reads_q4 = want["backend"] != "sycl" and (drafting.installed_engine_exe() is None or drafting.engine_has_selector_q4())
+        disk = (drafting.PACK_BYTES + (drafting.CONVERTED_BYTES if reads_q4 else 0)) / 1e9
+        return {"kind": "dflash2", "label": label, "gb": drafting.DOWNLOAD_GB, "disk_gb": round(disk, 2), "tuned": False, "reads_q4": reads_q4, "data_dir": str(want["data_dir"])}
+
     def download_plan(self) -> dict:
         """What this launch would download, in numbers and words (nothing is changed): the model's missing files, and for a model that is
         not on this computer yet also the draft layer and the picture reader that setup fetches after it. 0 when everything is here."""
@@ -3682,16 +3595,9 @@ class Runner:
             except OSError:
                 pass
         try:
-            from strata_control import drafting
-            _b, _cfg = self.installed_state()
-            if _b is not None and self.other_copy() is not None:
-                _cfg = None                                  # another data folder's copy: its drafter is not the one this launch uses
-            want = self.drafting_inputs(_cfg or {})
-            want["data_dir"] = want["data_dir"] or self.existing_data_dir() or self.catalog.data_dir()
-            sig = self.drafting_signals(_cfg or {}, want)
-            if drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig):            # chosen DFlash2 (or Auto picking it) and the drafter (the tuned one, where the set has it) is not here: it is part of the download
-                parts.append({"kind": "dflash2", "label": "the DFlash2 drafter",
-                              "gb": drafting.tuned_pack(drafting.tuned_variant(want["backend"], want["model_name"])).gb if drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig) else drafting.DOWNLOAD_GB})
+            part = self.drafter_part()
+            if part is not None:
+                parts.append(part)
         except Exception:                                    # noqa: BLE001 - the plan still shows the rest
             pass
         gap = self.ready_pack_gap() if st.own_files else None
@@ -3700,42 +3606,28 @@ class Runner:
             # said "nothing to download" and setup then asked for 129 GB): count what setup will fetch
             parts = [p for p in parts if p["kind"] != "weights"] + [{"kind": "weights", "label": "the ready-made pack", "gb": gap["gb"]}]
         intel = self.intel_chosen()
-        if intel:                                            # the Intel route builds the pack from the files and fetches no draft layer, picture reader or drafter
-            parts = [p for p in parts if p["kind"] not in ("mtp", "mmproj", "dflash2")]
-        if self.multi_file() and st.own_files and s.model:
-            # DeepSeek with the person's own shards: setup still fetches the shared files that are not here (the Engram, the DSpark drafter, the picture file); count
-            # them with the same search setup makes (setup.dsv41_shared_missing), so the plan is the download (0.2.9.1: "Nothing to download" and then 8 GB)
-            try:
-                mod = self.catalog.strata.setup_module()
-                data = Path(s.data_dir) if s.data_dir else (self.existing_data_dir() or self.catalog.data_dir())
-                labels = {getattr(mod, "DSV41_DSPARK", ""): "the DSpark drafter", getattr(mod, "DSV41_ISTA_ENGRAM", ""): "the n-gram table",
-                          getattr(mod, "DSV41_MMPROJ", ""): "the picture reader"}
-                for name, size in mod.dsv41_shared_missing(s.model, Path(data) / "models", s.model_path, vision=s.vision not in ("off", "no")):
-                    if size >= 5e7:
-                        parts.append({"kind": "shared", "label": labels.get(name, name), "gb": round(size / 1e9, 1)})
-            except Exception:                                # noqa: BLE001 - the plan still shows the rest
-                pass
+        if intel:                                            # the Intel route builds the pack from the files and fetches no draft layer or picture reader; its tuned drafter (0.52 GB) IS fetched (S5: p1006 did, the plan said nothing)
+            parts = [p for p in parts if p["kind"] not in ("mtp", "mmproj")]
         gb = round(sum(p["gb"] for p in parts), 1)
         engine, here = True, []
-        if s.family != "deepseek41":  # DeepSeek reports its separate engine package in dsv41_plan.
-            try:
-                shape = self.model_shape()
-                if shape:
-                    from strata_control import shape_engine
-                    try:
-                        found = shape_engine.find(shape, Path(self.components_dir) if self.components_dir else None, full=False, title=self.model_title())
-                        engine = bool(found.usable)
-                        here = [found.version] if found.installed and found.version else []
-                    except engine_component.EngineIntegrityError:
-                        engine, here = False, ["installed"]          # an engine is here that did not pass the check: said as such below
-                    except engine_component.EngineMissing:
-                        engine, here = False, []                     # none for this model's shape here: the plan says it is downloaded first (it used to say nothing: the error left engine True)
-                else:
-                    report = engine_component.status(Path(self.components_dir) if self.components_dir else None)
-                    engine = bool(report.get("usable"))
-                    here = [str(i.get("version")) for i in report.get("installed") or [] if i.get("version")]
-            except Exception:                                    # noqa: BLE001 - the plan must not fail on this
-                pass
+        try:
+            shape = self.model_shape()
+            if shape:
+                from strata_control import shape_engine
+                try:
+                    found = shape_engine.find(shape, Path(self.components_dir) if self.components_dir else None, full=False, title=self.model_title())
+                    engine = bool(found.usable)
+                    here = [found.version] if found.installed and found.version else []
+                except engine_component.EngineIntegrityError:
+                    engine, here = False, ["installed"]          # an engine is here that did not pass the check: said as such below
+                except engine_component.EngineMissing:
+                    engine, here = False, []                     # none for this model's shape here: the plan says it is downloaded first (it used to say nothing: the error left engine True)
+            else:
+                report = engine_component.status(Path(self.components_dir) if self.components_dir else None)
+                engine = bool(report.get("usable"))
+                here = [str(i.get("version")) for i in report.get("installed") or [] if i.get("version")]
+        except Exception:                                    # noqa: BLE001 - the plan must not fail on this
+            pass
         if gb < 0.05:
             text = ("Nothing to download: your model files are used where they are." if st.own_files
                     else "Nothing to download: the model is already on this computer.")
@@ -3755,8 +3647,6 @@ class Runner:
                 text += (f" This is a ready-made pack, and setup takes it from its own folder ({gap['folder']}), not from where your files are. "
                          "Copy or link your pack there to use it as it is" +
                          (f"; only {gap['free_gb']:.0f} GB are free on that drive, so choose a bigger drive with --data-dir" if gap.get("free_gb") is not None and gap["free_gb"] < gap["gb"] else "") + ".")
-            if any(p["label"] == "the DSpark drafter" for p in parts if p["kind"] == "shared"):
-                text += " The drafter is part of the model's prepared data and is fetched even with --dspark off."
             if any(p["kind"] == "mmproj" for p in parts):
                 from strata_control import inkling_family
                 reader_file = ("Hy4-Flash-Vision.strata" if self.is_hy4()
@@ -3865,13 +3755,6 @@ class Runner:
 
     def plan(self) -> dict:
         s = self.s
-        self.check_own_files()
-        if s.family == "qwen38_dense":
-            return {"profile":self.profile,"settings":s.to_dict(with_key=False),"warnings":[],"flags":S.flags_text(s),
-                    "model":{"title":"Qwen3.8-27B dense native trial","family":s.family,"model":"local","own_files":True,"folder":s.model_path},
-                    "download":{"gb":0,"parts":[],"text":"No model or helper downloads. Existing signed native component required."},
-                    "drafting":"Off; MTP tensors are ignored.","steps":["verify signed helper","register original GGUF","start native service"],
-                    "execution_compatibility":"unverified","long_context_quality":"unqualified","would_write":False}
         self.keep_saved_off()                                # the plan names the drafter the start will run
         self.keep_saved_word()
         self.check_own_files()
@@ -3895,12 +3778,7 @@ class Runner:
         model = {"title": title, "family": s.family, "model": s.model, "model_gb": row.download_gb if row is not None else None,
                  "own_files": bool(s.model_path), "folder": s.model_path}
         out = {"profile": self.profile, "settings": s.to_dict(with_key=False), "warnings": warns,
-               "flags": S.flags_text(s), "steps": list(STAGES), "model": model, "download": download, "drafting": self.drafting_plan_line(),
-               "speed": self.speed_line()}
-        if self.multi_file():
-            out["placement"] = self.placement()
-            if self.s.parallel and self.s.parallel > 1:      # only when asked for: a plan without --parallel is what it was
-                out["parallel"] = self.parallel_plan()
+               "flags": S.flags_text(s), "steps": list(STAGES), "model": model, "download": download, "drafting": self.drafting_plan_line()}
         if S.is_hy4_gguf(s):
             from strata_control import tune_knobs
             preview = {"arch": "hy4-flash", "backend": "cuda", "exe": s.engine_path,
@@ -3913,54 +3791,6 @@ class Runner:
                                   "borrow": preview["env"].get("STRATA_HY4_FLASH_PREFILL_BORROW") == "1",
                                   "residual": preview["env"].get("STRATA_HY4_FLASH_PREFILL_LM_R", "host")}
         return out
-
-    def parallel_plan(self) -> dict:
-        """DeepSeek `--parallel N` for --plan: how many conversations at once, and in plain words what it does with the measured numbers
-        (strata_control/dsv41_parallel.py).  Nothing is changed."""
-        from strata_control import dsv41_parallel
-        return {"requested": self.s.parallel, "conversations": dsv41_parallel.clamp(self.s.parallel),
-                "lines": dsv41_parallel.explain(self.s.parallel, self.s.context)}
-
-    def resolved_speed(self) -> tuple[str, bool] | None:
-        """DeepSeek's speed: ("faster" | "full", whether it is the default for this PC); None for any other model. The default is the engine's own
-        rule (`--experts auto`: 5 when the cards used total 16 GiB or less); only an explicit choice is written as --experts."""
-        if not self.multi_file() or not self.speed_engine_ok():
-            return None
-        try:
-            default = faster_by_default(self.catalog.computer(), self.s)
-        except Exception:                                    # noqa: BLE001 - when the cards cannot be read, the engine's own default stands
-            default = False
-        if self.s.speed in S.SPEED_MODES:
-            return self.s.speed, (self.s.speed == "faster") == default
-        return ("faster" if default else "full"), True
-
-    def speed_engine_ok(self, exe=None) -> bool:
-        """The DeepSeek engine this launch will run takes --experts (0.1.50 or newer; the self-upgrade normally brings it first, but nothing relies
-        on that). `exe`: the engine a config names; else the one launch finds. No engine yet, or an older one: False, and the Speed choice stays out."""
-        if exe is None:
-            try:
-                exe = self.dsv41_engine_found()[0]
-            except Exception:                                # noqa: BLE001
-                exe = None
-        return engine_takes_experts(exe)
-
-    def experts_flag(self, exe=None) -> int | None:
-        """The engine's --experts for this launch: 5 or 6 only when the person chose and the engine takes it; None (nothing is passed, the engine's
-        `--experts auto` decides) when they did not, for an engine that is too old, and for a model that has no such choice."""
-        if not self.multi_file() or self.s.speed not in S.SPEED_MODES or not self.speed_engine_ok(exe):
-            return None
-        return 5 if self.s.speed == "faster" else 6
-
-    def speed_line(self, engine_experts: int | None = None) -> str:
-        """The speed line of --plan and of the summary, in plain words, with the quality note when it is Faster. `engine_experts`: what the
-        running engine said at its start ("experts per word: N"); it wins over the rule above, so the words are always the engine's."""
-        speed = self.resolved_speed()
-        if speed is None:
-            return ""
-        if engine_experts is not None and not self.s.speed:
-            speed = ("faster" if engine_experts < 6 else "full", True)
-        text = "Speed: " + S.speed_words(speed[0], speed[1])
-        return text + (". " + S.FASTER_NOTE if speed[0] == "faster" else "")
 
     def feed_without_draft_layer(self, family: str | None = None) -> bool:
         """A model of the signed feed whose entry says `drafter: none` (strata_control/feed_models.py puts it on the family): nothing drafts, whatever Auto would pick for a Flash-Next model.
@@ -4001,6 +3831,8 @@ class Runner:
         a card near a class line where setup and the start read the context differently): setup runs again and fetches the layer with its own download
         lines, then the start decides again. Offline (setup goes on without the layer) or a server that does not answer: the start goes on without, with
         the start's own line. Never stops the launch."""
+        if self.is_native_strata_family():                   # no MTP layer to fetch: drafter is embedded in the .strata file
+            return base_path
         from strata_control import drafting
         try:
             cfg = read_config(base_path)
@@ -4031,6 +3863,25 @@ class Runner:
         if any(tail in str(line) for line in lines or []):
             self._mtp_offline = True
 
+    last_run: str = ""
+
+    def say_last_run(self) -> None:
+        """0217 item 7 (P4b, p1004): when the last run of this launch did not end normally (serve/lastrun.py: the marker its server left, the user journal for systemd-oomd), the paragraph the
+        server wrote to its log is also shown here: a persistent note under the Launch screen's rows, a line of --no-tui, and (Result.last_run) the monitor's first minute. The text is
+        lastrun's own (without its log prefix); nothing is changed (the server still reads the marker and replaces it at its start). Never raises, never stops a launch."""
+        try:
+            from serve import lastrun
+            if not _on_linux() or os.environ.get("STRATA_LASTRUN") == "0":
+                return
+            old = json.loads(lastrun.marker_path(self.profile).read_text(encoding="utf-8"))
+            words = lastrun.previous_end_words(old).removeprefix("[strata] ")
+        except Exception:                                    # noqa: BLE001 - a nicety, never a reason for a start to fail
+            return
+        if words:
+            self.last_run = words
+            self.notices.append(words)
+            self.emit("note", words, None, level="warn")
+
     def say_mtp_offline(self, base_path: Path) -> None:
         """Once per launch: the draft layer could not be downloaded offline and the start has no other drafter (drafting.MTP_OFFLINE_NOTE, shown like the
         DFlash2 drafter's offline line). The start's own "Drafting: off (no drafter is downloaded yet)" stays as it is."""
@@ -4045,6 +3896,10 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - a note is never a reason to stop a launch
             return
         self._mtp_offline_said = True
+        df2 = getattr(self, "_df2_offline", None)
+        if df2:                                              # this launch's drafter is DFlash2 (0217 item 10): its sentence stays the last Model line, not the draft layer's
+            self.emit("model", df2, None, level="warn")
+            return
         self.notices.append(drafting.MTP_OFFLINE_NOTE)
         self.emit("model", drafting.MTP_OFFLINE_NOTE, None, level="warn")
 
@@ -4124,10 +3979,6 @@ class Runner:
             return "Drafting: off" if str(self.s.drafting or "").strip().lower() == "off" else "Drafting: DFlash 2 (a file beside the model)"
         if self.feed_without_draft_layer():                  # the model list says this model has no draft layer: setup fetches none and the engine starts without a drafter
             return drafting.summary_line(drafting.Decision("off", "off"))
-        if self.multi_file():                                # DeepSeek drafts with its own DSpark drafter (the --dspark auto the config writes), not MTP
-            if sys.platform == "darwin":
-                return "Drafting: off (DeepSeek's drafter was not faster on a Mac)"
-            return "Drafting: DSpark (used when it speeds up answers on this computer)"
         try:
             base, cfg = self.installed_state()
             want = self.drafting_inputs(cfg or {})
@@ -4142,165 +3993,31 @@ class Runner:
         except Exception:                                    # noqa: BLE001
             return ""
 
-    def dsv41_engine_missing(self, cfg: dict) -> bool:
-        """An installed DeepSeek model whose config names an engine that is gone (an older package folder an update removed, or another install's) while
-        this install has no DeepSeek engine package either: not 'already installed' - setup runs, which fetches the package through the feed or says in
-        one plain line what to do (--dsv41-package, or the engine-dsv41 folder), instead of the start failing on a missing file."""
-        if cfg.get("arch") != "deepseek41":
-            return False
-        exe = str(cfg.get("exe") or "")
-        if exe and Path(exe).is_file():
-            return False
-        return self.dsv41_engine_found()[0] is None
-
-    def use_own_dsv41_engine(self, cfg: dict) -> None:
-        """DeepSeek: the run config's engine is the DeepSeek engine package of THIS install (engine-dsv41/ here), not the path the installed model's
-        config was written with: that config can come from another Strata install on this computer (the model is shared between installs) or name
-        an older package folder that an update has replaced.  Only when this install has no package does the config's own path stay."""
-        if cfg.get("arch") != "deepseek41":
-            return
-        found, _known = self.dsv41_engine_found()
-        if found is None:
-            return
-        found = self.upgrade_dsv41_engine(found)
-        old = str(cfg.get("exe") or "")
-        choice = getattr(self, "dsv41_choice", None)
-        if choice and choice[0] == str(found):
-            self.emit("engine", f"DeepSeek engine: {found} ({choice[1]}).", None)
-        if os.path.normcase(os.path.normpath(old)) != os.path.normcase(os.path.normpath(str(found))):
-            cfg["exe"] = str(found)
-            if old:
-                self.notices.append("DeepSeek runs on this install's own engine package, not the one the model's earlier settings named.")
-        libs = [d for d in (cfg.get("lib_dirs") or []) if "engine-dsv41" not in str(d)]
-        from strata_control import dsv41_engine
-        cfg["lib_dirs"] = [*libs, *dsv41_engine.lib_dirs(found)]     # its own folder, and rocm/bin for a Windows HIP package
-
-    def upgrade_dsv41_engine(self, found: Path) -> Path:
-        """The installed DeepSeek engine stays as it is: a launch never reaches the update feed and never installs, replaces or removes an engine
-        (owner, 11-01: an engine update is the person's choice, `strata update`, and never beside a loaded model; test_no_acquisition). What it
-        does is local: when the last check found a newer DeepSeek engine, one quiet line says so."""
-        try:
-            from strata_control import engine_update
-            line = engine_update.notice_line(None, "Update with `strata update` when no model is running.")
-            found_notice = engine_update.notice(None)
-            if line and found_notice and found_notice.get("dsv41") and line not in self.notices:
-                self.notices.append(line)
-        except Exception:                                    # noqa: BLE001 - a nicety
-            pass
-        return found
-
-    def dsv41_engine_found(self) -> tuple[Path | None, bool | None]:
-        """(strata-dsv41 already installed, or None; whether the engine can be told at all).  Looks where setup puts DeepSeek's own engine package
-        (engine-dsv41/ beside the engine, in Strata's own folder, and in the data folder), and at STRATA_DSV41_EXE (a build of your own)."""
-        from strata_control import dsv41_engine
-        own = (os.environ.get("STRATA_DSV41_EXE") or "").strip()
-        if own:
-            return (Path(own) if Path(own).is_file() else None), True
-        # The install this Terminal RUNS from (STRATA_INSTALL_DIR, else the folder its strata_cli comes from) and the install the model's settings live in
-        # (catalog.root: the first remembered install, which after an update or on a computer with several installs can be an older one) can both hold a
-        # DeepSeek engine package: the NEWEST version wins, the running Terminal's own on a tie, and the answer is logged.
-        roots: list[Path] = []
-        for r in (os.environ.get("STRATA_INSTALL_DIR"), self.catalog.src, self.catalog.root):
-            if r and not any(os.path.normcase(os.path.normpath(str(r))) == os.path.normcase(os.path.normpath(str(x))) for x in roots):
-                roots.append(Path(r))
-        picks = []
-        for i, r in enumerate(roots):
-            exe = dsv41_engine.find(r / dsv41_engine.DIR)
-            if exe is not None:
-                picks.append((dsv41_engine.version_key(exe.parent.name), -i, exe, r))
-        if picks:
-            best = max(picks, key=lambda t: (t[0], t[1]))
-            why = ("this Terminal's own folder" if best[3] == roots[0] or best[3] == Path(self.catalog.src) else "the install the model's settings came from")
-            if len(picks) > 1:
-                why += f", the newest of {len(picks)} packages"
-            self.dsv41_choice = (str(best[2]), why)
-            return best[2], True
-        folders: list[Path] = [Path(self.catalog.root) / dsv41_engine.DIR]       # (nothing there: the older places, as before)
-        try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
-            exe = (rep.get("engine") or {}).get("exe") if rep.get("usable") else None
-            if exe:
-                folder = Path(str(exe)).parent
-                folders += [folder.parent / dsv41_engine.DIR]
-                try:
-                    folders.append(self.catalog.strata.setup_module().dsv41_engine_dir(folder))
-                except Exception:                            # noqa: BLE001
-                    pass
-                known = True
-            else:
-                known = None
-        except Exception:                                    # noqa: BLE001
-            known = None
-        try:                                                 # where the setup this Terminal runs puts it (its own engine folder, or Strata's folder)
-            mod = self.catalog.strata.setup_module()
-            folders += [Path(self.catalog.root) / dsv41_engine.DIR,      # setup runs here in the app's installer mode: its home() is this folder
-                        mod.dsv41_engine_dir(Path(mod.ROOT) / "engine"), Path(mod.home()) / dsv41_engine.DIR]
-        except Exception:                                    # noqa: BLE001
-            pass
-        try:
-            folders.append((Path(self.s.data_dir) if self.s.data_dir else self.catalog.data_dir()) / dsv41_engine.DIR)
-        except Exception:                                    # noqa: BLE001
-            pass
-        for f in folders:
-            found = dsv41_engine.find(f)
-            if found is not None:
-                return found, True
-        for f in folders[:1]:                                # the engine's own folder: an all-in-one package carries it
-            for n in ("strata-dsv41", "strata-dsv41.exe"):
-                if (f.parent / n).is_file():
-                    return f.parent / n, True
-        return None, known
-
-    def dsv41_engine(self) -> bool | None:
-        """Whether the installed engine carries strata-dsv41 (True / False); None when no engine is installed yet or it cannot be told."""
-        found, known = self.dsv41_engine_found()
-        return True if found is not None else (False if known else None)
-
-    def placement(self) -> dict:
-        """Where DeepSeek-V4.1-Flash would go on this computer's cards (strata_control/dsv41_fit.py): the cards this launch names, else every
-        card that counts; the real numbers in plain words, with the n-gram table's SSD note and the RAM / disk warnings (never a refusal)."""
-        s = self.s
-        hw = self.catalog.hardware()
-        try:
-            data = Path(s.data_dir) if s.data_dir else self.catalog.data_dir()
-            free = None if (s.model_path or self.model_state().remaining_gb < 1) else self.catalog.disk_free(data)
-        except Exception:                                    # noqa: BLE001 - a plan that cannot read the disk still shows the rest
-            free = None
-        p = self.catalog.strata.dsv41_plan(hw, free, s.gpus, model=s.model)
-        warnings = list(p["warnings"])
-        found, known = self.dsv41_engine_found()
-        engine = True if found is not None else (False if known else None)
-        if found is not None:
-            ver = next((part for part in (found.parent.name.split("-")[0], ) if part[:1].isdigit()), "")
-            p["lines"].append("DeepSeek engine: installed" + (f", {ver}" if ver else "") + ".")
-        if engine is False:
-            warnings.append("DeepSeek runs on its own engine package (about 430 MB, separate from the Strata engine): setup downloads it first. "
-                            "If it cannot be fetched, setup stops with a message before the model is downloaded.")
-        return {"verdict": p["verdict"], "lines": p["lines"], "warnings": warnings, "cards": p["cards"], "args": p["args"],
-                "engine_has_dsv41": engine,
-                "experts_in_vram": p["experts_in_vram"], "experts_total": p["experts_total"], "vram_experts_gb": p["vram_experts_gb"],
-                "cpu_experts_gb": p["cpu_experts_gb"], "ram_needed_gb": p.get("ram_needed_gb"), "engram_gb": p["engram_gb"],
-                "download_gb": p["download_gb"], "measured": p["measured"]}
-
     def run(self, *, start: bool = True) -> Result:
         self.restart_after = start
         self.keep_saved_off()
         self.keep_saved_word()                               # a restart with no word keeps the saved one (it was written as null before)
         try:
             self.check_own_files()                         # a wrong --model-path is said before the engine is downloaded
+            if start and self.s.access == "address":       # #5917: an address that left this computer stops here, never a silent 0.0.0.0
+                problem = acc.listen_problem(self.s.listen)
+                if problem:
+                    raise LaunchError(problem, "", 2)
             if start:
                 reused = self.check_serving()                # before anything is downloaded or stopped
                 if reused is not None:
                     return reused
+                self.say_last_run()                          # 0217 item 7: what happened to the last run is on the screen, not only in the server log
             self.ensure_engine()
             self.check_cancel()
+            if start:
+                self.stop_before_setup()
+                self.check_cancel()
             base = self.ensure_model()
             self.check_cancel()
-            if self.s.family != "qwen38_dense":
-                self.ensure_drafter(base)
-                base = self.fetch_missing_drafter(base)
-                self.say_mtp_offline(base)
+            self.ensure_drafter(base)
+            base = self.fetch_missing_drafter(base)
+            self.say_mtp_offline(base)
             self.check_cancel()
             self.check_saved_state_readable()
             self.emit("config", "Writing this launch's settings…")
@@ -4313,8 +4030,7 @@ class Runner:
                 self.emit("done", text, 100, level="warn")
                 return Result(self.profile, [], self.s.api_key, None, self.notices + [text], str(cfg), serving=False,
                               engine_problem=self.engine_problem, final_text=text)
-            if self.s.family != "qwen38_dense":
-                self.tune()
+            self.tune()
             self.check_cancel()
             if not start:
                 return Result(self.profile, [], self.s.api_key, self.tune_word, self.notices, str(cfg))
@@ -4322,7 +4038,7 @@ class Runner:
             self.save_choices()
             tunnel = self.open_access()
             urls = acc.urls_for(self.s, tunnel_url=tunnel)
-            res = Result(self.profile, urls, self.s.api_key, self.tune_word, self.notices, str(cfg), tunnel)
+            res = Result(self.profile, urls, self.s.api_key, self.tune_word, self.notices, str(cfg), tunnel, last_run=self.last_run)
             self.emit("done", "Strata is serving.", 100, urls=urls)
             return res
         except Cancelled:
@@ -4338,140 +4054,8 @@ class Runner:
         acc.stop_tunnel(self.profile)
         return out
 
-    def say_drafter_offline(self, want: dict, sig: dict) -> None:
-        """No internet and the DFlash2 drafter is not on this computer: one sentence in the drafter's own words, what the model starts with, and the file to copy in."""
-        from strata_control import drafting, drafting_fetch
-        then = "starts with the draft layer instead" if want.get("mtp_here") is not False else "starts without it"
-        tuned = drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig)
-        note = drafting_fetch.offline_files_note(want["data_dir"], tuned=tuned, variant=drafting.tuned_variant(want["backend"], want["model_name"]),
-                                                 engine_reads_q4=want["backend"] != "sycl")
-        text = f"There is no internet connection, so the DFlash2 drafter can't be downloaded now. The model {then}. {note}"
-        self._df2_offline = text
-        self.notices.append(text)
-        self.emit("model", text, None, level="warn")
-
-
-    def helper_gone_next(self, error: object) -> str | None:
-        """The next step when the helper process that owns the engine was lost (T21), else None. The engine's log has nothing to say then."""
-        from strata_control import runtime
-        if runtime.HELPER_GONE not in str(error):
-            return None
-        try:
-            log = str(runtime._paths(self.profile)[2])      # noqa: SLF001 - the host log's own path
-        except Exception:                                    # noqa: BLE001
-            log = "the host log"
-        return (f"Run `strata launch` again. If it stops again, run `strata doctor` and send what it prints, together with the file {log}, "
-                "when you ask for help. Nothing was changed on your computer.")
-
-
-    def mac_first_start(self) -> bool:
-        """A Mac on the first start of a fresh engine (T22): the first answer builds the graphics code and takes about 10 seconds longer."""
-        if sys.platform != "darwin":
-            return False
-        if getattr(self, "engine_fresh", False):
-            return True
-        return self.engine_first_start_here()
-
-
-    def engine_first_start_here(self) -> bool:
-        """S11: the engine was installed by something else (the one-line installer, the app) and this is the first time it starts on this Mac: its graphics
-        code is built on the first answer, whoever fetched it. Remembered per engine file (path, size, time) in the launch state folder, so the note is
-        said once per engine and never again; False when the engine cannot be found."""
-        try:
-            found = self.engine_exe_path()
-            if not found:
-                return False
-            exe = Path(found)
-            st = exe.stat()
-            key = f"{exe}|{st.st_size}|{st.st_mtime_ns}"
-            mark = launch_dir() / "mac-engines-started.json"
-            try:
-                seen = json.loads(mark.read_text(encoding="utf-8"))
-                seen = seen if isinstance(seen, list) else []
-            except (OSError, ValueError):
-                seen = []
-            if key in seen:
-                return False
-            write_private(mark, [*seen[-20:], key])
-            return True
-        except Exception:                                    # noqa: BLE001 - a note is never a reason to stop a launch
-            return False
-
-
-    def engine_exe_path(self) -> str:
-        """The installed engine's program (the one a start uses): the run config's, else the installed engine component's."""
-        try:
-            exe = read_config(self.config_path).get("engine") if self.config_path else None
-            if exe:
-                return str(exe)
-        except (OSError, ValueError, TypeError):
-            pass
-        from strata_control import engine_component as ec
-        return str((ec.status().get("engine") or {}).get("exe") or "")
-
-
-    def drafter_part(self) -> dict | None:
-        """The DFlash2 drafter's row of the download plan, or None when nothing of it comes. ONE rule, the one the launch follows (ensure_drafter -> drafting_fetch.ensure_for), read from the
-        same run config the launch reads: a drafter file that is here is no download; the small tuned file is a download only while it is missing and the signed feed lists it for this
-        engine family; otherwise the standard drafter is downloaded (1.2 GB) and packed on this computer. ``gb``: what is downloaded, ``disk_gb``: what stays on the disk afterwards.
-        (0217 item 3: the plan used the installed model's summary, which has no arguments, so it looked for the drafter in another folder and listed one that was installed; and on a feed
-        without the tuned file it said 0.34 GB where the launch fetched 1.21 GB.)"""
-        from strata_control import drafting, drafting_fetch
-        _b, _cfg = self.installed_state()
-        if _b is not None and self.other_copy() is not None:
-            _cfg = None                                      # another data folder's copy: its drafter is not the one this launch uses
-        elif _b is not None:
-            _cfg = read_config(_b)                           # the run config itself (installed_state gives a summary without --pack, so the drafting folder was not found)
-        want = self.drafting_inputs(_cfg or {})
-        want["data_dir"] = want["data_dir"] or self.existing_data_dir() or self.catalog.data_dir()
-        sig = self.drafting_signals(_cfg or {}, want)
-        missing_stock = drafting.needs_pack(**want, **sig)
-        if not (missing_stock or drafting.needs_tuned(**want, **sig)):
-            return None                                      # a drafter is here: nothing to list
-        label = "the DFlash2 drafter"
-        offered = None
-        variant = None
-        if drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig):
-            variant = drafting.tuned_variant(want["backend"], want["model_name"])
-            key = (want["backend"], variant)
-            self.tuned_wanted = key
-            offered = self.tuned_offered.get(key)
-            if offered is None and self.look_up_feed:
-                offered = self.tuned_offered[key] = drafting_fetch.tuned_offered(feed=self.feed, backend=want["backend"], variant=variant)
-            if offered is not False:                         # listed by the feed, or not asked yet: the small file the launch tries first
-                gb = drafting.tuned_pack(variant).gb
-                return {"kind": "dflash2", "label": label, "gb": gb, "disk_gb": gb, "tuned": True, "variant": variant, "data_dir": str(want["data_dir"])}
-        if not missing_stock:
-            return None                                      # the standard pack is here and the feed has no tuned file: nothing comes
-        reads_q4 = want["backend"] != "sycl" and (drafting.installed_engine_exe() is None or drafting.engine_has_selector_q4())
-        disk = (drafting.PACK_BYTES + (drafting.CONVERTED_BYTES if reads_q4 else 0)) / 1e9
-        return {"kind": "dflash2", "label": label, "gb": drafting.DOWNLOAD_GB, "disk_gb": round(disk, 2), "tuned": False, "reads_q4": reads_q4, "data_dir": str(want["data_dir"])}
-
-
-    def say_last_run(self) -> None:
-        """0217 item 7 (P4b, p1004): when the last run of this launch did not end normally (serve/lastrun.py: the marker its server left, the user journal for systemd-oomd), the paragraph the
-        server wrote to its log is also shown here: a persistent note under the Launch screen's rows, a line of --no-tui, and (Result.last_run) the monitor's first minute. The text is
-        lastrun's own (without its log prefix); nothing is changed (the server still reads the marker and replaces it at its start). Never raises, never stops a launch."""
-        try:
-            from serve import lastrun
-            if not _on_linux() or os.environ.get("STRATA_LASTRUN") == "0":
-                return
-            old = json.loads(lastrun.marker_path(self.profile).read_text(encoding="utf-8"))
-            words = lastrun.previous_end_words(old).removeprefix("[strata] ")
-        except Exception:                                    # noqa: BLE001 - a nicety, never a reason for a start to fail
-            return
-        if words:
-            self.last_run = words
-            self.notices.append(words)
-            self.emit("note", words, None, level="warn")
-
-
 
 from strata_control.models import ISSUE_WORDS, plain_issue   # noqa: E402,F401  (one wording for the app, the Terminal and `models import`)
-
-
-def _on_linux() -> bool:
-    return sys.platform.startswith("linux")
 
 
 def _read_json(path: Path) -> dict | None:

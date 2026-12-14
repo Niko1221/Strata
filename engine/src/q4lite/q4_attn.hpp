@@ -59,10 +59,6 @@ struct AttnState {
     uint16_t* v_scale = nullptr;
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q4 = nullptr;           // q4_0: K and V both rotated q4_0 (k_q4, v_q4), queries rotated, output rotated back
-    // PHOTON 3-level persistent per-layer hierarchy (c1/r1/c2/r2; CUDA-Graph safe, O(1) tail updates)
-    void* photon_state = nullptr;
-    uint64_t photon_state_bytes = 0;
-
     SealKvState seal;                  // --kv seal4 | seal2: Blackwell Block-16 FWHT-128 + Lloyd-Max KV cache
     // STRATA_HALO_Q4 (fast form): compact INT8 indexer blocks + 16-block upper-bound envelopes (null when switch off / exact)
     void* ix_i8 = nullptr;
@@ -108,9 +104,6 @@ struct AttnScratch {
     float* attn = nullptr;             // [max_n][nh*hd]
     float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials
     float* v_rot = nullptr;            // [max_n][nkv*hd] the rotated V of --kv k8v4 / q4_0 (null otherwise)
-    void* photon_work = nullptr;       // pre-allocated PHOTON 3-level scratch (ub2..tau1) for up to kAttnVerifyMax queries
-    uint64_t photon_work_bytes = 0;
-
     void* tp_buf = nullptr;            // STRATA_HALO_Q4 (fast form): two-pass INT8 QSA scratch (null when switch off / exact / max_n < 16)
     int max_n = 0, max_blocks = 0, cap = 0, sel_batch = 256, attn_batch = 32;
 };

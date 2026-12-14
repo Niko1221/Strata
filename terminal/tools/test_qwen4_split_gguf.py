@@ -77,17 +77,6 @@ def write_fixture(path: Path) -> dict[str, np.ndarray]:
 
 
 class TrunkView(unittest.TestCase):
-    def test_hakua_keeps_geometry_without_loading_the_draft(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
-            src, out = Path(td) / "original.gguf", Path(td) / "trunk.gguf"
-            write_fixture(src)
-            self.assertEqual(SPLIT.split_streaming(src, out, keep_geometry=True), 0)
-            r = gguf.GGUFReader(str(out))
-            self.assertEqual(r.fields["qwen4exp.block_count"].contents(), 3)
-            self.assertEqual(r.fields["qwen4exp.nextn_predict_layers"].contents(), 1)
-            self.assertEqual(len(r.fields["qwen4exp.attention.compress_ratios"].contents()), 3)
-            self.assertFalse(any(t.name.startswith("blk.2.") or t.name == "per_layer_token_embd.weight" for t in r.tensors))
-
     def test_trunk_metadata_and_splits(self):
         # ignore_cleanup_errors: Windows cannot delete a file while a memory map of it is open (WinError 32); the maps are dropped below, this is the safety net
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:

@@ -7,7 +7,6 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
-import { harnessFixtureEnvironment } from './helpers/harness-environment.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
@@ -254,7 +253,7 @@ async function rig(t, { window = 32768, charsPerToken = 3, noCount = false, remo
     localInstances: () => remote ? [] : [{ id: 'i', label: 'S', baseUrl: worker.url, modelId: 'scripted-model', context: window, slots: 2 }],
     connections: () => remote ? [{ id: 'summary-test', name: 'Summary test', protocol: 'openai-chat', baseUrl: worker.url,
       models: [{ id: 'scripted-model', contextMax: window, reasoning: false }] }] : [],
-    env: harnessFixtureEnvironment(dir), startTimeoutMs: 90_000 });
+    env: process.env, startTimeoutMs: 90_000 });
   t.after(async () => { await bridge.close(); await worker.close(); try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
   const send = async (message) => { const frames = []; await bridge.runTurn({ chatId: 'c', message, workspacePath: ws, mode: 'bypass', choice, onFrame: f => frames.push(f) }); return frames; };
   const harnessLog = () => { try { return readFileSync(join(dir, 'agent', 'harness.log'), 'utf8'); } catch { return ''; } };
@@ -333,14 +332,7 @@ test('a chat the model server refused once is not stuck: the next message compac
   // itself must leave room: at 7,000 the system prompt, the tools and this one message are 32,722 tokens by the server's count against the 32,704 it
   // accepts, so the retry is refused whatever the summary holds (nothing older is left to shorten). That size sat on the edge, and the 0.2.16 tool
   // list (the agent's own questions) moved it 18 tokens over.
-  // Leave room for the tool schema and the replacement summary. 70,000 characters
-  // alone no longer fit this fixture's 32K window with the current Harness tools.
-  const huge = await send(`SCRIPT:echo two ${dense.repeat(6800)}`);
-  if (huge.at(-1).type !== 'done') t.diagnostic(JSON.stringify(worker.requests.map(r => ({
-    chars: r.promptChars, refused: r.refused, summary: r.summary,
-    messages: JSON.parse(r.raw).messages.map(m => ({ role: m.role, chars: JSON.stringify(m.content).length })),
-    toolChars: JSON.stringify(JSON.parse(r.raw).tools ?? []).length,
-  }))));
+  const huge = await send(`SCRIPT:echo two ${dense.repeat(6600)}`);
   assert.equal(huge.at(-1).type, 'done', 'the Harness compacted after the refusal and asked again: ' + JSON.stringify(huge.at(-1)).slice(0, 200));
   assert.match(answerOf(huge), /^two/, 'the retry answers the original message');   // PR #5777
   const small = await send('SCRIPT:echo three please');

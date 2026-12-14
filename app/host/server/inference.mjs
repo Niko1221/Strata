@@ -15,8 +15,6 @@
 import * as supervisor from './supervisor.mjs';
 import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
-import { inferenceFetch } from './inference-fetch.mjs';
-import { samplingForPolicy } from './request-sampling.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
 import { samplingFromExpert } from './agent/llm-shape.mjs';
 
@@ -209,7 +207,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* -------------------------------------------------------------- the stream --- */
 
-export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [], disableTools=false, chatDocuments=null }) {
+export async function streamChat({ message, history = [], systemPrompt = '', modelLabel, onFrame, signal, engine, candidates = [] }) {
   const be = await detectBackend();
 
   if (be.kind === 'strata') {
@@ -221,9 +219,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       onFrame,
       signal,
       supervised: false,
-      chatDocuments,
       engine,
-      extra: disableTools?{strata_mcp:false}:{},
       modelId: be.modelId || 'strata',
     });
   }
@@ -236,9 +232,7 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
       systemPrompt,
       onFrame,
       signal,
-      extra: disableTools?{strata_mcp:false}:{},
       supervised: be.kind === 'engine',
-      chatDocuments,
       engine,
       // an adopted server (Ollama, LM Studio, llama.cpp) is asked for a model it listed, not the placeholder "local" (#5574)
       ...(be.kind === 'openai-compatible' ? { modelId: chatModelId(be.models) } : {}),
@@ -250,12 +244,12 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
     throw new Error(be.error ?? 'No Strata engine is available.');
   }
 
-  return demoCompletion({ message, modelLabel, onFrame, signal, engine, candidates, disableTools });
+  return demoCompletion({ message, modelLabel, onFrame, signal, engine, candidates });
 }
 
 /* --------------------------------------------------------- real engine path --- */
 
-export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={},servingPolicy=null,chatDocuments=null }) {
+export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={} }) {
   const started = Date.now();
   engine?.beginReading(0, engine.variantId);
   const messages = [
@@ -264,19 +258,18 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
     { role: 'user', content:images.length?[{type:'text',text:message},...images.map(i=>({type:'image_url',image_url:{url:i.url}}))]:message },
   ];
 
-  const defaults = getStore().expert ?? {};
-  const sampling = { temperature: defaults['sample.temp'] ?? 0.6, top_p: defaults['sample.topP'] ?? 0.95, top_k: defaults['sample.topK'] ?? 40, repeat_penalty: defaults['sample.repeat'] ?? 1.05, seed: defaults['sample.seed'] ?? -1, experimental_speed_projection: defaults['sample.speedProjection'] ?? true, ...(Number(defaults['sample.maxTokens']) > 0 ? {max_tokens: Number(defaults['sample.maxTokens'])} : {}) };
-  const res = await inferenceFetch(`${baseUrl}/chat/completions`, {
+  const sampling = samplingFromExpert(getStore().expert);
+  const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && (supervisor.authenticationKey() || getStore().serving?.apiKey) ? { authorization: `Bearer ${supervisor.authenticationKey() || getStore().serving.apiKey}` } : {}) },
+    headers: { 'content-type': 'application/json', ...(authorization?{authorization:`Bearer ${authorization}`} :supervised && getStore().serving?.apiKey ? { authorization: `Bearer ${getStore().serving.apiKey}` } : {}) },
     signal,
     body: JSON.stringify({
       model: modelId,
       stream: true,
       stream_options: { include_usage: true },
-      ...samplingForPolicy(sampling, servingPolicy),
+      ...sampling,
       ...extra,
-      messages: chatDocuments ? chatDocuments(baseUrl, messages) : messages,
+      messages,
     }),
   });
 
@@ -288,6 +281,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   onFrame({ type: 'start', demo: false });
 
   const reader = res.body.getReader();
+  const stopListening = cancelOnAbort(reader, signal);   // the engine's request ends when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
   const decoder = new TextDecoder();
   let buffer = '';
   let out = null;
@@ -367,6 +361,7 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
   } finally {
     streaming = false;
     if (metricsTicker) clearInterval(metricsTicker);
+    stopListening();
     reader.releaseLock();
   }
 
@@ -496,7 +491,7 @@ function proposeTools(message, candidates = []) {
   return tools.slice(0, 2);
 }
 
-async function demoCompletion({ message, modelLabel, onFrame, signal, engine, candidates = [], disableTools=false }) {
+async function demoCompletion({ message, modelLabel, onFrame, signal, engine, candidates = [] }) {
   const variety = modelLabel ?? 'the loaded model';
   const promptTokens = estimateTokens(message);
 
@@ -504,7 +499,7 @@ async function demoCompletion({ message, modelLabel, onFrame, signal, engine, ca
 
   // Propose tool calls before answering — this is how a local agent behaves,
   // and it is the flow the approval card exists for.
-  for (const tool of disableTools || wantsPreviewExamples(message) ? [] : proposeTools(message, candidates)) {
+  for (const tool of wantsPreviewExamples(message) ? [] : proposeTools(message, candidates)) {
     onFrame({ type: 'tool', tool });
   }
   await engine.beginReading(promptTokens, engine.variantId);

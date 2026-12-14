@@ -1,83 +1,220 @@
-# Qwen4-35B-A3B-Uncensored (MouseWurX)
+# Qwen4-35B-A3B on 3x Tesla V100 (q4_lite)
 
-[MouseWurX/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/MouseWurX/Qwen4-35B-A3B-Uncensored-GGUF)
-is a refusal-ablated Qwen4-35B-A3B in GGUF form. Strata lists it as a model of
-the **`q4_lite` shape** (`--family qwen4exp_q4_lite`), not as Qwen3.8-Flash-Next.
-The two are both `qwen4exp` files but have different geometry; the engine is
-compiled for one shape at a time.
+Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q4_lite` shape.  The engine has the
+shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
+ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
-## The file, measured
+## 1. Build
 
-Read from the header of `Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf` at commit
-`2adc2540c2be23aa2180bfea407ff71f4e19e829` (2026-12-04), without downloading
-the weights:
+```sh
+cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+      -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
+      -DSTRATA_GEOMETRY=q4_lite
+cmake --build build-q4lite --target strata -j 10
+```
 
-| Key | Value |
+## 2. The trunk view and the pack
+
+The published file is `block_count` 41 (40 trunk + the in-file MTP block `blk.40`) and uses llama.cpp's merged
+tensors.  Write the 40-block trunk view, then pack it:
+
+```sh
+python terminal/tools/qwen4_split_gguf.py \
+    --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    --out  qwen4-35b-a3b-trunk40.gguf
+
+python terminal/tools/iq_pack.py \
+    --gguf qwen4-35b-a3b-trunk40.gguf --out pack-trunk40 --compat-bf16
+```
+
+`qwen4_split_gguf.py` cuts `block_count`, `nextn_predict_layers`, `compress_ratios` and `recurrent_layers` to the
+trunk and splits `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject` along the output dimension in llama.cpp's
+order.  A quantized row is self-contained, so the parts are byte-exact slices of the source - Q8_0/Q5_K/Q4_K/IQ4_XS
+bytes are not re-quantized.  The PLE/engram table (`per_layer_token_embd.weight`, 11.5 GB, IQ4_NL) stays in the
+original shard 2 and is read with `--ple-gguf`.
+
+## 3. Run
+
+```JSON
+{
+ "exe": "build-q4lite/strata",
+ "args": ["--pack", "pack-trunk40",
+          "--native", "qwen4-35b-a3b-trunk40.gguf",
+          "--native-dense-gguf", "qwen4-35b-a3b-trunk40.gguf",
+          "--ple-gguf", "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "--expert-profile", "expert-profile.bin",
+          "--expert-cache", "auto", "--prefill", "4096",
+          "--max-context", "32768", "--kv", "fp16",
+          "--spec", "2", "--vram-reserve-mib", "512"],
+ "gpu": [1, 2, 3], "layer_split": "auto",
+ "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "STRATA_NO_ARENA_THP": "1"}
+}
+```
+
+`--native-dense-gguf` must name the trunk view: with only `--native` the engine adds the `--ple-gguf` file to the
+dense list as well, and every tensor it holds twice is refused as a duplicate.  `--ple-gguf` is **shard 2** (the
+file that holds `per_layer_token_embd.weight`), not shard 1.
+
+The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
+
+## 4. Measured
+
+3x V100-PCIE-16GB, layer split 12/14/14 (0-11, 12-25, 26-39), `--kv fp16`, `--prefill 4096`, Q4_K_M.
+`tools/strata_bench.py`, 2 runs, thinking off:
+
+| Test | Result |
 | --- | --- |
-| `general.architecture` | `qwen4exp` |
-| `qwen4exp.block_count` | 41 |
-| `qwen4exp.nextn_predict_layers` | 1 |
-| `qwen4exp.embedding_length` | 2048 |
-| `qwen4exp.attention.head_count` / `head_count_kv` | 16 / 2 |
-| `qwen4exp.expert_count` / `expert_used_count` | 256 / 8 |
-| `qwen4exp.expert_feed_forward_length` | 512 |
-| `qwen4exp.hyper_connection.count` / `low_rank` | 4 / 256 |
-| `qwen4exp.ssm.time_step_rank` | 32 |
-| `qwen4exp.full_attention_interval` | 4 |
+| chat decode (100 tokens) | 100.6-104.3 tok/s, first token 0.30-0.42 s |
+| 4K prompt | 2,550-2,626 tok/s, first token 1.55-1.60 s |
+| 16K prompt | 4,490-4,756 tok/s, first token 3.41-3.61 s |
+| agent turn decode | 98.8 tok/s median, cache hit 70.7% |
 
-That is 40 trunk layers plus one in-file MTP block. The Strata reader subtracts
-the draft block from `block_count`; the kernels run the 40-layer trunk and do
-not use the MTP block, so drafting is Off for this family. The n-gram
-(`per_layer_token_embd`) table and the MTP head are inside each GGUF; the
-repository carries no vision projector, so pictures are off.
+Native context (`--max-context 1048576 --kv int8 --kv-resident 20480`): 1,048,576 cells live; a 1,035,830-token
+prompt answered its needle correctly after reading 560,694 new tokens at 2,883 tok/s (475,136 reused), 110 tok/s
+decode.  480,822-token prompt: 4,583 tok/s, 87 s.  94,518-token prompt: 6,327 tok/s, 15 s.  Pinned K/V for the full
+context is 3.09 GiB.
 
-## Sizes
+Raw report: [2026-12-03-qwen4-35b-a3b-3x-v100](bench-results/2026-12-03-qwen4-35b-a3b-3x-v100/README.md).
 
-| `--model` | Download | Planning RAM |
-| --- | ---: | ---: |
-| `Q3_K_M` | 28.9 GB | 29 GB |
-| `Q4_K_M` (recommended) | 36.1 GB | 36 GB |
-| `IQ4_XS` | 31.0 GB | 31 GB |
-| `Q5_K_M` | 41.0 GB | 41 GB |
-| `Q6_K` | 51.3 GB | 52 GB |
-| `Q8_0` | 60.0 GB | 61 GB |
-| `BF16` | 112.8 GB | 114 GB |
+## 5. Not yet
 
-Every file is pinned to the commit above by exact byte size and SHA-256, and
-downloads go through the same checked path as the built-in models.
+- **MTP drafting.** The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar is a 41-block `qwen4exp` file whose
+  block uses `nextn.hc_head_down/up/norm`; the current runtime (`core/mtp.cpp`) is Flash-Next's `fc_*` layout.  The
+  engine runs without it (`--spec 2` still gives lookup drafting; 2-5 drafts/check accepted on the probes above).
+- **KV formats.** `--kv fp16|int8|fp8|k8v4|q4_0`. Only the 10 full-attention layers have a cache (2 KV heads x 256), so the cache is small: per token 20,480 B in fp16,
+  10,560 B in int8 and fp8 (one fp16 scale per 64 values), 8,160 B in k8v4 (int8 K, rotated 4-bit V), 5,760 B in q4_0; at 32K tokens 0.62 / 0.32 / 0.32 / 0.25 / 0.18 GiB, at 256K 5.0 / 2.6 / 2.6 / 2.0 / 1.4 GiB.
+  fp8 is E4M3 with the int8 pool layout (CUDA, builds with the q4_lite geometry). Measured on UD-Q4_K_XL (RTX A6000, 36 probes, KL against the fp16-KV run of the same engine):
+  int8 0.0070, fp8 0.0080, k8v4 0.0101, q4_0 0.0113; the needle at 4K and 32K is found in every format; int8 prompt processing is the fastest (3,604 against 2,841 tok/s at 32K), decode is the same within noise.
+  The recommended default for this path is int8.
 
-## Selecting and starting it
+## 6. Multi-GPU and parallel slots (all measured)
+
+Every run is `--kv int8`, thinking off, GPUs 1-3 (GPU 0 stays on the production NAMD job), stock `strata_bench.py`
+suite unless marked "concurrency" (8 simultaneous 128-token requests through `/v1/chat/completions`).
+
+### Default suite, one request at a time (c=1), 256K context
+
+| Cards | chat decode | 4K prompt | 16K prompt | agent decode |
+| --- | ---: | ---: | ---: | ---: |
+| 2x V100 | 101.7 tok/s (TTFT 0.28 s) | 2,548 tok/s (1.61 s) | 4,083 tok/s (3.98 s) | 96.7 tok/s |
+| 1x V100 | 77.8 tok/s | 2,498 tok/s | 2,606 tok/s | 81.0 tok/s |
+
+Raw reports: [2x V100](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100/README.md),
+[1x V100](bench-results/2026-12-03-qwen4-35b-a3b-1x-v100/README.md).
+
+### Parallel streams (3x V100)
+
+| Config | Total KV | Per stream | Aggregate decode | Per stream |
+| --- | ---: | ---: | ---: | ---: |
+| 4 slots, 256K total | 262,144 | 65,536 | 166.6 tok/s | 47-72 tok/s |
+| 8 slots, 256K total (mini) | 262,144 | 32,768 | 205.0 tok/s | 28-50 tok/s |
+| 8 slots, 1M total | 1,048,576 | 131,072 | 200.2 tok/s | 24-51 tok/s |
+
+The 8-slot 1M run keeps the K/V in 1.29 GiB of pinned RAM per slot (10.3 GiB total), the expert arena in
+RAM, and lands at 10.2 / 11.5 / 13.1 GiB of the three cards' 16 GiB.  Two cards at the same 256K/8 slots:
+218.5 tok/s aggregate, 13.9 / 14.5 GiB used.
+
+## 7. 2M total KV across 8 streams (optimization pass)
+
+Target: 8 slots x 262,144 cells = 2,097,152 total, int8 KV, KV pinned in RAM, prefill strong, decode good for
+several users.  Config: `strata-qwen4-35b-a3b-2m-8s.json` (8 slots, `--kv int8 --kv-resident 20480
+--prefill 2048 --no-prefill-borrow --vram-reserve-mib 256`, `STRATA_BATCH_DECODE_SHARE=2.0`, GPUs 1-3).
+
+`--expert-cache auto` fits **all 10,240 profiled pairs** (3,072 + 3,584 + 3,584 slots, 5.31 / 6.34 / 7.11 GiB), so
+no expert misses are left to buy with VRAM; the free 2.4-4.5 GiB per card is prompt-path headroom.  Cards sit at
+11.5 / 12.8 / 13.6 GiB of 16.
+
+### Long decode (512 new tokens each)
+
+| Streams | Aggregate | Per stream |
+| ---: | ---: | ---: |
+| 4 | 145-181 tok/s | 62-75 tok/s (one outlier at 42) |
+| 8 | 224-250 tok/s | 35-58 tok/s |
+
+c=4 is the per-stream sweet spot (62-75 tok/s, the 50-60 target at 256K context); c=8 trades per-stream for
+aggregate throughput.
+
+### One reader + writers (45K-token prompt while 3 streams decode)
+
+The reader runs at ~5,900 tok/s (7.5 s for 44.6K tokens) and the writers fall to 9-33 tok/s during it (aggregate
+28-65 across runs).  This is compute contention, not expert-cache thrash: every expert is resident.  Tried and
+measured, none fixed it: `--batch-groups 2` (worse solo), `--prefill 8192` (same prompt speed, worse solo),
+`STRATA_BATCH_DECODE_SHARE=2.0` + `--no-prefill-borrow` (no gain here).  Interleaving decode inside a prefill
+chunk is the next engine change, not a flag.
+
+## 8. Production profile for 8 concurrent users
+
+`strata-qwen4-35b-a3b-2m-8s.json`: 8 slots x 262,144 (2M total), `--kv int8 --kv-resident 65536`,
+`--prefill 2048`, `--no-prefill-borrow`, `STRATA_BATCH_DECODE_SHARE=2.0`, `--vram-reserve-mib 256`, GPUs 1-3.
+All 10,240 expert pairs resident; cards at 11.8 / 13.1 / 15.1 GiB of 16.
+
+| Workload (512-token decodes) | Aggregate | Per stream |
+| ---: | ---: | ---: |
+| 4 streams | 136-176 tok/s | 51-81 tok/s |
+| 8 streams | 232-266 tok/s | 38-54 tok/s |
+
+### The known limit: one reader beside writers
+
+A 45K-token prompt read beside 3 decoding streams still slows the writers to 9-33 tok/s (reader ~5,900-6,000
+tok/s).  Not a cache problem: every expert is resident.  Measured and rejected: `--batch-groups 2` (solo decode
+-25%), `--batch-groups 1` (reader 2,061 tok/s, writers 4.5), `--prefill 512`/8192, decode-share 4.0,
+`STRATA_BATCH_YIELD_CHUNKS=1`, and a server-side decode-aware BYIELD (the pipelined read, which is what
+`--batch-groups > 1` uses, never yields by design; the non-pipelined path is ~3x slower end to end).
+
+The fix is engine-level continuous batching: split a prefill piece into sub-pieces and run a decode window
+between them *inside the pipeline*, with a token budget per step (the SGLang/vLLM chunked-prefill model), not a
+timer outside it.  No engine change for this is shipped here; the measurements above are the baseline for it.
+
+## 9. MTP draft layer (the published sidecar)
+
+The published `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` is a full `blk.40` + `nextn.*` block, not Flash-Next's `fc_*`
+layout.  `tools/mtp_qwen4_rt.py` converts it into a drafter runtime without engine changes:
+
+- `nextn.eh_proj` `[2N, N]` is split into `fc_embedding` (columns 0..N-1, applied to `enorm(e)`) and `fc_hidden`
+  (columns N..2N-1, per hc stream): `eh_proj·[e;h] = E·e + H·h`, which is what the runtime already computes.
+- `hc_attn_*` / `hc_ffn_*` become `attn_hyper_connection.*` / `mlp_hyper_connection.*`; the sidecar's fused
+  `down_inject` `[hc_dim, hc_lr+hc]` is split into the down matrix and the 4-row inject.
+- `nextn.hc_head_*` becomes `hyper_connection_mixer.*`; `ffn_*_shexp` becomes `mlp.shared_expert.*`; the 256 Q8_0
+  gate/up/down experts are sliced into the native `[gate | up | down]` blob (0.86 GB).
+
+Run: `python terminal/tools/mtp_qwen4_rt.py --gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --out mtp/rt`, then
+`--mtp mtp/rt --spec 4`.  The drafter is 1.96 GB of VRAM; with `STRATA_MTP_STAGE0=1` it sits on the first card.
+
+Measured (standard suite, c=1, 256K ctx, int8; MTP vs no MTP):
+
+| Cards | chat decode | agent decode | 4K prompt | 16K prompt |
+| --- | ---: | ---: | ---: | ---: |
+| 2x V100 | 116.8 vs 101.7 tok/s (+15%) | 122.6 vs 96.7 (+27%) | 2,443 vs 2,548 | 3,794 vs 4,083 |
+| 1x V100 | 82.7 vs 77.8 (+6%) | 102.5 vs 81.0 (+27%) | 2,406 vs 2,498 | 2,527 vs 2,606 |
+
+Draft acceptance is 40.3% at `--spec 4` (129 drafts, 52 accepted in the smoke request).  Decode-heavy work wins;
+long prompts pay a few percent for the verify windows.
+
+Raw reports: [2x MTP](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100-mtp/README.md),
+[1x MTP](bench-results/2026-12-03-qwen4-35b-a3b-1x-v100-mtp/README.md).
+
+## 10. Vision (picture reader) on the CPU, resident in RAM
+
+Qwen4-35B-A3B ships `mmproj-BF16.gguf` (0.9 GB, `qwen3vl_merger`).  The reader that works with this model is the
+0.2.25 own-tower `strata-vision` (no llama.cpp inside); the 0.1.59 `strata-vision` binary fails on the file's
+`qwen4` tokenizer ("unknown pre-tokenizer type").  Build it from the source tree:
 
 ```sh
-strata launch --family qwen4exp_q4_lite --model Q4_K_M --plan
-strata launch --family qwen4exp_q4_lite --model Q4_K_M --data-dir H:\Strata --yes --no-tui
+cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=OFF
+cmake --build build-vision --target strata-vision -j 8
 ```
 
-A model of a shape other than Flash-Next runs on its **own engine component**:
-the run config names `component:strata-q4-lite`, installed beside the Strata
-engine under `components/shapes/q4_lite/engine/`. `strata launch` and setup fetch
-that component from the signed update feed when the model is chosen; starting a
-model never downloads an engine. A source build uses
-`-DSTRATA_GEOMETRY=q4_lite` (`engine/cmake/strata_geometry.cmake`).
+Run it on the CPU and keep it resident (no VRAM, no unload between pictures):
 
-## Building the engine component yourself
-
-When the update feed carries no package for your card, build one:
-
-```sh
-cmake -S engine -B build-q4lite -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_CUDA=ON \
-      -DSTRATA_BUILD_TESTS=OFF -DSTRATA_NATIVE_EXPERTS=ON \
-      -DCMAKE_CUDA_ARCHITECTURES=86-real
-cmake --build build-q4lite --target strata
-python tools/packaging/package_engine.py --shape q4_lite --backend cuda --arch sm_86 \
-       --variant cuda13 --src <folder with strata.exe and its DLLs> \
-       --out %LOCALAPPDATA%\Strata\components\shapes\q4_lite\engine
+```json
+"vision": {
+  "exe": "build-vision/bin/strata-vision",
+  "mmproj": "mmproj-BF16.gguf",
+  "model": "qwen4-35b-a3b-trunk40.gguf",
+  "gpu": false, "max_tokens": 300, "threads": 28
+}
 ```
-
-The result is an unsigned package, which Strata accepts for a locally built
-engine (the hy4 and inkling2 shape engines on this PC work the same way). See
-`_docs/2026-12-04_qwen4-35b-gguf-support_OpenCode.md` for what was actually built
-and measured here.
 
 The server adds `--vision` to the engine's arguments when the section is present.  Verified with a four-quadrant
 image: "Top-left: Red / Top-right: Green / Bottom-left: Blue / Bottom-right: Yellow", 1.0 s for encode + answer,
@@ -237,7 +374,7 @@ An engine without IQ1_S expert kernels can still read the IQ2_S file if `qwen4_s
 IQ1_M with the same values (opt-in, #8498; the shipped engine needs no flag).
 
 **Preparing them** is the steps of section 2: the trunk view (`qwen4_split_gguf.py`, the MTP block `blk.40` is left out), `iq_pack.py --compat-bf16`,
-the uniform 40 x 256 expert profile.  Control does this at install for the builds `GSQ-RCO-IQ2_S`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S`.
+the uniform 40 x 256 expert profile.  Control does this at install for the builds `GSQ-RCO-IQ2_S`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S` (and the abliterated versions below).
 
 **The draft layer is in the file.**  `blk.40` (Q4_K matrices, F32 norms, 0.49 GB) is the MTP block of the base model and is the same in all three files.
 Control packs it with `python terminal/tools/qwen4_mtp_rt.py --gguf <file> --out mtp-rt-blk40 --experts native` and copies `terminal/data/draft_vocab.bin`
@@ -297,6 +434,28 @@ which are worth turning on for these files:
   answers and is slower to read prompts than int8.
 - Not taken from open PRs, see the lane notes: #8517 (SWAR sign decode and sub-16 / sub-8 kernels: int-0176 already carries the sub-16 kernels and it touches every build's default
   kernels), #7353 (HIP wave32 decode: 10 conflicts, default HIP path), #8518 / #8473 / #8401 (CUDA prefill kernels: conflicts, or already in as `iq_down_format`).
+
+### Abliterated (uncensored) versions by SC117
+
+[SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF) (Apache-2.0) is
+ISTA-DASLab's IQ3_XXS and IQ2_S with fewer refusals. Only 78 tensors in layers 8 to 33 are changed. Every other tensor, the draft layer `blk.40`
+included, is byte-identical to ISTA's file, and the files are the same size. So Strata prepares and runs them exactly like the ISTA builds above.
+
+| Build | File | Size |
+| --- | --- | ---: |
+| `GSQ-RCO-IQ3_XXS-abliterated` | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf` | 15.54 GB |
+| `GSQ-RCO-IQ2_S-abliterated` | `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf` | 13.39 GB |
+
+The second file (the PLE table) and the picture reader are the same Unsloth files the ISTA builds use. The app lists them as
+"GSQ-RCO-IQ3_XXS uncensored (SC117 GGUF)" and "GSQ-RCO-IQ2_S uncensored (SC117 GGUF)". Pick one by name; Strata never
+recommends it by itself:
+
+```sh
+strata launch --family qwen4-35b-a3b --model GSQ-RCO-IQ3_XXS-abliterated
+```
+
+**Measured** by a community tester, not by us (issue #9237, RTX 4080 SUPER, IQ3_XXS, set up as a custom build): refusals on 24 gray-area
+prompts went from 14 to 1 with thinking off, a 45-task quality check scored 135/135 like ISTA's file, and the speed was the same.
 
 ## 15. EXACT by default on a Strix Halo and an RX 7900 (the .strata builds)
 

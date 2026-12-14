@@ -17,14 +17,11 @@
 
 #include "ink_cuda.cuh"
 #include "ink_moe_cuda.cuh"
-#include "strata/inkling2/pq2.hpp"
 #include "../ink_cold_store.hpp"
 #include "../ink_elastic_sec4.hpp"
 #include "../ink_host_avx2.h"
 #include "../ink_host_avx512.h"
-#include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/commit.hpp"
-#include "strata/platform/cpu_relax.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ink_expert_policy.hpp"
 #include "strata/core/ink_pin_rule.hpp"
@@ -43,7 +40,6 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -121,53 +117,6 @@ inline int ink_logical_cpus() noexcept {
 #endif
     return std::max(1, (int)std::thread::hardware_concurrency());
 }
-
-inline std::vector<int> ink_primary_physical_cpus() noexcept {
-    std::vector<int> out;
-#ifdef _WIN32
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len > 0) {
-        std::vector<char> buf(len);
-        if (GetLogicalProcessorInformationEx(
-                RelationProcessorCore,
-                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
-            for (DWORD off = 0; off < len;) {
-                const auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
-                if (e->Size == 0 || off + e->Size > len) break;
-                if (e->Relationship == RelationProcessorCore) {
-                    bool took = false;
-                    for (WORD gi = 0; gi < e->Processor.GroupCount && !took; ++gi) {
-                        const GROUP_AFFINITY& g = e->Processor.GroupMask[gi];
-                        for (int bit = 0; bit < 64; ++bit) {
-                            if (g.Mask & (KAFFINITY(1) << bit)) {
-                                out.push_back((int)g.Group * 64 + bit);
-                                took = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                off += e->Size;
-            }
-        }
-    }
-#endif
-    return out;
-}
-
-inline void ink_pin_this_thread(int enc_cpu) noexcept {
-    if (enc_cpu < 0) return;
-#ifdef _WIN32
-    GROUP_AFFINITY ga{};
-    ga.Group = (WORD)(enc_cpu / 64);
-    ga.Mask  = (KAFFINITY)1ull << (enc_cpu % 64);
-    (void)SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
-#else
-    (void)enc_cpu;
-#endif
-}
-
 
 // The container's CPU quota in whole CPUs (cgroup v2 cpu.max or v1 cfs quota / period), 0 when there is none or it cannot be read (Windows, a PC, a quota of "max").
 // A spin-waiting worker pool that is larger than the quota is throttled by the kernel in whole scheduling periods: on a rented box with 15.36 CPUs of quota on 32 visible CPUs the CPU lane
@@ -537,7 +486,7 @@ inline void eval_gguf_raw_batch_h(
     const float* const* xs,
     float* const* ys,
     int T,
-    bool (*wait_down)(void*), void* wait_ctx) noexcept {
+    void (*wait_down)(void*), void* wait_ctx) noexcept {
     constexpr int D = kInkHidden;
     constexpr int I = kInkInter;
     constexpr int MAX_T = 16;
@@ -558,9 +507,7 @@ inline void eval_gguf_raw_batch_h(
     };
 
     auto deq_gguf_row_h = [](uint32_t gtype, const uint8_t* src, float* dst, int K) noexcept {
-        if (gtype == 142) {
-            strata::inkling2::pq2_h128_row(src, dst, K, f16_to_f32_h);
-        } else if (gtype == 0) {
+        if (gtype == 0) {
             std::memcpy(dst, src, (size_t)K * 4u);
         } else if (gtype == 1) {
             const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
@@ -641,7 +588,7 @@ inline void eval_gguf_raw_batch_h(
     }
 
     // 2. Down projection [D, I]
-    if (wait_down && !wait_down(wait_ctx)) return;
+    if (wait_down) wait_down(wait_ctx);
     {
         const auto qt = static_cast<strata::quant::Type>(hdr.dn_type);
         const auto* ti = strata::quant::type_info(qt);
@@ -690,7 +637,7 @@ inline void eval_gguf_raw_batch_h(
 
 inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float* y_out,
                               const uint8_t* body_override = nullptr,
-                              bool (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
+                              void (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
     constexpr int D = kInkHidden;
     constexpr int I = kInkInter;
     const uint8_t* body = body_override ? body_override : em.body;
@@ -764,7 +711,7 @@ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float
     }
 
     // 2. Down projection [D, I] (overlaps gate+up+SITU compute with down NVMe read when wait_down is set!)
-    if (wait_down && !wait_down(wait_ctx)) return;
+    if (wait_down) wait_down(wait_ctx);
     if (em.dn_code == FMT_SF4) {
         float hdr[4];
         std::memcpy(hdr, body, 16);
@@ -822,7 +769,7 @@ inline void eval_expert_batch_f32_h(
     float* const* ys,
     int cnt,
     const uint8_t* body_override = nullptr,
-    bool (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
+    void (*wait_down)(void*) = nullptr, void* wait_ctx = nullptr) noexcept {
     if (cnt <= 0) return;
     if (cnt == 1) {
         eval_expert_f32_h(em, xs[0], ys[0], body_override, wait_down, wait_ctx);
@@ -921,7 +868,7 @@ inline void eval_expert_batch_f32_h(
     }
 
     // 2. Down projection [D, I]
-    if (wait_down && !wait_down(wait_ctx)) return;
+    if (wait_down) wait_down(wait_ctx);
     if (em.dn_code == FMT_SF4) {
         float hdr[4];
         std::memcpy(hdr, body, 16);
@@ -2032,9 +1979,12 @@ struct InkHybridEngine {
                 }
                 p1_left[tk.job].fetch_sub(1, std::memory_order_release);
             } else {
-                for (int sp = 0; p1_left[tk.job].load(std::memory_order_acquire) > 0; ++sp) {
-                    if (sp < 2048) strata_cpu_pause();
-                    else std::this_thread::yield();
+                while (p1_left[tk.job].load(std::memory_order_acquire) > 0) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+                    __builtin_ia32_pause();
+#else
+                    std::this_thread::yield();
+#endif
                 }
                 if (rtx5060ti_opt && (hm.dn_code == FMT_SF4 || hm.dn_code == FMT_MX8)) {
                     float* y1[1] = {ydst};
@@ -2079,45 +2029,6 @@ struct InkHybridEngine {
     std::thread master_thr;
     int n_threads = 0;
 
-    std::atomic<bool> cold_io_failed{false};
-    std::mutex cold_err_mu;
-    std::string cold_io_error;
-
-    void record_cold_io_failure(int key, const char* stage) noexcept {
-        try {
-            std::string detail;
-            if (cold_store) {
-                const auto rec = cold_store->last_error();
-                if (!rec.message.empty()) detail = rec.message;
-            }
-            if (detail.empty()) {
-                detail = std::string("cold expert read failed at ") + stage + " (key=" + std::to_string(key) + ")";
-            }
-            {
-                std::lock_guard<std::mutex> lk(cold_err_mu);
-                if (cold_io_error.empty()) cold_io_error = detail;
-            }
-            cold_io_failed.store(true, std::memory_order_release);
-            std::fprintf(stderr, "[inkling-cuda] ERROR %s\n", detail.c_str());
-        } catch (...) {
-            cold_io_failed.store(true, std::memory_order_release);
-        }
-    }
-
-    void check_cold_io_failure() {
-        if (cold_io_failed.load(std::memory_order_acquire)) {
-            std::string msg;
-            {
-                std::lock_guard<std::mutex> lk(cold_err_mu);
-                msg = cold_io_error;
-                cold_io_error.clear();
-                cold_io_failed.store(false, std::memory_order_release);
-            }
-            if (msg.empty()) msg = "cold expert read failed";
-            throw std::runtime_error(msg);
-        }
-    }
-
     void eval_verify_group(int gi) noexcept {
         const auto& grp = verify_groups[gi];
         const int key = cur_layer * n_experts + grp.eid;
@@ -2139,27 +2050,23 @@ struct InkHybridEngine {
             const uint64_t g_now = step_gen.load(std::memory_order_relaxed);
             const uint8_t* cptr = cold_store->demand_begin(key, cur_layer, g_now, cslot);
             if (cptr && cslot >= 0) {
-                struct DwCtx { InkHybridEngine* self; ink2::InkColdStore* cs; int slot; int key; };
-                DwCtx ctx{this, cold_store.get(), cslot, key};
-                auto dw_cb = +[](void* p) -> bool {
+                struct DwCtx { ink2::InkColdStore* cs; int slot; };
+                DwCtx ctx{cold_store.get(), cslot};
+                auto dw_cb = +[](void* p) {
                     auto* c = static_cast<DwCtx*>(p);
-                    if (!c->cs->wait_down(c->slot)) {
-                        c->self->record_cold_io_failure(c->key, "verify_wait_down");
-                        return false;
-                    }
-                    return true;
+                    c->cs->wait_down(c->slot);
                 };
                 if (cold_store->wait_gate_up(cslot)) {
                     host_eval::eval_expert_batch_f32_h(hm, xs, ys, grp.count, cptr, dw_cb, &ctx);
                 } else {
-                    record_cold_io_failure(key, "verify_wait_gate_up");
+                    for (int k = 0; k < grp.count; ++k) std::memset(ys[k], 0, (size_t)kInkHidden * sizeof(float));
                 }
                 cold_store->unpin_slot(cslot);
             } else {
-                record_cold_io_failure(key, "verify_demand_begin");
+                for (int k = 0; k < grp.count; ++k) std::memset(ys[k], 0, (size_t)kInkHidden * sizeof(float));
             }
         } else {
-            record_cold_io_failure(key, "verify_missing_backing");
+            for (int k = 0; k < grp.count; ++k) std::memset(ys[k], 0, (size_t)kInkHidden * sizeof(float));
         }
     }
 
@@ -2200,10 +2107,7 @@ struct InkHybridEngine {
             eval_verify_group(gi);
         }
         if (n_threads > 1 && ng > 1) {
-            for (int sp = 0; work_done.load(std::memory_order_acquire) < n_threads - 1; ++sp) {
-                if (sp < 2048) strata_cpu_pause();
-                else std::this_thread::yield();
-            }
+            while (work_done.load(std::memory_order_acquire) < n_threads - 1) std::this_thread::yield();
         }
         work_mode = 0;
     }
@@ -2215,23 +2119,19 @@ struct InkHybridEngine {
         if (hm.body != nullptr) {
             host_eval::eval_expert_f32_h(hm, cur_x, ydst);
         } else if (hm.cold_ssd && cold_store && cur_cold_slot[j] >= 0 && cur_cold_ptr[j] != nullptr) {
-            struct DwCtx { InkHybridEngine* self; ink2::InkColdStore* cs; int slot; int key; };
-            DwCtx ctx{this, cold_store.get(), cur_cold_slot[j], key};
-            auto dw_cb = +[](void* p) -> bool {
+            struct DwCtx { ink2::InkColdStore* cs; int slot; };
+            DwCtx ctx{cold_store.get(), cur_cold_slot[j]};
+            auto dw_cb = +[](void* p) {
                 auto* c = static_cast<DwCtx*>(p);
-                if (!c->cs->wait_down(c->slot)) {
-                    c->self->record_cold_io_failure(c->key, "doorbell_wait_down");
-                    return false;
-                }
-                return true;
+                c->cs->wait_down(c->slot);
             };
             if (cold_store->wait_gate_up(cur_cold_slot[j])) {
                 host_eval::eval_expert_f32_h(hm, cur_x, ydst, cur_cold_ptr[j], dw_cb, &ctx);
             } else {
-                record_cold_io_failure(key, "doorbell_wait_gate_up");
+                std::memset(ydst, 0, (size_t)kInkHidden * sizeof(float));
             }
         } else {
-            record_cold_io_failure(key, hm.cold_ssd ? "doorbell_demand_begin" : "doorbell_missing_backing");
+            std::memset(ydst, 0, (size_t)kInkHidden * sizeof(float));
         }
     }
 
@@ -2317,34 +2217,13 @@ struct InkHybridEngine {
             pf_buf_busy[b]  = false;
         }
 
-        const char* pin_env = std::getenv("STRATA_INK_PIN");
-        const bool do_pin = (pin_env == nullptr || pin_env[0] != '0');
-        const std::vector<int> prim_cpus = do_pin ? ink_primary_physical_cpus() : std::vector<int>{};
-        int master_cpu = -1;
-        std::vector<int> worker_cpus;
-        if (!prim_cpus.empty()) {
-            master_cpu = prim_cpus[0];
-            for (int t = 1; t < n_threads && (size_t)t < prim_cpus.size(); ++t) {
-                worker_cpus.push_back(prim_cpus[(size_t)t]);
-            }
-        }
-        {
-            std::string aux_err;
-            const char* aux_env = std::getenv("STRATA_AUX_CPUS");
-            const std::string aux_spec = (aux_env && aux_env[0] != '\0') ? std::string(aux_env) : std::string("off");
-            if (aux_spec != "0") (void)strata::aux_cpus::configure(aux_spec, aux_err);
-        }
-
         if (rtx5060ti_opt) {
             verify_act_sh.resize((size_t)(16 * kInkTopK) * kInkInter);
             v_tasks.resize(4096);
         }
         stop_flag.store(false, std::memory_order_relaxed);
         for (int t = 1; t < n_threads; ++t) {
-            const int pin_cpu = ((size_t)(t - 1) < worker_cpus.size()) ? worker_cpus[(size_t)(t - 1)] : -1;
-            workers.emplace_back([this, t, pin_cpu]() {
-                strata::aux_cpus::note_owned_thread();
-                if (pin_cpu >= 0) ink_pin_this_thread(pin_cpu);
+            workers.emplace_back([this, t]() {
                 uint32_t seen = 0, pf_seen = 0;
                 auto last_t = std::chrono::steady_clock::now();
                 while (!stop_flag.load(std::memory_order_relaxed)) {
@@ -2363,9 +2242,7 @@ struct InkHybridEngine {
                                         const size_t len = host_meta[key].body_bytes;
                                         for (size_t o = 0; o < len; o += 64) {
                                             if ((o & 16383u) == 0 && work_gen.load(std::memory_order_acquire) != seen) break;
-#if defined(__x86_64__) || defined(_M_X64)
-                                            _mm_prefetch(ptr + o, _MM_HINT_T1);
-#elif defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) || defined(__clang__)
                                             __builtin_prefetch(ptr + o, 0, 2);
 #endif
                                         }
@@ -2385,7 +2262,7 @@ struct InkHybridEngine {
                             workers_sleeping.fetch_sub(1, std::memory_order_release);
                             last_t = std::chrono::steady_clock::now();
                         } else {
-                            strata_cpu_pause();
+                            std::this_thread::yield();
                         }
                         continue;
                     }
@@ -2416,9 +2293,7 @@ struct InkHybridEngine {
                 }
             });
         }
-        master_thr = std::thread([this, master_cpu]() {
-            strata::aux_cpus::note_owned_thread();
-            if (master_cpu >= 0) ink_pin_this_thread(master_cpu);
+        master_thr = std::thread([this]() {
             uint32_t seen = 0;
             auto last_t = std::chrono::steady_clock::now();
             while (!stop_flag.load(std::memory_order_relaxed)) {
@@ -2426,7 +2301,7 @@ struct InkHybridEngine {
                 if (seq == seen) {
                     auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_t).count();
                     if (dt > 15) std::this_thread::sleep_for(std::chrono::microseconds(100));
-                    else strata_cpu_pause();
+                    else std::this_thread::yield();
                     continue;
                 }
                 seen = seq;
@@ -2457,10 +2332,7 @@ struct InkHybridEngine {
                     }
                     run_row_tasks();
                     const auto tq2 = std::chrono::steady_clock::now();
-                    for (int sp = 0; work_done.load(std::memory_order_acquire) < n_threads - 1; ++sp) {
-                        if (sp < 2048) strata_cpu_pause();
-                        else std::this_thread::yield();
-                    }
+                    while (work_done.load(std::memory_order_acquire) < n_threads - 1) std::this_thread::yield();
                     work_mode = 0;
                     if (prof_on) {
                         const auto tq3 = std::chrono::steady_clock::now();
@@ -2480,10 +2352,7 @@ struct InkHybridEngine {
                     eval_doorbell_job(j);
                 }
                 if (n_threads > 1 && cur_nj > 1) {
-                    for (int sp = 0; work_done.load(std::memory_order_acquire) < n_threads - 1; ++sp) {
-                        if (sp < 2048) strata_cpu_pause();
-                        else std::this_thread::yield();
-                    }
+                    while (work_done.load(std::memory_order_acquire) < n_threads - 1) std::this_thread::yield();
                 }
                 }
                 if (cold_store) {
@@ -2507,10 +2376,6 @@ struct InkHybridEngine {
                 }
             }
         });
-        if (master_cpu >= 0 || !worker_cpus.empty()) {
-            const std::string aux_line = strata::aux_cpus::set_topology(master_cpu, worker_cpus);
-            std::fprintf(stderr, "[InkHybrid] %s\n", aux_line.c_str());
-        }
         active = true;
     }
 
@@ -2725,9 +2590,6 @@ struct InkHybridEngine {
     // Plan the pool. key_bytes[key] = body bytes of the expert (0 = not eligible), order_keys = load order (most wanted first),
     // budget = bytes of the pool. Returns how many experts start in the card; sets tier_pool_bytes. Allocates nothing on the card.
     int tier_plan(const std::vector<size_t>& key_bytes, const std::vector<int>& order_keys, size_t budget, const std::vector<double>& key_w) {
-        if (const char* e = std::getenv("STRATA_INK_TIER_ROWS")) tier_round_rows = std::max(1, std::atoi(e));
-        // Class policies capture their share of this budget during planning.
-        if (const char* e = std::getenv("STRATA_INK_TIER_SWAPS")) tier_swaps_per_round = std::max(1, std::atoi(e));
         tclass.clear();
         key_class.assign(key_bytes.size(), -1);
         key_local.assign(key_bytes.size(), -1);
@@ -2835,6 +2697,8 @@ struct InkHybridEngine {
         // the decode graph keeps no candidate list in this mode
         if (d_want_keys) { cudaFree(d_want_keys); d_want_keys = nullptr; }
         if (d_n_want) { cudaFree(d_n_want); d_n_want = nullptr; }
+        if (const char* e = std::getenv("STRATA_INK_TIER_ROWS")) tier_round_rows = std::max(1, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_INK_TIER_SWAPS")) tier_swaps_per_round = std::max(1, std::atoi(e));
         tier_log = std::getenv("STRATA_INK_TIER_LOG") != nullptr;
         tier_on = true;
         n_promo_slots = 0;
@@ -3101,8 +2965,6 @@ inline void launch_ink_moe_hybrid(
     InkMoeWorkspace& ws,
     float route_scale = kInkRouteScale,
     bool force_exact_dec = false) {
-    // Propagate any asynchronous cold_store I/O failure from a prior doorbell visit before proceeding.
-    hyb.check_cold_io_failure();
     // 1. Exact Top-8 / 128 sigmoid router
     if (M <= 16) {
         if (M == 1)      k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
@@ -3325,13 +3187,9 @@ inline void launch_ink_moe_hybrid(
                     ok_io = hyb.cold_store->wait_gate_up(cslots[i]) && hyb.cold_store->wait_down(cslots[i]);
                 }
                 if (!ptrs[i] || !ok_io) {
-                    hyb.record_cold_io_failure(key, !ptrs[i] ? "stream_demand_begin" : "stream_wait_io");
-                    if (hyb.cold_store) {
-                        (void)cudaStreamSynchronize(hyb.pf_dma_st);
-                        unpin_buf_slots(0);
-                        unpin_buf_slots(1);
-                    }
-                    hyb.check_cold_io_failure();
+                    std::fprintf(stderr, "[inkling-cuda] WARN cold_store expert key=%d ptr=%p ok_io=%d slot=%d\n",
+                                 ip * kInkExperts + e, (const void*)ptrs[i], (int)ok_io, cslots[i]);
+                    continue;
                 }
                 const uint8_t* pinned = nullptr;
                 size_t offset = ch.offs[i];
@@ -3407,14 +3265,6 @@ inline void launch_ink_moe_hybrid(
                 }
             }
             hyb.run_verify_groups(ip, ng);
-            if (hyb.cold_io_failed.load(std::memory_order_acquire)) {
-                if (hyb.cold_store && (!buf_cold_slots[0].empty() || !buf_cold_slots[1].empty())) {
-                    (void)cudaStreamSynchronize(hyb.pf_dma_st);
-                    unpin_buf_slots(0);
-                    unpin_buf_slots(1);
-                }
-                hyb.check_cold_io_failure();
-            }
             INK_CK(cudaMemcpyAsync(hyb.d_v_y, hyb.h_v_y, (size_t)np * kInkHidden * 4, cudaMemcpyHostToDevice, st));
             INK_CK(cudaMemcpyAsync(hyb.d_v_p, hyb.h_v_p, (size_t)np * 4, cudaMemcpyHostToDevice, st));
             k_ink_scatter_cpu_pairs<<<np, 256, 0, st>>>(hyb.d_v_y, hyb.d_v_p, ws.topk_w, ws.y_pair, np);

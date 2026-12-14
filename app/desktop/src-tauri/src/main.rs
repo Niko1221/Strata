@@ -1532,6 +1532,23 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_attached_to_an_earlier_one_is_not_a_failed_start() {
+        // #8819: a host that left with a failure ends the wait now; one that left with exit code 0 (an App Host already answers on the port) gets 5 s for that answer.
+        let t0 = Instant::now();
+        let mut since = None;
+        assert!(host_exit_verdict(false, "exit status exit code: 1", &mut since, t0).is_some());
+        assert!(since.is_none());
+        assert!(host_exit_verdict(true, "exit status exit code: 0", &mut since, t0).is_none());
+        assert!(host_exit_verdict(true, "exit status exit code: 0", &mut since, t0 + Duration::from_secs(4)).is_none());
+        let late = host_exit_verdict(true, "exit status exit code: 0", &mut since, t0 + Duration::from_secs(6)).unwrap();
+        assert!(late.contains("no host answered"), "{late}");
+        // and the wait itself returns Ok as soon as the earlier host answers, although the child it started has already ended
+        let host = answer_with(r#"{"ok":true,"uptimeSec":2,"backend":"none","engine":null,"clients":0}"#);
+        let mut seen = None;
+        assert!(wait_for_health(host, Duration::from_secs(5), || host_exit_verdict(true, "exit status exit code: 0", &mut seen, Instant::now())).is_ok());
+    }
+
+    #[test]
     fn the_window_origin_is_stable_unless_the_port_is_taken() {
         // free (or already ours from a previous run): the same port every launch, so browser storage survives a restart
         let first = pick_stable_port().unwrap();

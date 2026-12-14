@@ -44,6 +44,7 @@ class TheDrafterNeverStopsAnInstall(unittest.TestCase):
     def run_chain(self, *, control=True, side_effect=None):
         calls = []
         with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "CONTROL", control), mock.patch.object(setup, "say"), mock.patch.object(setup, "warn") as warned, \
+                mock.patch.object(setup, "qwen4_mtp_repos", lambda probe=True: ["https://huggingface.co/Qwen/x/"]), \
                 mock.patch.object(setup.subprocess, "run", side_effect=side_effect or (lambda argv, **kw: (calls.append([str(a) for a in argv]), mock.Mock(returncode=0, stdout=""))[1])):
             rt = setup.qwen4_gguf_mtp_rt(Path(d))
             return rt, calls, [str(c.args[0]) for c in warned.call_args_list]
@@ -61,7 +62,7 @@ class TheDrafterNeverStopsAnInstall(unittest.TestCase):
     def test_a_refusal_is_mtp_off_not_a_stopped_install(self):
         def refuse(argv, **kw):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools")
-        with mock.patch.object(setup, "run", side_effect=refuse):
+        with mock.patch.object(setup, "run", side_effect=refuse), mock.patch.object(setup, "qwen4_mtp_repos", lambda probe=True: ["https://huggingface.co/Qwen/x/"]):
             with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "say"), mock.patch.object(setup, "warn") as warned:
                 rt = setup.qwen4_gguf_mtp_rt(Path(d))
         self.assertIsNone(rt)

@@ -137,5 +137,6 @@
  "q478": "Actualización disponible: v3",
  "q479": "Hay un archivo más reciente (v3) de este modelo. Tu archivo actual sigue funcionando. La actualización descarga {0} y lo reemplaza solo cuando el archivo nuevo está completo y verificado.",
  "q480": "Más tarde",
- "q481": "Es posible que v3 funcione más lento en este PC."
+ "q481": "Es posible que v3 funcione más lento en este PC.",
+ "q482": "La actualización instala primero el motor Qwen4 más reciente y luego descarga el archivo nuevo. Si no se puede instalar el motor, nada más cambia."
 }

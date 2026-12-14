@@ -343,16 +343,6 @@ public:
     /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate().
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
-    // Depth-aware non-uniform (12-bucket) acceptance calibration & exact DFlash2 argmax window selection:
-    // maximizes E[accepted(L)] / (draft_ms + cost_ms(L)) over L in 1..cap where T_draft is constant in L.
-    double draft_rate_depth(int depth, double p) const;
-    int choose_dflash2_window(const float* dprob, int cap, double draft_ms = 0.0) const;
-    // Specter (arXiv:2511.14102v3) Expert-Explosion-aware DFlash2 window controller:
-    // accounts for coupon-collector union growth U(L) = E * (1 - (1 - top_k/E)^L) under partial VRAM residency r < 1,
-    // preventing PCIe thrashing when 131K / mixed-quant models drop to 92-97% residency.
-    int choose_dflash2_window_moe(const float* dprob, int cap, double draft_ms,
-                                  double residency_rate, int n_experts, int top_k,
-                                  double miss_ms_per_expert) const;
 
 private:
     static int bucket(int match);
@@ -397,9 +387,6 @@ private:
     double clamp_sample(int t, double ms) const;
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
-    static constexpr int kDepthBuckets = 8;
-    static constexpr int kFinePBuckets = 12;
-    std::array<std::array<double, kFinePBuckets>, kDepthBuckets> pa_ok_d_{}, pa_n_d_{};
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> last_{};   // the round at which each size was last measured
     // Gated proposals (observe_committed / defer_cost / apply_costs); all zero or empty on any other path.
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> tried_{};      // lookup windows of that size run with no time yet

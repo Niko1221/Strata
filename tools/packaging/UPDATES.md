@@ -3,34 +3,6 @@
 This page is for developers who build, sign and publish releases. Users update with [INSTALL.md](../../docs/INSTALL.md#updating).
 It covers the three updated parts, the feed format, what a PC checks, and the release steps.
 
-## Version and asset names
-
-Hakua product releases follow [Semantic Versioning 2.0.0](https://semver.org/).
-Use `MAJOR.MINOR.PATCH`, with `-alpha.N`, `-beta.N` or `-rc.N` for prereleases.
-The preview product is `0.5.4-local.1`, tagged `v0.5.4-local.1`, a GitHub prerelease.
-Its existing tested internal version is retained. GitHub Latest and the `latest`
-alias continue to select stable0.5.1. The NSIS asset follows upstream's filename
-style: `Strata-0.5.4-local.1-windows-x64-setup.exe`. Tauri's generated underscore filename
-is renamed without changing bytes. `Strata-0.5.4-local.1-windows-x64.tar.7z` holds that EXE,
-the signed engine and Control packages, feed, checksums and installation instructions.
-Keep release dates in notes. Never replace older published assets.
-
-`VERSION` owns the product version. Run `python tools/bump_hakua_product_version.py
---set 0.5.4-local.1` to sync it; run `--check` before building. `CONTROL_VERSION` owns the
-independent Control package version (`0.5.5`). Native engine `0.5.4` is owned by
-CMake and is rebuilt for this upstream integration. A Control-only change
-must not relabel or rebuild an unchanged native engine. PrismML/TurboQuant retain
-`0.4.1`/`0.4.0`; Metal source stays independently versioned until built and qualified.
-The signed stable feed has engine and Control entries. App updates remain manual;
-there is no app updater entry or `latest.json` without the matching signing key.
-
-The preview's immutable URL uses the unchanged clients' stable transport channel,
-with preview/false warnings in signed notes. Never copy that feed over stable or
-promote Latest as a side effect. A component folder remembers its last accepted
-sequence across sources: accepting the preview can reject an older stable feed.
-Installed-component rollback remains distinct. Document explicit feed selection
-and separate data/component roots for users keeping both update states.
-
 Everything that downloads software on a user's PC sits behind one explicit step: `strata update` in the Terminal, or
 "Update engine" or "Update Strata" in the app's Settings. Starting a model and serving never download anything
 (`STRATA_NO_ACQUIRE` stays on for them; the update step is a separate Control process that is allowed to). Engines are
@@ -44,13 +16,9 @@ without the engine. An engine update downloads only the package for that PC's GP
 |---|---|---|
 | Engine package (per platform / backend / variant) | Control's component updater: download with resume, verify, install beside the old one, test-start, switch | the feed key (Ed25519) |
 | Control (Python runtime, `strata_control`, CLI, server) | the same updater: staged beside the running one, run once, then `components/control/active.json` points at it | the feed key |
-| The Hakua Windows desktop app | Download the NSIS installer from the release and run it manually | No app signature is claimed for 0.5.4-local.1 |
-| Optional signed desktop updater (reference architecture) | Tauri's signed updater in the shell, reached by the host through a token-protected loopback bridge | a separate Tauri updater key (minisign) |
+| The desktop app | Tauri's signed updater in the shell, reached by the host through a token-protected loopback bridge | the Tauri updater key (minisign) |
 
-The signed desktop-updater examples below describe the optional reference architecture.
-They do not mean that this fork publishes an app entry or `latest.json`. That path needs
-a matching Tauri signing key and a separately qualified app package. The two key roles
-are distinct; neither private key belongs in git or replaces Apple/Windows code signing:
+Two separate private keys, both kept by the owner, neither in git, neither the same as Apple/Windows code signing:
 
 * **feed key**: Ed25519, signs `strata-feed.json` and every engine package manifest.
 * **Tauri updater key**: minisign (what `tauri signer generate` makes), signs the app installers.
@@ -68,10 +36,10 @@ Comments are for this document only; actual feed files must be strict JSON.
   "sequence": 12,                           // goes up with every feed; an older one than the last accepted is refused
   "generated_at": "2026-10-20T10:00:00Z", "expires_at": "2027-10-20T10:00:00Z",   // expires_at may be null
   "app": {                                  // exactly Tauri's static updater JSON, plus sha256/size per platform
-    "version": "0.2.30", "notes": "...", "pub_date": "2026-10-20T10:00:00Z",
-    "platforms": {"windows-x86_64": {"url": "app/Strata-0.2.30-windows-x64-setup.exe", "signature": "<minisign, base64>", "sha256": "...", "size": 71000000}}
+    "version": "0.2.31", "notes": "...", "pub_date": "2026-10-20T10:00:00Z",
+    "platforms": {"windows-x86_64": {"url": "app/Strata-0.2.31-windows-x64-setup.exe", "signature": "<minisign, base64>", "sha256": "...", "size": 71000000}}
   },
-  "control": {"version": "0.1.79", "packages": [{"platform": "linux-x86_64", "format": "tar.gz", "url": "control/...tar.gz",
+  "control": {"version": "0.1.80", "packages": [{"platform": "linux-x86_64", "format": "tar.gz", "url": "control/...tar.gz",
                                                   "size": 0, "sha256": "...", "installed_bytes": 0, "entry": "strata.py"}]},
   "engine": {"packages": [{
     "version": "0.1.74", "platform": "linux-x86_64", "backend": "cuda", "variant": "cuda13",
@@ -227,8 +195,8 @@ All signing happens on the release PC, on the finished files.
 
 **What is built (per OS)**
 
-* *The installer*, one per OS (0.2.30). The Windows and Linux ones have no engine inside: built with `--config src-tauri/tauri.update.conf.json`, which drops `engine-bundle`. The Mac dmg keeps its small Metal engine (one Mac variant).
-  Windows: `Strata-0.2.30-windows-x64-setup.exe`; Linux: `Strata-0.2.30-linux-x86_64.AppImage`; Mac: `Strata-0.2.30-macos-arm64.dmg` for people and
+* *The installer*, one per OS (0.2.31). The Windows and Linux ones have no engine inside: built with `--config src-tauri/tauri.update.conf.json`, which drops `engine-bundle`. The Mac dmg keeps its small Metal engine (one Mac variant).
+  Windows: `Strata-0.2.31-windows-x64-setup.exe`; Linux: `Strata-0.2.31-linux-x86_64.AppImage`; Mac: `Strata-0.2.31-macos-arm64.dmg` for people and
   `Strata.app.tar.gz` as the updater archive (the updater cannot install from a dmg). The Windows and Linux files are both the first download and the
   file `latest.json` names; the first start of the app downloads the engine for the card (the first-run card), or installs a file the person already has.
   Why: an app update must not carry an engine, and the right engine depends on the card. Engines come per card from the signed feed
@@ -238,22 +206,42 @@ All signing happens on the release PC, on the finished files.
 
     python packaging/feed_tool.py sign-package <engine package folder> --key <feed-key.json>        # every engine package (the Mac app bundles its UNSIGNED copy)
     python packaging/feed_tool.py pack-engine  <engine package folder> --out RELEASE/engine --url-prefix=
-    python packaging/feed_tool.py pack-control <control folder> --version 0.1.79 --platform P --out RELEASE/control --url-prefix=   # --format zip for windows-x86_64
+    python packaging/feed_tool.py pack-control <control folder> --version 0.1.80 --platform P --out RELEASE/control --url-prefix=   # --format zip for windows-x86_64
     # --url-prefix= (not --url-prefix "") because PowerShell 5.1 drops an empty argument. The Control version is the VERSION file
-    # (0.1.79), not the app version: a Control package newer than the installed one is installed by `strata update`.
+    # (0.1.80), not the app version: a Control package newer than the installed one is installed by `strata update`.
     # Pack Linux and Mac packages on Linux / the Mac or on Windows with this tool: it sets the execute bit from the file header either way.
     cd app/desktop && npx tauri build --bundles nsis --config src-tauri/tauri.update.conf.json    # Windows installer (no engine inside)
     # Linux: tauri build --bundles appimage (no engine inside) is the AppImage
     # on the release PC, per updater artifact (Windows setup .exe, Linux .AppImage, Mac Strata.app.tar.gz):
     npx tauri signer sign -f <path to tauri-updater.key> <artifact>                                 # writes <artifact>.sig
-    python packaging/feed_tool.py set-app-platform --app-json RELEASE/tauri-latest.json --target windows-x86_64 --version 0.2.30 --archive Strata-0.2.30-windows-x64-setup.exe --sig Strata-0.2.30-windows-x64-setup.exe.sig --notes "..."
-    python packaging/feed_tool.py set-app-platform --app-json RELEASE/tauri-latest.json --target linux-x86_64   --version 0.2.30 --archive Strata-0.2.30-linux-x86_64.AppImage --sig Strata-0.2.30-linux-x86_64.AppImage.sig
-    python packaging/feed_tool.py set-app-platform --app-json RELEASE/tauri-latest.json --target darwin-aarch64 --version 0.2.30 --archive Strata.app.tar.gz --sig Strata.app.tar.gz.sig
+    python packaging/feed_tool.py set-app-platform --app-json RELEASE/tauri-latest.json --target windows-x86_64 --version 0.2.31 --archive Strata-0.2.31-windows-x64-setup.exe --sig Strata-0.2.31-windows-x64-setup.exe.sig --notes "..."
+    python packaging/feed_tool.py set-app-platform --app-json RELEASE/tauri-latest.json --target linux-x86_64   --version 0.2.31 --archive Strata-0.2.31-linux-x86_64.AppImage --sig Strata-0.2.31-linux-x86_64.AppImage.sig
+    python packaging/feed_tool.py set-app-platform --app-json RELEASE/tauri-latest.json --target darwin-aarch64 --version 0.2.31 --archive Strata.app.tar.gz --sig Strata.app.tar.gz.sig
     python packaging/feed_tool.py build-feed --out RELEASE --sequence N --key <feed-key.json> --engine RELEASE/engine --control RELEASE/control --app-json RELEASE/tauri-latest.json (--carry-dsv41 <the last strata-feed.json> --carry-dsv41-base https://github.com/Niko1221/Strata/releases/download/<DSV41-TAG>/ | --no-dsv41-carry) [--shapes RELEASE/shapes] [--drafters RELEASE/drafters]
     python packaging/feed_tool.py verify-feed RELEASE --pub <feed-key.pub.json>
 
 `set-app-platform` checks each `.sig` against the public key in `tauri.conf.json` over the exact bytes, so a file signed with another key, or changed after
 signing, stops the release. The Mac dmg is not in `latest.json` (the updater uses `Strata.app.tar.gz`) and needs no Tauri signature; it is downloaded by hand.
+
+### Symbols (kept from 0.2.22; owner decision 2026-11-25)
+
+Every engine package of a release keeps a **symbol file**: what turns an address from a crash report or a minidump of the user's engine back into a source line.
+The symbol files are never part of a package and never a release asset; they live on the release PC in `C:\r0222\symbols\<package name>\` (one folder per package,
+named like the package folder: `strata-engine-0.1.69-windows-x86_64-cuda-cuda13`, `strata-inkling-0.1.69-linux-x86_64-cuda-cuda13`) and are kept for good.
+
+* The build scripts do it: they configure with `-DSTRATA_KEEP_SYMBOLS=ON` (`engine/cmake/strata_symbols.cmake`: host code only, `-g`, or `/Z7` + `/DEBUG /OPT:REF /OPT:ICF` and no build path in the exe on
+  Windows; nvcc `-G` and device debug are never used, so the machine code is the code of a build without it) and call `tools/packaging/keep_symbols.py` on the file that is about to be packaged.
+  `STRATA_KEEP_SYMBOLS=0` builds without (a test build); a release build whose binary has no debug information stops. `SYMBOLS_DIR` names where the folders are written (default `<repo>/symbols`).
+  * Windows (`build_cuda_windows.py`, `build_sycl_windows.py` (icx: the host pass only, `/clang:-Xarch_host /clang:-g1`, never `/Z7`, which would reach the SYCL device compile), and the Windows scripts of a release for HIP and Inkling): `keep_symbols.py pe` copies `<exe>.pdb` after checking its GUID against the exe's CodeView record.
+  * Linux (`build_cuda_linux.sh`, `build_cuda_linux_aarch64.sh`, `build_sycl_linux.sh`, `build_hip_linux.sh`): `keep_symbols.py elf` writes `<binary>.debug` (`objcopy --only-keep-debug`), strips the debug
+    information from the stage copy (`--strip-debug`: the function symbols stay, as before) and links the two with `.gnu_debuglink`; it checks that `.text` and `.nv_fatbin` are byte-equal before and after.
+  * Mac (`tools/packaging/mac/build_engine.sh`): `keep_symbols.py macho` makes `<binary>.dSYM` with `dsymutil`, then `strip -S` (before the owner signs).
+  Each folder has a `symbols.json`: file, kind, the id the symbol file must match (ELF build-id, PE GUID and age, Mach-O UUID), sha256 of the shipped binary, the symbol file and its sha256.
+* Checklist step, after the packages are built and before the cleanup of a build folder: copy every `symbols/<package name>/` to `C:\r0222\symbols\` (keep the file names), check that each package
+  folder shipped has one with an entry for every exe and dll of the package that we built (`keep_symbols.py show <binary>` prints the id to find it by), and write the sha256 of the folder's files into the
+  release's `SHA256SUMS-symbols.txt` there. A package that is carried over from an earlier release (the same file, an absolute url in the feed) keeps the symbols of the release that built it.
+* The `.text` check of a new toolchain or flag: build the same commit with and without `STRATA_KEEP_SYMBOLS` (one architecture is enough) and run `keep_symbols.py check <with> <without>`: it compares `.text`
+  and the CUDA fatbin section; both must be equal.
 
 ### The Mac app
 
@@ -280,20 +268,15 @@ a platform with no line gets "this release has no Terminal for <platform>". Uplo
 
 **Linux ARM64 (DGX Spark) has its own feed file.** A Control up to 0.1.52 refuses a feed that names a platform it does not know (`the feed's control entry names an unknown platform`), so the `linux-aarch64` entries are not in `strata-feed.json`, which every released client reads. They are in `strata-feed-linux-aarch64.json` (+ `.sig`, same format, same key, its own `sequence`, aarch64 entries only), uploaded to the same release. A Linux ARM64 Terminal reads that file by default, from a folder or a release address (`strata_control.feed.feed_name()`); a source that names its own `.json` file is used as given. Until every client skips unknown platforms, each release must publish both files, and the aarch64 file's sequence must never go down.
 
-This fork hosts its feed as GitHub release assets in `zapabob/Strata`. The built-in address is
-`https://github.com/zapabob/Strata/releases/latest/download` (`strata_cli/update_cmd.py` `DEFAULT_FEED` adds `/strata-feed.json`; `install.sh`
-and `install.ps1` use the folder). GitHub assets are flat. Upload `strata-feed.json`,
-`strata-feed.json.sig`, `install-manifest.txt`, `install.sh`, `install.ps1`, the engine and
-Control archives and the manual NSIS installer. Package URLs in the signed feed use the
-immutable `v0.5.0` release path. `STRATA_FEED` (installers) and `--feed` /
-`STRATA_UPDATE_FEED` (`strata update`) override the feed address.
+The feed is hosted as the files of a GitHub release of `Niko1221/Strata`. The built-in address is
+`https://github.com/Niko1221/Strata/releases/latest/download` (`strata_cli/update_cmd.py` `DEFAULT_FEED` adds `/strata-feed.json`; `install.sh`
+and `install.ps1` use the folder). GitHub assets are flat, so build the packages with `--url-prefix ""` and upload every file of the release folder
+as an asset: `strata-feed.json`, `strata-feed.json.sig`, `install-manifest.txt`, `install.sh`, `install.ps1`, the engine and Control archives and the
+app installer with `latest.json` (the Tauri updater endpoint). `STRATA_FEED` (installers) and `--feed` / `STRATA_UPDATE_FEED` (`strata update`) override the
+address. Nothing in this tree uploads anything.
 
-Publish the selected release as a normal GitHub Latest release; `latest/download` does
-not select a prerelease. A later hotfix selected as Latest must include the complete
-component feed and its assets. The configured optional Tauri endpoint is
-`https://github.com/zapabob/Strata/releases/latest/download/latest.json`, but this fork
-does not publish that file or an app feed entry for 0.5.0. Users update the desktop app
-with the NSIS installer. Upstream `Niko1221/Strata` packages and signing keys are separate.
+Publish as a normal release (latest): a pre-release is not found by `latest/download`, so the installers, `strata update` and the app updater would get a 404. The `latest` release must carry every file listed above, so a later hotfix release repeats them all. The app updater reads
+`https://github.com/Niko1221/Strata/releases/latest/download/latest.json`.
 
 ## Testing locally
 

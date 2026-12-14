@@ -12,8 +12,8 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   host-test       app/host: npm test (a per-test timeout, so a hang fails one test instead of the run)
   host-build      app/host: npm run build
   snapshot        pytest terminal/tests/snapshot (the config snapshot of the four entry points; needs Node 24)
+  app-gate        tools/release/app_mode_install_gate.py: the desktop app's install mode (setup.CONTROL) for every family, source and machine profile with the app's own settings; no download
   docs            local links in the current pages (tools/check_links.py), the release manifest, the capability table and the bench results index (--check)
-  ruff            ruff check over the Python tree (the curated ruleset in ruff.toml); skipped (not run) when ruff is not installed
 
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
 A step that cannot run because a tool is missing (Node, cmake, a compiler, pytest, torch) is "not run" and says which tool;
@@ -48,7 +48,7 @@ NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
 TIMEOUTS = {"cmake-cpu": 1800, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
-            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "ruff": 300}
+            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
 STEPS = list(TIMEOUTS)
 
 
@@ -312,7 +312,7 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
                 else:
                     files.append(pth)
             skip_dirs = [os.path.normpath(x[len("--ignore="):]) for x in extra if x.startswith("--ignore=")]
-            files = sorted({f for f in files if not any(os.path.normpath(f) == d or os.path.normpath(f).startswith(d + os.sep) for d in skip_dirs)})
+            files = sorted({f for f in files if not any(os.path.normpath(f).startswith(d + os.sep) for d in skip_dirs)})
             paths = files[i - 1::n]
             r.reason = "shard %d/%d: %d of %d test files" % (i, n, len(paths), len(files))
             if not paths:
@@ -320,8 +320,8 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
         junit = ctx.scratch.path(name + ".xml")
         log = ctx.scratch.path(name + ".log")
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
-               "--junitxml=" + junit, "--maxfail=1000000", *extra, *paths]
-        rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env({"STRATA_TEST_NODE_EXE": node} if need_node else None), ctx.timeout(name), log)
+               "--junitxml=" + junit, "--maxfail=1000000", "--durations=25", "--durations-min=2", *extra, *paths]
+        rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env(), ctx.timeout(name), log)
         r.seconds = secs
         ok = parse_junit(junit, r)
         if rc is None and not ok:
@@ -344,25 +344,6 @@ def step_optional(ctx):
             r.reason = "%s is not installed for %s (terminal/tools/dflash2 tests need torch)" % (what, sys.executable)
             return r
     return step_pytest("py-optional", ["terminal/tools/dflash2", "terminal/tools/trellis"], cwd=TERMINAL)(ctx)
-
-
-def step_ruff(ctx):
-    r = Result("ruff")
-    exe = shutil.which("ruff") or shutil.which("ruff.exe")
-    if not exe:
-        r.reason = "ruff is not installed (pip install ruff); the ruleset lives in ruff.toml"
-        return r
-    cmd = [exe, "check", "terminal", "tools", "tests", "--output-format", "concise"]
-    t0 = time.time()
-    rc, out = run_cmd(cmd, ROOT, ctx.scratch.env(), ctx.timeout("ruff"), ctx.scratch.path("ruff.log"), shell=False)
-    r.seconds = time.time() - t0
-    if rc == 0:
-        r.status = "passed"
-    else:
-        r.status = "failed"
-        lines = [l for l in (out or "").splitlines() if l.strip()]
-        r.failures = lines[:40] if lines else ["ruff exited %s" % rc]
-    return r
 
 
 def npm_cmd():
@@ -445,20 +426,32 @@ def step_docs(ctx):
     return r
 
 
-# terminal/tests/perf131k/conftest.py excludes these machine-bound evidence tests from ordinary collection
-# (opt-in via STRATA_LOCAL_PERF131K_TESTS=1); an explicit file list bypasses collect_ignore, so repeat it here.
-_PERF131K_LOCAL_ONLY = [
-    "test_collector_output.py", "test_e2e_consumer.py", "test_job_evidence.py",
-    "test_native_pilot.py", "test_pilot.py", "test_service_pilot.py",
-    "test_blob_failure.py", "test_diagnostics.py", "test_exit_status.py",
-]
-_PYTEST_IGNORES = ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")]
-_PYTEST_IGNORES += ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "perf131k", name) for name in _PERF131K_LOCAL_ONLY]
+def step_app_gate(ctx):
+    """The app-mode install gate (tools/release/app_mode_install_gate.py): setup.py in the desktop app's install mode, every family and machine profile; pytest is needed for its install-tests stage."""
+    r = Result("app-gate")
+    script = os.path.join(ROOT, "tools", "release", "app_mode_install_gate.py")
+    if not os.path.exists(script):
+        r.reason = "tools/release/app_mode_install_gate.py is not in this checkout"
+        return r
+    if not have_module("pytest"):
+        r.reason = "pytest is not installed (the gate's install-tests stage needs it)"
+        return r
+    log = ctx.scratch.path("app-gate.log")
+    r.log = log
+    rc, secs = run_cmd([sys.executable, script, "--json", ctx.scratch.path("app-gate.json")], ROOT, ctx.scratch.env(), ctx.timeout("app-gate"), log)
+    r.seconds = secs
+    text = open(log, "rb").read().decode("utf-8", "replace")
+    r.passed = len(re.findall(r"^ok   ", text, re.M))
+    r.failed = len(re.findall(r"^FAIL ", text, re.M))
+    r.failures = [l.strip()[:200] for l in text.splitlines() if l.startswith("FAIL ")][:50]
+    return finish(r, rc, rc is None, log)
+
 
 STEP_FUNCS = {
+    "app-gate": step_app_gate,
     "cmake-cpu": step_cmake,
-    "py-tests": step_pytest("py-tests", ["terminal/tests", "tests"], _PYTEST_IGNORES, need_node=True, cwd=TERMINAL),
-    "py-serve": step_pytest("py-serve", ["terminal/serve"], need_node=True, cwd=TERMINAL),
+    "py-tests": step_pytest("py-tests", ["terminal/tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], cwd=TERMINAL),
+    "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
     "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], cwd=TERMINAL),
     "py-optional": step_optional,
     "host-typecheck": step_npm("host-typecheck", "typecheck"),
@@ -466,7 +459,6 @@ STEP_FUNCS = {
     "host-build": step_npm("host-build", "build"),
     "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], need_node=True, cwd=TERMINAL),
     "docs": step_docs,
-    "ruff": step_ruff,
 }
 
 

@@ -28,7 +28,7 @@
 using namespace ink2;
 
 #ifndef INKLING_VERSION
-#define INKLING_VERSION "0.9.0"
+#define INKLING_VERSION "0.1.74"
 #endif
 
 static int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
@@ -1191,21 +1191,6 @@ int main(int argc, char** argv) {
             cfg.bopts.ram_experts_gb = std::atof(next().c_str());
         } else if (a == "--ssd-experts") {
             cfg.bopts.ssd_experts = true;
-        } else if (a == "--expert-cache-dir") {
-            cfg.bopts.expert_cache_dir = next();
-            if (cfg.bopts.expert_cache_dir.empty()) {
-                std::fprintf(stderr, "error: --expert-cache-dir requires an existing directory\n");
-                return 1;
-            }
-        } else if (a == "--expert-cache-min-mib") {
-            const auto value = next();
-            char* end = nullptr;
-            const unsigned long mib = std::strtoul(value.c_str(), &end, 10);
-            if (value.empty() || *end || mib > 32768) {
-                std::fprintf(stderr, "error: --expert-cache-min-mib must be between 0 and 32768\n");
-                return 1;
-            }
-            cfg.bopts.expert_cache_min_mib = static_cast<uint32_t>(mib);
         } else if (a == "--vram-reserve-mib") {
             cfg.bopts.vram_reserve_mib = std::atoi(next().c_str());
         } else if (a == "--cpu-threads") {
@@ -1241,8 +1226,6 @@ int main(int argc, char** argv) {
             cfg.bopts.ep_split = std::atof(next().c_str());
         } else if (a == "--layer-split") {
             cfg.bopts.layer_split = next();
-        } else if (a == "--auto-gpu-placement") {
-            cfg.bopts.auto_gpu_placement = true;
         } else if (a == "--threads") {
             cfg.bopts.threads = std::atoi(next().c_str());
         } else if (a == "--cpu") {
@@ -1280,11 +1263,7 @@ int main(int argc, char** argv) {
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
                    "  --kv-prealloc   (NVIDIA, one slot) map the K/V of the whole context the card holds (at most --max-context) at start-up so nothing grows while a request runs; the start refuses, with a message, if the mapping fails (STRATA_INK_KV_PREALLOC=1). Without it the K/V grows through virtual memory with no copy, and the context is set to what the card holds once the drafter is loaded.\n"
-                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n"
-                   "  --auto-gpu-placement  With two candidate CUDA GPUs, prefer the primary when the model and full KV budget fit on that card.\n"
-                   "  --expert-cache-dir DIR  Single-CUDA-GPU scratch storage for Experts exceeding --ram-experts-gb.\n"
-                   "  --expert-cache-min-mib N  Keep N MiB of host payload on scratch when available.\n",
-
+                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n",
                    INKLING_VERSION);
             return 0;
         } else {
@@ -1448,21 +1427,16 @@ int main(int argc, char** argv) {
 
     InkModelFile mf;
     std::string err;
-    if (!mf.open(cfg.model_path, err, false, cfg.bopts.dspark_path, !cfg.bopts.expert_cache_dir.empty())) {
-        fprintf(stderr, "open: %s\n", err.c_str());
+    if (!mf.open(cfg.model_path, err, false, cfg.bopts.dspark_path)) {
         if (mode_serve) proto("ERR open: %s", err.c_str());
+        else fprintf(stderr, "open: %s\n", err.c_str());
         return 1;
     }
 
     auto backend = make_default_backend(cfg.force_cpu, &cfg.bopts);
-    if (!cfg.bopts.expert_cache_dir.empty() && std::string(backend->backend_name()) != "cuda") {
-        std::fprintf(stderr, "init: --expert-cache-dir requires CUDA\n");
-        if (mode_serve) proto("ERR init: --expert-cache-dir requires CUDA");
-        return 1;
-    }
     if (!backend->init(mf, cfg.bopts, err)) {
-        fprintf(stderr, "init: %s\n", err.c_str());
         if (mode_serve) proto("ERR init: %s", err.c_str());
+        else fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
 

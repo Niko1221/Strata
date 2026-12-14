@@ -12,7 +12,6 @@
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
-#include "strata/kernels/cpu/bf16_avx2.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -246,21 +245,11 @@ void init_once() {
     std::call_once(once, [] { layer_init(); });
 }
 
-// Padé [7/6] rational approximation of tanh(x): max error < 4e-5 on |x|<=5, exact +-1 for |x|>5, ~15x faster than libm std::tanh.
-inline float fast_tanh_f32(float x) noexcept {
-    if (x > 5.0f) return 1.0f;
-    if (x < -5.0f) return -1.0f;
-    const float x2 = x * x;
-    const float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
-    const float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + 28.0f * x2));
-    return num / den;
-}
-
 // BW-G: how many bytes ahead of the row being computed the row loops request the weights (row_prefetch.hpp).
 int row_pf_setting() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_ROW_PF");
-        return e != nullptr && e[0] != '\0' ? std::atoi(e) : 2048;
+        return e != nullptr && e[0] != '\0' ? std::atoi(e) : 0;
     }();
     return v;
 }
@@ -399,30 +388,6 @@ bool kq512_ok(int type, bool direct) {
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
-    if (gu_type == kBf16Type && d_type == kBf16Type) {
-        if ((n_embd % 16) != 0 || (n_ff % 16) != 0) {
-            err = "native experts: BF16 expert geometry must be a multiple of 16";
-            return false;
-        }
-        f.gu_type = kBf16Type;
-        f.d_type = kBf16Type;
-        f.gu_act = 0;
-        f.d_act = 0;
-        f.n_embd = n_embd;
-        f.n_ff = n_ff;
-        f.gu_row = (size_t) n_embd * 2;
-        f.d_row = (size_t) n_ff * 2;
-        f.up_off = f.gu_row * (size_t) n_ff;
-        f.down_off = 2 * f.up_off;
-        f.bytes = f.down_off + f.d_row * (size_t) n_embd;
-        f.act_bytes = (size_t) n_embd * sizeof(float);
-        f.h_bytes = (size_t) n_ff * sizeof(float);
-        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
-            err = "native experts: BF16 activation larger than the pool's buffers";
-            return false;
-        }
-        return true;
-    }
 #if defined(STRATA_HAVE_Q4S)
     // Q4S (.strata v1.1/v1.2 per-expert S_K + FWHT-128 float activations): synthetic type id kNativeTypeQ4s (150),
     // bypassing ggml type tables (like tq_supported). Per-expert codes and offsets live in Q4sBlobHeader; the rows are
@@ -637,8 +602,6 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
-    if (f.gu_act == 0) { std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float)); return; }
-    if (f.gu_act == 8 && cpu_avx2_ok()) { q8_0_quant_avx2(x, dst, f.n_embd); return; }
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.gu_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(x, dst, f.n_embd); return; }
@@ -664,8 +627,6 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
-    if (f.d_act == 0) { std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float)); return; }
-    if (f.d_act == 8 && cpu_avx2_ok()) { q8_0_quant_avx2(h, dst, f.n_ff); return; }
 #if defined(STRATA_OWN_CPU_QUANT)
     if (f.d_act == (int) kTQ8_K && strata::core::rdna23_cpu_active()) {
         if (const auto* k = q8k_avx512_kernel()) { k->fn(h, dst, f.n_ff); return; }
@@ -820,28 +781,14 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    // Note: mixed experts (e.g. Q4_K/Q5_K gate/up + NVFP4 down) have tail_off != 0 with sg=su=1.0f.
-    if (cpu_avx2_ok() && f.gu_type == 12 && nt == 1 &&
-        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {
-        kq256_gu_t1_q4k(blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1,
-                        f.situ, f.situ_beta, f.situ_linear_beta);
-        return;
-    }
-    if (cpu_avx2_ok() && f.gu_type == 13 && nt == 1 &&
-        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {
-        kq256_gu_t1_q5k(blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1,
-                        f.situ, f.situ_beta, f.situ_linear_beta);
-        return;
-    }
     if (kq && f.gu_type == 12 && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
-        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1,
-                      f.situ, f.situ_beta, f.situ_linear_beta);
+        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
     // The trellis types (TQ2_T / TQK6 / TQK7): Strata's own kernels (tq_cpu.hpp), for every group size - they decode
     // a block once for all the tokens and give each token the same bits whatever the group (no #152 rule needed).
-    if (!f.situ && tq_rows_own(f.gu_type)) {
+    if (tq_rows_own(f.gu_type)) {
         tq_gu_rows(tq_isa(), f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
@@ -849,7 +796,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // it, as before (its rows would round differently).  Each kernel only for the formats it implements: falling
     // through an empty switch would leave ff unwritten instead of falling back to ggml-cpu.
     static const bool cpu512 = cpu_vnni_ok();
-    if (!f.situ && nt >= mt_min && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
+    if (nt >= mt_min && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
         if (singleton_iq) {
 #if defined(__x86_64__) || defined(_M_X64)
             if (avx512 && flavour_avx2() &&
@@ -870,7 +817,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             }
         }
     }
-    if (!f.situ && !singleton_iq && avx1 && nt >= mt_min && iq128_supported(f.gu_type)) {
+    if (!singleton_iq && avx1 && nt >= mt_min && iq128_supported(f.gu_type)) {
         iq128_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
@@ -887,7 +834,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // NVFP4 in 512-bit lanes: ggml's arithmetic, blocks decoded once per window; 1.8x at one token, 3.7x at seven
     // (nvfp4_avx512_parity). STRATA_NO_NVFP4_512 falls back to ggml-cpu.
     static const bool nvfp4_512 = cpu_avx512_ok() && std::getenv("STRATA_NO_NVFP4_512") == nullptr;
-    if (f.gu_type == kNvfp4Type && !f.situ && nvfp4_512 && nvfp4_512_fits(n)) {
+    if (f.gu_type == kNvfp4Type && nvfp4_512 && nvfp4_512_fits(n)) {
         nvfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
@@ -895,41 +842,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // tokens, 2x under DRAM load with 6 threads (nvfp4_avx512_parity). STRATA_NO_NVFP4_256 falls back to ggml-cpu.
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;
     if (f.gu_type == kNvfp4Type && nvfp4_256 && nvfp4_256_fits(n)) {
-        if (f.situ) nvfp4_256_gu_rows_situ(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su, f.situ_beta, f.situ_linear_beta);
-        else nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
-        return;
-    }
-    if (f.gu_type == kBf16Type) {
-        if (cpu_avx2_ok() && bf16_256_fits(n)) {
-            bf16_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, f.situ, f.situ_beta, f.situ_linear_beta);
-            return;
-        }
-        auto bf16_f32 = [](uint16_t h) -> float {
-            uint32_t u = (uint32_t) h << 16;
-            float fv;
-            std::memcpy(&fv, &u, sizeof fv);
-            return fv;
-        };
-        for (int r = r0; r < r1; ++r) {
-            const uint16_t* gr = (const uint16_t*) (blob + (size_t) r * f.gu_row);
-            const uint16_t* ur = (const uint16_t*) (blob + f.up_off + (size_t) r * f.gu_row);
-            for (int t = 0; t < nt; ++t) {
-                const float* a = (const float*) act[t];
-                float g = 0.f, u = 0.f;
-                for (int k = 0; k < n; ++k) {
-                    const float av = a[k];
-                    g += bf16_f32(gr[k]) * av;
-                    u += bf16_f32(ur[k]) * av;
-                }
-                if (f.situ) {
-                    const float tg = f.situ_beta * std::tanh(g / f.situ_beta);
-                    const float tu = f.situ_linear_beta > 0.f ? f.situ_linear_beta * std::tanh(u / f.situ_linear_beta) : u;
-                    ff[t][r] = (tg / (1.f + std::exp(-g))) * tu;
-                } else {
-                    ff[t][r] = (g / (1.f + std::exp(-g))) * u;
-                }
-            }
-        }
+        nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
     const Tr dot = traits(f.gu_type);
@@ -948,9 +861,26 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             row_prefetch_range(blob + (size_t) (r0 + k) * f.gu_row, f.gu_row, pf_hint);
             row_prefetch_range(blob + f.up_off + (size_t) (r0 + k) * f.gu_row, f.gu_row, pf_hint);
         }
-    const float inv_beta = f.situ ? (1.0f / f.situ_beta) : 0.0f;
-    const float inv_lb = (f.situ && f.situ_linear_beta > 0.f) ? (1.0f / f.situ_linear_beta) : 0.0f;
-    for (int r = r0; r < r1; ++r) {
+    int r = r0;
+#if defined(STRATA_OWN_CPU_QUANT)
+    if (x4 != nullptr) {
+        for (; r + 4 <= r1; r += 4) {
+            const uint8_t* gr = blob + (size_t) r * f.gu_row;
+            const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
+            for (int t = 0; t < nt; ++t) {
+                float g4[4], u4[4];
+                x4->fn(n, g4, gr, f.gu_row, act[t]);
+                x4->fn(n, u4, ur, f.gu_row, act[t]);
+                for (int k = 0; k < 4; ++k) {
+                    const float gs = g4[k] * sg;
+                    const float us = u4[k] * su;
+                    ff[t][r + k] = (gs / (1.f + std::exp(-gs))) * us;
+                }
+            }
+        }
+    }
+#endif
+    for (; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
         const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
         if (pf_rows > 0 && r + pf_rows < r1) {
@@ -968,14 +898,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             dot.dot(n, &u, ur, act[t]);
             const float gs = *static_cast<volatile const float*>(&g) * sg;
             const float us = *static_cast<volatile const float*>(&u) * su;
-            if (f.situ) {
-                const float tg = f.situ_beta * fast_tanh_f32(gs * inv_beta);
-                const float tu = f.situ_linear_beta > 0.f ? f.situ_linear_beta * fast_tanh_f32(us * inv_lb) : us;
-                const float sig = 0.5f * (1.0f + fast_tanh_f32(0.5f * gs));
-                ff[t][r] = (tg * sig) * tu;
-            } else {
-                ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
-            }
+            ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
         }
     }
 }
@@ -995,7 +918,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
     static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
-    static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up
     // rows above, where `avx512` tested cpu_avx512_ok() and `avx2` did not.
@@ -1016,26 +939,6 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (((!rdna23_cpu && ((f.d_type == 7 && kq512_q51_ok) || (f.d_type == 8 && kq512_q80_ok))) || kq512_rdna_d_ok) &&
         nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
-        return;
-    }
-    if (cpu_avx2_ok() && f.d_type == 6 && nt == 1 && f.n_ff <= 256 * 32 &&
-        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kq256_down_t1_q5_0(blob + f.down_off, f.d_row, (int) f.n_ff, hq[0], out[0], r0, r1);
-        return;
-    }
-    if (cpu_avx2_ok() && f.d_type == 8 && nt == 1 && f.n_ff <= 256 * 32 &&
-        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kq256_down_t1_q8_0(blob + f.down_off, f.d_row, (int) f.n_ff, hq[0], out[0], r0, r1);
-        return;
-    }
-    if (cpu_avx2_ok() && f.d_type == 12 && nt == 1 &&
-        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kq256_down_t1_q4k(blob + f.down_off, f.d_row, (int) f.n_ff, hq[0], out[0], r0, r1);
-        return;
-    }
-    if (cpu_avx2_ok() && f.d_type == 14 && nt == 1 &&
-        (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kq256_down_t1_q6k(blob + f.down_off, f.d_row, (int) f.n_ff, hq[0], out[0], r0, r1);
         return;
     }
     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&
@@ -1082,28 +985,6 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
-    if (f.d_type == kBf16Type) {
-        if (cpu_avx2_ok() && bf16_256_fits(n)) {
-            bf16_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
-            return;
-        }
-        auto bf16_f32 = [](uint16_t h) -> float {
-            uint32_t u = (uint32_t) h << 16;
-            float fv;
-            std::memcpy(&fv, &u, sizeof fv);
-            return fv;
-        };
-        for (int r = r0; r < r1; ++r) {
-            const uint16_t* dr = (const uint16_t*) (blob + f.down_off + (size_t) r * f.d_row);
-            for (int t = 0; t < nt; ++t) {
-                const float* h = (const float*) hq[t];
-                float s = 0.f;
-                for (int k = 0; k < n; ++k) s += bf16_f32(dr[k]) * h[k];
-                out[t][r] = s;
-            }
-        }
-        return;
-    }
     const Tr dot = traits(f.d_type);
 #if defined(STRATA_OWN_CPU_QUANT)
     static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // see native_gu_rows_impl
@@ -1117,7 +998,20 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (pf_rows > 0 && row_pf_prologue() != 0)
         for (int k = 0; k < pf_rows && r0 + k < r1; ++k)
             row_prefetch_range(blob + f.down_off + (size_t) (r0 + k) * f.d_row, f.d_row, pf_hint);
-    for (int r = r0; r < r1; ++r) {
+    int r = r0;
+#if defined(STRATA_OWN_CPU_QUANT)
+    if (x4 != nullptr) {
+        for (; r + 4 <= r1; r += 4) {
+            const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
+            for (int t = 0; t < nt; ++t) {
+                float s4[4];
+                x4->fn(n, s4, dr, f.d_row, hq[t]);
+                for (int k = 0; k < 4; ++k) out[t][r + k] = s4[k] * sd;
+            }
+        }
+    }
+#endif
+    for (; r < r1; ++r) {
         const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
         if (pf_rows > 0 && r + pf_rows < r1) row_prefetch_range(dr + (size_t) pf_rows * f.d_row, f.d_row, pf_hint);
         for (int t = 0; t < nt; ++t) {

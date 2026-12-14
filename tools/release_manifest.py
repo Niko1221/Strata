@@ -1,29 +1,20 @@
 #!/usr/bin/env python3
-"""Independent fork release and upstream documentation reference: docs/data/release.json.
+"""The release the current docs describe, kept in one place:  docs/data/release.json
 
     python tools/release_manifest.py --check     fail when a current page or a version source disagrees
-    python tools/release_manifest.py --write     update owned upstream-reference version lines
+    python tools/release_manifest.py --write     write the manifest's versions into the current pages
 
 What it covers (standard library only, no network):
   * the manifest against the code: app/Terminal version (terminal/strata_cli/__init__.py, app/host and app/desktop package
     files, Cargo.toml) and Control/engine version (the CMake project version);
   * the three installer file names in the manifest's asset list;
-  * fork product versions against the app/Terminal sources, Control against
-    CONTROL_VERSION and the engine against the CMake project version;
-  * the declared platform installers (all three for an upstream-only manifest,
-    Windows only for the Hakua fork);
   * every installer file name (Strata-<version>-windows-x64-setup.exe, ...-linux-x86_64.AppImage, ...-macos-arm64.dmg)
     in a current page: the version must be the manifest's, and the file must be in the release's asset list;
-  * the version lines of the pages listed in LINES below.
+  * the version lines of the pages listed in LINES below;
+  * the release switch of every model family the release plan names ("planned_families" in the manifest, --families, STRATA_RELEASE_FAMILIES):
+    a planned family whose terminal/data/<family>-sources.json still says "released": false fails the check.
 Release notes, measurement logs and docs/history/ keep the versions they were written with; tools/doc_pages.py says which
 pages are archived.  To bump a release: change the version sources, edit docs/data/release.json, run --write, run --check.
-    in a current page: each must be in the current, upstream or explicitly
-    declared historical release's asset list. Immutable URL tags must agree;
-  * upstream-reference version lines listed in LINES below, independently of
-    fork product and component versions.
-Release notes, measurement logs and history/ keep the versions they were written with; tools/doc_pages.py says which
-pages are archived. Review new installer links explicitly: --write preserves
-every immutable URL and historical installer name. Run --check after a bump.
 """
 import argparse
 import json
@@ -39,7 +30,7 @@ MANIFEST = os.path.join(ROOT, "docs", "data", "release.json")
 
 INSTALLER_NAMES = ("Strata-{v}-windows-x64-setup.exe", "Strata-{v}-linux-x86_64.AppImage", "Strata-{v}-macos-arm64.dmg")
 # Any installer-looking file name in a current page.  Group 1 is the version.
-INSTALLER_RE = re.compile(r"Strata-v?(\d+\.\d+(?:\.\d+)*[a-z]?)-(?:windows-x64-setup\.exe|linux-x86_64\.AppImage|macos-arm64\.dmg)")
+INSTALLER_RE = re.compile(r"Strata-(\d+\.\d+(?:\.\d+)*)-(?:windows-x64-setup\.exe|linux-x86_64\.AppImage|macos-arm64\.dmg)")
 
 V = r"(\d+\.\d+(?:\.\d+)*)"
 # (page, regex, manifest keys): the regex has one group per key, each holding a version.  A rule that matches nothing is
@@ -49,13 +40,7 @@ LINES = [
     ("docs/INSTALL.md", r"\(version " + V + r"\)", ["product_version"]),
     ("docs/AI_SETUP.md", r"install Strata \(version " + V + r"\)", ["product_version"]),
     ("docs/SOURCE_INSTALL.md", r"use Strata \(version " + V + r"\)", ["product_version"]),
-    # Upstream v0.2.19 reworded the AGENTS.md version line; the version and the
-    # three installer asset names are now on separate lines.
-    ("AGENTS.md", r"Version " + V + r", engine " + V + r"\.", ["product_version", "engine_version"]),
-    # Upstream installer names in AGENTS.md are validated by INSTALLER_RE
-    # against the declared upstream.assets list (see the check loop above).
-    # A version-line rule here would also match this fork's own v0.5.9 Hakua
-    # installer line and falsely report it as an upstream version mismatch.
+    ("AGENTS.md", r"^Version " + V + r", engine " + V + r"\.", ["product_version", "engine_version"]),
     ("docs/AI_REFERENCE.md", r"against the " + V + r" release tree \(app and Terminal " + V + r"; Control " + V + r", engines " + V + r"\)",
      ["product_version", "product_version", "control_version", "engine_version"]),
     ("tools/packaging/UPDATES.md", r"one per OS \(" + V + r"\)", ["product_version"]),
@@ -67,7 +52,7 @@ LINES = [
     ("tools/packaging/UPDATES.md", r'"version": "' + V + r'", "platform": "linux-x86_64", "backend": "cuda"', ["engine_version"]),
     ("tools/packaging/UPDATES.md", r"engine/strata-engine-" + V + r"-linux-x86_64-cuda-cuda13", ["engine_version"]),
     ("docs/MEDIA_KIT.md", r"for Strata " + V + r"\.", ["product_version"]),
-    ("docs/HAKUA_RELEASE.md", r"\(app and Terminal " + V + r", Control " + V + r", engines " + V + r"\)", ["product_version", "control_version", "engine_version"]),
+    ("tools/packaging/README.md", r"\(app and Terminal " + V + r", Control " + V + r", engines " + V + r"\)", ["product_version", "control_version", "engine_version"]),
     ("tools/packaging/ENGINE-COMPONENT.md", r'"name": "strata-engine", "version": "' + V + '"', ["engine_version"]),
     ("tools/packaging/ENGINE-COMPONENT.md", r"package_engine.py --src <build folder> --backend cuda --version " + V, ["engine_version"]),
 ]
@@ -98,7 +83,7 @@ def code_versions():
         "app/desktop/package.json": (json.loads(read("app/desktop/package.json")).get("version"), "product_version"),
         "app/desktop/src-tauri/Cargo.toml": (first("app/desktop/src-tauri/Cargo.toml", r'^version = "([^"]+)"'), "product_version"),
         "CMakeLists.txt (engine)": (cmake, "engine_version"),
-        "CONTROL_VERSION": (read("CONTROL_VERSION").strip(), "control_version"),
+        "CMakeLists.txt (Control)": (cmake, "control_version"),
     }
 
 
@@ -109,11 +94,12 @@ def held_installers(manifest):
 
 
 def expand(manifest):
-    version = manifest.get("public_version", manifest["product_version"])
-    held = {m.group(0)[m.end(1):] for name in held_installers(manifest)
-            if (m := INSTALLER_RE.fullmatch(name))}
-    return [n.format(v=version) for n in manifest.get("installer_names", INSTALLER_NAMES)
-            if n.split("{v}", 1)[-1] not in held]
+    kinds = set()                                          # "Strata-0.2.28-macos-arm64.dmg" -> "Strata--macos-arm64.dmg": the installer kind a held name stands for
+    for h in held_installers(manifest):
+        m = INSTALLER_RE.fullmatch(h)
+        if m:
+            kinds.add(h.replace(m.group(1), "", 1))
+    return [t.format(v=manifest["product_version"]) for t in INSTALLER_NAMES if t.format(v="") not in kinds]
 
 
 def rewrite(text, regex, keys, manifest):
@@ -134,13 +120,11 @@ def write(manifest):
     changed = []
     for rel_path in doc_pages.current_pages():
         text = read(rel_path)
-        # Immutable release URLs and historical installer references must never
-        # be upgraded by an unscoped text replacement. Only owned version lines
-        # are generated here; new installer links are reviewed with the release.
-        new = text
+        held = held_installers(manifest)
+        new = INSTALLER_RE.sub(lambda m: m.group(0) if m.group(0) in held else m.group(0).replace(m.group(1), manifest["product_version"], 1), text)
         for page, regex, keys in LINES:
             if page == rel_path:
-                new = rewrite(new, regex, keys, manifest.get("upstream", manifest))
+                new = rewrite(new, regex, keys, manifest)
         if new != text:
             with open(os.path.join(ROOT, rel_path), "w", encoding="utf-8", newline="") as f:
                 f.write(new)
@@ -195,27 +179,19 @@ def check(manifest, families=()):
             problems.append("docs/data/release.json has no %r" % key)
     if problems:
         return problems
-    public = manifest.get("public_version", manifest["product_version"])
-    if "public_version" in manifest:
-        preview = re.fullmatch(r"(\d+\.\d+\.\d+)[a-z]", public)
-        if not preview or not re.fullmatch(re.escape(preview[1]) + r"\+\d+", manifest["product_version"]):
-            problems.append("public_version must use the app build's version and a preview letter")
-    if manifest["tag"] != "v" + public:
-        problems.append("tag %s does not match release version %s" % (manifest["tag"], public))
+    if manifest["tag"] != "v" + manifest["product_version"]:
+        problems.append("tag %s does not match product_version %s" % (manifest["tag"], manifest["product_version"]))
     for where, (found, key) in code_versions().items():
         want = manifest.get(key, manifest["product_version"]) if key == "terminal_version" else manifest[key]
-        if where == "CMakeLists.txt (engine)" and "upstream" in manifest:
-            # Fork releases can pin a source version independently of the upstream docs and shipped components.
-            source_version = manifest.get("engine_source_version", manifest["upstream"]["engine_version"])
-            if found != source_version and not found.startswith(source_version + "."):
-                problems.append("%s says %s, declared engine source version is %s" % (where, found, source_version))
-        elif where == "CMakeLists.txt (engine)" and "upstream" not in manifest:
+        if where == "CMakeLists.txt (engine)":
             # the CMake project version is Control's. The engine packages carry it, except after a Control-only hotfix (Control 0.1.59.1,
             # engines still 0.1.59): then Control is the engine version plus one hotfix part.
             # A release that builds no engine (0.2.15: Control 0.1.61, the 0.1.60 engines of v0.2.14 carried by absolute url) names the release
             # it takes them from in "engines_from"; then Control may be ahead of the engines, and the engine packages at engine_version must be
             # in the asset list (the packages the feed offers).
-            carried = bool(manifest.get("engines_from")) and manifest["engines_from"] != manifest["tag"] \
+            # "engines_from" may be the release's own tag: a Control-only update (0.2.21.1: Control 0.1.68, the 0.1.67 engines of v0.2.21, whose
+            # release stays the one the feed points at) adds Control packages to that release and builds no engine.
+            carried = bool(manifest.get("engines_from")) \
                 and _vkey(manifest["control_version"]) > _vkey(want) \
                 and any(a.startswith("strata-engine-%s-" % want) for a in manifest["assets"])
             if found != manifest["control_version"] or not (found == want or found.startswith(want + ".") or carried):
@@ -226,29 +202,18 @@ def check(manifest, families=()):
     for name in expand(manifest):
         if name not in assets:
             problems.append("docs/data/release.json: the asset list has no %s" % name)
-    reference = manifest.get("upstream", manifest)
-    allowed_assets = assets | set(reference["assets"]) | held_installers(manifest) | held_installers(reference)
-    for historical in manifest.get("historical_releases", []):
-        if historical.get("tag") != "v" + historical.get("product_version", ""):
-            problems.append("historical release tag/version mismatch")
-        for asset in historical.get("assets", []):
-            match = INSTALLER_RE.fullmatch(asset)
-            if not match or match.group(1) != historical.get("product_version"):
-                problems.append("historical release has invalid installer: " + asset)
-            allowed_assets.add(asset)
-    if reference["tag"] != "v" + reference["product_version"]:
-        problems.append("upstream reference tag/version mismatch")
     for rel_path in doc_pages.current_pages():
         text = read(rel_path)
         for m in INSTALLER_RE.finditer(text):
             line = text.count("\n", 0, m.start()) + 1
-            tail = re.match(r"[A-Za-z0-9_.-]*", text[m.start():]).group(0).rstrip(".")
-            if tail not in allowed_assets:
-                problems.append("%s:%d names %s, which is not in a declared release's asset list" % (rel_path, line, tail))
-        for link in re.finditer(r"https://github\.com/[^\s/]+/Strata/releases/download/v([0-9.]+[a-z]?)/(?P<asset>Strata-[^\s)`]+)", text):
-            installer = INSTALLER_RE.match(link.group('asset'))
-            if installer and installer.group(1) != link.group(1):
-                problems.append("%s: installer version differs from its immutable download tag" % rel_path)
+            if m.group(0) in held_installers(manifest):
+                continue
+            if m.group(1) != manifest["product_version"]:
+                problems.append("%s:%d names %s, the release is %s" % (rel_path, line, m.group(0), manifest["product_version"]))
+            else:
+                tail = re.match(r"[A-Za-z0-9_.-]*", text[m.start():]).group(0).rstrip(".")
+                if tail not in assets:
+                    problems.append("%s:%d names %s, which is not in the release's asset list" % (rel_path, line, tail))
     for page, regex, keys in LINES:
         text = read(page)
         matches = list(re.finditer(regex, text, re.M))
@@ -257,8 +222,8 @@ def check(manifest, families=()):
         for m in matches:
             line = text.count("\n", 0, m.start()) + 1
             for i, key in enumerate(keys, 1):
-                if m.group(i) != reference[key]:
-                    problems.append("%s:%d says %s, the upstream reference's %s is %s" % (page, line, m.group(i), key, reference[key]))
+                if m.group(i) != manifest[key]:
+                    problems.append("%s:%d says %s, the release's %s is %s" % (page, line, m.group(i), key, manifest[key]))
     planned = list(dict.fromkeys(list(manifest.get("planned_families") or []) + list(families)))
     problems += release_switch_problems(planned)
     return problems

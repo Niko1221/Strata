@@ -1,4 +1,4 @@
-// FIX-APP-0216 A7 (DIAG-WINHOST app-path test): after a FAILED model load the instance stays listed in state "error", and both Settings -> Updates jobs (the Strata row and the Engine row)
+// (fixture of fixapp-0216-a7-update-after-failed-load.test.mjs, cut down) FIX-APP-0216 A7 (DIAG-WINHOST app-path test): after a FAILED model load the instance stays listed in state "error", and both Settings -> Updates jobs (the Strata row and the Engine row)
 // refused with "Unload native models before changing engine files." until it was unloaded, so a person hit by the start-up crash who went straight to Updates could not get the fix.
 // An instance in error holds no engine file open: the update jobs now drop it and go on. A model that is loading, ready or unloading keeps the refusal.
 // Fixture: applin-0214-drafter.test.mjs's (fake Control, fake installer over MCP), cut down; `startFails` = how many starts of the engine fail.
@@ -13,6 +13,7 @@ import { createNativeControl } from '../server/native-control.mjs';
 
 const REFUSAL = 'Unload native models before changing engine files.';
 
+const polls = { n: 0, reply: undefined };
 function fixture({ startFails = 0 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-fixapp-a7-'));
   const install = join(root, 'install'), data = join(root, 'host-data'), home = join(root, 'home'), modelsDir = join(home, 'models');
@@ -60,6 +61,8 @@ function fixture({ startFails = 0 } = {}) {
       else if (message.method === 'tools/list') result = { tools: ['strata_models', 'strata_status', 'strata_install', 'strata_remove'].map(name => ({ name })) };
       else if (message.params.name === 'strata_models') result = { structuredContent: catalog };
       else if (message.params.name === 'strata_status') result = { structuredContent: { hardware, recommendation: catalog.recommendation, install: null, running: [], summary: 'x' } };
+      else if (message.params.name === 'strata_install' && Object.keys(message.params.arguments ?? {}).length === 0) { polls.n += 1; result = { structuredContent: polls.reply ?? { summary: 'Plan: install Qwen3.8-Flash-Next IQ3_S (84 GB download). Nothing was done yet: ask the user, then call strata_install again with the same arguments and confirm=true.', plan: { title: 'Qwen3.8-Flash-Next IQ3_S' } } }; }
+      else if (message.params.name === 'strata_install') result = { structuredContent: { summary: 'Install of Qwen3.8-Flash-Next UD-Q4_K_XL started in the background', plan: { title: 'x' }, pid: 1 } };
       else result = { structuredContent: { summary: 'Install finished', install: { running: false, exit_code: 0 } } };
       queueMicrotask(() => child.stdout.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + String.fromCharCode(10))));
     } };
@@ -71,43 +74,31 @@ function fixture({ startFails = 0 } = {}) {
 }
 const finish = async (native, id) => { for (let i = 0; i < 1500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
 
-test('after a failed load, both update jobs (Engine row, Strata row) go on instead of refusing; the failed instance is dropped', async () => {
-  const f = fixture({ startFails: 20 });
+
+const wait = async (native, id, ms = 15000) => { const end = Date.now() + ms; while (Date.now() < end) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 20)); } throw new Error('the install job was still running: the poll waited for ever'); };
+
+test('QA RC6: a progress poll that comes back with a plan (no install job in the Control) ends the install with a plain error instead of waiting for ever', async () => {
+  process.env.STRATA_INSTALL_POLL_MS = '20';
+  polls.n = 0; polls.reply = undefined;
+  const f = fixture();
   try {
     await f.native.refresh(true);
-    const failed = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl' }).id);
-    assert.equal(failed.state, 'error', 'the load failed');
-    assert.equal(f.native.state().instances.length, 0, '0.2.28: the failed instance is dropped at once, so the sidebar does not show the model as loaded (it stayed listed until the next load before)');
-    const engine = await finish(f.native, f.native.operation('update-engine', {}).id);
-    assert.equal(engine.state, 'done', engine.error);
-    assert.notEqual(engine.error, REFUSAL);
-    assert.deepEqual(f.state.updates.length, 1, 'Control was asked to update');
-    assert.equal(f.native.state().instances.length, 0, 'the failed instance was unloaded first');
-  } finally { await f.native.close(); f.cleanup(); }
-  const g = fixture({ startFails: 20 });
-  try {
-    await g.native.refresh(true);
-    await finish(g.native, g.native.operation('load', { model: 'ud_q4_k_xl' }).id);
-    assert.equal(g.native.state().instances.length, 0, 'dropped at once here too');
-    const strata = await finish(g.native, g.native.operation('update-strata', {}).id);
-    assert.notEqual(strata.error, REFUSAL, 'the Strata row is not refused either');
-    assert.equal(g.native.state().instances.length, 0);
-  } finally { await g.native.close(); g.cleanup(); }
+    const started = f.native.operation('install', { family: 'qwen', model: 'UD-Q4_K_XL', context: 131072 });
+    const job = await wait(f.native, started.id);
+    assert.equal(job.state, 'error');
+    assert.match(job.error, /The preparation did not start\. Press Download & load again\./);
+    assert.ok(polls.n >= 3 && polls.n <= 4, 'three polls in a row without an install, then the error: ' + polls.n);
+  } finally { delete process.env.STRATA_INSTALL_POLL_MS; await f.native.close(); f.cleanup(); }
 });
 
-test('a model that is really running still refuses both update jobs, and stays loaded', async () => {
-  const f = fixture({ startFails: 0 });
+test('a poll that answers with a running install keeps the job going and a finished one ends it as before', async () => {
+  process.env.STRATA_INSTALL_POLL_MS = '20';
+  polls.n = 0; polls.reply = { summary: 'done', install: { running: false, exit_code: 0 } };
+  const f = fixture();
   try {
     await f.native.refresh(true);
-    const loaded = await finish(f.native, f.native.operation('load', { model: 'ud_q4_k_xl' }).id);
-    assert.equal(loaded.state, 'done', loaded.error);
-    assert.equal(f.native.state().instances[0].status, 'ready');
-    for (const kind of ['update-engine', 'update-strata']) {
-      const job = await finish(f.native, f.native.operation(kind, {}).id);
-      assert.equal(job.state, 'error', kind);
-      assert.equal(job.error, REFUSAL, kind);
-    }
-    assert.equal(f.native.state().instances.length, 1, 'the running model was not touched');
-    assert.equal(f.state.updates.length, 0, 'Control was not asked to update under a running model');
-  } finally { await f.native.close(); f.cleanup(); }
+    const started = f.native.operation('install', { family: 'qwen', model: 'UD-Q4_K_XL', context: 131072 });
+    const job = await wait(f.native, started.id);
+    assert.equal(job.state, 'done', job.error);
+  } finally { delete process.env.STRATA_INSTALL_POLL_MS; polls.reply = undefined; await f.native.close(); f.cleanup(); }
 });

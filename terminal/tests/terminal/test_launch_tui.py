@@ -285,9 +285,6 @@ class ModelStep(Base):
             app.screen.menu().select((last.family, last.model))
             app.screen.paint()
             await press(pilot, "enter")
-            await press(pilot, "enter", "end", "enter")
-            last = ctx.rows[-1]
-            self.assertIn(last.verdict, ("slower", "tight"))           # the last row (DeepSeek UD-Q8_K_XL) does not fit 64 GB + a 12 GB card: said, not refused
             self.assertEqual((ctx.settings.family, ctx.settings.model), (last.family, last.model))
             self.assertIn("Where should the model files be stored?", text_of(app))
         self.run_app(case)
@@ -356,8 +353,6 @@ class FolderStep(Base):
             self.assertIn("Where should the model files be stored?", t)
             self.assertIn("Not downloaded yet: about 90 GB", t)
             self.assertIn("Free space in that folder's drive", t)
-            chosen = self.home.base / "chosen-model-data"
-            self.assertNotEqual(chosen, ctx.default_folder())
             f = app.screen.query_one("#folderpath")
             f.value = ""
             self.assertNotEqual(str(ctx.default_folder()), str(self.home.base / "Elsewhere-data"))      # (on Linux the default is Strata-data under the home: typing it again is no change)
@@ -513,6 +508,39 @@ class PicturesParallelTuning(Base):
                 self.assertEqual(app.screen.menu().index, 1)                         # "Yes" is preselected: pictures on
             self.run_app(case, ctx=make_ctx(intel))
 
+    def test_the_pictures_screen_asks_the_catalog_with_the_family_so_a_linux_intel_pc_offers_qwen4_pictures(self):
+        """W1-3 (the 0.2.30 known issue): on LINUX the catalog says "no pictures on this Intel card" for every family that is not passed (T14, the Flash-Next route); Qwen4 (strata-q4-lite reads pictures itself) is
+        exempt only when the family is passed, and the screen did not pass it.  This runs the real screen with the catalog's Linux answer (the rule of Catalog.pictures_not_on_card, family-aware)."""
+        from contextlib import ExitStack
+        from strata_control import qwen4_family as F
+        from strata_cli.launch import catalog as catalog_mod
+        intel = {**HW_12, "gpus": [{"index": 0, "name": "Intel Arc Pro B70", "vram_gb": 32.0, "usable": True, "vendor": "intel", "arch": "bmg-g31"}]}
+        store.save(S.LaunchSettings(name="Q", family="qwen4-35b-a3b", model="Compact", context=131072))
+        asked = []
+
+        def linux_rule(self, family=None):                           # the real method's answer on Linux with an Intel engine that has no reader: True unless the family is exempt
+            asked.append(family)
+            return family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b")
+        with ExitStack() as st:
+            for p in (mock.patch("strata_control.shape_engine.installed", return_value=[]), mock.patch("strata_control.feed_models.cached_feed", return_value=None),
+                      mock.patch("strata_control.shape_engine.planned_package", return_value=None),
+                      mock.patch("strata_control.updater.detect_hardware", return_value={"platform": "linux-x86_64", "backend": "sycl", "runtime": "0.1.79", "intel_archs": ["bmg-g31"]}),
+                      mock.patch.object(F, "sycl_tiers_platform", return_value=True), mock.patch.object(catalog_mod.Catalog, "pictures_not_on_card", linux_rule)):
+                st.enter_context(p)
+
+            async def case(app, pilot, ctx):
+                await press(pilot, "e")
+                for _ in range(8):
+                    if "Should the model read pictures?" in text_of(app):
+                        break
+                    await press(pilot, "enter")
+                t = flat(app)
+                self.assertNotIn("not available", t)
+                self.assertIn("Yes, read pictures", t)
+                self.assertEqual(app.screen.menu().index, 1)
+            self.run_app(case, ctx=make_ctx(intel))
+        self.assertIn("qwen4-35b-a3b", asked)                        # the screen passes the family
+
     def test_pictures_no_is_one_key_away(self):
         async def case(app, pilot, ctx):
             await press(pilot, *self.reach_pictures())
@@ -553,23 +581,6 @@ class PicturesParallelTuning(Base):
             self.assertEqual(ctx.settings.parallel, 3)
             self.assertIn("Tune for the best speed", text_of(app))
         self.run_app(case)
-
-    def test_parallel_step_for_deepseek_is_one_at_a_time_unless_asked(self):
-        """DeepSeek answers one request at a time unless more are asked for: no "fit to my card" (Qwen's rule); 2 to 4 are the choices."""
-        from strata_cli.launch.screens import ParallelScreen
-
-        async def case(app, pilot, ctx):
-            await app.push_screen(ParallelScreen())
-            await pilot.pause(0.2)
-            t = flat(app)
-            self.assertIn("One at a time", t)
-            self.assertIn("2 requests at the same time", t)
-            self.assertNotIn("Fit to my graphics card", t)
-            self.assertIn("73 tokens a second", t)
-            await press(pilot, "down", "down", "enter")
-            self.assertEqual(ctx.settings.parallel, 3)
-
-        self.run_app(case, ctx=make_ctx(HW_12, S.LaunchSettings(family="deepseek41", model="IST-DAS-2.00bpw", context=8192)))
 
     def test_parallel_default_is_fit_to_card(self):
         async def case(app, pilot, ctx):
