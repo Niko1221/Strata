@@ -34,6 +34,10 @@
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
 #include "strata/platform/io_priority.hpp"
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+#define STRATA_ENABLE_CUDA_PSEUDO_P2P 1
+#include "strata/comm/win_pseudo_p2p_si.hpp"
+#endif
 #include "ds4_packinfo.hpp"
 #include "ds4_slotmeta.hpp"
 
@@ -2485,6 +2489,31 @@ int check_multi(strata::ds4::Model& m, const std::vector<int>& ids, int n) {
 #include "sampler_stat.inc"
 #endif
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    // Ensure deterministic PCIe GPU ordering (GPU 0 = RTX 5060 Ti, GPU 1 = RTX 3080)
+    // and enable Hakua mHC + Light-Cone v2.3 guards by default unless overridden.
+    auto set_default_env = [](const char* key, const char* val) {
+        if (!std::getenv(key)) {
+            _putenv_s(key, val);
+            SetEnvironmentVariableA(key, val);
+        }
+    };
+    set_default_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+#if defined(STRATA_ENABLE_CUDA_PSEUDO_P2P)
+    strata::comm::win_p2p_si::apply_win32_pci_bus_order();
+#endif
+    const char* evolve_env = std::getenv("STRATA_HAKUA_EVOLVE");
+    const bool hakua_evolve = !evolve_env || std::strcmp(evolve_env, "0") != 0;
+    if (hakua_evolve) {
+        set_default_env("STRATA_HP_RESIDUAL", "1");
+        set_default_env("STRATA_HP_LIGHTCONE", "1");
+        set_default_env("STRATA_PSEUDO_P2P", "1");
+        set_default_env("STRATA_PSEUDO_SI", "1");
+    }
+#else
+    const char* evolve_env = std::getenv("STRATA_HAKUA_EVOLVE");
+    const bool hakua_evolve = !evolve_env || std::strcmp(evolve_env, "0") != 0;
+#endif
     strata::ds4::os::fine_timer();
     strata::platform::restore_normal_io_priority();   // #4733
 #if defined(STRATA_METAL)
@@ -2505,6 +2534,7 @@ int main(int argc, char** argv) {
     unsigned long long cli_seed = 1;
     bool serve_mode = false, multi_check = false, vision_resident = false, vision_lazy_asked = false;   // (--vision-lazy: the default now, still accepted)
     bool pack_info_mode = false;
+    bool cli_reserve = false, cli_cpu_threads = false, cli_ssd_policy = false, cli_mmap = false;
     std::string images, enc_rgb, enc_out;
     std::string score_ids, score_out, prof_ids, spec_ids;
     int enc_w = 0, enc_h = 0;
@@ -2521,15 +2551,16 @@ int main(int argc, char** argv) {
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
-        else if (a == "--reserve-mib") o.reserve_mib = std::atoll(val("--reserve-mib").c_str());
+        else if (a == "--reserve-mib") { o.reserve_mib = std::atoll(val("--reserve-mib").c_str()); cli_reserve = true; }
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }
-        else if (a == "--cpu-threads") o.cpu_threads = std::atoi(val("--cpu-threads").c_str());
+        else if (a == "--cpu-threads") { o.cpu_threads = std::atoi(val("--cpu-threads").c_str()); cli_cpu_threads = true; }
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
         else if (a == "--profile-readonly") o.profile_readonly = true;   // (read the placement, never write the counts back)
         else if (a == "--ssd-cache") o.ssd_cache_gb = std::atof(val("--ssd-cache").c_str());
         else if (a == "--ssd-policy") {
             const std::string v = val("--ssd-policy");
             o.ssd_policy = v == "lfu" ? 1 : v == "lfulru" ? 2 : 0;
+            cli_ssd_policy = true;
         }
         else if (a == "--eos") eos = val("--eos");
         else if (a == "--no-expert-cache") o.expert_cache = false;
@@ -2554,6 +2585,7 @@ int main(int argc, char** argv) {
         else if (a == "--mmap-experts") {
             const std::string v = val("--mmap-experts");
             o.mmap_experts = v == "on" ? 1 : v == "off" ? 0 : -1;
+            cli_mmap = true;
         } else if (a == "--images") images = val("--images");
         else if (a == "--encode-image") enc_rgb = val("--encode-image");
         else if (a == "--dump-image") enc_out = val("--dump-image");
@@ -2568,8 +2600,37 @@ int main(int argc, char** argv) {
             o.verbose = true;
             std::fprintf(stderr, "ds4: build %s (%s)\n", DS4_BUILD_ID, STRATA_VERSION);
         } else if (a == "--version") {
-            std::printf("strata-dsv41 %s build %s\n", STRATA_VERSION, DS4_BUILD_ID);
+            std::printf("strata-dsv41 %s build %s (hakua zero-ggml cuda13.5 p2p-si mhc lightcone-v2.3)\n", STRATA_VERSION, DS4_BUILD_ID);
             return 0;
+        } else if (a == "--p2p-si-info") {
+#if defined(STRATA_ENABLE_CUDA_PSEUDO_P2P)
+            const auto devs = strata::comm::win_p2p_si::discover_cuda_devices();
+            strata::comm::win_p2p_si::PseudoSIFabric fab;
+            fab.init(devs, 40, 1u << 20);
+            std::printf("Pseudo-SI (SLI) Fabric: %zu GPU(s), total_usable=%.2f GiB\n",
+                        devs.size(), (double) fab.total_usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0));
+            const auto split = fab.plan_layer_split(40);
+            for (size_t gi = 0; gi < devs.size(); ++gi) {
+                const auto& d = devs[gi];
+                std::printf("  GPU %d: %s (sm_%d%d) total=%.2f GiB free=%.2f GiB usable=%.2f GiB wddm_reserve=%llu MiB layers_40=%d\n",
+                            d.device_id, d.name.c_str(), d.cc_major, d.cc_minor,
+                            (double) d.total_vram_bytes / (1024.0 * 1024.0 * 1024.0),
+                            (double) d.free_vram_bytes / (1024.0 * 1024.0 * 1024.0),
+                            (double) d.usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
+                            (unsigned long long) (d.wddm_reserve_bytes >> 20),
+                            gi < split.size() ? split[gi] : 0);
+            }
+            if (devs.size() >= 2) {
+                const auto plan_small = strata::comm::win_p2p_si::plan_transfer(devs[0].device_id, devs[1].device_id, 32768, false);
+                const auto plan_large = strata::comm::win_p2p_si::plan_transfer(devs[0].device_id, devs[1].device_id, 16u << 20, false);
+                std::printf("  Pseudo-P2P transport: <=64KiB mode=%u (SingleShotPinned), 16MiB mode=%u (PipelinedHostRing chunks=%zu depth=%zu)\n",
+                            (unsigned) plan_small.mode, (unsigned) plan_large.mode, plan_large.num_chunks, plan_large.ring_depth);
+            }
+            return 0;
+#else
+            std::printf("Pseudo-SI: CUDA Pseudo-P2P not enabled in this build\n");
+            return 0;
+#endif
         }
         else if (a == "--ids") ids_s = val("--ids");
         else if (a == "--n") n = std::atoi(val("--n").c_str());
@@ -2598,6 +2659,38 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+    }
+    if (hakua_evolve && !pack_info_mode) {
+#if defined(_WIN32)
+        // Hakua Evolutionary Rig Profile (RTX 5060 Ti + RTX 3080 + Ryzen 5 4500 6C/12T + DDR4-2400 Flex Mode):
+        // 1) Reserve 1536 MiB on Windows WDDM so VRAM never spills onto DDR4-2400 shared memory.
+        if (!cli_reserve && o.reserve_mib < 1536) o.reserve_mib = 1536;
+        // 2) Pin CPU expert threads to physical core count (6 on 6C/12T Zen 2) to avoid 8 MiB L3 SMT thrashing.
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (!cli_cpu_threads && o.cpu_threads <= 0 && hw >= 8 && hw <= 16) o.cpu_threads = (int) (hw / 2);
+        // 3) Default to adaptive LFU+LRU expert cache policy and mmap-experts on <= 64 GiB DDR4 hosts.
+        if (!cli_ssd_policy) o.ssd_policy = 2;
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (!cli_mmap && GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys <= (68ull << 30)) o.mmap_experts = 1;
+#if defined(STRATA_ENABLE_CUDA_PSEUDO_P2P)
+        // 4) Pseudo-SI (SLI) Unified Multi-GPU Fabric: auto-bind all visible GPUs in PCI_BUS_ID order
+        //    when --gpus is omitted so RTX 5060 Ti 16GB + RTX 3080 10GB operate as one unified 26GB fabric.
+        const auto si_devs = strata::comm::win_p2p_si::discover_cuda_devices();
+        if (o.gpus.empty() && si_devs.size() >= 2) {
+            for (const auto& d : si_devs) o.gpus.push_back(d.device_id);
+        }
+        if (o.verbose && !si_devs.empty()) {
+            strata::comm::win_p2p_si::PseudoSIFabric fab;
+            fab.init(si_devs, 40, 1u << 20);
+            std::fprintf(stderr, "ds4: [hakua-p2p-si] %zu GPU(s) unified usable=%.2f GiB reserve=%lld MiB cpu_threads=%d ssd_policy=%d mmap=%d\n",
+                         si_devs.size(), (double) fab.total_usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
+                         (long long) o.reserve_mib, o.cpu_threads, o.ssd_policy, o.mmap_experts);
+        }
+#endif
+#else
+        if (!cli_ssd_policy) o.ssd_policy = 2;
+#endif
     }
     if (pack_info_mode) {   // the pack's description only: no device, no weights, no lock
         if (o.pack.empty()) {

@@ -57,9 +57,15 @@ __device__ __forceinline__ unsigned long long pull_clock() {
 #endif
 }
 
-__device__ __forceinline__ void pull_nap() {
+__device__ __forceinline__ void pull_nap(int& spin) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    __nanosleep(500);
+    // Hakua adaptive PCIe backoff: low-latency 64ns initial poll for RAM-tier hits,
+    // backing off to 500ns on NVMe misses to avoid PCIe 3.0 bus contention.
+    const unsigned ns = spin < 4 ? 64u : spin < 12 ? 128u : spin < 28 ? 256u : 500u;
+    if (spin < 32) ++spin;
+    __nanosleep(ns);
+#else
+    (void) spin;
 #endif
 }
 
@@ -78,14 +84,15 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     volatile const Pull* vp = (volatile const Pull*) p;
     volatile unsigned* df = dflag;
     if (tid == 0) {
+        int spin = 0;
         if (blockIdx.x == 0) {
-            while (vp->seq != seq) pull_nap();
+            while (vp->seq != seq) pull_nap(spin);
             __threadfence_system();
             ((volatile Pull*) p)->t_beg = pull_clock();
             df[0] = seq;
             __threadfence();
         } else {
-            while (df[0] != seq) pull_nap();
+            while (df[0] != seq) pull_nap(spin);
             __threadfence();
         }
     }
@@ -102,13 +109,14 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
         for (int r = 0; r < 3; ++r) {
             const int f = 1 + 3 * i + r;
             if (tid == 0) {
+                int spin = 0;
                 if (blockIdx.x == 0) {
-                    while (vp->ready[i][r] != seq) pull_nap();
+                    while (vp->ready[i][r] != seq) pull_nap(spin);
                     __threadfence_system();
                     df[f] = vp->bad[i] != 0u ? ~seq : seq;   // (a failed read: ~seq - no other request's seq soon)
                     __threadfence();
                 } else {
-                    while (df[f] != seq && df[f] != ~seq) pull_nap();
+                    while (df[f] != seq && df[f] != ~seq) pull_nap(spin);
                     __threadfence();
                 }
                 if (df[f] != seq) s_bad[i] = 1u;
@@ -118,8 +126,15 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             const uint4* src = (const uint4*) (s_mat[i][r] != 0ull ? s_mat[i][r] : s_src[i] + m.off[r]);
             uint4* dst = (uint4*) (s_dst[i] + m.off[r]);
             const size_t n16 = (m.bytes[r] + 15) / 16;
-            for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n16; j += (size_t) gridDim.x * blockDim.x)
+            for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n16; j += (size_t) gridDim.x * blockDim.x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                // Hakua sm_86/sm_120a streaming copy: bypass L1 on pinned host reads (__ldcg)
+                // and stream-store to VRAM staging (__stcs) to preserve decode L1/L2 residency.
+                __stcs(&dst[j], __ldcg(&src[j]));
+#else
                 dst[j] = src[j];
+#endif
+            }
         }
     }
     __syncthreads();

@@ -1144,6 +1144,11 @@ if(STRATA_BUILD_ERGO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ergo/CMakeLists
   add_subdirectory(src/ergo)
 endif()
 
+option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash CUDA engine with Hakua mHC + Light-Cone v2.3" OFF)
+if(STRATA_BUILD_DSV41 AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41/CMakeLists.txt")
+  add_subdirectory(dsv41)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")
