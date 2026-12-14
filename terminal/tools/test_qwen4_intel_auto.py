@@ -324,13 +324,14 @@ class NoKvResidentOnIntel(unittest.TestCase):
         self.assertNotIn("--kv-resident", tier)
 
 
-class Q2KXLisIntelOnly(unittest.TestCase):
-    def test_hidden_everywhere_but_sycl(self):
-        for be in ("cuda", "hip", "metal", None):
-            self.assertIsNotNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", be), be)
-            self.assertNotIn("GSQ-RCO-Q2_K_XL", F.offered_builds(be))
-        self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", "sycl"))
-        self.assertIn("GSQ-RCO-Q2_K_XL", F.offered_builds("sycl"))
+class Q2KXLOfferedOnCudaHip(unittest.TestCase):
+    """ISTA's Q2_K_XL build's routed types are all covered by the same source files; a user has hardware-run it on CUDA (RTX 5070 Ti), but it is still untested on AMD. Hidden only on Metal (unsupported routed pairs); Intel Arc was its first target."""
+    def test_hidden_only_on_metal(self):
+        for be in ("cuda", "hip", "sycl", None):
+            self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", be), be)
+            self.assertIn("GSQ-RCO-Q2_K_XL", F.offered_builds(be))
+        self.assertIsNotNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", "metal"))
+        self.assertNotIn("GSQ-RCO-Q2_K_XL", F.offered_builds("metal"))
 
     def test_the_0_2_29_app_never_sees_it(self):
         import os
@@ -349,7 +350,7 @@ class Q2KXLisIntelOnly(unittest.TestCase):
             self.assertIn("offset", row["mtp_patch"])
             self.assertEqual(row["backends"], ("cuda", "hip", "sycl"))
         self.assertNotIn("mtp_patch", F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"])
-        self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"], ("sycl",))
+        self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"], ("cuda", "hip", "sycl"))
 
 
 class SyclTierDflash2WithoutTheFlags(unittest.TestCase):

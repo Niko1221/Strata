@@ -22,8 +22,8 @@ from strata_control import model_scan, prepared_files, qwen4_family as F, qwen4_
 UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M")
 UD_029 = tuple(b for b in UD if b != "UD-Q4_K_M")              # the Unsloth builds the 0.2.29 and 0.2.30 apps name (UD-Q4_K_M: app 0.2.31, qwen4_family.APP_FEATURE_MIN)
 GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
-GSQ_OLD = tuple(b for b in GSQ if b != "GSQ-RCO-Q2_K_XL")          # the three GSQ builds NVIDIA and AMD are offered (GSQ-RCO-Q2_K_XL is Intel Arc only in Control 0.1.78)
-UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); the Q2_K_XL one is Intel Arc only like ISTA's
+GSQ_OLD = GSQ                        # all four GSQ-RCO builds now offered on CUDA/HIP/SYCL; Q2_K_XL hardware-run by a user on CUDA (RTX 5070 Ti); no AMD run yet (was Intel Arc only in Control 0.1.78)
+UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); its Q2_K_XL stays sycl-only (Intel Arc), unlike ISTA's which is now offered on CUDA/HIP too
 UKIS_OLD = tuple(b for b in UKIS if not b.endswith("Q2_K_XL"))
 ABL = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")                # SC117's abliterated GSQ-RCO files, appended after ISTA's four: GSQ builds too (same engine rule, same backends)
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
@@ -72,7 +72,7 @@ class Rows(unittest.TestCase):
             self.assertEqual(row["remote"], name)
             self.assertIsNone(row["top1"])              # not measured: never invented
             self.assertEqual(row["split_args"], [])      # IQ1_S is read natively; the one-line switch is here
-            self.assertEqual(tuple(row["backends"]), ("sycl",) if b == "GSQ-RCO-Q2_K_XL" else ("cuda", "hip", "sycl"))
+            self.assertEqual(tuple(row["backends"]), ("cuda", "hip", "sycl"))
             self.assertEqual(row["ple"], "Q8_0")
 
     def test_the_abliterated_rows_are_sc117s_files_with_istas_layout(self):
@@ -215,7 +215,8 @@ class Offering(unittest.TestCase):
                 with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
                     self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"), app)
                     old = app.strip().startswith(("0.2.29", "0.2.30"))          # the 0.2.29 and 0.2.30 apps' tables name neither UD-Q4_K_M nor the abliterated builds (0.2.31)
-                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if old else UD) + GSQ_OLD + (() if old else ABL + UKIS_OLD), app)
+                    want_q2kxl = app == "" or not app.strip().startswith("0.2.29")   # Q2_K_XL is in the tables from 0.2.30, UD-Q4_K_M and abliterated/Swift builds only from 0.2.31
+                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + (UD_029 if old else UD) + tuple(b for b in GSQ_OLD if want_q2kxl or b != "GSQ-RCO-Q2_K_XL") + (() if old else ABL + UKIS_OLD), app)
             with mock.patch.dict("os.environ", {}):
                 os.environ.pop("STRATA_APP_VERSION", None)
                 self.assertIsNone(F.app_too_old("gsq_rco"))
@@ -439,7 +440,7 @@ class OwnFiles(unittest.TestCase):
         def models(environ, version=None):
             with engine(version), mock.patch.dict("os.environ", environ):
                 return {s["model"] for s in model_scan.build_sets(setup) if s["family"] == F.FAMILY}
-        self.assertTrue(set(GSQ_OLD) <= models({"STRATA_APP_VERSION": "0.2.29"}))
+        self.assertTrue(set(b for b in GSQ_OLD if b != "GSQ-RCO-Q2_K_XL") <= models({"STRATA_APP_VERSION": "0.2.29"}))   # the 0.2.29 app never lists Q2_K_XL (app gate, needs 0.2.30)
         self.assertTrue(set(GSQ_OLD) <= models({}))
         for env, version in (({"STRATA_APP_VERSION": "0.2.28"}, None), ({"STRATA_APP_VERSION": "?"}, None), ({}, "0.1.75.2")):
             got = models(env, version)
