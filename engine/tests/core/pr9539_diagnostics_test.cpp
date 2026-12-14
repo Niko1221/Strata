@@ -36,7 +36,8 @@ int main(int argc, char** argv) {
     if (zc_batches != scale || zc_tokens != 3 * scale || admissions != scale ||
         dma != 5 * scale || dst2 != 2 * scale || pin_layers != scale || pin_bytes != 4096 * scale ||
         pin_dma != scale || unpins != scale) {
-        std::fprintf(stderr, "unexpected counters: zc_batches=%llu zc_tokens=%llu admissions=%llu dma=%llu dst2=%llu\n",
+        std::fprintf(stderr, "unexpected counters: zc_batches=%llu zc_tokens=%llu admissions=%llu dma=%llu dst2=%llu "
+                     "pin_layers=%llu pin_bytes=%llu pin_dma=%llu unpins=%llu\n",
                      (unsigned long long)zc_batches, (unsigned long long)zc_tokens,
                      (unsigned long long)admissions, (unsigned long long)dma, (unsigned long long)dst2, (unsigned long long)pin_layers,
                      (unsigned long long)pin_bytes, (unsigned long long)pin_dma, (unsigned long long)unpins);
