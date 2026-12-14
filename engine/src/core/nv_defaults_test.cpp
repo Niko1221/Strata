@@ -393,10 +393,12 @@ int main() {
         CHECK(find(tm, "STRATA_PF_FUSED_KQ") && *find(tm, "STRATA_PF_FUSED_KQ") == "1");
         CHECK(find(tm, "STRATA_ADAPT_LAG") && *find(tm, "STRATA_ADAPT_LAG") == "2");
         CHECK(!find(tm, "STRATA_PHOTON_KV"));
-        CHECK(!find(tm, "STRATA_VERIFY_DEVICE_HITS"));
+        CHECK(find(tm, "STRATA_VERIFY_DEVICE_HITS") && *find(tm, "STRATA_VERIFY_DEVICE_HITS") == "1");
         CHECK(!find(tm, "STRATA_PREFILL_CPU_SHARE_NT"));
         CHECK(!find(tm, "STRATA_QFUSE"));
         CHECK(!find(tm, "STRATA_PREFILL_NVFP4"));
+        const auto tm16 = nv_mixed_default_env({{12, 0}, {8, 6}}, false, 16ull << 30);
+        CHECK(!find(tm16, "STRATA_VERIFY_DEVICE_HITS"));
         const auto tm64 = nv_mixed_default_env({{12, 0}, {8, 6}}, false, 64ull << 30);
         CHECK(!find(tm64, "STRATA_PHOTON_KV"));
         CHECK(find(tm64, "STRATA_VERIFY_DEVICE_HITS") && *find(tm64, "STRATA_VERIFY_DEVICE_HITS") == "1");

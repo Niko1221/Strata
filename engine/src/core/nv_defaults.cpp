@@ -1,5 +1,6 @@
 // src/core/nv_defaults.cpp - see include/strata/core/nv_defaults.hpp.
 #include "strata/core/nv_defaults.hpp"
+#include "strata/kernels/sm86_blackwell_compat.hpp"
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
@@ -524,10 +525,20 @@ std::vector<std::pair<std::string, std::string>> nv_mixed_default_env(
     if (all_ampere_plus && !out.empty()) {
         if (!has_key("STRATA_ADAPT_LAG")) out.push_back({"STRATA_ADAPT_LAG", "2"});
         // STRATA_PHOTON_KV stays opt-in (8 kernels/layer regresses short/medium-ctx decode & prefill).
-        // STRATA_VERIFY_DEVICE_HITS=1 forces pcie_frac=0.00; only enable automatically when aggregate
-        // VRAM is large enough (> 48 GiB) that partial-VRAM PCIe streaming is unnecessary.
-        constexpr uint64_t kMixedDeviceHitsMinVram = 48ull * 1024ull * 1024ull * 1024ull;
-        if (total_vram_bytes > kMixedDeviceHitsMinVram && !has_key("STRATA_VERIFY_DEVICE_HITS")) {
+        // STRATA_VERIFY_DEVICE_HITS=1 keeps expert hit dispatch on-device (zero host round-trips).
+        // Enable automatically on mixed-arch Ampere+/Blackwell rigs with >= 24 GiB aggregate VRAM
+        // (e.g., RTX 5060 Ti 16GB + RTX 3080 10GB = 25.9 GiB) where Q4 Lite 100% VRAM layer-split
+        // residency eliminates partial-VRAM PCIe streaming.
+        constexpr uint64_t kMixedDeviceHitsMinVram = 24ull * 1024ull * 1024ull * 1024ull;
+        bool all_device_hits_ok = true;
+        for (const auto& cc : ccs) {
+            if (strata::kernels::sm86_compat::classify_blackwell_compat(
+                    cc.first, cc.second, strata::kernels::sm86_compat::BlackwellFeature::VerifyDeviceHits) !=
+                strata::kernels::sm86_compat::CompatPath::NativeBlackwell) {
+                all_device_hits_ok = false;
+            }
+        }
+        if (all_device_hits_ok && total_vram_bytes >= kMixedDeviceHitsMinVram && !has_key("STRATA_VERIFY_DEVICE_HITS")) {
             out.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
         }
     }
