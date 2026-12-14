@@ -55,6 +55,7 @@ struct RocblasTable {
 inline constexpr RocblasTable kRocblasTables[] = {
     {"gfx1030", "5.4.0.ad84daa81c", "#3343 elightcap"},
     {"gfx1030", "5.2.0.dabb6df2b98-dirty", "#3924 schmittcn"},
+    {"gfx1031", "5.4.0.ad84daa81c", "Alon-W"},
 };
 
 /// True when (arch, version) names one of the community tables above.  `arch` may carry feature suffixes ("gfx1030:xnack-").
@@ -81,6 +82,7 @@ inline bool select_simt2_default(const char* gcn_arch) {
 inline std::string startup_line(const char* gcn_arch) {
     const bool g1010 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1010");
     const bool g1030 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1030");
+    const bool g1031 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1031");
     const bool g103x = gcn_arch != nullptr && std::strncmp(gcn_arch, "gfx103", 6) == 0;
     if (!g1010 && !g103x) return {};
     std::string s = "strata: AMD community tuning (STRATA_AMD_COMMUNITY_TUNING=0 turns it off): ";
@@ -91,7 +93,13 @@ inline std::string startup_line(const char* gcn_arch) {
             s += "set to 0, but this gfx1010 build has the SDWA dot4 compiled in; rebuild with -DSTRATA_AMD_COMMUNITY_TUNING=OFF to drop it";
         else
             s += "gfx1010 dot4 uses the SDWA sequence (#4855, community-tested only)";
-    } else if (!g1030) {   // gfx1031 / gfx1032: only the selector default applies
+    } else if (g1031) {
+        if (!tuning_on())
+            s += "off: the community rocBLAS table (gfx1031, rocBLAS 5.4.0.ad84daa81c) is not loaded and the QSA selector keeps the warp kernel";
+        else
+            s += "on: community rocBLAS table for gfx1031 is loaded when the running rocBLAS is exactly 5.4.0.ad84daa81c and STRATA_ROCBLAS_TUNING points at it; "
+                 "the simt2 QSA selector is the default (STRATA_SELECT_SIMT=0 or 1 overrides) (#3073); community-tested only";
+    } else if (!g1030) {   // gfx1032: only the selector default applies
         s += tuning_on() ? "on: the simt2 QSA selector is the default (STRATA_SELECT_SIMT=0 or 1 overrides) (#3073, community-tested only)"
                          : "off: the selector keeps the warp kernel";
     } else {
