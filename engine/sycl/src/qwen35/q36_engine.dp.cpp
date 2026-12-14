@@ -2066,7 +2066,8 @@ struct Engine {
         */
         CK(DPCT_CHECK_ERROR(hpin = checked_host_alloc<int32_t>(64, q_ct1)));
         n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
-        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
+        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 16));   // 16 query tokens per batch: the partials
+                                                          // (rows x chunks) are 4x smaller at a long context
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
