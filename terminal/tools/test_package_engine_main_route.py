@@ -28,7 +28,7 @@ class CapabilityWords(unittest.TestCase):
             with self.subTest(backend=backend):
                 self.assertEqual(package_engine.capability_words("q4_lite", backend), ["strata_on_main"])
         # CUDA's main route has the page-locked tier: the word that lets the Control move an installed v2 file to it
-        self.assertEqual(package_engine.capability_words("q4_lite", "cuda"), ["strata_on_main", "strata_q4s_tier"])
+        self.assertEqual(package_engine.capability_words("q4_lite", "cuda"), ["strata_on_main", "strata_q4s_tier", "strata_spec_long_ctx"])   # + --spec-long-ctx (the main route's MTP depth by context)
         self.assertEqual(package_engine.capability_words("", "cuda"), [])
 
     def test_the_sycl_port_variant_is_not_left_out(self):
