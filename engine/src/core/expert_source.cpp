@@ -1734,16 +1734,28 @@ void FileExpertSource::close() {
 #if defined(__linux__) && defined(STRATA_PR9539_CUDA_FILE_PIN)
     {
         std::lock_guard<std::mutex> pin_lk(adaptive_file_pin_mu_);
-        if (adaptive_file_pin_event_live_ && adaptive_file_pin_event_ != nullptr)
-            (void) cudaEventSynchronize((cudaEvent_t) adaptive_file_pin_event_);
+        if (adaptive_file_pin_event_live_ && adaptive_file_pin_event_ != nullptr) {
+            const cudaError_t done = cudaEventSynchronize((cudaEvent_t) adaptive_file_pin_event_);
+            if (done != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaDeviceSynchronize();
+            }
+        }
         if (adaptive_file_pin_event_ != nullptr) {
             (void) cudaEventDestroy((cudaEvent_t) adaptive_file_pin_event_);
             adaptive_file_pin_event_ = nullptr;
         }
         adaptive_file_pin_event_live_ = false;
-        for (const auto& range : adaptive_file_pin_ranges_)
-            if (cudaHostUnregister((void*) range.first) == cudaSuccess)
-                strata::core::pr9539_diag::note_adaptive_file_unpin();
+        for (const auto& range : adaptive_file_pin_ranges_) {
+            cudaError_t unreg = cudaHostUnregister((void*) range.first);
+            if (unreg != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaDeviceSynchronize();
+                unreg = cudaHostUnregister((void*) range.first);
+            }
+            if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
+            else std::fprintf(stderr, "strata: failed to unregister an adaptive file DMA range: %s\\n", cudaGetErrorString(unreg));
+        }
         adaptive_file_pin_ranges_.clear();
         adaptive_file_pin_layer_ = -1;
     }
@@ -3926,7 +3938,7 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
             bool can_replace = true;
             if (adaptive_file_pin_event_live_ && adaptive_file_pin_event_ != nullptr) {
                 const cudaError_t q = cudaEventQuery((cudaEvent_t) adaptive_file_pin_event_);
-                if (q == cudaErrorNotReady || q != cudaSuccess) can_replace = false;
+                if (q != cudaSuccess) can_replace = false;
                 else adaptive_file_pin_event_live_ = false;
             }
             if (can_replace) {
@@ -3936,10 +3948,14 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
                 }
                 std::vector<std::pair<uintptr_t, size_t>> remaining;
                 for (const auto& range : adaptive_file_pin_ranges_) {
-                    if (cudaHostUnregister((void*) range.first) == cudaSuccess)
-                        strata::core::pr9539_diag::note_adaptive_file_unpin();
-                    else
-                        remaining.push_back(range);
+                    cudaError_t unreg = cudaHostUnregister((void*) range.first);
+                    if (unreg != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) cudaDeviceSynchronize();
+                        unreg = cudaHostUnregister((void*) range.first);
+                    }
+                    if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
+                    else remaining.push_back(range);
                 }
                 adaptive_file_pin_ranges_.swap(remaining);
                 if (adaptive_file_pin_ranges_.empty()) {
@@ -3980,11 +3996,22 @@ void FileExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
                             const cudaError_t e = cudaHostRegister((void*) r.first, n, cudaHostRegisterPortable);
                             if (e != cudaSuccess) {
                                 (void) cudaGetLastError();
+                                std::vector<std::pair<uintptr_t, size_t>> rollback_failed;
                                 for (const auto& done : registered) {
-                                    if (cudaHostUnregister((void*) done.first) == cudaSuccess)
-                                        strata::core::pr9539_diag::note_adaptive_file_unpin();
+                                    cudaError_t unreg = cudaHostUnregister((void*) done.first);
+                                    if (unreg != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        (void) cudaDeviceSynchronize();
+                                        unreg = cudaHostUnregister((void*) done.first);
+                                    }
+                                    if (unreg == cudaSuccess) strata::core::pr9539_diag::note_adaptive_file_unpin();
+                                    else rollback_failed.push_back(done);
                                 }
-                                registered.clear();
+                                registered.swap(rollback_failed);
+                                if (!registered.empty()) {
+                                    adaptive_file_pin_ranges_.swap(registered);
+                                    adaptive_file_pin_layer_ = -1;  // tracked for cleanup, never admitted after a partial setup
+                                }
                                 break;
                             }
                             registered.emplace_back(r.first, n);
