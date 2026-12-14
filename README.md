@@ -1,11 +1,17 @@
-# Hakua / Strata 0.11.20
+# Hakua / Strata 0.11.21
 
-**Hakua 0.11.20** ships the Windows `--gpu` PCI-bus environment propagation fix (`SetEnvironmentVariableA` alongside `_putenv_s` so `nvcuda.dll` / `cudart` reliably honors `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES` on mixed-architecture Windows rigs) together with verified 2-GPU Windows-native pseudo-P2P (`--layer-split auto` + `--ple-io direct`) measurements on **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`trunk40` + `ngram-IQ4_NL` PLE on SSD).
+![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
-## What changed in 0.11.20
+**Hakua 0.11.21** integrates the Windows-native C++20 **Pseudo-P2P / Pseudo-SI** multi-GPU fabric (`engine/include/strata/comm/win_pseudo_p2p_si.hpp`, commit `d5feaa6a4` / `b851f168d`) into the Q4 Lite CUDA 13 engine alongside the Windows `--gpu` PCI-bus environment propagation fix (`SetEnvironmentVariableA` + `_putenv_s`) and verified 2-GPU `--layer-split auto` + `--ple-io direct` measurements on **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`trunk40` + `ngram-IQ4_NL` PLE on SSD, with `STRATA_PHOTON_KV=1` and `STRATA_HP_LIGHTCONE=1`).
 
-- **Windows `--gpu` PCI_BUS_ID propagation fix (`engine/src/program/generate.cpp`, commit `4bbdae38d`).** On Windows, `_putenv_s` updates only the CRT environment block while `nvcuda.dll` / `cudart` reads the Win32 process environment via `GetEnvironmentVariableA`. On mixed-arch systems (e.g., RTX 5060 Ti 16GB at PCI 0 + RTX 3080 10GB at PCI 1), `--gpu 0` previously fell through to CUDA's default ordering (picking the 10GB card at 35% expert cache). Propagating `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES` via `SetEnvironmentVariableA` restores exact PCI-index selection, unlocks Blackwell `sm_120` speed defaults on GPU 0 (2.34× single-GPU decode speedup: `9.94 → 23.29 tok/s`, exact IDs), and makes 2-GPU `--layer-split auto` deterministic.
-- **Verified 2-GPU Windows-native pseudo-P2P (`--layer-split auto` + `--ple-io direct`).** Using RTX 5060 Ti 16GB (layers `0–23`, `6,144/6,144` experts, 7.10 GiB) + RTX 3080 10GB (layers `24–39`, `4,096/4,096` experts, 5.12 GiB) via Strata's portable host-pinned staging (`one hand-off per window`, `zero-doorbell graph`) with the 11.5 GB n-gram PLE table streamed directly from SSD (`--ple-io direct`):
+## What changed in 0.11.21
+
+- **Windows-native C++20 Pseudo-P2P & Pseudo-SI (`engine/include/strata/comm/win_pseudo_p2p_si.hpp`).** Adds chunk-pipelined async D2H→H2D transfer over portable page-locked host staging rings (`cudaEventRecord` / `cudaStreamWaitEvent`, zero CPU spin-wait) and a unified Single-Image (`PseudoSIFabric`) VRAM/slot/layer mapper for heterogeneous Windows WDDM GPUs. Live CUDA 13.5 verification on RTX 5060 Ti 16GB (`sm_120`) → RTX 3080 10GB (`sm_86`):
+  - **32 KiB layer-split activation hand-off:** `0.069 ms` (69 µs), bit-exact OK
+  - **16 MiB bulk pipelined transfer:** `6.667 ms` (`2.52 GB/s`), bit-exact OK
+  - **Unified usable VRAM (after WDDM display reserve):** `22,131 MiB` (21.6 GiB)
+- **Windows `--gpu` PCI_BUS_ID propagation (`engine/src/program/generate.cpp`, commits `4bbdae38d` / `b851f168d`).** Propagates `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES` to both CRT and Win32 environment blocks so `nvcuda.dll` / `cudart` reliably selects the intended GPU order on mixed-arch Windows rigs (2.34× single-GPU decode speedup: `9.94 → 23.29 tok/s`, exact IDs).
+- **Verified 2-GPU Windows-native pseudo-P2P (`--layer-split auto` + `--ple-io direct`, `STRATA_PHOTON_KV=1`, `STRATA_HP_LIGHTCONE=1`).** Using RTX 5060 Ti 16GB (layers `0–23`, `6,144/6,144` experts, 7.10 GiB) + RTX 3080 10GB (layers `24–39`, `4,096/4,096` experts, 5.12 GiB) with the 11.5 GB n-gram PLE table streamed directly from SSD (`--ple-io direct`):
 
 | Arm (`Qwen4-35B-A3B GSQ-RCO IQ3_S`, greedy 64 tok) | Steady Decode (`tok/s`) | vs 2-GPU Base | vs Legacy `spectrial01` (`9.94 tok/s`) | Prefill (`ms`) | RAM / File Expert Reads | Draft Accepted | Exact IDs (64/64) |
 | --- | ---: | ---: | ---: | ---: | --- | --- | :---: |

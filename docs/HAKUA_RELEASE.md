@@ -1,3 +1,10 @@
+## 0.11.21 Windows
+
+[Hakua 0.11.21](https://github.com/zapabob/Strata/releases/tag/v0.11.21) integrates
+the Windows-native C++20 Pseudo-P2P / Pseudo-SI multi-GPU fabric (win_pseudo_p2p_si.hpp,
+verified live on RTX 5060 Ti -> RTX 3080 at 0.069 ms / 32 KiB and 2.52 GB/s / 16 MiB)
+into the Q4 Lite CUDA 13 engine. Q38 Dense stays at 0.11.15.
+
 ## 0.11.20 Windows
 
 [Hakua 0.11.20](https://github.com/zapabob/Strata/releases/tag/v0.11.20) fixes Windows
