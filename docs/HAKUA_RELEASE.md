@@ -1,3 +1,11 @@
+## 0.11.20 Windows
+
+[Hakua 0.11.20](https://github.com/zapabob/Strata/releases/tag/v0.11.20) fixes Windows
+--gpu PCI_BUS_ID / CUDA_VISIBLE_DEVICES propagation to the Win32 environment block
+(SetEnvironmentVariableA, commit 4bbdae38d) and publishes verified 2-GPU
+--layer-split auto + --ple-io direct Qwen4-35B-A3B benchmarks (133.44-267.45 tok/s,
+exact 64/64 token IDs). Q38 Dense stays at 0.11.15.
+
 ## 0.11.19 Windows
 
 [Hakua 0.11.19](https://github.com/zapabob/Strata/releases/tag/v0.11.19) includes

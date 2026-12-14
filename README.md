@@ -1,4 +1,22 @@
-# Hakua / Strata 0.11.15
+# Hakua / Strata 0.11.20
+
+**Hakua 0.11.20** ships the Windows `--gpu` PCI-bus environment propagation fix (`SetEnvironmentVariableA` alongside `_putenv_s` so `nvcuda.dll` / `cudart` reliably honors `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES` on mixed-architecture Windows rigs) together with verified 2-GPU Windows-native pseudo-P2P (`--layer-split auto` + `--ple-io direct`) measurements on **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`trunk40` + `ngram-IQ4_NL` PLE on SSD).
+
+## What changed in 0.11.20
+
+- **Windows `--gpu` PCI_BUS_ID propagation fix (`engine/src/program/generate.cpp`, commit `4bbdae38d`).** On Windows, `_putenv_s` updates only the CRT environment block while `nvcuda.dll` / `cudart` reads the Win32 process environment via `GetEnvironmentVariableA`. On mixed-arch systems (e.g., RTX 5060 Ti 16GB at PCI 0 + RTX 3080 10GB at PCI 1), `--gpu 0` previously fell through to CUDA's default ordering (picking the 10GB card at 35% expert cache). Propagating `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES` via `SetEnvironmentVariableA` restores exact PCI-index selection, unlocks Blackwell `sm_120` speed defaults on GPU 0 (2.34× single-GPU decode speedup: `9.94 → 23.29 tok/s`, exact IDs), and makes 2-GPU `--layer-split auto` deterministic.
+- **Verified 2-GPU Windows-native pseudo-P2P (`--layer-split auto` + `--ple-io direct`).** Using RTX 5060 Ti 16GB (layers `0–23`, `6,144/6,144` experts, 7.10 GiB) + RTX 3080 10GB (layers `24–39`, `4,096/4,096` experts, 5.12 GiB) via Strata's portable host-pinned staging (`one hand-off per window`, `zero-doorbell graph`) with the 11.5 GB n-gram PLE table streamed directly from SSD (`--ple-io direct`):
+
+| Arm (`Qwen4-35B-A3B GSQ-RCO IQ3_S`, greedy 64 tok) | Steady Decode (`tok/s`) | vs 2-GPU Base | vs Legacy `spectrial01` (`9.94 tok/s`) | Prefill (`ms`) | RAM / File Expert Reads | Draft Accepted | Exact IDs (64/64) |
+| --- | ---: | ---: | ---: | ---: | --- | --- | :---: |
+| **`dual_layer_base`** (`--spec 2`, no draft) | **133.44** | 1.00× (100.0%) | **13.42×** | 199.6 | 0 / 0 (100% VRAM) | 0 / 0 | Exact (`true`) |
+| **`dual_layer_suffix`** (`--suffix-draft 3`) | **267.45** | **2.00× (200.4%)** | **26.91×** | 165.5 | 0 / 0 (100% VRAM) | 40 / 42 (95.2%) | Exact (`true`) |
+| **`dual_layer_dflash2`** (`--draft dflash2 --spec 6`) | **167.06** | **1.25× (125.2%)** | **16.81×** | 163.1 | 0 / 0 (100% VRAM) | 38 / 98 (38.8%) | Exact (`true`) |
+| **`dual_layer_mtp`** (`--draft mtp --spec 3`) | **148.42** | **1.11× (111.2%)** | **14.93×** | 348.3 | 162 / 0 (98.5% VRAM) | 33 / 43 (76.7%) | Exact (`true`) |
+
+- **Windows WDDM VRAM reserve guidance.** On display-attached Windows GPUs, `--vram-reserve-mib 900` triggers WDDM shared-memory paging; keeping `--vram-reserve-mib 1536` (2-GPU) or `2048` (single-GPU) preserves full GPU throughput.
+
+## Previous: Hakua / Strata 0.11.15–0.11.19
 
 The 0.11.15 release ships the opt-in mHC shrinkage mixing (the non-expansive divergence guard), the hidden-state cosine debug instrumentation, and the final measurement campaign: the quality benches, the 3-variant paired A/B, the serving-context-dependence finding, and the depth-invariant PPL proxy.
 selection now scores blocks with the same formula as the dense `qsa_index_kernel`
