@@ -19760,6 +19760,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_MMVQ_IL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4250,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4323,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "dee27396e5",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "dee27396e5",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "kernels/hip",
+   "note": "#9686: =1 runs native_mmvq_il (the interleaved Q8_1 decode MMVQ) on a wave32 AMD card (RDNA2-4, warpSize 32; the sm_80 row table); unset keeps native_mmvq. HIP non-gfx906 builds only; CUDA ignores it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_MOE_I8",
    "backends": [
     "hip"
@@ -70623,6 +70662,39 @@
    "status": "opt-in",
    "owner": "q4lite",
    "note": "q4lite, under STRATA_RDNA23=1: threads of the AVX-512 CPU expert pool (default physical cores, at most 16; 1..64); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA2_PERF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5191,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "546b6321db",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "546b6321db",
+   "last_date": "2026-12-13",
+   "status": "default",
+   "owner": "program/generate",
+   "note": "#9688: on a discrete gfx103x card. Unset: nine decode settings are the default (STRATA_HIP_EXP8, ADAPT_OVERLAP, SH_STREAM, SIDE_MIXER=2, ROUTE_WIN, B6_MMVQ_ROWS, Q80_ROWS1, FUSE_WAIT, FUSE_HITS; same tokens on an RX 6700 XT gfx1031). =1 adds STRATA_GR_RDNA=1 (changes the answer: opt-in). =0 or STRATA_DEFAULTS=026: none. A value the person set wins. HIP only.",
    "retire_after": "",
    "retired_in": ""
   },
