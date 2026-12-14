@@ -10564,6 +10564,7 @@ int main(int argc, char** argv) {
         ep2_in.kv_elastic = strata::core::qsa_kv_elastic();
         ep2_in.has_mtp = !o.mtp.empty();
         ep2_in.has_dflash2 = use_df2;
+        ep2_in.draft_tap_block = o.draft_tap_block;
         ep2_in.has_spec_prob = strata::core::spec_prob_env();
         ep2_in.primary_device = primary_device;
         ep2_in.mtp_device = !o.mtp.empty() ? mtp.device() : -1;
@@ -11326,6 +11327,9 @@ int main(int argc, char** argv) {
         ecfg.reserve0_extra_bytes = (!o.mtp.empty() && native_head.loaded())
                                         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                                         : 0ull;
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2) ecfg.reserve0_extra_bytes += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);
+#endif
         ecfg.graph_headroom0_bytes = (strata::core::ep2_check_mode() == 0)
                                          ? (64ull << 20)
                                          : (160ull << 20);
@@ -11349,6 +11353,17 @@ int main(int argc, char** argv) {
     }
     const bool ep2_skip_ver = strata::core::ep2_should_skip_verifier(
         ep2.active(), strata::core::ep2_check_mode(), ep2.dropped_native_dense());
+#if defined(STRATA_HAVE_DFLASH2)
+    auto bind_ep2_taps = [&](strata::core::Verifier& ver) {
+        if (df2.device() != ep2.dev0()) {
+            err = "STRATA_EP2=1 requires the DFlash2 drafter on rank 0";
+            return false;
+        }
+        if (ep2_skip_ver && !ver.init_block_taps_only(g, ep2.dev0(), ep2.max_t(), err)) return false;
+        ep2.set_block_taps(ver);
+        return true;
+    };
+#endif
 #else
     const bool ep2_skip_ver = false;
 #endif
@@ -14812,6 +14827,12 @@ int main(int argc, char** argv) {
         const float* serve_mtp_R = pipe ? pl_mtp_R : ver.final_R_all();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (ep2.active()) {
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2 && !bind_ep2_taps(ver)) {
+                std::fprintf(stderr, "strata: %s\n", err.c_str());
+                return 1;
+            }
+#endif
             if (use_mtp && (mtp.device() != ep2.dev0() ||
                             (native_head.loaded() && native_head.device() >= 0 && native_head.device() != ep2.dev0()))) {
                 std::fprintf(stderr, "strata serve: STRATA_EP2=1 requires MTP drafter and native head on rank 0 (CUDA%d)\n",
@@ -18950,8 +18971,13 @@ int main(int argc, char** argv) {
             int nact_all = 0;
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
-                for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
+                // A tensor window processes just the next rotating group. Budget draft
+                // rows for those slots in the same order as the row packer below.
+                const int group_cap = ep2_req ? o.batch / o.batch_groups : (int) (sizeof act_ids / sizeof act_ids[0]);
+                for (size_t offset = 0; offset < bs.size() && nact < group_cap; ++offset) {
+                    const size_t b = ep2_req ? (next_slot + offset) % bs.size() : offset;
                     if (bs[b].active) act_ids[nact++] = (int) b;
+                }
                 nact_all = nact;
                 const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
@@ -19027,7 +19053,7 @@ int main(int argc, char** argv) {
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
-            const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
+            const size_t start_slot = (!ep2_req && batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
@@ -27143,6 +27169,12 @@ int main(int argc, char** argv) {
         const float* cli_mtp_R = ver.final_R_all();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (ep2.active()) {
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2 && !bind_ep2_taps(ver)) {
+                std::fprintf(stderr, "strata: %s\n", err.c_str());
+                return 1;
+            }
+#endif
             if (use_mtp && (mtp.device() != ep2.dev0() ||
                             (native_head.loaded() && native_head.device() >= 0 && native_head.device() != ep2.dev0()))) {
                 std::fprintf(stderr, "strata generate: STRATA_EP2=1 requires MTP drafter and native head on rank 0 (CUDA%d)\n",
@@ -27185,7 +27217,7 @@ int main(int argc, char** argv) {
                 }
             }
             const bool ple_tree_ok = !ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr);
-            if (ureq > 0 && use_df2 && !multi_gpu && ple_tree_ok && o.greedy && o.spec_corrupt <= 0 && follow.empty() && o.spec_oracle.empty()) {
+            if (ureq > 0 && use_df2 && !ep2_req && !multi_gpu && ple_tree_ok && o.greedy && o.spec_corrupt <= 0 && follow.empty() && o.spec_oracle.empty()) {
                 ubtree_mode = ureq;
                 const bool use_sink = (ureq != 3);
                 if (ureq == 4) ver.set_tree_seq_gdn(true);

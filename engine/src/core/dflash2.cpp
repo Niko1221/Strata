@@ -493,6 +493,10 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             std::fclose(vf);
         }
     }
+    if (vocab.empty() && head->is_split()) {
+        err = "dflash2: a split target head requires a readable --mtp-draft-vocab subset and STRATA_DF2_HEAD=native unset";
+        return false;
+    }
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;

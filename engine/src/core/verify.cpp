@@ -937,6 +937,40 @@ void Verifier::set_peer(PeerExperts* peer, int parity) {
     }
 }
 
+#if defined(STRATA_HAVE_DFLASH2)
+bool Verifier::init_block_taps_only(const ModelGeometry& g, int device, int rows, std::string& err) {
+    if (g_ || !tap_block_ || tap_req_.empty() || rows <= 0 || tap_plan::total(tap_req_, (int) g.n_layers) != (int) tap_req_.size()) {
+        err = "verify: invalid block-input tap window";
+        return false;
+    }
+    g_ = &g;
+    lb_ = 0;
+    le_ = g.n_layers;
+    device_ = device;
+    tap_layers_ = tap_plan::stage_layers(tap_req_, tap_plan::Style::BlockInput, 0, (int) le_, (int) le_);
+    tap_slot_.assign((size_t) le_, -1);
+    for (size_t i = 0; i < tap_layers_.size(); ++i) {
+        int& slot = tap_slot_[(size_t) tap_layers_[i]];
+        if (slot >= 0) { err = "verify: duplicate block-input tap"; return false; }
+        slot = (int) i;
+    }
+    const OnDevice on(device_);
+    if (cudaMalloc((void**) &tap_dev_, (size_t) rows * tap_layers_.size() * g.n_embd * sizeof(float)) != cudaSuccess) {
+        err = "verify: the DFlash2 tap window could not be allocated";
+        return false;
+    }
+    tap_on_ = true;
+    return true;
+}
+
+void Verifier::record_block_taps(int64_t layer, const float* mixed, int row0, int rows, cudaStream_t cs) const {
+    if (!tap_on_ || !tap_block_ || layer < 0 || layer >= (int64_t) tap_slot_.size() || tap_slot_[(size_t) layer] < 0) return;
+    const int64_t nt = (int64_t) tap_layers_.size(), N = g_->n_embd;
+    strata::kernels::df2_tap_rows(mixed, tap_dev_ + ((size_t) row0 * nt + (size_t) tap_slot_[(size_t) layer]) * N,
+                                  nt * N, N, 1, rows, cs);
+}
+#endif
+
 int Verifier::tap_total() const {
     if (g_ == nullptr) return 0;
     return strata::core::tap_plan::total(tap_req_, (int) g_->n_layers);
@@ -2288,11 +2322,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's completed output
         // in post() instead (df2_tap_gr); each style writes the layer's own tap slot only, so neither can overwrite the other.
 #if defined(STRATA_HAVE_DFLASH2)
-        if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
-            const int64_t nt = (int64_t) tap_layers_.size();
-            strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
-                                          nt * N, N, 1, n, cs);
-        }
+        if (!batch_rec_ || tap_batch_) record_block_taps(l, mixed_ + (size_t) tb * N, tb, n, cs);
 #endif
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();

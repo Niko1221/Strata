@@ -689,6 +689,7 @@ struct Ep2PolicyInput {
     bool kv_elastic = false;
     bool has_mtp = false;
     bool has_dflash2 = false;
+    bool draft_tap_block = false;
     bool has_spec_prob = false;
     int primary_device = 0;
     int mtp_device = -1;
@@ -710,7 +711,10 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
     if (!in.has_native_head) return {false, "STRATA_EP2=1 requires the native output head"};
     if (in.loop_on) return {false, "STRATA_EP2=1 does not support looped adapters"};
     if (in.kv_elastic) return {false, "STRATA_EP2=1 cannot be combined with --kv-grow (elastic VMM KV is single-GPU)"};
-    if (in.has_dflash2) return {false, "STRATA_EP2=1 does not support DFlash2 yet (omit --draft dflash2)"};
+    if (in.has_dflash2 && in.has_mtp)
+        return {false, "STRATA_EP2=1 with DFlash2 requires --draft-fallback none"};
+    if (in.has_dflash2 && !in.draft_tap_block)
+        return {false, "STRATA_EP2=1 with Qwen4 DFlash2 requires --draft-tap block-input"};
     if (in.has_mtp && in.has_spec_prob)
         return {false, "STRATA_EP2=1 with --mtp does not support STRATA_SPEC_PROB=1 yet"};
     if (in.has_mtp && in.mtp_device >= 0 && in.mtp_device != in.primary_device)

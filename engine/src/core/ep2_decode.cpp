@@ -4,6 +4,7 @@
 #include <new>
 
 #include "strata/core/device.hpp"
+#include "strata/core/verify.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -3161,6 +3162,9 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         }
         q8_mix = fused_gr_read_multi(fa, T, R.xn, cs);
     }
+#if defined(STRATA_HAVE_DFLASH2)
+    if (rk == 0 && block_taps_) block_taps_->record_block_taps(l, R.mixed, 0, T, cs);
+#endif
     if (prof && prof->ev) cudaEventRecord(prof->ev[0], cs);
 
     bool il_ready = false;

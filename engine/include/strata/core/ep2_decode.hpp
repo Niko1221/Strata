@@ -20,6 +20,8 @@
 
 namespace strata::core {
 
+class Verifier;
+
 class Ep2Decode {
 public:
     Ep2Decode() = default;
@@ -58,6 +60,8 @@ public:
     int dev1() const { return r_[1].dev; }
     const ExpertCache& cache1() const { return cache1_; }
     int max_t() const { return max_t_; }
+    /// Bind before graph capture. Rank 0 writes the replicated block inputs in verifier row order.
+    void set_block_taps(const Verifier& taps) { block_taps_ = &taps; }
     int64_t vocab() const { return n_vocab_; }
     int64_t slots0() const { return slots0_; }
     int64_t slots1() const { return slots1_; }
@@ -424,6 +428,7 @@ private:
     std::vector<unsigned long long> h_stamps_scratch_;
     double probe_us_ = 0.0;
     int max_t_ = 0;
+    const Verifier* block_taps_ = nullptr;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[strata::kernels::kVerifyNarrowT] = {};

@@ -118,14 +118,17 @@ int main() {
         check(ep2_check(ok_mtp).ok, "MTP on rank 0 accepted");
     }
     {
-        Ep2PolicyInput bad = ok_in;
-        bad.has_dflash2 = true;
-        check(!ep2_check(bad).ok, "DFlash2 refused");
+        Ep2PolicyInput df2 = ok_in;
+        df2.has_dflash2 = true;
+        check(!ep2_check(df2).ok, "DFlash2 with output taps refused");
+        df2.draft_tap_block = true;
+        check(ep2_check(df2).ok, "Qwen4 DFlash2 with block-input taps accepted");
     }
     {
         Ep2PolicyInput bad = ok_in;
         bad.has_mtp = true;
         bad.has_dflash2 = true;
+        bad.draft_tap_block = true;
         check(!ep2_check(bad).ok, "MTP + DFlash2 refused");
     }
     {

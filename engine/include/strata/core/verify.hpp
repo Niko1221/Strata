@@ -473,6 +473,11 @@ public:
     /// completed output (the default, the mean of the hc streams: the incoai/Flash-Next tap).  Single-stage verifiers only;
     /// STRATA_TAP_FILE (research dump) turns the same buffer on without this call.  See core/tap_plan.hpp for the mapping.
     void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
+#if defined(STRATA_HAVE_DFLASH2)
+    /// Allocate just the tap window for a separate target runner. The same gather methods serve both runners.
+    bool init_block_taps_only(const ModelGeometry& g, int device, int rows, std::string& err);
+    void record_block_taps(int64_t layer, const float* mixed, int row0, int rows, cudaStream_t cs) const;
+#endif
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
     bool tap_block_input() const { return tap_block_; }
