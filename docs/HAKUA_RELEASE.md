@@ -1,3 +1,10 @@
+## 0.11.19 Windows
+
+[Hakua 0.11.19](https://github.com/zapabob/Strata/releases/tag/v0.11.19) includes
+Control 0.8.2. Q38 Dense stays at 0.11.15. For Qwen4 use the separate
+Q4 Lite CUDA 13 archive. Read the [verification results](../_docs/2026-12-14_v01119-release.md)
+and [optional verify settings](QWEN4_ADAPTIVE_VERIFY.md) before enabling them.
+
 ## 0.11.18 Windows
 
 [Hakua 0.11.18](https://github.com/zapabob/Strata/releases/tag/v0.11.18) pairs the

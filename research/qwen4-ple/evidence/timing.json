@@ -1,0 +1,199 @@
+{
+  "scope": "CUDA graph replay only, synthetic mapped PLE transfer including B dequantization",
+  "contrast": "A = FP32, B = IQ4_NL, positive A - B favors B, microseconds per replay",
+  "test": "two-sided paired sign-count randomization, conditional on ties, Holm family of 8",
+  "assumptions": "sharp null, independent fair AB/BA order, no carryover or interference",
+  "interval": "descriptive paired order statistics 10 and 21 of 30, no simultaneous coverage",
+  "nominal_iid_continuous_coverage": 0.9572260547429323,
+  "replays_per_arm": 512,
+  "cards": [
+    {
+      "pci": "0000:01:00.0",
+      "driver": "13050",
+      "runtime": "13050",
+      "gpu": "5060ti",
+      "name": "NVIDIA GeForce RTX 5060 Ti",
+      "csv": "5060ti.csv",
+      "sha256": "94899b58f77226c072c473b8a5f793825ba7d11dfe17997aee9b051e3196c294"
+    },
+    {
+      "pci": "0000:04:00.0",
+      "driver": "13050",
+      "runtime": "13050",
+      "gpu": "3080",
+      "name": "NVIDIA GeForce RTX 3080",
+      "csv": "3080.csv",
+      "sha256": "0bf80793e296e23e9b488ab90698d5a0f6c5af4f23a97c4510a5b93491fb64e5"
+    }
+  ],
+  "results": [
+    {
+      "gpu": "5060ti",
+      "width": 1,
+      "pairs": 30,
+      "A_median_us": 15.7101871484375,
+      "B_median_us": 15.668250146484375,
+      "paired_median_A_minus_B_us": 0.374468515625,
+      "descriptive_ordinal_interval_us": [
+        -1.02487580078125,
+        1.31324958984375
+      ],
+      "positive": 18,
+      "negative": 12,
+      "ties": 0,
+      "AB": 14,
+      "BA": 16,
+      "order_seed": 202612140001,
+      "p_exact": 0.361594608053565,
+      "p_holm": 0.361594608053565,
+      "reject_holm_005": false
+    },
+    {
+      "gpu": "5060ti",
+      "width": 3,
+      "pairs": 30,
+      "A_median_us": 18.682094287109376,
+      "B_median_us": 15.5101562890625,
+      "paired_median_A_minus_B_us": 3.65515611328125,
+      "descriptive_ordinal_interval_us": [
+        0.453876328125,
+        4.83937466796875
+      ],
+      "positive": 23,
+      "negative": 7,
+      "ties": 0,
+      "AB": 21,
+      "BA": 9,
+      "order_seed": 202612140003,
+      "p_exact": 0.005222879350185394,
+      "p_holm": 0.010445758700370789,
+      "reject_holm_005": true
+    },
+    {
+      "gpu": "5060ti",
+      "width": 8,
+      "pairs": 30,
+      "A_median_us": 27.099655859375,
+      "B_median_us": 16.403218740234376,
+      "paired_median_A_minus_B_us": 11.247030390625,
+      "descriptive_ordinal_interval_us": [
+        10.0429989453125,
+        11.92000041015625
+      ],
+      "positive": 30,
+      "negative": 0,
+      "ties": 0,
+      "AB": 14,
+      "BA": 16,
+      "order_seed": 202612140008,
+      "p_exact": 1.862645149230957e-09,
+      "p_holm": 1.4901161193847656e-08,
+      "reject_holm_005": true
+    },
+    {
+      "gpu": "5060ti",
+      "width": 16,
+      "pairs": 30,
+      "A_median_us": 45.89496923828125,
+      "B_median_us": 18.011468466796874,
+      "paired_median_A_minus_B_us": 27.46759541015625,
+      "descriptive_ordinal_interval_us": [
+        25.79781419921875,
+        29.1137509765625
+      ],
+      "positive": 30,
+      "negative": 0,
+      "ties": 0,
+      "AB": 16,
+      "BA": 14,
+      "order_seed": 202612140016,
+      "p_exact": 1.862645149230957e-09,
+      "p_holm": 1.4901161193847656e-08,
+      "reject_holm_005": true
+    },
+    {
+      "gpu": "3080",
+      "width": 1,
+      "pairs": 30,
+      "A_median_us": 16.7199997265625,
+      "B_median_us": 14.88299994140625,
+      "paired_median_A_minus_B_us": 2.08700076171875,
+      "descriptive_ordinal_interval_us": [
+        1.30799970703125,
+        2.96000017578125
+      ],
+      "positive": 28,
+      "negative": 2,
+      "ties": 0,
+      "AB": 17,
+      "BA": 13,
+      "order_seed": 202612140101,
+      "p_exact": 8.67992639541626e-07,
+      "p_holm": 3.471970558166504e-06,
+      "reject_holm_005": true
+    },
+    {
+      "gpu": "3080",
+      "width": 3,
+      "pairs": 30,
+      "A_median_us": 22.38,
+      "B_median_us": 16.482000234375,
+      "paired_median_A_minus_B_us": 5.645999697265625,
+      "descriptive_ordinal_interval_us": [
+        4.2899995703125,
+        6.56999921875
+      ],
+      "positive": 28,
+      "negative": 2,
+      "ties": 0,
+      "AB": 19,
+      "BA": 11,
+      "order_seed": 202612140103,
+      "p_exact": 8.67992639541626e-07,
+      "p_holm": 3.471970558166504e-06,
+      "reject_holm_005": true
+    },
+    {
+      "gpu": "3080",
+      "width": 8,
+      "pairs": 30,
+      "A_median_us": 30.638,
+      "B_median_us": 16.29099994140625,
+      "paired_median_A_minus_B_us": 14.483000166015625,
+      "descriptive_ordinal_interval_us": [
+        13.568000859375,
+        16.53599927734375
+      ],
+      "positive": 30,
+      "negative": 0,
+      "ties": 0,
+      "AB": 17,
+      "BA": 13,
+      "order_seed": 202612140108,
+      "p_exact": 1.862645149230957e-09,
+      "p_holm": 1.4901161193847656e-08,
+      "reject_holm_005": true
+    },
+    {
+      "gpu": "3080",
+      "width": 16,
+      "pairs": 30,
+      "A_median_us": 57.64500048828125,
+      "B_median_us": 19.5390004296875,
+      "paired_median_A_minus_B_us": 37.83100092773437,
+      "descriptive_ordinal_interval_us": [
+        36.2000019140625,
+        38.4739991796875
+      ],
+      "positive": 30,
+      "negative": 0,
+      "ties": 0,
+      "AB": 14,
+      "BA": 16,
+      "order_seed": 202612140116,
+      "p_exact": 1.862645149230957e-09,
+      "p_holm": 1.4901161193847656e-08,
+      "reject_holm_005": true
+    }
+  ]
+}

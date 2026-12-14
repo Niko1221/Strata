@@ -1,0 +1,3 @@
+# timing.json stores the SHA-256 of each original CSV, including CRLF.
+evidence/5060ti.csv -text
+evidence/3080.csv -text

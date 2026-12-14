@@ -1,15 +1,15 @@
 # Install Hakua / Strata on Windows
 
-## Hakua 0.11.18 on Windows x64
+## Hakua 0.11.19 on Windows x64
 
-Download the [per-user installer](https://github.com/zapabob/Strata/releases/download/v0.11.18/Strata-v0.11.18-windows-x64-setup.exe) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.11.18/SHA256SUMS).
-Check the file with PowerShell `Get-FileHash .\Strata-v0.11.18-windows-x64-setup.exe`. The installer has no Windows Authenticode signature.
+Download the [per-user installer](https://github.com/zapabob/Strata/releases/download/v0.11.19/Strata-v0.11.19-windows-x64-setup.exe) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.11.19/SHA256SUMS).
+Check the file with PowerShell `Get-FileHash .\Strata-v0.11.19-windows-x64-setup.exe`. The installer has no Windows Authenticode signature.
 Finish active requests and quit Strata from the tray. Close any servers using
 the bundled Python, then run the installer with the same Windows account.
 
-For Qwen4, download the separate [Q4 Lite CUDA 13 ZIP](https://github.com/zapabob/Strata/releases/download/v0.11.18/Strata-Q4-Lite-v0.11.18-windows-x64-cuda13.zip).
+For Qwen4, download the separate [Q4 Lite CUDA 13 ZIP](https://github.com/zapabob/Strata/releases/download/v0.11.19/Strata-Q4-Lite-v0.11.19-windows-x64-cuda13.zip).
 Compare the ZIP's SHA-256 with the matching line in `SHA256SUMS` and follow the
-[0.11.18 instructions](../_docs/2026-12-13_v01118-release.md). The Strata Dense ZIP runs Qwen3
+[0.11.19 instructions](../_docs/2026-12-14_v01119-release.md). The Strata Dense ZIP runs Qwen3
 dense text models from Python. Follow the [Strata Dense guide](../tools/strata_dense/README.md).
 For local speech, supply your own TTS model
 and reference voice. See [the setup example and test limits](../_docs/2026-12-13_v01116-release.md).
@@ -78,7 +78,7 @@ Download the 11,425,259,648-byte model and the Windows launcher. Put them in the
 
 Use the GPU numbers shown by `nvidia-smi`. For two cards, pass `-Gpu '0,1'` with your main card first. To read pictures, add `-ProjectorPath ".\mmproj-Inkling-2-Mini-BF16.gguf"`. Keep the launcher running while chatting. Ctrl+C stops it. If Windows marks the downloaded script as blocked, verify it against the release checksums, then open its file properties and select **Unblock**.
 
-In **Settings → Models**, add a **Custom model API** connection. Choose **OpenAI Chat Completions**, set the address to `http://127.0.0.1:18512/v1` and fetch the model list. Select `fqoir-inkling-2-mini-gsq-rco-iq3-s`, apply the connection and choose it at the top of your chat. The native Inkling importer can identify this GGUF, but the arithmetic and copying checks recorded for 0.8.12 failed on that path. [Measurements](HAKUA_RELEASE.md)
+In **Settings → Models**, add a **Custom model API** connection. Choose **OpenAI Chat Completions**, set the address to `http://127.0.0.1:18512/v1` and fetch the model list. Select `fqoir-inkling-2-mini-gsq-rco-iq3-s`, apply the connection and choose it at the top of your chat. The native Inkling importer can identify this GGUF, but the arithmetic and copying checks recorded for 0.8.22 failed on that path. [Measurements](HAKUA_RELEASE.md)
 
 For the historical 1M configuration on the RTX 5060 Ti 16 GB and RTX 3080 10 GB pair, use the two-card command below. This configuration uses Q4 attention caches and keeps some experts in system RAM. Start with a plain chat. Enabling the agent adds instructions to the input, which took about six tokens per second to process on this PC. The 32K one-card command is faster for short chats.
 

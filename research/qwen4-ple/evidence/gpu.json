@@ -1,0 +1,272 @@
+[
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 0,
+    "exec_sha": "2446ebacfcc23098615f20eb1798739f5349bf588b555d456a866c48deb11f0e",
+    "mode": "iq4",
+    "result": 0,
+    "summary": "ple_iq4nl_dequant_test: OK"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 1,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=50 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 2,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "staging",
+    "result": 0,
+    "summary": "PASS cases=13 rows=50 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 3,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 4,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 5,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 6,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 7,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 8,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 9,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 10,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 11,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 12,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 13,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "pci": "00000000:01:00.0",
+    "case": 14,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 0,
+    "exec_sha": "2446ebacfcc23098615f20eb1798739f5349bf588b555d456a866c48deb11f0e",
+    "mode": "iq4",
+    "result": 0,
+    "summary": "ple_iq4nl_dequant_test: OK"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 1,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=50 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 2,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "staging",
+    "result": 0,
+    "summary": "PASS cases=13 rows=50 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 3,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 4,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 5,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 6,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 7,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 8,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 9,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 10,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 11,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 12,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 13,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  },
+  {
+    "name": "NVIDIA GeForce RTX 3080",
+    "pci": "00000000:04:00.0",
+    "case": 14,
+    "exec_sha": "86caa1b3d2e5ec4be89dec82a642286b14cc9943f882239abd9cc4cd5747f0eb",
+    "mode": "readonly",
+    "result": 0,
+    "summary": "PASS cases=13 rows=1024 graph_replays=4 guarded_outputs=1"
+  }
+]

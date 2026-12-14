@@ -58833,6 +58833,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_PRECAPTURE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 1673,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_ADAPTIVE_VERIFY.md:11"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Pre-capture allowed Q4 Lite verification widths before decoding.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "3252f11542",
+   "last_commit": "3252f11542",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14",
+   "since": "v0.11.19"
+  },
+  {
    "name": "STRATA_Q4_PROFILE",
    "backends": [
     "cuda-hip"
@@ -59015,6 +59050,41 @@
    "note": "",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_VERIFY_PLE_COMPACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1238,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_ADAPTIVE_VERIFY.md:73"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Stage only selected IQ4_NL rows of SSD-backed PLE for Q4 Lite verification.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "3252f11542",
+   "last_commit": "3252f11542",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14",
+   "since": "v0.11.19"
   },
   {
    "name": "STRATA_Q50_512_MIN",
@@ -64763,6 +64833,41 @@
    "note": "[auto] off unless set, not documented for users",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPEC_ADAPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13662,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_ADAPTIVE_VERIFY.md:28"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Use the committed prefix and first mismatch to adapt speculative verification width.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "3252f11542",
+   "last_commit": "3252f11542",
+   "first_date": "2026-12-14",
+   "last_date": "2026-12-14",
+   "since": "v0.11.19"
   },
   {
    "name": "STRATA_SPEC_ADAPT_EVERY",

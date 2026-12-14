@@ -1,0 +1,19 @@
+{
+  "format": "ple-bf16-le-v1",
+  "mode": "concatenated samples",
+  "source_revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+  "rows": 12288,
+  "reference_checked_rows": 12288,
+  "used_exponents": 26,
+  "entropy_bits": 2.5488400173220613,
+  "mean_code_bits": 2.5930493672688804,
+  "payload_bytes": 2186323,
+  "runtime_bytes": 2288731,
+  "files": {
+    "rows.bin": "c59566cca24d27f0ecb131de0def0c301f7041397309a6fdd487e807b8781536",
+    "offsets.bin": "dc07f6699d4bc3886560df4211835af2e7261f8f377b452c6d1f9f39a1c65662",
+    "lut.u16": "fd7e2a5cfe22eac84cec63e66d515dd8315f441b05135dcfe9c7a1090f9125d5",
+    "lengths.u8": "eb235bcf86624a7de72a57c861f9c311e78ae6d2314317f5295bdb03dddf1398",
+    "histogram.u64": "932ced43d57e7cb71087a09701fb6bd900c692c71cea2815d6be2386d7c81907"
+  }
+}
