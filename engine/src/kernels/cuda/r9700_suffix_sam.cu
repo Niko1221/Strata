@@ -310,7 +310,7 @@ __global__ void k_r9700_sam_query_batch(const int32_t* __restrict__ ring, int ri
                     int32_t  last_pos;
                     int32_t  emit_pos;
                 };
-                Agg aggs[R9700GpuSamResult::kMaxBranches];
+                __shared__ Agg aggs[R9700GpuSamResult::kMaxBranches];
                 int n_agg = 0;
 
                 for (int c = 0; c < nc; ++c) {

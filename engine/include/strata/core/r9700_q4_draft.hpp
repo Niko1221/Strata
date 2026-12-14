@@ -99,22 +99,24 @@ struct R9700LinearDinkelbach {
 
     R9700LinearDinkelbach() { reset(); }
 
-    // Calibrated directly to Phase-5 R9700 verifier curves (#1139) + ~1.25 ms DFlash2 draft.
-    // Phase-5 Q4=1: T1=11.33, T2=12.14, T4=12.22, T6=13.34, T8=15.18, T12=16.71, T16=19.06 ms (+1.25ms draft)
+    // Calibrated directly to Phase-2 Addition 2 cooperative R9700 mega-kernel verifier (#1175)
+    // + ~1.48 ms Addition 1 QSA-Eagle3 draft:
+    // Verifier Q4=1: T1=10.54, T2=11.20, T4=9.68 (WMMA on at T>=4), T6=10.97, T8=11.91,
+    //                T12=13.75, T16=16.20, T20=18.47, T24=20.20, T28=22.25, T32=24.15 ms.
     static constexpr double kPriorFast[kMaxN + 1] = {
-        12.40, 12.58, 13.39, 13.43, 13.47, 14.03, 14.59, 15.51, 16.43,
-        16.81, 17.20, 17.58, 17.96, 18.55, 19.14, 19.72, 20.31,
-        // T=17..32 runs 2x16 verifier tiling (+~6.0ms step at T=17, refined online via observe())
-        26.35, 26.85, 27.35, 27.85, 28.35, 28.85, 29.35, 29.85,
-        30.35, 30.85, 31.35, 31.85, 32.35, 32.85, 33.35, 33.85
+        11.00, 11.04, 11.08, 11.12, 11.16, 11.80, 12.45, 12.92, 13.39,
+        14.12, 14.80, 15.42, 15.96, 16.41, 16.84, 17.25, 17.65,
+        // Native MTILE=2 single-weight-read mega-kernels eliminate the old +6.0ms T=17 cliff:
+        18.25, 18.82, 19.38, 19.95, 20.38, 20.81, 21.25, 21.68,
+        22.19, 22.71, 23.22, 23.73, 24.21, 24.68, 25.16, 25.63
     };
-    // Phase-5 EXACT=1: T1=11.82, T2=12.44, T4=14.01, T6=16.02, T8=17.71, T12=20.84, T16=25.28 ms (+1.25ms draft)
+    // Phase-2 Addition 2 EXACT=1: T1=11.84, T2=12.46, T4=13.65, T6=15.99, T8=17.77,
+    //                             T12=20.44, T16=25.08, T20=32.57, T24=36.00, T32=42.99 ms (+1.48ms draft)
     static constexpr double kPriorExact[kMaxN + 1] = {
-        12.90, 13.07, 13.69, 14.48, 15.26, 16.27, 17.27, 18.12, 18.96,
-        19.74, 20.53, 21.31, 22.09, 23.20, 24.31, 25.42, 26.53,
-        // T=17..32 runs 2x16 exact tiling (+~7.5ms step at T=17, refined online via observe())
-        34.05, 34.85, 35.65, 36.45, 37.25, 38.05, 38.85, 39.65,
-        40.45, 41.25, 42.05, 42.85, 43.65, 44.45, 45.25, 46.05
+        13.15, 13.32, 13.94, 14.53, 15.13, 16.30, 17.47, 18.36, 19.25,
+        19.92, 20.59, 21.25, 21.92, 23.08, 24.24, 25.40, 26.56,
+        28.43, 30.30, 32.18, 34.05, 34.91, 35.77, 36.62, 37.48,
+        38.35, 39.23, 40.10, 40.98, 41.85, 42.73, 43.60, 44.47
     };
 
     static inline double prior_of(int t) {
@@ -221,7 +223,8 @@ struct R9700LinearDinkelbach {
         }();
         static const int min_tree_t = [] {
             const char* e = std::getenv("STRATA_R9700_Q4_MIN_TREE_T");
-            return (e && e[0]) ? std::clamp(std::atoi(e), 2, 32) : 0;
+            if (e && e[0]) return std::clamp(std::atoi(e), 0, 32);
+            return r9700_q4_draft_exact() ? 0 : 4;
         }();
         if (min_tree_t >= lim) return lim;
         // For Tree32 widths (T > 16), restrict argmax to {20, 24, 28, 32} (or lim) so extra graph captures stay <= 4
