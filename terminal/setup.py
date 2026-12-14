@@ -11834,6 +11834,8 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
     switch = max(1 << 20, 0.5 * alt) if alt and first and alt > first else None      # only toward a source that was measured faster
     # HF (252c8a4e) and ModelScope (0cf55b45) differ in blk.40 on Unsloth shard 1, so only byte-identical shared roles (shard2, mmproj) stitch .part chunks across mirrors.
     mirrors = () if qwen4_family.gguf_earlier_shas(build, role) else (hf, ms)
+    if not mirrors:
+        switch = None       # the two hosts hold different bytes: a switch could not go on from the .part, it would start the file again (up to 40 GB)
     return order, mirrors, switch
 
 
@@ -12563,9 +12565,10 @@ def _shard_is_pinned(shard1: Path, build: str) -> bool:
 
 
 def qwen4_mtp_sidecar(a, own: bool = False) -> tuple[Path | None, str | None]:
-    """Explicit standalone Qwen4 MTP sidecar requested via --mtp-sidecar, STRATA_QWEN4_MTP_SIDECAR, or --gguf-file mtp=PATH."""
-    own_mtp = own_file_map(a).get("mtp") if own else None
-    return qwen4_family.mtp_sidecar_choice(getattr(a, "mtp_sidecar", None), own_mtp=own_mtp)
+    """Explicit standalone Qwen4 MTP sidecar requested via --mtp-sidecar or STRATA_QWEN4_MTP_SIDECAR.  An `mtp` role of --gguf-file is NOT one: the
+    app's own-folder scan passes every file it recognised that way (Unsloth's MTP GGUF included), so a folder holding that file would get it packed as
+    the drafter, MTP Auto kept on and the drafter refresh stopped without the person asking.  `own` is kept for the callers; it no longer changes the answer."""
+    return qwen4_family.mtp_sidecar_choice(getattr(a, "mtp_sidecar", None))
 
 
 def qwen4_require_sidecar(path: Path | None, ready: bool, reason=None) -> None:
@@ -15586,7 +15589,7 @@ def main() -> int:
                     help="Qwen4-35B-A3B only: use an explicit standalone MTP sidecar instead of the pinned default "
                          "(a .gguf or .safetensors sidecar packed via tools/qwen4_mtp_rt.py, an already-packed runtime "
                          "folder holding dense.bin, or a .strata sidecar for .strata builds). Overrides "
-                         "STRATA_QWEN4_MTP_SIDECAR and --gguf-file mtp=PATH; ignored when --mtp off")
+                         "STRATA_QWEN4_MTP_SIDECAR; ignored when --mtp off")
     ap.add_argument("--drafter", choices=["mtp", "dflash2", "dfly2", "dspark", "off"],
                     help="which drafter this model will use. dflash2: the MTP draft layer's ~5 GB are not downloaded (the DFlash2 drafter is fetched by `strata drafting fetch`); "
                          "the arguments keep the --mtp folder so a later switch to the MTP works. mtp (the default): the draft layer is fetched as before. Nothing is written about it "
