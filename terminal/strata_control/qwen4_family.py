@@ -176,10 +176,8 @@ def qwen4_on_main_enabled(env: dict | None = None, components=None, *, build=Non
     """Is the Qwen4 `.strata`-on-main-`strata` route active for this tier on this backend?  On a backend without a `strata-q4-lite` (everything but AMD: has_q4lite) always: STRATA_QWEN4_ON_MAIN=0 cannot
     send a tier to a program that is not there.  On AMD STRATA_QWEN4_ON_MAIN says it when it is set (1/true/on/yes: yes, 0/false/off/no: no), unset the rule main_route_default decides (False: `strata-q4-lite`).
     ONE exception, on a backend without q4-lite: a SAVED run config that still names `strata-q4-lite` (saved_route_env marks it, SAVED_Q4LITE_ENV) keeps running there as saved until the move to the main route
-    has been made (the engine of that PC still holds the program, or the start says it does not): that is a start that already has its route, not a pick.  Without a build there is nothing to judge: False."""
-    if build not in BUILDS:
-        return False
-    if not has_q4lite(backend):
+    has been made (the engine of that PC still holds the program, or the start says it does not): that is a start that already has its route, not a pick.  Without a tier the switch alone speaks (no build: nothing else to judge, False)."""
+    if build in BUILDS and not has_q4lite(backend):
         return not (saved_q4lite(env) and qwen4_on_main_forced(env) is False)
     forced = qwen4_on_main_forced(env)
     if forced is not None:
@@ -323,6 +321,13 @@ def exe_reference(build=None, backend=None, *, env: dict | None = None, componen
     from strata_control import engine_component as ec
     program = program_for(build, backend, env=env, components=components, parallel=parallel)
     return ec.program_reference(COMPONENT, "" if program == GGUF_PROGRAM else program)
+
+
+def q4lite_exe_reference() -> str:
+    """"component:strata-q4-lite/strata-q4-lite": the run config's exe of the standalone host, on any backend.  The AMD route writes it for a tier; on NVIDIA and Intel only the launcher's adoption of a folder of the
+    person's own .strata files does, as the shape the move to the main engine reads (qwen4_move.of_config) and converts right after."""
+    from strata_control import engine_component as ec
+    return ec.program_reference(COMPONENT, STRATA_PROGRAM)
 
 
 def program_of(exe) -> str:
@@ -2321,8 +2326,8 @@ def saved_route_env(cfg, args=None) -> dict | None:
     arg_list = [str(a) for a in (args if args is not None else (cfg.get("args") or []))]
     be = str(cfg.get("backend") or "cuda").strip().lower()
     if be in MAIN_BACKENDS and "--pack" not in arg_list and build_of_config(cfg, arg_list) in BUILDS and program_of(cfg.get("exe")) == STRATA_PROGRAM:
-        if has_q4lite(be) and qwen4_on_main_forced() is not None:
-            return None                                         # AMD: the switch speaks (a cuda / sycl config is never given to the switch: it has no q4-lite to hand it to)
+        if qwen4_on_main_forced() is True or (has_q4lite(be) and qwen4_on_main_forced() is not None):
+            return None                                         # the switch speaks: =1 anywhere (the person asked for the main route); =0 on AMD (a cuda / sycl config is never handed to =0: it has no q4-lite to go to)
         return {**os.environ, QWEN4_ON_MAIN_ENV: "0", SAVED_Q4LITE_ENV: "1"}          # (SAVED_Q4LITE_ENV: the one thing that keeps a tier on q4-lite on cuda / sycl, which have none in their package)
     return None
 

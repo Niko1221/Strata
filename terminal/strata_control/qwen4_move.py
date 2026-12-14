@@ -84,7 +84,7 @@ def _flag(args, flag):
 
 def of_config(cfg, *, env: dict | None = None, components=None, vram_gib=None, ram_gib=None, free_bytes: int | None = None, reader=None) -> dict | None:
     """Does this saved run config need the move to the main route, and does this PC allow it now?  None: no move (not a Qwen4 .strata config of strata-q4-lite, the person's own files, already on the main
-    route, a run of several requests, or the route rule says strata-q4-lite: a fitting v3, an engine without the page-locked tier for v2, AMD, Intel with pictures, the switch off).  Otherwise
+    route, AMD (its tiers stay on strata-q4-lite), or an installed engine older than the main route).  Otherwise
     {"needed": True, "build", "minutes", "pictures", "need_gb", "free_gb", "disk_ok", "reader_ok", "ok", "reason": None | "disk" | "reader", "note": None | one plain sentence for the Models page,
     "strata", "folder"}.  `ok` is True when the move can start now.  `reader`, `free_bytes`, `vram_gib`, `ram_gib` and `components` are for tests; None reads them from this PC."""
     try:
@@ -109,6 +109,8 @@ def of_config(cfg, *, env: dict | None = None, components=None, vram_gib=None, r
         pictures = wants_pictures and bool(F.MAIN_ROUTE_PICTURES.get(be, True))          # Intel Arc: no picture reader on the main route yet (MAIN_ROUTE_PICTURES): the tier moves with pictures OFF (owner 2026-12-14: no q4-lite left to keep them)
         if not F.uses_main_converter(build, be, env=env, components=components, parallel=par, vram_gib=vram_gib, ctx=ctx_n, model_bytes=strata.stat().st_size, ram_gib=ram_gib, pictures=pictures):
             return None
+        if F.tier_engine_ready(build, be, components, env=env) is False:
+            return None                                      # the installed engine is older than the main route (no strata_on_main): the config keeps running on it as it is until the engine is updated; the move comes after
         ple_word = _flag(args, "--ple-gguf")
         ple = Path(ple_word) if ple_word else None
         if ple is None or not ple.is_file():
