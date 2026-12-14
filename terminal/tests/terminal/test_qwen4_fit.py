@@ -569,11 +569,11 @@ class MtpSidecarSelectionAndValidation(unittest.TestCase):
 
     def test_precedence_cli_over_env_over_gguf_file(self):
         p, src = F.mtp_sidecar_choice("/cli/mtp.gguf", env={F.MTP_SIDECAR_ENV: "/env/mtp.gguf"}, own_mtp="/own/mtp.gguf")
-        self.assertEqual((str(p), src), ("/cli/mtp.gguf", "cli"))
+        self.assertEqual((p, src), (Path("/cli/mtp.gguf"), "cli"))
         p, src = F.mtp_sidecar_choice(None, env={F.MTP_SIDECAR_ENV: "/env/mtp.gguf"}, own_mtp="/own/mtp.gguf")
-        self.assertEqual((str(p), src), ("/env/mtp.gguf", "env"))
+        self.assertEqual((p, src), (Path("/env/mtp.gguf"), "env"))
         p, src = F.mtp_sidecar_choice("   ", env={F.MTP_SIDECAR_ENV: "  "}, own_mtp="/own/mtp.gguf")
-        self.assertEqual((str(p), src), ("/own/mtp.gguf", "gguf-file"))
+        self.assertEqual((p, src), (Path("/own/mtp.gguf"), "gguf-file"))
         self.assertEqual(F.mtp_sidecar_choice(None, env={}, own_mtp=None), (None, None))
 
     def test_validate_supported_and_invalid_sidecars(self):
