@@ -595,6 +595,15 @@ int main() {
         check(!cache.put(std::move(huge)), "oversized image rejected");
         check(cache.size() == 1, "oversized put leaves cache unchanged");
         check(!cache.make_room(0, one*2+1), "held larger than budget cannot underflow");
+        // the direct-spill decision: an image larger than the budget alone is refused before any eviction
+        check(cache.budget() == one*2, "the cache reports its RAM budget");
+        check(cache.budget_fits(one*2) && !cache.budget_fits(one*2+1), "an image at or under the budget fits it");
+        check(cache.budget_fits(one, one) && !cache.budget_fits(one+1, one), "held bytes count against the budget");
+        check(!cache.budget_fits(0, one*2+1), "held over the budget cannot underflow");
+        const size_t before = cache.size();
+        check(!cache.make_room(one*2+1) && cache.size() == before, "an oversized image is refused before evicting entries");
+        ConversationCache off(0, 8);
+        check(!off.budget_fits(1) && off.budget() == 0, "a disabled cache fits nothing");
     }
     {
         // #342: MAIN -> SUB (9 turns) -> MAIN with 4 slots.  Every SUB turn parks the previous turn's live state
@@ -776,16 +785,20 @@ int main() {
         SavedConversation same = image({1, 2, 3, 4, 60, 70});
         same.checkpoints = chain;
         check(cache.put(std::move(same)), "park a conversation with a checkpoint chain");
-        check(cache.parked_prefix_tokens(live_ids, {}, chain, true) == 5,
-              "the entry the outgoing chain supersedes is reported by its deepest checkpoint");
+        check(cache.parked_prefix_tokens(live_ids, {}, chain, true) == 6,
+              "an equal live state is the longer reported prefix; the checkpoint is shorter");
+        check(cache.parked_prefix_tokens({1, 2, 3, 4, 60, 80}, {}, chain, true) == 5,
+              "a divergent live tail reports only the held checkpoint depth");
+        check(cache.parked_prefix_tokens({1, 2, 3, 4, 60}, {}, chain, true) == 5,
+              "an old entry whose live is longer reports its checkpoint, never its longer live");
 
         const std::vector<ConversationCheckpoint> other_chain = {cp({1, 2, 3})};
         check(cache.parked_prefix_tokens({1, 2, 3, 40, 50}, {}, other_chain, true) == 0,
               "a conversation sharing only the root supersedes nothing");
         check(cache.parked_prefix_tokens(live_ids, {}, chain, false) == 0,
               "the other steering mode is a different entry");
-        check(cache.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, chain, true) == 5,
-              "an appended tail keeps the reported depth at the parked one");
+        check(cache.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, chain, true) == 6,
+              "an appended tail keeps the parked live prefix (6), not the shorter checkpoint (5)");
         SavedConversation no_cp = image({1, 2, 3, 9});
         check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 4 &&
               cache.parked_prefix_tokens({1, 2, 3, 8}, {}, {}, true) == 0,
