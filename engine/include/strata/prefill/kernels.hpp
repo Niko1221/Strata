@@ -7,6 +7,7 @@
 
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cstdint>
 
@@ -28,6 +29,7 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_down_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream);
+bool gr_norm_down_silu_r16(const uint16_t* R16, const float* rs, const float* w_norm, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream);
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16 = false);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
@@ -108,7 +110,8 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 /// it does not apply (not gfx12, short prompt, unaligned stride, off): the caller then calls the two.
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
-                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, bool* out_bf16 = nullptr);
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16 = 0, bool* out_bf16 = nullptr,
+                               int64_t qkv_ld = 0, int64_t z_ld = 0, bool qkv_bf16 = false, bool z_bf16 = false);
 /// KVA (CUDA/HIP only): the same recurrence kernels as gdn_recurrence, bit for bit, without the output
 /// normalization: state, h, gate, beta and the scratch `y` only.  The output projection and the gated residual
 /// write have no consumer when only the state advances, and their input (z, the gate projection) is not needed
@@ -211,5 +214,19 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
+/// DFlash2 BF16 prompt tap (contiguous and strided landmark rows -> FP32 tap buffer).
+void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream);
+void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
+                               int64_t row_stride, void* stream);
+
+/// R9700 (gfx1201, STRATA_R9700_Q4=1): shared-KV Q_BLK=8 block-union WMMA QSA prompt attention (INT8 KV -> BF16 gated out).
+bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
+                              const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
+                              const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
+                              void* scratch_attn, void* stream);
+bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
+                              const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
+                              const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
+                              void* scratch_attn, void* stream);
 
 }  // namespace strata::prefill

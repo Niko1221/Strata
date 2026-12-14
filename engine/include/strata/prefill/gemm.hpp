@@ -50,6 +50,11 @@ public:
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
     /// Y = X . W^T with both in FP16 (bits).
+    /// Multi-stream bit-exact FP16 GEMM helper (R9700 EXACT=1 concurrent resident experts).
+    static void* make_f16_handle(void* stream);
+    static void destroy_f16_handle(void* h);
+    static void f16_with_handle(void* h, const uint16_t* X, const uint16_t* W, float* Y,
+                                int64_t T, int64_t N, int64_t K);
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
@@ -66,6 +71,14 @@ public:
     bool native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, int t_g, const void* W_gate,
                              int t_u, const void* W_up, const uint16_t* W_sg, float* Y,
                              int64_t T, int64_t N_route, int64_t N_ff, int64_t N_sg_pad, int64_t K);
+    /// True when the R9700 BF16 weight cache (w16_ / wcat_) already holds `p1` (and optional `p2`, `p3`),
+    /// so `Gemm::native` / `native_bf16_cat2` will not fall back to reading FP16 `m.mixed_h`.
+        /// R9700 (gfx1201, STRATA_R9700_Q4=1 fast): BF16-output GEMM (FP32 accumulate -> BF16 Y) via hipBLASLt/hipBLASEx.
+    /// Halves output DRAM write + consumer read bandwidth for wide projections (attn_qkv 8192, attn_gate 4096).
+    bool bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K);
+    bool native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_blocks, uint16_t* Y_bf16,
+                         int64_t T, int64_t N, int64_t K);
+    bool w16_bf16_cached(const void* p1, const void* p2 = nullptr, const void* p3 = nullptr) const;
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

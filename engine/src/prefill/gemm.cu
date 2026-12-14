@@ -215,6 +215,7 @@ struct HipLtState {
     size_t workspace_bytes = 0;
     strata::prefill::hipblaslt::TuningTable table;
     std::map<HipLtCallKey, HipLtCachedAlgo> cache;
+    std::map<HipLtCallKey, HipLtCachedAlgo> bf16_out_cache;
     uint64_t lt_launches = 0;
     uint64_t fallbacks = 0;
     std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
@@ -258,6 +259,22 @@ struct HipLtDescriptors {
             hipblasLtMatrixLayoutCreate(&a, type, k, n, k) != HIPBLAS_STATUS_SUCCESS ||
             hipblasLtMatrixLayoutCreate(&b, type, k, t, ldb > k ? ldb : k) != HIPBLAS_STATUS_SUCCESS ||
             hipblasLtMatrixLayoutCreate(&c, HIP_R_32F, n, t, ldy) != HIPBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+        return true;
+    }
+
+    bool init_bf16_out(int t, int n, int k, int ldy, int ldb = 0) {
+        const hipblasOperation_t trans_a = HIPBLAS_OP_T;
+        const hipblasOperation_t trans_b = HIPBLAS_OP_N;
+        if (hipblasLtMatmulDescCreate(&op, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)) !=
+                HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)) !=
+                HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&a, HIP_R_16BF, k, n, k) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&b, HIP_R_16BF, k, t, ldb > k ? ldb : k) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasLtMatrixLayoutCreate(&c, HIP_R_16BF, n, t, ldy) != HIPBLAS_STATUS_SUCCESS) {
             return false;
         }
         return true;
@@ -538,6 +555,94 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     if (cached != mutable_state->cache.end()) cached->second.supported = false;
     ++mutable_state->fallbacks;
     mutable_state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
+    return false;
+}
+
+bool try_hipblaslt_bf16_out(void* opaque_state, const uint16_t* x, const uint16_t* w, uint16_t* y_bf16,
+                            int64_t t, int64_t n, int64_t k, void* stream) {
+    auto* state = static_cast<HipLtState*>(opaque_state);
+    if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX) return false;
+    const HipLtCallKey key{strata::prefill::hipblaslt::InputType::bf16, (int) t, (int) n, (int) k, (int) n, 0u};
+    auto it = state->bf16_out_cache.find(key);
+    HipLtDescriptors desc;
+    if (!desc.init_bf16_out((int) t, (int) n, (int) k, (int) n, (int) k)) return false;
+    if (it == state->bf16_out_cache.end()) {
+        HipLtCachedAlgo res{};
+        hipblasLtMatmulPreference_t pref = nullptr;
+        if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+            size_t ws = state->workspace_bytes;
+            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+            constexpr int kMaxCand = 16;
+            hipblasLtMatmulHeuristicResult_t heur[kMaxCand]{};
+            int returned = 0;
+            if (hipblasLtMatmulAlgoGetHeuristic(state->handle, desc.op, desc.a, desc.b, desc.c, desc.c,
+                                                pref, kMaxCand, heur, &returned) == HIPBLAS_STATUS_SUCCESS && returned > 0) {
+                const float alpha_t = 1.0f, beta_t = 0.0f;
+                hipStream_t hst = (hipStream_t) stream;
+                hipEvent_t ev0 = nullptr, ev1 = nullptr;
+                const bool can_time = (t >= 1024) &&
+                                      (hipEventCreate(&ev0) == hipSuccess) &&
+                                      (hipEventCreate(&ev1) == hipSuccess);
+                float best_ms = 1e30f;
+                int best_idx = -1;
+                if (can_time) (void) hipStreamSynchronize(hst);
+                for (int i = 0; i < returned; ++i) {
+                    if (heur[i].state != HIPBLAS_STATUS_SUCCESS || heur[i].workspaceSize > state->workspace_bytes) continue;
+                    if (!can_time) {
+                        res.supported = true;
+                        res.algo = heur[i].algo;
+                        res.workspace_bytes = heur[i].workspaceSize;
+                        best_idx = i;
+                        break;
+                    }
+                    // Safe to time into y_bf16 because beta=0.0f overwrites y_bf16 and w,x are immutable.
+                    if (hipblasLtMatmul(state->handle, desc.op, &alpha_t, w, desc.a, x, desc.b, &beta_t,
+                                        y_bf16, desc.c, y_bf16, desc.c, &heur[i].algo,
+                                        state->workspace, state->workspace_bytes, hst) != HIPBLAS_STATUS_SUCCESS)
+                        continue;
+                    (void) hipEventRecord(ev0, hst);
+                    bool ok_run = true;
+                    for (int rep = 0; rep < 2; ++rep) {
+                        if (hipblasLtMatmul(state->handle, desc.op, &alpha_t, w, desc.a, x, desc.b, &beta_t,
+                                            y_bf16, desc.c, y_bf16, desc.c, &heur[i].algo,
+                                            state->workspace, state->workspace_bytes, hst) != HIPBLAS_STATUS_SUCCESS) {
+                            ok_run = false;
+                            break;
+                        }
+                    }
+                    if (!ok_run) continue;
+                    (void) hipEventRecord(ev1, hst);
+                    (void) hipEventSynchronize(ev1);
+                    float ms = 1e30f;
+                    if (hipEventElapsedTime(&ms, ev0, ev1) == hipSuccess && ms < best_ms) {
+                        best_ms = ms;
+                        best_idx = i;
+                        res.supported = true;
+                        res.algo = heur[i].algo;
+                        res.workspace_bytes = heur[i].workspaceSize;
+                    }
+                }
+                if (ev0) (void) hipEventDestroy(ev0);
+                if (ev1) (void) hipEventDestroy(ev1);
+                if (res.supported && std::getenv("STRATA_HIPBLASLT_VERBOSE")) {
+                    std::fprintf(stderr, "prefill gemm: bf16_out auto-pick T=%lld N=%lld K=%lld -> cand=%d/%d (%.3f ms/call)\n",
+                                 (long long) t, (long long) n, (long long) k, best_idx, returned, best_ms * 0.5f);
+                }
+            }
+            hipblasLtMatmulPreferenceDestroy(pref);
+        }
+        it = state->bf16_out_cache.emplace(key, res).first;
+    }
+    if (!it->second.supported) return false;
+    const float alpha = 1.0f, beta = 0.0f;
+    const hipblasStatus_t st = hipblasLtMatmul(state->handle, desc.op, &alpha, w, desc.a, x, desc.b, &beta,
+                                               y_bf16, desc.c, y_bf16, desc.c, &it->second.algo,
+                                               state->workspace, state->workspace_bytes, (hipStream_t) stream);
+    if (st == HIPBLAS_STATUS_SUCCESS) {
+        ++state->lt_launches;
+        return true;
+    }
+    it->second.supported = false;
     return false;
 }
 #endif
@@ -1309,6 +1414,28 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
+void* Gemm::make_f16_handle(void* stream) {
+    cublasHandle_t h = nullptr;
+    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (cublasSetStream(h, (cudaStream_t) stream) != CUBLAS_STATUS_SUCCESS) {
+        cublasDestroy(h);
+        return nullptr;
+    }
+    return (void*) h;
+}
+void Gemm::destroy_f16_handle(void* h) {
+    if (h) cublasDestroy((cublasHandle_t) h);
+}
+void Gemm::f16_with_handle(void* h, const uint16_t* X, const uint16_t* W, float* Y,
+                           int64_t T, int64_t N, int64_t K) {
+    if (T <= 0 || N <= 0 || !h) return;
+    const float alpha = 1.0f, beta = 0.0f;
+    ck(cublasGemmEx((cublasHandle_t) h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W, CUDA_R_16F,
+                    (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) N, CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT),
+       "cublasGemmEx(f16_with_handle)");
+    STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx(f16_with_handle)");
+}
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;
@@ -1847,6 +1974,77 @@ bool Gemm::native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, 
 #else
     (void) X_bf16; (void) W_route; (void) t_g; (void) W_gate; (void) t_u; (void) W_up; (void) W_sg;
     (void) Y; (void) T; (void) N_route; (void) N_ff; (void) N_sg_pad; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K) {
+#if defined(__HIPCC__)
+    if (T <= 0 || N <= 0 || K <= 0 || !X || !W || !Y_bf16 || f16_io_ || !strata::core::r9700_pf_fast()) return false;
+    if (try_hipblaslt_bf16_out(hipblaslt_state_, X, W, Y_bf16, T, N, K, stream_)) return true;
+    const float alpha = 1.0f, beta = 0.0f;
+    if (cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) K, &beta, Y_bf16, CUDA_R_16BF, (int) N,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
+        return true;
+    }
+    STRATA_ABSORB_HIPBLAS_STICKY("bf16_out");
+    return false;
+#else
+    (void) X; (void) W; (void) Y_bf16; (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_blocks, uint16_t* Y_bf16,
+                           int64_t T, int64_t N, int64_t K) {
+#if defined(__HIPCC__)
+    static const bool wbf = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", true);
+    if (!wbf || f16_io_ || !X_bf16 || !W_blocks || !Y_bf16 || !strata::core::r9700_pf_fast()) return false;
+    uint16_t* cw = nullptr;
+    for (const auto& e : w16_) {
+        if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.is_bf16) { cw = e.d; break; }
+    }
+    if (cw == nullptr && w16_budget_ != 0) {
+        const int64_t bytes = N * K * 2;
+        if (w16_budget_ < 0 || w16_used_ + bytes <= w16_budget_) {
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
+                cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
+                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
+                const int64_t ne = N * K;
+                f16_to_bf16_inplace_r9700_kernel<<<(unsigned) (((ne + 3) / 4 + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(cw, ne);
+                w16_.push_back({W_blocks, ggml_type, N, K, cw, true});
+                w16_used_ += bytes;
+            } else {
+                (void) cudaGetLastError();
+                cw = nullptr;
+            }
+        }
+    }
+    if (cw == nullptr) return false;
+    return bf16_out(X_bf16, cw, Y_bf16, T, N, K);
+#else
+    (void) X_bf16; (void) ggml_type; (void) W_blocks; (void) Y_bf16; (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
+bool Gemm::w16_bf16_cached(const void* p1, const void* p2, const void* p3) const {
+#if defined(__HIPCC__)
+    static const bool wbf = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", true);
+    if (!wbf || f16_io_ || !strata::core::r9700_pf_fast()) return false;
+    auto has_one = [&](const void* ptr) -> bool {
+        if (ptr == nullptr) return true;
+        for (const W16Entry& e : w16_)
+            if (e.p == ptr && e.is_bf16) return true;
+        for (const WCatEntry& e : wcat_)
+            if (e.p1 == ptr || e.p2 == ptr || e.p3 == ptr) return true;
+        return false;
+    };
+    return has_one(p1) && has_one(p2) && has_one(p3);
+#else
+    (void) p1; (void) p2; (void) p3;
     return false;
 #endif
 }

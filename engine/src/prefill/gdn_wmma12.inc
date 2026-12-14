@@ -46,12 +46,12 @@ __device__ __forceinline__ gw_h8 gw_ld8(const _Float16* p) { return *reinterpret
 // the FP32 h in the conv and in both chunked kernels.  One block per (head of 128 channels, tile of 64 tokens).
 __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, _Float16* __restrict__ h, int64_t T,
-                                                              float eps) {
+                                                              float eps, int64_t qkv_ld = C) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
     if (t0 >= T) return;
     const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
-    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
+    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * qkv_ld + c] : hist[c * 3 + (int) (t + 3)]; };
     float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     const bool norm = blockIdx.x < 2 * HK;   // q and k heads; v channels are not normalised
@@ -63,7 +63,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
         for (int j = 0; j < 16; ++j) {
             val[j] = 0.0f;
             if (j < n) {
-                const float x = qkv[(tb + j) * C + c];
+                const float x = qkv[(tb + j) * qkv_ld + c];
                 const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
                 val[j] = s / (1.0f + __expf(-s));
                 v0 = v1; v1 = v2; v2 = x;
@@ -91,9 +91,10 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_kernel(const float* __res
 
 // R9700 Phase 15: 1-wave-per-head (32 lanes x 4 ch = 128 ch) vectorized conv1d + SiLU + L2 norm -> FP16.
 // 4 heads per 128-thread CTA, float4 global load, uint2 (4x FP16) global store, ZERO barriers, ZERO LDS!
+template <bool IN_BF16 = false>
 __global__ void __launch_bounds__(128) gdn_conv_l2_h16_r9700_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                                     const float* __restrict__ w, _Float16* __restrict__ h,
-                                                                    int64_t T, float eps) {
+                                                                    int64_t T, float eps, int64_t qkv_ld = C) {
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = (int) blockIdx.x * 4 + wave;
     if (head >= C / 128) return;
@@ -107,7 +108,14 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_r9700_kernel(const float*
     const float4 ww2 = reinterpret_cast<const float4*>(w)[c0 + 2];
     const float4 ww3 = reinterpret_cast<const float4*>(w)[c0 + 3];
     auto load_q4 = [&](int64_t t) -> float4 {
-        if (t >= 0) return reinterpret_cast<const float4*>(qkv + t * C)[c4];
+        if (t >= 0) {
+            if constexpr (IN_BF16) {
+                const uint2 u = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(qkv) + t * qkv_ld)[c4];
+                return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                                   __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+            }
+            return reinterpret_cast<const float4*>(qkv + t * qkv_ld)[c4];
+        }
         const int hi = (int) (t + 3);
         return make_float4(hist[(c0 + 0) * 3 + hi], hist[(c0 + 1) * 3 + hi],
                            hist[(c0 + 2) * 3 + hi], hist[(c0 + 3) * 3 + hi]);
@@ -117,7 +125,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_h16_r9700_kernel(const float*
     float4 v2 = load_q4(t0 - 1);
     const bool norm = head < 2 * HK;
     for (int64_t t = t0; t < t1; ++t) {
-        const float4 x = reinterpret_cast<const float4*>(qkv + t * C)[c4];
+        const float4 x = load_q4(t);
         const float s0 = fmaf(x.x, ww0.w, fmaf(v2.x, ww0.z, fmaf(v1.x, ww0.y, v0.x * ww0.x)));
         const float s1 = fmaf(x.y, ww1.w, fmaf(v2.y, ww1.z, fmaf(v1.y, ww1.y, v0.y * ww1.x)));
         const float s2 = fmaf(x.z, ww2.w, fmaf(v2.z, ww2.z, fmaf(v1.z, ww2.y, v0.z * ww2.x)));
@@ -624,21 +632,39 @@ gdn_w12_scan_split_r9700_kernel(float* __restrict__ state, const _Float16* __res
 #endif
 }
 
-template <bool OUT_BF16 = false>
+__global__ void gdn_conv_hist_bf16_kernel(float* __restrict__ hist, const uint16_t* __restrict__ qkv, int64_t T, int64_t qkv_ld = C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float v[3];
+    for (int k = 0; k < 3; ++k) {
+        const int64_t t = T - 3 + k;
+        v[k] = t >= 0 ? __uint_as_float((uint32_t) qkv[t * qkv_ld + c] << 16) : hist[c * 3 + (int) (t + 3)];
+    }
+    hist[c * 3] = v[0]; hist[c * 3 + 1] = v[1]; hist[c * 3 + 2] = v[2];
+}
+
+template <bool OUT_BF16 = false, bool Z_BF16 = false>
 __global__ void __launch_bounds__(256, 4)
 gdn_out_norm_warp4_h16_inplace_r9700_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
-                                            float eps, uint16_t* __restrict__ y16, int64_t ld16) {
+                                            float eps, uint16_t* __restrict__ y16, int64_t ld16, int64_t z_ld = HV * S) {
     const int head = (int) blockIdx.x * 8 + (threadIdx.x >> 5);
     const int64_t t = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const int c0 = lane * 4;
     const size_t o16 = (size_t) t * ld16 + (size_t) head * S + c0;
-    const size_t oz = (size_t) t * HV * S + (size_t) head * S + c0;
+    const size_t oz = (size_t) t * z_ld + (size_t) head * S + c0;
     const uint2 h4 = *reinterpret_cast<const uint2*>(y16 + o16);
     _Float16 hs[4];
     __builtin_memcpy(hs, &h4, 8);
     const float o0 = (float) hs[0], o1 = (float) hs[1], o2 = (float) hs[2], o3 = (float) hs[3];
-    const float4 zv = *reinterpret_cast<const float4*>(z + oz);
+    float4 zv;
+    if constexpr (Z_BF16) {
+        const uint2 zu = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(z) + oz);
+        zv = make_float4(__uint_as_float(zu.x << 16), __uint_as_float(zu.x & 0xffff0000u),
+                         __uint_as_float(zu.y << 16), __uint_as_float(zu.y & 0xffff0000u));
+    } else {
+        zv = *reinterpret_cast<const float4*>(z + oz);
+    }
     const float4 gv = *reinterpret_cast<const float4*>(gamma + c0);
     float sq = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
 #pragma unroll
