@@ -7932,7 +7932,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1314"
+   ],
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "opt-in CUDA sm_80+ DFlash2 all-layer 2-launch fused INT8 TC record_kv (0-ULP bitwise identical to per-layer TC record_kv) and L-1 selector quant reuse (default 0)",
@@ -13728,7 +13730,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1557"
+    "docs/DETAILS.md:1314",
+    "docs/DETAILS.md:1575"
    ],
    "first_commit": "788911681c",
    "first_date": "2026-12-07",
@@ -18130,7 +18133,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1315"
+   ],
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in 0-ULP decoupled Q8_0 HC up path on q4_lite CUDA (0=off default, 1=fast with 4-CTA DSM cluster, 2=fast without cluster). Pairs exact-FP32 launch_down_fast_pfs with gr_up_q8_tc_q4_fast_kernel (FROM_MID=false at T=1, gr_mid + FROM_MID=true at T>=2).",
@@ -36479,7 +36484,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1315"
+   ],
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in 0-ULP 9th-route Q8_0 shared-expert fusion and NT=512 GU + 8-lane sub-warp Down for IQ3_S(21), IQ3_XXS(18), IQ2_S(22), and IQ4_XS(23) on q4_lite CUDA sm_75+ (0=off default, 1=on). Also accelerates routed-only IQ layers when enabled.",
@@ -52329,6 +52336,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PERF_DEFAULTS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 38,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1314",
+    "docs/DETAILS.md:1323"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "CUDA q4_lite on sm_86, sm_89 and sm_120. Set to 1 for the optional kernel preset. Set to 0 to block both presets. Individual settings win.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_ALLOC_TRACE",
    "backends": [
     "cuda-hip"
@@ -52526,7 +52564,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1317"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -55322,7 +55362,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1317"
+   ],
    "status": "opt-in",
    "owner": "prefill",
    "note": "Zero-VRAM scaled FP16 hyper-connection residual (R16 = fp16(R * 0.25)) during CUDA prefill, halving residual DRAM traffic.",
@@ -61618,7 +61660,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1321"
+   ],
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "CUDA sm_80+ G<=8 QSA prompt attention fast paths (0=default 0-ULP Free-Half i8v3, 1=2-pass Q.K + Free-Half s16 P.V, 2=2-pass Q.K + Free-Half u16 P.V, 3=3-pass split3 Q.K + Free-Half u16 P.V transposed fused-gate p2t)",
@@ -68561,8 +68605,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1321",
-    "docs/DETAILS.md:1759"
+    "docs/DETAILS.md:1322",
+    "docs/DETAILS.md:1339",
+    "docs/DETAILS.md:1777"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -71138,7 +71183,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1315"
+   ],
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in 0-ULP single-launch 65-CTA fused BF16 router GEMV (+ shared-expert gate aux CTA) + top-8 (+ optional all-resident deterministic plan) for q4_lite (N=2048, NE=256, K=8) at T=1 and T=5..8 on CUDA sm_70+ (0=off default, 1=on; skips T=2..4).",
@@ -80038,6 +80085,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TIER2_FAST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/nv_defaults.cpp",
+     "line": 41,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1316"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "CUDA q4_lite on sm_86, sm_89 and sm_120. Set to 1 for the performance preset plus FP16 prompt residual and eligible down rows. Can change answers. Blocked by STRATA_EXACT=1 or STRATA_Q4_ARCH_EXACT=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TINY_CACHE",
    "backends": [
     "cuda-hip"
@@ -84223,5 +84300,5 @@
    }
   }
  ],
- "count": 2108
+ "count": 2113
 }

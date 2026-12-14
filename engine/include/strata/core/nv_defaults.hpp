@@ -1,4 +1,6 @@
-// strata/core/nv_defaults.hpp - the per-architecture defaults of switches that are exact (bitwise) on NVIDIA sm_86 and sm_60.
+// strata/core/nv_defaults.hpp - per-architecture NVIDIA defaults and optional CUDA presets.
+// The historical measurements below cover the original defaults. The q4_lite presets
+// require explicit opt-in. STRATA_TIER2_FAST=1 can change answers during prefill.
 //
 // 148-nv measured every switch of the 0.1.45 bit-exact ON set, one at a time and in the stacked set, on an RTX 3060, an RTX A4000
 // (sm_86) and a Tesla P100 (sm_60): a switch is in a table only when its token ids equal the default's and it was faster on that
@@ -36,7 +38,7 @@ constexpr uint64_t kAdaptFetchLowVramBytes = 13ull << 30;
 /// (cudaDeviceProp::totalGlobalMem; 0 = unknown, which is no).  Not about the environment: the off switches are in nv_default_env.
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes);
 
-/// The environment settings that are the defaults of a card with compute capability major.minor (raw, as the driver reports it);
+/// Card defaults plus any requested preset for compute capability major.minor (as the driver reports it);
 /// empty for every other card and when its off switch is 0.
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor);
 /// The same with the answer of STRATA_DEFAULTS=026 given (the sm_121 table is empty then), so a test can check both without the environment.

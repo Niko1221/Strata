@@ -26,6 +26,37 @@ constexpr bool is_hip_build() {
     return false;
 #endif
 }
+
+enum class Preset { none, performance, reduced_prefill };
+
+Preset cuda_preset(int cc, bool defaults026) {
+    if (defaults026 || (cc != 86 && cc != 89 && cc != 120)) return Preset::none;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__)
+    // Only CUDA and HIP q4_lite builds define STRATA_Q4_OPT. The architecture tables
+    // handle the per-card off switches before this preset can add any entries.
+    if (!q4_opt_enabled()) return Preset::none;
+    const char* perf = std::getenv("STRATA_PERF_DEFAULTS");
+    const bool want_perf = perf && perf[0] == '1' && perf[1] == '\0';
+    if (perf && !want_perf) return Preset::none;
+    const char* fast = std::getenv("STRATA_TIER2_FAST");
+    if (fast && fast[0] == '1' && fast[1] == '\0' && !q4_arch_exact()) return Preset::reduced_prefill;
+    if (want_perf) return Preset::performance;
+#endif
+    return Preset::none;
+}
+
+void append_preset(std::vector<std::pair<std::string, std::string>>& t, int cc, Preset preset) {
+    if (preset == Preset::none) return;
+    t.emplace_back("STRATA_GDN_W64_PIPE", "12");
+    t.emplace_back("STRATA_DF2_KV_FUSE", "1");
+    t.emplace_back("STRATA_IQ3_SH9", "1");
+    t.emplace_back("STRATA_ROUTER_FUSED", "1");
+    if (cc == 120) t.emplace_back("STRATA_HC_Q8_UP_FAST", "1");
+    if (preset == Preset::reduced_prefill) {
+        t.emplace_back("STRATA_PF_R16", "1");
+        t.emplace_back("STRATA_PF_DM16", "1");
+    }
+}
 }  // namespace
 
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
@@ -349,6 +380,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     }
+    // Keep user-requested presets separate from the automatic card defaults above.
+    append_preset(t, cc, cuda_preset(cc, defaults026));
     return t;
 }
 
@@ -356,7 +389,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
     std::vector<std::string> set;
-    bool fetch_set = false, split_set = false;
+    bool fetch_set = false, split_set = false, reduced_prefill_set = false;
     for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
@@ -367,6 +400,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
         if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
+        if (kv.first == "STRATA_PF_R16" || kv.first == "STRATA_PF_DM16") reduced_prefill_set = true;
     }
     adapt_fetch_default_flag() = fetch_set;
     gdn_split_default_flag() = split_set;
@@ -387,8 +421,10 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
                                : sm100 ? "STRATA_SM100_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF";
         const bool has_026     = sm80 || sm89 || sm90 || sm100 || sm121 || sm120 || sm70;
         // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
-        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
-                     arch_label, set.size(), sm100 || sm121 || fetch_set ? "" : "exact ",
+        const bool preset = cuda_preset(cc, strata::qwen_defaults_026()) != Preset::none;
+        std::fprintf(stderr, "strata: %s: %zu %sspeed switches %s (%s=0 turns them off%s; a switch you set is kept%s): ",
+                     arch_label, set.size(), sm100 || sm121 || fetch_set || preset ? "" : "exact ",
+                     reduced_prefill_set ? "enabled with reduced prefill precision" : preset ? "enabled with preset" : "on by default",
                      perf_env, has_026 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
