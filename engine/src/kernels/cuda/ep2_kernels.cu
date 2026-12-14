@@ -113,6 +113,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
             if (spin_ns != nullptr) *spin_ns += w_ns;
             if constexpr (Stamped) stamp_out[1] = w_ns;
         }
+        __threadfence_system();
     }
     __syncthreads();
     if (s_err != 0) return;
@@ -315,6 +316,7 @@ ep2_head_wait_merge_done_kernel(const float* __restrict__ v0, const int32_t* __r
             if (spin_ns != nullptr) *spin_ns += w_ns;
             if constexpr (Stamped) stamp_out[1] = w_ns;
         }
+        __threadfence_system();
     }
     __syncthreads();
     if (s_err == 0 && tid < n_tok) {
@@ -719,15 +721,16 @@ ep2_stage_wait_f32_kernel(float* __restrict__ dst, int n_floats,
                 }
             }
         }
+        __threadfence_system();
     }
     __syncthreads();
     if (s_err != 0) return;
     const int n4 = n_floats >> 2;
     const float4* s4 = reinterpret_cast<const float4*>(m_src);
     float4* d4 = reinterpret_cast<float4*>(dst);
-    for (int i = (int) threadIdx.x; i < n4; i += 256) d4[i] = s4[i];
+    for (int i = (int) threadIdx.x; i < n4; i += 256) d4[i] = __ldcv(s4 + i);
     const int tail_base = n4 << 2;
-    for (int i = tail_base + (int) threadIdx.x; i < n_floats; i += 256) dst[i] = m_src[i];
+    for (int i = tail_base + (int) threadIdx.x; i < n_floats; i += 256) dst[i] = __ldcv(m_src + i);
 }
 
 void ep2_stage_push_f32(const float* src, int n_floats, float* m_dst, uint32_t* m_flag,
@@ -1008,6 +1011,7 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
                 *(volatile int32_t*) m_miss_layer = layer;
                 __threadfence_system();
                 *(volatile uint32_t*) m_miss_seq = seq;
+                __threadfence_system();
             }
         }
     }
@@ -1266,6 +1270,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
             if (spin_ar_ns != nullptr) *spin_ar_ns += w_ns;
             if constexpr (Stamped) stamp_out[2] = w_ns;
         }
+        __threadfence_system();
     }
     __syncthreads();
     if (s_err != 0) return;

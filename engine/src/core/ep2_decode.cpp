@@ -2549,7 +2549,9 @@ bool Ep2Decode::verify_split_prefill_parity(const WeightTable& wt0, std::string&
         const Ep2WeightSplit& sp = *w->ep2_split;
         const int64_t N = w->ne1;
         const int64_t K = w->ne0;
-        const int64_t need = ep2_split_scratch_elems_needed(sp.split_axis, N, K, sp.rank_cols, sp.rank_bytes[1]);
+        const int rc0 = sp.rank_cols;
+        const int rc1 = sp.rank_cols1 >= 0 ? sp.rank_cols1 : sp.rank_cols;
+        const int64_t need = ep2_split_scratch_elems_needed(sp.split_axis, N, K, rc0, sp.rank_bytes[1], rc1);
         if (need > kScratchElems) {
             cudaFree(d_ref);
             cudaFree(d_rec);
@@ -2564,11 +2566,11 @@ bool Ep2Decode::verify_split_prefill_parity(const WeightTable& wt0, std::string&
         int64_t off = align128(N * K);
         uint16_t* tmp0 = nullptr;
         uint16_t* tmp1 = nullptr;
-        if (sp.split_axis == 1) {
+        if (sp.split_axis == 1 && rc0 > 0 && rc1 > 0) {
             tmp0 = d_rec + off;
-            off += align128(N * sp.rank_cols);
+            off += align128(N * rc0);
             tmp1 = d_rec + off;
-            off += align128(N * sp.rank_cols);
+            off += align128(N * rc1);
         }
         uint8_t* stage1 = reinterpret_cast<uint8_t*>(d_rec + off);
         const cudaError_t cp_err = sp.p2p
@@ -2586,13 +2588,16 @@ bool Ep2Decode::verify_split_prefill_parity(const WeightTable& wt0, std::string&
                 strata::kernels::dequant_f16(sp.type, qsrc, pc.src_off, pc.count, K,
                                              d_rec + (int64_t) pc.dst_off * K, r_[0].cs);
             }
+        } else if (rc0 == 0) {
+            strata::kernels::dequant_f16(sp.type, stage1, 0, N, rc1, d_rec, r_[0].cs);
         } else {
-            strata::kernels::dequant_f16(sp.type, sp.rank_data[0], 0, N, sp.rank_cols, tmp0, r_[0].cs);
-            strata::kernels::dequant_f16(sp.type, stage1, 0, N, sp.rank_cols, tmp1, r_[0].cs);
+            strata::kernels::dequant_f16(sp.type, sp.rank_data[0], 0, N, rc0, tmp0, r_[0].cs);
+            strata::kernels::dequant_f16(sp.type, stage1, 0, N, rc1, tmp1, r_[0].cs);
             for (int i = 0; i < sp.n_pieces; ++i) {
                 const auto& pc = sp.pieces[i];
                 const uint16_t* fsrc = (pc.rank == 0) ? tmp0 : tmp1;
-                strata::kernels::ep2_scatter_cols_f16(fsrc, d_rec, (int) N, sp.rank_cols, (int) K,
+                const int src_cols = (pc.rank == 0) ? rc0 : rc1;
+                strata::kernels::ep2_scatter_cols_f16(fsrc, d_rec, (int) N, src_cols, (int) K,
                                                       pc.src_off, pc.dst_off, pc.count, r_[0].cs);
             }
         }
@@ -4816,14 +4821,12 @@ void Ep2Decode::report_check_window_forward(const int32_t* out) {
 void Ep2Decode::report_check_window_commit(int n_keep) {
     if (!multi_chk_.pending) return;
     const int k = std::max(0, std::min(n_keep - 1, multi_chk_.T - 1));
-    const int64_t S = g_.ssm_state_size, HV = g_.ssm_v_heads, HVH = g_half_.ssm_v_heads;
-    const int64_t C = g_.ssm_conv_channels, CH = g_half_.ssm_conv_channels;
+    const int64_t S = g_.ssm_state_size, HV = g_.ssm_v_heads;
+    const int64_t C = g_.ssm_conv_channels;
     const int64_t DC = g_.ssm_d_conv - 1;
     const int64_t nG = g_.n_gdn_layers();
     const uint64_t gdn_full_floats = (uint64_t) S * HV * S + (uint64_t) C * DC;
-    const uint64_t gdn_half_floats = (uint64_t) S * HVH * S + (uint64_t) CH * DC;
     const uint64_t full_conv_off = (uint64_t) S * HV * S;
-    const uint64_t half_conv_off = (uint64_t) S * HVH * S;
     const strata::kernels::QsaShapes sh = qsa_shapes(g_half_);
     const int64_t TS = (sh.idx_block - 1) * sh.idx_dim;
     const int64_t HS = (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
@@ -4839,13 +4842,17 @@ void Ep2Decode::report_check_window_commit(int n_keep) {
     };
 
     auto check_gdn_layer = [&](int64_t gi, const std::vector<float>& ref_full) -> float {
-        std::vector<float> h0((size_t) gdn_half_floats), h1((size_t) gdn_half_floats);
-        { OnDevice on0(r_[0].dev); cudaMemcpy(h0.data(), r_[0].gdn_state + (size_t) gi * gdn_half_floats, h0.size() * 4, cudaMemcpyDeviceToHost); }
-        { OnDevice on1(r_[1].dev); cudaMemcpy(h1.data(), r_[1].gdn_state + (size_t) gi * gdn_half_floats, h1.size() * 4, cudaMemcpyDeviceToHost); }
+        const uint64_t gf0 = (uint64_t) S * g_rank_[0].ssm_v_heads * S + (uint64_t) g_rank_[0].ssm_conv_channels * DC;
+        const uint64_t gf1 = (uint64_t) S * g_rank_[1].ssm_v_heads * S + (uint64_t) g_rank_[1].ssm_conv_channels * DC;
+        std::vector<float> h0((size_t) gf0), h1((size_t) gf1);
+        { OnDevice on0(r_[0].dev); cudaMemcpy(h0.data(), r_[0].gdn_state + (size_t) gi * gf0, h0.size() * 4, cudaMemcpyDeviceToHost); }
+        { OnDevice on1(r_[1].dev); cudaMemcpy(h1.data(), r_[1].gdn_state + (size_t) gi * gf1, h1.size() * 4, cudaMemcpyDeviceToHost); }
         std::vector<float> merged((size_t) gdn_full_floats, 0.0f);
         const std::vector<float>* hr[2] = {&h0, &h1};
         for (int rk = 0; rk < 2; ++rk) {
-            const Ep2GdnSlices sl = ep2_gdn_slices(rk, gdn_grouped_);
+            const int64_t HVH = g_rank_[rk].ssm_v_heads;
+            const uint64_t half_conv_off = (uint64_t) S * HVH * S;
+            const Ep2GdnSlices sl = ep2_gdn_slices(rk, gdn_grouped_, gdn_k0_);
             int64_t sv = 0;
             for (int vi = 0; vi < sl.n_v_ranges; ++vi) {
                 const size_t wf = (size_t) sl.v[vi].count * (size_t) S;
