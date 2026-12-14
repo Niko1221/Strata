@@ -33,15 +33,26 @@ int main() {
         close(fd);
         return 1;
     }
-    void* mapping = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    std::vector<uint8_t> expected(bytes);
+    for (size_t i = 0; i < bytes; ++i) expected[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+    size_t written = 0;
+    while (written < bytes) {
+        const ssize_t n = pwrite(fd, expected.data() + written, bytes - written, (off_t) written);
+        if (n <= 0) {
+            std::perror("pwrite");
+            close(fd);
+            return 1;
+        }
+        written += (size_t) n;
+    }
+    void* mapping = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
     if (mapping == MAP_FAILED) {
         std::perror("mmap");
         close(fd);
         return 1;
     }
 
-    auto* host = static_cast<uint8_t*>(mapping);
-    for (size_t i = 0; i < bytes; ++i) host[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+    auto* host = static_cast<const uint8_t*>(mapping);
 
     uint8_t* device = nullptr;
     cudaStream_t stream = nullptr;
@@ -72,7 +83,7 @@ int main() {
             std::fprintf(stderr, "D2H verification copy failed: %s\n", cudaGetErrorString(e));
             break;
         }
-        if (std::memcmp(copied.data(), host, bytes) != 0) {
+        if (std::memcmp(copied.data(), expected.data(), bytes) != 0) {
             std::fprintf(stderr, "file-backed mmap H2D payload mismatch\n");
             break;
         }
