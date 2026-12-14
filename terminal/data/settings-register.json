@@ -51620,6 +51620,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PCIE_FAST_LINK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 3211,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "df7911ef7e",
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": "df7911ef7e",
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "[#8859] Opt-in: on a discrete GPU with a fast PCIe link (>= 20 GB/s measured, link >= 0.75 x the resident rate) the spill share rule goes to 1.0; slow links, APUs, the 026 defaults and unset keep the old rule. --pcie-frac overrides it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PCIE_FRAC_DEFAULT",
    "backends": [
     "cuda-hip",
