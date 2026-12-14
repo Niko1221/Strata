@@ -42012,6 +42012,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MASK_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 23950,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "53f58154dc32",
+   "first_date": "2026-10-11",
+   "since": null,
+   "last_commit": "53f58154dc32",
+   "last_date": "2026-10-11",
+   "status": "research",
+   "owner": "program",
+   "note": "Mask window statistics for one request: MQ exchanges, rows asked/answered/adopted, MQ round-trip ms, one stderr line when set (engine/src/program/generate.cpp:23950)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MEGAKERNEL",
    "backends": [
     "cuda-hip"
