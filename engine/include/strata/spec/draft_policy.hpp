@@ -228,6 +228,15 @@ public:
     /// After a chained round: the MTP window's size, the chained tokens, the window's accepted drafts, its time.
     void observe_chain(int t_mtp, int k, int accepted, int match, double round_ms);
     double chain_rate(int match) const;
+    /// Two opt-in fixes of the lookup-window trap (see choose() and cost_ms() in draft_policy.cpp), read once per process in the constructor:
+    ///   STRATA_DRAFT_PROBE_FULL=1: a lookup window that beats the MTP window no longer skips the probe of the full-size window (a confident
+    ///   lookup measures the widest window kProbes times, so a guessed price cannot keep the policy on a narrower one for good);
+    ///   STRATA_DRAFT_GUESS_NO1=1: the guessed cost of a size never measured ignores size 1 when another size is measured (a one-time first
+    ///   launch cost of the 1-row window cannot tip the extrapolation).
+    /// Both change only which window is verified, never the verified output.  Unset: the policy is unchanged.  The setter is for tests and harnesses.
+    void set_probe_options(bool probe_full, bool guess_no1) { probe_full_ = probe_full; guess_no1_ = guess_no1; }
+    bool probe_full() const { return probe_full_; }
+    bool guess_no1() const { return guess_no1_; }
     double lookup_rate(int match) const;   // current q for a match length
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
     /// A per-card row-cost table (round ms of the windows of 1..n rows, the draft included) counted as `weight` earlier rounds each:
@@ -361,6 +370,7 @@ private:
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
     bool fixed_ = false;                                   // set_fixed_costs: no round time changes a cost
+    bool probe_full_ = false, guess_no1_ = false;          // STRATA_DRAFT_PROBE_FULL / STRATA_DRAFT_GUESS_NO1 (set_probe_options)
     bool learning_ = false;                                // set_learning: round times also go to learner_
     double busy_age_ = -1.0;                               // set_busy_age
     bool calib_on_ = false, calib_dirty_ = false, calib_fresh_only_ = false;

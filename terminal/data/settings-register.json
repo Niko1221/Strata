@@ -9053,6 +9053,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DRAFT_GUESS_NO1",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/draft_policy.cpp",
+     "line": 73,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Off by default (same math, a different draft length). =1: the guessed cost of a window size that was never measured ignores size 1 when another size is measured, so the one-time first-launch cost of the 1-row window (13.3 or 17.7 ms per start) cannot tip the extrapolation to the 5-row lookup window. Independent of STRATA_DRAFT_PROBE_FULL. Not measured on a GPU (host unit test only).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DRAFT_KEEP",
    "backends": [
     "cuda-hip"
@@ -9121,6 +9154,39 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DRAFT_PROBE_FULL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/draft_policy.cpp",
+     "line": 71,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Off by default (same math, a different draft length; the verified output of a greedy run is the same, speed and acceptance statistics change). =1: a lookup window that beats the MTP window no longer skips the probe of the full-size lookup window: with a confident lookup (q >= 0.85) the widest window is run up to 3 times per context bucket, so a guessed price of it is corrected by measurement. Fixes the trap where a narrower lookup window (3 rows) won on a guessed cost of the 5-row window and the 5-row window was never measured.",
    "retire_after": "",
    "retired_in": ""
   },
