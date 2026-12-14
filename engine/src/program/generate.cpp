@@ -11229,6 +11229,18 @@ int main(int argc, char** argv) {
             const char* tv = std::getenv("STRATA_Q4S_PCIE_TIER");
             const bool tier_on = !(tv != nullptr && tv[0] == '0' && tv[1] == '\0');
             if (tier_on && ((size_t) want < profile.size() || !o.no_prefill_borrow)) {
+                // the experts the fill just put in VRAM are handed back first (the hand-back below would do it after the tier): left
+                // mapped and referenced they are not counted as reclaimable, and on a 16 GB PC the tier then saw 2.0 GiB instead of ~8
+                // (RTX 5090 with 12 GB left, 10 GiB of RAM available: 0.27 GiB pinned, v3 Compact decode 37 tok/s, q4-lite 102).
+                // STRATA_ARENA_RELEASE=0 keeps them, as for the hand-back.
+                if (!(std::getenv("STRATA_ARENA_RELEASE") && std::getenv("STRATA_ARENA_RELEASE")[0] == '0')) {
+                    uint64_t early = 0;
+                    for (int64_t i = 0; i < want && (size_t) i < profile.size(); ++i)
+                        early += q4s_src.release(profile[(size_t) i].first, profile[(size_t) i].second);
+                    if (early > 0)
+                        std::fprintf(stderr, "strata generate: Q4S page-locked tier: %.2f GiB of VRAM-held experts handed back before it is sized\n",
+                                     (double) early / 1073741824.0);
+                }
                 const auto mem = strata::core::sample_host_memory();
                 // what stays free: 3 GiB or a tenth of the RAM (the system, and what the engine allocates after this: ~1.5 GiB of
                 // buffers and thread arenas), as strata-q4-lite keeps 2 GiB beside its pinned experts (the owner's rule: RAM before
