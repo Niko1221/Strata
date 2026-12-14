@@ -654,7 +654,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // only part 4 (idx_pooled, or 0 for the draft layer) is device-resident, avoiding ~9x VRAM over-reservation.
     size_t kv_need = 0;
     auto stage_bytes = [&](const QsaState& q, bool idx) -> size_t {
-        if (q.kv_mode == 0) return conversation_kv_bytes(q, g, upto, idx);
+        // Split head planes move directly between rank storage and the host image.
+        if (!q.kv_external && q.kv_mode == 0) return conversation_kv_bytes(q, g, upto, idx);
         std::array<uint64_t, 5> parts{};
         std::string ignore;
         if (conversation_kv_part_sizes(q, g, upto, idx, parts, ignore)) return (size_t) parts[4];

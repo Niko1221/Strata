@@ -9576,6 +9576,540 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EP2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 21,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Set to 1 to split Qwen4-35B-A3B on two CUDA cards using the main GGUF engine. The default keeps layer splitting.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 248,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Adjust expert placement at run time. Disabled by default in deterministic and reference check modes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT_DECAY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 285,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Decay used for expert popularity. Default 0.80.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT_EVERY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 932,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 261,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Windows between expert placement updates.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT_MIN_GAIN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 934,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 297,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Minimum gain for an expert swap. Default 1.5.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_ADAPT_SWAPS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 933,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 273,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Maximum swaps per placement update, from 1 to 32. Default 5.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_CARD_COST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 912,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Override the speed probe with two positive card costs separated by a comma.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_CHECK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 61,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Check tensor decoding against the reference path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_HC_FAST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 217,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Try the fast hyper-connection kernels in two-card decoding.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_HC_SPLIT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 209,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Split hyper-connection work between cards.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_HOST_MBOX",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 1317,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 282,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Force the mapped host mailbox even on cards with peer access.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_KEEP_NATIVE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 33,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Keep native dense weights alongside their tensor shards.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_MTP_SPLIT_REDUCE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 225,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Use split reduction for the draft layer. Enabled by default in EP2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_PROBE_FAIL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 1493,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 283,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Simulate a failed peer reduction probe for fallback testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_PROFILE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 76,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Collect two-card decode timings.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_PROFILE_EVERY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 76,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Windows between timing samples when profiling.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_STAMPS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 97,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Record device timestamps during two-card decoding.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_STAMPS_EVERY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/ep2_policy.hpp",
+     "line": 97,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Windows between device timestamp samples.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EP_MIRROR",
    "backends": [
     "sycl"

@@ -27,6 +27,9 @@ public:
     /// Frees the uploaded matrices and the scratch, so `load` can run again.  The WeightRefs that pointed at them
     /// must not be used afterwards (the caller reloads their table too).
     void release();
+    /// Frees only the named native projection matrices (leaving hc_q8, g_hc_scratch, ple_key, and scratch_ intact)
+    /// and clears their WeightRef::native_data/native_bytes. Returns payload bytes freed (and granule-rounded bytes in alloc_freed).
+    uint64_t release_matrices(const std::set<std::string>& names, WeightTable& table, uint64_t* alloc_freed = nullptr);
     /// The uploaded bytes of layers [lo, hi).
     uint64_t bytes_in(int64_t lo, int64_t hi) const;
     /// Plan v0.3 P1: the canonical tensor names `load` would serve natively from these shards (eligible name,
@@ -70,8 +73,17 @@ public:
     size_t tensor_count() const { return weights_.size() - packed_keys_.size(); }
 
 private:
+    struct OwnedMatrix {
+        std::string name;
+        WeightRef* ref = nullptr;
+        void* data = nullptr;
+        void* packed = nullptr;
+        uint64_t bytes = 0;
+        uint64_t alloc_b = 0;
+    };
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
+    std::vector<OwnedMatrix> owned_matrices_;
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;

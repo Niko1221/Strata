@@ -3,6 +3,8 @@
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
+#include "strata/core/on_device.hpp"
+#include "split_plane.hpp"
 #include "conversation_trace.hpp"
 #include <cuda_runtime.h>
 
@@ -52,6 +54,10 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         return false;
     }
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
+    if (st.kv_external && g.n_head_kv != 2) {
+        error = "conversation snapshot: expected two split K/V heads";
+        return false;
+    }
     const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                               : (size_t) g.head_dim * (int8_keys ? 1 : 2);
     // Include the moving spare row, not only completed blocks. The checkpoint
@@ -104,6 +110,32 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+    if (st.kv_external) {
+        const auto* split = st.ep2_kv;
+        if (!split || split->dev[0] < 0 || split->dev[1] < 0 || split->dev[0] == split->dev[1] ||
+            l.pooled_rows > st.idx_pooled_rows || (l.pooled && !st.idx_pooled)) {
+            error = "conversation snapshot: missing split K/V owners or index";
+            return false;
+        }
+        // The placeholder session has zero local slots and always reports mode 0.
+        // Only the two owners know whether these planes are streamed.
+        for (const auto* rank : split->rank) {
+            if (!rank || rank->kv_external || rank->kv_mode == 2 || rank->kv_mode != split->rank[0]->kv_mode ||
+                rank->kv_int8 != st.kv_int8 || rank->kv_q4 != st.kv_q4 ||
+                rank->kv_hybrid != st.kv_hybrid || rank->kv_rot != st.kv_rot) {
+                error = "conversation snapshot: incompatible split K/V owner";
+                return false;
+            }
+            if (!valid(*rank, l, upto, error)) return false;
+            const auto parts = pools(*rank);
+            if ((l.data && !parts[0]) || (l.value_data && !parts[1]) ||
+                (l.scales && !parts[2]) || (l.value_scales && !parts[3])) {
+                error = "conversation snapshot: missing split K/V buffer";
+                return false;
+            }
+        }
+        return true;
+    }
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -276,6 +308,24 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
+}
+
+// Store a single canonical host image even when a session has no local K/V.
+template<class Byte>
+bool split_transfer(const Ep2KvSplit& split, size_t part, size_t bytes, size_t pages,
+                    Byte* image, size_t n, size_t at, std::string& error) {
+    if (!n) return true;
+    if (!pages || bytes % pages || at > bytes || n > bytes - at) {
+        error = "conversation snapshot: invalid split plane extent";
+        return false;
+    }
+    return conversation_detail::split_plane(image, at, n, bytes / pages, 2,
+        [&](size_t rank, size_t off, uint8_t* scratch, size_t len) {
+            OnDevice on(split.dev[rank]);
+            auto* ptr = static_cast<uint8_t*>(pools(*split.rank[rank])[part]) + off;
+            if constexpr (std::is_const_v<Byte>) return transfer(ptr, scratch, len, error);
+            else return transfer(scratch, ptr, len, error);
+        });
 }
 
 // STRATA_PARK_HOST_MEMCPY=1 (opt-in, default OFF): for kv_mode != 0 (streamed/draft-ring K/V whose parts 0..3 live
@@ -453,6 +503,14 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        if (st.kv_external && i < 4) {
+            dst[i]->resize_for_overwrite(sizes[i]);
+            if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                    return split_transfer(*st.ep2_kv, i, sizes[i], l.cells / l.page_size, p, n, at, error);
+                })) return false;
+            if (reused_bytes) *reused_bytes += keep;
+            continue;
+        }
         if (fast_host && i < 4) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
@@ -559,7 +617,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
         if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
-        if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+        if (sizes[i] && !dst[i] && !(st.kv_external && i < 4)) { error = "conversation snapshot: missing target state buffer"; return false; }
     return true;
 }
 
@@ -567,6 +625,18 @@ namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    if (st.kv_external) {
+        if (st.ep2_kv->rank[0]->kv_mode == 1) for (int r = 0; r < 2; ++r) {
+            OnDevice on(st.ep2_kv->dev[r]);
+            if (!refresh_residency(*st.ep2_kv->rank[r], g, upto, error)) return false;
+            const auto status = cudaStreamSynchronize(nullptr);
+            if (status != cudaSuccess) {
+                error = std::string("conversation snapshot rank reset: ") + cudaGetErrorString(status);
+                return false;
+            }
+        }
+        return true;
+    }
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
@@ -649,6 +719,22 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
+        if (i < 4 && (from.kv_external || to.kv_external)) {
+            const auto pages = lf.cells / lf.page_size;
+            std::vector<uint8_t> buf(std::min<size_t>(sizes[i], 1 << 20));
+            for (size_t at = 0; at < sizes[i];) {
+                const size_t n = std::min(buf.size(), sizes[i] - at);
+                const uint8_t* data = buf.data();
+                if (from.kv_external) {
+                    if (!split_transfer(*from.ep2_kv, i, sizes[i], pages, buf.data(), n, at, error)) return false;
+                } else if (!transfer(buf.data(), src[i] ? static_cast<uint8_t*>(src[i]) + at : nullptr, n, error)) return false;
+                if (to.kv_external) {
+                    if (!split_transfer(*to.ep2_kv, i, sizes[i], pages, data, n, at, error)) return false;
+                } else if (!transfer(dst[i] ? static_cast<uint8_t*>(dst[i]) + at : nullptr, data, n, error)) return false;
+                at += n;
+            }
+            continue;
+        }
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
         const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
@@ -658,7 +744,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
     bool resident = false;
-    if (!copy_residency(from, to, g, queued, resident, error)) return false;
+    if (!from.kv_external && !to.kv_external && !copy_residency(from, to, g, queued, resident, error)) return false;
     if (resident) {
         const auto status = cudaGetLastError();
         if (status == cudaSuccess) return true;
@@ -671,7 +757,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
+    const VramKvSlot* slot = st.kv_external ? nullptr : vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
@@ -684,7 +770,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    if (!st.kv_external && park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -701,6 +787,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (st.kv_external && i < 4)
+                    return split_transfer(*st.ep2_kv, i, src[i]->size(), image.cells / image.page_size, p, n, at, error);
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -708,7 +796,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
+    const VramKvSlot* slot = st.kv_external ? nullptr : vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
     if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
         error = "conversation snapshot: prefix beyond the captured K/V";
@@ -730,7 +818,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    if (!st.kv_external && park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
             if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -747,6 +835,8 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                if (st.kv_external && i < 4)
+                    return split_transfer(*st.ep2_kv, i, src[i]->size(), image.cells / image.page_size, p, n, at, error);
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -859,7 +949,7 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
         if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
-            image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
+            st.kv_external || image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
             !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||
             !conversation_kv_validate(image, st, g, incoming_tokens, index, error)) {
@@ -1012,8 +1102,10 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, sizes, why, split = st.kv_external ? st.ep2_kv : nullptr, pages = l.cells / l.page_size](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (split && part < 4)
+            return split_transfer(*split, part, sizes[part], pages, static_cast<uint8_t*>(dst), n, offset, *why);
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };
@@ -1027,10 +1119,12 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
-    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
+    auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash, size_t part = 4, size_t at = 0, size_t total = 0) {
         for (size_t offset = 0; offset < bytes;) {
             const size_t n = std::min(buffer.size(), bytes - offset);
-            if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error)) return false;
+            if (st.kv_external && part < 4) {
+                if (!split_transfer(*st.ep2_kv, part, total, image.cells / image.page_size, buffer.data(), n, at + offset, error)) return false;
+            } else if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + at + offset, n, error)) return false;
             if (std::memcmp(buffer.data(), expected + offset, n) != 0) {
                 error = "conversation snapshot: restored K/V bytes differ";
                 return false;
@@ -1044,7 +1138,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
+                return compare(authoritative[i], p, n, true, i, at, saved[i]->size());
             })) return false;
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);

@@ -432,12 +432,25 @@ def _flag(args: list, name: str) -> str | None:
     return str(args[args.index(name) + 1]) if name in args and args.index(name) + 1 < len(args) else None
 
 
+def tensor_parallel_requested(cfg: dict, environ: dict | None = None) -> bool:
+    """EP2 uses the main engine. Match child_env precedence (profile over inherited)."""
+    import os
+
+    env = os.environ if environ is None else environ
+    value = str((cfg.get("env") or {}).get("STRATA_EP2", env.get("STRATA_EP2", ""))).strip()
+    if value not in ("", "0", "1"):
+        raise ValueError("Set STRATA_EP2 to 1 for tensor parallelism or 0 to disable it.")
+    return value == "1"
+
+
 def mode(cfg: dict, environ: dict | None = None) -> str:
     """"auto" (the default), "on" or "off". The run config's "split_engine" (true/false or the word; `strata launch --split-engine X` writes it)
     and, over it, STRATA_SPLIT_ENGINE in the environment (testers). Anything it does not know is auto."""
     import os
 
     env = environ if environ is not None else os.environ
+    if tensor_parallel_requested(cfg, env):
+        return "off"
     raw = env.get("STRATA_SPLIT_ENGINE")
     if raw is None or not str(raw).strip():
         raw = cfg.get("split_engine")
@@ -520,7 +533,7 @@ def apply_to_config(cfg: dict, *, exe_for_cards, system: str | None = None, allo
     probe(indexes) -> [Card]; ram() -> (total, available) GiB; scan(first_shard) -> ModelFacts: the facts of this PC and model, replaceable
     for tests. Mode "off": nothing happens, silently. Mode "auto": a refusal is `quiet` (the normal layer split starts without a word)."""
     m = mode_ or mode(cfg)
-    if m == "off":
+    if m == "off" or tensor_parallel_requested(cfg):
         return Decision(False, ["the all-cards split engine is turned off"], quiet=True)
     d = _apply(cfg, exe_for_cards=exe_for_cards, system=system, allow_untested=allow_untested, probe=probe, ram=ram, scan=scan, data_dir=data_dir,
                mode_=m)

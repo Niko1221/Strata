@@ -18,6 +18,7 @@ from typing import Iterator, Protocol
 from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import gpu_roles
+from strata_control.split_engine import tensor_parallel_requested
 
 from serve.server_parts.base import ENGINE_SILENCE_S
 
@@ -791,7 +792,7 @@ def layer_split_value(cfg: dict) -> str:
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
     --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"] and not tensor_parallel_requested(cfg)
 
 
 def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:

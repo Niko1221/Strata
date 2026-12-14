@@ -229,6 +229,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     igpu_cards,
     layer_split_of,
     layer_split_value,
+    tensor_parallel_requested,
     learned_profile_args,
     monitored_gpu,
     network_path,
@@ -1068,6 +1069,11 @@ class StrataEngine:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+        if tensor_parallel_requested({}, env):
+            mismatch = tensor_start_mismatch(args, self.info, self.max_context)
+            if mismatch:
+                self.close()
+                raise EngineDied(f"STRATA_EP2=1: {mismatch}")
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -1399,6 +1405,8 @@ class StrataEngine:
                     self.__init__(*self.spawn)
                     break
                 except RuntimeError:
+                    if self.proc is None:              # a rejected READY was already closed, retrying cannot change the engine
+                        raise
                     try:
                         self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
@@ -4022,16 +4030,71 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     return alt if alt != first + list(extra or []) else None
 
 
+def tensor_start_mismatch(args: list[str], info: dict, context: int) -> str | None:
+    """A legacy binary can ignore STRATA_EP2. Require the live engine to confirm the requested layout."""
+    if info.get("tp_size") != 2 or info.get("tp_transport") not in ("mapped-host", "p2p"):
+        return "the engine did not confirm two active tensor ranks and their transport"
+    slots = info.get("batch_slots") or 1
+    for flag, actual in (("--max-context", context), ("--batch", slots), ("--slots", slots),
+                         ("--parallel", slots), ("--batch-groups", info.get("batch_groups") or 1)):
+        if flag in args:
+            requested = args[args.index(flag) + 1]
+            if requested.isdecimal() and int(requested) > 0 and int(requested) != actual:
+                return f"{flag} {requested} requested, engine reported {actual}"
+    return None
+
+
+def check_tensor_profile(cfg: dict) -> None:
+    from strata_control import qwen4_family
+
+    if (not qwen4_kind.is_qwen4(cfg) or qwen4_kind.is_strata_build(cfg)
+            or qwen4_family.is_main_converted_config(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda"):
+        raise ValueError("STRATA_EP2=1 requires the Qwen4-35B-A3B GGUF CUDA engine")
+    cards = gpu_list(cfg)
+    if len(cards) != 2 or len(set(cards)) != 2 or min(cards) < 0:
+        raise ValueError("STRATA_EP2=1 requires two distinct CUDA GPUs")
+    if cfg.get("replicas") or cfg.get("split_serve") or cfg.get("split_engine_note") or cfg.get("split_fallback"):
+        raise ValueError("STRATA_EP2=1 cannot use replicas, split serving or the all-cards split engine")
+
+
+def check_tensor_args(cfg: dict, args: list[str]) -> None:
+    native = next((v for k, v in zip(args, args[1:]) if k == "--native"), "")
+    if not native.lower().endswith(".gguf") or "--pack" not in args:
+        raise ValueError("STRATA_EP2=1 requires a native GGUF and its prepared pack")
+    if cfg.get("parallel") is not None:
+        slots = next((v for k, v in zip(args, args[1:]) if k in ("--batch", "--slots", "--parallel")), "1")
+        if str(cfg["parallel"]) != str(slots):
+            raise ValueError("STRATA_EP2=1 requires the profile and engine slot counts to agree")
+    for flag in ("--layer-split", "--split-skip-if-fits", "--peer-device", "--pipeline-windows", "--kv-grow"):
+        if flag in args:
+            raise ValueError(f"STRATA_EP2=1 cannot be combined with {flag}")
+    asked = str(cfg.get("drafting") or "auto").lower()
+    if asked == "dflash2":
+        if "--draft" not in args or args[args.index("--draft") + 1] != "dflash2" or "--mtp" in args:
+            raise ValueError("STRATA_EP2=1 could not select the requested Qwen4 DFlash2 drafter")
+    elif asked == "mtp" or (cfg.get("qwen4_mtp_mode") == "on" and not qwen4_kind.draft_layer_off(cfg)):
+        if "--mtp" not in args:
+            raise ValueError("STRATA_EP2=1 could not select the requested Qwen4 MTP drafter")
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+    tp = tensor_parallel_requested(cfg)
+    if tp and not cfg.get(qwen4_kind.SPLIT_MARK):
+        check_tensor_profile(cfg)
     if qwen4_kind.is_strata_build(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):        # a .strata build runs on the standalone strata-q4-lite: its own, short flag list (an unknown flag is exit 2)
         return qwen4_kind.strata_engine_args(cfg, exe, announce=announce)
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
-        return qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce), exe, announce=announce)
+        result = qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce), exe, announce=announce)
+        if tp:
+            check_tensor_args(cfg, result)
+            if announce:
+                print(f"[strata] tensor parallelism requested on GPUs {gpu_list(cfg)} (STRATA_EP2=1)", flush=True)
+        return result
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         return hy4_kind.engine_args(cfg, exe, announce=announce)
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
@@ -4083,7 +4146,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # engine sizes the rest; one plain note says it is slower (strata_control/vram_fit.py fit_start).  The person's own values are kept.  Nothing changes without one
     # card's memory, or on a layer split.
     try:
-        args, fit_parallel, fit_note = vram_fit.fit_start(cfg, args, drafting_vram_mib(cfg, backend, archs), backend)
+        args, fit_parallel, fit_note = (args, None, "") if tp else vram_fit.fit_start(cfg, args, drafting_vram_mib(cfg, backend, archs), backend)
     except Exception:                                        # noqa: BLE001 - an estimate that fails decides nothing; the engine still refuses what does not fit
         fit_parallel, fit_note = None, ""
     if fit_note and announce:                                # (announce=False builds the arguments without any line)
@@ -4307,7 +4370,7 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     draft and verify have a floor the smaller card cannot afford.  scores/vrams: {index: value} (tests); None asks
     the driver - injected scores without injected vrams means no VRAM check (a test seam is a test seam)."""
     gl = gpu_list(cfg)
-    if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
+    if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg) or tensor_parallel_requested(cfg):
         return gl
     args = cfg.get("args") or []
     if "--peer-device" in args or "--layer-split" in args or layer_split_value(cfg) != "auto":
@@ -4430,6 +4493,10 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    if tensor_parallel_requested(cfg):
+        check_tensor_profile(cfg)
+        if env.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID" or env.get("CUDA_VISIBLE_DEVICES") != ",".join(map(str, gpu_list(cfg))):
+            raise ValueError("STRATA_EP2=1 requires CUDA visibility to match the two configured GPUs in order")
     qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
     if qwen4_kind.is_qwen4(cfg):                     # #8413: a Windows start of the GGUF build keeps RAM free for the system (STRATA_RAM_KEEP_GIB; a value of the person's stays)
         qwen4_kind.with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
@@ -9499,11 +9566,13 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
-    fb = cfg.get("split_fallback")
+    tp = tensor_parallel_requested(cfg)
+    fb = None if tp else cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
-                            retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
+                            retry_args=None if tp else mtp_retry_args(cfg, exe, extra or None),
+                            retry_vram_args=None if tp else nodraft_retry_args(cfg, exe, extra or None),
                             inkling=inkling_kind.is_inkling(cfg))
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
@@ -10201,7 +10270,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             except ValueError as e:
                 raise SystemExit(f"[strata] config {e}")
             print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
-        elif not groups and len(gpu_list(cfg)) > 1:
+        elif not groups and len(gpu_list(cfg)) > 1 and not tensor_parallel_requested(cfg):
             print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
                   flush=True)
         # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
@@ -10489,6 +10558,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.terminal_visibility_order = visible_device_order(env, cfg.get("backend")) if a.engine == "strata" else []
     svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
                                   else "split serve (configured)" if a.engine == "strata" and split
+                                  else "tensor parallel (configured)" if a.engine == "strata" and tensor_parallel_requested(cfg)
                                   else "layer split (configured)" if a.engine == "strata" and layer_split_of(cfg)
                                   else "single GPU or CPU" if a.engine == "strata" else "mock")
     svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)

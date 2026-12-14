@@ -344,9 +344,15 @@ def scan_engine():
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
+                # EP2 uses shared policy headers, but only the CUDA engine builds the executor.
+                backend = _backend_of(rel, states[i])[0]
+                if name == "STRATA_EP2" or name.startswith("STRATA_EP2_"):
+                    backend = "cuda"
+                if name == "STRATA_EP2":
+                    kind, dstate = "flag", "off"
                 reads[name].append({
                     "file": rel, "line": i + 1,
-                    "backend": _backend_of(rel, states[i])[0],
+                    "backend": backend,
                     "fn": fn.strip().rstrip("(").strip().split("::")[-1],
                     "parse": kind, "default_state": dstate, "code_default": dflt,
                 })
