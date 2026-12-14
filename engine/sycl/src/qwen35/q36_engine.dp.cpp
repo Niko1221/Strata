@@ -2112,6 +2112,7 @@ struct Engine {
             pos0_m = dalloc_t<int32_t>(1);
             pick_m = dalloc_t<int32_t>(1);
         }
+        drain_every = ctx >= 100000 ? 4 : (ctx >= 48000 ? 8 : 0);
         kscrat = dalloc_t<sycl::half>((size_t) g.n_head_kv * T * g.head_dim);
         vscrat = dalloc_t<sycl::half>((size_t) g.n_head_kv * T * g.head_dim);
         sess.resize((size_t) n_sess);
@@ -3937,6 +3938,7 @@ work-group size if needed.
         const bool ext = one || (fast_k && std::getenv("STRATA_Q36_NO_EXT") == nullptr && !verify_k && T <= kGemmT && g.n_expert == 256 && Kp == 8);
         if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);
         else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
+        prof_mark(7);   // the router's own matvec, apart from the top-k below
         // the hybrid rows path: a batch of up to hybrid_t rows; when only the MTP block is hybrid, its every batch
         // (its prompt pass too: no staging buffers then)
         const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid);
@@ -4089,6 +4091,7 @@ work-group size if needed.
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
         prof_mark(6);
+        if (drain_every && !prof_on && (li % (size_t) drain_every) == 0) st->wait_and_throw();
     }
     catch (sycl::exception const &exc) {
       std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -4102,8 +4105,9 @@ work-group size if needed.
     // Profiling (STRATA_Q36_PROFILE=1): wall time per phase of a layer, synchronized on the queue after each mark.
     // Slots: 0 mixer prep/projections, 1 attention or GDN core, 2 out projection, 3 next norm, 4 router + topk,
     // 5 routed + shared experts, 6 combine.  The marks add a queue sync each; the numbers are a guide, not free.
+    int drain_every = 0;   // > 0: wait the queue every this many layers (a long context's queue backs up)
     bool prof_on = std::getenv("STRATA_Q36_PROFILE") != nullptr;
-    double prof_t[7] = {0, 0, 0, 0, 0, 0, 0};
+    double prof_t[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     std::chrono::steady_clock::time_point prof_t0{};
     void prof_begin() {
         if (!prof_on) return;
@@ -4117,16 +4121,16 @@ work-group size if needed.
         prof_t[i] += std::chrono::duration<double>(now - prof_t0).count();
         prof_t0 = now;
     }
-    void prof_reset() { for (int i = 0; i < 7; ++i) prof_t[i] = 0; }
+    void prof_reset() { for (int i = 0; i < 9; ++i) prof_t[i] = 0; }
     void prof_dump(const char* tag, int ntok) const {
         if (!prof_on) return;
         const double d = 1000.0 / std::max(1, ntok);
         std::fprintf(stderr,
                      "strata-q36 PROF %s (ms/token, %.1f total): mixer %.2f core %.2f out %.2f norm %.2f "
-                     "router %.2f experts %.2f combine %.2f\n",
+                     "router_gemv %.2f router_topk %.2f experts %.2f combine %.2f\n",
                      tag, (prof_t[0] + prof_t[1] + prof_t[2] + prof_t[3] + prof_t[4] + prof_t[5] + prof_t[6]) * d,
-                     prof_t[0] * d, prof_t[1] * d, prof_t[2] * d, prof_t[3] * d, prof_t[4] * d, prof_t[5] * d,
-                     prof_t[6] * d);
+                     prof_t[0] * d, prof_t[1] * d, prof_t[2] * d, prof_t[3] * d, prof_t[7] * d, prof_t[4] * d,
+                     prof_t[5] * d, prof_t[6] * d);
     }
 
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
