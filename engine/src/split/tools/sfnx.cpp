@@ -743,7 +743,12 @@ struct Server {
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
             try {
-                decode_step();
+                // FNX_PF_BUSY_DECODE_MS: the decoding requests get windows for at least this long between two passes of the
+                // read (0: one window, as before), so a long prompt slows them down instead of all but stopping them
+                const auto t0 = std::chrono::steady_clock::now();
+                do decode_step();
+                while (busy_decode_ms_ > 0 && any_decoding() &&
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < busy_decode_ms_);
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
@@ -825,7 +830,7 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = slot;
-            e.set_pass_rows(any_decoding() ? 8192 : 0);   // other requests decode: they run between passes, so a pass stays at most 8192 rows (what 2 chunks of 4096 were)
+            e.set_pass_rows(any_decoding() ? busy_rows_ : 0);   // other requests decode: they run between passes, so a pass stays at most FNX_PF_BUSY_ROWS rows
             s.read(r.ids, st, progress(-1, r.seq), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
@@ -912,7 +917,7 @@ struct Server {
         fnx::GenStats st;
         try {
             reading = i;
-            e.set_pass_rows(any_decoding() ? 8192 : 0);
+            e.set_pass_rows(any_decoding() ? busy_rows_ : 0);
             s.read(r.ids, st, progress(i, r.seq), r.hints);
             reading = -1;
         } catch (const Interrupted& it) {
@@ -1017,6 +1022,10 @@ struct Server {
         }
     }
     const bool interleave_ = fnx::env_int("FNX_ADMIT_INTERLEAVE", 0) != 0;   // off: measured no gain on 4 x R9700 (RESULTS-HIP.md section 8)
+    // FNX_PF_BUSY_ROWS: the most prompt rows read between two windows of the decoding requests while they wait (default 8192,
+    // what 2 chunks of 4096 were); below a chunk the chunks are cut (Engine::prefill), so a long prompt stalls them for less
+    const int busy_rows_ = (int) fnx::env_int("FNX_PF_BUSY_ROWS", 8192);
+    const double busy_decode_ms_ = (double) fnx::env_int("FNX_PF_BUSY_DECODE_MS", 0);
 };
 
 // FNX_ROUTE_COUNT and FNX_ROUTE_TRACE (measurements) each need their file's path: checked before the model loads, not
