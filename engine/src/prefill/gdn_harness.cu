@@ -56,7 +56,8 @@ struct Args {
     std::vector<int> paths;                   // default: auto + every forced path
     int incumbent = sp::kGdnKeyHead;          // the path others are compared with (falls to pipe where ineligible)
     bool parity = true, bench = false, ref = true;
-    std::vector<int> ref_heads = {0, 17, 34, 5, 22, 47};
+    std::vector<int> ref_heads = {0, 17, 34, 5, 22, 47};   // Flash-Next's spread; heads past the compiled HV are dropped
+    bool ref_heads_given = false;
     int reps = 7, warmup = 2;
     bool any_sms = false;
     int gsb = 0;
@@ -412,7 +413,11 @@ int main(int argc, char** argv) {
         else if (k == "--no-parity") a.parity = false;
         else if (k == "--bench") a.bench = true;
         else if (k == "--no-ref") a.ref = false;
-        else if (k == "--ref-heads") { a.ref_heads.clear(); for (auto x : parse_list(val())) a.ref_heads.push_back((int) x); }
+        else if (k == "--ref-heads") {
+            a.ref_heads.clear();
+            for (auto x : parse_list(val())) a.ref_heads.push_back((int) x);
+            a.ref_heads_given = true;
+        }
         else if (k == "--reps") a.reps = std::atoi(val());
         else if (k == "--warmup") a.warmup = std::atoi(val());
         else if (k == "--any-sms") a.any_sms = true;
@@ -438,6 +443,18 @@ int main(int argc, char** argv) {
     if (a.Ts.empty()) a.Ts = {a.T};
     if (!paths_given) a.paths = {sp::kGdnAuto, sp::kGdnKeyHead, sp::kGdnPipe, sp::kGdnChunked, sp::kGdnTc, sp::kGdnTcSplit};
     if (a.incumbent < 0) { std::fprintf(stderr, "bad --incumbent\n"); return 2; }
+    // The oracle indexes the fixture by value head, so a head at or past the compiled HV reads past it (q4_lite has 32; the
+    // default list was written for Flash-Next's 48).  The defaults keep the heads that exist plus the last one; given heads
+    // must exist.
+    if (a.ref_heads_given) {
+        for (int h : a.ref_heads)
+            if (h < 0 || h >= (int) HV) { std::fprintf(stderr, "--ref-heads: head %d is outside 0..%d\n", h, (int) HV - 1); return 2; }
+    } else {
+        std::vector<int> keep;
+        for (int h : a.ref_heads) if (h < (int) HV) keep.push_back(h);
+        if (std::find(keep.begin(), keep.end(), (int) HV - 1) == keep.end()) keep.push_back((int) HV - 1);
+        a.ref_heads = keep;
+    }
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     cudaDeviceProp pr{};
