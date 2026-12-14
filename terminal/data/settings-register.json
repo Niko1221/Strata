@@ -18214,6 +18214,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HEAD_Q4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 231,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "Output head: the LM head tensor is dequantized and requantized to Q4_0 at load (8 threads, strata::quant::quantize_q4_0_ref), so each logits row reads about half the bytes of a Q8_0 head. LOSSY. Off unless set to 1. Not taken when the head is placed in host memory (STRATA_HEAD_HOST=1) or is already Q4_0, or n_in is not a multiple of 32. Prints one line at load.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HEAD_WIDE2",
    "backends": [
     "cuda-hip"
