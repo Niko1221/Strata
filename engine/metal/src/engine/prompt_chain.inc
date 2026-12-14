@@ -799,12 +799,18 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     return true;
 }
 
-bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
-                    const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
+// the prompt chain's chunk: STRATA_METAL_PROMPT_CHUNK rows (default 2048, 64..8192)
+static int prompt_chain_rows() {
     static const int C = [] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
         return std::max(64, std::min(8192, e ? std::atoi(e) : 2048));
     }();
+    return C;
+}
+
+bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
+                    const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
+    const int C = prompt_chain_rows();
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;

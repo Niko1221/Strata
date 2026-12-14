@@ -96,7 +96,9 @@ void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { ggml_quantize_chunk(
 namespace strata::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
 void mtp_bind_state(strata::core::QsaState& st);
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t first_needed, std::string& err);
+int64_t mtp_attn_cells();   // the cells the draft layer's attention reads back from its own (geo::BUD)
+int64_t prompt_chunk_max();   // the most rows one prompt chunk (prompt_run's on_chunk) can have
 bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
                int* n_drafts, std::string& err);
 }  // namespace strata::metal_engine
@@ -387,10 +389,18 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
 #if defined(STRATA_GPU_METAL)
-    (void) window; (void) shared;
+    (void) shared;
     g_ = &g;
     ss_ = &ss;
     max_t_ = max_t;
+    // The Metal draft attention reads only the trailing mtp_attn_cells() cells, so prefill() can skip the rows before them
+    // (first_needed(), as on CUDA).  Opt-in: STRATA_METAL_MTP_SKIP=1; unset or any other value computes every row.
+    static const bool skip_on = [] {
+        const char* e = std::getenv("STRATA_METAL_MTP_SKIP");
+        return e && std::string(e) == "1";
+    }();
+    // (--mtp-window is the CUDA drafter's attention window: a narrower one here would skip cells the Metal attention reads)
+    window_ = mtp_rows::metal_window(skip_on, window, strata::metal_engine::mtp_attn_cells());
     if (!strata::metal_engine::mtp_load(rt_dir, max_t, err)) return false;
     strata::metal_engine::mtp_bind_state(st_);   // the parked conversation's draft K/V is the window's own buffers
     return true;
@@ -2066,11 +2076,19 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     return true;
 }
 
+int64_t MtpDrafter::prompt_chunk_max() const {
+#if defined(STRATA_GPU_METAL)
+    return strata::metal_engine::prompt_chunk_max();
+#else
+    return 0;   // (the CUDA drafter keeps the prompt's last window only: first_needed())
+#endif
+}
+
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
 #if defined(STRATA_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
+    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, this->first_needed_for(cell0, n), err);
 #endif
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
