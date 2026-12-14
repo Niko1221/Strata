@@ -176,6 +176,20 @@ class RouteRule(unittest.TestCase):
             self.assertFalse(self.main("Balanced", "cuda", 16.0, ram=need - 0.5))
             self.assertTrue(F.uses_main_converter("Balanced", "cuda", env={}, vram_gib=16.0, ram_gib=None) in (True, False))        # RAM not readable: not judged
 
+    def test_ultra_on_an_engine_without_the_tier_needs_more_ram(self):
+        # ONE-ENG chain 24 (0.1.79 engines, Ultra, 12 GB card): a 36 GB PC is behind strata-q4-lite on main (short 34.4 vs 46.1), a 40 GB PC far ahead (95.4 vs 46.0)
+        tier, no_tier = FIT.main_ram_need_gib("Ultra", 12.0, F.DEFAULT_CONTEXT), FIT.main_ram_need_gib("Ultra", 12.0, F.DEFAULT_CONTEXT, q4s_tier=False)
+        self.assertAlmostEqual(no_tier - tier, FIT.MAIN_ENGINE_RAM_NO_TIER_EXTRA_GIB["Ultra"])
+        self.assertTrue(36.0 < no_tier < 39.5)
+        for build in ("Compact", "Balanced"):
+            self.assertEqual(FIT.main_ram_need_gib(build, 12.0, F.DEFAULT_CONTEXT, q4s_tier=False), FIT.main_ram_need_gib(build, 12.0, F.DEFAULT_CONTEXT))
+        with declares("strata_on_main"):                                   # the shipped 0.1.79
+            self.assertFalse(self.main("Ultra", "cuda", 12.0, ram=36.0))
+            self.assertTrue(self.main("Ultra", "cuda", 12.0, ram=39.8))
+            self.assertTrue(self.main("Balanced", "cuda", 12.0, ram=32.0))
+        with declares("strata_on_main", "strata_q4s_tier"):                # an engine with the page-locked tier: the rule as before
+            self.assertTrue(self.main("Ultra", "cuda", 12.0, ram=36.0))
+
 
 class SetupAsksTheRule(unittest.TestCase):
     def test_the_lazy_preparation_follows_the_rule_and_the_installed_file(self):
