@@ -59,6 +59,14 @@ int main() {
     check(!draft_layer_short(3640ull << 20, layer, head), "3.6 GiB free (trimmed 8 GB card): the layer stays");
     check(!draft_layer_short(0, layer, head), "0 free is an unreadable figure");
     check(dflash2_need_bytes(715ull << 20, 213ull << 20) < draft_layer_need_bytes(layer, head), "DFlash2 needs less than the draft layer");
+    // 3b. batch slots on one card: 12 GB, Qwen4 UD-IQ4_XS, 128K, int8 KV: 7.48 GiB free before the slots, 1.55 GiB a session, 2.54 GiB for the rest of the start
+    {
+        const uint64_t mib = 1ull << 20, fr = 7660 * mib, s128 = 1587 * mib, need = 2601 * mib;
+        check(batch_slots_fit(fr, s128, s128, 3, need), "three slots leave the room");
+        check(!batch_slots_fit(fr, s128, s128, 4, need), "four do not");
+        check(batch_slots_fit(fr, s128, s128 / 2, 4, need), "four of half the size do (the solo session shrinks with them)");
+        check(batch_slots_fit(need, s128, s128, 0, need) && !batch_slots_fit(need - 1, s128, s128, 0, need), "the edge without slots");
+    }
     // 4. the KV window walks 32768 -> 20480 -> 8192 -> 4096 -> stop, and never goes past the context or the engine's minimum
     check(next_kv_window(32768, 131072, 4096) == 20480, "32768 -> 20480");
     check(next_kv_window(20480, 131072, 4096) == 8192, "20480 -> 8192");

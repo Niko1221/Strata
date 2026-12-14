@@ -298,6 +298,9 @@ public:
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
     /// before it drops a window nobody will read.
     bool commit_deferred() const;
+    /// Undo what a window did before its commit (the QSA indexer tails and the PLE history advance inside the window graph):
+    /// for a window that is dropped instead of committed.  Only while commit_deferred().
+    bool drop_window(std::string& err);
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
@@ -954,7 +957,7 @@ private:
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
-    float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    float* hist_snap_ = nullptr;                              // (T + 1) * NG_HIST * NG_HC_DIM: after each row, then before the window
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 

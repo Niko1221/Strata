@@ -61,6 +61,12 @@ inline bool draft_layer_short(uint64_t free_bytes, uint64_t layer_bytes, uint64_
     return free_bytes > 0 && free_bytes < draft_layer_need_bytes(layer_bytes, head_bytes);
 }
 
+/// Do `n` batch slots, each with a session of `session_bytes`, leave `need_bytes` free?  `free_bytes` was read before the first slot, beside the solo session of
+/// `solo_bytes`, which has the slots' size and changes with them (a smaller context or KV window).
+inline bool batch_slots_fit(uint64_t free_bytes, uint64_t solo_bytes, uint64_t session_bytes, int n, uint64_t need_bytes) {
+    return free_bytes + solo_bytes >= need_bytes + (uint64_t) (n + 1) * session_bytes;
+}
+
 /// DFlash2 on a stage: its pack and its K/V ring and buffers (0.25 GiB), its draft head, and the same working cache and late allocations.
 inline uint64_t dflash2_need_bytes(uint64_t pack_bytes, uint64_t head_bytes) {
     return pack_bytes + (250ull << 20) + head_bytes + (220ull << 20) + (1550ull << 20);
