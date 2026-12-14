@@ -377,7 +377,7 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
     if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);   // #606: clamped (the QFUSE path bypassed the finite helper)
 }
 
-template <bool ALL_OUT, bool Q>
+template <bool ALL_OUT, bool Q, bool Stage = false>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
@@ -386,7 +386,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin,
-                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {}) {
+                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {}, float* __restrict__ staged = nullptr) {
     if (grp.n > 0) {   // group blockIdx.y - its slot's state and its rows of the window's buffers
         const int gi = blockIdx.y, f = grp.first[gi];
         state = grp.state[gi];
@@ -439,6 +439,9 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         __syncthreads();
         const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        if constexpr (Stage) {
+            if (rg == 0) staged[head * S + col] = delta;
+        }
         if (!need_out) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
@@ -1774,7 +1777,45 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
-bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+#if defined(STRATA_HAS_KV_EXT)
+// The first h row remains intact for the ordinary commit fallback. A
+// second, unused row holds one FP32 delta per value column until acceptance.
+void gdn_stage_one(float* state, float* h, int conv_channels, const float* gate, const float* beta,
+                   const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
+                   void* stream, void* xq_out) {
+    GdnQ81* xq = static_cast<GdnQ81*>(xq_out);
+    const auto st = static_cast<cudaStream_t>(stream);
+    const dim3 block(S, RG);
+    if (xq)
+        gdn_step_norm_multi_kernel<true, true, true><<<h_v, block, 0, st>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 1, nullptr, 0, xq, {}, h + conv_channels);
+    else
+        gdn_step_norm_multi_kernel<true, false, true><<<h_v, block, 0, st>>>(
+            state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 1, nullptr, 0, nullptr, {}, h + conv_channels);
+    check("gdn_stage_one");
+}
+
+static __global__ void apply_staged_delta(float* state, int64_t state_stride, const float* h, int64_t h_stride,
+                                           const float* gate, int64_t gb_stride, int C, int h_k, int h_v,
+                                           const int32_t* n_keep) {
+    if (*n_keep != 1) return;
+    const int head = blockIdx.x, col = threadIdx.x, first = blockIdx.y * 8;
+    const int64_t layer = blockIdx.z;
+    const float* row = h + layer * h_stride;
+    const float delta = row[C + head * S + col];
+    const float g = __expf(gate[layer * gb_stride + head]);
+    const float* key = row + (h_k + STRATA_GDN_QH(head, h_k, h_v)) * S;
+    float* base = state + layer * state_stride + head * S + col;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float& x = base[(first + r) * h_v * S];
+        x = fmaf(g, x, key[first + r] * delta);
+    }
+}
+#endif
+
+template<bool Staged>
+static bool gdn_commit_layers_impl(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
@@ -1791,12 +1832,33 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
+#if defined(STRATA_HAS_KV_EXT)
+    if constexpr (Staged) {
+        apply_staged_delta<<<dim3(h_v, S / 8, n_layers), S, 0, st>>>(
+            state, state_stride, h, h_stride, gate, gb_stride, conv_channels, h_k, h_v, n_keep);
+    } else
+#endif
     gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
         n_keep);
     check("gdn_commit_layers");
     return true;
 }
+
+bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
+    return gdn_commit_layers_impl<false>(state, state_stride, conv_off, qkv, qkv_stride, h, h_stride, gate, beta,
+                                          gb_stride, conv_channels, h_k, h_v, n_max, n_layers, n_keep, stream);
+}
+#if defined(STRATA_HAS_KV_EXT)
+bool gdn_commit_staged_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                       const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
+    return gdn_commit_layers_impl<true>(state, state_stride, conv_off, qkv, qkv_stride, h, h_stride, gate, beta,
+                                          gb_stride, conv_channels, h_k, h_v, n_max, n_layers, n_keep, stream);
+}
+#endif
 
 // BW-DENSE STRATA_SMALL_UNR bit 1: see gdn_ab_body (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
 static int gdn_ab_fast() {

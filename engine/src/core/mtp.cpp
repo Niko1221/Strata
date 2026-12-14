@@ -262,6 +262,7 @@ MtpDrafter::~MtpDrafter() {
     flush_mtp_profile_and_timing();
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
+    if (prefill_groups_) cudaGraphExecDestroy(prefill_groups_);
     if (pf_dev_) cudaFree(pf_dev_);
     if (dense4_) cudaFree(dense4_);
     for (auto& e : round_exec_) if (e) cudaGraphExecDestroy(e);
@@ -1478,13 +1479,16 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     return !full || record_rest(step_row0, cs, err);
 }
 
-bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err,
+                               const int32_t* group, const float* residual) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
-    const int32_t* step = step_ + row0 * 4;
-    const int32_t* pos = pos_ + row0 * NH;
+    const int32_t* tokens = group ? group + row0 : tok_;
+    const int32_t* step = group ? group + T * kPromptGroups + row0 * 4 : step_ + row0 * 4;
+    const int32_t* pos = group ? group + 5 * T * kPromptGroups + row0 * NH : pos_ + row0 * NH;
+    if (!residual) residual = Rin_;
     // --mtp-q4: each projection's format and weights for this pass (Q8_0 unless the Q4_0 copies exist)
     int wt_fc_embedding, wt_fc_hidden, wt_k_proj, wt_v_proj;
     const void* wp_fc_embedding = wq("fc_embedding.weight", wt_fc_embedding);
@@ -1497,12 +1501,12 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
         g_mp.stamp(0, cs);
         if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
-            ne->gather_dev(tok_, T, emb_, cs);
+            ne->gather_dev(tokens, T, emb_, cs);
         } else {
             const auto* codes = (const uint8_t*) we->data;
             const auto* scales = (const float*) (codes + we->codes_bytes);
             const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
-            embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
+            embedding_gather_dev(codes, scales, offsets, tokens, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
@@ -1510,9 +1514,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         g_mp.stamp(1, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
-            native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
+            native_qsa_rms_norm_grouped(residual, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
-            native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+            native_qsa_rms_norm_weighted(residual, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -1566,6 +1570,13 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
             }
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (!no_batch_kv && st_.kv_q4 && st_.kv_rot) {
+            kv_rotate_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
+            g_mp.stamp(4, cs);
+            return true;
+        }
+#endif
         if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
@@ -1923,6 +1934,23 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
+// During KV-only prefill record_front never touches the attention partials.
+// Borrow that allocation for a fixed group of inputs so the graph survives
+// pf_dev_ growth. Every pair still uses the same projections and append order.
+bool MtpDrafter::capture_prefill_groups(std::string& err) {
+    if (prefill_groups_) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "mtp: begin grouped capture";
+        return false;
+    }
+    const int64_t hcn = g_->hc * g_->n_embd;
+    auto* group = reinterpret_cast<int32_t*>(attn_scratch_ + max_t_ * kPromptGroups * hcn);
+    bool ok = true;
+    for (int row = 0; ok && row < max_t_ * kPromptGroups; row += max_t_)
+        ok = record_front(max_t_, row, cs_, err, group, attn_scratch_ + row * hcn);
+    return finish_capture(cs_, ok, prefill_groups_, "prefill (grouped)", err);
+}
+
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
     if (exec) return true;
@@ -1940,7 +1968,8 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head;
     // the draft round's seven inputs in one launch (STRATA_MTP_MULTI_COPY=0 keeps the separate copies)
-    const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
+    // record_front reads [0,T); record_rest reads ra. Later steps stage their own rows.
+    const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * 4}, {pos_, m_pos_, T * NH},
                               {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
     copy_from_mapped_multi(in, 7, cs_);
@@ -2073,7 +2102,13 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
-    const int64_t first_needed = this->first_needed();
+    const int64_t skip = prefill_skip(cell0, n);
+    if (skip > 0 && skip < n) {
+        R_rows += skip * HCN;
+        next_tokens += skip;
+        cell0 += skip;
+    }
+    n -= skip;
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
     // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
@@ -2086,6 +2121,10 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
     const bool per_group_sync = prefill_per_group_sync();
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
+    if (!per_group_sync && n == 0 && skip > 0 && sync && cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "mtp prefill: stream synchronization failed";
+        return false;
+    }
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {
             if (pf_dev_) cudaFree(pf_dev_);
@@ -2117,16 +2156,60 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         const int32_t* d_tk = pf_dev_;
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        // A first-stage drafter can read another card's residuals via a driver
+        // copy even when a kernel on this device cannot dereference them.
+        cudaPointerAttributes src{};
+        const cudaError_t attr = cudaPointerGetAttributes(&src, R_rows);
+        if (attr != cudaSuccess) {
+            err = std::string("mtp prefill: residual location: ") + cudaGetErrorString(attr);
+            return false;
+        }
+        const bool local = src.device == device_ && src.type == cudaMemoryTypeDevice;
+        using namespace strata::kernels;
+        constexpr int batch = 2 * kPromptGroups;
+        const bool grouped = local && max_t_ == 2 && sync && !g_mp.on &&
+                             attn_scratch_floats_ >= batch * (HCN + per_row);
+#endif
         for (int64_t c = 0; c < n; c += max_t_) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (grouped && n - c >= batch) {
+                if (!capture_prefill_groups(err)) return false;
+                auto* group = reinterpret_cast<int32_t*>(attn_scratch_ + batch * HCN);
+                const MappedCopy inputs[] = {
+                    {group, d_tk + c, batch}, {group + batch, d_stp + c * 4, batch * 4},
+                    {group + 5 * batch, d_ps + c * NHp, batch * NHp},
+                    {attn_scratch_, R_rows + c * HCN, batch * HCN}};
+                copy_from_mapped_multi(inputs, 4, cs_);
+                const cudaError_t status = cudaGraphLaunch(prefill_groups_, cs_);
+                if (status != cudaSuccess) {
+                    err = std::string("mtp grouped prefill: ") + cudaGetErrorString(status);
+                    return false;
+                }
+                c += batch - max_t_;
+                continue;
+            }
+#endif
             const int T = (int) std::min<int64_t>(max_t_, n - c);
-            if (cell0 + c + T <= first_needed) continue;
             if (!capture_prefill_dev(T, err)) return false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            // One launch stages the four slices. Only the fixed destinations are
+            // captured; the source chunk can change address between submissions.
+            const MappedCopy inputs[] = {
+                {tok_, d_tk + c, T}, {step_, d_stp + c * 4, T * 4},
+                {pos_, d_ps + c * NHp, T * NHp}, {Rin_, R_rows + c * HCN, T * HCN}};
+            copy_from_mapped_multi(inputs, local ? 4 : 3, cs_);
+            if ((!local && cudaMemcpyAsync(Rin_, R_rows + c * HCN, (size_t) T * HCN * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) ||
+                cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
+#else
             if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
                                 cs_) != cudaSuccess ||
                 cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
+#endif
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -2145,7 +2228,6 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     }
     for (int64_t c = 0; c < n; c += max_t_) {
         const int T = (int) std::min<int64_t>(max_t_, n - c);
-        if (cell0 + c + T <= first_needed) continue;
         if (!capture_prefill(T, err)) return false;
         for (int t = 0; t < T; ++t) {
             const int64_t cell = cell0 + c + t;

@@ -95,11 +95,24 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 
-/// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds with
-/// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIPCC__) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+inline bool qsa_select_long_default() { return false; }
+#else
+bool qsa_select_long_default();
+/// Combined decode path. Scratch belongs to the caller and cannot overlap another in-flight select.
+/// Returns true only if compact was requested and the fused selector emitted
+/// a run list. Each row then holds a gap descriptor followed by the ascending
+/// first cell of each selected block. Only the final tied full block can be
+/// partially selected before the tail. Its gap is encoded as (end << 2) | pad.
+bool qsa_block_select_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                           int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
+                           int32_t* ids, void* stream, int32_t* scratch, bool compact = false);
+#endif
+
+/// The long-context decode select. qsa_block_topk_long: qsa_block_topk's ids; a call with
 /// `multi_scratch` (qsa_topk_multi_scratch_ints(nq) device ints, one call at a time per scratch, no initial value), no
 /// active count and <= 16 queries runs several CTAs per query (block_topk_multi_*: STRATA_TOPK_MULTI=0 off, =1 on any
-/// card, default compute capability 6.x past the register kernel's reach); otherwise it is qsa_block_topk.
+/// card, default compute capability 6.x and 8.6 past the register kernel's reach); otherwise it is qsa_block_topk.
 /// qsa_block_scores_long: qsa_block_scores's bits; a call of <= 8 queries with no active count runs
 /// block_scores_dx_kernel (STRATA_SCORES_DX=0 off, =1 on any card, default compute capability 6.x); otherwise it is
 /// qsa_block_scores.

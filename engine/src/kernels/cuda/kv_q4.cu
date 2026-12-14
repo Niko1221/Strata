@@ -22,16 +22,10 @@ void check(const char* what) {
 
 // Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers.
 // Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
-__global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
+__device__ __forceinline__ void fwht256_row(const float* row_src, float* row_dst, float scale) {
     constexpr int warp_size = 32;
     constexpr int N = 256;
     constexpr int el_w = N / warp_size;   // 8
-
-    const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
-    if (r >= n_rows) return;
-
-    const float* row_src = src + r * N;
-    float* row_dst = dst + r * N;
 
     float reg[el_w];
     const int lane = threadIdx.x;
@@ -68,6 +62,11 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
     for (int i = 0; i < el_w; ++i) row_dst[i * warp_size + lane] = reg[i];
 }
 
+__global__ void fwht256_kernel(const float* src, float* dst, int64_t n_rows, float scale) {
+    const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (r < n_rows) fwht256_row(src + r * 256, dst + r * 256, scale);
+}
+
 // One 32-value group in one warp (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
 // q = clamp(trunc(x / d + 8.5), 0, 15). Returns the scale bits; `byte` is lane t's packed byte for t < 16
 // (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
@@ -94,6 +93,26 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
     block_q4_0* blk = reinterpret_cast<block_q4_0*>(pool + row * (long long) sizeof(block_q4_0) * 8) + b;
     if (lane == 0) blk->d = d;
     if (lane < 16) blk->qs[lane] = byte;
+}
+
+// Draft K/V has no consumer of the rotated float rows. Warp zero rotates one
+// head and the eight warps quantize its groups with the regular packing rule.
+__global__ void kv_rotate_append_q4_kernel(uint8_t* k, uint8_t* v, const int32_t* table,
+                                           const int32_t* steps, int stride, const float* kc, const float* vc,
+                                           int heads, int page_size, KvHostPools host) {
+    __shared__ float row[256];
+    const int h = blockIdx.x, token = blockIdx.y, b = threadIdx.y, lane = threadIdx.x;
+    const bool is_v = blockIdx.z != 0;
+    if (b == 0) fwht256_row((is_v ? vc : kc) + (token * heads + h) * 256, row, 1.f / 16.f);
+    const int64_t pos = steps[token * stride + kStepPos];
+    const int64_t page = table[pos / page_size];
+    __syncthreads();
+    uint8_t byte;
+    const uint16_t d = q4_group(row[b * QK4_0 + lane], lane, byte);
+    if (page >= 0) q4_store(is_v ? v : k, (page * heads + h) * page_size + pos % page_size, b, lane, d, byte);
+    if (host.k_q4)
+        q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * heads + h) * page_size + pos % page_size,
+                 b, lane, d, byte);
 }
 
 // One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
@@ -190,6 +209,16 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
         src, dst, n_rows, 1.0f / 16.0f);
     check("fwht256 launch");
+}
+
+void kv_rotate_append_q4_steps(uint8_t* k, uint8_t* v, const int32_t* table, const int32_t* steps,
+                               int stride, int n, const float* kc, const float* vc, const QsaShapes& s,
+                               void* stream, const KvHostPools* host) {
+    if (n <= 0) return;
+    need_256(s, "kv_rotate_append_q4_steps");
+    kv_rotate_append_q4_kernel<<<dim3((unsigned) s.n_head_kv, (unsigned) n, 2), dim3(32, 8), 0, (cudaStream_t) stream>>>(
+        k, v, table, steps, stride, kc, vc, (int) s.n_head_kv, (int) s.page_size, host ? *host : KvHostPools{});
+    check("kv_rotate_append_q4 launch");
 }
 
 void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,

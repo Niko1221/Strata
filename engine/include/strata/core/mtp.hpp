@@ -244,6 +244,12 @@ public:
         const int64_t w = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
         return std::max<int64_t>(w, cell_floor_);
     }
+    // Preserve each retained group's original shape, including a short final group.
+    int64_t prefill_skip(int64_t cell0, int64_t n) const {
+        const int64_t obsolete = first_needed() - cell0;
+        if (obsolete >= n) return n;
+        return obsolete > 0 ? obsolete / max_t_ * max_t_ : 0;
+    }
     /// The cells the draft layer attends to (0 = every cell), as load() settled it.
     int64_t window() const { return window_; }
     /// KVA: call before load().  The draft layer's attention then reads its cell range through a floor, which stays 0
@@ -274,7 +280,8 @@ private:
     }
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
-    bool record_front(int T, int row0, cudaStream_t cs, std::string& err);
+    bool record_front(int T, int row0, cudaStream_t cs, std::string& err,
+                      const int32_t* group = nullptr, const float* residual = nullptr);
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
@@ -348,6 +355,9 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t prefill_exec_[9] = {};
     cudaGraphExec_t prefill_dev_exec_[9] = {};
+    static constexpr int kPromptGroups = 4;
+    cudaGraphExec_t prefill_groups_ = nullptr;
+    bool capture_prefill_groups(std::string& err);
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints

@@ -47,6 +47,11 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
                        const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                        const KvHostPools* host = nullptr);
 
+/// CUDA draft append from two unrotated planes. Leaves both input arrays unchanged.
+void kv_rotate_append_q4_steps(uint8_t* k, uint8_t* v, const int32_t* table, const int32_t* steps,
+                               int stride, int n, const float* kc, const float* vc, const QsaShapes& s,
+                               void* stream, const KvHostPools* host);
+
 void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
                         int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
                         void* stream, const KvHostPools* host = nullptr);

@@ -324,6 +324,44 @@ int main() {
     }
     std::printf("  -> Max reconstruction error after 4-bit quant + dequant: %.4f (OK)\n", worst_quant_err);
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    // Compare draft rotation and packing against the three original launches,
+    // including an append that straddles two nonconsecutive physical pages.
+    for (int n : {1, 2}) {
+        const int rows = n * H;
+        std::vector<float> raw(2 * rows * D);
+        for (float& value : raw) value = nd(rng);
+        std::fill_n(raw.begin(), D, 0.f);
+        raw[0] = -1.f;
+        float* input = dalloc<float>(raw.size());
+        int32_t* steps = dalloc<int32_t>(n * 4);
+        const int32_t records[] = {P - 1, P, 0, 0, P, P + 1, 0, 0};
+        ck(cudaMemcpy(input, raw.data(), raw.size() * sizeof(float), cudaMemcpyHostToDevice), "draft rows");
+        ck(cudaMemcpy(steps, records, n * 4 * sizeof(int32_t), cudaMemcpyHostToDevice), "draft steps");
+        std::vector<uint8_t> packed[2];
+        for (int fused = 1; fused >= 0; --fused) {
+            ck(cudaMemset(d_k_q4, 0x55, pool_bytes), "clear K");
+            ck(cudaMemset(d_v_q4, 0x55, pool_bytes), "clear V");
+            if (fused)
+                k::kv_rotate_append_q4_steps(d_k_q4, d_v_q4, d_table, steps, 4, n, input, input + rows * D,
+                                             s, nullptr, nullptr);
+            else {
+                k::fwht256_inplace_cuda(input, rows, nullptr);
+                k::fwht256_inplace_cuda(input + rows * D, rows, nullptr);
+                k::kv_append_q4_steps(d_k_q4, d_v_q4, d_table, steps, 4, n, input, input + rows * D, s, nullptr);
+            }
+            packed[fused].resize(2 * pool_bytes);
+            ck(cudaMemcpy(packed[fused].data(), d_k_q4, pool_bytes, cudaMemcpyDeviceToHost), "draft K");
+            ck(cudaMemcpy(packed[fused].data() + pool_bytes, d_v_q4, pool_bytes, cudaMemcpyDeviceToHost), "draft V");
+        }
+        if (packed[0] != packed[1]) {
+            std::fprintf(stderr, "FAIL: fused Q4 draft append differs for %d rows\n", n);
+            ++g_fail;
+        }
+        cudaFree(steps);
+        cudaFree(input);
+    }
+#endif
     cudaFree(d_src);
     cudaFree(d_dst);
     cudaFree(d_table);

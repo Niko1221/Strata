@@ -13,6 +13,7 @@ constexpr int QS = HD + 8;
 __device__ unsigned long long ext_tc_launches;
 
 constexpr int ExtTile = 32;
+constexpr int CellsPerWarp = ExtTile / (THREADS / 32);
 constexpr int ProbStride = ExtTile + 8;
 
 struct alignas(16) ExtPromptQuery {
@@ -64,7 +65,7 @@ __device__ __forceinline__ uint8_t* ext_v_bytes(ExtPromptTile& tile, int c) {
 __device__ __forceinline__ void ext_issue_value(ExtPromptTile& tile, const KvExtDesc& desc, int head) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     if (lane < 16) {
-        for (int c = warp; c < ExtTile; c += 4) {
+        for (int c = warp * CellsPerWarp; c < (warp + 1) * CellsPerWarp; ++c) {
             const Cell cell = tile.cells[c];
             if (cell.kind != Kind::Sealed) continue;
             constexpr int copies_per_slice = kKvExtKvarnWidth / 16;
@@ -90,14 +91,15 @@ __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySr
     constexpr int Bits = Mode > 0 ? Mode : 4;
     // K and V have disjoint lifetimes. Aliasing their staging tiles leaves
     // room for more CTAs per SM while the gather waits on sparse record reads.
-    const int first_cell = !Value && Mode > 0 ? warp * 8 : warp;
-    const int end_cell = !Value && Mode > 0 ? first_cell + 8 : ExtTile;
-    const int cell_stride = !Value && Mode > 0 ? 1 : 4;
+    const int first_cell = Mode > 0 ? warp * CellsPerWarp : warp;
+    const int end_cell = Mode > 0 ? first_cell + CellsPerWarp : ExtTile;
+    const int cell_stride = Mode > 0 ? 1 : 4;
     uint32_t flags = 0;
-    // The eight adjacent keys assigned to a warp often share one record.
-    // Keep the packed feature metadata in registers until the group changes.
+    // K uses per-feature scale and zero point, V uses per-feature factors.
+    // Keep that vector and its record base until the group changes.
     long long last_group = -1;
-    uint4 scale{}, zero{};
+    const KvarnRecord<Bits>* cached = nullptr;
+    uint4 scale{}, zero{}, factors{};
     for (int c = first_cell; c < end_cell; c += cell_stride) {
         const Cell cell = sm.cells[c];
         const int d0 = lane * 8;
@@ -105,13 +107,22 @@ __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySr
         if (Mode >= 0 && cell.kind == Kind::Sealed) {
             constexpr int lanes_per_slice = kKvExtKvarnWidth / 8;
             const int slice = lane / lanes_per_slice, word = lane % lanes_per_slice;
-            const auto& r = record<Bits>(desc, Value, cell.row, head, slice);
+            if (last_group != cell.row) {
+                cached = &record<Bits>(desc, Value, cell.row, head, slice);
+                if constexpr (Value) {
+                    factors = __ldg(reinterpret_cast<const uint4*>(cached->other) + word);
+                } else {
+                    scale = __ldg(reinterpret_cast<const uint4*>(cached->scale) + word);
+                    zero = __ldg(reinterpret_cast<const uint4*>(cached->zp) + word);
+                }
+                last_group = cell.row;
+            }
+            const auto& r = *cached;
             const uint2 codes = Mode == 8 && Value ? reinterpret_cast<const uint2*>(ext_v_bytes(sm, c))[lane]
-                                                   : v_codes8<Bits>(r.codes, cell.token, word * 8);
+                                                   : v_codes8<Bits, false>(r.codes, cell.token, word * 8);
             auto* dest = reinterpret_cast<__half2*>(&staged);
             if constexpr (Value) {
                 const float sc = half_float(__ldg(&r.scale[cell.token])), zp = half_float(__ldg(&r.zp[cell.token]));
-                const auto factors = __ldg(reinterpret_cast<const uint4*>(r.other) + word);
                 const auto* vh = reinterpret_cast<const __half2*>(&factors);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -120,11 +131,6 @@ __device__ __forceinline__ void ext_gather(ExtPromptTile& sm, const KvExtQuerySr
                                                unpack(v_code<Bits>(codes, j * 2 + 1), sc, zp, other.y));
                 }
             } else {
-                if (last_group != cell.row) {
-                    scale = __ldg(reinterpret_cast<const uint4*>(r.scale) + word);
-                    zero = __ldg(reinterpret_cast<const uint4*>(r.zp) + word);
-                    last_group = cell.row;
-                }
                 const auto* sc = reinterpret_cast<const __half2*>(&scale);
                 const auto* zp = reinterpret_cast<const __half2*>(&zero);
                 const float other = half_float(__ldg(&r.other[cell.token]));
@@ -306,14 +312,31 @@ __global__ void __launch_bounds__(THREADS, 4) prompt_attn_ext_kernel(
     if constexpr (Mode > 0) __syncthreads();
     float acc[4][4]{};
     const auto& desc = *src->desc;
-    const int cell_slot = Mode > 0 ? (t >> 5) * 8 + (t & 7) : t;
-    const bool classifier = Mode > 0 ? (t & 31) < 8 : t < ExtTile;
+    const int cell_slot = Mode > 0 ? (t >> 5) * CellsPerWarp + (t & 7) : t;
+    const bool classifier = Mode > 0 ? (t & 31) < CellsPerWarp : t < ExtTile;
+    // A whole aligned pool below both frontiers is one sealed record.
+    // Bound the fast path once per query. Missing records still go
+    // through classify so that the first error remains sticky.
+    uint32_t visible = 0;
+    if constexpr (Mode > 0) {
+        if (desc.k_records && desc.v_records)
+            visible = min(kv_ext_sealed_until(pos, desc.tail_tokens, kKvExtGroupTokens),
+                          desc.state->pending_sealed_until);
+    }
     for (int64_t c0 = 0; c0 < width; c0 += ExtTile) {
         if (classifier) {
-            const Cell cell = c0 + cell_slot < width
-                ? classify<Mode>(*src, ids[c0 + cell_slot], pos, head, page_size) : Cell{0, Kind::Mask, 0};
-            tile.cells[cell_slot] = cell;
-
+            const int p = c0 + cell_slot < width ? ids[c0 + cell_slot] : -1;
+            bool full_pool = false;
+            if constexpr (Mode > 0) {
+                static_assert(CellsPerWarp == 8 && kKvExtPageCells == 4);
+                const unsigned base = __shfl_sync(0xffu, unsigned(p), 0, 4);
+                const unsigned matches = __ballot_sync(0xffu, unsigned(p) == base + (cell_slot & 3));
+                const unsigned pool = 15u << (cell_slot & 4);
+                full_pool = (matches & pool) == pool && !(base & 3) && (base | 3u) < visible;
+            }
+            tile.cells[cell_slot] = full_pool
+                ? Cell{p / kKvExtGroupTokens, Kind::Sealed, p % kKvExtGroupTokens}
+                : classify<Mode>(*src, p, pos, head, page_size);
         }
         if constexpr (Mode > 0) __syncwarp();
         else __syncthreads();
