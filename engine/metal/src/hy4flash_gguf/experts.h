@@ -38,7 +38,7 @@ struct ArenaPlan {
     double expert_total = 0;   ///< every routed expert of the ordinals that were opened
     double arena = 0;          ///< what will be asked for
     const char* bound = "";    ///< which limit decided
-    double avail = 0;          ///< what macOS could give when the plan was made (arena_avail)
+    double avail = 0;          ///< what macOS could give when the plan was made (sys_avail)
     bool from_env = false;     ///< STRATA_METAL_ARENA_GB said so
     bool over_default_cap = false;
 };
