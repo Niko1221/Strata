@@ -266,7 +266,10 @@ class CardFigures(unittest.TestCase):
             full = setup.qwen4_gguf_advise(12.0, 64.0, build=b, ple="bf16")
             self.assertGreater(full["ram_need_gib"], plain["ram_need_gib"])                     # 64 GB holds it: the plan's RAM grows by the table's difference
             self.assertAlmostEqual(opts["bf16"]["ram_extra_gb"], round((full["ram_need_gib"] - plain["ram_need_gib"]) * qwen4_fit.GIB_TO_GB, 1), places=1)
-            self.assertEqual(opts["bf16"]["download_extra_gb"], round(BF16[1] / 1e9, 1))
+            q8 = F.gguf_files(b)["shard2"][1]
+            self.assertEqual(opts["bf16"]["download_extra_gb"], round((BF16[1] - q8) / 1e9, 1))              # setup fetches the chosen table INSTEAD of the build's own: 41.0 - 21.8
+            self.assertAlmostEqual(opts["bf16"]["download_extra_gb"],
+                                   setup.qwen4_gguf_download_gb(build=b, ple="bf16") - setup.qwen4_gguf_download_gb(build=b), places=1)          # = setup's own download figure
             self.assertIsNone(opts["bf16"]["note"])
             small = {o["id"]: o for o in self._row(b, 32.0, [{"vendor": "nvidia", "vram_gb": 16.0, "arch": "86", "usable": True}], d)["ple_options"]}
             self.assertEqual(small["bf16"]["ram_extra_gb"], 0.0)                                  # the plan reads it from the disk: the RAM stays, the PC line says so
@@ -285,7 +288,17 @@ class CardFigures(unittest.TestCase):
             (Path(d) / F.FAMILY / "ngram" / BF16[0]).write_bytes(b"12345")
             with mock.patch.object(F, "gguf_files", small_table):
                 here = {o["id"]: o for o in self._row(b, 64.0, nv, d)["ple_options"]}
-            self.assertEqual(here["bf16"]["download_extra_gb"], 0.0)
+            self.assertEqual(here["bf16"]["download_extra_gb"], -round(q8 / 1e9, 1))                      # the chosen table is here: the build's own is no longer fetched
+
+            def both_small(build=None):                                                                # the build's own table on the disk too, the chosen one not
+                out = dict(real(build))
+                out["shard2"] = (out["shard2"][0], 7) + tuple(out["shard2"][2:])
+                return out
+            (Path(d) / F.FAMILY / "ngram" / BF16[0]).unlink()
+            (Path(d) / F.FAMILY / F.gguf_files(b)["shard2"][0]).write_bytes(b"1234567")
+            with mock.patch.object(F, "gguf_files", both_small):
+                own_here = {o["id"]: o for o in self._row(b, 64.0, nv, d)["ple_options"]}
+            self.assertEqual(own_here["bf16"]["download_extra_gb"], round(BF16[1] / 1e9, 1))
 
 
 class OptionalDraftStep(unittest.TestCase):
