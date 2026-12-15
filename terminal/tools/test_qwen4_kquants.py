@@ -395,7 +395,7 @@ class DownloadExtra(unittest.TestCase):
         self.assertEqual(F.ple_extra_words(bf), "+41 GB download")
         # the shown extra = the difference of the two totals AS SHOWN (whole GB, half up as the app's Math.round), including the on-disk cases
         total = round(setup.qwen4_gguf_download_gb(build=b) * 1e9)
-        whole = lambda n: int(max(0, n) / 1e9 + 0.5)
+        whole = lambda n: int(round(max(0, n) / 1e9, 1) + 0.5)                                         # 0.1 GB (Control), then whole GB half up (the app)
         for extra in (bf - q8, -q8, bf, 0):
             self.assertEqual(F.ple_extra_words(extra, total), f"+{max(0, whole(total + extra) - whole(total))} GB download", extra)
         self.assertEqual((whole(total), whole(total + bf - q8)), (39, 59))

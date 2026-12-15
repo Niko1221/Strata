@@ -1629,7 +1629,7 @@ def ple_extra_words(extra_bytes: int, total_bytes: int | None = None) -> str:
     the numbers a person sees add up (the coordinator, 12-15: 39 -> 59 GB beside "+19"); the app does the same (lib/qwen4.ts wordTableShownExtra)."""
     if total_bytes is None:
         return f"+{max(0, extra_bytes) / 1e9:.0f} GB download"
-    whole = lambda b: int(max(0, b) / 1e9 + 0.5)                            # half up, as the app's Math.round
+    whole = lambda b: int(round(max(0, b) / 1e9, 1) + 0.5)                  # as the app shows a total: Control's figure to 0.1 GB, then whole GB half up (Math.round)
     shown = whole(total_bytes + extra_bytes) - whole(total_bytes)
     return f"+{max(0, shown)} GB download"
 
