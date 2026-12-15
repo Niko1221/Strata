@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-15: AMD Radeon RX 9060 XT 16 GB (gfx1200), Ryzen 9 5900XT, 62.7 GiB RAM, Linux ROCm 7.2](bench-results/2026-12-15-community-rx-9060-xt-ryzen9-5900xt/README.md):
+  source checkout `v0.2.29-156-g7db50583b`, engine `0.1.78`, `Qwen3.8-Flash-Next` `IQ2_XS` at 131,072-token
+  context (`--kv int8`, `--kv-resident 32768`, MTP, vision loaded); `tools/strata_bench.py --long`, 3 runs:
+  prompt **1,464.2 / 1,671.9 / 1,659.7 tok/s** at 4K / 16K / 32K, decode **52.5** short chat and **58.4**
+  agent session (71.5 % conversation-cache hit).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
