@@ -121,11 +121,11 @@ class AddBuild(UpdaterCase):
 
     def test_a_metal_build_records_its_real_version_and_passes_a_version_gate(self):
         # The Metal engine says "strata <engine version>-metal" when tools/packaging/mac/build_engine.sh built it (-DSTRATA_METAL_VERSION), and the
-        # CMake default "0.1.75.1-metal" otherwise.  The record takes the number, so a build from 0.1.80 sources passes a 0.1.80 gate (the Mac kquants'
-        # engine minimum is 0.1.80) and the default-built one does not.
+        # CMake default "0.1.75.1-metal" otherwise.  The record takes the number, so a build from 0.1.81 sources passes a 0.1.81 gate (the Mac kquants'
+        # engine minimum is 0.1.81) and the default-built one does not.
         self.install_current()
-        gate = "0.1.80"
-        for said, want, passes in (("0.1.80-metal", "0.1.80", True), ("0.1.75.1-metal", "0.1.75.1", False)):
+        gate = "0.1.81"
+        for said, want, passes in (("0.1.81-metal", "0.1.81", True), ("0.1.75.1-metal", "0.1.75.1", False)):
             with self.subTest(said=said):
                 folder = make_build(
                     self.root / ("build-" + want), version=want, backend=self.family["backend"],
