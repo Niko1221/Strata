@@ -9318,6 +9318,48 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+                // 0.2.33 shared fix: cap batch slots to what leaves room for the expert cache, drafters, head, and
+                // prompt path on single-GPU runs instead of consuming all VRAM and failing later without saying "use fewer chats".
+                if (stages.empty() && !multi_gpu && fit >= 2 && bytes > 0 && !slot_kv_elastic && !use_shared_k) {
+                    size_t fb_pre = 0, tb_pre = 0;
+                    if (cudaMemGetInfo(&fb_pre, &tb_pre) == cudaSuccess) {
+                        uint64_t per_slot_draft = 0;
+                        if (batch_df2_wanted) {
+                            per_slot_draft = 160ULL << 20;
+                        } else if (batch_mtp && !o.mtp.empty()) {
+                            const int64_t mtp_ring = (o.mtp_window > 0 && o.mtp_window < o.max_context)
+                                ? (o.mtp_window + 4LL * (int64_t) pm_drafter_rows() + 64LL) : 0LL;
+                            const bool kv_h_was = strata::core::qsa_kv_hybrid();
+                            const bool kv_i8_was = strata::core::qsa_kv_int8();
+                            strata::core::qsa_set_kv_hybrid(false);
+                            if (kv_h_was) strata::core::qsa_set_kv_int8(true);
+                            per_slot_draft = strata::core::qsa_state_bytes(g, o.max_context, false, mtp_ring) + (24ULL << 20);
+                            strata::core::qsa_set_kv_int8(kv_i8_was);
+                            strata::core::qsa_set_kv_hybrid(kv_h_was);
+                        }
+                        const uint64_t solo_draft_b = (!o.mtp.empty() || o.draft == "dflash2") ? (1088ULL << 20) : 0ULL;
+                        const uint64_t head_b = !o.native_head_gguf.empty() ? (512ULL << 20) : 0ULL;
+                        const uint64_t pf_min_b = o.prefill_chunk > 0
+                            ? strata::prefill::Prefill::bytes_needed_owned(g, ss, std::min<int64_t>(o.prefill_chunk, 256), true) : 0ULL;
+                        const uint64_t res_b = (uint64_t) std::max(o.vram_reserve_mib, 300) << 20;
+                        const uint64_t min_cache_b = (o.expert_cache != 0) ? (384ULL << 20) : 0ULL;
+                        const uint64_t keep_free = solo_draft_b + head_b + pf_min_b + res_b + min_cache_b;
+                        const uint64_t per_slot = bytes + per_slot_draft;
+                        if (per_slot > 0 && (fb_pre <= keep_free || (uint64_t) fit * per_slot > fb_pre - keep_free)) {
+                            const int max_fit = fb_pre > keep_free ? (int) ((fb_pre - keep_free) / per_slot) : 0;
+                            if (max_fit < fit) {
+                                std::fprintf(stderr,
+                                    "strata generate: WARNING: --batch %d%s: capping slots %d -> %d to leave room for the "
+                                    "expert cache and prompt path (%.2f GiB/slot, %.2f GiB free, %.2f GiB reserved for "
+                                    "cache/prompt/head); use fewer chats or a smaller --max-context\n",
+                                    o.batch, batch_mtp ? " --batch-mtp" : "", fit, max_fit,
+                                    (double) per_slot / 1073741824.0, (double) fb_pre / 1073741824.0,
+                                    (double) keep_free / 1073741824.0);
+                                fit = max_fit;
+                            }
+                        }
+                    }
+                }
             }
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
@@ -10902,9 +10944,10 @@ int main(int argc, char** argv) {
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
                                  "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
                                  "--kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes "
-                                 "%lld MiB now)%s, images on the CPU, or close other programs that use the GPU\n",
+                                 "%lld MiB now)%s%s, images on the CPU, or close other programs that use the GPU\n",
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (mtp_bind >> 20),
+                         o.batch >= 2 ? ", use fewer chats (--batch)" : "",
                          reserve_tip.c_str());
         }
     } else if (multi_gpu && o.expert_cache > 0) {
@@ -15385,7 +15428,8 @@ int main(int argc, char** argv) {
             if (err.find("fit") != std::string::npos && !batch_memory)   // #85: say what frees VRAM
                 std::fprintf(stderr, "strata serve: the GPU has too little free VRAM for the prompt path: turn images "
                                      "off (setup: --vision no), close other programs using the GPU, use a shorter "
-                                     "context, or read prompts in smaller chunks (--prefill 512)\n");
+                                     "context, or read prompts in smaller chunks (--prefill 512)%s\n",
+                             o.batch >= 2 ? "; or use fewer chats (--batch)" : "");
             if (batch_memory)   // (the chunk list has been tried by now, and a failed attempt leaves the pool full: no retry can follow)
                 std::fprintf(stderr, "strata: %d requests at once do not fit in this PC's memory: start with --batch %d\n", o.batch, o.batch - 1);
             return 1;

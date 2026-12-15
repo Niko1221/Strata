@@ -35,6 +35,7 @@ It is an estimate; the engine still says what is short if it is off.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -277,15 +278,82 @@ def drafter_of(args: list) -> str:
     return "mtp" if "--mtp" in a[:-1] else "none"
 
 
+def _qwen4_slot_mib(ctx: int, kv: str = "int8", kv_resident: int = 0) -> tuple[float, float]:
+    """Estimated VRAM (MiB) for one Qwen4-35B-A3B slot session (10 QSA layers + 63 MiB GDN) and one per-slot MTP drafter."""
+    cells = max(int(kv_resident), KV_RESIDENT_MIN) if (kv_resident and 0 < kv_resident < ctx) else ctx
+    kv_per_layer = cells * KV_BYTES.get(kv, 1056) * KV_MEASURED_FACTOR / 2 ** 20
+    idx_mib = ctx * 1280.0 / 2 ** 20
+    slot = 63.0 + 10.0 * kv_per_layer + idx_mib
+    mtp_slot = 24.0 + kv_per_layer + (ctx * 128.0 / 2 ** 20)
+    return slot, mtp_slot
+
+
+def clamp_batch_mtp_parallel(cfg: dict, args: list, vram_mib: float | None, backend: str | None) -> tuple[int | None, str]:
+    """0.2.33 shared fix: clamp ``parallel`` when per-chat MTP (--batch-mtp / STRATA_BATCH_MTP=1) is active so a 24/32 GB card
+    does not die with EngineDied trying to carve 32/64 static 128K slots + per-slot MTP drafters."""
+    n = cfg.get("parallel")
+    if not (isinstance(n, int) and not isinstance(n, bool) and n >= 2):
+        return None, ""
+    if not vram_mib or backend in (None, "", "metal"):
+        return None, ""
+    if cfg.get("layer_split") or "--layer-split" in args:
+        return None, ""
+    if "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0"):
+        return None, ""
+    if os.environ.get("STRATA_SLOT_KV_ELASTIC", "0") not in ("", "0") or os.environ.get("STRATA_SHARED_KV_POOL", "0") not in ("", "0"):
+        return None, ""
+
+    def flag(name):
+        return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+
+    ctx_s = flag("--max-context")
+    ctx = int(ctx_s) if ctx_s and str(ctx_s).isdigit() else 131072
+    res_s = flag("--kv-resident")
+    kv_resident = int(res_s) if res_s and str(res_s).isdigit() else 0
+    reserve_s = flag("--vram-reserve-mib")
+    reserve = int(reserve_s) if reserve_s and str(reserve_s).isdigit() else 700
+    kv = flag("--kv") or "int8"
+    pf = flag("--prefill") or "auto"
+    model = str(cfg.get("model_name") or flag("--native") or "")
+    low = model.lower().replace("_", "-")
+    is_q4 = "qwen4" in low or cfg.get("arch") == "qwen4exp_q4_lite" or "strata-q4-lite" in str(cfg.get("exe") or "")
+    vendor = {"sycl": "intel", "cuda": "cuda", "hip": "hip"}.get(str(backend), "other")
+    if is_q4:
+        slot_mib, mtp_mib = _qwen4_slot_mib(ctx, kv, kv_resident)
+        base = 3600.0 + slot_mib
+        headroom = max(reserve, 300) + PROMPT_BASE_MIB + PROMPT_PER_TOKEN_MIB * min(chunk_of(pf), 2048) + 512.0
+    else:
+        b = slotted_base_mib(model, vendor, drafter_of(args))
+        if b is None:
+            return None, ""
+        slot_mib = session_mib(ctx, kv, kv_resident)
+        mtp_mib = 24.0 + max(0.0, (slot_mib - SESSION_FIXED_MIB) / 13.0)
+        base = float(b) + slot_mib
+        headroom = max(reserve, 300) + PROMPT_BASE_MIB + PROMPT_PER_TOKEN_MIB * min(chunk_of(pf), 2048) + WORKING_CACHE_MIB.get(vendor, 512.0)
+    avail = float(vram_mib) - GAP_MIB.get(vendor, GAP_OTHER_MIB) - base - headroom
+    per_slot = slot_mib + mtp_mib
+    max_fit = int(avail // per_slot) if avail > 0 and per_slot > 0 else 1
+    clamped = max(1, max_fit)
+    if n <= clamped:
+        return None, ""
+    title = str(cfg.get("model_name") or "This model")
+    vram_gb = float(vram_mib) / 1024.0
+    note = (f"{title} on this {vram_gb:.0f} GB card: per-chat MTP (--batch-mtp) fits at most {clamped} parallel "
+            f"chat{'s' if clamped != 1 else ''} at {ctx_label(ctx)} (asked {n}); clamping parallel to {clamped} — "
+            f"use fewer chats or a smaller context")
+    return clamped, note
+
+
 def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None) -> tuple[list, int | None, str]:
     """The engine arguments of one start, moved off the GPU where the card is short: (args, parallel, note).  Never the context (--max-context) and never the number of
-    requests at once: `parallel` comes back None.  The knobs are the backend's (KNOBS): on CUDA the KV window (--kv-resident); on Arc the prompt chunk and the
+    requests at once (except clamping per-chat MTP parallel slots that would otherwise OOM): `parallel` comes back None otherwise.  The knobs are the backend's (KNOBS): on CUDA the KV window (--kv-resident); on Arc the prompt chunk and the
     reserve first.  A value the person set (``user_args``) is kept.  Nothing changes without a single card's memory (several cards, a shared-memory chip: None), on a
     layer split, or for DeepSeek, which size themselves."""
-    n = cfg.get("parallel")
+    clamped_par, clamp_note = clamp_batch_mtp_parallel(cfg, args, vram_mib, backend)
+    n = clamped_par if clamped_par is not None else cfg.get("parallel")
     n = n if isinstance(n, int) and not isinstance(n, bool) and n >= 2 else 0
     if not vram_mib or backend in (None, "", "metal"):
-        return args, None, ""
+        return args, clamped_par, clamp_note
     if cfg.get("layer_split") or "--layer-split" in args:
         return args, None, ""
 
@@ -309,8 +377,9 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
               ctx_fixed=True, reserve_fixed=(vendor in SINGLE_MEASURED_VENDORS) or ("--vram-reserve-mib" in user),
               prefill_fixed=not str(pf).startswith("auto"), slots=n, kv_resident=kv_resident, drafter=drafter_of(args),
               kv_fixed="--kv-resident" in user)
+    note = " ".join(x for x in (clamp_note, fr.line) if x)
     if not fr.changed:
-        return args, None, fr.line
+        return args, clamped_par, note
     out = list(args)
     if fr.kv_resident is not None:
         if "--kv-resident" in out:
@@ -324,7 +393,7 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
             out[out.index("--vram-reserve-mib") + 1] = str(fr.reserve_mib)
         else:
             out += ["--vram-reserve-mib", str(fr.reserve_mib)]
-    return out, None, fr.line
+    return out, clamped_par, note
 
 
 def fit_context(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mib: int = 300, vendor: str = "intel") -> int:
