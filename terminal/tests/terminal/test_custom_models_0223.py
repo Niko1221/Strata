@@ -473,7 +473,8 @@ class SetupRunConfig(Base):
         a = namespace(gguf_dir=str(weights), custom_label="Tune", custom_source=str(weights), models_dir=str(self.data_dir / "models"))
         self.install_inkling(a)
         cfg = json.loads((self.install_dir / "strata-inkling-2-mini-custom-tune.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg["drafting"], "off")                                               # no dflash2.safetensors beside it: the existing rule
+        self.assertEqual(cfg["drafting"], "auto")          # no dflash2.safetensors beside it: the choice is kept (0.2.32, 79f5a25bf5); each start says --draft off while the file is missing (serve/inkling_kind)
+        self.assertNotIn("--draft", [str(x) for x in cfg.get("args") or []])
         (folder / inkling_family.DFLASH2_FILE).write_bytes(b"x")
         with mock.patch.object(inkling_family, "dflash2_sidecar", return_value=folder / inkling_family.DFLASH2_FILE), \
              mock.patch.object(setup, "inkling_fetch_dflash2", return_value=folder / inkling_family.DFLASH2_FILE):
