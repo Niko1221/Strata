@@ -54,7 +54,7 @@ import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
 import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
 import { CopyBtn } from '../components/CopyBtn';
-import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
+import { INPUT_WINDOW_MS, KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, nextPinnedScrollTop, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
 import { useLocation } from '../lib/router';
 import { composerSends } from '../lib/shortcut-bindings';
@@ -451,20 +451,76 @@ export function ChatScreen() {
         const inner = el?.querySelector('.chat__inner');
         if (!el || !inner)
             return undefined;
-        const ro = new ResizeObserver(() => {
+        // Monotonic min-height ratchet on the active streaming assistant turn so collapsing
+        // reasoning/tool cards cannot shrink the transcript mid-stream and clamp/bounce the viewport (#9893).
+        let rafId = 0;
+        let ratchetEl: HTMLElement | null = null;
+        let ratchetHeight = 0;
+        const clearRatchet = () => {
+            if (ratchetEl)
+                ratchetEl.style.minHeight = '';
+            ratchetEl = null;
+            ratchetHeight = 0;
+        };
+        const updateRatchet = () => {
+            const active = inner.querySelector<HTMLElement>('.st-msg--assistant[data-streaming="true"]');
+            if (active) {
+                if (active !== ratchetEl) {
+                    clearRatchet();
+                    ratchetEl = active;
+                }
+                const h = active.offsetHeight;
+                if (h > ratchetHeight) {
+                    ratchetHeight = h;
+                    active.style.minHeight = `${h}px`;
+                }
+            }
+            else if (ratchetEl) {
+                clearRatchet();
+            }
+        };
+        const flushResize = () => {
+            rafId = 0;
+            updateRatchet();
             if (pinned.current && readerHasSelection(el)) {
                 // Words are selected: the view stays where they are (#3818); the way back to the newest message is offered.
                 pinned.current = false;
                 setAwayFromBottom(distanceFromBottom(el) > PILL_DISTANCE);
             }
-            if (pinned.current)
-                el.scrollTop = el.scrollHeight;
+            if (pinned.current && Date.now() - readerInput.current > INPUT_WINDOW_MS) {
+                const next = nextPinnedScrollTop(el, streamingRef.current);
+                if (next !== null)
+                    el.scrollTop = next;
+            }
             setLastPromptOff(promptOffset(el));
+        };
+        const scheduleResize = () => {
+            if (!rafId)
+                rafId = requestAnimationFrame(flushResize);
+        };
+        const ro = new ResizeObserver(() => {
+            updateRatchet();
+            scheduleResize();
         });
+        const mo = typeof MutationObserver !== 'undefined'
+            ? new MutationObserver(() => {
+                if (!inner.querySelector('.st-msg--assistant[data-streaming="true"]') && ratchetEl) {
+                    clearRatchet();
+                    scheduleResize();
+                }
+            })
+            : null;
         ro.observe(inner);
         // The scroller itself shrinks when a question appears above the message box (the approval dock): keep the end in view then too.
         ro.observe(el);
-        return () => ro.disconnect();
+        mo?.observe(inner, { subtree: true, attributes: true, attributeFilter: ['data-streaming'] });
+        return () => {
+            if (rafId)
+                cancelAnimationFrame(rafId);
+            clearRatchet();
+            ro.disconnect();
+            mo?.disconnect();
+        };
     }, [session?.id, session?.messages.length === 0]);
     const textarea = useRef<HTMLTextAreaElement>(null);
     const remote = useStore(s => s.remoteModel), providers = useStore(s => s.providers);
@@ -490,8 +546,16 @@ export function ChatScreen() {
             pinned.current = false;
             setAwayFromBottom(distanceFromBottom(el) > PILL_DISTANCE);
         }
-        if (pinned.current || sent)
-            scrollToLatest();
+        if (pinned.current || sent) {
+            if (sent) {
+                scrollToLatest();
+            }
+            else if (Date.now() - readerInput.current > INPUT_WINDOW_MS) {
+                const next = nextPinnedScrollTop(el, streamingRef.current);
+                if (next !== null)
+                    el.scrollTop = next;
+            }
+        }
         setLastPromptOff(promptOffset(el));
     }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest]);
     // Scroll position is remembered per conversation, so returning to one puts you
@@ -668,7 +732,7 @@ export function ChatScreen() {
             // The threshold has to tolerate the height estimate moving under
             // us, or the pill flickers as turns render during a scroll.
             const distance = distanceFromBottom(el);
-            pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current);
+            pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current, streamingRef.current);
             setAwayFromBottom(distance > PILL_DISTANCE);
             setLastPromptOff(promptOffset(el));
         }} onWheel={(e) => {
