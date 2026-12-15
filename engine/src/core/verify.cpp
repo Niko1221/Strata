@@ -4274,18 +4274,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             } else
 #endif
-            bool ac_ran = false;
+            {   // braces: on CUDA q4_lite this block is the body of the sh9 `else` above (the base had one statement there)
+                bool ac_ran = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-            if (moe_ac_done_[grp] && lay.native) {
-                const auto& f = lay.fmt[(size_t) l];
-                NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
-                ac_ran = native_expert_grouped_atomic_r97(L, p_ptr, p_start, p_counts, p_dst, p_tok, w_ + tb * K,
-                                                          cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36,
-                                                          hit_scratch_, bo_ + tb * N, cs);
-                if (!ac_ran) { err = "verify: moe_ac_done refused"; return false; }
-            }
+                if (moe_ac_done_[grp] && lay.native) {
+                    const auto& f = lay.fmt[(size_t) l];
+                    NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                    ac_ran = native_expert_grouped_atomic_r97(L, p_ptr, p_start, p_counts, p_dst, p_tok, w_ + tb * K,
+                                                              cap, cap, nat_xq_ + (size_t) tb * (N / 32) * 36,
+                                                              hit_scratch_, bo_ + tb * N, cs);
+                    if (!ac_ran) { err = "verify: moe_ac_done refused"; return false; }
+                }
 #endif
-            if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
+                if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
+            }
             stamp(l, 20, grp);
         } else if (dev_hits) {
             strata::dispatch::note("experts layer: partial residency, device_hits_plan (--pcie-frac 0: no flagA/flagB spins, no PCIe staging)");
