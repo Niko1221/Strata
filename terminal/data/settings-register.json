@@ -37612,6 +37612,64 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KQP_B70",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2985,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "last_commit": "",
+   "first_release": "",
+   "status": "opt-in",
+   "owner": "kqp-intel",
+   "note": "Opt-in Intel Arc Pro B70 (Xe2 BMG-G31, >=28 GiB VRAM) K-Quant Parallel optimizations (KqSplit<10/11> Q2_K/Q3_K, SG16 E4/E2 fused GU+SwiGLU+Q8_1 and Down, paired HV=32 GDN prefill, zero-wait verify staging, multi-slot batching). Per-device matched; off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQP_B70_EXACT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2986,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "last_commit": "",
+   "first_release": "",
+   "status": "opt-in",
+   "owner": "kqp-intel",
+   "note": "Exactness guard paired with STRATA_KQP_B70=1: forces strictly bit-exact / 0-ULP kernel paths on Intel Arc Pro B70.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KQ_GU_LANES",
    "backends": [
     "sycl"

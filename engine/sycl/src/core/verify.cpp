@@ -7,6 +7,7 @@
 #include "strata/sycl_doorbell.hpp"
 #include "strata/core/window_wait.hpp"
 #include "strata/sycl_queue.hpp"
+#include "strata/kqp_b70.hpp"
 #include "strata/kprof.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/verify.hpp"
@@ -608,6 +609,7 @@ Verifier::~Verifier() try {
     }
     if (cs_) cs_->wait();
     if (slot_hist_d_ != nullptr && cs_) { try { sycl::free(slot_hist_d_, *cs_); } catch (...) {} slot_hist_d_ = nullptr; }
+    if (slot_hist_h_ != nullptr && cs_) { try { sycl::free(slot_hist_h_, *cs_); } catch (...) {} slot_hist_h_ = nullptr; }
     if (sh_cs_) sh_cs_->wait();
     for (auto& e : exec_)
         if (e) delete (e);
@@ -1342,7 +1344,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     const char* e = std::getenv("STRATA_BATCH_GDN_GROUPS");
                     return e != nullptr && std::atoi(e) != 0;
                 }();
-                if (batch_rec_ && gdn_groups_on && te - tb <= 8) {
+                const bool use_gdn_groups = gdn_groups_on ||
+                                            strata::kqp_b70::subfeature(cs->get_device(), "STRATA_BATCH_GDN_GROUPS");
+                if (batch_rec_ && use_gdn_groups && te - tb <= 8) {
                     GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -1552,7 +1556,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     const char* e = std::getenv("STRATA_BATCH_ATTN_ROWS");
                     return e != nullptr && std::atoi(e) != 0;
                 }();
-                bool rows_ok = batch_rec_ && attn_rows && te - tb <= kAttnRowsMax;
+                const bool use_attn_rows = attn_rows ||
+                                           strata::kqp_b70::subfeature(cs->get_device(), "STRATA_BATCH_ATTN_ROWS");
+                bool rows_ok = batch_rec_ && use_attn_rows && te - tb <= kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 if (rows_ok) {
                     const int n_rows = te - tb;
@@ -1750,13 +1756,15 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
             // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
             // native_quantize_q8_1 write the same bytes)
+            const bool qdedup_on = g_qdedup() ||
+                                   strata::kqp_b70::subfeature(cs->get_device(), "STRATA_VERIFY_QDEDUP");
 #if defined(STRATA_HAVE_Q4S)
             const bool is_q4s = strata::kernels::cpu::expert_layout().native &&
                                 (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
                                 strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
-            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
+            qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
 #else
-            qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
+            qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
@@ -3741,6 +3749,8 @@ bool Verifier::capture_commit_batch(const int *rows, int S, int hbase,
                     const char* e = std::getenv("STRATA_BATCH_GDN_GROUPS");
                     return e != nullptr && std::atoi(e) != 0;
                 }();
+                const bool use_gdn_groups = gdn_groups_on ||
+                                            strata::kqp_b70::subfeature(cs_->get_device(), "STRATA_BATCH_GDN_GROUPS");
                 bool one_row = S <= 8;
                 for (int t = 1; one_row && t < S; ++t) one_row = rows[t] != rows[t - 1];
                 GdnGroups gg;
@@ -3753,7 +3763,7 @@ bool Verifier::capture_commit_batch(const int *rows, int S, int hbase,
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                     (int) C, keep, cs_);
-                    if (gdn_groups_on && one_row) {
+                    if (use_gdn_groups && one_row) {
                         gg.state[gg.n] = state;
                         gg.keep[gg.n] = keep;
                         gg.first[gg.n] = first;
@@ -4201,9 +4211,122 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+Verifier::HeadDemand Verifier::classify_batch_head_demand(int S) const {
+    int n_sampled = 0;
+    for (int t = 0; t < S; ++t) {
+        const strata::kernels::SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 &&
+                         (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (!((sp.greedy || sp.temperature <= 0.0f) && !pen)) ++n_sampled;
+    }
+    if (n_sampled == 0) return HeadDemand::GreedyOnly;
+    if (n_sampled == S) return HeadDemand::AllSampled;
+    return HeadDemand::Mixed;
+}
+
 bool Verifier::sample_rows(int S, std::string &err) try {
-    bool any = false;
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
+    if (strata::kqp_b70::enabled(cs_->get_device())) {
+        // Track A1 + §3.6 (STRATA_KQP_B70=1): early head output demand classification and zero-wait batched
+        // penalty-history staging in persistent pinned host memory (one async H2D copy per window, zero waits in loop).
+        const HeadDemand demand = classify_batch_head_demand(S);
+        if (demand == HeadDemand::GreedyOnly) {
+            ++head_demand_greedy_;
+            return true;   // all rows keep the window's argmax token untouched; zero allocs, zero sync
+        }
+        if (demand == HeadDemand::AllSampled) ++head_demand_sampled_;
+        else ++head_demand_mixed_;
+
+        int row_hlen[8] = {};
+        size_t row_off[8] = {};
+        size_t total_need = 0;
+        int distinct_hlens[8] = {};
+        int n_distinct = 0;
+        for (int t = 0; t < S; ++t) {
+            const strata::kernels::SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
+            const bool pen = sp.penalty_last_n > 0 &&
+                             (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+            if (!pen) continue;
+            const int hl = std::min(sp.penalty_last_n, kSlotHistMax);
+            row_hlen[t] = hl;
+            row_off[t] = total_need;
+            total_need += (size_t) hl;
+            bool seen = false;
+            for (int i = 0; i < n_distinct; ++i)
+                if (distinct_hlens[i] == hl) { seen = true; break; }
+            if (!seen) distinct_hlens[n_distinct++] = hl;
+        }
+        if (total_need > 0) {
+            const OnDevice on_hist(device_);
+            if (slot_hist_h_cap_ < total_need) {
+                if (slot_hist_h_ != nullptr) sycl::free(slot_hist_h_, *cs_);
+                slot_hist_h_ = sycl::malloc_host<int32_t>(total_need, *cs_);
+                if (slot_hist_h_ == nullptr) {
+                    slot_hist_h_cap_ = 0;
+                    err = "verify batch: the pinned penalty-history allocation failed";
+                    return false;
+                }
+                slot_hist_h_cap_ = total_need;
+            }
+            if (slot_hist_cap_ < total_need) {
+                if (slot_hist_d_ != nullptr) sycl::free(slot_hist_d_, *cs_);
+                slot_hist_d_ = sycl::malloc_device<int32_t>(total_need, *cs_);
+                if (slot_hist_d_ == nullptr) {
+                    slot_hist_cap_ = 0;
+                    err = "verify batch: the penalty-history allocation failed";
+                    return false;
+                }
+                slot_hist_cap_ = total_need;
+            }
+            std::vector<const int32_t*> tails(slots_.size(), nullptr);
+            std::vector<int64_t> n_tails(slots_.size(), 0);
+            for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
+                tails[b] = slot_tail_[b].data();
+                n_tails[b] = (int64_t) slot_tail_[b].size();
+            }
+            if (n_distinct == 1 && total_need == (size_t) S * (size_t) distinct_hlens[0]) {
+                // Common case: every row uses the same penalty window -> build directly into pinned buffer once.
+                const int hl = distinct_hlens[0];
+                std::fill(slot_hist_h_, slot_hist_h_ + total_need, -1);
+                strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hl,
+                                                   slot_hist_h_);
+            } else {
+                // Mixed penalty lengths or mixed penalized/unpenalized rows: build once per distinct hlen and pack.
+                std::vector<int32_t> tmp;
+                for (int d = 0; d < n_distinct; ++d) {
+                    const int hl = distinct_hlens[d];
+                    tmp.assign((size_t) S * (size_t) hl, -1);
+                    strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hl,
+                                                       tmp.data());
+                    for (int t = 0; t < S; ++t) {
+                        if (row_hlen[t] == hl)
+                            std::memcpy(slot_hist_h_ + row_off[t], tmp.data() + (size_t) t * (size_t) hl,
+                                        (size_t) hl * sizeof(int32_t));
+                    }
+                }
+            }
+            // Single asynchronous H2D copy for the entire window (in-order queue orders all sample_tokens after it).
+            cs_->memcpy(slot_hist_d_, slot_hist_h_, total_need * sizeof(int32_t));
+        }
+        bool any = false;
+        for (int t = 0; t < S; ++t) {
+            strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+            const int hlen = row_hlen[t];
+            if ((sp.greedy || sp.temperature <= 0.0f) && hlen == 0) continue;
+            sp.counter = (uint64_t) last_pos_b_[t];
+            const int32_t* hist = hlen > 0 ? (slot_hist_d_ + row_off[t]) : nullptr;
+            if (hlen == 0) sp.penalty_last_n = 0;
+            strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist,
+                                           hlen, sp, m_out_ + t, cs_);
+            any = true;
+        }
+        if (any && DPCT_CHECK_ERROR(cs_->wait()) != 0) {
+            err = "verify batch: the row sampling failed";
+            return false;
+        }
+        return true;
+    }
+    bool any = false;
     std::vector<int32_t> hrows;
     std::vector<const int32_t*> tails(slots_.size(), nullptr);
     std::vector<int64_t> n_tails(slots_.size(), 0);
