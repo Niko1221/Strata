@@ -172,6 +172,7 @@ struct Ep2StampAccum {
     double total_gpu_ms[2] = {};
     int64_t commit_n = 0;
     double commit_ms = 0.0;
+    double emit_ms = 0.0;
     int64_t draft_n = 0;
     double draft_ms = 0.0;
 };
@@ -753,8 +754,8 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
     if (in.multi_gpu) return {false, "STRATA_EP2=1 cannot be combined with --layer-split"};
     if (in.has_peer_device) return {false, "STRATA_EP2=1 cannot be combined with --peer-device"};
     if (in.pipeline_windows > 0) return {false, "STRATA_EP2=1 cannot be combined with --pipeline-windows"};
-    if (in.batch > 8 || (in.batch > 1 && !in.has_mtp && !in.has_dflash2))
-        return {false, "STRATA_EP2=1 supports up to eight slots with a batch drafter"};
+    if (in.batch > 8)
+        return {false, "STRATA_EP2=1 supports up to eight slots"};
     if (!in.native_pack) return {false, "STRATA_EP2=1 requires a native (IQ/GGUF) pack"};
     if (!in.has_native_head) return {false, "STRATA_EP2=1 requires the native output head"};
     if (in.loop_on) return {false, "STRATA_EP2=1 does not support looped adapters"};

@@ -315,6 +315,15 @@ template<class Byte>
 bool split_transfer(const Ep2KvSplit& split, size_t part, size_t bytes, size_t pages,
                     Byte* image, size_t n, size_t at, std::string& error) {
     if (!n) return true;
+    if (part == 4) {
+        const int owner = split.index_rank;
+        auto* pool = split.rank[owner]->idx_pooled;
+        if (!pool || at > bytes || n > bytes - at) { error = "invalid split index extent"; return false; }
+        OnDevice on(split.dev[owner]);
+        auto* ptr = reinterpret_cast<uint8_t*>(pool) + at;
+        if constexpr (std::is_const_v<Byte>) return transfer(ptr, image, n, error);
+        else return transfer(image, ptr, n, error);
+    }
     if (!pages || bytes % pages || at > bytes || n > bytes - at) {
         error = "conversation snapshot: invalid split plane extent";
         return false;
@@ -503,7 +512,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
-        if (st.kv_external && i < 4) {
+        if (st.kv_external) {
             dst[i]->resize_for_overwrite(sizes[i]);
             if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                     return split_transfer(*st.ep2_kv, i, sizes[i], l.cells / l.page_size, p, n, at, error);
@@ -617,7 +626,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
         if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
-        if (sizes[i] && !dst[i] && !(st.kv_external && i < 4)) { error = "conversation snapshot: missing target state buffer"; return false; }
+        if (sizes[i] && !dst[i] && !(st.kv_external)) { error = "conversation snapshot: missing target state buffer"; return false; }
     return true;
 }
 
@@ -719,7 +728,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
-        if (i < 4 && (from.kv_external || to.kv_external)) {
+        if (from.kv_external || to.kv_external) {
             const auto pages = lf.cells / lf.page_size;
             std::vector<uint8_t> buf(std::min<size_t>(sizes[i], 1 << 20));
             for (size_t at = 0; at < sizes[i];) {
@@ -787,7 +796,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                if (st.kv_external && i < 4)
+                if (st.kv_external)
                     return split_transfer(*st.ep2_kv, i, src[i]->size(), image.cells / image.page_size, p, n, at, error);
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
@@ -835,7 +844,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                if (st.kv_external && i < 4)
+                if (st.kv_external)
                     return split_transfer(*st.ep2_kv, i, src[i]->size(), image.cells / image.page_size, p, n, at, error);
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
@@ -1104,7 +1113,7 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     auto why = std::make_shared<std::string>();
     s.read = [src, sizes, why, split = st.kv_external ? st.ep2_kv : nullptr, pages = l.cells / l.page_size](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
-        if (split && part < 4)
+        if (split)
             return split_transfer(*split, part, sizes[part], pages, static_cast<uint8_t*>(dst), n, offset, *why);
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
@@ -1122,7 +1131,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash, size_t part = 4, size_t at = 0, size_t total = 0) {
         for (size_t offset = 0; offset < bytes;) {
             const size_t n = std::min(buffer.size(), bytes - offset);
-            if (st.kv_external && part < 4) {
+            if (st.kv_external) {
                 if (!split_transfer(*st.ep2_kv, part, total, image.cells / image.page_size, buffer.data(), n, at + offset, error)) return false;
             } else if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + at + offset, n, error)) return false;
             if (std::memcmp(buffer.data(), expected + offset, n) != 0) {

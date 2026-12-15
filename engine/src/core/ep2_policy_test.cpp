@@ -150,7 +150,11 @@ int main() {
         Ep2PolicyInput bad = ok_in;
         bad.batch = 2;
         bad.has_mtp = false;
-        check(!ep2_check(bad).ok, "undrafted batching refused");
+        check(ep2_check(bad).ok, "two target-only slots");
+        bad.batch = 8;
+        check(ep2_check(bad).ok, "eight target-only slots");
+        bad.batch = 9;
+        check(!ep2_check(bad).ok, "nine target-only slots refused");
         bad.has_mtp = true;
         bad.batch = 8;
         check(ep2_check(bad).ok, "eight MTP slots");

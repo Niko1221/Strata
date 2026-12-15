@@ -4,6 +4,7 @@
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -34,6 +35,12 @@ void ep2_transfer_gdn(float* full, float* local, float* staged, int layers,
                       Ep2GdnTransfer layout, bool split, void* stream) {
     const dim3 grid((layout.stride + 255) / 256, layers, 2);
     ep2_transfer_gdn_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(full, local, staged, layout, split);
+}
+
+bool ep2_bf16_wire() {
+    const char* deterministic = std::getenv("STRATA_DETERMINISTIC");
+    const char* wire = std::getenv("STRATA_EP2_AR_BF16");
+    return wire && *wire == '1' && !(deterministic && *deterministic && *deterministic != '0');
 }
 
 namespace {
@@ -100,6 +107,25 @@ ep2_prologue_copy_kernel(uint32_t* __restrict__ d_win_gen, uint32_t* __restrict_
 static constexpr int kArBlocks = 4;
 static_assert(2 * kArBlocks * sizeof(uint32_t) <= 64);
 
+union WirePair { __nv_bfloat162 pair; unsigned bits; };
+__device__ inline unsigned wire_bits(float x, float y) {
+    return WirePair{__floats2bfloat162_rn(x, y)}.bits;
+}
+__device__ inline float2 wire_values(unsigned bits) {
+    WirePair p{};
+    p.bits = bits;
+    return __bfloat1622float2(p.pair);
+}
+__device__ inline uint2 pack_wire(float4 a) {
+    return make_uint2(wire_bits(a.x, a.y),
+                      wire_bits(a.z, a.w));
+}
+__device__ inline float4 unpack_wire(uint2 a) {
+    const float2 xy = wire_values(a.x);
+    const float2 zw = wire_values(a.y);
+    return make_float4(xy.x, xy.y, zw.x, zw.y);
+}
+
 template <bool Stamped>
 __global__ void __launch_bounds__(256)
 ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict__ peer_buf,
@@ -108,7 +134,7 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
                          uint32_t* __restrict__ err_flag, const uint32_t* __restrict__ d_win_gen,
                          uint32_t step, int rank, unsigned long long timeout_cycles,
                          unsigned long long* __restrict__ spin_ns,
-                         unsigned long long* __restrict__ stamp_out) {
+                         unsigned long long* __restrict__ stamp_out, bool bf16) {
     __shared__ int s_err;
     // Timing samples use stripe zero. Each rank has a single set of counters.
     if (blockIdx.x != 0) spin_ns = nullptr;
@@ -125,7 +151,10 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
     const int n4 = n_floats >> 2;
     const float4* x4 = reinterpret_cast<const float4*>(x);
     float4* p4 = reinterpret_cast<float4*>(peer_buf + (size_t) slot * (size_t) stride_floats);
-    for (int i = first; i < n4; i += stride) p4[i] = x4[i];
+    for (int i = first; i < n4; i += stride) {
+        if (bf16) reinterpret_cast<uint2*>(p4)[i] = pack_wire(x4[i]);
+        else p4[i] = x4[i];
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
@@ -158,8 +187,8 @@ ep2_allreduce_f32_kernel(float* __restrict__ x, int n_floats, float* __restrict_
     const float4* l4 = reinterpret_cast<const float4*>(local_buf + (size_t) slot * (size_t) stride_floats);
     float4* x4_out = reinterpret_cast<float4*>(x);
     for (int i = first; i < n4; i += stride) {
-        const float4 a = x4[i];
-        const float4 b = __ldcv(l4 + i);
+        const float4 a = bf16 ? unpack_wire(pack_wire(x4[i])) : x4[i];
+        const float4 b = bf16 ? unpack_wire(__ldcv(reinterpret_cast<const uint2*>(l4) + i)) : __ldcv(l4 + i);
         x4_out[i] = rank == 0
                         ? make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
                         : make_float4(b.x + a.x, b.y + a.y, b.z + a.z, b.w + a.w);
@@ -625,11 +654,11 @@ void ep2_allreduce_f32(float* x, int n_floats, float* peer_buf, const float* loc
     if (stamp_out != nullptr) {
         ep2_allreduce_f32_kernel<true><<<kArBlocks, 256, 0, (cudaStream_t) stream>>>(
             x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
-            d_win_gen, step, rank, timeout_cycles, spin_ns, stamp_out);
+            d_win_gen, step, rank, timeout_cycles, spin_ns, stamp_out, ep2_bf16_wire());
     } else {
         ep2_allreduce_f32_kernel<false><<<kArBlocks, 256, 0, (cudaStream_t) stream>>>(
             x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
-            d_win_gen, step, rank, timeout_cycles, spin_ns, nullptr);
+            d_win_gen, step, rank, timeout_cycles, spin_ns, nullptr, ep2_bf16_wire());
     }
     check("ep2_allreduce_f32");
 }
@@ -767,9 +796,9 @@ __global__ void share_selection_kernel(int32_t* ids, const int32_t* steps, int32
     }
 }
 
-void ep2_share_selection(int32_t* ids, const int32_t* steps, int32_t* mailbox, int width, int rows, int rank,
+void ep2_share_selection(int32_t* ids, const int32_t* steps, int32_t* mailbox, int width, int rows, int rank, int owner_rank,
                          uint32_t* error, const uint32_t* generation, unsigned long long timeout, void* stream) {
-    share_selection_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(ids, steps, mailbox, width, rank, error, generation, timeout);
+    share_selection_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(ids, steps, mailbox, width, rank - owner_rank, error, generation, timeout);
     check("ep2_share_selection");
 }
 
@@ -1133,7 +1162,7 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                                  uint32_t step, int rank, unsigned long long timeout_cycles,
                                  unsigned long long* __restrict__ spin_miss_ns,
                                  unsigned long long* __restrict__ spin_ar_ns,
-                                 unsigned long long* __restrict__ stamp_out) {
+                                 unsigned long long* __restrict__ stamp_out, bool bf16) {
     __shared__ uint8_t s_hit[64];
     __shared__ uint8_t s_miss[64];
     __shared__ float s_w[64];
@@ -1261,7 +1290,8 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
             }
         }
         acc[idx] = a;
-        p4[i] = a;
+        if (bf16) reinterpret_cast<uint2*>(p4)[i] = pack_wire(a);
+        else p4[i] = a;
     }
     __syncthreads();
 
@@ -1298,8 +1328,8 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
     float4* bo4 = reinterpret_cast<float4*>(bo_out);
     idx = 0;
     for (int i = first; i < n4; i += stride, ++idx) {
-        const float4 a = acc[idx];
-        const float4 b = __ldcv(l4 + i);
+        const float4 a = bf16 ? unpack_wire(pack_wire(acc[idx])) : acc[idx];
+        const float4 b = bf16 ? unpack_wire(__ldcv(reinterpret_cast<const uint2*>(l4) + i)) : __ldcv(l4 + i);
         bo4[i] = rank == 0
                      ? make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
                      : make_float4(b.x + a.x, b.y + a.y, b.z + a.z, b.w + a.w);
@@ -1337,13 +1367,13 @@ void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out, ep2_bf16_wire());
     } else {
         ep2_moe_combine_allreduce_kernel<max_v4, false><<<kArBlocks, 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
-            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, nullptr);
+            step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, nullptr, ep2_bf16_wire());
     }
     check("ep2_moe_combine_allreduce");
 }

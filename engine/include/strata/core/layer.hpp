@@ -210,6 +210,7 @@ bool layer_shared_early();
 struct QsaState;
 
 struct Ep2KvSplit {
+    int index_rank = 0;
     QsaState* rank[2] = {nullptr, nullptr};
     int dev[2] = {-1, -1};
     bool p2p = false;

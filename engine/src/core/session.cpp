@@ -1,5 +1,6 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include "strata/core/tp_partition.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -52,7 +53,17 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float);
 }
 
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+// External KV uses one GPU0 staging plane for all GPU1 index layers.
+static uint64_t session_qsa_bytes(const ModelGeometry& g, int64_t cells, int64_t count, const SessionState* shared) {
+    uint64_t bytes = 0;
+    for (int64_t j = 0; j < count; ++j) {
+        const bool stage = qsa_kv_external() && index_owner(j, 2) && (shared || j != 1);
+        bytes += qsa_state_bytes(g, cells, !shared && !j, 0, !stage);
+    }
+    return bytes;
+}
+
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi, const SessionState* shared) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -72,7 +83,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
-        n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+        n += session_qsa_bytes(g, max_cells, q_n, shared);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -81,7 +92,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+                      int64_t layer_lo, int64_t layer_hi, const SessionState* shared) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -123,8 +134,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    if (shared && (!qsa_kv_external() || shared->max_cells != max_cells || !shared->qsa_states ||
+                   shared->qsa_alloc != s.qsa_alloc || shared->qsa_ord0 != s.qsa_ord0)) return 0;
+    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? session_qsa_bytes(g, max_cells, s.qsa_alloc, shared) : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
     s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
@@ -136,10 +148,14 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
-    for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
-            return 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const auto& primary = shared ? *shared : s;
+        const auto* rope = (shared || j) ? &primary.qsa_states[s.qsa_ord0] : nullptr;
+        const auto* stage = qsa_kv_external() && index_owner(j, 2) && (shared || j != 1)
+                                ? &primary.qsa_states[s.qsa_ord0 + 1] : nullptr;
+        if (!qsa_state_init(g, max_cells, qp, s.qsa_states[s.qsa_ord0 + j], rope, 0, stage)) return 0;
+        qp += qsa_state_bytes(g, max_cells, !rope, 0, !stage);
+    }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));

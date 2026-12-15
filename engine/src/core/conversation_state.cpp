@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/on_device.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -58,6 +59,35 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool que
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
     return false;
+}
+
+// On odd EP2 layers the local pool is shared prefill scratch. Only the owner
+// holds the row that a checkpoint rewind must restore.
+bool restore_pooled_row(const QsaState& st, size_t row, const void* src, size_t bytes,
+                        std::string& error, bool from_device, bool queued = false) {
+    const size_t offset = row * (bytes / sizeof(float));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_CPU)
+    if (st.kv_external && st.ep2_kv && st.ep2_kv->index_rank != 0) {
+        const auto& split = *st.ep2_kv;
+        const int owner = split.index_rank;
+        if (owner != 1 || split.dev[owner] < 0 || !split.rank[owner] || !split.rank[owner]->idx_pooled ||
+            split.rank[owner]->idx_pooled_rows <= (int64_t) row)
+            return fail(error, "invalid split index row");
+        // WDDM may lack peer access. Complete both legs even for queued copies:
+        // the caller drains only the local device and the bounce buffer is temporary.
+        std::vector<uint8_t> bounce;
+        if (from_device) {
+            bounce.resize(bytes);
+            if (!copy(bounce.data(), src, bytes, error)) return false;
+            src = bounce.data();
+        }
+        OnDevice on(split.dev[owner]);
+        return copy(split.rank[owner]->idx_pooled + offset, src, bytes, error);
+    }
+#else
+    (void) from_device;
+#endif
+    return copy(st.idx_pooled + offset, src, bytes, error, queued);
 }
 
 // The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
@@ -478,7 +508,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (!restore_pooled_row(st, row, c.dead.data() + j * z.dead, z.dead, error, false)) return false;
         }
     }
     const size_t tokens = c.ids.size();
@@ -510,7 +540,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            if (!restore_pooled_row(b, row, a.idx_dead, zf.dead, error, true, queued)) return false;
         }
     }
     const size_t tokens = ids.size();

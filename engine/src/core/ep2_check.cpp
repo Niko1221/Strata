@@ -243,7 +243,8 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
         int64_t b0 = 0, nb = 0;
     };
     auto save_idx = [&](int dev, const QsaState& st) -> IdxSnap {
-        IdxSnap sn;
+        IdxSnap sn{};
+        if (!st.idx_pooled) return sn;  // only the owner appends this index
         sn.tail.resize((size_t) TS);
         sn.dead.resize((size_t) ID);
         sn.b0 = pos0 / sh.idx_block;
@@ -258,6 +259,7 @@ bool Ep2Decode::run_check_first_token(int32_t token, int64_t pos0, ExpertDispatc
         return sn;
     };
     auto restore_idx = [&](int dev, QsaState& st, const IdxSnap& sn) {
+        if (!st.idx_pooled) return;
         OnDevice on(dev);
         cudaMemcpy(st.idx_tail, sn.tail.data(), (size_t) TS * sizeof(float), cudaMemcpyHostToDevice);
         cudaMemcpy(st.idx_dead, sn.dead.data(), (size_t) ID * sizeof(float), cudaMemcpyHostToDevice);
@@ -788,6 +790,7 @@ bool Ep2Decode::prepare_check_window(int T, const int32_t* tokens, int64_t pos0,
     multi_chk_.ref_gdn0.resize((size_t) T);
     multi_chk_.ref_gdn_last.resize((size_t) T);
     multi_chk_.ref_qsa0_tail.resize((size_t) T);
+    multi_chk_.ref_qsa1_tail.resize((size_t) T);
     if (ple_enabled_) multi_chk_.ref_ple_hist.resize((size_t) T);
 
     int32_t* const ref_pos_k = ref.pos + NH;
@@ -1033,6 +1036,7 @@ bool Ep2Decode::prepare_check_window(int T, const int32_t* tokens, int64_t pos0,
             multi_chk_.ref_gdn0[(size_t) t].resize((size_t) gdn_full_floats);
             multi_chk_.ref_gdn_last[(size_t) t].resize((size_t) gdn_full_floats);
             multi_chk_.ref_qsa0_tail[(size_t) t].resize((size_t) TS);
+            multi_chk_.ref_qsa1_tail[(size_t) t].resize((size_t) TS);
             cudaMemcpy(multi_chk_.ref_R[(size_t) t].data(), ref.R, (size_t) (HC * N) * sizeof(float), cudaMemcpyDeviceToHost);
             cudaMemcpy(multi_chk_.ref_logits[(size_t) t].data(), ref.logits, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost);
             cudaMemcpy(multi_chk_.ref_gdn0[(size_t) t].data(), ss0_->gdn_state, (size_t) gdn_full_floats * sizeof(float), cudaMemcpyDeviceToHost);
@@ -1040,6 +1044,7 @@ bool Ep2Decode::prepare_check_window(int T, const int32_t* tokens, int64_t pos0,
                        ss0_->gdn_state + (size_t) (nG - 1 - ss0_->gdn_ord0) * gdn_full_floats,
                        (size_t) gdn_full_floats * sizeof(float), cudaMemcpyDeviceToHost);
             cudaMemcpy(multi_chk_.ref_qsa0_tail[(size_t) t].data(), ss0_->qsa_states[0].idx_tail, (size_t) TS * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(multi_chk_.ref_qsa1_tail[(size_t) t].data(), ss0_->qsa_states[1].idx_tail, (size_t) TS * sizeof(float), cudaMemcpyDeviceToHost);
             if (ple_enabled_) {
                 multi_chk_.ref_ple_hist[(size_t) t].resize((size_t) HS);
                 cudaMemcpy(multi_chk_.ref_ple_hist[(size_t) t].data(), ref.ple_hist, (size_t) HS * sizeof(float), cudaMemcpyDeviceToHost);
@@ -1173,9 +1178,9 @@ void Ep2Decode::report_check_window_commit(int n_keep) {
 
     std::vector<float> q0((size_t) TS), q1((size_t) TS);
     { OnDevice on0(r_[0].dev); cudaMemcpy(q0.data(), r_[0].qsa_states[0].idx_tail, q0.size() * 4, cudaMemcpyDeviceToHost); }
-    { OnDevice on1(r_[1].dev); cudaMemcpy(q1.data(), r_[1].qsa_states[0].idx_tail, q1.size() * 4, cudaMemcpyDeviceToHost); }
+    { OnDevice on1(r_[1].dev); cudaMemcpy(q1.data(), r_[1].qsa_states[1].idx_tail, q1.size() * 4, cudaMemcpyDeviceToHost); }
     const float q0_err = max_diff(multi_chk_.ref_qsa0_tail[(size_t) k], q0);
-    const float q1_err = max_diff(multi_chk_.ref_qsa0_tail[(size_t) k], q1);
+    const float q1_err = max_diff(multi_chk_.ref_qsa1_tail[(size_t) k], q1);
 
     float ple0_err = 0.0f, ple1_err = 0.0f;
     if (ple_enabled_) {
@@ -1187,7 +1192,7 @@ void Ep2Decode::report_check_window_commit(int n_keep) {
     }
 
     std::fprintf(stderr,
-                 "strata ep2 check commit (T=%d, n_keep=%d, pos=%lld): gdn0 max=%.3e | gdn%lld max=%.3e | qsa0_tail r0=%.3e r1=%.3e | ple r0=%.3e r1=%.3e\n",
+                 "strata ep2 check commit (T=%d, n_keep=%d, pos=%lld): gdn0 max=%.3e | gdn%lld max=%.3e | qsa0_tail r0=%.3e qsa1_tail r1=%.3e | ple r0=%.3e r1=%.3e\n",
                  multi_chk_.T, n_keep, (long long) multi_chk_.pos0, gdn0_err, (long long) (nG - 1), gdnL_err,
                  q0_err, q1_err, ple0_err, ple1_err);
     std::fflush(stderr);

@@ -14,6 +14,9 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <memory>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <utility>
 #include <vector>
@@ -96,6 +99,7 @@ public:
              int32_t* out, std::string& err);
     bool commit(int n_keep, std::string& err);
 
+    void plan_ple(const uint32_t* keys, int count);
     bool run_slots(const int* rows, int T, const int32_t* tokens, const int64_t* pos,
                    ExpertDispatch& cpu_dispatch, int32_t* out, std::string& err);
     bool commit_slots(const int* keep, std::string& err);
@@ -107,7 +111,7 @@ public:
     bool wait_adapt(std::string& err);
     bool copy_logits(int row, float* host_dst) const;
     bool profile_active() const { return profile_every_ > 0 || stamps_every_ > 0; }
-    void observe_commit_ms(double ms);
+    void observe_commit_ms(double ms, double emit_ms = 0.0);
     void observe_draft_ms(double ms);
     void print_profile(const char* tag = "decode") const;
     void print_stamps(const char* tag = "decode") const;
@@ -189,6 +193,7 @@ private:
         float* gdn[2]{};
         float* ple[2]{};
         float* bias = nullptr;
+        float* bias1 = nullptr;
         strata::kernels::SamplerParams sampling{};
         std::vector<int32_t> tail;
     };
@@ -212,6 +217,21 @@ private:
     struct RankState {
         int dev = -1;
         cudaStream_t cs = nullptr;
+        cudaStream_t side_cs = nullptr, side2_cs = nullptr;
+        cudaEvent_t fork = nullptr, join = nullptr, join2 = nullptr;
+        void branch(cudaStream_t main, bool both) {
+            cudaEventRecord(fork, main);
+            cudaStreamWaitEvent(side_cs, fork, 0);
+            if (both) cudaStreamWaitEvent(side2_cs, fork, 0);
+        }
+        void rejoin(cudaStream_t main, bool both) {
+            cudaEventRecord(join, side_cs);
+            cudaStreamWaitEvent(main, join, 0);
+            if (both) {
+                cudaEventRecord(join2, side2_cs);
+                cudaStreamWaitEvent(main, join2, 0);
+            }
+        }
         cudaStream_t adapt_cs = nullptr;
         void* wt_arena = nullptr;
         std::vector<void*> owned_allocs;
@@ -291,6 +311,12 @@ private:
         uint8_t* hit_scratch = nullptr;
         float* head_mixed = nullptr;
         float* head_logits = nullptr;
+        strata::kernels::SamplerSlotRow* m_sample = nullptr;
+        strata::kernels::SamplerSlotRow* sample = nullptr;
+        int* m_history = nullptr;
+        void* m_pairs = nullptr;
+        void* shortlist = nullptr;
+        void* parts = nullptr;
         uint8_t* arg_scratch = nullptr;
         float* max_val = nullptr;
         int32_t* max_idx = nullptr;
@@ -435,7 +461,7 @@ private:
         std::vector<std::vector<float>> ref_logits;
         std::vector<std::vector<float>> ref_gdn0;
         std::vector<std::vector<float>> ref_gdn_last;
-        std::vector<std::vector<float>> ref_qsa0_tail;
+        std::vector<std::vector<float>> ref_qsa0_tail, ref_qsa1_tail;
         std::vector<std::vector<float>> ref_ple_hist;
     };
 
@@ -526,6 +552,16 @@ private:
     int32_t* h_pos_ = nullptr;
     int32_t* h_commit_ = nullptr;
     float* h_ple_ = nullptr;
+    // A second mapped plane holds the next group's speculative gather.
+    std::vector<uint32_t> ple_plan_, ple_keys_;
+    std::mutex ple_mutex_;
+    std::condition_variable ple_cv_;
+    std::thread ple_worker_;
+    std::string ple_error_;
+    unsigned long long ple_hits_ = 0, ple_issued_ = 0;
+    bool ple_stop_ = false, ple_busy_ = false;
+    void start_ple();
+    bool finish_ple(std::string& err);
     uint32_t* h_ple_ready_ = nullptr;
     uint32_t* h_prof_go_ = nullptr;
     int32_t* h_out_ = nullptr;
@@ -554,6 +590,12 @@ private:
 
     // Optional sampling + full logits scratch for non-greedy / STRATA_DUMP_FIRST_LOGITS
     float* bias_dev0_ = nullptr;
+    float* bias_dev1_ = nullptr;
+    using SampleRow = strata::kernels::SamplerSlotRow;
+    SampleRow* h_sample_ = nullptr;
+    int* h_history_ = nullptr;
+    void* h_pairs_ = nullptr;
+    bool stage_sampler(int T, int64_t pos, bool& compact, std::string& err);
     strata::kernels::SamplerParams sampling_{};
     const int32_t* hist_d_ = nullptr;
     int hist_len_ = 0;

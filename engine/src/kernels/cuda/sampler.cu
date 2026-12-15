@@ -20,6 +20,9 @@
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
 // The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
 #include "strata/kernels/sampler.hpp"
+#ifndef __HIPCC__
+#include "strata/kernels/ep2_kernels.hpp"
+#endif
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
@@ -776,15 +779,17 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 }
 
 #if !defined(__HIPCC__)
+template<bool Shard = false>
 __global__ void __launch_bounds__(kSplitWarps * 32)
 sampler_slots_part_kernel(const float* __restrict__ logits, int n_vocab, const SamplerSlotRow* rows,
-                          int n_blocks, int2* __restrict__ cand) {
+                          int n_blocks, int2* __restrict__ cand, int offset = 0) {
     const int t = blockIdx.y;
     const SamplerSlotRow row = rows[t];
+    if constexpr (Shard) if (row.logits_row < 0) return;
     const SamplerParams p = row.params;
     const int* history = row.history;
     const int history_len = row.history_len;
-    const int k = sampled_k(p.top_k, n_vocab);
+    const int k = Shard ? kSelMax : sampled_k(p.top_k, n_vocab);
     const float* l = logits + (size_t) row.logits_row * n_vocab;
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     const int blo = (int) blockIdx.x * kSplitBlockSpan;
@@ -804,7 +809,7 @@ sampler_slots_part_kernel(const float* __restrict__ logits, int n_vocab, const S
         for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
         __syncthreads();
         for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
-            const int h = hrow[i];
+            const int h = hrow[i] - offset;
             if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSplitBlockSpan)
                 atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
         }
@@ -825,7 +830,7 @@ sampler_slots_part_kernel(const float* __restrict__ logits, int n_vocab, const S
         for (int j = 0; j < kSplitPerLane; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
             if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
-                s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
+                s[j] = apply_penalties(s[j], history_count(hrow, hlen, v + offset), p);
         }
     }
 
@@ -862,6 +867,42 @@ sampler_slots_part_kernel(const float* __restrict__ logits, int n_vocab, const S
     }
 }
 
+
+// Publish global IDs only after the shard-local merge. Sentinels must sort
+// after every real ID, including those on the other card.
+__global__ void ep2_shortlist(const int2* parts, int blocks, int width, int offset, int vocab,
+                              const SamplerSlotRow* rows, int2* pairs) {
+    const int t = blockIdx.x;
+    if (rows[t].logits_row < 0) return;
+    warp_merge_lists(parts + t * blocks * kSelMax, blocks, kSelMax, kSelMax, width,
+        [&](int i, float v, int id) {
+            if (!threadIdx.x) pairs[t * kSelMax + i] =
+                make_int2(id < width ? id + offset : vocab, __float_as_int(v));
+        });
+}
+
+__global__ void ep2_draw(const int2* local, const int2* remote, const SamplerSlotRow* rows,
+                         int vocab, bool gumbel, int* out) {
+    const int t = blockIdx.x, lane = threadIdx.x;
+    if (rows[t].logits_row < 0) return;
+    auto p = rows[t].params;
+    p.gumbel |= gumbel;
+    const int k = sampled_k(p.top_k, vocab);
+    __shared__ int2 lists[2 * kSelMax];
+    __shared__ int ids[kSelMax];
+    __shared__ float values[kSelMax];
+    __shared__ double ex[kSelMax];
+    for (int i = lane; i < kSelMax; i += 32) {
+        lists[i] = local[t * kSelMax + i];
+        lists[kSelMax + i] = __ldcv(remote + t * kSelMax + i);
+    }
+    __syncwarp();
+    warp_merge_lists(lists, 2, kSelMax, k, vocab, [&](int i, float v, int id) {
+        if (!lane) { ids[i] = id < vocab ? id : 0; values[i] = v; }
+    });
+    __syncwarp();
+    sampled_tail_warp(ids, values, k, p, 0, out + t, ex);
+}
 #endif
 
 /// **SPLIT STAGE 2: ONE WARP PER ROW MERGES THE BLOCK LISTS, THEN RUNS THE TAIL.**  The row's lists (at most 64 x
@@ -1371,6 +1412,23 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 #endif
 }
 
+#ifndef __HIPCC__
+void ep2_candidates(const float* logits, int width, int offset, int vocab, const SamplerSlotRow* rows,
+                    int count, void* scratch, void* pairs, void* stream) {
+    const int blocks = (width + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    sampler_slots_part_kernel<true><<<dim3(blocks, count), kSplitWarps * 32, 0, (cudaStream_t) stream>>>(
+        logits, width, rows, blocks, (int2*) scratch, offset);
+    ep2_shortlist<<<count, 32, 0, (cudaStream_t) stream>>>(
+        (int2*) scratch, blocks, width, offset, vocab, rows, (int2*) pairs);
+}
+
+void ep2_sample(const void* local, const void* remote, const SamplerSlotRow* rows,
+                int count, int vocab, int* out, void* stream) {
+    ep2_draw<<<count, 32, 0, (cudaStream_t) stream>>>(
+        (const int2*) local, (const int2*) remote, rows, vocab, gumbel_env(), out);
+}
+#endif
+
 bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream) {
 #if defined(__HIPCC__)
     (void) logits; (void) n_vocab; (void) rows; (void) n_rows; (void) out; (void) stream;
@@ -1392,7 +1450,7 @@ bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow*
     auto* device_rows = reinterpret_cast<SamplerSlotRow*>(scratch + entries);
     if (cudaMemcpyAsync(device_rows, rows, (size_t) n_rows * sizeof(SamplerSlotRow), cudaMemcpyHostToDevice,
                         (cudaStream_t) stream) != cudaSuccess) return false;
-    sampler_slots_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSplitWarps * 32, 0, (cudaStream_t) stream>>>(
+    sampler_slots_part_kernel<false><<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSplitWarps * 32, 0, (cudaStream_t) stream>>>(
         logits, n_vocab, device_rows, n_blocks, scratch);
     sampler_slots_merge_kernel<<<(unsigned) n_rows, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks, n_vocab,
                                                                                    device_rows, gumbel_env(), out);

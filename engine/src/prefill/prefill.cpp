@@ -321,6 +321,26 @@ bool ple_copy_stream_on() {
 }
 }  // namespace
 namespace strata::prefill {
+
+// Only the prompt stream uses this shared GPU0 plane. Persist the changed
+// suffix on the owning device before another layer reuses the plane.
+static bool stage_prompt_index(const core::QsaState& st, int64_t begin, int64_t end,
+                               bool write, cudaStream_t stream, std::string& err) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906)
+    const auto* split = st.ep2_kv;
+    if (!split || !split->index_rank || end == 0) return true;
+    const auto sh = kernels::qsa_real_shapes();
+    const auto first = begin / sh.idx_block;
+    const auto last = std::min<int64_t>(end / sh.idx_block + 2, st.idx_pooled_rows);
+    auto* local = st.idx_pooled + first * sh.idx_dim;
+    auto* remote = split->rank[1]->idx_pooled + first * sh.idx_dim;
+    const size_t bytes = (last - first) * sh.idx_dim * sizeof(float);
+    const auto rc = cudaMemcpyPeerAsync(write ? remote : local, split->dev[write ? 1 : 0],
+                                        write ? local : remote, split->dev[write ? 0 : 1], bytes, stream);
+    if (rc != cudaSuccess) { err = cudaGetErrorString(rc); return false; }
+#endif
+    return true;
+}
 namespace {
 
 // Only CUDA builds can select the Blackwell MXFP8 expert path.
@@ -6004,6 +6024,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
+                    if (!stage_prompt_index(st, 0, p0, false, m.cs, err)) return false;
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
@@ -6022,6 +6043,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                        strata::kernels::rope_scaling(), m.cs);
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+                    if (!stage_prompt_index(st, p0, p0 + T, true, m.cs, err)) return false;
                     // KVA: the KV pages and the indexer's keys/pool are complete for this chunk.  Nothing that
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
                     // consumer left, so the layer ends here.
@@ -10737,6 +10759,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, cs);
                             rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
+                        if (!stage_prompt_index(st, 0, p0, false, cs, err)) return false;
                         const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                         pt.mark(kPfQsaIdx, cs);
                         try {
@@ -10753,6 +10776,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            strata::kernels::rope_scaling(), cs);
                             }
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
+                        if (!stage_prompt_index(st, p0, p0 + T, true, cs, err)) return false;
                         pt.mark(kPfQsaSel, cs);
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
