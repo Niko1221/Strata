@@ -4,7 +4,7 @@ members = ["strata-client", "strata-connect", "strata-fetch", "strata-gguf", "st
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.96"
 license = "MIT"
 
 [workspace.lints.rust]

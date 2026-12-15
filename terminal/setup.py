@@ -1555,34 +1555,9 @@ def page_file_advice(pf: float, files) -> str:
 def cpu_cores():
     """#642: (performance cores, efficiency cores) of a hybrid CPU (Intel 12th gen+, AMD Zen 5 + Zen 5c), counted
     as the engine's pool counts them (detect_cpu_topology: physical cores, by Windows' EfficiencyClass or Linux's
-    cpu_capacity); None on a CPU whose cores are all alike, or when the OS does not say.  Linux and macOS: strata-machine
-    (#798: Intel's hybrid PMU lists where they exist, else an E-core is one under 90% of the largest cpu_capacity)."""
-    if not WIN:
-        return machine.cpu()["hybrid"]
-    classes = []                                       # one entry per physical core: its efficiency class
-    try:
-        k32 = ctypes.windll.kernel32
-        n = ctypes.c_ulong(0)
-        k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(n))   # RelationProcessorCore: the size
-        if not n.value:
-            return None
-        buf = ctypes.create_string_buffer(n.value)
-        if not k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(n)):
-            return None
-        raw, at = buf.raw[:n.value], 0
-        while at + 10 <= len(raw):   # SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship, Size, then
-            rel, size = struct.unpack_from("<II", raw, at)               # PROCESSOR_RELATIONSHIP (Flags,
-            if size <= 0:                                                # EfficiencyClass, ...)
-                break
-            if rel == 0:
-                classes.append(raw[at + 9])
-            at += size
-    except (OSError, ValueError, AttributeError):
-        return None
-    if not classes or max(classes) == min(classes):
-        return None
-    p = sum(1 for c in classes if c == max(classes))
-    return p, len(classes) - p
+    cpu_capacity); None on a CPU whose cores are all alike, or when the OS does not say.  strata-machine reads it (#798 on
+    Linux: Intel's hybrid PMU lists where they exist, else an E-core is one under 90% of the largest cpu_capacity)."""
+    return machine.cpu()["hybrid"]
 
 
 def hybrid_pool_workers(cores) -> int | None:
@@ -1614,32 +1589,9 @@ def recommend_pool_workers(args: list) -> list:
 
 
 def cpu_sockets():
-    """(sockets, physical cores per socket); None when unknown.  Linux and macOS: strata-machine (the kernel's topology files).
-    Windows: the packages and cores that GetLogicalProcessorInformationEx lists (RelationProcessorPackage 3, RelationProcessorCore 0)."""
-    if not WIN:
-        return machine.cpu()["sockets"]
-    try:
-        k32 = ctypes.windll.kernel32
-        counts = {}
-        for rel in (0, 3):
-            n = ctypes.c_ulong(0)
-            k32.GetLogicalProcessorInformationEx(rel, None, ctypes.byref(n))
-            if not n.value:
-                return None
-            buf = ctypes.create_string_buffer(n.value)
-            if not k32.GetLogicalProcessorInformationEx(rel, buf, ctypes.byref(n)):
-                return None
-            raw, at, c = buf.raw[:n.value], 0, 0
-            while at + 8 <= len(raw):
-                size = struct.unpack_from("<II", raw, at)[1]
-                if size <= 0:
-                    break
-                c += 1
-                at += size
-            counts[rel] = c
-        return (counts[3], counts[0] // counts[3]) if counts[3] else None
-    except Exception:
-        return None
+    """(sockets, physical cores per socket); None when unknown.  strata-machine reads it: the kernel's topology files on Linux,
+    the packages and cores that GetLogicalProcessorInformationEx lists on Windows."""
+    return machine.cpu()["sockets"]
 
 
 def two_socket_note(sockets) -> list[str]:

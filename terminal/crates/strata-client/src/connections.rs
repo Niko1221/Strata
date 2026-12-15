@@ -125,13 +125,13 @@ impl Store {
             private_dir(&self.directory)
                 .map_err(|error| refuse(format!("local file operation failed ({error})"), 6))?;
         }
-        if let Ok(details) = fs::symlink_metadata(&self.directory) {
-            if !details.is_dir() || owner::wrong(&self.directory, &details) {
-                return Err(refuse(
-                    owner::text("connection directory must be owner-only", &self.directory),
-                    5,
-                ));
-            }
+        if let Ok(details) = fs::symlink_metadata(&self.directory)
+            && (!details.is_dir() || owner::wrong(&self.directory, &details))
+        {
+            return Err(refuse(
+                owner::text("connection directory must be owner-only", &self.directory),
+                5,
+            ));
         }
         Ok(&self.directory)
     }
@@ -533,10 +533,11 @@ mod owner {
         }
         let want = if details.is_dir() { 0o700 } else { 0o600 };
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(want));
-        if let Ok(after) = fs::symlink_metadata(path) {
-            if after.uid() == me && after.mode() & 0o077 == 0 {
-                return false;
-            }
+        if let Ok(after) = fs::symlink_metadata(path)
+            && after.uid() == me
+            && after.mode() & 0o077 == 0
+        {
+            return false;
         }
         let folder = if details.is_dir() {
             path.to_path_buf()

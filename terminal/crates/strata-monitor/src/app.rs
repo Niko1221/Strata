@@ -1170,10 +1170,10 @@ pub fn run(options: Options) -> io::Result<Outcome> {
                 let code = base64::engine::general_purpose::STANDARD.encode(text);
                 let copied = write!(terminal.backend_mut(), "\x1b]52;c;{code}\x07")
                     .and_then(|()| terminal.backend_mut().flush());
-                if copied.is_err() {
-                    if let Some(view) = monitor.connect.as_mut() {
-                        view.copy_failed();
-                    }
+                if copied.is_err()
+                    && let Some(view) = monitor.connect.as_mut()
+                {
+                    view.copy_failed();
                 }
             }
             draw_frame(&mut terminal, &monitor)?;

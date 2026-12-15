@@ -23,8 +23,8 @@
 # in docker.io as well as with BuildKit.
 
 ARG BASE_IMAGE=ubuntu:24.04
-# the Rust toolchain the Terminal's launcher (bin/strata, terminal/crates) is built with: 1.85 is the workspace's rust-version
-ARG RUST_IMAGE=rust:1.85-slim-bookworm
+# the Rust toolchain the Terminal's launcher (bin/strata, terminal/crates) is built with: 1.96 is the workspace's rust-version
+ARG RUST_IMAGE=rust:1.96-slim-bookworm
 
 # ---- 1. the Terminal: the release archive, built here (pinned CPython 3.12 + hash-locked wheels, installed at build time only, and the
 #         launcher, a static musl program, so the stage's own distribution does not matter to the archive)

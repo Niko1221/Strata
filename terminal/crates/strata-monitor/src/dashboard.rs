@@ -105,10 +105,10 @@ impl MonitorHistory {
         let mut reported: HashMap<i64, &Value> = HashMap::new();
         let mut ambiguous = HashSet::new();
         for row in work.list("replica_batches").iter().take(16) {
-            if let Some(replica) = row.int("replica").filter(|r| (0..16).contains(r)) {
-                if reported.insert(replica, row).is_some() {
-                    ambiguous.insert(replica);
-                }
+            if let Some(replica) = row.int("replica").filter(|r| (0..16).contains(r))
+                && reported.insert(replica, row).is_some()
+            {
+                ambiguous.insert(replica);
             }
         }
         let topology = snapshot.key("topology");
@@ -757,10 +757,10 @@ fn device_rows(snapshot: &Value) -> (Vec<(Value, bool)>, bool) {
     let mut reported: HashMap<i64, &Value> = HashMap::new();
     let mut ambiguous = HashSet::new();
     for row in devices {
-        if let Some(index) = row.int("index").filter(|i| *i >= 0) {
-            if reported.insert(index, row).is_some() {
-                ambiguous.insert(index);
-            }
+        if let Some(index) = row.int("index").filter(|i| *i >= 0)
+            && reported.insert(index, row).is_some()
+        {
+            ambiguous.insert(index);
         }
     }
     let rows = selected
@@ -809,16 +809,14 @@ fn hardware(
         };
         for stage in entry.list("stages") {
             if let (Some(device), Some(stage_id)) = (stage.int("device_index"), stage.int("stage"))
+                && (0..16).contains(&replica)
+                && (0..16).contains(&stage_id)
+                && replica_map.get(&device).and_then(Value::as_i64) == Some(replica)
             {
-                if (0..16).contains(&replica)
-                    && (0..16).contains(&stage_id)
-                    && replica_map.get(&device).and_then(Value::as_i64) == Some(replica)
-                {
-                    replica_stages
-                        .entry(device)
-                        .or_default()
-                        .push((replica, stage_id));
-                }
+                replica_stages
+                    .entry(device)
+                    .or_default()
+                    .push((replica, stage_id));
             }
         }
     }
@@ -1837,10 +1835,8 @@ pub fn render_dashboard(snapshot: &Value, history: &MonitorHistory, look: &Look<
             )
         },
     ];
-    if live {
-        if let Some(progress) = prompt_progress(work, compact, look.glyphs) {
-            serving.push(progress);
-        }
+    if live && let Some(progress) = prompt_progress(work, compact, look.glyphs) {
+        serving.push(progress);
     }
     let pick = |v: Option<f64>| if live { v } else { None };
     let answer = number(pick(rates.num("answer_tok_s")), "", 1);

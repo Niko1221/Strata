@@ -8,7 +8,7 @@ layout: `START-HERE.bat --setup` and `./setup.sh --setup` do what `SETUP.bat` di
 Run them from a cloned or extracted **source folder**. They may install dependencies, prepare model files and
 acquire or build an engine. Check [model requirements](MODELS.md) before downloading.
 
-A source folder needs [Rust](https://rustup.rs) 1.85 or newer: `START-HERE.bat` and `setup.sh` build the Terminal's own programs
+A source folder needs [Rust](https://rustup.rs) 1.96 or newer: `START-HERE.bat` and `setup.sh` build the Terminal's own programs
 (`terminal/crates`) into `terminal/bin` before setup starts, and stop with a message when `cargo` is missing. On Windows, rustup offers
 to install the Visual Studio Build Tools that Rust needs.
 

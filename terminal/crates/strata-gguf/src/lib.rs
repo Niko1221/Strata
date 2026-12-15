@@ -381,7 +381,7 @@ pub fn inspect(path: &Path) -> Result<Metadata, GgufError> {
         let (kind, [block_elements, block_bytes]) = GGML_TYPES
             .get(&type_id)
             .and_then(|kind| kind.block.map(|block| (kind, block)))
-            .filter(|(_, [block_elements, _])| elements % block_elements == 0)
+            .filter(|(_, [block_elements, _])| elements.is_multiple_of(*block_elements))
             .ok_or_else(|| GgufError::new("GGUF tensor has an unsupported encoding or shape"))?;
         if offset % alignment != 0 {
             return Err(GgufError::new("GGUF tensor offset is not aligned"));

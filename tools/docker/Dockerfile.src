@@ -27,8 +27,8 @@
 
 ARG CUDA_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04
 ARG RUNTIME_BASE=ubuntu:24.04
-# the Rust toolchain the Terminal's launcher (bin/strata, terminal/crates) is built with: 1.85 is the workspace's rust-version
-ARG RUST_IMAGE=rust:1.85-slim-bookworm
+# the Rust toolchain the Terminal's launcher (bin/strata, terminal/crates) is built with: 1.96 is the workspace's rust-version
+ARG RUST_IMAGE=rust:1.96-slim-bookworm
 
 # ---- 1. compile the engine and make its component package
 FROM ${CUDA_IMAGE} AS engine-build

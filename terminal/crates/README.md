@@ -81,7 +81,7 @@ the command ends cleanly with the refusal 130 `stopped`.
 
 ## Rules
 
-- Edition 2024, Rust 1.85 or newer.
+- Edition 2024, Rust 1.96 or newer.
 - No unsafe code and no unused code: `unsafe_code` is forbidden and `unused` is an error for every crate (`Cargo.toml`).
 - Clippy with warnings as errors, and `cargo fmt`.
 - Only item documentation (`///`), short: no file headers, no inline comments.

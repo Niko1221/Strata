@@ -116,10 +116,11 @@ fn keep_output_cap(old: &Value, merged: &mut Value) {
     }
     let was_env = &old["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"];
     let generated = was_env.as_str() == Some("4096") || was_env.as_i64() == Some(OLD_OUTPUT_CAP);
-    if !was_env.is_null() && !generated {
-        if let Some(env) = merged.get_mut("env").and_then(Value::as_object_mut) {
-            env.insert("CLAUDE_CODE_MAX_OUTPUT_TOKENS".to_owned(), was_env.clone());
-        }
+    if !was_env.is_null()
+        && !generated
+        && let Some(env) = merged.get_mut("env").and_then(Value::as_object_mut)
+    {
+        env.insert("CLAUDE_CODE_MAX_OUTPUT_TOKENS".to_owned(), was_env.clone());
     }
 }
 
@@ -151,13 +152,12 @@ pub fn write_file(file: &RenderedFile, home: &Path, options: WriteOptions) -> io
     let existed = path.is_file();
     let merging = existed && file.merge && file.kind == "json";
     let mut text = file.text.clone();
-    if merging {
-        if let (Some(old), Ok(new)) = (read_json(&path)?, serde_json::from_str::<Value>(&file.text))
-        {
-            let mut merged = merge(&old, &new);
-            keep_output_cap(&old, &mut merged);
-            text = pretty(&merged);
-        }
+    if merging
+        && let (Some(old), Ok(new)) = (read_json(&path)?, serde_json::from_str::<Value>(&file.text))
+    {
+        let mut merged = merge(&old, &new);
+        keep_output_cap(&old, &mut merged);
+        text = pretty(&merged);
     }
     if !text.ends_with('\n') {
         text.push('\n');

@@ -814,12 +814,12 @@ pub fn render(model: &Model, look: &Look<'_>) -> Block {
         _ => String::new(),
     };
     let used_now = width_of(&state_line);
-    if let (Some(d), Some(t)) = (done, total.filter(|t| *t != 0.0)) {
+    if let (Some(d), Some(t)) = (done, total.filter(|t| *t != 0.0))
+        && used_now + 2 + right_text.chars().count() > wide
+    {
+        right_text = format!("{} / {} {dot} {}%", tokens(d), tokens(t), pct.unwrap_or(0));
         if used_now + 2 + right_text.chars().count() > wide {
-            right_text = format!("{} / {} {dot} {}%", tokens(d), tokens(t), pct.unwrap_or(0));
-            if used_now + 2 + right_text.chars().count() > wide {
-                right_text = format!("{}%", pct.unwrap_or(0));
-            }
+            right_text = format!("{}%", pct.unwrap_or(0));
         }
     }
     let gap = wide

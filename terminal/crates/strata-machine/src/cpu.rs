@@ -49,7 +49,9 @@ pub fn cpu() -> Cpu {
         let sys = std::path::Path::new("/sys");
         (crate::topology::hybrid(sys), crate::topology::sockets(sys))
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    let (hybrid, sockets) = windows_topology();
+    #[cfg(not(any(target_os = "linux", windows)))]
     let (hybrid, sockets) = (None, None);
     Cpu {
         name: name(),
@@ -60,6 +62,25 @@ pub fn cpu() -> Cpu {
         hybrid,
         sockets,
     }
+}
+
+/// Two counts of the processor's topology, None when the system does not say.
+#[cfg(windows)]
+type Counts = Option<(u32, u32)>;
+
+/// Windows' physical cores (GetLogicalProcessorInformationEx, through gdt-cpus): (performance cores, efficiency cores), the
+/// highest EfficiencyClass being the performance one, and (sockets, physical cores per socket).
+#[cfg(windows)]
+fn windows_topology() -> (Counts, Counts) {
+    let Ok(info) = gdt_cpus::CpuInfo::detect() else {
+        return (None, None);
+    };
+    let cores = u32::from(info.core_count);
+    let sockets = u32::from(info.socket_count);
+    let performance = u32::try_from(info.num_performance_cores()).unwrap_or(cores);
+    let hybrid =
+        (info.is_hybrid() && performance < cores).then_some((performance, cores - performance));
+    (hybrid, (sockets > 0).then(|| (sockets, cores / sockets)))
 }
 
 /// The processor's name from the registry (no process started), PowerShell's Win32_Processor and PROCESSOR_IDENTIFIER.
@@ -149,10 +170,11 @@ fn named(
     let listed = lscpu();
     let mut cores: Vec<&str> = Vec::new();
     for line in listed.lines() {
-        if let Some(core) = line.trim_start().strip_prefix("Model name:").map(str::trim) {
-            if !core.is_empty() && !cores.contains(&core) {
-                cores.push(core);
-            }
+        if let Some(core) = line.trim_start().strip_prefix("Model name:").map(str::trim)
+            && !core.is_empty()
+            && !cores.contains(&core)
+        {
+            cores.push(core);
         }
     }
     if cores.is_empty() {

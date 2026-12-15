@@ -60,10 +60,11 @@ pub fn activity_continuity_notice(snapshot: &Value) -> Option<String> {
         return Some("Activity sequence reset without an instance change".to_owned());
     }
     let gap = state.key("gap");
-    if let (Some(start), Some(end)) = (gap.int("from_seq"), gap.int("to_seq")) {
-        if 0 < start && start <= end {
-            return Some(format!("Missed activity #{start}-{end} (retention gap)"));
-        }
+    if let (Some(start), Some(end)) = (gap.int("from_seq"), gap.int("to_seq"))
+        && 0 < start
+        && start <= end
+    {
+        return Some(format!("Missed activity #{start}-{end} (retention gap)"));
     }
     state
         .is_true("restarted")

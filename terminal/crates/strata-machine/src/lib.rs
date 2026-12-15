@@ -27,9 +27,11 @@ pub struct Cpu {
     pub avx: bool,
     /// SSE4.2 and POPCNT, its last floor.
     pub sse42: bool,
-    /// (performance cores, efficiency cores) of a hybrid CPU; None when its cores are all alike or Linux's sysfs does not say.
+    /// (performance cores, efficiency cores) of a hybrid CPU; None when its cores are all alike or the system does not say
+    /// (Linux's sysfs, Windows' EfficiencyClass).
     pub hybrid: Option<(u32, u32)>,
-    /// (sockets, physical cores of the smallest one); None when Linux's sysfs does not say.
+    /// (sockets, physical cores per socket: the smallest one's on Linux, the average on Windows); None when the system does not
+    /// say.
     pub sockets: Option<(u32, u32)>,
 }
 

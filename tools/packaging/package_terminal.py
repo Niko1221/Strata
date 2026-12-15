@@ -40,7 +40,7 @@ Usage
     python packaging/package_terminal.py --out /tmp/x --skip-deps                  # layout check only
 
 An archive for a target must be built on that target: the lock is installed with the bundled interpreter, which runs
-only there. The builder needs Rust 1.85 or newer and a C compiler (ring, the TLS code of `strata monitor` on Linux, has C parts),
+only there. The builder needs Rust 1.96 or newer and a C compiler (ring, the TLS code of `strata monitor` on Linux, has C parts),
 and on Linux the static musl target of the Rust programs (RUST_TARGETS): `rustup target add x86_64-unknown-linux-musl`
 (aarch64-unknown-linux-musl on the Spark). The host's own compiler builds those parts for musl (CC, else cc) unless
 CC_<target> names another.
@@ -199,7 +199,7 @@ def build_programs(target: str, work: Path) -> list[Path]:
     <arch>-linux-musl-gcc cross compiler that a Linux builder does not need."""
     cargo = shutil.which("cargo")
     if not cargo:
-        raise SystemExit("cargo was not found: bin/ is built from terminal/crates with Rust 1.85 or newer (https://rustup.rs)")
+        raise SystemExit("cargo was not found: bin/ is built from terminal/crates with Rust 1.96 or newer (https://rustup.rs)")
     triple = RUST_TARGETS[target]
     env = {**os.environ, "CARGO_TARGET_DIR": str(work)}
     if triple.endswith("-linux-musl"):

@@ -285,11 +285,14 @@ fn batch_sample(work: &Value) -> Option<Map<String, Value>> {
     let active = work.int("batch_sample_active_rows")?;
     let age = work.num("batch_sample_age_s")?;
     let span = work.num("batch_sample_span_s")?;
-    if !(1..=1_000_000_000).contains(&windows)
-        || !(1 <= active && active <= rows && rows <= windows * 8)
-        || !(0.0..=86_400.0).contains(&age)
-        || !(span > 0.0 && span <= 86_400.0)
-    {
+    let plausible = (1..=1_000_000_000).contains(&windows)
+        && 1 <= active
+        && active <= rows
+        && rows <= windows * 8
+        && (0.0..=86_400.0).contains(&age)
+        && span > 0.0
+        && span <= 86_400.0;
+    if !plausible {
         return None;
     }
     let sample = json!({

@@ -122,7 +122,7 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
   `pip install --require-hashes --no-deps --only-binary=:all:` at build time only. `lock_wheels.py` makes the lock; review its diff when a pin changes.
 - `bin/`: the Rust programs of `terminal/crates`, built with cargo for the target (`RUST_TARGETS`: static musl on Linux, so they have no glibc
   floor). The launcher is `bin/strata` (`bin/strata.exe` on Windows); the others are the programs the Python code calls
-  (`strata_control/native_helpers.py`), such as `bin/strata-gguf`. The builder needs Rust 1.85 or newer and a C compiler (the TLS code
+  (`strata_control/native_helpers.py`), such as `bin/strata-gguf`. The builder needs Rust 1.96 or newer and a C compiler (the TLS code
   of `strata monitor` on Linux has C parts, built for musl by the host's `cc` unless `CC_<target>` names another), and on Linux
   `rustup target add x86_64-unknown-linux-musl` (`aarch64-unknown-linux-musl` on the Spark). The build runs `bin/strata --version` in a clean
   environment and stops when it does not start the bundled interpreter. Archives up to 0.2.31 carried scripts instead (`bin/strata.cmd`,
