@@ -948,7 +948,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                     df2_attention_bf16_sparse(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]),
                                               ksparse_all_ + sp_off, vsparse_all_ + sp_off, max_long_keys_, nullptr, d_nlong_, local_keep_,
                                               nullptr, nullptr, nullptr, kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_,
-                                              part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal, attn_chunks_);
+                                              part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal);   // 1 branch (no max_chunks here: HIP only, kDf2MaxChunks)
                 }
                 else if (ring_bf16_)
                     df2_attention_bf16(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]), kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 18, causal, attn_chunks_);
