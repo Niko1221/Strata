@@ -2717,7 +2717,11 @@ struct IlQ4K {
         const uint32_t hi = uint32_t(-int32_t(j >= 2));
         r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+#if defined(__HIPCC__) && defined(_WIN32)  // the Windows HIP clang refuses std::memcpy in device code
+        { half2 h; __builtin_memcpy(&h, &dm, 4); r.dm = h; }
+#else
         { half2 h; std::memcpy(&h, &dm, 4); r.dm = h; }
+#endif
         return r;
     }
     __device__ static int xb(int iqs) { return 2 * ((iqs / 2) / 4); }   // the lane's q8_1 block and int within a 256-chunk
@@ -2808,7 +2812,11 @@ struct IlQ5K {
         const uint32_t hi = uint32_t(-int32_t(j >= 2));
         r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+#if defined(__HIPCC__) && defined(_WIN32)  // the Windows HIP clang refuses std::memcpy in device code
+        { half2 h; __builtin_memcpy(&h, &dm, 4); r.dm = h; }
+#else
         { half2 h; std::memcpy(&h, &dm, 4); r.dm = h; }
+#endif
         return r;
     }
     __device__ static int xb(int iqs) { return 2 * ((iqs / 2) / 4); }

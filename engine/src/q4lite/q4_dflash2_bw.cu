@@ -807,7 +807,11 @@ __global__ void k_q4_df2_extract_alt2(const int32_t* __restrict__ toptok0,
 __device__ __forceinline__ float q4_df2_q4row_at(const uint8_t* row, int idx) {
     const uint8_t* b = row + (idx >> 5) * 18;
     uint16_t dh;
+#if defined(__HIPCC__) && defined(_WIN32)  // the Windows HIP clang refuses std::memcpy in device code
+    __builtin_memcpy(&dh, b, 2);
+#else
     std::memcpy(&dh, b, 2);
+#endif
     const float d = __half2float(__ushort_as_half(dh));
     const int k = idx & 31;
     const uint8_t byte = b[2 + (k & 15)];
