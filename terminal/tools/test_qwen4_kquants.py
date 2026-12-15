@@ -427,7 +427,7 @@ class DownloadExtra(unittest.TestCase):
                                                        cards=[{"vendor": "nvidia", "arch": 120, "vram_gb": 12}])]
             self.assertIn(f"Full-precision word table. {F.PLE_BF16_LINE} +41 GB download.", texts)
         src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
-        self.assertIn('qwen4_family.ple_extra_words(qwen4_family.ple_download_extra_bytes(model, w["id"], have))', src)            # the first-install question
+        self.assertIn('qwen4_family.ple_extra_words(qwen4_family.ple_download_extra_bytes(model, w["id"], have),', src)            # the first-install question (with its total: the shown extra)
         self.assertIn("A full-precision one is also offered (--ple bf16, {qwen4_family.ple_extra_words(extra)})", src)             # the install's line
         self.assertNotIn("GB download\" if w[\"id\"]", src)
 
