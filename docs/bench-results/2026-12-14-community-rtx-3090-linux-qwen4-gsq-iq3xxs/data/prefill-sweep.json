@@ -1,0 +1,164 @@
+{
+ "arms": [
+  {
+   "arm": "base0179",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 259.1,
+    "min": 196.5,
+    "max": 259.4,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2666,
+     "runs": 5,
+     "tok_per_s": 3865.7,
+     "min": 3478.2,
+     "max": 3902.9
+    },
+    "pp8192": {
+     "prompt_tokens": 10587,
+     "runs": 5,
+     "tok_per_s": 4571.3,
+     "min": 4542.1,
+     "max": 4592.0
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "prefill4096",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 258.1,
+    "min": 243.0,
+    "max": 258.4,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2666,
+     "runs": 5,
+     "tok_per_s": 4065.8,
+     "min": 4028.3,
+     "max": 4114.7
+    },
+    "pp8192": {
+     "prompt_tokens": 10586,
+     "runs": 5,
+     "tok_per_s": 4853.5,
+     "min": 4843.6,
+     "max": 4865.0
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "prefill8192",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 257.8,
+    "min": 188.7,
+    "max": 258.2,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2667,
+     "runs": 5,
+     "tok_per_s": 4023.0,
+     "min": 3912.8,
+     "max": 4059.7
+    },
+    "pp8192": {
+     "prompt_tokens": 10585,
+     "runs": 5,
+     "tok_per_s": 4758.6,
+     "min": 4753.1,
+     "max": 4774.7
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "prefillauto",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 256.7,
+    "min": 242.2,
+    "max": 257.0,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2667,
+     "runs": 5,
+     "tok_per_s": 4042.5,
+     "min": 4034.5,
+     "max": 4132.0
+    },
+    "pp8192": {
+     "prompt_tokens": 10585,
+     "runs": 5,
+     "tok_per_s": 4690.9,
+     "min": 4681.9,
+     "max": 4694.7
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  },
+  {
+   "arm": "prefillpipe1",
+   "decode": {
+    "runs": 6,
+    "kept": 6,
+    "median": 256.9,
+    "min": 15.7,
+    "max": 257.1,
+    "prompt_tokens": 55
+   },
+   "prefill": {
+    "pp2048": {
+     "prompt_tokens": 2666,
+     "runs": 5,
+     "tok_per_s": 3867.8,
+     "min": 3675.2,
+     "max": 3875.5
+    },
+    "pp8192": {
+     "prompt_tokens": 10585,
+     "runs": 5,
+     "tok_per_s": 4530.8,
+     "min": 4523.1,
+     "max": 4544.3
+    }
+   },
+   "fidelity": {
+    "diverged": 0,
+    "of": 12,
+    "first": null
+   }
+  }
+ ]
+}
