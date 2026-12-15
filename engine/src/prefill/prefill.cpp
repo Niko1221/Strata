@@ -39,6 +39,7 @@
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
 #include "strata/core/rtx30_q4.hpp"
+#include "strata/prefill/rtx30_pf_exp.hpp"
 #endif
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
@@ -1031,6 +1032,7 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
     return v;
 }
 // STRATA_PF_DM16 (gfx11 + CUDA sm_80+): the down rows go to the combine as FP16 instead of FP32 (half the bytes written and read)
+// Note: on sm_86 RTX 3090, DM16 regressed fused MoE gate/up by +174 ms at 32K (1247 -> 1421 ms) with combine already fused into hc_write, so keep off by default on sm_86.
 inline bool pf_dm16() {
     static const int env = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e == nullptr || e[0] == '\0' ? -1 : (e[0] == '1' ? 1 : 0); }();
     if (env >= 0) return env == 1;
@@ -1040,8 +1042,9 @@ inline bool pf_dm16() {
 // across layers 1..L-1, halving all 78 HC read+write DRAM hops (clean-room MIT).
 [[maybe_unused]] inline bool pf_r16() {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-    static const bool on = [] { const char* e = std::getenv("STRATA_PF_R16"); return e != nullptr && e[0] == '1'; }();
-    return on;
+    static const int env = [] { const char* e = std::getenv("STRATA_PF_R16"); return e == nullptr || e[0] == '\0' ? -1 : (e[0] == '1' ? 1 : 0); }();
+    if (env >= 0) return env == 1;
+    return strata::prefill::rtx30_q4_pf_exp();
 #else
     return false;
 #endif
@@ -1049,11 +1052,12 @@ inline bool pf_dm16() {
 // STRATA_PF_SG_DOT (CUDA opt-in =1, default 0): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg.
 [[maybe_unused]] inline bool pf_sg_dot() {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-    static const bool on = [] {
+    static const int env = [] {
         const char* e = std::getenv("STRATA_PF_SG_DOT");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
+        return e == nullptr || e[0] == '\0' ? -1 : (e[0] != '0' ? 1 : 0);
     }();
-    return on;
+    if (env >= 0) return env == 1;
+    return strata::prefill::rtx30_q4_pf_exp();
 #else
     return false;
 #endif
@@ -1062,16 +1066,17 @@ inline bool pf_dm16() {
 // dot product (xn16 @ wi^T) into gr_write_norm_rs_tok_kernel, skipping the separate bf16_proj GEMM over xn16.
 [[maybe_unused]] inline int pf_fuse_inject_mode() {
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-    static const int mode = [] {
+    static const int env = [] {
         const char* e = std::getenv("STRATA_PF_FUSE_INJECT");
         if (e != nullptr && e[0] != '\0') return e[0] == '0' ? 0 : (e[0] == '2' ? 2 : 1);
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-        return ((strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_INJ", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_HC", false))) ? 1 : 0;
-#else
-        return 0;
-#endif
+        return -1;
     }();
-    return mode;
+    if (env >= 0) return env;
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    return ((strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_FUSE_INJ", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_HC", false))) ? 1 : 0;
+#else
+    return strata::prefill::rtx30_q4_pf_exp() ? 1 : 0;
+#endif
 #else
     return 0;
 #endif
@@ -5900,6 +5905,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                 }
                 normed = false;
+                m.gemm.invalidate_x_cache();   // New HC read (m.xn16 / m.lo16): invalidate any prior half's quantized X cache
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
@@ -6087,6 +6093,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }
+                m.gemm.invalidate_x_cache();   // New HC step output (m.mixed_h / m.mixed_bf): never share across mixer vs FFN HC steps!
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
                 if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&
@@ -11291,6 +11298,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
                     normed = false;
+                    m.gemm.invalidate_x_cache();
                     if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
@@ -11302,6 +11310,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
                     }
+                    m.gemm.invalidate_x_cache();
 #if defined(STRATA_HAVE_DFLASH2)
                     if (tap_on && tap_block_ && half == 0 && tap_slot[(size_t) l] >= 0) {
                         const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));

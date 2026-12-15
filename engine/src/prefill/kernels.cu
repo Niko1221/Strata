@@ -7,6 +7,8 @@
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#include "strata/core/rtx30_q4.hpp"
+#include "strata/prefill/rtx30_pf_exp.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
@@ -2462,7 +2464,11 @@ int gdn_tc_tiles() {
         const char* v = std::getenv("STRATA_GDN_TC_TILES4");
         return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     }();
-    const bool tiles4 = tiles4_env >= 0 ? (tiles4_env != 0) : (cc_of_dev[dev] == 120 && strata::nv8211_device(dev));
+    const bool tiles4 = tiles4_env >= 0
+                            ? (tiles4_env != 0)
+                            : ((cc_of_dev[dev] == 120 && strata::nv8211_device(dev)) ||
+                               strata::prefill::rtx30_q4_pf_exp(dev));
+    if (tiles4 && strata::prefill::rtx30_q4_pf_exp(dev)) return 4;
     return tiles4 && sms_of[dev] >= 4 * HV ? 4 : sms_of[dev] >= 2 * HV ? 2 : 1;
 }
 // the output norm's operands, when the split scan fuses it (see gdn_tc_scan_kernel NORM)
@@ -5129,7 +5135,7 @@ bool pf_fuse_combine_write_on() {
     if (env >= 0) return env != 0;
     return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_COMB_WR", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_HC4", true));
 #else
-    return env >= 0 ? (env != 0) : is_desktop_sm120();
+    return env >= 0 ? (env != 0) : (is_desktop_sm120() || strata::core::rtx30_q4_active());
 #endif
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
@@ -5866,7 +5872,9 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 else {   // the 99-KB cards (sm_86 / 89 / 120): the single-buffered v / T / P plan
                     if (pr) why = gdn_chunk_why(true, e, false);
                     // STRATA_GDN_TC_NP=1|2 (experiment, not a default): fewer split passes a product on this plan, other bits
-                    static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
+                    static const int tc_np_env = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); return (v && v[0]) ? std::atoi(v) : 0; }();
+                    const int tc_np = tc_np_env > 0 ? (tc_np_env == 1 || tc_np_env == 2 ? tc_np_env : 3)
+                                                    : (strata::prefill::rtx30_q4_pf_exp() ? 1 : 3);
                     e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, tc_np, tcnp, tcl);
                     if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = tcnp != nullptr; }
                 }
