@@ -1879,15 +1879,8 @@ namespace {
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
-void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
-                strata::kernels::KvHostPools& st, bool& ok) {
-    const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if ((q0.kv_mode != 1 && !q0.kv_external) || SplitPromptAttention::enabled(q0)) return;
-    if (stage_own() && o_borrowed.count_only) return;
-    Alloc own;
-    own.owned = o_borrowed.owned;
-    Alloc& o = stage_own() ? own : o_borrowed;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+void take_planes(Alloc& o, const core::QsaState& q0, const kernels::QsaShapes& s,
+                 size_t rows, kernels::KvHostPools& st, bool& ok) {
     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
@@ -1905,6 +1898,16 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
 }
+void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
+                strata::kernels::KvHostPools& st, bool& ok) {
+    const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+    if ((q0.kv_mode != 1 && !q0.kv_external) || SplitPromptAttention::enabled(q0)) return;
+    if (stage_own() && o_borrowed.count_only) return;
+    Alloc own;
+    own.owned = o_borrowed.owned;
+    Alloc& o = stage_own() ? own : o_borrowed;
+    take_planes(o, q0, s, (size_t) q0.n_pages * s.n_head_kv * s.page_size, st, ok);
+}
 strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table) {
     strata::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
@@ -1913,6 +1916,52 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
     return p;
 }
 }  // namespace
+
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+bool SplitPromptAttention::Stage::reserve(const core::QsaState& rank, const kernels::QsaShapes& sh,
+                                          int64_t pages, std::string& err) {
+    if (pages <= capacity || pages > rank.n_pages || pages >= failed) return true;
+    // Grow geometrically, without reserving the session's entire context.
+    int64_t count = 1;
+    while (count < pages) count *= 2;
+    count = std::min(count, rank.n_pages);
+    Alloc layout;
+    layout.count_only = true;
+    bool ok = true;
+    kernels::KvHostPools planes;
+    const size_t rows = count * sh.n_head_kv * sh.page_size;
+    take_planes(layout, rank, sh, rows, planes, ok);
+    layout.take<int32_t>(count, ok);
+    size_t free = 0, total = 0;
+    if (!check(cudaMemGetInfo(&free, &total), err)) return false;
+    if (layout.used + (256ull << 20) > free + bytes) {
+        failed = pages;
+        return true;
+    }
+    if (data && !check(cudaFree(data), err)) return false;
+    data = nullptr;
+    bytes = capacity = 0;
+    const auto rc = cudaMalloc((void**)&data, layout.used);
+    if (rc == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        failed = pages;
+        return true;
+    }
+    if (!check(rc, err)) return false;
+    Alloc arena;
+    arena.base = data;
+    arena.cap = bytes = layout.used;
+    take_planes(arena, rank, sh, rows, planes, ok);
+    auto* table = arena.take<int32_t>(count, ok);
+    if (!ok) { err = "prefill: split staging layout mismatch"; return false; }
+    std::vector<int32_t> ids(count);
+    for (int32_t i = 0; i < count; ++i) ids[i] = i;
+    if (!check(cudaMemcpy(table, ids.data(), count * sizeof(int32_t), cudaMemcpyHostToDevice), err)) return false;
+    pools = pools_of(planes, table);
+    capacity = count;
+    return true;
+}
+#endif
 
 Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() {
@@ -5885,10 +5934,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // ======================= QSA =======================
 #ifdef STRATA_WITH_LOOP
                     const int64_t qi = stp.qsa_slot;
-                    const core::QsaState& st = ss.qsa_states[qi];
 #else
-                    const core::QsaState& st = ss.qsa_states[qsa_index];
+                    const int64_t qi = qsa_index;
 #endif
+                    const auto& state = ss.qsa_states[qi];
+                    // The remote layers share one full-context staging plane.
+                    // If all their prompt prefixes fit side by side, retain them
+                    // across chunks of this call. Decode still reads the owner.
+                    core::QsaState view;
+                    bool retain = false;
+                    if (n > C && ss.qsa_ord0 == 0 && ss.qsa_alloc > 1 &&
+                        SplitPromptAttention::enabled(state) && state.ep2_kv->index_rank &&
+#ifdef STRATA_WITH_LOOP
+                        !loop_on &&
+#endif
+                        !std::getenv("STRATA_IDX_FP16_CHECK")) {
+                        const int64_t stride = ((pos0 + n) / s.idx_block + 2 + 127) & ~127ll;
+                        if (stride * (ss.qsa_alloc / 2) <= state.idx_pooled_rows && qi < ss.qsa_alloc) {
+                            view = state;
+                            view.idx_pooled += (qi / 2) * stride * s.idx_dim;
+                            view.idx_pooled_rows = stride;
+                            retain = true;
+                        }
+                    }
+                    const auto& st = retain ? view : state;
                     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                                           *wik = need(v, "indexer.k_proj.weight", err),
@@ -5921,12 +5990,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
                         rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
                     }
-                    // Split INT8 without peer access writes each rank directly. Other split caches use the staging pool.
+                    // With a host bridge, append directly to the two rank-local pools.
                     const bool ep2_staged = st.kv_external;
                     const bool staged = st.kv_mode == 1 || ep2_staged;
                     const bool rank_local = SplitPromptAttention::enabled(st);
                     if (rank_local) {
-                        if (!m.split_attention.append(st, g, m, T, err)) return false;
+                        if (!m.split_attention.append(st, g, m, T, p0, err, kva_state_only)) return false;
                     } else if (ep2_staged) {
                         if (st.ep2_kv == nullptr || st.ep2_kv->stage_in == nullptr || st.ep2_kv->stage_out == nullptr ||
                             !m.stage.present() || m.ident_table == nullptr) {
@@ -6037,7 +6106,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-                    if (!stage_prompt_index(st, 0, p0, false, m.cs, err)) return false;
+                    if ((!retain || !c0) && !stage_prompt_index(st, 0, p0, false, m.cs, err)) return false;
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
@@ -10690,7 +10759,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool staged = st.kv_mode == 1 || ep2_staged;
                         const bool rank_local = SplitPromptAttention::enabled(st);
                         if (rank_local) {
-                            if (!m.split_attention.append(st, g, m, T, err)) return false;
+                            if (!m.split_attention.append(st, g, m, T, p0, err)) return false;
                         } else if (ep2_staged) {
                             if (st.ep2_kv == nullptr || st.ep2_kv->stage_in == nullptr || st.ep2_kv->stage_out == nullptr ||
                                 !m.stage.present() || m.ident_table == nullptr) {

@@ -27,6 +27,15 @@ cudaError_t split_copy_rows(void* dst, int ds, const void* src, int ss, int widt
     return cudaGetLastError();
 }
 
+cudaError_t split_ids(void* dst, const void* src, int count, bool pack, cudaStream_t stream) {
+    const int blocks = (count + 255) / 256;
+    if (pack)
+        copy_rows<<<blocks, 256, 0, stream>>>((uint16_t*)dst, 0, (const int32_t*)src, 0, count);
+    else
+        copy_rows<<<blocks, 256, 0, stream>>>((int32_t*)dst, 0, (const uint16_t*)src, 0, count);
+    return cudaGetLastError();
+}
+
 cudaError_t split_identity(int32_t* ids, int cap, const int32_t* steps, int rows, cudaStream_t stream) {
     identity_rows<<<rows, 256, 0, stream>>>(ids, cap, steps);
     return cudaGetLastError();

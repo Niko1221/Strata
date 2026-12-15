@@ -11426,6 +11426,19 @@ int main(int argc, char** argv) {
             pf_borrow = false;
             o.no_prefill_borrow = true;
         }
+#if defined(_WIN32)
+        // With every expert resident, the staging ring itself displaces
+        // experts. Limit that loan before sizing the prompt buffers. An
+        // explicit STRATA_PREFILL_RING still takes precedence in ring_slots.
+        if (o.serve && pf_borrow && !ep2.p2p_active() && !o.prefill_auto && o.prefill_chunk == 2048 &&
+            o.batch <= 1 && ep2.union_resident() == g.n_layers * g.n_expert && strata::sm86_series()) {
+            cudaDeviceProp primary{}, peer_prop{};
+            if (cudaGetDeviceProperties(&primary, ep2.dev0()) == cudaSuccess &&
+                cudaGetDeviceProperties(&peer_prop, ep2.dev1()) == cudaSuccess &&
+                primary.major == 8 && primary.minor == 6 && peer_prop.major == 8 && peer_prop.minor == 6)
+                strata::prefill::Prefill::set_ring_override(96);
+        }
+#endif
         if (g_lend_keep == 128 && o.prefill_chunk > 0 && pf_borrow && o.prefill_auto && !o.vram_reserve_given &&
             xcache.slots() > 0) {
             const int64_t blob_s = (int64_t) nibble_max_slot_bytes();

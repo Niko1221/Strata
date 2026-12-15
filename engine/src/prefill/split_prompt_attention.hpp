@@ -10,12 +10,14 @@
 #include "strata/core/ep2_policy.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/kv_stream.hpp"
 #endif
 
 namespace strata::prefill {
 
 #if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 cudaError_t split_copy_rows(void*, int, const void*, int, int, int, bool, bool, cudaStream_t);
+cudaError_t split_ids(void*, const void*, int, bool, cudaStream_t);
 cudaError_t split_identity(int32_t*, int, const int32_t*, int, cudaStream_t);
 #endif
 
@@ -43,10 +45,17 @@ public:
                 if (slot.received) cudaEventDestroy(slot.received);
                 if (slot.buf) cudaFree(slot.buf);
             }
+            if (stage_[1].data) cudaFree(stage_[1].data);
             if (scratch_) cudaFree(scratch_);
             if (remote_) cudaStreamDestroy(remote_);
         }
         core::OnDevice on(primary_);
+        if (copy_) {
+            cudaStreamSynchronize(copy_);
+            cudaStreamDestroy(copy_);
+        }
+        if (copied_) cudaEventDestroy(copied_);
+        if (stage_[0].data) cudaFree(stage_[0].data);
         for (auto& slot : slots_) {
             if (slot.sent) cudaEventDestroy(slot.sent);
             if (slot.local) cudaFree(slot.local);
@@ -55,12 +64,23 @@ public:
     }
 
     template<class Buffers>
-    bool append(const core::QsaState& st, const core::ModelGeometry& g, Buffers& m, int64_t rows, std::string& err) {
+    bool append(const core::QsaState& st, const core::ModelGeometry& g, Buffers& m, int64_t rows,
+                int64_t start, std::string& err, bool state_only = false) {
         using namespace kernels;
         const auto& kv = *st.ep2_kv;
         const auto sh = core::qsa_shapes(core::ep2_half_geometry(g));
         const int w = (int) (sh.n_head_kv * sh.head_dim);
         if (!prepare(kv, sh, m.cap, err)) return false;
+        staged_ = false;
+        const int64_t pages = (start + rows + sh.page_size - 1) / sh.page_size;
+        if (!state_only && kv.rank[0]->kv_mode == 1 && pages > std::min(kv.rank[0]->n_slots, kv.rank[1]->n_slots) &&
+            kv.rank[0]->host.present() && kv.rank[1]->host.present()) {
+            for (int r = 0; r < 2; ++r) {
+                core::OnDevice on(kv.dev[r]);
+                if (!stage_[r].reserve(*kv.rank[r], sh, pages, err)) return false;
+            }
+            staged_ = pages <= std::min(stage_[0].capacity, stage_[1].capacity);
+        }
         for (int64_t t = 0; t < rows; t += batch) {
             auto& slot = slots_[(t / batch) % 2];
             const int n = (int) std::min(batch, rows - t);
@@ -88,8 +108,30 @@ public:
             if (!pack(0)) return false;
             core::qsa_kv_append_steps(*kv.rank[0], steps, slot.local, slot.local + n*w, n, sh, m.cs);
         }
-        // The last event also covers earlier appends on the same remote stream.
-        return !rows || check(cudaStreamWaitEvent(m.cs, slots_[((rows-1)/batch)%2].received, 0), err);
+        // KVA can skip attend entirely. In that case the caller must
+        // still see the completed append before releasing the bridge.
+        if (state_only && rows)
+            return check(cudaStreamWaitEvent(m.cs, slots_[((rows-1)/batch)%2].received, 0), err);
+        if (staged_) {
+            // Append mirrors the encoded bytes, including the new part of a
+            // straddling page. Order each DMA after its own rank's writes.
+            auto stage = [&](int r, cudaStream_t stream) {
+                const auto& rank = *kv.rank[r];
+                kv_stage_from_host(stage_[r].pools, rank.host, core::qsa_kv_format(rank), pages, sh, stream);
+            };
+            {
+                core::OnDevice on(device_);
+                stage(1, remote_);
+            }
+            // The expert copy stream may itself be waiting on this layer.
+            if (!copy_ && !check(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking), err)) return false;
+            if (!copied_ && !check(cudaEventCreateWithFlags(&copied_, cudaEventDisableTiming), err)) return false;
+            if (!check(cudaEventRecord(copied_, m.cs), err) ||
+                !check(cudaStreamWaitEvent(copy_, copied_, 0), err)) return false;
+            stage(0, copy_);
+            if (!check(cudaEventRecord(copied_, copy_), err)) return false;
+        }
+        return true;
     }
 
     template<class Buffers>
@@ -101,6 +143,9 @@ public:
         const auto sh = core::qsa_shapes(gh);
         const int w = int(sh.n_head * sh.head_dim);
         const size_t pitch = w * (half_ ? sizeof(uint16_t) : sizeof(float));
+        // The bridge buffers are needed again only here, after indexer prep.
+        if (rows && !check(cudaStreamWaitEvent(m.cs, slots_[((rows-1)/batch)%2].received, 0), err)) return false;
+        if (staged_ && !check(cudaStreamWaitEvent(m.cs, copied_, 0), err)) return false;
         // A selection consists of whole indexer blocks and possibly a partial tail.
         const int64_t pages = (m.cap + sh.page_size - 1) / sh.page_size + 1;
         const int64_t slots = std::min(kv.rank[0]->n_slots, kv.rank[1]->n_slots);
@@ -110,7 +155,7 @@ public:
             // cannot name more than the pages written so far. Afterwards use
             // the worst case for a group of rows with no pages in common.
             const bool fits = start + t + n <= slots * sh.page_size;
-            const int64_t tile = kv.rank[0]->kv_mode == 1 && !fits ? std::min(n, slots / pages) : n;
+            const int64_t tile = kv.rank[0]->kv_mode == 1 && !fits && !staged_ ? std::min(n, slots / pages) : n;
             if (tile <= 0) { err = "prefill: split KV window cannot hold one selection"; return false; }
             auto* steps = m.steps_dev + t * kStepCount;
             auto* ids = m.sel_ids + t * m.cap;
@@ -120,25 +165,30 @@ public:
             if (!finish(slot, w, m.cs, err)) return false;
             const bool identity = start + t + n <= m.cap &&
                                   qsa_selection_width(start + t + n, sh) == start + t + n;
-            const size_t plane = n * pitch, selection = identity ? 0 : n * m.cap * sizeof(int32_t);
+            // The two output planes are idle until the selection has crossed.
+            const bool narrow = !identity && start + t + n < 65536 && m.cap <= 2 * w;
+            const size_t plane = n * pitch, selection = identity ? 0 : n * m.cap * (narrow ? 2 : 4);
+            const void* wire = narrow ? (const void*)out : (const void*)ids;
+            if (narrow && !check(split_ids(out, ids, int(n * m.cap), true, m.cs), err)) return false;
             // The pending fp16 gate has room for one compact fp32 half.
             auto* left = reinterpret_cast<float*>(m.attn_h);
             if (!check(split_copy_rows(slot.local, w, q+w, 2*w, w, int(n), half_, false, m.cs), err) ||
                 !check(cudaMemcpyAsync(slot.host, slot.local, plane, cudaMemcpyDeviceToHost, m.cs), err) ||
                 !check(cudaMemcpyAsync(slot.host + plane, steps, n * qsa_step_bytes(), cudaMemcpyDeviceToHost, m.cs), err) ||
-                (selection && !check(cudaMemcpyAsync(slot.host + plane + n * qsa_step_bytes(), ids, selection,
+                (selection && !check(cudaMemcpyAsync(slot.host + plane + n * qsa_step_bytes(), wire, selection,
                                                       cudaMemcpyDeviceToHost, m.cs), err)) ||
                 !check(cudaEventRecord(slot.sent, m.cs), err) ||
                 !check(split_copy_rows(left, w, q, 2*w, w, int(n), false, false, m.cs), err)) return false;
-            auto attention = [&](const core::QsaState& rank, const float* query, const int32_t* sel, const int32_t* pos,
+            auto attention = [&](int r, const float* query, const int32_t* sel, const int32_t* pos,
                                  float* scratch, float* result, cudaStream_t stream) {
-                const auto pools = core::qsa_attn_pools(rank);
+                const auto& rank = *kv.rank[r];
+                const auto pools = staged_ ? stage_[r].pools : core::qsa_attn_pools(rank);
                 for (int64_t i = 0; i < n; i += tile) {
                     const int64_t count = std::min(tile, n - i);
                     const auto* pick = sel + i * m.cap;
                     const auto* step = pos + i * kStepCount;
                     // Finish reading these pages before the clock sweep can evict them.
-                    core::qsa_kv_resolve(rank, gh, pick, step, count, m.cap, stream);
+                    if (!staged_) core::qsa_kv_resolve(rank, gh, pick, step, count, m.cap, stream);
                     if (old_attn || !qsa_prompt_attn_batch(query + i * w, pools, pick, step, m.cap, sh,
                                                            result + i * w, count, stream)) {
                         const int64_t limit = std::min(scratch_rows, m.attn_batch);
@@ -152,21 +202,24 @@ public:
             {
                 core::OnDevice on(device_);
                 const size_t bytes = plane + selection + n * qsa_step_bytes();
-                if (!upload(slot, bytes, err)) return false;
+                if (!upload(slot, narrow ? bytes - selection : bytes, err)) return false;
                 auto* pos = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(slot.buf) + plane);
                 auto* pick = pos + n * kStepCount;
                 auto* result = slot.buf + data_words_;
                 auto* query = half_ ? result + batch*w : slot.buf;
+                if (narrow &&
+                    (!check(cudaMemcpyAsync(result, slot.host + bytes - selection, selection, cudaMemcpyHostToDevice, remote_), err) ||
+                     !check(split_ids(pick, result, int(n * m.cap), false, remote_), err))) return false;
                 if (identity && !check(split_identity(pick, int(m.cap), pos, int(n), remote_), err)) return false;
                 if (half_ && !check(split_copy_rows(query, w, slot.buf, w, w, int(n), false, true, remote_), err)) return false;
-                attention(*kv.rank[1], query, pick, pos, scratch_, result, remote_);
+                attention(1, query, pick, pos, scratch_, result, remote_);
                 if (half_ && !check(split_copy_rows(slot.buf, w, result, w, w, int(n), true, false, remote_), err)) return false;
                 if (!check(cudaMemcpyAsync(slot.host, half_ ? slot.buf : result, plane, cudaMemcpyDeviceToHost, remote_), err) ||
                     !check(cudaEventRecord(slot.received, remote_), err)) return false;
             }
             slot.out = out + w;
             slot.rows = int(n);
-            attention(*kv.rank[0], left, ids, steps, m.attn_scratch, q, m.cs);
+            attention(0, left, ids, steps, m.attn_scratch, q, m.cs);
             if (!check(split_copy_rows(out, 2*w, q, w, w, int(n), false, false, m.cs), err)) return false;
         }
         for (auto& slot : slots_) if (!finish(slot, w, m.cs, err)) return false;
@@ -175,6 +228,16 @@ public:
 
 private:
     static constexpr int64_t batch = 256, scratch_rows = 16;
+    struct Stage {
+        uint8_t* data = nullptr;
+        size_t bytes = 0;
+        int64_t capacity = 0, failed = INT64_MAX;
+        kernels::QsaAttnPools pools;
+        bool reserve(const core::QsaState&, const kernels::QsaShapes&, int64_t, std::string&);
+    } stage_[2];
+    bool staged_ = false;
+    cudaStream_t copy_ = nullptr;
+    cudaEvent_t copied_ = nullptr;
     struct Slot {
         cudaEvent_t sent = nullptr, received = nullptr;
         float *local = nullptr, *buf = nullptr, *out = nullptr;
