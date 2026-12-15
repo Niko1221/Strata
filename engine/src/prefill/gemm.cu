@@ -1985,7 +1985,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif
         }
     }
-    if (w16_budget_ > 0 && !side_scratch_ && N * K <= scratch_elems_) {
+#if defined(__HIPCC__)
+    const bool w16_fits = true;   // the scratch-size condition below is an RTX 30 (STRATA_RTX30_Q4) rule only: every other path keeps its old condition
+#else
+    const bool w16_fits = !strata::core::rtx30_q4_active() || N * K <= scratch_elems_;
+#endif
+    if (w16_budget_ > 0 && !side_scratch_ && w16_fits) {
         const int64_t bytes = N * K * 2;
 #if defined(__HIPCC__)
         static const bool r97_w16_bf16_sub = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", true);
