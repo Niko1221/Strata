@@ -250,8 +250,12 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", ple_role)) if p.is_file()) / 1e9
                 if not all((folder / gfiles[r][0]).is_file() for r in ("shard1", ple_role)):
                     st.parts.append(Part("weights", "the model", max(st.total_gb - st.on_disk_gb, 0.0)))
-                if mtp != "off" and not (folder / fam_mod.gguf_mtp_rt_name(model) / "dense.bin").is_file():          # the drafter is built at install, not downloaded
-                    st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.gguf_mtp_bytes(model) / 1e9, 2)))
+                if mtp != "off":
+                    if str(backend or "").lower() == "metal":                          # a Mac drafts with Qwen's separate draft layer file (MTP.strata), downloaded unless it is here already
+                        if fam_mod.find_file(fam_mod.MTP_FILE, None, [folder, base / "models" / fam_mod.FAMILY]) is None and not (folder / "mtp" / "rt").is_dir():
+                            st.parts.append(Part("mtp", "the draft layer", round(fam_mod.size_of(fam_mod.MTP_FILE) / 1e9, 2)))
+                    elif qwen4_fit.gguf_mtp_fetch_bytes(model) and not (folder / fam_mod.gguf_mtp_rt_name(model) / "dense.bin").is_file():      # what is downloaded: Qwen's draft-layer
+                        st.parts.append(Part("mtp", "the draft layer", round(qwen4_fit.gguf_mtp_fetch_bytes(model) / 1e9, 2)))      # tensors; a build whose draft layer is in its file: nothing
                 if wants_pictures and not (folder / fam_mod.GGUF_FILES["mmproj"][0]).is_file():
                     st.parts.append(Part("mmproj", "the picture reader", round(qwen4_fit.GGUF_MMPROJ_BYTES / 1e9, 2)))
                 if loop == "on" and fam_mod.loop_ready(model, backend) and not (folder / fam_mod.LOOP_FILE).is_file():

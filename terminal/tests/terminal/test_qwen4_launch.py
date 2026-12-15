@@ -682,7 +682,7 @@ class Quants(unittest.TestCase):
                 cat.rows.return_value = []
                 cat.installed_config.return_value = None
                 st = modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="auto", use_installed=False)
-                self.assertEqual([p.kind for p in st.parts], ["weights", "mtp", "mmproj"], b)
+                self.assertEqual([p.kind for p in st.parts], ["weights", "mmproj"] if F.gguf_mtp_in_file(b) else ["weights", "mtp", "mmproj"], b)      # a draft layer in the file: nothing to download
                 (folder / F.gguf_files(b)["shard2"][0]).write_bytes(b"x")                              # a shard 2 alone does not complete this quant
                 (folder / F.GGUF_FILES["mmproj"][0]).write_bytes(b"x")
                 self.assertIn("weights", [p.kind for p in modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="off", use_installed=False).parts], b)
