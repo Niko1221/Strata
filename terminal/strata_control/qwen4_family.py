@@ -1400,7 +1400,7 @@ UKIS_BUILDS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO
 KQ_BUILDS = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")
 KQ_REPO = "helcig/qwen4-35B-kquants"
 KQ_REVISION = "76f53b1eebc5985e32b8d67c066b68b62d817a08"     # 2026-12-14 (lastModified 17:08:55Z): the four shard-1 files and the picture reader
-KQ_PUBLIC = False
+KQ_PUBLIC = True
 KQ_NOT_PUBLIC = "this build is not published yet; it is offered once its makers publish the files"
 #: The kquants' own picture reader (mmproj-Qwen4-35B-A3B-BF16.gguf in KQ_REPO): tensor-identical to the pinned Unsloth mmproj-BF16.gguf (same 334 tensors, types, offsets and data bytes; only general.name, the tags and
 #: two keys differ, 96 bytes of header).  Never downloaded (the pinned Unsloth file is); accepted where the person already has it (model_scan, --gguf-dir).
