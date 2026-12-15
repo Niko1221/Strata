@@ -288,6 +288,81 @@ class CardFigures(unittest.TestCase):
             self.assertEqual(here["bf16"]["download_extra_gb"], 0.0)
 
 
+class OptionalDraftStep(unittest.TestCase):
+    """m1002 re-run (12-15): the Mac draft-layer conversion failed and setup printed "[X] command failed ... Setup stopped" and then "MTP: off ... All set" (exit 0).  An optional step that fails says
+    ONE warning line (setup.QWEN4_DRAFT_OFF) and setup goes on."""
+
+    def test_a_fail_inside_an_optional_step_prints_nothing_and_fail_comes_back(self):
+        real = setup.fail
+        said = []
+        with mock.patch.object(setup, "say", lambda *a, **k: said.append(" ".join(map(str, a)))):
+            with self.assertRaises(SystemExit) as stop:
+                with setup.optional_step():
+                    setup.fail("command failed (exit 1): python")
+        self.assertEqual(str(stop.exception), "command failed (exit 1): python")
+        self.assertFalse(any("Setup stopped" in x for x in said), said)
+        self.assertIs(setup.fail, real)
+
+    def test_the_mac_conversion_failing_is_one_warning_never_setup_stopped(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            (folder / F.MTP_FILE).write_bytes(b"x")
+            said, warned = [], []
+
+            def convert(paths, strata, main=False):
+                setup.fail("command failed (exit 1): python")                                       # what run() does when the converter exits 1 (gguf-py was not found)
+            with mock.patch.object(setup, "say", lambda *a, **k: said.append(" ".join(map(str, a)))), mock.patch.object(setup, "warn", lambda m, *a, **k: warned.append(m)), \
+                    mock.patch.object(setup, "qwen4_draft_fresh", lambda *a, **k: False), mock.patch.object(setup, "qwen4_ensure_zstd", lambda *a, **k: None), \
+                    mock.patch.object(setup, "qwen4_convert_tier_draft", convert), mock.patch.object(F, "find_file", lambda name, model, extra=(): folder / name):
+                rt = setup.qwen4_gguf_metal_mtp(SimpleNamespace(), folder / "prep", folder, True, folder / "trunk.gguf", [folder / "home"], False)
+            self.assertIsNone(rt)
+            self.assertFalse(any("Setup stopped" in x for x in said), said)
+            self.assertEqual(warned, [f"{setup.QWEN4_DRAFT_OFF} (command failed (exit 1): python)"])
+            self.assertEqual(setup.QWEN4_DRAFT_OFF, "the draft layer could not be prepared: drafting is off; run setup again to retry")
+
+    def test_the_in_file_draft_layer_run_is_an_optional_step_too(self):
+        src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
+        self.assertIn("            with optional_step():\n                run([sys.executable, str(tool), \"--gguf\", str(shard1), \"--out\", str(out), \"--experts\", \"native\"])", src)
+
+
+class SaveScreenWordTable(unittest.TestCase):
+    """m1002 re-run (12-15): with --ple bf16 the TUI's Download list left the full-precision table out (only the notice said +41 GB).  It is now its own item, and the free-disk check counts it."""
+
+    def _assess(self, td, b, ple):
+        from strata_cli.launch import modelstate
+        cat = mock.Mock()
+        cat.data_dir.return_value = td
+        folder = Path(td) / "models" / F.FAMILY
+        folder.mkdir(parents=True, exist_ok=True)
+        cat.model_folder.return_value = folder
+        cat.rows.return_value = []
+        cat.installed_config.return_value = None
+        return modelstate.assess(cat, F.FAMILY, b, vision="off", data_dir=td, rows=[], mtp="off", use_installed=False, ple=ple), folder
+
+    def test_the_full_precision_table_is_listed_and_counted_until_it_is_on_the_disk(self):
+        b = "GSQ-RCO-IQ3_S"
+        with tempfile.TemporaryDirectory() as td:
+            st, folder = self._assess(td, b, "bf16")
+            self.assertEqual([(p.kind, p.label, p.gb) for p in st.parts],
+                             [("weights", "the model", round(F.gguf_files(b)["shard1"][1] / 1e9, 1)), ("ple", "the full-precision word table", round(BF16[1] / 1e9, 1))])
+            plain, _ = self._assess(td, b, "default")
+            self.assertEqual([p.kind for p in plain.parts], ["weights"])                       # the standard table: as before, inside "the model"
+            real = F.gguf_files
+
+            def small_table(build=None):
+                out = dict(real(build))
+                out["ple_bf16"] = (out["ple_bf16"][0], 5) + tuple(out["ple_bf16"][2:])
+                return out
+            (folder / "ngram").mkdir()
+            (folder / "ngram" / BF16[0]).write_bytes(b"12345")
+            with mock.patch.object(F, "gguf_files", small_table):
+                here, _ = self._assess(td, b, "bf16")
+            self.assertNotIn("ple", [p.kind for p in here.parts])
+        from strata_cli.launch import modelstate
+        self.assertIsNone(modelstate.qwen4_ple_part("UD-Q4_K_XL", "bf16", []))                    # a build without the choice
+        self.assertIsNone(modelstate.qwen4_ple_part(b, "q8", []))
+
+
 class PleChoice(unittest.TestCase):
     def test_the_rows_that_offer_bf16(self):
         self.assertEqual(sorted(b for b in F.GGUF_BUILDS if F.gguf_ple_options(b)), sorted(WITH_CHOICE))

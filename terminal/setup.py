@@ -52,6 +52,7 @@ import types
 import http.client
 import json
 import math
+import contextlib
 import os
 import platform
 import re
@@ -1142,6 +1143,26 @@ def fail(msg, hint=None, **detail):
     say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
     event("error", message=str(msg), hint=hint, exit_code=1, **detail)
     sys.exit(1)
+
+
+#: THE line of an optional draft-layer step that failed: the install goes on without drafting (never "Setup stopped" before an "All set").
+QWEN4_DRAFT_OFF = "the draft layer could not be prepared: drafting is off; run setup again to retry"
+
+
+@contextlib.contextmanager
+def optional_step():
+    """An optional step (the draft layer): a command or check inside it that fails raises SystemExit with its message but prints nothing, so the caller says ONE warning line and goes on.  fail()
+    itself prints "Setup stopped", which is wrong for a step that does not stop setup (m1002 re-run, 12-15: "[X] command failed ... Setup stopped" and then "MTP: off ... All set", exit 0)."""
+    global fail
+    real = fail
+
+    def quiet_fail(msg, hint=None, **detail):
+        raise SystemExit(str(msg))
+    fail = quiet_fail
+    try:
+        yield
+    finally:
+        fail = real
 
 
 def flush_typed_ahead() -> None:
@@ -12321,14 +12342,15 @@ def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path, own: bool = F
         try:
             say("  Updating the draft layer to Qwen's new version (made from the model file: nothing more to download) ..." if older else
                 "  making the draft layer's runtime from the model file (it is inside it, nothing to download) ...")
-            run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(out), "--experts", "native"])
+            with optional_step():
+                run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(out), "--experts", "native"])
         except (SystemExit, subprocess.SubprocessError, OSError) as e:      # the optional drafter never stops an install
             shutil.rmtree(out, ignore_errors=True)                           # what a stopped run left (our own output folder)
             if older:
                 drafter_source.mark_failed(rt, str(e))
                 warn(f"the new draft layer could not be made ({e}): the earlier one is used, and Strata tries again later")
                 return rt
-            warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
+            warn(f"{QWEN4_DRAFT_OFF} ({e})")
             return None
         if not (out / "dense.bin").is_file():
             shutil.rmtree(out, ignore_errors=True)
@@ -12656,19 +12678,20 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     mdir = Path(prep) / "mtp"
     gguf, rt = mdir / qwen4_family.METAL_MTP_GGUF, mdir / "rt"
     try:
-        paths = {"mtp_dir": mdir, "mtp_rt": rt, "mtp_gguf": gguf}
-        if not qwen4_draft_fresh(paths, gguf, strata):
-            qwen4_ensure_zstd()
-            mdir.parent.mkdir(parents=True, exist_ok=True)
-            say("  Converting the draft layer ...")
-            qwen4_convert_tier_draft(paths, strata, main=False)
-        rt.mkdir(parents=True, exist_ok=True)
-        vocab = ROOT / "data" / "draft_vocab.bin"
-        if vocab.is_file() and not (rt / vocab.name).is_file():
-            shutil.copyfile(vocab, rt / vocab.name)
+        with optional_step():
+            paths = {"mtp_dir": mdir, "mtp_rt": rt, "mtp_gguf": gguf}
+            if not qwen4_draft_fresh(paths, gguf, strata):
+                qwen4_ensure_zstd()
+                mdir.parent.mkdir(parents=True, exist_ok=True)
+                say("  Converting the draft layer ...")
+                qwen4_convert_tier_draft(paths, strata, main=False)
+            rt.mkdir(parents=True, exist_ok=True)
+            vocab = ROOT / "data" / "draft_vocab.bin"
+            if vocab.is_file() and not (rt / vocab.name).is_file():
+                shutil.copyfile(vocab, rt / vocab.name)
     except (SystemExit, subprocess.SubprocessError, OSError) as e:
-        qwen4_require_sidecar(strata_override, False, e)
-        warn(f"the draft layer could not be prepared ({e}): the model runs without drafting")
+        qwen4_require_sidecar(strata_override, False, e)                  # a draft layer the person named: its own stop (outside optional_step)
+        warn(f"{QWEN4_DRAFT_OFF} ({e})")
         return None
     ready = gguf.is_file()
     qwen4_require_sidecar(strata_override, ready)
