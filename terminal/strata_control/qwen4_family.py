@@ -299,25 +299,47 @@ def gsq_hidden(build, backend=None, components=None, *, public: bool | None = No
         return f"{GGUF_QUANTS[build]['title']} needs Strata app {APP_FEATURE_MIN['gsq_ukis']} or newer"
     if build == "GSQ-RCO-Q2_K_XL" and app_too_old("gsq_rco_q2kxl"):          # the 0.2.29 app does not know this build (its tables name three GSQ-RCO builds): Terminal only until app 0.2.30
         return f"GSQ-RCO-Q2_K_XL needs Strata app {APP_FEATURE_MIN['gsq_rco_q2kxl']} or newer"
+    return gsq_engine_too_old(build, be, components)
+
+
+#: THE line when the installed engine is older than a gated build's minimum (gsq_engine_need): the list hides the build with it, and setup stops with it when the engine it has just installed is
+#: still older (a lagging feed): the same words in the Terminal and the app.
+ENGINE_TOO_OLD = "This build needs engine {need} or newer; update Strata first"
+
+
+def gsq_engine_need(build, backend=None) -> str | None:
+    """The first engine a GSQ-RCO build runs on, on this backend (None: not a gated build).  The kquants: ENGINE_FEATURE_MIN["gsq_kq"] on CUDA / HIP / SYCL, METAL_KQ_ENGINE on a Mac; the other
+    GSQ-RCO builds: ENGINE_FEATURE_MIN["gsq_rco"]."""
+    if build not in GSQ_BUILDS:
+        return None
+    if build in KQ_BUILDS:
+        return ENGINE_FEATURE_MIN["metal_kquants"] if str(backend or "cuda").lower() == "metal" else ENGINE_FEATURE_MIN["gsq_kq"]
+    return ENGINE_FEATURE_MIN["gsq_rco"]
+
+
+def gsq_engine_too_old(build, backend=None, components=None) -> str | None:
+    """ENGINE_TOO_OLD when an engine IS installed and is older than gsq_engine_need, else None (no engine installed: not judged, the install brings the current one; an unreadable version: not judged).
+    Setup asks it again right after its engine step (qwen4_gguf_engine_gate), so an install never finishes on an engine below the row's minimum."""
+    need = gsq_engine_need(build, backend)
+    if not need:
+        return None
     try:
         version = installed_engine_version(components)
         from strata_control import engine_component as ec
-        need = (ENGINE_FEATURE_MIN["metal_kquants"] if be == "metal" else ENGINE_FEATURE_MIN["gsq_kq"]) if build in KQ_BUILDS else ENGINE_FEATURE_MIN["gsq_rco"]
         if version and ec._version_key(version) < ec._version_key(need):
-            return f"{GGUF_QUANTS[build]['title']} needs engine {need} or newer (this PC has {version}); update the engine to use it"
+            return ENGINE_TOO_OLD.format(need=need)
     except Exception:                                        # noqa: BLE001 - not judged: offered
         pass
     return None
 
 
 def kq_backends(build, components=None) -> tuple:
-    """The backends a GSQ-RCO build is offered on: its row's "backends"; a kquants build keeps "metal" only with a Mac engine whose host gate takes their Q2_K / Q3_K experts (ENGINE_FEATURE_MIN["metal_kquants"]:
-    the installed engine that version or newer, or no engine installed yet: the install brings the current one).  None as the version = never on a Mac."""
+    """The backends a GSQ-RCO build is offered on: its row's "backends"; a kquants build keeps "metal" only while a Mac engine version is named for them (ENGINE_FEATURE_MIN["metal_kquants"]; None = never
+    on a Mac).  An installed engine older than that version is judged by gsq_engine_too_old (one line: update Strata), not here."""
     row = GGUF_QUANTS.get(build, {})
     out = tuple(row.get("backends") or ("cuda", "hip", "sycl", "metal"))
-    if build in KQ_BUILDS and "metal" in out:
-        if not ENGINE_FEATURE_MIN.get("metal_kquants") or not (installed_engine_version(components) is None or engine_has("metal_kquants", components)):
-            out = tuple(b for b in out if b != "metal")
+    if build in KQ_BUILDS and "metal" in out and not ENGINE_FEATURE_MIN.get("metal_kquants"):
+        out = tuple(b for b in out if b != "metal")
     return out
 
 
@@ -2245,13 +2267,42 @@ def gguf_title(build=None) -> str:
     return GGUF_QUANTS[_quant(build)]["title"]
 
 
-def gguf_about(build=None) -> str:
+def gguf_about(build=None, backend=None) -> str:
     q = _quant(build)
     if q in ABL_BUILDS:
-        return f"SC117's abliterated (uncensored) {q[:-len('-abliterated')].replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-made (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes"
+        return mac_draft_words(f"SC117's abliterated (uncensored) {q[:-len('-abliterated')].replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-made (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes", q, backend)
     if q in GSQ_BUILDS:
-        return f"ISTA-DASLab's {q.replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-supported (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes"
+        return mac_draft_words(f"ISTA-DASLab's {q.replace('GSQ-RCO-', 'GSQ-RCO ')} GGUF of the model, {GGUF_QUANTS[q]['credit']}, community-supported (the same engine reads it, with the draft layer that is in the file); setup prepares it for the engine, which takes a few minutes", q, backend)
     return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+
+
+#: A GSQ-RCO build's draft layer on a Mac: the Metal engine does not use the file's own blk.40; it drafts with Qwen's separate draft layer file, Qwen4-35B-A3B-MTP.strata (MTP_FILE), which setup provides
+#: there (qwen4_gguf_metal_mtp; downloaded into Strata's folder when the person's own folder lacks it).  The row texts say what is true on each platform (mac_draft_words).
+MAC_GSQ_DRAFT = {"has its own Dec-7 draft layer": "drafts with the separate draft layer file on a Mac ({gb} GB, downloaded)",
+                 "has its own draft layer": "drafts with the separate draft layer file on a Mac ({gb} GB, downloaded)",
+                 "with its own draft layer": "drafting with the separate draft layer file on a Mac ({gb} GB, downloaded)",
+                 "with the draft layer that is in the file": "drafting with the separate draft layer file on a Mac ({gb} GB, downloaded)"}
+
+
+def mac_draft_words(text: str, build, backend=None) -> str:
+    """`text` as it is true on this backend: on a Mac a GSQ-RCO build's "own draft layer" words become the separate file's (MAC_GSQ_DRAFT); everything else unchanged."""
+    if build not in GSQ_BUILDS or str(backend or "").lower() != "metal":
+        return text
+    gb = f"{size_of(MTP_FILE) / 1e9:.2f}"
+    for old, new in MAC_GSQ_DRAFT.items():
+        text = text.replace(old, new.format(gb=gb))
+    return text
+
+
+def build_about(build, backend=None) -> str:
+    """BUILD_ABOUT[build] as it is true on this backend (mac_draft_words)."""
+    return mac_draft_words(BUILD_ABOUT.get(build, ""), build, backend)
+
+
+def gguf_hint(build, backend=None) -> str | None:
+    """A GGUF row's short hint (GGUF_QUANTS[...]["hint"]) as it is true on this backend (mac_draft_words)."""
+    hint = GGUF_QUANTS.get(build, {}).get("hint")
+    return mac_draft_words(hint, build, backend) if hint else hint
 
 
 def build_of_gguf_file(path) -> str | None:

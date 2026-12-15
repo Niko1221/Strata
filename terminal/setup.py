@@ -12768,6 +12768,14 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
         if strata is None:
             qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
             return None
+    elif own:                                                   # the person's own folder: theirs is used when it is there, else Strata downloads it into its own folder (never into theirs), so a
+        strata = qwen4_family.find_file(qwen4_family.MTP_FILE, trunk, [folder, *extra_dirs])          # GSQ-RCO build (whose in-file draft layer a Mac does not use) drafts out of the box (m1002 live check, 12-15)
+        if strata is None:
+            home = Path(extra_dirs[0]) if extra_dirs else Path(prep)
+            home.mkdir(parents=True, exist_ok=True)
+            strata = qwen4_optional(a, qwen4_family.MTP_FILE, home, False, None, (), "MTP")
+        if strata is None:
+            return None
     else:
         strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, trunk, extra_dirs, "MTP")
         if strata is None:
@@ -12816,7 +12824,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     adv = qwen4_gguf_advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, vision=vision, mtp=mtp_mode != "off", loop=loop_on, kv=kv, build=model, ple=ple_choice,
                             mac=str(backend or "").lower() == "metal")
     say()
-    say(f"  {qwen4_family.gguf_about(model)}.")
+    say(f"  {qwen4_family.gguf_about(model, backend)}.")
     if qwen4_family.gguf_ple_options(model):
         psize = qwen4_family.gguf_files(model)[ple_role][1]
         say(f"  {qwen4_family.PLE_CHOICE_LABELS[ple_choice]} ({psize / 1e9:.1f} GB)." + ("" if ple_choice != "default" else f" A full-precision one is also offered (--ple bf16): {qwen4_family.PLE_BF16_LINE}"))
@@ -12885,6 +12893,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     llama, eng, meta, lib_dirs, gpu, _vision = qwen4_engine_result(a, gpu, hip, amd, cuda_tk)
     if meta.get("component") != "missing":
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
+    qwen4_gguf_engine_gate(model, backend)
 
     step(5, f"downloading {fam['title']} {model}")
     trunk_was = prep / qwen4_family.gguf_trunk_view(model)
@@ -13115,6 +13124,15 @@ def qwen4_engine_first(a, fam, gpu, hip, amd, cuda_tk, backend: str):
     res = engine_step(a, gpu, hip, amd, cuda_tk, "none")
     a._qwen4_engine_first = res
     return res
+
+
+def qwen4_gguf_engine_gate(model, backend) -> None:
+    """A gated GGUF build (GSQ-RCO, the kquants) is judged AGAIN with the engine that is on the disk now: the list's check ran before the engine step (with no engine installed it is not judged), and the
+    step may have fetched an older engine from a feed that lags (m1002 live check, 12-15: an empty q4_lite shape folder, the feed's 0.1.79, a kquants install finished on it).  Too old: one plain line
+    (qwen4_family.ENGINE_TOO_OLD) and setup stops before anything is downloaded or prepared.  Every other build: nothing."""
+    why = qwen4_family.gsq_engine_too_old(model, backend)
+    if why:
+        fail(why, "update Strata (strata update), then run setup again")
 
 
 def qwen4_engine_result(a, gpu, hip, amd, cuda_tk):
@@ -13791,6 +13809,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     llama, eng, meta, lib_dirs, gpu, _vision = qwen4_engine_result(a, gpu, hip, amd, cuda_tk)
     if meta.get("component") != "missing":
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
+    qwen4_gguf_engine_gate(model, backend)
 
     step(5, f"downloading {fam['title']} {model}")
     paths_dl = {n: qwen4_fetch(a, n, folder, own) for n in files}
@@ -13928,7 +13947,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             tier_lines = [f"{r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                           + ("   (recommended)" if r["recommended"] else "") + (f"   {qwen4_family.INTEL_TIER_NOTE}" if backend == "sycl" else "") for r in menu_rows]
             gguf_menu = [g for g in qwen4_family.GGUF_BUILDS if not qwen4_family.gsq_hidden(g, backend)]          # (a GSQ-RCO build only where the engine holds its types)
-            gguf_lines = [f"{g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb(build=g):.0f} GB" + ("   (recommended)" if backend == "sycl" and g == rec["build"] else "")
+            gguf_lines = [f"{g:9s} {qwen4_family.build_about(g, backend)}; download about {qwen4_gguf_download_gb(build=g):.0f} GB" + ("   (recommended)" if backend == "sycl" and g == rec["build"] else "")
                           for g in gguf_menu]                                           # Unsloth's and ISTA-DASLab's quants are offered, never recommended (except on Intel Arc, where UD-Q4_K_XL is)
             menu = (gguf_menu + tier_menu) if backend == "sycl" else (tier_menu + gguf_menu)          # Intel Arc: the UD builds first, the tiers after as options
             lines = (gguf_lines + tier_lines) if backend == "sycl" else (tier_lines + gguf_lines)

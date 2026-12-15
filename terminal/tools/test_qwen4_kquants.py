@@ -95,8 +95,7 @@ class Offer(unittest.TestCase):
         with mock.patch.object(F, "KQ_PUBLIC", True):
             with engine(old):                                                                     # an older Mac engine refuses their Q2_K / IQ4_XS experts at load
                 for b in KQ:
-                    self.assertIn("no kernels", F.gsq_hidden(b, "metal"), b)
-                    self.assertNotIn("metal", F.kq_backends(b))
+                    self.assertEqual(F.gsq_hidden(b, "metal"), f"This build needs engine {F.METAL_KQ_ENGINE} or newer; update Strata first", b)
                 self.assertFalse(set(KQ) & set(F.offered_builds("metal")))
             with engine(F.METAL_KQ_ENGINE):
                 self.assertEqual([b for b in KQ if F.gsq_hidden(b, "metal")], [])
@@ -104,7 +103,7 @@ class Offer(unittest.TestCase):
                 self.assertTrue(all(F.gsq_hidden(b, "metal") for b in KQ))
             with mock.patch.dict(F.ENGINE_FEATURE_MIN, {"metal_kquants": "9.9.9"}), engine("1.0.0"):  # the Mac takes its own minimum, not the CUDA one
                 self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", "cuda"))
-                self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal"))
+                self.assertIn("needs engine 9.9.9", F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal"))
             with engine(None):
                 self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-IQ3_S", "metal"))                  # the earlier GSQ-RCO rows are not touched by this gate
 
@@ -113,7 +112,7 @@ class Offer(unittest.TestCase):
         with mock.patch.object(F, "KQ_PUBLIC", True):
             with engine("0.1.79"):
                 for b in KQ:
-                    self.assertIn("needs engine 0.1.80", F.gsq_hidden(b, "cuda"), b)
+                    self.assertEqual(F.gsq_hidden(b, "cuda"), "This build needs engine 0.1.80 or newer; update Strata first", b)
                 self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"))                          # the earlier GSQ-RCO builds keep their own minimum
             with engine("0.1.80"), mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.31"}):
                 for b in KQ:
@@ -131,6 +130,119 @@ class Offer(unittest.TestCase):
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal", public=True))
         with engine("0.1.79"):
             self.assertIn("needs engine", F.gsq_hidden("GSQ-RCO-Q4_K_S", "hip", public=True))
+
+
+class EngineAfterTheEngineStep(unittest.TestCase):
+    """m1002 live check (12-15): with no q4_lite engine installed the list does not judge the engine (the install brings the current one), and the engine step fetched the feed's older 0.1.79; the
+    kquants install finished on it.  Setup now judges again right after its engine step and stops before anything is downloaded or prepared."""
+
+    def test_an_empty_shape_folder_then_an_older_engine_from_the_feed_stops_setup(self):
+        installed = {"v": None}
+        with mock.patch.object(F, "KQ_PUBLIC", True), mock.patch.object(F, "installed_engine_version", lambda components=None: installed["v"]):
+            for backend in ("metal", "cuda", "hip", "sycl"):
+                installed["v"] = None                                                              # the list: nothing installed, offered
+                self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q4_K_S", backend), backend)
+                setup.qwen4_gguf_engine_gate("GSQ-RCO-Q4_K_S", backend)                           # nothing installed yet: not judged
+                installed["v"] = "0.1.79"                                                          # the engine step brought the feed's older engine
+                with mock.patch.object(setup, "fail", side_effect=lambda msg, *a, **k: (_ for _ in ()).throw(SystemExit(msg))):
+                    with self.assertRaises(SystemExit) as stop:
+                        setup.qwen4_gguf_engine_gate("GSQ-RCO-Q4_K_S", backend)
+                self.assertEqual(str(stop.exception), "This build needs engine 0.1.80 or newer; update Strata first", backend)
+                installed["v"] = "0.1.80"
+                setup.qwen4_gguf_engine_gate("GSQ-RCO-Q4_K_S", backend)
+            installed["v"] = "0.1.75"                                                              # the other gated rows the same way (GSQ-RCO: 0.1.76)
+            with mock.patch.object(setup, "fail", side_effect=lambda msg, *a, **k: (_ for _ in ()).throw(SystemExit(msg))):
+                with self.assertRaises(SystemExit) as stop:
+                    setup.qwen4_gguf_engine_gate("UkisAI-GSQ-RCO-IQ3_S", "cuda")
+            self.assertEqual(str(stop.exception), "This build needs engine 0.1.76 or newer; update Strata first")
+            setup.qwen4_gguf_engine_gate("UD-Q4_K_XL", "cuda")                                    # an ungated build: nothing
+            setup.qwen4_gguf_engine_gate("compact", "metal")
+
+    def test_the_gate_runs_right_after_the_engine_step_before_the_download(self):
+        src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
+        body = src.split("\ndef install_qwen4_gguf(", 1)[1].split("\ndef ", 1)[0]
+        engine_at = body.index("qwen4_engine_result(a, gpu, hip, amd, cuda_tk)")
+        gate_at = body.index("qwen4_gguf_engine_gate(model, backend)")
+        download_at = body.index('step(5, f"downloading')
+        self.assertLess(engine_at, gate_at)
+        self.assertLess(gate_at, download_at)
+
+
+class MacDraftLayer(unittest.TestCase):
+    """m1002 live check (12-15): on a Mac a GSQ-RCO build drafts with Qwen's separate Qwen4-35B-A3B-MTP.strata, not with the file's own blk.40.  The row texts say so there, setup provides the file
+    also for the person's own folder (downloaded into Strata's folder), and the Save screen lists what is really downloaded."""
+
+    def test_the_row_texts_are_true_per_platform(self):
+        gb = f"{F.size_of(F.MTP_FILE) / 1e9:.2f}"
+        self.assertEqual(gb, "0.38")
+        for b in F.GSQ_BUILDS:
+            mac = [F.build_about(b, "metal"), F.gguf_about(b, "metal"), F.gguf_hint(b, "metal") or ""]
+            for text in mac:
+                self.assertNotIn("own draft layer", text, b)
+                self.assertNotIn("draft layer that is in the file", text, b)
+            self.assertIn(f"separate draft layer file on a Mac ({gb} GB", F.build_about(b, "metal"), b)
+            self.assertIn(f"separate draft layer file on a Mac ({gb} GB", F.gguf_about(b, "metal"), b)
+            for be in (None, "cuda", "hip", "sycl"):
+                self.assertEqual(F.build_about(b, be), F.BUILD_ABOUT[b], (b, be))
+                self.assertEqual(F.gguf_about(b, be), F.gguf_about(b), (b, be))
+                self.assertIn("draft layer that is in the file", F.gguf_about(b, be), (b, be))
+        self.assertEqual(F.build_about("UD-Q4_K_XL", "metal"), F.BUILD_ABOUT["UD-Q4_K_XL"])             # the Unsloth builds: unchanged
+        src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
+        self.assertIn("qwen4_family.gguf_about(model, backend)", src)
+        self.assertIn("qwen4_family.build_about(g, backend)", src)
+
+    def _metal_mtp(self, folder: Path, own: bool, fetched: list):
+        prep, home = folder / "prep", folder / "strata-models"
+        (prep / "mtp").mkdir(parents=True)
+        (prep / "mtp" / F.METAL_MTP_GGUF).write_bytes(b"x")                                        # the converted draft layer (the conversion itself is not this test's)
+
+        def optional(a, name, where, own_flag, model, extra, what):
+            fetched.append((name, Path(where), own_flag))
+            got = Path(where) / name
+            got.write_bytes(b"x")
+            return got
+        with mock.patch.object(setup, "qwen4_optional", optional), mock.patch.object(setup, "qwen4_draft_fresh", lambda *a, **k: True), \
+                mock.patch.object(setup, "qwen4_require_sidecar", lambda *a, **k: None):
+            return setup.qwen4_gguf_metal_mtp(SimpleNamespace(), prep, folder, own, folder / "trunk.gguf", [home], False), home
+
+    def test_a_mac_install_from_the_persons_own_folder_downloads_mtp_strata_into_strata_s_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            fetched = []
+            rt, home = self._metal_mtp(Path(d), True, fetched)
+            self.assertEqual(fetched, [(F.MTP_FILE, home, False)])                                     # downloaded (own=False) into Strata's family folder, never into the person's
+            self.assertEqual(rt, Path(d) / "prep" / "mtp" / "rt")
+        with tempfile.TemporaryDirectory() as d:                                                     # their own MTP.strata (at its pinned size) is used, nothing is downloaded
+            with open(Path(d) / F.MTP_FILE, "wb") as f:
+                f.truncate(F.size_of(F.MTP_FILE))
+            fetched = []
+            rt, _home = self._metal_mtp(Path(d), True, fetched)
+            self.assertEqual(fetched, [])
+            self.assertIsNotNone(rt)
+        with tempfile.TemporaryDirectory() as d:                                                     # Strata's own folder: as before (downloaded beside the model)
+            fetched = []
+            self._metal_mtp(Path(d), False, fetched)
+            self.assertEqual(fetched, [(F.MTP_FILE, Path(d), False)])
+
+    def test_the_save_screen_lists_only_what_is_downloaded(self):
+        from strata_cli.launch import modelstate
+        for b, backend, want in (("GSQ-RCO-Q4_K_S", "cuda", None), ("GSQ-RCO-IQ3_S", None, None), ("GSQ-RCO-Q4_K_S", "metal", round(F.size_of(F.MTP_FILE) / 1e9, 2)),
+                                 ("UD-Q4_K_XL", "cuda", round(qwen4_fit.gguf_mtp_fetch_bytes("UD-Q4_K_XL") / 1e9, 2))):
+            with self.subTest(build=b, backend=backend), tempfile.TemporaryDirectory() as td:
+                cat = mock.Mock()
+                cat.data_dir.return_value = td
+                folder = Path(td) / "models" / F.FAMILY
+                folder.mkdir(parents=True)
+                cat.model_folder.return_value = folder
+                cat.rows.return_value = []
+                cat.installed_config.return_value = None
+                st = modelstate.assess(cat, F.FAMILY, b, vision="off", data_dir=td, rows=[], mtp="auto", use_installed=False, backend=backend)
+                got = [p.gb for p in st.parts if p.kind == "mtp"]
+                self.assertEqual(got, [] if want is None else [want])
+                if backend == "metal":                                                                 # placed by setup: nothing more to download
+                    with open(folder / F.MTP_FILE, "wb") as f:
+                        f.truncate(F.size_of(F.MTP_FILE))
+                    st = modelstate.assess(cat, F.FAMILY, b, vision="off", data_dir=td, rows=[], mtp="auto", use_installed=False, backend=backend)
+                    self.assertEqual([p for p in st.parts if p.kind == "mtp"], [])
 
 
 class PleChoice(unittest.TestCase):
