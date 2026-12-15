@@ -20,6 +20,26 @@ test('back at the bottom the chat follows again, by wheel, key, drag or the jump
   assert.equal(f.followAfterScroll(f.FOLLOW_SLACK + 1, false, 10_000), false);
 });
 
+test('a passive scroll clamp during streaming does not resume following (#9893)', () => {
+  const pastInput = f.INPUT_WINDOW_MS + 1;
+  assert.equal(f.followAfterScroll(0, false, pastInput, true), false);
+  assert.equal(f.followAfterScroll(0, true, pastInput, true), true);
+  assert.equal(f.followAfterScroll(f.FOLLOW_SLACK, false, f.INPUT_WINDOW_MS, true), true);
+  assert.equal(f.followAfterScroll(f.FOLLOW_SLACK + 1, false, f.INPUT_WINDOW_MS, true), false);
+  assert.equal(f.followAfterScroll(0, false, pastInput, false), true);
+});
+
+test('nextPinnedScrollTop only advances downward while streaming (#9893)', () => {
+  // Streaming: grows downward -> advances to new bottom
+  assert.equal(f.nextPinnedScrollTop({ scrollHeight: 2400, scrollTop: 1400, clientHeight: 800 }, true), 1600);
+  // Streaming: card collapsed so target is above current scrollTop -> no upward pull
+  assert.equal(f.nextPinnedScrollTop({ scrollHeight: 2000, scrollTop: 1400, clientHeight: 800 }, true), null);
+  // Streaming: already within 1px of bottom -> no redundant write
+  assert.equal(f.nextPinnedScrollTop({ scrollHeight: 2201, scrollTop: 1400, clientHeight: 800 }, true), null);
+  // Idle: settles to exact bottom even if content shrank
+  assert.equal(f.nextPinnedScrollTop({ scrollHeight: 2000, scrollTop: 1400, clientHeight: 800 }, false), 1200);
+});
+
 test('the page growing under a following reader does not make the chat let go', () => {
   // no input from the reader for a while, a few lines of the answer arrived: keep following
   assert.equal(f.followAfterScroll(80, true, 5_000), true);
