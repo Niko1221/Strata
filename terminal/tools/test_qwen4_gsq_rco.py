@@ -168,7 +168,7 @@ class Offering(unittest.TestCase):
                     self.assertEqual(F.offered_builds(be), F.BUILDS + UD, (version, be))
                     why = F.gsq_hidden("GSQ-RCO-IQ3_XXS", be)
                     self.assertIn("needs engine 0.1.76", why)
-                    self.assertIn(version, why)
+                    self.assertEqual(why, "This build needs engine 0.1.76 or newer; update Strata first")          # F.ENGINE_TOO_OLD: the same line in the list and in setup
 
     def test_mac_never_offers_them_and_intel_arc_offers_them_from_0_1_76(self):
         with engine("0.1.74"):
