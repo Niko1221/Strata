@@ -5281,7 +5281,7 @@ work-group size if needed.
         prof_mark(6);
         // (never while a command graph records: the serve path submits a whole token as one graph, which already
         // avoids the back-pressure this drain exists for)
-        if (drain_every && !prof_on && !graph_mode && (li % (size_t) drain_every) == 0) st->wait_and_throw();
+        if (drain_every && T > 1 && !prof_on && !graph_mode && (li % (size_t) drain_every) == 0) st->wait_and_throw();
     }
     catch (sycl::exception const &exc) {
       std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -5426,29 +5426,57 @@ work-group size if needed.
     void forward_pipe_first_raw(int T, int64_t p0, const int32_t* host_ids, float* host_hidden) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
-        int32_t pp = (int32_t) p0;
-        st->memcpy(tok, host_ids, (size_t) T * 4).wait_and_throw();
-        st->memcpy(pos0, &pp, 4).wait_and_throw();
         pipe_in = false;
         pipe_in_raw = false;
         pipe_first = true;
         pipe_first_raw = true;
-        chunk_pictures(p0, T);
-        forward(T, p0, 0, false, false);
-        st->memcpy(host_hidden, x, (size_t) T * N * 4).wait_and_throw();
+        if (T == 1) {
+            hpin[0] = host_ids[0];
+            hpin[1] = (int32_t) p0;
+            st->memcpy(tok, hpin, 4);
+            st->memcpy(pos0, hpin + 1, 4);
+            chunk_pictures(p0, 1);
+            static const bool split_graph = std::getenv("STRATA_Q36_NO_SPLIT_GRAPH") == nullptr;
+            if (use_graph && split_graph && !main_hybrid && !img_active && !prof_on) {
+                graph_run(gs().g1, [&] { forward(1, p0, 0, true, false); });
+            } else {
+                forward(1, p0, 0, false, false);
+            }
+            st->memcpy(host_hidden, x, (size_t) N * 4).wait_and_throw();
+        } else {
+            int32_t pp = (int32_t) p0;
+            st->memcpy(tok, host_ids, (size_t) T * 4).wait_and_throw();
+            st->memcpy(pos0, &pp, 4).wait_and_throw();
+            chunk_pictures(p0, T);
+            forward(T, p0, 0, false, false);
+            st->memcpy(host_hidden, x, (size_t) T * N * 4).wait_and_throw();
+        }
         pipe_first = false;
         pipe_first_raw = false;
     }
     void forward_pipe_last_raw(int T, int64_t p0, const float* host_hidden, int heads) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
-        int32_t pp = (int32_t) p0;
-        st->memcpy(pos0, &pp, 4).wait_and_throw();
-        st->memcpy(x, host_hidden, (size_t) T * N * 4).wait_and_throw();
         pipe_in = false;
         pipe_in_raw = true;
-        chunk_pictures(p0, T);
-        forward(T, p0, heads, false, false);
+        if (T == 1 && heads == 1) {
+            hpin[1] = (int32_t) p0;
+            st->memcpy(pos0, hpin + 1, 4);
+            st->memcpy(x, host_hidden, (size_t) N * 4);
+            chunk_pictures(p0, 1);
+            static const bool split_graph = std::getenv("STRATA_Q36_NO_SPLIT_GRAPH") == nullptr;
+            if (use_graph && split_graph && !main_hybrid && !img_active && !prof_on) {
+                graph_run(gs().g1, [&] { forward(1, p0, 1, true, false); });
+            } else {
+                forward(1, p0, 1, false, false);
+            }
+        } else {
+            int32_t pp = (int32_t) p0;
+            st->memcpy(pos0, &pp, 4).wait_and_throw();
+            st->memcpy(x, host_hidden, (size_t) T * N * 4).wait_and_throw();
+            chunk_pictures(p0, T);
+            forward(T, p0, heads, false, false);
+        }
         pipe_in_raw = false;
     }
     /// Verify window: the same raw handoff, but the GDN rows are left for commit(n_keep) (the drafts are compared
