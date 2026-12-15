@@ -318,7 +318,7 @@ test('the strings of the Qwen4 panel are in all ten languages with the same plac
 
 test('Unsloth UD-Q4_K_XL (the default GGUF pick) sits after the three, is never the recommendation and keeps the same settings', async () => {
   assert.equal(QWEN4_GGUF_BUILD, 'UD-Q4_K_XL');
-  assert.deepEqual(QWEN4_ALL_BUILDS, ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S']);
+  assert.deepEqual(QWEN4_ALL_BUILDS, ['Compact', 'Balanced', 'Ultra', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S']);
   assert.deepEqual(QWEN4_MODELS, ['Compact', 'Balanced', 'Ultra'], 'the three of Strata\'s own quantization are unchanged');
   for (const name of ['UD-Q4_K_XL', 'ud-q4_k_xl', 'qwen4-35b-a3b-ud-q4_k_xl']) assert.equal(isQwen4GgufBuild(name), true, name);
   for (const name of ['Ultra', 'compact', '', null, 'ud-q4_k_xl-x']) assert.equal(isQwen4GgufBuild(name), false, String(name));
@@ -495,7 +495,7 @@ test('a .strata build: the engine takes the draft layer and the Loop, not pictur
   assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg,undefined,controlPictures\(args\.model\)\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);   // 0.2.29: the table is the default, Control's word (the catalog row's images) wins
   assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'cuda' }, undefined, true), true, 'Control says the engine reads pictures: a .strata tier on cuda reads them');
   assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'hip' }, undefined, true), false, 'hip: the engine reserves card memory for the reader at start (RX 7900 XT: decode 70.3 -> 22.9 tok/s), so the app keeps it off');
-  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'sycl' }, undefined, true), true, 'Intel Arc: the serving SYCL strata-q4-lite reads pictures (QWEN4_STRATA_SYCL_READY, B70 VISION-CHECK PASS); the table says it with or without the engine word');
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'sycl' }, undefined, true), true, 'Intel Arc: one engine (owner 2026-12-14): the tier runs on the main strata, which reads pictures with the package CPU strata-vision (QWEN4_STRATA_SYCL_READY.vision, qwen4_family.main_route_reads_pictures)');
   assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'cuda' }, undefined, false), false);
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4MtpReady = !!q4 && qwen4MtpReady\(selectedSize\?\.model, undefined, q4\.backend\)/);
@@ -608,7 +608,7 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
   const family = py('qwen4_family.py'), fit = py('qwen4_fit.py');
   const screen = await bundle('./src/lib/qwen4');
   const pyBuilds = /GGUF_BUILDS = \(([^)]*)\)/.exec(family)[1].match(/"([\w-]+)"/g).map(w => w.replaceAll('"', ''));
-  assert.deepEqual(pyBuilds, ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S']);
+  assert.deepEqual(pyBuilds, ['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'UD-Q8_K_XL', 'UD-Q4_K_M', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS-abliterated', 'GSQ-RCO-IQ2_S-abliterated', 'UkisAI-GSQ-RCO-IQ2_S', 'UkisAI-GSQ-RCO-Q2_K_XL', 'UkisAI-GSQ-RCO-IQ3_XXS', 'UkisAI-GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'GSQ-RCO-Q3_K_XL', 'GSQ-RCO-Q4_K_S']);
   assert.deepEqual([...QWEN4_GGUF_BUILDS], pyBuilds, 'server/qwen4.mjs');
   assert.deepEqual([...screen.QWEN4_GGUF_BUILDS], pyBuilds, 'src/lib/qwen4.ts');
   assert.deepEqual(/GGUF_QUANT_NAMES = \(([^)]*)\)/.exec(fit)[1].match(/"([\w-]+)"/g).map(w => w.replaceAll('"', '')), pyBuilds, 'qwen4_fit.GGUF_QUANT_NAMES');
@@ -684,7 +684,7 @@ test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .st
 test('parallel requests on the .strata builds (0.2.27): one table in the Python, the server and the screens; the engine takes the flag, the default is the measured rule, Loop on is one request, the string is in ten languages', async () => {
   const family = py('qwen4_family.py');
   const choices = /PARALLEL_CHOICES = \(([^)]*)\)/.exec(family)[1].split(',').map(s => s.trim()).filter(Boolean).map(Number);
-  const max = Number(/PARALLEL_MAX = (\d+)/.exec(family)[1]);
+  const max = Number(/^PARALLEL_MAX = (\d+)/m.exec(family)[1]);          // (^: not MAIN_PARALLEL_MAX, the main route's batch cap)
   const cap = Number(/PARALLEL_DEFAULT_CAP = (\d+)/.exec(family)[1]);
   const num = name => Number(new RegExp(`${name} = ([\\d.]+)`).exec(family)[1]);
   const experts = Object.fromEntries([...(/PARALLEL_EXPERT_GIB = \{([^}]*)\}/.exec(family)[1]).matchAll(/"(\w+)": ([\d.]+)/g)].map(m => [m[1].toLowerCase(), Number(m[2])]));

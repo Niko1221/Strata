@@ -4,6 +4,23 @@ Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q
 shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
 ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
+## 0. One engine (release 0.2.32)
+
+Owner decision 2026-12-14: on NVIDIA (CUDA), Intel Arc (SYCL) and Mac (Metal) every Qwen4-35B-A3B case runs on the main `strata` engine, and `strata-q4-lite` is no longer in those packages.
+
+| Backend | Compact / Balanced / Ultra (`.strata`) | UD and GSQ-RCO GGUF builds |
+|---|---|---|
+| NVIDIA (CUDA) | main `strata`, always: the dense half is converted once at install, the routed experts run in place from the `.strata` file (the ones that do not fit the card stay in host RAM and run on the CPU pool). No rule about the card, the RAM, the file (v2 or v3), pictures or several requests at once. | `strata` |
+| Intel Arc (SYCL) | main `strata`, always, with pictures read by the package's CPU `strata-vision` (capability word `strata_vision`; an older 0.1.79 / 0.1.80 package has no reader: pictures off until the engine is updated) and no Loop. The tiers are listed after the UD builds, which stay the recommendation. | `strata` |
+| Mac (Metal) | `strata` through the converted GGUF (unchanged) | `strata` |
+| AMD (HIP) | `strata-q4-lite`, unchanged, until the owner hands AMD over (`STRATA_QWEN4_ON_MAIN=1` still puts a tier on the main engine) | `strata` |
+
+- The switch in code is `qwen4_family.Q4LITE_BACKENDS = ("hip",)`; in packaging it is `package_engine.Q4LITE_PACKAGE_BACKENDS = ("hip",)` (a q4_lite package of another backend that contains `strata-q4-lite` is refused).
+- A saved run config that still names `strata-q4-lite` keeps running as saved until it moves to the main engine by itself (first Load in the app, `strata models move-to-main`, or `strata update`); nothing is downloaded for the move.
+  An installed engine older than the main route (no `strata_on_main` word) holds the move back and the Models page says "needs a newer engine".
+- The default number of requests at once on NVIDIA is the fitted one (`qwen4_family.parallel_for`: the q4-lite rule's number for the card and context, at most 8, the batch window); the person can ask for more (`--batch N`, see "Several requests at once on the main route" below). The rule's inputs are q4-lite's and are used as they are: the conservative side for the main route.
+- `STRATA_QWEN4_ON_MAIN=0` changes nothing on NVIDIA, Intel and Mac: there is no `strata-q4-lite` to hand the tier to.
+
 ## 1. Build
 
 ```sh
@@ -114,6 +131,31 @@ Raw reports: [2x V100](bench-results/2026-12-03-qwen4-35b-a3b-2x-v100/README.md)
 The 8-slot 1M run keeps the K/V in 1.29 GiB of pinned RAM per slot (10.3 GiB total), the expert arena in
 RAM, and lands at 10.2 / 11.5 / 13.1 GiB of the three cards' 16 GiB.  Two cards at the same 256K/8 slots:
 218.5 tok/s aggregate, 13.9 / 14.5 GiB used.
+
+### Several requests at once on the main route (`--batch N`, NVIDIA)
+
+A tier that runs on the main `strata` engine (v3 Compact and Balanced where they do not fit the card, installed v2 files on NVIDIA) takes several chats at once with the engine's batch slots (`"parallel": N`, the Terminal's
+`--parallel N`, the app's Concurrent requests; the server writes `--batch N`, up to 8 slots). The MTP drafter runs while one chat is active; with several, every chat decodes one token a step (`--batch-mtp` is opt-in and did not help
+when every expert is in VRAM). Pictures work in any chat; the reader runs beside the slots. The slots' K/V is mapped on demand (the engine's default for `.strata` tiers since 0.1.80): before, every slot reserved the whole context
+(1.55 GiB at 128K) and 4 chats on a 24 GB card ran at 17 tok/s each.
+
+Measured 2026-12-14, RTX 4090 24 GB, Linux, v3 Compact, through the real server (`serve/server.py --engine strata`), greedy, thinking off, 200 tokens, N chats started together, prompts of about 1K and 8K tokens, three
+repetitions after a warm-up one, medians. Aggregate tok/s includes reading the prompts; per-chat decode tok/s at the 1K prompt. The card held to 16 and 12 GB by a VRAM ballast.
+
+| card | N | main, aggregate 1K / 8K | main, per chat | strata-q4-lite `--parallel N`, aggregate 1K / 8K | q4-lite, per chat |
+|---|---|---|---|---|---|
+| 24 GB | 2 | 182 / 89 | 117 | 170 / 84 | 105 |
+| 24 GB | 3 | 218 / 94 | 96 | 214 / 98 | 88 |
+| 24 GB | 4 | 239 / 95 | 80 | 245 / 103 | 79 |
+| 16 GB | 2 | 145 / 76 | 95 | 120 / 46 | 80 |
+| 16 GB | 3 | 163 / 62 | 73 | 123 / 40 | 58 |
+| 16 GB | 4 | 181 / 82 | 64 | 120 / 36 | 45 |
+| 12 GB | 2 | 106 / 63 | 71 | 51 / 15 | 40 |
+| 12 GB | 3 | 117 / 66 | 54 | 56 / 16 | 28 |
+| 12 GB | 4 | 122 / 66 | 42 | 43 / 13 | 15 |
+
+Answers: with the whole experts in VRAM, three of four chats equal their solo answers under greedy decoding (the engine's `tools/batch_test.py`, 200 tokens, 4 slots and 2 slots); the fourth flips at token 7 in the batch window, also with
+the old static slots at 2 slots. Where the experts do not fit the card, CPU and GPU round misses differently and a chat's tokens can differ from run to run.
 
 ## 7. 2M total KV across 8 streams (optimization pass)
 

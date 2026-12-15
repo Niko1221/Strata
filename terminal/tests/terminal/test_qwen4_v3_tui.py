@@ -116,7 +116,7 @@ class V3UpdateOnTheModelScreen(Base):
 
         def run_update(path, on_event=None, proc_holder=None):
             calls.append(path)
-            return {"updated": False, "note": "Not enough free disk space for the update: it needs about 18.3 GB and 4.0 GB are free. The model keeps running as it is."}
+            return {"updated": False, "note": "Not enough free disk space for the update: it needs about 18.3 GB and 4.0 GB are free. Nothing was changed."}
 
         async def case(app, pilot, ctx):
             await on_compact(app, pilot)
@@ -129,7 +129,7 @@ class V3UpdateOnTheModelScreen(Base):
             self.assertEqual(len(calls), 1)
             t = flat(app)
             self.assertIn("Not enough free disk space", t)
-            self.assertIn("keeps running", t)
+            self.assertIn("nothing was changed", t.lower())
         with mock.patch.object(tier_update_cmd, "run_update", run_update):
             self.run_app(case, ctx=ctx)
 

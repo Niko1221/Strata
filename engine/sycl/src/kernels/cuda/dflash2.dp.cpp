@@ -828,7 +828,9 @@ void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int 
 }
 
 // conv (as df2_conv, no residual) then the planar quantization: grid (ceil(H / 32 / 8), rows), 256 work-items
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream,
+                    int block_len) {
+    if (block_len != 0) throw std::invalid_argument("df2_conv_quant: block_len (R9700 2-branch drafter) is not on SYCL");
     int8_t* xqi = static_cast<int8_t*>(xq);
     strata::q_of(stream)->parallel_for(sycl::nd_range<2>({(size_t) rows, (size_t) ((H / 32 + 7) / 8) * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG32 {
         const sycl::sub_group sg = it.get_sub_group();
@@ -849,7 +851,8 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 // h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization.
 // One group of 256 per row: a sub-group owns whole 32-blocks (80 of them for 2560, ten each), so the quantization needs no exchange.
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream) {
+                        float eps, void* xq, float* xd, void* stream, int block_len) {
+    if (block_len != 0) throw std::invalid_argument("df2_conv_rms_quant: block_len (R9700 2-branch drafter) is not on SYCL");
     constexpr int MAXJ = 12;   // H <= 3072 -> 96 blocks -> 12 per sub-group
     if (H > 3072) throw std::invalid_argument("df2_conv_rms_quant: H too large");
     sycl::queue* q = strata::q_of(stream);

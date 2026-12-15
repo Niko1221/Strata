@@ -66,13 +66,15 @@ def tok_files(root: Path) -> dict:
 class Programs(unittest.TestCase):
     def test_the_program_table_by_source_and_backend(self):
         for b in F.BUILDS:
-            self.assertEqual(F.program_for(b, "cuda"), "strata-q4-lite")
-            self.assertEqual(F.program_for(b), "strata-q4-lite")                          # no backend: cuda
-            self.assertEqual(F.program_for(b, "hip"), "strata-q4-lite")
+            self.assertEqual(F.program_for(b, "cuda"), "strata")                           # one engine (owner 2026-12-14): every tier runs on the main strata on NVIDIA and Intel
+            self.assertEqual(F.program_for(b), "strata")                                   # no backend: cuda
+            self.assertEqual(F.program_for(b, "sycl"), "strata")
+            self.assertEqual(F.program_for(b, "hip"), "strata-q4-lite")                  # AMD keeps the standalone host
             self.assertEqual(F.program_for(b, "metal"), "strata")
         for be in ("cuda", "hip", "metal"):
             self.assertEqual(F.program_for(F.GGUF_BUILD, be), "strata")
-        self.assertEqual(F.exe_reference("Compact"), "component:strata-q4-lite/strata-q4-lite")
+        self.assertEqual(F.exe_reference("Compact"), "component:strata-q4-lite")
+        self.assertEqual(F.exe_reference("Compact", "hip"), "component:strata-q4-lite/strata-q4-lite")
         self.assertEqual(F.exe_reference("Compact", "metal"), "component:strata-q4-lite")        # the same folder's own program: byte-identical to the GGUF build's reference
         self.assertEqual(F.exe_reference(F.GGUF_BUILD, "metal"), "component:strata-q4-lite")
         self.assertTrue(F.uses_metal_converter("Ultra", "metal"))
@@ -85,7 +87,8 @@ class Programs(unittest.TestCase):
         self.assertTrue(F.mtp_ready("Compact", "cuda"))                                   # the standalone host takes `--mtp <MTP.strata> --spec 2` too (Q4-CORE #53/#56)
         self.assertTrue(F.mtp_ready("Compact"))
         self.assertTrue(F.mtp_ready(F.GGUF_BUILD, "cuda"))
-        self.assertFalse(F.vision_ready("Compact"))                                       # the standalone host reads no pictures yet
+        self.assertTrue(F.vision_ready("Compact"))                                        # NVIDIA: the main route reads pictures
+        self.assertFalse(F.vision_ready("Compact", "hip"))                                # AMD: the standalone host reads no pictures yet
         self.assertTrue(F.vision_ready("Compact", "metal"))                               # a Mac tier: Vision.strata converted to the mmproj
         self.assertTrue(F.vision_ready(F.GGUF_BUILD))
         self.assertTrue(F.loop_ready("Compact", "metal"))                                 # Loop on a Mac tier: `strata` with --loop-adapter / --loop-passes / --loop-coda (INT #54); MTP stays on
@@ -380,12 +383,18 @@ class Install(unittest.TestCase):
 
     def test_a_tier_that_is_on_the_disk_never_fetches_the_draft_layer_with_drafting_auto(self):
         seed = (F.build_file("Compact"), F.ple_file("Q4"))
-        rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed)
+        with mock.patch.object(setup, "qwen4_main_repairs_drafter", return_value=False):            # where Auto does not mean the MTP: the 0.2.28 rule as it was
+            rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed)
         self.assertEqual(rc, 0)
         self.assertNotIn(F.MTP_FILE, fetched)
         self.assertNotIn("qwen4_mtp_strata_to_gguf.py", [Path(c[1]).name for c in ran])            # no draft-layer conversion either
         self.assertNotIn(F.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed)              # the owner's repair (0.2.32): a Mac is a unified pool, Auto means the MTP: fetched once
+        self.assertEqual(rc, 0)
+        self.assertIn(F.MTP_FILE, fetched)
+        self.assertIn(F.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any("The draft layer (MTP) is missing; downloading it once" in s for s in says), says)
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed, mtp="on")    # named: fetched and converted
         self.assertIn(F.MTP_FILE, fetched)
         self.assertIn(F.MTP_CONFIG_KEY, w["cfg"])
@@ -545,8 +554,9 @@ class Serve(unittest.TestCase):
 
     def test_a_mac_tier_is_not_the_standalone_host(self):
         self.assertFalse(K.is_strata_build(self.CFG))
-        self.assertTrue(K.is_strata_build({**self.CFG, "backend": "cuda"}))
-        self.assertTrue(K.is_strata_build({k: v for k, v in self.CFG.items() if k != "backend"}))
+        self.assertTrue(K.is_strata_build({**self.CFG, "backend": "hip"}))          # only AMD still has the standalone host (owner 2026-12-14)
+        self.assertFalse(K.is_strata_build({**self.CFG, "backend": "cuda"}))
+        self.assertFalse(K.is_strata_build({k: v for k, v in self.CFG.items() if k != "backend"}))
         self.assertTrue(K.engine_serves(self.CFG, None))
         self.assertIsNone(K.serve_blocked(self.CFG, None))
 
@@ -620,7 +630,8 @@ class Catalog(unittest.TestCase):
         self.assertEqual(M.Strata.qwen4_program_row("Compact", "metal"), {})
         self.assertEqual(M.Strata.qwen4_program_row(F.GGUF_BUILD, "cuda"), {})
         with mock.patch.object(F, "engine_has_program", return_value=False):
-            self.assertEqual(M.Strata.qwen4_program_row("Compact", "cuda"), {"engine_has_program": False})
+            self.assertEqual(M.Strata.qwen4_program_row("Compact", "hip"), {"engine_has_program": False})
+            self.assertEqual(M.Strata.qwen4_program_row("Compact", "cuda"), {})                   # no engine installed here: nothing to judge (NVIDIA asks the main-route word, tier_engine_ready)
             self.assertEqual(M.Strata.qwen4_program_row("Compact", "metal"), {})
             with mock.patch.object(M.sys, "platform", "darwin"):                       # no fit row on a Mac (backend unknown): still no second program needed
                 self.assertEqual(M.Strata.qwen4_program_row("Compact", None), {})
@@ -629,7 +640,7 @@ class Catalog(unittest.TestCase):
         """A q4_lite package with only `strata` (and `strata-vision`): the Terminal's Engine step warns "needs a newer engine" for a .strata build on cuda, never on metal."""
         from strata_cli.launch import runner as R
         from strata_control import shape_engine as SE
-        for backend, warned in (("metal", False), ("cuda", True)):
+        for backend, warned in (("metal", False), ("hip", True)):
             fake = mock.Mock()
             fake.components_dir = None
             fake.feed = "/feed"

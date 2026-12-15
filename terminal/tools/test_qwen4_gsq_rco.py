@@ -5,6 +5,9 @@ layer that is inside the file, the person's own files, the fit numbers, and that
 """
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import os
 import re
 import sys
@@ -25,6 +28,7 @@ GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 GSQ_OLD = tuple(b for b in GSQ if b != "GSQ-RCO-Q2_K_XL")          # the three GSQ builds NVIDIA and AMD are offered (GSQ-RCO-Q2_K_XL is Intel Arc only in Control 0.1.78)
 UKIS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S")                # UkisAI's Swift builds on ISTA's allocation (#9455); the Q2_K_XL one is Intel Arc only like ISTA's
 UKIS_OLD = tuple(b for b in UKIS if not b.endswith("Q2_K_XL"))
+KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")                # ISTA-DASLab's kquants (0.2.32), appended last; never offered while their repo is not public (test_qwen4_kquants.py)
 ABL = ("GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated")                # SC117's abliterated GSQ-RCO files, appended after ISTA's four: GSQ builds too (same engine rule, same backends)
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
 
@@ -52,12 +56,12 @@ def engine(version):
 
 class Rows(unittest.TestCase):
     def test_the_builds_are_appended_after_the_six_and_nothing_before_them_moved(self):
-        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS)
-        self.assertEqual(F.GSQ_BUILDS, GSQ + ABL + UKIS)
+        self.assertEqual(F.GGUF_BUILDS, UD + GSQ + ABL + UKIS + KQ)
+        self.assertEqual(F.GSQ_BUILDS, GSQ + ABL + UKIS + KQ)
         self.assertEqual(F.UKIS_BUILDS, UKIS)
         self.assertEqual(F.ABL_BUILDS, ABL)
         self.assertEqual((F.GGUF_BUILD, F.DEFAULT_BUILD), ("UD-Q4_K_XL", "Compact"))
-        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS)
+        self.assertEqual(F.ALL_BUILDS, F.BUILDS + UD + GSQ + ABL + UKIS + KQ)
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, F.GGUF_BUILDS)
 
     def test_every_row_is_pinned(self):
@@ -167,16 +171,17 @@ class Offering(unittest.TestCase):
                     self.assertEqual(F.offered_builds(be), F.BUILDS + UD, (version, be))
                     why = F.gsq_hidden("GSQ-RCO-IQ3_XXS", be)
                     self.assertIn("needs engine 0.1.76", why)
-                    self.assertIn(version, why)
+                    self.assertEqual(why, "This build needs engine 0.1.76 or newer; update Strata first")          # F.ENGINE_TOO_OLD: the same line in the list and in setup
 
     def test_mac_never_offers_them_and_intel_arc_offers_them_from_0_1_76(self):
+        # one engine (owner 2026-12-14, 0.2.32): Intel Arc also lists the .strata tiers (they run on `strata`), after the GGUF builds
         with engine("0.1.74"):
-            self.assertEqual(F.offered_builds("sycl"), UD)
+            self.assertEqual(F.offered_builds("sycl"), UD + F.BUILDS)
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))
         with engine("0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + UD)
         with engine(None):
-            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS)
+            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS + F.BUILDS)
             self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))
 
@@ -401,6 +406,27 @@ class OwnFiles(unittest.TestCase):
             self.assertIsNone(setup.qwen4_gguf_own_file("shard2", folder, "UD-IQ4_XS"))
             (folder / "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf").write_bytes(b"ud")
             self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, "UD-IQ4_XS").name, "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf")
+
+    def test_every_gsq_build_takes_file_2_under_its_own_id_and_beside_file_1(self):
+        """The release gate's own-folders stage (app_mode_install_gate.py): a folder with file 2 of 2 named after the build id.  UkisAI's ids (UkisAI-GSQ-RCO-*) are not their file names
+        (Swift-Qwen4-35B-A3B-GSQ-RCO-*), so the table was looked for only under ISTA's name and setup stopped on the person's own folder."""
+        for build in F.GSQ_BUILDS:
+            for name in (f"Qwen4-35B-A3B-{build}-00002-of-00002.gguf", F.gguf_files(build)["shard1"][0].replace("-00001-of-00002", "-00002-of-00002")):
+                with tempfile.TemporaryDirectory() as d:
+                    folder = Path(d)
+                    (folder / F.gguf_files(build)["shard1"][0]).write_bytes(b"x")
+                    (folder / name).write_bytes(b"x")
+                    self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, build), folder / name, (build, name))
+                    a = argparse.Namespace(gguf_dir=str(folder), models_dir=None)
+                    with mock.patch.multiple(setup, say=lambda *x, **k: None, ok=lambda *x, **k: None, warn=lambda *x, **k: None, verify_sha256=lambda *x, **k: None), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        for role in ("shard1", "shard2"):
+                            setup.qwen4_gguf_fetch(a, role, folder, True, build)          # no SystemExit: the person's own folder is accepted
+        with tempfile.TemporaryDirectory() as d:                                             # ISTA's link name still wins over the others
+            folder = Path(d)
+            for n in ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf"):
+                (folder / n).write_bytes(b"x")
+            self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, "UkisAI-GSQ-RCO-IQ3_S").name, "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf")
 
     def test_the_iq3_s_file_is_found_by_its_own_name_and_gets_the_table_of_its_own_build(self):
         with tempfile.TemporaryDirectory() as d:

@@ -10,6 +10,8 @@ with its own engine-component.json (id strata-q4-lite, shape q4_lite, variant po
   strata.exe           the GGUF engine at the q4_lite geometry (engine/sycl, SHAPE=q4_lite): the entrypoint, runs the UD GGUF builds exactly as build_sycl_windows.py's package
   strata-q4-lite.exe   the standalone host of the owner's .strata tiers: the Intel Arc port, engine/src/q4lite/sycl/port (Compact / Balanced / Ultra)
 so installing it never takes the UD builds away (it is a superset of the package build_sycl_windows.py makes with SHAPE=q4_lite).
+  strata-vision.exe    the CPU picture reader (vision_cpu.py: Strata's own reader, MSVC, portable, no GPU runtime), so the main `strata` route of a Qwen4 tier reads pictures on Intel Arc;
+                       package_engine.py then writes the capability word `strata_vision` into the manifest.  --no-reader makes the package of 0.1.79 / 0.1.80 (no reader, no word); --reader-exe packages a built one.
 
 features: package_engine.py writes `strata_on_main` into every q4_lite package of cuda / hip / sycl (this one too: its `strata.exe` is the q4_lite engine with the Q4S route compiled in,
 and the Control's default main route on Intel needs the word).  The manifest gets `"features": ["strata_on_main", "strata_tiers"]` (strata_tiers ONLY when --serves is given), and --serves is only accepted when `strata-q4-lite.exe --features` really names
@@ -37,7 +39,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PACK = REPO / "tools" / "packaging"
+sys.path.insert(0, str(PACK))
+import vision_cpu  # noqa: E402  (the CPU picture reader of the package)
 FEATURE = "strata_tiers"
+READER_FEATURE = "strata_vision"   # package_engine.py writes it when the package holds strata-vision.exe: the main route reads pictures (qwen4_family.ENGINE_CAPABILITY_FLAGS["main_pictures"])
 MIN_RUNTIME_AOT = "0.1.78"       # the first Control that judges a Windows SYCL row by the card (feed.SYCL_WINDOWS_ARCH_GATED_FROM)
 SHAPE = "q4_lite"
 
@@ -113,10 +118,20 @@ def smoke(folder: Path, ver: str) -> int:
     first = (r.stdout or r.stderr).strip().splitlines()[:1]
     print("smoke: strata.exe --help with PATH=System32 and ONEAPI_ROOT empty ->", r.returncode, first, flush=True)
     bad += 0 if first and "strata generate" in first[0] else 1
+    if (folder / "strata-vision.exe").is_file():
+        r = subprocess.run([str(folder / "strata-vision.exe"), "--version"], capture_output=True, text=True, timeout=120, env=env, cwd=str(folder))
+        said = (r.stdout or r.stderr).strip().splitlines()[:1]
+        print("smoke: strata-vision.exe --version with PATH=System32 and ONEAPI_ROOT empty ->", r.returncode, said, flush=True)
+        bad += 0 if r.returncode == 0 and said == ["strata-vision"] else 1
     return bad
 
 
 def main(argv=None) -> int:
+    # RETIRED (owner decision 2026-12-14, one engine, release 0.2.32): a SYCL package holds `strata` alone (SHAPE=q4_lite build_sycl_windows.py); this script builds the strata-q4-lite port that package_engine.py
+    # now refuses in a sycl package (Q4LITE_PACKAGE_BACKENDS), so it stops unless Q4LITE_SYCL_PORT_LAB=1 (a lab build that is never packaged).
+    if os.environ.get("Q4LITE_SYCL_PORT_LAB") != "1":
+        print("build_sycl_port_windows.py: retired: SYCL packages carry no strata-q4-lite; use SHAPE=q4_lite build_sycl_windows.py", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--oneapi", required=True, help="the Intel oneAPI folder (setvars.bat, compiler/latest/bin; DPC++ icx 2026.x)")
     ap.add_argument("--vcvars", required=True, help="vcvars64.bat of Visual Studio")
@@ -129,6 +144,8 @@ def main(argv=None) -> int:
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--variant", default="port", help="the variant tag of the folder name (default port: <version>-windows-x86_64-sycl-port)")
     ap.add_argument("--pdb-dir", type=Path, default=None, help="optional directory containing strata.pdb and strata-q4-lite.pdb when packaging prebuilt binaries (default: beside each exe); STRATA_KEEP_SYMBOLS=0 skips symbol archival")
+    ap.add_argument("--reader-exe", type=Path, default=None, help="package this strata-vision.exe (the CPU picture reader, vision_cpu.py) instead of building it")
+    ap.add_argument("--no-reader", action="store_true", help="a package without the picture reader (the 0.1.79 / 0.1.80 shape): the main route then reads no pictures on Intel Arc")
     ap.add_argument("--serves", action="store_true", help='write "features": ["strata_tiers"] into the manifest: only for a port that serves (its --features must name strata_tiers)')
     ap.add_argument("--smoke", action="store_true", help="after packaging, run the minimal-PATH checks of both programs")
     a = ap.parse_args(argv)
@@ -159,7 +176,10 @@ def main(argv=None) -> int:
              "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DQ4LITE_SYCL=ON", "-DQ4LITE_VENDORED_ZSTD=ON", f"-DQ4LITE_SYCL_TARGETS={sdev}", *sym_flags], a.vcvars, setvars)
         run(["cmake", "--build", str(pb), "--target", "strata-q4-lite", "--", "-j", str(a.jobs), "-k", "0"], a.vcvars, setvars)
         port_exe = pb / "strata-q4-lite.exe"
-    for exe in (strata_exe, port_exe):
+    reader_exe = None
+    if not a.no_reader:
+        reader_exe = a.reader_exe or vision_cpu.build(build / "b-vision", vcvars=a.vcvars, jobs=a.jobs, symbols=symbols)
+    for exe in (strata_exe, port_exe, *([reader_exe] if reader_exe else [])):
         if not Path(exe).is_file():
             print(f"build_sycl_port_windows.py: {exe} does not exist", file=sys.stderr)
             return 1
@@ -193,7 +213,7 @@ def main(argv=None) -> int:
         sym_cmd = [a.python, str(PACK / "keep_symbols.py"), "pe", "--out", str(sym), "--require"]
         if a.pdb_dir is not None:
             sym_cmd += ["--pdb-dir", str(a.pdb_dir)]
-        sym_cmd += [str(strata_exe), str(port_exe)]
+        sym_cmd += [str(strata_exe), str(port_exe), *([str(reader_exe)] if reader_exe else [])]
         subprocess.run(sym_cmd, check=True)
         print("symbols:", sym, flush=True)
 
@@ -201,9 +221,11 @@ def main(argv=None) -> int:
     try:
         shutil.copy2(strata_exe, stage / "strata.exe")
         shutil.copy2(port_exe, stage / "strata-q4-lite.exe")
+        if reader_exe is not None:
+            shutil.copy2(reader_exe, stage / "strata-vision.exe")
         (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_port_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false, "port": true, "serves": %s}\n'
-            % (ver, a.aot, "true" if a.serves else "false"), encoding="utf-8")
+            '{"version": "%s", "source": "tools/packaging/build_sycl_port_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false, "port": true, "serves": %s%s}\n'
+            % (ver, a.aot, "true" if a.serves else "false", ', "vision": "cpu", "vision_cpu": "strata-vision"' if reader_exe is not None else ""), encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"
         if lic.is_file():
@@ -225,7 +247,7 @@ def main(argv=None) -> int:
         out.mkdir(parents=True, exist_ok=True)
         cmd = [a.python, str(PACK / "package_engine.py"), "--src", str(stage), "--backend", "sycl", "--version", ver, "--out", str(out), *arch_args,
                "--platform", "windows-x86_64", "--build-id", f"release-{ver}-sycl-win-port", "--entrypoint", "strata.exe", "--shape", SHAPE, "--variant", a.variant,
-               "--include", "licenses/*", "--include", "strata-q4-lite.exe", *search]
+               "--include", "licenses/*", "--include", "strata-q4-lite.exe", *(["--include", "strata-vision.exe"] if reader_exe is not None else []), *search]
         print("+", subprocess.list2cmdline(cmd), flush=True)
         subprocess.run(cmd, check=True)
     finally:
@@ -240,8 +262,11 @@ def main(argv=None) -> int:
     if a.serves:
         data["features"] = sorted(set(data.get("features") or []) | {FEATURE})       # package_engine.py already wrote strata_on_main (the q4_lite `strata` runs the .strata tiers on the main route): keep it
         manifest.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")      # same writing as package_engine.py; the files list is untouched
-    elif set(data.get("features") or []) - {"strata_on_main"}:
+    elif set(data.get("features") or []) - {"strata_on_main", READER_FEATURE}:
         print("build_sycl_port_windows.py: the manifest has a features key without --serves", file=sys.stderr)
+        return 1
+    if (READER_FEATURE in (data.get("features") or [])) != (reader_exe is not None):
+        print(f"build_sycl_port_windows.py: the manifest {'names' if READER_FEATURE in (data.get('features') or []) else 'does not name'} {READER_FEATURE}, but the package {'has no' if reader_exe is None else 'holds a'} picture reader", file=sys.stderr)
         return 1
     for tool in ("package_engine.py --verify", "binary_deps.py"):
         name, _, flag = tool.partition(" ")

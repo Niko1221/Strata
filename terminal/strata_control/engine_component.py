@@ -202,6 +202,12 @@ def newest_installed_version(root: Path | None = None) -> str | None:
     return max((item.version for item in found), key=_version_key, default=None)
 
 
+def _shape_label(shape: str) -> str:
+    """The plain name of a model shape's engine for a line a person reads (shape_engine.label: the model's own name off AMD, never `q4_lite`)."""
+    from strata_control import shape_engine
+    return shape_engine.label(shape)
+
+
 def cached_notice(root: Path | None = None) -> str | None:
     """"update available (x.y.z): run `strata update`" from the last explicit check, or None. Reads one small local file; it never
     touches the network, so showing it at a start does not break the rule that only an update step downloads.
@@ -210,7 +216,7 @@ def cached_notice(root: Path | None = None) -> str | None:
     recorded then (an app install, an update, a rollback), and an engine that is not newer than the installed one is never offered."""
     offers = cached_offers(root)
     parts = ([f"engine {offers['engine']}"] if offers.get("engine") else []) + \
-            [f"engine {row['version']} for {row.get('title') or shape}" for shape, row in (offers.get("shapes") or {}).items()] + \
+            [f"engine {row['version']} for {row.get('title') or _shape_label(shape)}" for shape, row in (offers.get("shapes") or {}).items()] + \
             ([f"app {offers['app']}"] if offers.get("app") else [])
     return f"update available ({', '.join(parts)}): run `strata update`" if parts else None
 
