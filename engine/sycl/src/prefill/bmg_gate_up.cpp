@@ -1,4 +1,6 @@
 #include "strata/sycl_queue.hpp"
+#include <cstdio>
+#include <mutex>
 #include "strata/prefill/bmg_gate_up.hpp"
 
 #include <cstdlib>
@@ -239,8 +241,16 @@ void project_middle(sycl::queue& queue, const uint16_t* input, const uint16_t* w
 
 bool supported(const sycl::queue& queue) {
     const auto dev = queue.get_device();
-    return queue.get_backend() == sycl::backend::ext_oneapi_level_zero &&
-           strata::intel_gpu_gen(dev) == strata::IntelGpuGen::Battlemage;
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero ||
+        strata::intel_gpu_gen(dev) != strata::IntelGpuGen::Battlemage ||
+        strata::intel_gpu_xe3(dev)) {
+        return false;
+    }
+    if (const char* force = std::getenv("STRATA_SYCL_BMG_ROUTED_EXPERTS"); force != nullptr && force[0] != '\0') {
+        return force[0] != '0';
+    }
+    // A runtime device check, not the build: the Windows AOT package (bmg-g31) and the Linux JIT package (SPIR-V) answer the same: G31 on, G21 off unless =1 (INT-0178, REVIEW-INTEL F6).
+    return !strata::intel_gpu_bmg_g21(dev);
 }
 
 bool run(sycl::queue& q, const uint16_t* x, const uint16_t* w, uint16_t* h, int rows) {
@@ -251,14 +261,17 @@ bool run(sycl::queue& q, const uint16_t* x, const uint16_t* w, uint16_t* h, int 
         else if (rows <= 64) project_middle<1, true, false>(q, x, w, h, rows);
         else if (rows <= 96) project_middle<2, true, false>(q, x, w, h, rows);
         else project_middle<2, false, false>(q, x, w, h, rows);
-        return true;
-    }
-    if (rows >= 193 && rows <= 768) {
+    } else if (rows >= 193 && rows <= 768) {
         project<4, 2, 8, 2, true>(q, x, w, h, rows);
-        return true;
+    } else if (rows >= 129 && rows <= 192) {
+        project<2, 4, 4>(q, x, w, h, rows);
+    } else {
+        return false;
     }
-    if (rows < 129 || rows > 192) return false;
-    project<2, 4, 4>(q, x, w, h, rows);
+    static std::once_flag announced;
+    std::call_once(announced, [] {
+        if (std::getenv("STRATA_TRACE")) std::fputs("strata trace: TLA expert gate/up submitted\n", stderr);
+    });
     return true;
 }
 }

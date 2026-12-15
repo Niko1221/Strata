@@ -1,6 +1,9 @@
 // Exact multi-row BF16/F32 GEMV checks against independent single-row calls.
 // Run with STRATA_MMVF_ROWS=1; synthetic data, no model or private prompts.
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/core/q4_opt.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include <utility>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -16,11 +19,65 @@ static void ck(cudaError_t e) {
 template<class T> static T* alloc(size_t n) {
     T* p = nullptr; ck(cudaMalloc(&p, n * sizeof(T))); return p;
 }
+// Wide groups (T=17..64) with STRATA_ROUTER_WIDE=1 must match independent single-row FP32 MMVF bit-for-bit,
+// including tails and non-contiguous strides. (When STRATA_ROUTER_WIDE is off on sm_80+, #8211 defaults to
+// BF16 TC at T>=9 unless STRATA_BF16_TC=0 is set, so only run exact bitwise wide check when ROUTER_WIDE=1
+// or STRATA_BF16_TC=0.)
+static int test_wide(cudaStream_t s) {
+    if (k::kWindowMaxT <= 16) return 0;
+    const char* env = std::getenv("STRATA_ROUTER_WIDE");
+    const bool wide = env && std::strcmp(env, "1") == 0;
+    const char* tc_env = std::getenv("STRATA_BF16_TC");
+    const bool tc_off = tc_env && tc_env[0] == '0' && tc_env[1] == '\0';
+    if (!wide && !tc_off) return 0;
+    int failures = 0;
+    size_t cases = 0, values = 0, mismatches = 0;
+    for (int nt : {17, 24, 32, 33, 48, 64}) {
+        if (nt > k::kWindowMaxT) continue;
+        for (const auto& shape : {std::pair<int,int>{2048, 65}, {2048, 256}, {2560, 256}, {192, 63}}) {
+            const int ni = shape.first, no = shape.second, ldx = ni + 2, ldy = no + 3;
+            std::mt19937 rng(1000 + nt + no + ni);
+            std::uniform_real_distribution<float> dist(-1.f, 1.f);
+            std::vector<float> hx((size_t)nt * ldx);
+            std::vector<uint16_t> hw((size_t)no * ni);
+            for (float& v : hx) v = dist(rng);
+            for (auto& v : hw) { float f = dist(rng); uint32_t bits; std::memcpy(&bits, &f, 4); v = uint16_t(bits >> 16); }
+            float* x = alloc<float>(hx.size()); uint16_t* w = alloc<uint16_t>(hw.size());
+            float* ref = alloc<float>((size_t)nt * ldy); float* got = alloc<float>((size_t)nt * ldy);
+            ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(w, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+            ck(cudaMemset(ref, 0xff, (size_t)nt * ldy * 4)); ck(cudaMemset(got, 0xff, (size_t)nt * ldy * 4));
+            for (int t = 0; t < nt; ++t) k::bf16_gemv_fp32_mmvf(x + (size_t)t * ldx, w, ref + (size_t)t * ldy, ni, no, s);
+            cudaGraph_t graph; cudaGraphExec_t exec;
+            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            k::bf16_gemv_fp32_mmvf_multi(x, ldx, w, got, ldy, ni, no, nt, s);
+            ck(cudaStreamEndCapture(s, &graph));
+            size_t nodes = 0; ck(cudaGraphGetNodes(graph, nullptr, &nodes));
+            const bool elig = ni >= 256 && no >= 64;
+            if (wide && elig && nodes != 1) {
+                std::fprintf(stderr, "wide graph nodes=%zu expected=1 T=%d ni=%d no=%d\n", nodes, nt, ni, no);
+                ++failures;
+            }
+            ck(cudaGraphInstantiate(&exec, graph, 0)); ck(cudaGraphLaunch(exec, s)); ck(cudaStreamSynchronize(s));
+            std::vector<uint32_t> a((size_t)nt * ldy), b(a.size());
+            ck(cudaMemcpy(a.data(), ref, a.size() * 4, cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(b.data(), got, b.size() * 4, cudaMemcpyDeviceToHost));
+            size_t diff = 0; for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
+            values += a.size(); mismatches += diff; ++cases;
+            if (diff) { std::fprintf(stderr, "wide mismatch ni=%d no=%d T=%d different=%zu\n", ni, no, nt, diff); ++failures; }
+            ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
+            ck(cudaFree(x)); ck(cudaFree(w)); ck(cudaFree(ref)); ck(cudaFree(got));
+        }
+    }
+    std::printf("wide projection: %zu cases, %zu values, %zu mismatches\n", cases, values, mismatches);
+    return failures;
+}
+
 int main() {
     const char* flag = std::getenv("STRATA_MMVF_ROWS");
     if (!flag || flag[0] != '1') { std::fprintf(stderr, "set STRATA_MMVF_ROWS=1\n"); return 2; }
     cudaStream_t s; ck(cudaStreamCreate(&s));
-    const int shapes[][2] = {{64,64},{192,67},{512,65},{640,128},{2560,48},
+    const int shapes[][2] = {{64,64},{192,67},{512,65},{640,128},{2048,256},{2560,48},
                              {2560,128},{2560,512},{2560,2560},{10240,320}};
     size_t cases = 0, values = 0, mismatches = 0;
     for (const auto& shape : shapes) for (int nt = 1; nt <= 8; ++nt)
@@ -65,12 +122,14 @@ int main() {
         const bool fused = k::bf16_gemv_fp32_mmvf_multi_aux(dx,ldx,dw,got,ldy,ni,no,nt,
                                                           dw+(size_t)no*ni,aux,3,s);
         if (fused) { ck(cudaStreamSynchronize(s)); compare(ref,got,count); compare(aref,aux,(size_t)nt*3); }
-        if (fused != (nt >= 2 && no >= 64)) { std::printf("FAIL eligibility\n"); ++mismatches; }
+        const bool expect_fused = (nt >= 2 || strata::core::q4_opt_enabled()) && no >= 64;
+        if (fused != expect_fused) { std::printf("FAIL eligibility\n"); ++mismatches; }
         ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
         ck(cudaFree(dx)); ck(cudaFree(dw)); ck(cudaFree(ref)); ck(cudaFree(got)); ck(cudaFree(aux)); ck(cudaFree(aref));
         ++cases;
     }
+    const int wide_failures = test_wide(s);
     ck(cudaStreamDestroy(s));
     std::printf("mmvf_rows_parity: %zu cases, %zu values, %zu mismatches\n",cases,values,mismatches);
-    return mismatches ? 1 : 0;
+    return (mismatches || wide_failures) ? 1 : 0;
 }

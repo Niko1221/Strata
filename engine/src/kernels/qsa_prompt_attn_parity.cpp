@@ -13,6 +13,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,9 +47,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
-        if (major < 8) {
+        const int eff_major = strata::cc_major_of(major);
+        if (eff_major < 8) {
             std::printf("SKIP q4_0 ctx %lld: the tensor-core kernel takes Q4_0 KV on sm_80+ only (this device: sm_%d)\n",
-                        (long long) ctx, major);
+                        (long long) ctx, eff_major);
             return 0;
         }
     }
@@ -328,7 +330,70 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     }
     k::qsa_prompt_attn_set_imma(-1);
     cudaFree(d_im);
-    const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im;
+    bool ok_gate = true;
+    if (fmt == 0) {
+        std::vector<float> qf((size_t) (nq * NH * 2 * HD));
+        std::normal_distribution<float> gd(0.f, 2.f);
+        for (int64_t i = 0; i < nq * NH; ++i) {
+            for (int64_t d = 0; d < HD; ++d) {
+                qf[(size_t) (i * 2 * HD + d)] = q[(size_t) (i * HD + d)];
+                float g = gd(rng);
+                if (i == 0 && d == 0) g = -100.0f;
+                else if (i == 0 && d == 1) g = 100.0f;
+                else if (i == 0 && d == 2) g = 0.0f;
+                qf[(size_t) (i * 2 * HD + HD + d)] = g;
+            }
+        }
+        const float* d_qf = up(qf);
+        const int64_t ld_pad = NH * HD + 64;
+        uint16_t* d_o16 = nullptr;
+        ck(cudaMalloc(&d_o16, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "malloc o16");
+        ck(cudaMemset(d_o16, 0x5a, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "memset o16");
+        const bool took = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, ld_pad, nq, nullptr);
+        if (took) {
+            ck(cudaDeviceSynchronize(), "gated sync");
+            std::vector<uint16_t> o16((size_t) (nq * ld_pad));
+            ck(cudaMemcpy(o16.data(), d_o16, o16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "down o16");
+            int max_ulp = 0;
+            int64_t diff_bits = 0;
+            double max_abs = 0.0;
+            for (int64_t t = 0; t < nq; ++t) {
+                for (int64_t h = 0; h < NH; ++h) {
+                    for (int64_t d = 0; d < HD; ++d) {
+                        const float a = nw[(size_t) ((t * NH + h) * HD + d)];
+                        const float g = qf[(size_t) ((t * NH + h) * 2 * HD + HD + d)];
+                        const float ref_f = a * (1.0f / (1.0f + std::exp(-g)));
+                        const uint16_t ref_u = f2h(ref_f);
+                        const uint16_t got_u = o16[(size_t) (t * ld_pad + h * HD + d)];
+                        if (got_u != ref_u) {
+                            ++diff_bits;
+                            const float gf = h2f(got_u);
+                            max_abs = std::max(max_abs, (double) std::fabs(gf - h2f(ref_u)));
+                            const int si_ref = (ref_u & 0x8000u) ? -(int) (ref_u & 0x7fffu) : (int) (ref_u & 0x7fffu);
+                            const int si_got = (got_u & 0x8000u) ? -(int) (got_u & 0x7fffu) : (int) (got_u & 0x7fffu);
+                            max_ulp = std::max(max_ulp, std::abs(si_ref - si_got));
+                        }
+                    }
+                }
+            }
+            float ms_gated = 0.0f;
+            cudaEventRecord(e0);
+            for (int r = 0; r < reps; ++r)
+                k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, NH * HD, nq, nullptr);
+            cudaEventRecord(e1);
+            ck(cudaEventSynchronize(e1), "time gated");
+            cudaEventElapsedTime(&ms_gated, e0, e1);
+            ok_gate = max_ulp <= 1;
+            std::printf("%s fp16 gated ctx %lld, %lld queries (ld=%lld): max_h16_ulp=%d diff_bits=%lld/%lld max_abs=%.3g; "
+                        "gated %.3f ms (ungated %.3f ms, old %.3f ms, %.2fx vs old)\n",
+                        ok_gate ? "PASS" : "FAIL", (long long) ctx, (long long) nq, (long long) ld_pad, max_ulp,
+                        (long long) diff_bits, (long long) (nq * NH * HD), max_abs, ms_gated / reps, ms_new / reps,
+                        ms_old / reps, ms_old / ms_gated);
+        }
+        cudaFree(d_o16);
+        cudaFree((void*) d_qf);
+    }
+    const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im && ok_gate;
     const bool ok2 = diff <= 1e-4 * scale;
     uint64_t sum = 1469598103934665603ull;   // the new kernel's output bits: two builds of it compare by this
     for (float f : nw) {
@@ -347,6 +412,89 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
     return ok1 && ok2 ? 0 : 1;
 }
+
+#if !defined(__HIP_PLATFORM_AMD__)
+int run_fp16_edges() {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
+    const int64_t ctx = 128, nq = 257, cap = 64;   // >= V3_MIN_Q (256) and non-multiple of V3_WARPS (4)
+    const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> kh((size_t) (rows * HD)), vh((size_t) (rows * HD));
+    for (auto& x : kh) x = f2h(nd(rng) * 0.25f);
+    for (auto& x : vh) x = f2h(nd(rng) * 0.25f);
+    std::vector<int32_t> table((size_t) pages);
+    for (int64_t i = 0; i < pages; ++i) table[(size_t) i] = (int32_t) (pages - 1 - i);
+    std::vector<float> q((size_t) (nq * NH * HD)), qf((size_t) (nq * NH * 2 * HD));
+    for (size_t i = 0; i < q.size(); ++i) q[i] = nd(rng);
+    // Query 2: all-zero q
+    for (int64_t i = 0; i < NH * HD; ++i) q[(size_t) (2 * NH * HD + i)] = 0.0f;
+    for (int64_t i = 0; i < nq * NH; ++i) {
+        for (int64_t d = 0; d < HD; ++d) {
+            qf[(size_t) (i * 2 * HD + d)] = q[(size_t) (i * HD + d)];
+            qf[(size_t) (i * 2 * HD + HD + d)] = nd(rng) * 3.0f;
+        }
+    }
+    const int widths[7] = {0, 1, 15, 16, 17, 31, 33};
+    std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
+    for (int64_t i = 0; i < nq; ++i) {
+        const int w = widths[i % 7];
+        steps[(size_t) (i * k::kStepCount + k::kStepWidth)] = w;
+        for (int c = 0; c < w; ++c) ids[(size_t) (i * cap + c)] = (c * 3) % (int) ctx;
+    }
+    k::QsaAttnPools pl;
+    pl.k_pool = up(kh); pl.v_pool = up(vh); pl.page_table = up(table);
+    const int32_t* d_ids = up(ids);
+    const int32_t* d_steps = up(steps);
+    const float* d_q = up(q);
+    const float* d_qf = up(qf);
+    float *d_old = nullptr, *d_new = nullptr, *scratch = nullptr;
+    uint16_t* d_o16 = nullptr;
+    ck(cudaMalloc(&d_old, q.size() * 4), "malloc");
+    ck(cudaMalloc(&d_new, q.size() * 4), "malloc");
+    ck(cudaMalloc(&d_o16, q.size() * 2), "malloc");
+    ck(cudaMalloc(&scratch, nq * k::qsa_decode_attn_scratch_floats(cap, s) * 4), "malloc");
+    k::qsa_decode_attn_batch(d_q, pl, d_ids, d_steps, cap, s, scratch, d_old, nq, nullptr);
+    const bool ok_u = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr);
+    const bool ok_g = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, NH * HD, nq, nullptr);
+    ck(cudaDeviceSynchronize(), "edges sync");
+    std::vector<float> o(q.size()), nw(q.size());
+    std::vector<uint16_t> o16(q.size());
+    ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
+    ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+    ck(cudaMemcpy(o16.data(), d_o16, o16.size() * 2, cudaMemcpyDeviceToHost), "down");
+    double diff = 0.0, scale = 0.0;
+    int max_ulp = 0;
+    bool finite_ok = true;
+    for (size_t i = 0; i < o.size(); ++i) {
+        if (!std::isfinite(nw[i])) finite_ok = false;
+        diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
+        scale = std::max(scale, (double) std::fabs(o[i]));
+    }
+    if (ok_g) {
+        for (int64_t i = 0; i < nq * NH; ++i) {
+            for (int64_t d = 0; d < HD; ++d) {
+                const size_t idx = (size_t) (i * HD + d);
+                const float g = qf[(size_t) (i * 2 * HD + HD + d)];
+                const uint16_t ref_u = f2h(nw[idx] * (1.0f / (1.0f + std::exp(-g))));
+                const uint16_t got_u = o16[idx];
+                const int si_ref = (ref_u & 0x8000u) ? -(int) (ref_u & 0x7fffu) : (int) (ref_u & 0x7fffu);
+                const int si_got = (got_u & 0x8000u) ? -(int) (got_u & 0x7fffu) : (int) (got_u & 0x7fffu);
+                max_ulp = std::max(max_ulp, std::abs(si_ref - si_got));
+            }
+        }
+    }
+    const bool pass = ok_u && finite_ok && diff <= std::max(1e-4 * scale, 1e-6) && (!ok_g || max_ulp <= 1);
+    std::printf("%s fp16 edges (w=0,1,15,16,17,31,33; q=0; nq=257): diff=%.3g scale=%.3g gated=%d max_ulp=%d\n",
+                pass ? "PASS" : "FAIL", diff, scale, (int) ok_g, max_ulp);
+    cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree((void*) d_qf);
+    cudaFree(d_old); cudaFree(d_new); cudaFree(d_o16); cudaFree(scratch);
+    cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
+    return pass ? 0 : 1;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -366,6 +514,17 @@ int main(int argc, char** argv) {
         setenv("STRATA_HIP_WMMA", "1", 1);
 #endif
     }
+#else
+    {
+        int dev = 0, major = 0;
+        ck(cudaGetDevice(&dev), "device");
+        ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+        const int eff_major = strata::cc_major_of(major);
+        if (eff_major < 7) {
+            std::printf("SKIP: qsa_prompt_attn requires sm_70+ Tensor Cores (this device: sm_%d)\n", eff_major);
+            return 77;
+        }
+    }
 #endif
     const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
@@ -374,6 +533,8 @@ int main(int argc, char** argv) {
     fails += run(1, ctx, nq, reps);
 #if !defined(__HIP_PLATFORM_AMD__)
     fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
+    fails += run(0, 1500, std::min<int64_t>(nq, 1500), reps);
+    fails += run_fp16_edges();
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
 #endif

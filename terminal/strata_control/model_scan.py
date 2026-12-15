@@ -37,6 +37,7 @@ KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loo
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
+V2_NOTE = "This is the earlier v2 file. It works as it is; a v3 file is available."
 ROLE_WORDS = {"model": "model", "shard1": "model, part 1", "shard2": "per-layer embeddings (PLE), part 2", "ple": "per-layer embeddings (PLE)", "mtp": "draft layer (MTP)",
               "mmproj": "picture reader", "vision": "picture reader", "loop": "Loop adapter", "other": "other file"}
 
@@ -193,8 +194,8 @@ def _repo_of(url) -> str:
     return m.group(1) if m else ""
 
 
-def _pin(name, size, sha, family, model, role, optional=False, source="", group=""):
-    return {"name": name, "size": int(size) if size else None, "sha": sha, "family": family, "model": model, "role": role, "optional": optional,
+def _pin(name, size, sha, family, model, role, optional=False, source="", group="", alt_shas=()):
+    return {"name": name, "size": int(size) if size else None, "sha": sha, "alt_shas": tuple(alt_shas), "family": family, "model": model, "role": role, "optional": optional,
             "source": source, "group": group}
 
 
@@ -206,25 +207,36 @@ def build_sets(setup=None) -> list[dict]:
         from strata_control import qwen4_family as q4
         fam = q4.FAMILY
         for build in q4.BUILDS:
-            pins = lambda n, role, opt=False: _pin(n, q4.FILES[n][0], q4.FILES[n][1], fam, build, role, opt, "Strata Qwen4-35B-A3B files")
+            pins = lambda n, role, opt=False: _pin(n, q4.FILES[n][0], q4.FILES[n][1], fam, build, role, opt, "Strata Qwen4-35B-A3B files", alt_shas=q4.FILES_EARLIER.get(n, ()))
             sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
-                {"role": "model", "pins": [pins(q4.MODEL_FILES[build], "model")], "optional": False},
+                {"role": "model", "pins": [pins(q4.MODEL_FILES[build], "model")] + ([{**_pin(q4.MODEL_FILES[build], q4.FILES_V2[q4.MODEL_FILES[build]][0], q4.FILES_V2[q4.MODEL_FILES[build]][1], fam, build, "model", False, "Strata Qwen4-35B-A3B files (v2)"), "generation": "v2"}]
+                                                                                              if q4.MODEL_FILES[build] in q4.FILES_V2 else []), "optional": False},       # the earlier v2 Compact / Balanced is a published file too: complete, verified, with an update note
                 {"role": "ple", "pins": [pins(q4.PLE_FILES[k], "ple") for k in q4.PLE_KINDS], "optional": False},
                 {"role": "vision", "pins": [pins(q4.VISION_FILE, "vision", True)], "optional": True},
                 {"role": "mtp", "pins": [pins(q4.MTP_FILE, "mtp", True)], "optional": True},
                 {"role": "loop", "pins": [pins(q4.LOOP_FILE, "loop", True)], "optional": True}],
                 "prepared": []})
         for build in q4.GGUF_BUILDS:
+            if q4.gsq_hidden(build):                      # a GSQ-RCO build not offered here (the 0.2.28 app, an old engine): a scan never reports a set the install then refuses
+                continue
             files = q4.gguf_files(build)
-            src = f"Hugging Face {q4.GGUF_REPO}"
+            src = f"Hugging Face {q4.gguf_source(build)[0]}"
             def gp(role, opt=False, _f=files, _b=build, _s=src):
                 n, size, sha = _f[role]
-                return _pin(n, size, sha, fam, _b, role, opt, _s)
+                return _pin(n, size, sha, fam, _b, role, opt, _s, alt_shas=q4.gguf_earlier_shas(_b, role))
             quant = q4.GGUF_QUANTS[build]
+            # a GSQ-RCO build also reads ISTA-DASLab's BF16 table (its model card's recommended one): a second pin of the same slot
+            ple_pins = [gp("shard2")] + [_pin(n, size, sha, fam, build, "shard2", False, src) for n, size, sha in q4.gguf_ple_files_of(build)[1:]]
+            if build not in q4.GSQ_BUILDS:
+                # Unsloth publishes its per-layer table in three precisions (IQ4_NL, Q5_1, Q8_0) that go with any quant: a Q4_K_XL folder with the Q8_0 table
+                # is complete, and setup takes the table the scan found (--gguf-file shard2=...). Only the first pin is what a missing table is downloaded as.
+                have = {p["name"] for p in ple_pins}
+                ple_pins += [_pin(v[0], v[1], v[2], fam, build, "shard2", False, src) for v in q4.GGUF_PLE_SHARDS.values() if v[0] not in have]
             sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
                 {"role": "shard1", "pins": [gp("shard1")], "optional": False},
-                {"role": "shard2", "pins": [gp("shard2")], "optional": False},
-                {"role": "mmproj", "pins": [gp("mmproj", True)], "optional": True},
+                {"role": "shard2", "pins": ple_pins, "optional": False},
+                # the picture reader: the pinned Unsloth file, or the kquants' own copy (the same tensors under another header: qwen4_family.KQ_MMPROJ_ALT), never downloaded
+                {"role": "mmproj", "pins": [gp("mmproj", True), _pin(*q4.KQ_MMPROJ_ALT, fam, build, "mmproj", True, f"Hugging Face {q4.KQ_REPO}")], "optional": True},
                 {"role": "mtp", "pins": [gp("mtp", True)], "optional": True, "built": True}],
                 "prepared": [{"what": "model view for the engine", "name": q4.gguf_trunk_view(build), "bytes": int(quant.get("trunk_view") or 0)},
                              {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})
@@ -462,6 +474,9 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             if st.st_size != pin["size"]:
                 row.update(verified="mismatch", note=f"{p.name} is {st.st_size:,} bytes; the published file is {pin['size']:,}. Your file is not changed.")
             else:
+                if pin.get("generation") == "v2":
+                    row["note"] = V2_NOTE
+                    row["update"] = "v3"
                 key = _key(p, st)
                 kept = cache.get(key)
                 if verify == "sha" and pin["sha"]:
@@ -470,7 +485,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
                         cache[key] = kept
                         dirty = True
                 if kept is not None and pin["sha"]:
-                    if kept == pin["sha"]:
+                    if kept in (pin["sha"], *pin.get("alt_shas", ())):
                         row["verified"] = "yes"
                     else:
                         row.update(verified="mismatch", note=f"{p.name} is not the published file (its checksum differs). It may be another version or a fine-tune. Your file is not changed.")
@@ -517,6 +532,8 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
                 continue                                   # the draft layer of a GGUF build is built at install, not a file to download
             entry = {"name": pin["name"], "bytes": pin["size"], "sha256": pin["sha"], "role": slot["role"], "source": pin["source"],
                      "to": str(write_to / pin["name"]), "key": f"{pin['family']}|{s['model']}|{slot['role']}|{pin['name']}"}
+            if pin.get("alt_shas"):
+                entry["alt_sha256"] = list(pin["alt_shas"])
             if slot["optional"] and not wants.get({"vision": "vision", "mmproj": "vision", "mtp": "mtp", "loop": "loop"}.get(slot["role"], ""), False):
                 optional_missing.append({**entry, "optional": True})
             else:
@@ -525,14 +542,15 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
         builds.append({"family": s["family"], "model": s["model"], "title": s["title"], "state": "complete" if not missing else "partial",
                        "can_start": not any(not m["optional"] for m in missing), "files": have, "missing": missing, "optional_missing": optional_missing,
                        "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": prepared})
+    # (before the "other" list below: a PLE file that is shard N of a split set is part of that set, not a stray companion)
+    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
+    builds += generic
     for r in rows:
         if r["path"] in used:
             continue
         if r["role"] in ("ple", "mtp", "mmproj", "vision", "loop"):
             r["note"] = r["note"] or f"A {ROLE_WORDS.get(r['role'], r['role'])} file, not a model."
         result["other"].append(r["path"])
-    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
-    builds += generic
     if not builds:
         guess = _unpinned_models(rows)
         builds += guess
@@ -560,10 +578,22 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
         m = SHARD.match(r["name"])
         if m and r["role"] == "model":
             groups.setdefault(f"{m.group('base')}|{int(m.group('count'))}", []).append(r)
+    # A shard of a split set can hold only the per-layer table (Flash-Next, Qwen4: shard 2), so its role by content is "ple". Its name and its own header
+    # (split.count, split.no counted from 0) say it is shard N of this set; it then counts as that shard. A PLE file alone never makes a set.
+    for r in rows:
+        m = SHARD.match(r["name"])
+        if not m or r["role"] != "ple":
+            continue
+        count, no = int(m.group("count")), int(m.group("no"))
+        key = f"{m.group('base')}|{count}"
+        split = r.get("split") or {}
+        if key in groups and split.get("count") == count and split.get("no") == no - 1:
+            groups[key].append(r)
     out = []
     for key, members in groups.items():
         base, count = key.split("|")
         count = int(count)
+        members.sort(key=lambda r: int(SHARD.match(r["name"]).group("no")))
         have_no = {int(SHARD.match(r["name"]).group("no")) for r in members}
         pins = {p["name"].lower(): p for p in reg.generic}
         missing = []
@@ -575,9 +605,16 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
             missing.append({"name": name, "bytes": pin["size"] if pin else None, "role": "model", "optional": False,
                             "source": pin["source"] if pin else "", "to": str(write_to / name), "key": f"generic|{name}"})
         first = members[0]
-        out.append({"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
-                    "can_start": not missing, "files": [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
-                    "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []})
+        # A set with a per-layer shard of the person's own is not a catalog build: Start would post an install with an empty family. It is a custom set
+        # (the app offers "Use as my own build", which opens Control's import plan, where these shards are accepted).
+        own_set = any(r["role"] == "ple" for r in members) or not first.get("family")          # (no family: Start would post an install with an empty family, "Family must be one of ... (got '')", #8363)
+        build = {"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
+                 "can_start": not missing and not own_set,
+                 "files": [{"role": "ple" if r["role"] == "ple" else "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
+                 "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []}
+        if own_set and not missing:
+            build["custom"] = True
+        out.append(build)
         used.update(r["path"] for r in members)
     return out
 

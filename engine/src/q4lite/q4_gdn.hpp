@@ -31,10 +31,13 @@ struct GdnShape {
 };
 
 inline constexpr int kGdnVerifyMax = 16;   // tokens of a verify window (kernels/window_limits.hpp: kWindowMaxT on CUDA)
+inline constexpr int kGdnVerifyWideMax = 64;   // Blackwell Wide-32/64 linear suffix verify window (24+ GiB cards)
 
 // bytes of the carried state of one layer
-size_t gdn_state_bytes(const GdnShape& s);   // recurrent S: hv * S * S * 4
-size_t gdn_hist_bytes(const GdnShape& s);    // conv history: conv_dim * (conv_k - 1) * 4
+size_t gdn_state_bytes(const GdnShape& s);       // FP32 recurrent S: hv * S * S * 4
+size_t gdn_state_bytes_bf16(const GdnShape& s);  // BF16 recurrent S: hv * S * S * 2 (C32/C64 fast mode)
+size_t gdn_hist_bytes(const GdnShape& s);        // conv history: conv_dim * (conv_k - 1) * 4
+bool gdn_bf16_enabled();                         // STRATA_HALO_Q4 (fast form only): 30 MiB/slot BF16 recurrent state for S >= 2
 
 struct GdnWeights {                          // device pointers, all fp32
     const float* conv = nullptr;             // [conv_dim][conv_k]   (HF conv1d.weight [conv_dim, 1, k])
@@ -44,9 +47,11 @@ struct GdnWeights {                          // device pointers, all fp32
 };
 
 struct GdnState {
-    float* S = nullptr;                      // gdn_state_bytes
+    float* S = nullptr;                      // FP32 recurrent state (gdn_state_bytes)
+    uint16_t* S_bf16 = nullptr;              // STRATA_HALO_Q4 fast form: BF16 recurrent state (S is null then)
     float* hist = nullptr;                   // gdn_hist_bytes
 };
+inline bool gdn_state_present(const GdnState& st) { return st.S != nullptr || st.S_bf16 != nullptr; }
 
 // scratch of one gdn_run call / one verify window (device); one set can be shared by all layers of a stream for gdn_run
 struct GdnScratch {
@@ -54,6 +59,7 @@ struct GdnScratch {
     float* gate = nullptr;                   // [max_n][hv]
     float* beta = nullptr;                   // [max_n][hv]
     float* oc = nullptr;                     // [max_n][val_dim]   un-normed chunk-scan output
+    float* S_tmp = nullptr;                  // STRATA_HALO_Q4 fast form: 2 MiB FP32 scratch for BF16 prefill/verify interop
     int32_t* keep = nullptr;                 // [4] device ints
     int max_n = 0;
 };
@@ -62,15 +68,16 @@ bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& ou
 
 // the inputs a commit needs again (one per layer while a verify window is pending)
 struct GdnVerifyBuf {
-    float* qkv = nullptr;                    // [kGdnVerifyMax][conv_dim]
-    float* h = nullptr;                      // [kGdnVerifyMax][conv_dim]
-    float* gate = nullptr;                   // [kGdnVerifyMax][hv]
-    float* beta = nullptr;                   // [kGdnVerifyMax][hv]
-    float* z = nullptr;                      // [kGdnVerifyMax][val_dim]
+    float* qkv = nullptr;                    // [cap][conv_dim]
+    float* h = nullptr;                      // [cap][conv_dim]
+    float* gate = nullptr;                   // [cap][hv]
+    float* beta = nullptr;                   // [cap][hv]
+    float* z = nullptr;                      // [kGdnVerifyMax][val_dim] (only used when !bw_gdn_split_active)
     int n = 0;                               // tokens of the pending window
+    int cap = kGdnVerifyMax;                 // allocated max window size (16 or 64)
 };
-size_t gdn_verify_bytes(const GdnShape& s);
-bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& out);
+size_t gdn_verify_bytes(const GdnShape& s, int max_n = kGdnVerifyMax);
+bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& out, int max_n = kGdnVerifyMax);
 
 // load-time transform: ssm_a = -exp(A_log)
 void gdn_ssm_a_from_alog(const float* A_log, float* ssm_a, int hv, cudaStream_t st);
@@ -81,6 +88,13 @@ void gdn_state_reset(const GdnShape& s, const GdnState& st, cudaStream_t stream)
 bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv, const float* z, const float* a, const float* b,
              int N, float* y, cudaStream_t stream, std::string& err);
 
+// STRATA_HALO_Q4: single-stream batched 1-token decode across B active slots (supports both FP32 exact and BF16 fast states)
+bool gdn_run_batch(const GdnShape& s, const GdnWeights& w, const GdnState* const* sts, int B, GdnScratch& sc, const float* qkv, const float* z, const float* a,
+                   const float* b, float* y, cudaStream_t stream, std::string& err);
+// STRATA_HALO_Q4 (fast form): zero-spill FP16-h WMMA prefill returning y16_out (inside sc.oc) directly for dense_gemm_fwht_h16
+bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv, const float* z, const float* a,
+                         const float* b, int N, const uint16_t*& y16_out, cudaStream_t stream, std::string& err);
+
 // speculative window (2 <= N <= kGdnVerifyMax; N = 1 allowed): outputs only, the state and the history are NOT written; the inputs are kept in vb.
 bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, const float* qkv, const float* z, const float* a,
                 const float* b, int N, float* y, cudaStream_t stream, std::string& err);
@@ -90,5 +104,16 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
 // graph form: gdn_verify is already launch-only (capturable, window size = N of the capture); this commits the window of n tokens with the accepted count in DEVICE memory
 bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb, int n, const int32_t* keep_dev, cudaStream_t stream,
                     std::string& err);
+
+// Blackwell Tree16 verify & commit (100% bit-exact to T=1 along every root-to-leaf path, 100% CUDA-Graph capturable):
+//   d_parent[16]: parent[0]=-1, 0<=parent[t]<t
+//   d_gdn_save[16], d_gdn_load[16]: SMEM checkpoint slots (0..5 or -1) computed by bw_tree16_finalize_meta_dev
+//   d_win_slots[16]: winning root-to-leaf slots [0, s1, ..., s_{keep-1}] for commit
+bool gdn_verify_tree(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb,
+                     const float* qkv, const float* z, const float* a, const float* b, int N,
+                     const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load,
+                     float* y, cudaStream_t stream, std::string& err);
+bool gdn_commit_tree_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb,
+                         int n, const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t stream, std::string& err);
 
 }  // namespace strata::q4lite

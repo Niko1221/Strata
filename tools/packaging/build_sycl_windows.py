@@ -11,10 +11,15 @@ umf*.dll: loaded by name at run time), lets package_engine.py bundle everything 
 Visual C++ runtime), and checks the result with package_engine.py --verify and binary_deps.py.  The Level Zero loader (ze_loader.dll) and the compute runtime stay the
 PC's own (the Intel graphics driver).  The package runs with a minimal PATH and no ONEAPI_ROOT: `--smoke` does that (strata.exe --help under `cmd /c` with PATH=System32 only).
 
+Symbols (owner decision 2026-11-25, as every engine package): the build is configured with -DSTRATA_KEEP_SYMBOLS=ON (engine/cmake/strata_symbols.cmake: host-pass CodeView line tables, the
+MSVC linker options, no change to the device code or to any optimisation flag) and `keep_symbols.py pe --require` copies strata.pdb to ${SYMBOLS_DIR:-<repo>/symbols}/<package name>/ (never into
+the package).  STRATA_KEEP_SYMBOLS=0 builds without (a test build); --exe with an exe that has no PDB beside it (or --pdb-dir) stops unless STRATA_KEEP_SYMBOLS=0.
+
     SHAPE=q4_lite python tools/packaging/build_sycl_windows.py ...    # the engine of a model shape, its own component strata-q4-lite (as build_cuda_windows.py and shape_build.sh do)
 
 With SHAPE=<geometry> the engine is configured with -DSTRATA_GEOMETRY=<SHAPE> (unless --extra-cmake already names a -DSTRATA_GEOMETRY...), `strata.exe --geometry` must print SHAPE, and
-package_engine.py gets `--shape <SHAPE>` (component strata-q4-lite, installed next to the Strata engine, never in place of it).
+package_engine.py gets `--shape <SHAPE>` (component strata-q4-lite, installed next to the Strata engine, never in place of it).  With SHAPE=q4_lite the package also holds the CPU picture reader
+strata-vision.exe (vision_cpu.py; --no-reader leaves it out, --reader-exe packages one that is built), and package_engine.py declares the capability word `strata_vision` for it: the main route reads pictures on Intel Arc.
 """
 
 from __future__ import annotations
@@ -30,6 +35,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PACK = REPO / "tools" / "packaging"
+sys.path.insert(0, str(PACK))
+import vision_cpu  # noqa: E402  (the CPU picture reader of a q4_lite package)
 
 
 def engine_version() -> str:
@@ -38,6 +45,26 @@ def engine_version() -> str:
     if not m:
         raise SystemExit("build_sycl_windows.py: no project VERSION in engine/CMakeLists.txt")
     return m.group(1)
+
+
+def keep_symbols() -> bool:
+    """The release keeps a PDB per exe (owner decision 2026-11-25, as build_cuda_windows.py); STRATA_KEEP_SYMBOLS=0 builds without (a test build)."""
+    return os.environ.get("STRATA_KEEP_SYMBOLS", "1") != "0"
+
+
+def configure_flags(aot: str, extra: list[str], symbols: bool) -> list[str]:
+    """The release's engine configure flags (CMake defaults for everything not named).  `symbols` adds -DSTRATA_KEEP_SYMBOLS=ON as the LAST flag of the release line: engine/cmake/strata_symbols.cmake
+    then gives the host compile `/clang:-Xarch_host /clang:-g1` and the linker /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /PDBALTPATH:%_PDB%; no optimisation level, no define, no device flag."""
+    cfg = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DSTRATA_SYCL_PARITY=OFF", f"-DSTRATA_SYCL_AOT={aot}"]
+    if symbols:
+        cfg.append("-DSTRATA_KEEP_SYMBOLS=ON")
+    return cfg + extra
+
+
+def symbols_dir(shape: str, ver: str) -> Path:
+    """Where the symbol files of this package go: ${SYMBOLS_DIR:-<repo>/symbols}/<package name>/, the names build_sycl_linux.sh uses (never inside the package)."""
+    base = ("strata-" + shape.replace("_", "-")) if shape else "strata-engine"
+    return Path(os.environ.get("SYMBOLS_DIR") or REPO / "symbols") / f"{base}-{ver}-windows-x86_64-sycl"
 
 
 def run(cmd: list[str], vcvars: str | None, setvars: str | None, cwd: Path | None = None) -> None:
@@ -90,7 +117,10 @@ def main(argv=None) -> int:
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--extra-cmake", default="")
+    ap.add_argument("--pdb-dir", type=Path, default=None, help="where strata.pdb is (default: beside the exe); STRATA_KEEP_SYMBOLS=0 in the environment builds and packages without symbols (SYMBOLS_DIR says where they go, default <repo>/symbols)")
     ap.add_argument("--smoke", action="store_true", help="after packaging, run the minimal-PATH check")
+    ap.add_argument("--reader-exe", type=Path, default=None, help="SHAPE=q4_lite only: package this strata-vision.exe (the CPU picture reader, vision_cpu.py) instead of building it")
+    ap.add_argument("--no-reader", action="store_true", help="SHAPE=q4_lite only: no picture reader in the package (the main route then reads no pictures on Intel Arc)")
     a = ap.parse_args(argv)
 
     ver = engine_version()
@@ -110,7 +140,7 @@ def main(argv=None) -> int:
                 ap.error("no header engine/include/strata/core/geometries/%s.hpp; name the model's header with --extra-cmake=-DSTRATA_GEOMETRY_FILE=<abs path>" % shape)
             extra.append("-DSTRATA_GEOMETRY=" + shape)
     if exe is None:
-        cfg = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DSTRATA_SYCL_PARITY=OFF", f"-DSTRATA_SYCL_AOT={a.aot}"] + extra
+        cfg = configure_flags(a.aot, extra, keep_symbols())
         run(["cmake", "-G", "Ninja", "-S", str(REPO / "engine" / "sycl"), "-B", str(build), *cfg], a.vcvars, setvars)
         run(["cmake", "--build", str(build), "--target", "strata", "--", "-j", str(a.jobs)], a.vcvars, setvars)
         exe = build / "strata.exe"
@@ -123,13 +153,29 @@ def main(argv=None) -> int:
             print(f"build_sycl_windows.py: the engine says --geometry {named!r}, not {shape!r} (the header's kGeometryName must be the shape's name)", file=sys.stderr)
             return 1
         print(f"the engine is built for {shape} (strata.exe --geometry)", flush=True)
+    reader_exe = None
+    if shape == "q4_lite" and not a.no_reader:        # the engine of the Qwen4 shape carries the CPU picture reader: its main route reads pictures on Intel Arc (vision_cpu.py)
+        reader_exe = a.reader_exe or vision_cpu.build(build.parent / (build.name + "-vision"), vcvars=a.vcvars, jobs=a.jobs, symbols=keep_symbols())
+        if not Path(reader_exe).is_file():
+            print(f"build_sycl_windows.py: {reader_exe} does not exist", file=sys.stderr)
+            return 1
+    if keep_symbols():
+        # the PDB of the exe this package ships, copied out of the build folder before anything cleans it (never into the package); --require stops the build when the exe has no CodeView record
+        sym = symbols_dir(shape, ver)
+        pdb_dir = Path(a.pdb_dir) if a.pdb_dir else Path(exe).parent
+        subprocess.run([a.python, str(PACK / "keep_symbols.py"), "pe", "--out", str(sym), "--pdb-dir", str(pdb_dir), "--require", str(exe)], check=True)
+        if reader_exe is not None:
+            subprocess.run([a.python, str(PACK / "keep_symbols.py"), "pe", "--out", str(sym), "--pdb-dir", str(Path(reader_exe).parent), "--require", str(reader_exe)], check=True)
+        print("symbols:", sym, flush=True)
 
     stage = Path(tempfile.mkdtemp(prefix="strata-sycl-win-stage-"))
     try:
         shutil.copy2(exe, stage / "strata.exe")
+        if reader_exe is not None:
+            shutil.copy2(reader_exe, stage / "strata-vision.exe")
         (stage / "BUILD.json").write_text(
-            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false}\n' % (ver, a.aot),
-            encoding="utf-8")
+            '{"version": "%s", "source": "tools/packaging/build_sycl_windows.py", "backend": "sycl", "sycl": "oneAPI DPC++ (AOT %s)", "portable": false%s}\n'
+            % (ver, a.aot, ', "vision": "cpu", "vision_cpu": "strata-vision"' if reader_exe is not None else ""), encoding="utf-8")
         (stage / "licenses").mkdir()
         lic = REPO / "LICENSE"
         if lic.is_file():
@@ -151,6 +197,10 @@ def main(argv=None) -> int:
                "--platform", "windows-x86_64", "--build-id", f"release-{ver}-sycl-win", "--entrypoint", "strata.exe", "--include", "licenses/*", *search]
         if shape:
             cmd += ["--shape", shape]
+            if os.environ.get("MIN_RUNTIME"):          # release 0.2.32 (one engine): the oldest Control that may install this shape package (shape_build.sh does the same on Linux)
+                cmd += ["--min-runtime", os.environ["MIN_RUNTIME"]]
+        if reader_exe is not None:
+            cmd += ["--include", "strata-vision.exe"]
         print("+", subprocess.list2cmdline(cmd), flush=True)
         subprocess.run(cmd, check=True)
     finally:

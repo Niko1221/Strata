@@ -37,6 +37,9 @@ ENGINE_SRC = REPO / "engine"                      # the engine's sources: CMakeL
 PACKAGING = REPO / "tools" / "packaging"          # the scripts this one runs: build_vision_windows.bat, package_engine.py, binary_deps.py
 # SHAPE=q4_lite also builds strata-q4-lite (engine/src/q4lite, the .strata host); its own arch lists (Q4-CORE's, tested): CUDA 13 75..120, CUDA 12.9 60..89 and 120 (an RTX 50 card on a 570-579 driver gets machine code, not a JIT of the compute_89 PTX)
 Q4LITE_ARCHS = {"cuda13": "75;86;89;120", "cuda12": "60;61;70;75;80;86;89;120"}
+# cuda13: -DQ4LITE_BW_Q4=ON compiles in the NVIDIA paths an RTX 50 owner can opt in to (STRATA_NV_Q4=1 / STRATA_BW_Q4=1) and adds an
+# sm_120a image to the sm_120 one; with neither switch set the program is the stock one (same kernels, same start): REVIEW-NV, 0.1.76
+Q4LITE_EXTRA = {"cuda13": ["-DQ4LITE_BW_Q4=ON"], "cuda12": []}
 VARIANTS = {
     # variant: (CUDA version, archs, min driver, extra configure arguments)
     "cuda13": ("13.0", (75, 86, 89, 120), "580.65", []),
@@ -197,12 +200,14 @@ def main(argv: list[str]) -> int:
             fail("the engine built here says --geometry %r, not %r (the header's kGeometryName must be the shape's name)" % (named[0] if named else "", shape))
         print("the engine is built for %s (strata.exe --geometry)" % shape, flush=True)
     q4lite_exe = None
-    if shape == "q4_lite" and (ENGINE_SRC / "src" / "q4lite" / "CMakeLists.txt").is_file():
+    # One engine (owner decision 2026-12-14, release 0.2.32): a CUDA package carries `strata` ALONE; strata-q4-lite is built for AMD only and package_engine.py refuses it here (Q4LITE_PACKAGE_BACKENDS).
+    # Q4LITE_IN_CUDA_PACKAGE=1 is a lab switch for a build that is never packaged.
+    if shape == "q4_lite" and os.environ.get("Q4LITE_IN_CUDA_PACKAGE") == "1" and (ENGINE_SRC / "src" / "q4lite" / "CMakeLists.txt").is_file():
         # the shape's package carries TWO programs: `strata` (the GGUF engine above) and `strata-q4-lite` (the standalone host of the owner's .strata files,
         # engine/src/q4lite, its own CMake project: the main engine CMake does not build it)
         qb = Path(os.environ.get("Q4LITE_BUILD") or src / ("build-q4lite-win-" + variant))
         run([cmake, "-G", "Ninja", "-S", str(ENGINE_SRC / "src" / "q4lite"), "-B", str(qb), "-DCMAKE_BUILD_TYPE=Release",
-             "-DQ4LITE_CUDA_ARCH=" + Q4LITE_ARCHS[variant], "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()], env)
+             "-DQ4LITE_CUDA_ARCH=" + Q4LITE_ARCHS[variant], "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()] + Q4LITE_EXTRA[variant], env)
         run([cmake, "--build", str(qb), "-j", jobs, "--target", "strata-q4-lite"], env)
         q4lite_exe = qb / "strata-q4-lite.exe"
         if not q4lite_exe.is_file():
@@ -245,6 +250,8 @@ def main(argv: list[str]) -> int:
                "--include", "strata-vision.exe", "--include", "strata_kq.dll"]
         if shape:
             cmd += ["--shape", shape]
+            if os.environ.get("MIN_RUNTIME"):          # release 0.2.32 (one engine): the oldest Control that may install this shape package (shape_build.sh does the same on Linux)
+                cmd += ["--min-runtime", os.environ["MIN_RUNTIME"]]
         if q4lite_exe is not None:
             cmd += ["--include", "strata-q4-lite.exe"]
         run(cmd, env)

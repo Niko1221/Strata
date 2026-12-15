@@ -9,6 +9,7 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "b60_mtp_q8_cache.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -292,16 +293,63 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 
 namespace {
 // plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
-bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
+bool iq_only(int t) {
+    return t == 10 || t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29 ||
+           t == 3 || t == 40 || t == 144 || t == 145 || t == 146;
+}
+
+template <typename T>
+class DequantQ8SoaKernel;
+
+template <typename T>
+void launch_q8_soa(const void* blocks, int64_t row0, int64_t rows, int64_t cols, T* out, void* stream, int64_t ld = 0) {
+    if (rows <= 0 || cols <= 0 || cols % 32 != 0) return;
+    if (ld <= 0) ld = cols;
+    const int64_t gpr = cols / 32;
+    const int64_t total = rows * gpr;
+    const unsigned grid = (unsigned) ((total + 255) / 256);
+    const auto* base = static_cast<const uint8_t*>(blocks);
+    dpct::queue_ptr st = strata::q_of(stream);
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<DequantQ8SoaKernel<T>>(
+        sycl::nd_range<1>((size_t) grid * 256, 256),
+        [=](sycl::nd_item<1> it) {
+            const int64_t g = (int64_t) it.get_global_id(0);
+            if (g >= total) return;
+            const int64_t lr = g / gpr;
+            const int64_t kb = g % gpr;
+            const int64_t row = row0 + lr;
+            const int64_t r = row & 15;
+            const uint8_t* tile = base + ((size_t) (row >> 4) * (size_t) gpr + (size_t) kb) * 544;
+            const float d = static_cast<float>(reinterpret_cast<const sycl::half*>(tile)[r]);
+            const int32_t* qs32 = reinterpret_cast<const int32_t*>(tile + 32);
+            T* dst = out + (size_t) lr * (size_t) ld + (size_t) kb * 32;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const uint32_t w = static_cast<uint32_t>(qs32[p * 16 + r]);
+                put(dst, p * 4 + 0, (float) (int8_t) (w & 0xffu) * d);
+                put(dst, p * 4 + 1, (float) (int8_t) ((w >> 8) & 0xffu) * d);
+                put(dst, p * 4 + 2, (float) (int8_t) ((w >> 16) & 0xffu) * d);
+                put(dst, p * 4 + 3, (float) (int8_t) (w >> 24) * d);
+            }
+        });
+}
 }  // namespace
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream) {
+    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks)) {
+        launch_q8_soa<uint16_t>(blocks, row0, rows, cols, out, stream);
+        return;
+    }
     launch<uint16_t>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
+    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks)) {
+        launch_q8_soa<H16>(blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream);
+        return;
+    }
     if (iq_only(ggml_type)) {
         iq_dequant_f16(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);
@@ -315,11 +363,19 @@ bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t row
     int be = 0, bb = 0;
     if (iq_only(ggml_type) || !geometry(ggml_type, be, bb) || cols % be != 0 || rows <= 0 || ld < cols || ld % 8 != 0)
         return false;
+    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks)) {
+        launch_q8_soa<H16>(blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream, ld);
+        return true;
+    }
     launch<H16>(ggml_type, blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream, ld);
     return true;
 }
 
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream) {
+    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks)) {
+        launch_q8_soa<float>(blocks, row0, rows, cols, out, stream);
+        return;
+    }
     if (iq_only(ggml_type)) {
         iq_dequant_f32(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);

@@ -11,10 +11,13 @@
 
 namespace strata::q4lite {
 
-bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, cudaStream_t stream);
+bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, cudaStream_t stream,
+                 const float* z = nullptr, const float* gamma = nullptr, float eps = 0.0f, float* y = nullptr, bool* norm_done = nullptr);
 
 // HIP (gfx11 / gfx12, q4_gdn_wmma.cu): the chunked scan on the WMMA matrix cores with the output norm and the z gate fused: y [T][value_dim] FP32 = rmsnorm(o) * gamma * sigmoid(z), FP16-rounded.  scratch: at least T * value_dim * 4
 // bytes (the caller's oc buffer).  Returns false, having launched nothing, on any other device (CUDA builds: always) or for T < 64: the caller keeps the FP32 chunk scan + out_norm_kernel.
 bool gdn_wmma_scan(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma, float eps, void* scratch, int64_t T, float* y, cudaStream_t stream);
+bool gdn_wmma_scan_y16_r9700(float* state, const float* hist, const float* qkv, const float* conv_w, const float* h_f32, const float* gate, const float* beta, const float* z, const float* gamma,
+                             float eps, void* h_scratch, void* oc_scratch, int64_t T, bool use_h16, const uint16_t*& y16_out, cudaStream_t stream);
 
 }  // namespace strata::q4lite

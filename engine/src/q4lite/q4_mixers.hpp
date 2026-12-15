@@ -29,6 +29,7 @@ public:
     // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
+    virtual bool rollback_on_stream(int pos0, int n_keep, cudaStream_t s, std::string& err) { (void)s; return rollback(pos0, n_keep, err); }
     virtual size_t state_bytes() const { return 0; }
     // ---- batch slots (--parallel N, EngineOptions::slots): independent sequences, each with its own GDN / conv / KV state.  set_slot(k) picks the slot every later call (gdn, attn, graph /
     // window calls, ensure_ctx) works on; reset_slot(k) empties one slot (reset() empties all).  gdn_batch / attn_batch run ONE decode token of each of B rows from different slots:
@@ -59,6 +60,7 @@ public:
     // with constant arguments and grids, so it may be inside a stream capture and replayed for every token (the host position argument is gone).  Do the first call eagerly
     // (warm-up) before capturing; Mixers::init already warms the kernels up once.
     virtual bool decode_graph_ok() const { return false; }
+    virtual void set_decode_active_blocks(int64_t active_blocks) { (void)active_blocks; }
     virtual bool set_decode_pos(int pos, cudaStream_t s, std::string& err) { (void)pos; (void)s; err = "decode graphs are not supported by these mixers"; return false; }
     virtual bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)y; (void)s; err = "attn_decode: not supported"; return false; }
     // CUDA-graph speculative windows of n = 1..16 tokens (verify without state change + commit with a DEVICE keep count).  Per window:
@@ -75,6 +77,25 @@ public:
     virtual bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
     virtual bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) { (void)n; (void)keep_dev; (void)s; err = "windows: not supported"; return false; }
     virtual void window_committed(int pos0, int n_keep) { (void)pos0; (void)n_keep; }
+    // Blackwell Stage 9: graph-capturable m<=16 tree verify + commit (100% greedy bit-identical to T=1)
+    virtual bool set_window_tree_dev(const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t s, std::string& err) {
+        (void)pos0_dev; (void)d_depth; (void)n; (void)s; err = "tree windows: not supported"; return false;
+    }
+    virtual bool gdn_window_tree(int il, const float* x, const float* xr, int n, const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)n; (void)d_parent; (void)d_gdn_save; (void)d_gdn_load; (void)y; (void)s; err = "tree windows: not supported"; return false;
+    }
+    virtual bool attn_window_tree(int il, const float* x, const float* xr, int n, const int32_t* d_anc, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)n; (void)d_anc; (void)y; (void)s; err = "tree windows: not supported"; return false;
+    }
+    virtual bool commit_window_tree(int n, const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t s, std::string& err) {
+        (void)n; (void)d_win_slots; (void)keep_dev; (void)s; err = "tree windows: not supported"; return false;
+    }
+    // Blackwell Stage 3: single-stream graph-capturable batched serving (C1..C64, Defect B8 fix)
+    virtual bool batch_graph_ok() const { return false; }
+    virtual bool batch_prepare_dev(const int* slots, const int* pos, int B, cudaStream_t s, std::string& err) { (void)slots; (void)pos; (void)B; (void)s; err = "batch_graph: not supported"; return false; }
+    virtual bool gdn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "gdn_batch_dev: not supported"; return false; }
+    virtual bool attn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "attn_batch_dev: not supported"; return false; }
+    virtual void batch_committed(const int* slots, const int* pos, int B) { (void)slots; (void)pos; (void)B; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

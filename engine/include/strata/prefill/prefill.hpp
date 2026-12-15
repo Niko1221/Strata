@@ -77,6 +77,8 @@ public:
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
+    /// Redirect the prompt compute stream (and optional dequant side stream) between idle runs (#8962).
+    void set_compute_stream(void* stream, void* side_stream = nullptr);
 
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
     /// `borrow`/`borrow_bytes`: device memory to carve every buffer from (the top slots of the expert cache,
@@ -246,10 +248,15 @@ public:
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
     /// [rows][layers][n_embd] device, rows, first position, err) runs with the stream synchronized.  clear_taps frees the staging.
-    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; }
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows, bool block_input = false) {
+        tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_block_ = block_input;
+    }
+    /// R9700 QSA-sparse drafter: also tap strided prompt landmarks in [0, end_pos) at every `stride`-th token.
+    void set_landmark_taps(int64_t end_pos, int stride) { tap_land_end_ = end_pos; tap_land_stride_ = stride; }
+    std::function<bool(const float* taps, int64_t rows, int64_t pos0, int stride, std::string& err)> on_landmark_taps;
     void clear_taps();
     /// Allocate the staging now (serve: so a request never fails on it): `cap_rows` rows of `layers` x `n_embd` floats.  False: the card has no room.
-    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err);
+    bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input = false);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
@@ -396,10 +403,15 @@ private:
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    bool tap_block_ = false;
     std::vector<int> tap_layers_;
     std::vector<int> tap_local_;                  ///< the tapped layers this stage runs (run)
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
+    int64_t tap_land_end_ = 0;
+    int tap_land_stride_ = 0;
+    float* tap_land_dev_ = nullptr;
+    int64_t tap_land_cap_ = 0;
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)

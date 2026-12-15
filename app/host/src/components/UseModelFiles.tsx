@@ -10,7 +10,7 @@ import { bytesLabel, downloadAction, ROLE_LABEL, startDownload, useDownloads, VE
 
 interface VerifyStatus { id: string; state: 'running' | 'done' | 'error' | 'cancelled'; name: string | null; percent: number; result: ScanResult | null; error: string | null }
 const QWEN4 = 'qwen4-35b-a3b';
-const isQwen4Gguf = (b: ScanBuild) => b.family === QWEN4 && /^UD-/.test(b.model);
+const isQwen4Gguf = (b: ScanBuild) => b.family === QWEN4 && /^(UD|GSQ-RCO)-/.test(b.model);
 
 /**
  * "Use model files I have": pick a folder or one file, see what Strata found in it (by content, not by name), what is missing and where it would go, then
@@ -23,6 +23,9 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
     const job: NativeJob | undefined = native?.jobs.find(j => j.id === jobId);
     const running = native?.jobs.find(j => j.state === 'running');
     const build = scan?.builds[0];
+    /* A Qwen4 .strata tier whose model file is not the published one (a fine-tune of the same size, or the same file under another name): Strata's own install looks for the published file name, so Start would fail with 'is missing' (#8290). Such a file is a custom build: it is used by its own path, under the name the person chooses. */
+    const ownTier = !!scan && !!build && build.family === QWEN4 && !isQwen4Gguf(build) && build.files.some(f => f.role === 'model' && (f.verified === 'mismatch' || (scan.files.find(x => x.path === f.path)?.pinned_name ?? f.name).toLowerCase() !== f.name.toLowerCase()));
+    const ownPath = ownTier && scan ? (build?.files.find(f => f.role === 'model')?.path ?? scan.path) : scan?.path ?? '';
     const item = downloads.items.find(i => i.id === itemId);
     const downloading = !!item && (item.state === 'running' || item.state === 'queued' || item.state === 'verifying');
     const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -114,10 +117,10 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
             {downloading && item ? <ul className="dl-rows"><DownloadRow item={item} onAction={a => void downloadAction(a, item.id)}/></ul> : null}
             {verifying ? <p className="small" role="status">{tr("Verifying {0} {1}%", [verify?.name ?? '', verify?.percent ?? 0])}</p> : null}
             <div className="native-model-actions">
-                {build.can_start && scan.use ? <Btn variant="primary" icon="models" disabled={busy || verifying} onClick={() => void start()}>{tr("Start")}</Btn> : null}
+                {build.can_start && scan.use && !ownTier ? <Btn variant="primary" icon="models" disabled={busy || verifying} onClick={() => void start()}>{tr("Start")}</Btn> : null}
                 {build.missing.length && build.download_gb > 0 ? <Btn icon="download" disabled={busy || verifying} onClick={() => void download()}>{tr("Download the missing {0}", [bytesLabel(build.download_gb * 1e9)])}</Btn> : null}
                 <Btn disabled={busy || verifying} onClick={() => void startVerify()}>{tr("Verify files")}</Btn>
-                {build.custom ? <Btn disabled={busy} onClick={() => onCustom(scan.path)}>{tr("Use as my own build…")}</Btn> : null}
+                {build.custom || ownTier ? <Btn disabled={busy} onClick={() => onCustom(ownPath)}>{tr("Use as my own build…")}</Btn> : null}
             </div>
         </section> : null}
         {scan && !build ? <section className="st-card native-choice">

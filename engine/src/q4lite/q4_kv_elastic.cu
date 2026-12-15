@@ -1,5 +1,6 @@
 // src/q4lite/q4_kv_elastic.cu - see q4_kv_elastic.hpp.
 #include "q4_kv_elastic.hpp"
+#include "q4_halo.hpp"
 
 #include "strata/core/vmm.hpp"
 
@@ -18,10 +19,10 @@ constexpr uint64_t kDriverKeepBytes = 1ull << 30;   // free card memory the KV g
 struct KvElastic::Impl {
     struct P {
         core::VmmRange range;
-        uint64_t per_cell = 0, full = 0;
+        uint64_t per_cell = 0, full = 0, extra = 0;
         int64_t total_chunks = 0, mapped = 0, init_chunks = 0;
         int64_t chunks_for(int64_t cells, uint64_t gran) const {
-            const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell;
+            const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell + extra;
             return std::min<int64_t>(total_chunks, static_cast<int64_t>((b + gran - 1) / gran));
         }
     };
@@ -47,7 +48,8 @@ bool KvElastic::init(const std::vector<Pool>& pools, int64_t init_cells, std::st
         auto q = std::make_unique<Impl::P>();
         q->per_cell = sp.per_cell;
         q->full = sp.full;
-        q->total_chunks = static_cast<int64_t>((sp.full + I.gran - 1) / I.gran);
+        q->extra = sp.extra;
+        q->total_chunks = static_cast<int64_t>((sp.full + sp.extra + I.gran - 1) / I.gran);
         if (!q->range.reserve(static_cast<uint64_t>(q->total_chunks) * I.gran)) { err = "could not reserve a KV address range"; I.pools.clear(); return false; }
         q->init_chunks = std::max<int64_t>(1, q->chunks_for(init_cells, I.gran));
         I.pools.push_back(std::move(q));
@@ -110,12 +112,16 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
     for (auto& q : I.pools) {
         const int64_t need = q->chunks_for(cells, I.gran);
         if (need <= q->mapped) continue;
-        if (!q->range.map_range(q->mapped, need, [&] { return k < h.size() ? h[k++] : 0ull; })) {
+        const int64_t old_mapped = q->mapped;
+        if (!q->range.map_range(old_mapped, need, [&] { return k < h.size() ? h[k++] : 0ull; })) {
             for (size_t j = k; j < h.size(); ++j) core::vmm_chunk_free(h[j]);   // the chunks not handed to a range yet
             err = "the KV could not map its chunks";
             return false;
         }
         q->mapped = need;
+        if (q->extra > 0 && need > old_mapped) {
+            cudaMemset(q->range.base() + static_cast<size_t>(old_mapped) * I.gran, 0, static_cast<size_t>(need - old_mapped) * I.gran);
+        }
     }
     {
         const cudaError_t se = cudaDeviceSynchronize();
@@ -129,6 +135,8 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
 void KvElastic::shrink_to_initial() {
     Impl& I = *p_;
 #if defined(STRATA_USE_HIP)
+    // STRATA_HALO_Q4: never call hipMemUnmap on Strix Halo (#7884 WDDM remap fault), regardless of src_.
+    if (halo_q4_on()) return;
     // HIP, #7884: when a context ends the grown KV chunks used to go back to the expert range (src_->give: hipMemMap of the chunk under the experts again).  On the ROCm 7.13 runtime of the hip-rx6000 and hip-rx9070 packages
     // (also 7.10 and 7.12 on gfx103x) the first device operation after that remap faults (illegal memory access, the next request dies).  The chunks now STAY mapped as KV: nothing is handed back and nothing is
     // remapped under the experts, the next growth reuses them, and the experts the KV took stay in pinned RAM (bounded by the largest context used, not by the number of requests).

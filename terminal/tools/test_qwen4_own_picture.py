@@ -94,6 +94,11 @@ class AcquisitionAndIntegrity(unittest.TestCase):
         self.assertFalse(self.data.exists())
 
 class PlanAndSpace(unittest.TestCase):
+    def local_table(self, own):
+        path = own / "word-table.gguf"
+        path.write_bytes(b"mock")
+        return (path.name, path.stat().st_size, "unused")
+
     def test_plan_local_cached_missing_and_wrong_tower(self):
         from strata_cli.launch import modelstate
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,7 +108,7 @@ class PlanAndSpace(unittest.TestCase):
             data = root / 'data'
             catalog = mock.Mock()
             catalog.data_dir.return_value = data
-            files = {'mmproj': ('mmproj-test.gguf', 4, 'unused')}
+            files = {'mmproj': ('mmproj-test.gguf', 4, 'unused'), 'shard2': self.local_table(own)}
             with mock.patch.object(qwen4_family, 'gguf_files', return_value=files):
                 def missing():
                     state = modelstate.assess(catalog, 'qwen4-35b-a3b', 'UD-IQ3_XXS', vision='cpu', model_path=str(own), data_dir=data, rows=[])
@@ -202,7 +207,7 @@ class PlanAndSpace(unittest.TestCase):
             args = argparse.Namespace(gguf_dir=str(own), gguf_file=[])
             catalog = mock.Mock()
             catalog.data_dir.return_value = data
-            with mock.patch.object(qwen4_family, 'gguf_files', return_value={'mmproj': pin}), \
+            with mock.patch.object(qwen4_family, 'gguf_files', return_value={'mmproj': pin, 'shard2': self.local_table(own)}), \
                  mock.patch.object(setup, '_alt_reader_mark', return_value=root / 'marks' / 'reader'), \
                  mock.patch.object(setup.acquisition, 'require', side_effect=AssertionError('network')), \
                  mock.patch.object(setup, '_hash_file', wraps=setup._hash_file) as hashing:
@@ -224,7 +229,7 @@ class PlanAndSpace(unittest.TestCase):
             catalog = mock.Mock()
             catalog.data_dir.return_value = root
             state = modelstate.assess(catalog, 'qwen4-35b-a3b', 'UD-IQ3_XXS', vision='cpu', model_path=str(root), data_dir=root, rows=[])
-            self.assertEqual(state.parts, [])
+            self.assertEqual([p.kind for p in state.parts], ['ple'])
             self.assertIn('--data-dir', state.notes[0])
 
     def test_plan_and_off_do_not_hash_parent(self):
@@ -236,7 +241,7 @@ class PlanAndSpace(unittest.TestCase):
             (root / 'reader.gguf').write_bytes(b'test')
             catalog = mock.Mock()
             catalog.data_dir.return_value = root / 'data'
-            pin = {'mmproj': ('reader.gguf', 4, 'sha')}
+            pin = {'mmproj': ('reader.gguf', 4, 'sha'), 'shard2': self.local_table(own)}
             with mock.patch.object(qwen4_family, 'gguf_files', return_value=pin), \
                  mock.patch.object(setup, '_reader_digest', side_effect=AssertionError('hash')):
                 state = modelstate.assess(catalog, 'qwen4-35b-a3b', 'UD-IQ3_XXS', vision='cpu', model_path=str(own), rows=[])

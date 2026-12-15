@@ -458,7 +458,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         ts.pending = 0;
         return Ticket{id};
     }
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+    // SpecMoEOff++: up to 16 * 16 = 256 speculative verify rows fold in the zero-alloc stack path (dedup + sort -> 1 QD64 Direct-IO scatter batch).
+    // The q4_lite shape only (cmake/strata_geometry.cmake); every other build keeps the 64 below (Flash-Next, Hy4-Flash, ...).
+    constexpr size_t kStackMisses = 256;
+#else
     constexpr size_t kStackMisses = 64;
+#endif
     uint32_t n_jobs = 0;
     if (n <= kStackMisses) {
         Miss misses[kStackMisses];

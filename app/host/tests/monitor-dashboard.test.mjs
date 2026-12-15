@@ -157,8 +157,10 @@ test('the headline aggregates fall back to the host when the engine reports none
   const mapped=originalDashboard(rawNoGpu,{gpus:[amd('a',0)]},fb);
   assert.equal(mapped.hardware.gpuTempC,55); assert.equal(mapped.hardware.vramUsedGb,5.5);
 });
-test('amdgpu temperature: edge first (what nvtop shows), junction when there is no edge, 0 is no reading',()=>{
-  assert.equal(pickGpuTemperature([{label:'edge',milli:36000},{label:'junction',milli:38000},{label:'mem',milli:56000}]),36);
+test('amdgpu temperature (#7198): junction (hotspot) first, edge when there is no junction, 0 is no reading',()=>{
+  assert.equal(pickGpuTemperature([{label:'edge',milli:36000},{label:'junction',milli:38000},{label:'mem',milli:56000}]),38);
+  assert.equal(pickGpuTemperature([{label:'edge',milli:36000},{label:'hotspot',milli:51000}]),51);
+  assert.equal(pickGpuTemperature([{label:'edge',milli:36000},{label:'mem',milli:56000}]),36);
   assert.equal(pickGpuTemperature([{label:'mem',milli:56000},{label:'junction',milli:48000}]),48);
   assert.equal(pickGpuTemperature([{label:'',milli:41000}]),41);
   assert.equal(pickGpuTemperature([{label:'edge',milli:0},{label:'junction',milli:44000}]),44);

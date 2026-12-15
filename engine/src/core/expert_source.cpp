@@ -14,6 +14,9 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/artifact/strata_reader.hpp"
+#endif
 
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
@@ -1804,7 +1807,11 @@ void FileExpertSource::close() {
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
     if (b == nullptr || dst == nullptr) return false;
+#if defined(STRATA_HAVE_Q4S)
+    std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer, expert));
+#else
     std::memcpy(dst, b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer));
+#endif
     return true;
 }
 
@@ -3010,6 +3017,88 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
                 drop(b, layer_blob_bytes_[(size_t) l], fd_, (uint64_t) (b - base_));
             }
         }
+    return released;
+#else
+    (void) keep;
+    return 0;
+#endif
+}
+
+uint64_t FileExpertSource::evict_vram_resident_page_cache(
+    const std::function<bool(int64_t, int64_t)>& keep,
+    uint64_t* coalesced_ranges_out) {
+    if (coalesced_ranges_out != nullptr) *coalesced_ranges_out = 0;
+#if defined(__linux__)
+    if (unmapped_) return 0;
+    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    if (page == 0) return 0;
+
+    // Collect dropped (fd, base, file_off, len) spans, then sort & coalesce contiguous ranges per file.
+    // Clean-room range-eviction pattern credited to MIT PcificLtd/perence (flat_image.rs).
+    struct Range {
+        int fd;
+        const uint8_t* base;
+        uint64_t off;
+        uint64_t len;
+    };
+    std::vector<Range> spans;
+    spans.reserve((size_t) (n_layers_ * n_expert_ * (role_ptr_.empty() ? 1 : 3)));
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            if (keep && keep(l, e)) continue;
+            if (!role_ptr_.empty()) {
+                for (int r = 0; r < 3; ++r) {
+                    const size_t i = (size_t) (3 * l + r);
+                    const uint64_t per = role_bytes_[i];
+                    const size_t f = (size_t) role_file_[i];
+                    if (f >= maps_.size() || maps_[f].closed || maps_[f].base == nullptr) continue;
+                    const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
+                    spans.push_back({maps_[f].fd, maps_[f].base, (uint64_t) (p - maps_[f].base), per});
+                }
+            } else if (const uint8_t* b = mapped_blob(l, e)) {
+                spans.push_back({fd_, base_, (uint64_t) (b - base_), layer_blob_bytes_[(size_t) l]});
+            }
+        }
+    }
+    if (spans.empty()) return 0;
+
+    std::sort(spans.begin(), spans.end(), [](const Range& a, const Range& b) {
+        if (a.fd != b.fd) return a.fd < b.fd;
+        if (a.base != b.base) return a.base < b.base;
+        return a.off < b.off;
+    });
+
+    // Coalesce contiguous or overlapping dropped byte spans on the same mapping/fd.
+    std::vector<Range> merged;
+    merged.reserve(spans.size() / 64 + 16);
+    for (const Range& r : spans) {
+        if (!merged.empty() && merged.back().fd == r.fd && merged.back().base == r.base &&
+            r.off <= merged.back().off + merged.back().len) {
+            const uint64_t end = std::max(merged.back().off + merged.back().len, r.off + r.len);
+            merged.back().len = end - merged.back().off;
+        } else {
+            merged.push_back(r);
+        }
+    }
+
+    uint64_t released = 0;
+    uint64_t n_ranges = 0;
+    for (const Range& r : merged) {
+        // Inward page alignment: never evict a boundary page shared with any kept (non-VRAM) neighbor.
+        const uint64_t a = (r.off + page - 1) & ~(page - 1);
+        const uint64_t b = (r.off + r.len) & ~(page - 1);
+        if (b <= a) continue;
+        const uint64_t len = b - a;
+        if (r.base != nullptr) {
+            (void) madvise((void*) (r.base + (size_t) a), (size_t) len, MADV_DONTNEED);
+        }
+        if (r.fd >= 0) {
+            (void) posix_fadvise(r.fd, (off_t) a, (off_t) len, POSIX_FADV_DONTNEED);
+        }
+        released += len;
+        ++n_ranges;
+    }
+    if (coalesced_ranges_out != nullptr) *coalesced_ranges_out = n_ranges;
     return released;
 #else
     (void) keep;
@@ -5340,10 +5429,23 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
 
 // ================================ THE ADAPTER ================================
 
+namespace {
+/// The expert layout is Q4S (.strata Section 4 slabs).  `ExpertLayout::sk` exists only in a build with Q4S
+/// (STRATA_HAVE_Q4S: the CUDA / HIP q4_lite shape and the SYCL engine); Metal, CPU-only and Flash-Next builds have no Q4S layout.
+bool q4s_layout() {
+#if defined(STRATA_HAVE_Q4S)
+    return strata::kernels::cpu::expert_layout().sk;
+#else
+    return false;
+#endif
+}
+}  // namespace
+
 bool ExpertDispatch::fetch_can(int64_t layer) const {
+    // (not for a Q4S layout: its cache slots are sized per expert, while the admission copies the layer's largest blob into the victim slot)
     return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr && plan->pcie_mode == 2 &&
            plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
-           src != nullptr && src->pcie_layer(layer);
+           src != nullptr && src->pcie_layer(layer) && !q4s_layout();
 }
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
@@ -5476,7 +5578,7 @@ namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
 // are fixed arrays of this many entries: a window's rows (kWindowMaxT) of the model's 10 routed experts must fit, and a
 // larger k is refused at run time rather than written past them.  128 for the 8-row window (as it was), 256 for 16.
-constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : 256;
+constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : (strata::kernels::kWindowMaxT <= 16 ? 256 : (strata::kernels::kWindowMaxT <= 32 ? 512 : 1024));
 static_assert(strata::kernels::kWindowMaxT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
 }  // namespace
 
@@ -5636,7 +5738,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pinned(d.layers, e))
+                    d.src->pcie_pinned(d.layers, e))
                     mq[nm++] = q;
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
@@ -5667,7 +5769,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
                     if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
-                        const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
@@ -5919,8 +6021,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
                 const uint8_t* zp[3] = {nullptr, nullptr, nullptr};
+#if defined(STRATA_HAVE_Q4S)
+                const strata::core::Q4sBlobHeader* q4s_h = lay.sk ? d.src->q4s_header(d.layers, e) : nullptr;
+                const uint8_t* q4s_b = (lay.sk && q4s_h != nullptr) ? d.src->q4s_body(d.layers, e) : nullptr;
+                const bool zc = !lay.sk && d.cold_mode >= 3 && native && d.src->zc_roles(d.layers, e, zp);
+                const uint8_t* b = q4s_b != nullptr ? q4s_b : (zc ? zp[0] : d.src->blob(d.layers, e));
+#else
                 const bool zc = d.cold_mode >= 3 && native && d.src->zc_roles(d.layers, e, zp);
                 const uint8_t* b = zc ? zp[0] : d.src->blob(d.layers, e);
+#endif
                 if (b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";
@@ -5934,6 +6043,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 nj.blob = b;
                 nj.nt = 0;
                 nj.fmt = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+                nj.q4s = q4s_b != nullptr ? q4s_h : nullptr;
+#endif
                 if (zc) {   // 149-cold mode 3: the gate rows are the blob; up and down at their distance in the mapping
                     if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
                     strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
@@ -5953,6 +6065,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = d.jobs_multi[(size_t) prev].blob;
                 nj.fmt = d.jobs_multi[(size_t) prev].fmt;
+#if defined(STRATA_HAVE_Q4S)
+                nj.q4s = d.jobs_multi[(size_t) prev].q4s;
+#endif
                 nj.nt = 0;
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
@@ -6086,16 +6201,42 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 }
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
                 // count of distinct experts moved rather than of looks.
+#if defined(STRATA_HAVE_Q4S)
+                std::string ferr;
+                bool filled = false;
+                if (strata::kernels::cpu::expert_layout().sk) {   // Q4S (.strata): the 256-B header and the mapped body, in pieces
+                    BlobPart bp[4];
+                    const int np = d.src->blob_parts(d.layers, e, bp);
+                    if (np > 0) {
+                        filled = d.cache->fill_slot_parts(cand, bp, np, cs, ferr);
+                    } else {
+                        const uint8_t* b = d.src->blob(d.layers, e);
+                        filled = b != nullptr &&
+                                 d.cache->fill_slot(cand, b, cs, ferr,
+                                                    (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers, e));
+                        if (filled) d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
+                    }
+                } else {   // every other source: the one blob, as a build without Q4S copies it
+                    const uint8_t* b = d.src->blob(d.layers, e);
+                    filled = b != nullptr &&
+                             d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers));
+                    if (filled) d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
+                }
+                if (!filled) {
+#else
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
                 if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
+#endif
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
                     d.fail_expert = e;
                     return;
                 }
+#if !defined(STRATA_HAVE_Q4S)
                 d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
+#endif
                 ++d.cache_admitted;
                 slot = cand;
             } else {
@@ -6293,6 +6434,119 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
             inputs_.push_back({"expert blk." + std::to_string(l) + ".ffn_" + roles[r], expert_gguf_file(gguf, lay, l, r)});
 }
 
+#if defined(STRATA_HAVE_Q4S)
+bool read_q4s_strata_path(const std::string& gguf, std::string& out_strata_path, std::string& err) {
+    out_strata_path.clear();
+    if (gguf.empty()) return true;
+    try {
+        strata::GgufFile head(gguf);
+        const strata::MetaValue* v = head.get("qwen4exp.strata_experts");
+        if (v == nullptr) return true;
+        if (v->type != strata::MetaType::STRING || v->s.empty()) {
+            err = "GGUF key qwen4exp.strata_experts in " + gguf + " is not a non-empty string";
+            return false;
+        }
+        std::filesystem::path p(v->s);
+        if (p.is_relative()) {
+            p = std::filesystem::path(gguf).parent_path() / p;
+        }
+        out_strata_path = p.string();
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("reading qwen4exp.strata_experts from ") + gguf + ": " + e.what();
+        return false;
+    }
+}
+
+namespace {
+bool verify_q4s_strata_against_layout(const std::string& strata_path,
+                                      const strata::kernels::cpu::ExpertLayout& lay,
+                                      strata::artifact::StrataFileReader& rd,
+                                      std::string& err) {
+    if (!lay.sk) {
+        err = "Q4S experts require native_experts.txt v6 ('sk' per-expert layout)";
+        return false;
+    }
+    if (!rd.open(strata_path, err)) {
+        err = "Q4S .strata file open failed (" + strata_path + "): " + err;
+        return false;
+    }
+    const auto& hdr = rd.header();
+    const uint64_t sec4_off = hdr.sections[4].file_offset;
+    const uint64_t sec4_len = hdr.sections[4].byte_length;
+    if (sec4_len == 0 || sec4_off > rd.file_size() || sec4_len > rd.file_size() - sec4_off) {
+        err = "Q4S .strata file " + strata_path + " has invalid Section 4 range (" +
+              std::to_string(sec4_off) + " + " + std::to_string(sec4_len) + " > file size " +
+              std::to_string(rd.file_size()) + ")";
+        return false;
+    }
+    const auto& dir = rd.expert_directory();
+    const size_t want = (size_t) lay.n_layers * (size_t) lay.n_expert;
+    if (dir.size() != want) {
+        err = "Q4S .strata Section 3 has " + std::to_string(dir.size()) + " entries, but layout expects " +
+              std::to_string(want) + " (" + std::to_string(lay.n_layers) + " x " + std::to_string(lay.n_expert) + ")";
+        return false;
+    }
+    if (lay.q4s_meta.size() != want) {
+        err = "ExpertLayout::q4s_meta size mismatch";
+        return false;
+    }
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        for (int64_t e = 0; e < lay.n_expert; ++e) {
+            const size_t idx = (size_t) l * (size_t) lay.n_expert + (size_t) e;
+            const auto& de = dir[idx];
+            const auto& pm = lay.q4s_meta[idx];
+            if (de.gu_code_id != pm.gu_code || de.dn_code_id != pm.dn_code ||
+                de.dn_offset != pm.dn_off || de.body_bytes != pm.body_bytes) {
+                err = "Q4S layout/strata mismatch at layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                      ": .strata=(" + std::to_string(de.gu_code_id) + "," + std::to_string(de.dn_code_id) +
+                      ",dn_off=" + std::to_string(de.dn_offset) + ",bytes=" + std::to_string(de.body_bytes) +
+                      ") vs native_experts.txt=(" + std::to_string(pm.gu_code) + "," + std::to_string(pm.dn_code) +
+                      ",dn_off=" + std::to_string(pm.dn_off) + ",bytes=" + std::to_string(pm.body_bytes) + ")";
+                return false;
+            }
+            if (de.body_offset > sec4_len || de.body_bytes > sec4_len - de.body_offset) {
+                err = "Q4S slab at layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                      " runs past Section 4 in " + strata_path;
+                return false;
+            }
+            if (pm.gu_off > de.dn_offset || de.dn_offset > de.body_bytes) {
+                err = "Q4S slab offsets inconsistent at layer " + std::to_string(l) + " expert " + std::to_string(e);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
+    static const char* roles[3] = {"gate", "up", "down"};
+    if (!lay.sk && lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {   // (first, as a build without Q4S checks it)
+        err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
+        return false;
+    }
+    try {
+        std::string strata_path;
+        if (!read_q4s_strata_path(gguf, strata_path, err)) return false;
+        if (!strata_path.empty()) {
+            if (!lay.sk) {
+                err = "the GGUF declares qwen4exp.strata_experts (" + strata_path +
+                      "), but the pack's native_experts.txt is not a v6 Q4S layout (repack with qwen4_strata_pack_fix.py --q4s)";
+                return false;
+            }
+            strata::artifact::StrataFileReader rd;
+            return verify_q4s_strata_against_layout(strata_path, lay, rd, err);
+        }
+        if (lay.sk) {
+            err = "the pack's native_experts.txt is a v6 Q4S layout, but " + gguf +
+                  " has no qwen4exp.strata_experts metadata key";
+            return false;
+        }
+        if (lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
+            err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
+            return false;
+#else
 bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
     static const char* roles[3] = {"gate", "up", "down"};
     if (lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
@@ -6303,6 +6557,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         {   // a Qwen4 .strata model: the routed experts are in the owner's file (qwen4exp.strata_experts names it; the Metal window reads them), not in this GGUF
             strata::GgufFile head(gguf);
             if (head.get("qwen4exp.strata_experts") != nullptr) return true;
+#endif
         }
         std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
@@ -7405,4 +7660,353 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     return f;
 }
 
+#if defined(STRATA_HAVE_Q4S)
+// ================================ Q4sExpertSource (.strata v1.1/v1.2 Section 4 mmap) ================================
+
+Q4sExpertSource::~Q4sExpertSource() { close(); }
+
+bool Q4sExpertSource::open(const std::string& strata_path, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
+    close();
+    strata::artifact::StrataFileReader rd;
+    if (!verify_q4s_strata_against_layout(strata_path, lay, rd, err)) return false;
+
+    const auto& hdr = rd.header();
+    const uint64_t file_sz = rd.file_size();
+    const uint64_t sec4_off = hdr.sections[4].file_offset;
+    const uint64_t sec4_len = hdr.sections[4].byte_length;
+    const auto& dir = rd.expert_directory();
+    const size_t n_all = (size_t) lay.n_layers * (size_t) lay.n_expert;
+
+#if defined(_WIN32)
+    const int wide = MultiByteToWideChar(CP_UTF8, 0, strata_path.c_str(), -1, nullptr, 0);
+    std::vector<wchar_t> wpath((size_t) (wide > 0 ? wide : 1));
+    if (wide > 0) MultiByteToWideChar(CP_UTF8, 0, strata_path.c_str(), -1, wpath.data(), wide);
+    HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        err = "Q4sExpertSource: cannot open " + strata_path;
+        return false;
+    }
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || (uint64_t) sz.QuadPart < file_sz) {
+        CloseHandle(f);
+        err = "Q4sExpertSource: cannot size " + strata_path;
+        return false;
+    }
+    HANDLE m = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (m == nullptr) {
+        CloseHandle(f);
+        err = "Q4sExpertSource: CreateFileMapping failed on " + strata_path;
+        return false;
+    }
+    void* view = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (view == nullptr) {
+        CloseHandle(m);
+        CloseHandle(f);
+        err = "Q4sExpertSource: MapViewOfFile failed on " + strata_path;
+        return false;
+    }
+    file_ = f;
+    mapping_ = m;
+    base_ = static_cast<const uint8_t*>(view);
+#else
+    const int fd = ::open(strata_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        err = "Q4sExpertSource: cannot open " + strata_path;
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t) st.st_size < file_sz) {
+        ::close(fd);
+        err = "Q4sExpertSource: cannot stat " + strata_path;
+        return false;
+    }
+    void* view = mmap(nullptr, (size_t) file_sz, PROT_READ, MAP_SHARED, fd, 0);
+    if (view == MAP_FAILED) {
+        ::close(fd);
+        err = "Q4sExpertSource: mmap failed on " + strata_path;
+        return false;
+    }
+    advise_mapped_experts(view, (size_t) file_sz, strata_path);
+    fd_ = fd;
+    base_ = static_cast<const uint8_t*>(view);
+#endif
+
+    strata_path_ = strata_path;
+    file_bytes_ = file_sz;
+    sec4_base_ = base_ + sec4_off;
+    sec4_bytes_ = sec4_len;
+    n_layers_ = lay.n_layers;
+    n_expert_ = lay.n_expert;
+    headers_.resize(n_all);
+    body_off_.resize(n_all);
+    body_bytes_.resize(n_all);
+    total_body_bytes_ = 0;
+    max_blob_ = 0;
+
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        for (int64_t e = 0; e < lay.n_expert; ++e) {
+            const size_t idx = (size_t) l * (size_t) lay.n_expert + (size_t) e;
+            headers_[idx] = make_q4s_blob_header(lay.q4s_meta[idx], (uint32_t) l, (uint32_t) e);
+            body_off_[idx] = dir[idx].body_offset;
+            body_bytes_[idx] = dir[idx].body_bytes;
+            total_body_bytes_ += dir[idx].body_bytes;
+            const uint64_t btot = (uint64_t) kQ4sHeaderBytes + dir[idx].body_bytes;
+            if (btot > max_blob_) max_blob_ = btot;
+        }
+    }
+
+    inputs_.clear();
+    inputs_.push_back({"q4s strata experts", strata_path_});
+    return true;
+}
+
+void Q4sExpertSource::close() {
+    inputs_.clear();
+#if defined(_WIN32)
+    if (base_ != nullptr) UnmapViewOfFile(base_);
+    if (mapping_ != nullptr) CloseHandle((HANDLE) mapping_);
+    if (file_ != nullptr) CloseHandle((HANDLE) file_);
+    file_ = nullptr;
+    mapping_ = nullptr;
+#else
+    if (base_ != nullptr && file_bytes_ > 0) munmap(const_cast<uint8_t*>(base_), (size_t) file_bytes_);
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = -1;
+#endif
+    base_ = nullptr;
+    sec4_base_ = nullptr;
+    file_bytes_ = 0;
+    sec4_bytes_ = 0;
+    total_body_bytes_ = 0;
+    max_blob_ = 0;
+    n_layers_ = 0;
+    n_expert_ = 0;
+    headers_.clear();
+    body_off_.clear();
+    body_bytes_.clear();
+    {
+        std::lock_guard<std::mutex> lk(stage_mu_);
+        stage_buf_.clear();
+        stage_next_ = 0;
+    }
+    if (tier_host_ != nullptr) cudaFreeHost(tier_host_);
+    tier_host_ = nullptr;
+    tier_dev_ = nullptr;
+    tier_bytes_ = 0;
+    tier_blobs_ = 0;
+    tier_off_.clear();
+    tier_layer_.clear();
+    reads_.store(0, std::memory_order_relaxed);
+    strata_path_.clear();
+}
+
+bool Q4sExpertSource::pcie_pinned(int64_t layer, int64_t expert) const {
+    if (tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] >= 0;
+}
+
+bool Q4sExpertSource::swap_skipped(int64_t layer, int64_t expert) const {
+    // a page-locked tier exists but does not hold this expert: its copy would be read from the mapped file (a drive read under RAM
+    // pressure, 24 GB PC emulation: "adapt join" 12.8 ms of a 27 ms window).  STRATA_Q4S_SWAP_FILE=1 keeps every candidate.
+    static const bool keep_all = [] { const char* v = std::getenv("STRATA_Q4S_SWAP_FILE"); return v != nullptr && v[0] == '1'; }();
+    if (keep_all || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] < 0;
+}
+
+bool Q4sExpertSource::evict_skipped(int64_t layer, int64_t expert) const {
+    // RAM pressure (tier_tight_): an expert the tier does not hold had its file pages handed back when it went to VRAM; evicted, it would
+    // be read from the drive by the CPU pool (32 GB PC emulation, Balanced v3, 12 GB card: decode 30.6 / 28.8 tok/s with the swaps,
+    // 79.4 / 110.5 with --adapt-swaps 0).  The swaps then exchange tier-held experts only.  STRATA_Q4S_SWAP_FILE=1 keeps every victim.
+    static const bool keep_all = [] { const char* v = std::getenv("STRATA_Q4S_SWAP_FILE"); return v != nullptr && v[0] == '1'; }();
+    if (keep_all || !tier_tight_ || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] < 0;
+}
+
+const uint8_t* Q4sExpertSource::device_alias(int64_t layer, int64_t expert) const {
+    if (!pcie_pinned(layer, expert) || tier_dev_ == nullptr) return nullptr;
+    return tier_dev_ + (size_t) tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+}
+
+bool Q4sExpertSource::pcie_layer(int64_t layer) const {
+    return tier_host_ != nullptr && layer >= 0 && (size_t) layer < tier_layer_.size() && tier_layer_[(size_t) layer] != 0;
+}
+
+uint64_t Q4sExpertSource::pin_tier(const std::vector<std::pair<int32_t, int32_t>>& pairs, uint64_t budget, std::string& err) {
+    if (base_ == nullptr || tier_host_ != nullptr) {
+        err = base_ == nullptr ? "the .strata file is not mapped" : "the tier is already built";
+        return 0;
+    }
+    // each blob starts on a 256-byte boundary (as a cache slot does); the readers of the PCIe share copy the layer's LARGEST blob
+    // from a blob's start (verify fetch_blobs / the DMA staging), so the buffer ends with max_blob_ bytes of slack
+    constexpr uint64_t kAlign = 256;
+    const size_t n_all = (size_t) n_layers_ * (size_t) n_expert_;
+    std::vector<int64_t> off(n_all, -1);
+    std::vector<size_t> order;
+    uint64_t used = 0;
+    for (const auto& pr : pairs) {
+        if (pr.first < 0 || pr.first >= n_layers_ || pr.second < 0 || pr.second >= n_expert_) continue;
+        const size_t idx = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+        if (off[idx] >= 0) continue;
+        const uint64_t b = ((uint64_t) kQ4sHeaderBytes + body_bytes_[idx] + kAlign - 1) / kAlign * kAlign;
+        if (used + b + max_blob_ > budget) break;
+        off[idx] = (int64_t) used;
+        order.push_back(idx);
+        used += b;
+    }
+    if (order.empty()) {
+        err = "no blob fits the budget";
+        return 0;
+    }
+    const uint64_t total = used + (max_blob_ + kAlign - 1) / kAlign * kAlign;
+    void* host = nullptr;
+    const cudaError_t ae = cudaHostAlloc(&host, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (ae != cudaSuccess || host == nullptr) {
+        (void) cudaGetLastError();
+        err = std::string("cudaHostAlloc of ") + std::to_string(total >> 20) + " MiB failed: " + cudaGetErrorString(ae);
+        return 0;
+    }
+    void* dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess || dev == nullptr) {
+        (void) cudaGetLastError();
+        cudaFreeHost(host);
+        err = "cudaHostGetDevicePointer failed";
+        return 0;
+    }
+    uint8_t* h = static_cast<uint8_t*>(host);
+    std::memset(h + used, 0, (size_t) (total - used));
+    std::vector<uint8_t> layer_has((size_t) n_layers_, 0);
+    for (const size_t idx : order) {
+        uint8_t* p = h + off[idx];
+        std::memcpy(p, &headers_[idx], kQ4sHeaderBytes);
+        std::memcpy(p + kQ4sHeaderBytes, sec4_base_ + body_off_[idx], body_bytes_[idx]);
+        layer_has[idx / (size_t) n_expert_] = 1;
+        // the copy is what the GPU reads from now on: hand the mapped pages back (Linux; the file stays in the page cache, so a
+        // CPU-pool read of the same expert still finds it), so the tier does not count twice in this process's memory
+        (void) release((int64_t) (idx / (size_t) n_expert_), (int64_t) (idx % (size_t) n_expert_));
+    }
+    tier_host_ = h;
+    tier_dev_ = static_cast<uint8_t*>(dev);
+    tier_bytes_ = total;
+    tier_blobs_ = (int64_t) order.size();
+    tier_off_ = std::move(off);
+    tier_layer_ = std::move(layer_has);
+    return total;
+}
+
+const Q4sBlobHeader* Q4sExpertSource::q4s_header(int64_t layer, int64_t expert) const {
+    if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+    return &headers_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+}
+
+const uint8_t* Q4sExpertSource::q4s_body(int64_t layer, int64_t expert) {
+    if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    reads_.fetch_add(1, std::memory_order_relaxed);
+    // the page-locked tier holds header + body in one piece: the CPU pool reads the body from there (the tier copy's mapped pages were handed
+    // back: under RAM pressure every CPU-pool miss of a tier expert was a drive read, 75 ms of an 86 ms window for v3 Balanced on a 32 GB PC)
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) return tier_host_ + (size_t) tier_off_[idx] + kQ4sHeaderBytes;
+    return sec4_base_ + body_off_[idx];
+}
+
+int Q4sExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
+    if (base_ == nullptr || out == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_)
+        return 0;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) {   // the page-locked tier holds header + body in one piece (its mapped pages were handed back)
+        out[0] = {tier_host_ + (size_t) tier_off_[idx], (uint64_t) kQ4sHeaderBytes + body_bytes_[idx], 0};
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        return 1;
+    }
+    out[0] = {reinterpret_cast<const uint8_t*>(&headers_[idx]), (uint64_t) kQ4sHeaderBytes, 0};
+    out[1] = {sec4_base_ + body_off_[idx], (uint64_t) body_bytes_[idx], (uint64_t) kQ4sHeaderBytes};
+    reads_.fetch_add(1, std::memory_order_relaxed);
+    return 2;
+}
+
+bool Q4sExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
+    if (base_ == nullptr || dst == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_)
+        return false;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0)
+        std::memcpy(dst, tier_host_ + (size_t) tier_off_[idx], (size_t) kQ4sHeaderBytes + body_bytes_[idx]);
+    else {
+        std::memcpy(dst, &headers_[idx], kQ4sHeaderBytes);
+        std::memcpy(dst + kQ4sHeaderBytes, sec4_base_ + body_off_[idx], body_bytes_[idx]);
+    }
+    reads_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+const uint8_t* Q4sExpertSource::blob(int64_t layer, int64_t expert) {
+    if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) {   // the page-locked tier: stable, and what the PCIe share's DMA reads
+        reads_.fetch_add(1, std::memory_order_relaxed);
+        return tier_host_ + (size_t) tier_off_[idx];
+    }
+    std::lock_guard<std::mutex> lk(stage_mu_);
+    if (stage_buf_.empty()) stage_buf_.resize(kStageSlots);
+    std::vector<uint8_t>& buf = stage_buf_[stage_next_];
+    stage_next_ = (stage_next_ + 1) % kStageSlots;
+    const size_t need = (size_t) max_blob_;
+    if (buf.size() < need) buf.resize(need);
+    std::memcpy(buf.data(), &headers_[idx], kQ4sHeaderBytes);
+    std::memcpy(buf.data() + kQ4sHeaderBytes, sec4_base_ + body_off_[idx], body_bytes_[idx]);
+    reads_.fetch_add(1, std::memory_order_relaxed);
+    return buf.data();
+}
+
+bool Q4sExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
+    if (base_ == nullptr || pairs == nullptr || n <= 0) return false;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t l = pairs[i].first, e = pairs[i].second;
+        if (l < 0 || l >= n_layers_ || e < 0 || e >= n_expert_) continue;
+        const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+        if (tier_host_ != nullptr && tier_off_[idx] >= 0) continue;   // read from the page-locked tier, never from the file
+        strata::platform::advise_willneed(sec4_base_ + body_off_[idx], body_bytes_[idx]);
+    }
+    return true;
+}
+
+void Q4sExpertSource::prefetch(int64_t layer, int64_t expert) {
+    if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) return;   // in the page-locked tier: a read-ahead of its file pages only costs the drive and RAM
+    strata::platform::advise_willneed(sec4_base_ + body_off_[idx], body_bytes_[idx]);
+}
+
+void Q4sExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
+    if (base_ == nullptr || experts == nullptr || n <= 0 || layer < 0 || layer >= n_layers_) return;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t e = experts[i];
+        if (e < 0 || e >= n_expert_) continue;
+        const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+        if (tier_host_ != nullptr && tier_off_[idx] >= 0) continue;
+        strata::platform::advise_willneed(sec4_base_ + body_off_[idx], body_bytes_[idx]);
+    }
+}
+
+uint64_t Q4sExpertSource::release(int64_t layer, int64_t expert) {
+    if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return 0;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    const uint8_t* p = sec4_base_ + body_off_[idx];
+    const uint64_t bytes = body_bytes_[idx];
+#if !defined(_WIN32)
+    static const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    if (page > 0) {
+        const uintptr_t a = ((uintptr_t) p + page - 1) & ~(uintptr_t) (page - 1);
+        const uintptr_t b = ((uintptr_t) p + (uintptr_t) bytes) & ~(uintptr_t) (page - 1);
+        if (b > a) {
+            (void) madvise((void*) a, (size_t) (b - a), MADV_DONTNEED);
+            return (uint64_t) (b - a);
+        }
+    }
+#else
+    (void) p; (void) bytes;
+#endif
+    return 0;
+}
+
+#endif
 }  // namespace strata::core

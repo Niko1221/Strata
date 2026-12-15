@@ -14,6 +14,7 @@ strata_control/draft_layer.py), so a setup run that rewrites the engine argument
   mtp      the model's own draft layer (``--mtp <folder>``) and none of the DFlash2 flags
   off      no draft layer and no DFlash2 (the same as ``"mtp": false``: the engine still looks ahead in the text with ``--spec``)
   auto     DFlash2 wherever the engine has it (DFLASH2_BACKENDS) and the model is Qwen3.8-Flash-Next, Gyro or an Unsloth quantization, the MTP everywhere else
+  manual   leave the supplied engine arguments unchanged (for model-specific packs such as Qwen4)
 
 Recommend, never force: a choice that cannot be applied (DFlash2 with several requests at once, no drafter file yet) does not stop the
 start. The other drafter runs if it is on this computer, else none, and ``Decision.note`` says why in one short line. Nothing is loaded twice and the
@@ -249,12 +250,12 @@ BASE_URL = f"https://huggingface.co/{REPO}/resolve/{REVISION}/"
 HF_DEFAULT = "https://huggingface.co"
 
 
-def base_url(endpoint: str | None = None) -> str:
+def base_url(endpoint: str | None = None, *, repo: str = REPO, revision: str = REVISION) -> str:
     """BASE_URL on the host the Hugging Face endpoint variable names, read at each fetch as setup and huggingface_hub read it (#5083: a
     mirror where the default host cannot be reached; the same rule as strata_control/pictures.py). The pinned revision and every file's
     SHA-256 are the same whichever host serves them."""
     base = (endpoint if endpoint is not None else (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or HF_DEFAULT)
-    return f"{base}/{REPO}/resolve/{REVISION}/"
+    return f"{base}/{repo}/resolve/{revision}/"
 FILES = (
     ("config.json", 1236, "2409575986f9ea24d455343eb469c0e6940def5edab1d1be503bb8eb4cc3b1b9"),
     ("model.safetensors", 1206140008, "d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f"),
@@ -264,6 +265,38 @@ PACK_GB = 0.52               # what stays on disk (the source file is removed af
 PACK_NAME = "qwen3.8-flash-next-dflash2.q4_0.pack"
 PACK_BYTES = 522458112       # the Q4_0 pack tools/dflash2_pack.py --q4_0 makes from the pinned safetensors file, and its SHA-256
 PACK_SHA256 = "cda40d62d0eb8f37ed6e272142641a1d2f0de4a32f9e14d0416e7a71534849f1"
+
+# RadixArk/Qwen4-35B-A3B-Dflash2 (Apache-2.0), pinned to one revision for Qwen4-35B-A3B on NVIDIA (sm_75+).
+# Kept under its own filenames in <data_dir>/dflash2/ so Qwen3.8-Flash-Next and Qwen4-35B-A3B coexist in one data folder.
+QWEN4_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
+QWEN4_REVISION = "e2d573467f835d61d460885e34eb2b0fdd52f187"
+QWEN4_LICENSE = "Apache-2.0"
+
+
+def qwen4_base_url(endpoint: str | None = None) -> str:
+    """Base resolve URL for RadixArk/Qwen4-35B-A3B-Dflash2."""
+    return base_url(endpoint, repo=QWEN4_REPO, revision=QWEN4_REVISION)
+
+
+QWEN4_FILES = (
+    ("config.json", 2072, "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"),
+    ("model.safetensors", 790326352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"),
+)
+QWEN4_DOWNLOAD_GB = 0.79
+QWEN4_PACK_GB = 0.22
+QWEN4_PACK_NAME = "qwen4-35b-a3b-dflash2.q4_0.pack"
+QWEN4_PACK_BYTES = 405419008
+QWEN4_PACK_SHA256 = "0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29"
+QWEN4_CONVERTED_NAME = "qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
+QWEN4_CONVERTED_BYTES = 222655488
+QWEN4_CONVERTED_SHA256 = "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b"
+QWEN4_PACK_TARGET = {"hidden": 2048, "vocab": 248320, "taps": (19, 23, 27, 31, 35)}
+QWEN4_TAP = "block-input"
+QWEN4_DRAFTER_MIB = {"dflash2": 580, "dflash2_selq4": 405}
+QWEN4_DRAFTER_GB = {name: int(mib / 10 + 0.5) / 100 for name, mib in QWEN4_DRAFTER_MIB.items()}
+_MARK_QWEN4_GEOM = b"512-wide GEMM tiles"          # engine/src/core/dflash2.cpp Qwen4 DF2P geometry check
+_MARK_DRAFT_TAP = b"--draft-tap"                   # engine/src/program/generate.cpp block-input tap support
+_MARK_Q4LITE_DF2 = b"dflash2=1"                    # strata-q4-lite --features CUDA capability marker
 # The same pack with the selector's two codebooks as Q4_0 rows (174 MiB less in graphics memory, ~88 expert slots; draft ms, acceptance and the committed text equal: RESULTS-DF2MEM.md
 # section 15). The idea and the bytes are nazeshinjite's: the community GGUF https://huggingface.co/nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF (Apache-2.0) stores the codebooks
 # as Q4_0, and tools/dflash2_pack.py --q4_0-selector / --convert-selector writes exactly those bytes (selector_predecessor sha256 55f70049...ffd28, selector_successor
@@ -409,6 +442,14 @@ MODEL_PREFIX = "qwen3.8-flash-next-"
 #: gfx1201 (RX 9070 / R9700 class): the open DFlash2 PROMPT STALL, 11 of 50 engines on 0.2.11 never got past the prompt, until PE-RDNA4's fix lands. Only Auto is affected: DFlash2 chosen
 #: by name (the Drafting step, the app's dropdown, `--drafting dflash2`, a saved "drafting": "dflash2") still starts DFlash2, and every other card and platform is unchanged.
 AUTO_MTP = {("hip", "gfx1201"): "the DFlash2 prompt stall (11 of 50 engines on 0.2.11); PE-RDNA4's fix is pending"}
+#: Cards where Auto starts the MTP because it MEASURED faster than DFlash2 there (not a fault: DFlash2 named by the person still runs, and it may still stand in for a missing
+#: MTP layer). Keyed like AUTO_MTP; a card-class entry (CLASS_DEFAULTS, e.g. the 12 GB streaming class's measured DFlash2 for UD-IQ4_XS-v31) still wins over this.
+#: sm_86 (RTX 30 / A-series), MEASURED 2026-12-15 on boston's RTX A6000 sized to 24 GB (--vram-reserve-mib 24576, ~8.7K slots, conf 0.5 as the Control writes it), engine 0.1.81 (X'' fb649f5f43),
+#: Flash-Next GSQ-RCO IQ3_S, 256 tokens, 3 interleaved rounds: decode at a 4K prompt MTP 86.9 / DFlash2 80.0 tok/s (x0.92; at conf 0.35 87.1 / 73.1), at 1K equal (no drafts there);
+#: greedy ids identical with pinned flags. The support table's "slower" for sm_86 (_SLOWER) said the same; Auto did not follow it until now.
+#: Keyed (engine family, first architecture, set): only the set that was measured; and only on a card whose memory is known and that is NOT of the streaming class (the measurement was a
+#: resident card: ~8.7K slots); a card with no memory signal keeps the general rule.
+AUTO_MTP_FASTER = {("cuda", "sm_86", "iq3_s"): "the MTP decoded faster than DFlash2 on an RTX A6000 at 24 GB (4K prompt: 86.9 against 80.0 tok/s)"}
 
 
 def set_of(model_name: str | None) -> str:
@@ -463,9 +504,29 @@ def class_entry(backend: str | None, model_name: str | None, archs: Any = None, 
     return None
 
 
+#: The owner (2026-12-15, 0.2.32, "Auto = DFlash2 + menu"): the cards where Auto starts DFlash2 for the Coder (NAMED_ONLY_FAMILIES), keyed (engine family, first architecture) like
+#: AUTO_MTP. Only the cards it was MEASURED faster on (decode, the same greedy answer): #5240 (RTX 4090, 45/45 agent tasks, +21-37% decode) and the 2026-12-15 Control-argv A/B
+#: (phaseA-tests/pr0232/quants/coder_ab/). Every other card keeps the MTP under Auto; DFlash2 by name still runs the Coder everywhere DFlash2 runs.
+AUTO_DFLASH2_NAMED = {("cuda", "sm_89"): "RTX 4090: DFlash2 measured faster than the MTP", ("cuda", "sm_120"): "RTX 50: DFlash2 measured faster than the MTP"}
+
+
+def auto_dflash2_named(backend: str | None, archs: Any = None, model_name: str | None = None, family: str | None = None) -> bool:
+    """Does Auto start DFlash2 for this named-only model (the Coder) on this card (AUTO_DFLASH2_NAMED)?"""
+    named_only = (family is not None and family.lower() in NAMED_ONLY_FAMILIES) or (family is None and bool(model_name and _NAMED_ONLY_NAME.match(str(model_name))))
+    return named_only and (str(backend or "").strip().lower(), first_arch(archs)) in AUTO_DFLASH2_NAMED
+
+
 def auto_mtp_only(backend: str | None, archs: Any = None) -> bool:
     """Is this card one where Auto starts the MTP (AUTO_MTP)? Auto only: a DFlash2 asked for by name is not looked at here."""
     return (str(backend or "").strip().lower(), first_arch(archs)) in AUTO_MTP
+
+
+def auto_mtp_faster(backend: str | None, archs: Any = None, model_name: str | None = None, *, args: list[Any] | None = None, vram_mib: float | None = None) -> bool:
+    """Does Auto start the MTP for this set on this card because it measured faster there (AUTO_MTP_FASTER)? Only with a known card memory and outside the streaming class. Auto only."""
+    if (str(backend or "").strip().lower(), first_arch(archs), set_of(model_name)) not in AUTO_MTP_FASTER:
+        return False
+    slots = slots_of(list(args or []), vram_mib)
+    return slots is not None and not streaming_class(backend, archs, args=args, vram_mib=vram_mib)
 
 
 def tuned_applies(backend: str | None, model_name: str | None, archs: Any = None, *, args: list[Any] | None = None, vram_mib: float | None = None) -> bool:
@@ -857,6 +918,258 @@ def pack_ready(data_dir: str | Path | None, pack: str | Path | None = None) -> b
         return False
 
 
+_QWEN4_MODEL_RE = re.compile(r"(?:^|/)qwen4-35b-a3b(?:$|[-_.])", re.IGNORECASE)
+_qwen4_df2_caps: dict[tuple[str, int, int, bool], bool] = {}
+
+
+def is_qwen4_model(model_name: str | None = None, family: str | None = None, *,
+                   args: list[Any] | None = None, cfg: dict[str, Any] | None = None) -> bool:
+    """Is this model Qwen4-35B-A3B (.strata or GGUF)?"""
+    fam = str(family or (cfg or {}).get("family") or "").strip().lower()
+    if fam in ("qwen4-35b-a3b", "qwen4exp_q4_lite", "q4_lite"):
+        return True
+    if model_name and _QWEN4_MODEL_RE.search(str(model_name).strip()):
+        return True
+    if isinstance(cfg, dict):
+        if str(cfg.get("arch") or "").strip().lower() == "qwen4exp_q4_lite":
+            return True
+        exe_ref = str(cfg.get("exe") or "").replace("\\", "/").lower()
+        if exe_ref == "component:strata-q4-lite" or exe_ref.startswith("component:strata-q4-lite/") or exe_ref.rsplit("/", 1)[-1].startswith("strata-q4-lite"):
+            return True
+        if cfg.get("model_name") and _QWEN4_MODEL_RE.search(str(cfg["model_name"]).strip()):
+            return True
+    items = [str(a) for a in (args if args is not None else ((cfg or {}).get("args") or []))]
+    for flag in ("--model", "--native"):
+        val = _flag_value(items, flag)
+        if not val:
+            continue
+        base = val.replace("\\", "/").rsplit("/", 1)[-1]
+        if base.lower().startswith("qwen4-35b-a3b-") or base.lower().startswith("trunk40"):
+            return True
+        if flag == "--native":
+            facts = gguf_facts(val)
+            if facts and facts.get("arch") == TARGET_ARCH and facts.get("hidden") == 2048 and facts.get("layers") in (40, 41):
+                return True
+    return False
+
+
+def is_qwen4_strata_tier(model_name: str | None = None, *, args: list[Any] | None = None,
+                         cfg: dict[str, Any] | None = None, backend: str | None = None) -> bool:
+    """Does this Qwen4 start run on the standalone `strata-q4-lite` engine (.strata Compact/Balanced/Ultra on AMD, or a saved NVIDIA / Intel config that still names it and is not moved yet)?"""
+    try:
+        from strata_control import qwen4_family
+        be = str(backend or (cfg or {}).get("backend") or "cuda").strip().lower()
+        if be == "metal":
+            return False
+        if isinstance(cfg, dict):
+            exe_ref = str(cfg.get("exe") or "").replace("\\", "/").lower()
+            if exe_ref.startswith("component:strata-q4-lite/") or exe_ref.rsplit("/", 1)[-1].startswith("strata-q4-lite"):
+                return True
+        build = qwen4_family.build_of_model_name(model_name or (cfg or {}).get("model_name"))
+        if not build and args:
+            build = qwen4_family.build_of_file(_flag_value(args, "--model") or _flag_value(args, "--native"))
+        return bool(build in qwen4_family.BUILDS and qwen4_family.uses_standalone_host(build, be, **({"env": qwen4_family.saved_route_env(cfg, args)} if isinstance(cfg, dict) and qwen4_family.saved_route_env(cfg, args) else {})))
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
+def qwen4_sm_number(archs: Any) -> int | None:
+    """Compute capability integer (e.g. 75, 86, 89, 120, 121) of the first CUDA architecture in `archs`, or None."""
+    arch = first_arch(archs)
+    if not arch:
+        return None
+    m = re.match(r"^(?:sm_)?(\d+)(?:\.(\d))?$", arch)
+    if not m:
+        return None
+    val = int(m.group(1))
+    if m.group(2) is not None and val < 20:
+        val = val * 10 + int(m.group(2))
+    return val
+
+
+def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
+    """Qwen4 DFlash2 CUDA architecture gate: NVIDIA CUDA sm_75+ (Turing, Ampere, Ada, Hopper, Blackwell, DGX Spark)."""
+    if str(backend or "").strip().lower() != "cuda":
+        return False
+    first = first_arch(archs)
+    if not first:
+        return True
+    sm = qwen4_sm_number(archs)
+    return sm is not None and sm >= 75
+
+
+def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
+    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+ or Intel Arc SYCL (gated by binary capability probe)."""
+    be = str(backend or "").strip().lower()
+    if be == "sycl":
+        return True
+    return qwen4_cuda_arch_ok(be, archs)
+
+
+def engine_reads_qwen4_dflash2(exe: str | os.PathLike[str] | None, *, strata_tier: bool = False,
+                               cfg: dict[str, Any] | None = None) -> bool:
+    """Does the installed engine binary at `exe` report Qwen4 DFlash2 capability?
+    - `strata-q4-lite` (.strata tiers): `--features` reports `dflash2=1` (or mmap fallback for non-executable test stubs).
+    - `strata` (GGUF builds): binary carries both `--draft-tap` and the 512-wide Qwen4 DF2P geometry loader (`512-wide GEMM tiles`).
+    - `exe is None`: True (no binary to reject; hardware gate `qwen4_cuda_arch_ok` decides)."""
+    if not exe:
+        return True
+    text = str(exe)
+    try:
+        from strata_control import engine_component as ec
+        if ec.is_reference(text):
+            resolved = ec.resolve_reference(text)
+            if resolved is None:
+                return True
+            path = Path(resolved)
+        else:
+            path = Path(text)
+        stat = path.stat()
+    except (OSError, ValueError):
+        return True
+    is_q4lite = strata_tier or path.name.lower().startswith("strata-q4-lite")
+    key = (str(path), stat.st_size, stat.st_mtime_ns, is_q4lite)
+    if key in _qwen4_df2_caps:
+        return _qwen4_df2_caps[key]
+    ok = False
+    if is_q4lite:
+        try:
+            from serve import qwen4_kind
+            feats = qwen4_kind.features(str(path), cfg)
+            if feats is not None:
+                ok = str(feats.get("dflash2")) == "1"
+            else:
+                with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    ok = data.find(_MARK_Q4LITE_DF2) >= 0 and data.find(b"features ") >= 0
+        except (OSError, ValueError, ImportError):
+            ok = False
+    else:
+        try:
+            with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                ok = data.find(_MARK_QWEN4_GEOM) >= 0 and data.find(_MARK_DRAFT_TAP) >= 0
+        except (OSError, ValueError):
+            ok = False
+    _qwen4_df2_caps[key] = ok
+    return ok
+
+
+def installed_qwen4_engine_exe(model_name: str | None = None, backend: str | None = None,
+                               components: str | Path | None = None) -> Path | None:
+    """The installed Qwen4 engine binary (`strata-q4-lite` for .strata tiers on CUDA/HIP, `strata` for GGUF builds), or None."""
+    try:
+        from strata_control import engine_component as ec, qwen4_family, shape_engine
+        be = str(backend or detect_hardware()[0] or "cuda").strip().lower()
+        build = qwen4_family.build_of_model_name(model_name) or qwen4_family.default_build_for(be, components)
+        program = qwen4_family.program_for(build, be)
+        have = shape_engine.installed(qwen4_family.SHAPE, components)
+        if have:
+            cand = ec.program_path(have[-1].exe, program)
+            if cand.is_file():
+                return cand
+        if program == qwen4_family.GGUF_PROGRAM:
+            return installed_engine_exe(be)
+    except Exception:                                    # noqa: BLE001
+        pass
+    return None
+
+
+#: Per-SM support level for Qwen4 DFlash2 on NVIDIA (measured 5-pair interleaved A/Bs against MTP default across
+#: sm_120 RTX PRO 6000 / RTX 5090 / RTX 5080, sm_89 RTX 4090, and sm_86 RTX 3060 12 GB).
+QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86"}
+QWEN4_SLOWER_ARCHS: set[str] = set()
+QWEN4_GGUF_WINDOW = 6
+QWEN4_GGUF_CONF = 0.35
+QWEN4_STRATA_WINDOW = 5
+QWEN4_STRATA_CONF = 0.5
+
+
+def qwen4_hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None, *,
+                           engine: str | os.PathLike[str] | None = None, strata_tier: bool | None = None) -> Support:
+    """Can this computer run Qwen4 DFlash2, and what was measured on this card? NVIDIA CUDA sm_75+ or Intel Arc SYCL with a capable engine."""
+    if not qwen4_arch_ok(backend, archs):
+        return Support(False, "none", "")
+    tier = is_qwen4_strata_tier(model_name, backend=backend) if strata_tier is None else strata_tier
+    exe = installed_qwen4_engine_exe(model_name, backend) if engine is None else engine
+    if exe is not None and not engine_reads_qwen4_dflash2(exe, strata_tier=tier):
+        return Support(False, "none", "")
+    arch = first_arch(archs)
+    if arch in QWEN4_TESTED_ARCHS:
+        return Support(True, "tested", LINE_TESTED)
+    if arch in QWEN4_SLOWER_ARCHS:
+        return Support(True, "slower", LINE_SLOWER)
+    return Support(True, "untested", LINE_UNTESTED)
+
+
+def qwen4_target_path(data_dir: str | Path) -> Path:
+    return Path(data_dir) / FOLDER / QWEN4_PACK_NAME
+
+
+def qwen4_converted_path(data_dir: str | Path) -> Path:
+    return Path(data_dir) / FOLDER / QWEN4_CONVERTED_NAME
+
+
+def qwen4_pack_ok(data_dir: str | Path | None) -> bool:
+    return converted_ok(data_dir, size=QWEN4_PACK_BYTES, sha256=QWEN4_PACK_SHA256, name=QWEN4_PACK_NAME)
+
+
+def qwen4_converted_ok(data_dir: str | Path | None) -> bool:
+    return converted_ok(data_dir, size=QWEN4_CONVERTED_BYTES, sha256=QWEN4_CONVERTED_SHA256, name=QWEN4_CONVERTED_NAME)
+
+
+def qwen4_engine_reads_selq4(exe: str | os.PathLike[str] | None = None, *, strata_tier: bool = False) -> bool:
+    """Both CUDA engines (`strata` with `_MARK_SELQ4` and `strata-q4-lite` with `dflash2=1`) natively read Q4_0 selector codebooks."""
+    if not exe:
+        return True
+    p_name = str(exe).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if strata_tier or p_name.startswith("strata-q4-lite"):
+        return engine_reads_qwen4_dflash2(exe, strata_tier=True)
+    return engine_reads_selector_q4(exe)
+
+
+def qwen4_pack_path(data_dir: str | Path, engine: str | os.PathLike[str] | None = None, *, strata_tier: bool = False) -> Path:
+    if qwen4_converted_ok(data_dir) and qwen4_engine_reads_selq4(engine, strata_tier=strata_tier):
+        return qwen4_converted_path(data_dir)
+    if qwen4_pack_ok(data_dir) or _here(qwen4_target_path(data_dir)):
+        return qwen4_target_path(data_dir)
+    if qwen4_converted_ok(data_dir):
+        return qwen4_converted_path(data_dir)
+    return qwen4_target_path(data_dir)
+
+
+def qwen4_pack_ready(data_dir: str | Path | None, engine: str | os.PathLike[str] | None = None, *, strata_tier: bool = False) -> bool:
+    if not data_dir:
+        return False
+    if qwen4_converted_ok(data_dir) and qwen4_engine_reads_selq4(engine, strata_tier=strata_tier):
+        return True
+    return qwen4_pack_ok(data_dir)
+
+
+def qwen4_vram_gb(data_dir: str | Path | None = None, engine: str | os.PathLike[str] | None = None, *, strata_tier: bool = False) -> float:
+    return QWEN4_DRAFTER_GB["dflash2_selq4" if qwen4_engine_reads_selq4(engine, strata_tier=strata_tier) else "dflash2"]
+
+
+def qwen4_window_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,
+                     slots: int | float | None = None, *, strata_tier: bool = False) -> int:
+    """Measured `--spec` window width for Qwen4-35B-A3B DFlash2 on NVIDIA (`sm_75+`):
+    - `.strata` (`strata-q4-lite`): 5 (`--spec 5 --draft-conf 0.5` avoids low-acceptance tail expert fan-out, +25..35 tok/s over w=8).
+    - GGUF (`strata`): 6 (`--spec 6 --draft-conf 0.35`, 14..15/15 workload wins across sm_120, sm_89, and 12 GB sm_86)."""
+    return QWEN4_STRATA_WINDOW if strata_tier else QWEN4_GGUF_WINDOW
+
+
+def qwen4_conf_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,
+                   slots: int | float | None = None, *, strata_tier: bool = False) -> float:
+    """Measured `--draft-conf` for Qwen4-35B-A3B DFlash2 on NVIDIA: 0.5 on `.strata` (`strata-q4-lite`), 0.35 on GGUF (`strata`)."""
+    return QWEN4_STRATA_CONF if strata_tier else QWEN4_GGUF_CONF
+
+
+def default_data_dir() -> Path | None:
+    try:
+        from strata_cli.launch.catalog import Catalog
+        return Catalog().data_dir()
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 #: A run config may name its own DFlash2 pack: ``"draft_model": "<path>"`` beside ``"drafting"``, or the block
 #: ``"dflash2": {"pack": "<path>", "family": "<name>"}``.  The pinned incoai/Flash-Next packs are the default; a named pack is a file
 #: tools/dflash2_pack.py made from another checkpoint (or one copied in), and the config that names it is the person's word that it is the
@@ -1023,7 +1336,7 @@ class Decision:
 
 def normalize(value: Any) -> str:
     text = str(value if value is not None else DEFAULT_MODE).strip().lower()
-    return text if text in MODES else DEFAULT_MODE
+    return text if text in MODES or text == "manual" else DEFAULT_MODE
 
 
 #: Does the engine in this release run DFlash2 when it serves (the app and `strata launch`)? On this branch it does: `--draft dflash2` works with --serve for one
@@ -1041,6 +1354,23 @@ NOT_THIS_CARD = "DFlash2 isn't available on this graphics card"
 NO_MTP = "the MTP drafter isn't downloaded yet"
 NONE_HERE = "no drafter is downloaded yet"
 QWEN4_PLAIN = "Auto: this model's experts don't all fit the card, and plain decoding is faster there; Drafting MTP turns it on"
+QWEN4_PLAIN_HIP = "Auto: this model's experts don't all fit the card, and on AMD the draft layer brings no speed there; Drafting MTP turns it on"      # (qwen4_fit.HIP_SPILL_PLAIN_WHY)
+QWEN4_PLAIN_SYCL = "On Intel Arc, plain decoding with lookup is as fast as the draft layer for this build; Drafting MTP turns it on"      # (INT-0178: what Auto means on Intel, qwen4_fit.mtp_auto_off_build)
+QWEN4_PLAIN_SYCL_UNKNOWN = "On Intel Arc, Auto starts this build with plain decoding with lookup; Drafting MTP turns the draft layer on"      # (the card's memory is not known)
+
+
+def qwen4_plain_note(backend: str | None, model_name: str | None = None, vram_mib: float | None = None) -> str:
+    """The words of an Auto that starts plain.  CUDA: the experts do not all fit the card (QWEN4_PLAIN).  Intel Arc: the true reason of that build and card: the build does not fit the card with the draft layer
+    (QWEN4_SYCL_NOFIT, a named MTP is not started either), or it fits and plain decoding with lookup is as fast as the draft layer (every Unsloth build, Ultra: QWEN4_PLAIN_SYCL), or the card is not known."""
+    if str(backend or "").strip().lower() == "hip":
+        return QWEN4_PLAIN_HIP
+    if str(backend or "").strip().lower() != "sycl":
+        return QWEN4_PLAIN
+    if not vram_mib:
+        return QWEN4_PLAIN_SYCL_UNKNOWN
+    return QWEN4_SYCL_NOFIT if qwen4_sycl_nofit(backend, model_name, vram_mib, "mtp") else QWEN4_PLAIN_SYCL
+
+
 FETCH_HINT = "Run strata drafting fetch to get the DFlash2 drafter now."
 DIDNT_START = "DFlash2 didn't start"          # Auto picked DFlash2, the engine ended before it was ready, and the start was repeated once with the MTP (serve/server.py)
 NOT_SERVED = NOT_HERE
@@ -1129,6 +1459,27 @@ _MARK_FILE = b"--mtp-draft-vocab FILE (or --mtp DIR"
 _MARK_DIR = b"--spec 2 or more and --mtp DIR (for DIR/draft_vocab.bin)"
 _MARK_FALLBACK = b"--draft-fallback"
 _forms: dict[tuple[str, int, int], str | None] = {}
+_taps_known: dict[tuple[str, int, int], bool] = {}
+
+
+def knows_draft_tap(exe: str | os.PathLike[str] | None) -> bool:
+    """Does the engine program at `exe` take `--draft-tap`?  True when it cannot be told (no path or unreadable: the usual flags), False only for a
+    readable program without the option (engines from before 2026-12-04).  Read once per path, size and time."""
+    if not exe:
+        return True
+    try:
+        path = Path(exe)
+        stat = path.stat()
+    except (OSError, ValueError):
+        return True
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key not in _taps_known:
+        try:
+            with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _taps_known[key] = data.find(_MARK_DRAFT_TAP) >= 0
+        except (OSError, ValueError):
+            _taps_known[key] = True
+    return _taps_known[key]
 
 
 def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
@@ -1159,16 +1510,44 @@ def _read_form(path: Path) -> str | None:
         return None
 
 
+#: Intel Arc, a .strata tier (Compact / Balanced / Ultra): the SYCL strata-q4-lite parser takes `--draft --draft-model --draft-conf --draft-tap --draft-vocab --draft-cap --dflash2` but NOT the `--draft-fallback none`
+#: and `--mtp-draft-vocab FILE` that engine_flags() writes (it answers "unknown option --draft-fallback", exit 2), although its `--features` says dflash2=1.  So a DFlash2 picked by name on such an engine starts what Auto
+#: starts for that build (the draft layer where Auto uses it, else plain + lookup) and says so.  Decided from the program itself (engine_form), not from the backend alone: a SYCL engine that has the flags gets DFlash2.
+QWEN4_SYCL_TIER_DF2 = "DFlash2 is not available for the Strata builds on Intel Arc yet"
+QWEN4_SYCL_TIER_DF2_MTP = QWEN4_SYCL_TIER_DF2 + "; this start uses the draft layer (MTP) instead"
+QWEN4_SYCL_TIER_DF2_PLAIN = QWEN4_SYCL_TIER_DF2 + "; this start is plain with lookup, as Auto starts this build on this card"
+
+
+def sycl_tier_df2_unflagged(backend: str | None, engine: str | os.PathLike[str] | None, tier: bool) -> bool:
+    """Intel Arc only: is this a .strata tier whose engine program (the one that will start) lacks the flags of a DFlash2-alone start (engine_form == FORM_NONE)?  An engine nobody can read (no path, a reference that does
+    not resolve, an unreadable file) is not known to lack them: False, what it did before.  Never raises."""
+    if not tier or not engine or str(backend or "").strip().lower() != "sycl":
+        return False
+    try:
+        text = str(engine)
+        from strata_control import engine_component as ec
+        if ec.is_reference(text):
+            resolved = ec.resolve_reference(text)
+            if resolved is None:
+                return False
+            text = str(resolved)
+        return engine_form(text) == FORM_NONE
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
 def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | None = None,
-                 tap: str | None = None) -> tuple[str, ...]:
+                 tap: str | None = None, engine: str | os.PathLike[str] | None = None) -> tuple[str, ...]:
     """The engine arguments of a DFlash2 start: the drafter, its file, no MTP layer, the draft vocabulary, the window and the confidence. The vocabulary is
     `--mtp-draft-vocab FILE`, or for an engine that only knows `--mtp DIR` (`form` FORM_DIR) the folder that holds it: the MTP layer is still not loaded.
-    `tap`: which tensor of each target layer the pack reads (TAP_STYLES); None or ``output`` is the pinned packs' tap and adds no flag, ``block-input``
-    adds ``--draft-tap block-input`` (a config-named pack whose checkpoint was trained on the layer input)."""
+    `tap`: which tensor of each target layer the pack reads (TAP_STYLES); None is the engine's own choice and adds no flag, ``block-input``
+    adds ``--draft-tap block-input`` (a config-named pack whose checkpoint was trained on the layer input).  An explicit ``output`` (the config's or the
+    person's own word) is passed as ``--draft-tap output``: the engine picks block-input by itself for a Qwen4 pack when the flag is missing (#8806), and an
+    explicit choice must hold.  Only an `engine` known to lack the flag (an engine from before 2026-12-04) gets no flag; there output is its only tap anyway."""
     where: tuple[str, ...] = ()
     if vocab:
         where = ("--mtp", str(Path(vocab).parent)) if form == FORM_DIR else ("--mtp-draft-vocab", str(vocab))
-    extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and tap != "output" else ()
+    extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and (tap != "output" or knows_draft_tap(engine)) else ()
     return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}", *extra)
 
 
@@ -1705,7 +2084,16 @@ def _host_platform() -> str:
 
 def qwen4_auto_plain(backend: str | None, model_name: str | None, vram_mib: float | None) -> bool:
     """Does Auto mean no drafter for this Qwen4 build on this card: the build is in qwen4_fit.MTP_AUTO_OFF_BUILDS (Ultra), the engine is CUDA and the card (the ONE card of the start, MiB; None = not known,
-    several cards or a shared-memory chip: not known to be short) holds less than the Control's own fit number for the whole build.  Only Auto: Drafting MTP by name always starts the drafter."""
+    several cards or a shared-memory chip: not known to be short) holds less than the Control's own fit number for the whole build.  Only Auto: Drafting MTP by name always starts the drafter.
+    Intel Arc (sycl) has its own rule (qwen4_fit.mtp_auto_off_build): plain unless the build is a GSQ-RCO build or Compact / Balanced AND the card holds it; a card not known counts as not holding it.
+    AMD (hip) too: a .strata tier whose experts spill out of the card is plain (qwen4_fit.HIP_SPILL_PLAIN_WHY)."""
+    if str(backend or "").strip().lower() == "sycl":
+        try:
+            from strata_control import qwen4_family, qwen4_fit
+            build = qwen4_family.build_of_model_name(model_name)
+            return build is not None and qwen4_fit.mtp_auto_off_build(build, float(vram_mib) / 1024.0 if vram_mib else None, "sycl") is not None
+        except Exception:                                  # noqa: BLE001
+            return False
     if not vram_mib:
         return False
     try:
@@ -1713,6 +2101,22 @@ def qwen4_auto_plain(backend: str | None, model_name: str | None, vram_mib: floa
         build = qwen4_family.build_of_model_name(model_name)
         return build is not None and qwen4_fit.mtp_auto_off_build(build, float(vram_mib) / 1024.0, backend) is not None
     except Exception:                                      # noqa: BLE001 - an unreadable name or table means "not known to be short"
+        return False
+
+
+QWEN4_SYCL_NOFIT = "the draft layer is off for this build on this card: it does not fit in video memory, and on Intel Arc that changes the answers"
+
+
+def qwen4_sycl_nofit(backend: str | None, model_name: str | None, vram_mib: float | None, drafter: str) -> bool:
+    """Intel Arc only: a drafter the person NAMED (MTP or DFlash2) is not started for a Qwen4 build that does not fit the card with that drafter (qwen4_fit.sycl_drafter_unfit; the verify with a drafter is not
+    lossless there: GATE-INTEL 2026-12-08).  The start is plain + lookup, as Auto.  Unknown video memory: False (what it did before).  Never raises."""
+    if str(backend or "").strip().lower() != "sycl" or not vram_mib:
+        return False
+    try:
+        from strata_control import qwen4_family, qwen4_fit
+        build = qwen4_family.build_of_model_name(model_name)
+        return build is not None and qwen4_fit.sycl_drafter_unfit(build, float(vram_mib) / 1024.0, "dflash2" if drafter == "dflash2" else "mtp")
+    except Exception:                                      # noqa: BLE001
         return False
 
 
@@ -1724,7 +2128,7 @@ def intel_plain(backend: str | None, model_name: str | None) -> bool:
 
 def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = None, backend: str | None = None, archs: Any = None,
               args: list[Any] | None = None, vram_mib: float | None = None, canonical: bool | None = None,
-              pack: str | Path | None = None) -> str:
+              pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None) -> str:
     """The drafter the choice means for this model on this computer, before anything is looked up on disk: ``dflash2``, ``mtp`` or ``off``. Auto is DFlash2 wherever
     the engine has it (DFLASH2_BACKENDS) and the model is one it was made for, the MTP everywhere else and for a set whose entry in SET_DEFAULTS says MTP; DFlash2 asked for by name
     where it cannot run is MTP. Auto is also the MTP on a canonical pack (#7090; ``canonical`` says so for a pack that is not built yet, None reads ``--pack`` in ``args``):
@@ -1732,8 +2136,18 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     asked = normalize(mode)
     if asked == "off":
         return "off"
+    if asked in ("mtp", "dflash2") and pack is None and is_qwen4_model(model_name, family, args=args) and qwen4_sycl_nofit(backend, model_name, vram_mib, asked):
+        return "off"                                          # Intel Arc, the build does not fit the card with that drafter: plain + lookup (QWEN4_SYCL_NOFIT)
     if asked == "mtp":
         return "mtp"
+    if pack is None and is_qwen4_model(model_name, family, args=args):
+        if asked != "dflash2":
+            return "off" if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"
+        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        if sycl_tier_df2_unflagged(backend, engine, tier):
+            return "off" if qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"      # Intel Arc tier whose engine has no DFlash2-alone flags: what Auto starts (QWEN4_SYCL_TIER_DF2)
+        return "dflash2" if (ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs)
+                             and engine_reads_qwen4_dflash2(engine, strata_tier=tier)) else "mtp"
     if asked == "auto" and intel_plain(backend, model_name):
         return "off"                                          # Intel Arc IQ2_XS / IQ3_S: the plain decode that was gated (INTEL_PLAIN_BY_DEFAULT)
     if asked == "auto" and str(backend or "").strip().lower() != "metal" and (canonical_pack(args) if canonical is None else canonical):
@@ -1746,13 +2160,16 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     klass = class_entry(backend, model_name, archs, args=args, vram_mib=vram_mib)
     if asked == "auto" and klass is not None and klass.drafter == "mtp":
         return "mtp"                                          # this set on this class of card (CLASS_DEFAULTS)
-    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) else "mtp"
+    if asked == "auto" and klass is None and auto_mtp_faster(backend, archs, model_name, args=args, vram_mib=vram_mib):
+        return "mtp"                                          # a card where the MTP measured faster than DFlash2 (AUTO_MTP_FASTER, sm_86); a class entry still wins
+    named = asked == "dflash2" or (asked == "auto" and auto_dflash2_named(backend, archs, model_name, family))      # the Coder on a card where Auto is DFlash2 (AUTO_DFLASH2_NAMED)
+    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=named, pack=pack) else "mtp"
 
 
 def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
            backend: str | None = None, archs: Any = None, mtp_here: bool | None = None, blocked: bool = False, vocab_here: bool = True,
            args: list[Any] | None = None, vram_mib: float | None = None, slots_none: bool = False, pack: str | Path | None = None,
-           mtp_dropped: bool = False, tap: str | None = None) -> Decision:
+           mtp_dropped: bool = False, tap: str | None = None, engine: str | os.PathLike[str] | None = None) -> Decision:
     """The drafter a start uses. Never raises. ``slots_none`` (slots_draft_nothing of the start's arguments and request count; False when the caller cannot know it): the reason for a
     DFlash2 that is not available here is NONE_IN_SLOTS instead of NOT_HERE, so the plan says what the server says. One drafter, never two. A choice that cannot be applied becomes the other drafter when that one is on this computer,
     else none, with a note in plain words. ``mtp_here`` says whether the MTP layer is on disk (None: not known, taken as there), ``blocked`` that this start is a layer
@@ -1763,15 +2180,38 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
     asked = normalize(mode)
     if asked == "off":
         return Decision(asked, "off")
+    if pack is None and is_qwen4_model(model_name, family, args=args):
+        have_mtp = mtp_here is not False
+        if asked in ("mtp", "dflash2") and qwen4_sycl_nofit(backend, model_name, vram_mib, asked):
+            return Decision(asked, "off", QWEN4_SYCL_NOFIT)       # Intel Arc: the build does not fit the card with that drafter: plain + lookup, and the person is told
+        if asked != "dflash2":
+            if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib):
+                return Decision(asked, "off", qwen4_plain_note(backend, model_name, vram_mib))
+            return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
+        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        if sycl_tier_df2_unflagged(backend, engine, tier):
+            if qwen4_auto_plain(backend, model_name, vram_mib):
+                return Decision(asked, "off", QWEN4_SYCL_TIER_DF2_PLAIN)
+            return Decision(asked, "mtp", QWEN4_SYCL_TIER_DF2_MTP) if have_mtp else Decision(asked, "off", NONE_HERE)
+        if not qwen4_arch_ok(backend, archs):
+            return Decision(asked, "mtp", NOT_THIS_CARD) if have_mtp else Decision(asked, "off", NONE_HERE)
+        if not (ENGINE_SERVES_DFLASH2 and engine_reads_qwen4_dflash2(engine, strata_tier=tier)):
+            return Decision(asked, "mtp", NOT_SERVED) if have_mtp else Decision(asked, "off", NONE_HERE)
+        reason = NOT_HERE if (blocked or not vocab_here) else NOT_DOWNLOADED if not qwen4_pack_ready(data_dir, engine, strata_tier=tier) else ""
+        if not reason:
+            q4_pack = qwen4_pack_path(data_dir, engine, strata_tier=tier)
+            return Decision(asked, "dflash2", flags=engine_flags(q4_pack, tap=tap or QWEN4_TAP, engine=engine))
+        return Decision(asked, "mtp", reason) if have_mtp else Decision(asked, "off", NONE_HERE)
     if asked == "auto" and intel_plain(backend, model_name):
         return Decision(asked, "off")                         # no drafter, no note: it is what Auto means here
-    want = choice_of(asked, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, pack=pack)
+    want = choice_of(asked, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, pack=pack, engine=engine)
     have_mtp = mtp_here is not False
     # DFlash2 stands in for a missing MTP layer wherever it may run on this card: also where Auto picks the MTP for the card class (the 12 GB card with IQ3_S), so a
     # start never goes without a drafter while one is on disk; not where Auto keeps the MTP because DFlash2 stalls there (AUTO_MTP, gfx1201)
     # (and never as the stand-in for a chosen MTP either: owner 11-15, a chosen drafter stays chosen and its fallback must be safe on the card; DFlash2 named by
     # itself is the person's own choice and is not looked at here)
-    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) and not (asked != "dflash2" and auto_mtp_only(backend, archs))
+    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2" or (asked == "auto" and auto_dflash2_named(backend, archs, model_name, family)),
+                               pack=pack) and not (asked != "dflash2" and auto_mtp_only(backend, archs))
     if asked != "dflash2" and str(backend or "").strip().lower() != "metal" and canonical_pack(args):
         runnable = False                            # #7090: not a stand-in on a canonical pack either (the engine refuses it: "it needs a native pack"); the start goes without a drafter, and the safety net fetches the MTP
 
@@ -1783,7 +2223,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         if reason == NOT_HERE and (slots_none or mtp_dropped):
             reason = NONE_IN_SLOTS
         if not reason:
-            return Decision(asked, "dflash2", flags=engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap))
+            return Decision(asked, "dflash2", flags=engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap, engine=engine))
         return Decision(asked, "mtp", reason) if have_mtp else Decision(asked, "off", NONE_HERE)
     # the MTP: asked for, or all there is where DFlash2 cannot run
     if have_mtp:
@@ -1795,7 +2235,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         return Decision(asked, "mtp", why)
     # the layer is not on this computer: DFlash2 instead when it can run and its pack is here (said), else none (said)
     if runnable and not blocked and vocab_here and ready():
-        return Decision(asked, "dflash2", NO_MTP, engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap))
+        return Decision(asked, "dflash2", NO_MTP, engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap, engine=engine))
     return Decision(asked, "off", NONE_HERE)
 
 
@@ -1817,20 +2257,29 @@ def wants_one_request(mode: Any, *, klass: str = "other", model_name: str | None
 
 def needs_conversion(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
                      backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None,
-                     pack: str | Path | None = None, **_ignored: Any) -> bool:
+                     pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None, **_ignored: Any) -> bool:
     """Would this choice use DFlash2, is the Q4_0 pack here, and is the converted pack (Q4_0 selector) not made yet? (Then setup / Load makes it, locally, once.)
     False for a run config that names its own pack: the conversion is the pinned pack's, and a custom file is used as it is."""
-    return (pack is None and choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
+    if pack is not None:
+        return False
+    if is_qwen4_model(model_name, family, args=args):
+        return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, engine=engine) == "dflash2"
+                and bool(data_dir) and qwen4_pack_ok(data_dir) and not qwen4_converted_ok(data_dir))
+    return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2"
             and bool(data_dir) and _here(Path(data_dir) / FOLDER / PACK_NAME) and not converted_ok(data_dir))
 
 
 def needs_pack(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
                backend: str | None = None, archs: Any = None, args: list[Any] | None = None, vram_mib: float | None = None,
-               pack: str | Path | None = None, **_ignored: Any) -> bool:
+               pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None, **_ignored: Any) -> bool:
     """Would this choice use the DFlash2 drafter if its file were here, and is it not here yet? (Then it is fetched before the start, once.)  Never for a run config
     that names its own pack: the person supplies that file, nothing is fetched for it (a missing one is said by the start's own line, not downloaded over)."""
     if pack is not None:
         return False
+    if is_qwen4_model(model_name, family, args=args):
+        tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
+        return (choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, engine=engine) == "dflash2"
+                and not qwen4_pack_ready(data_dir, engine, strata_tier=tier))
     return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "dflash2" and not drafter_ready(data_dir, model_name, backend)
 
 
@@ -1856,7 +2305,7 @@ def needs_mtp(mode: Any, *, klass: str = "other", model_name: str | None = None,
 DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-conf": True, "--draft-mtp-spec": True, "--draft-fallback": True, "--draft-cap": True,
                "--draft-rule": True, "--draft-mtp-min-p": True, "--draft-tap": True}
 #: The engine options of the MTP layer; none of them goes with DFlash2 (``--mtp-max-t`` is left: DFlash2 reads it too).
-MTP_ONLY_FLAGS = {"--mtp": True, "--mtp-q4": True, "--mtp-hnorm": True, "--mtp-window": True, "--mtp-draft-vocab": True, "--spec-min-p": True, "--batch-mtp": False}
+MTP_ONLY_FLAGS = {"--mtp": True, "--mtp-q4": True, "--mtp-hnorm": True, "--mtp-window": True, "--mtp-draft-vocab": True, "--spec-min-p": True, "--spec-long-ctx": True, "--batch-mtp": False}
 
 
 def _strip(args: list[Any], table: dict[str, bool]) -> list[str]:
@@ -1883,7 +2332,7 @@ def strip_mtp_flags(args: list[Any]) -> list[str]:
 
 
 def data_dir_of(args: list[Any]) -> Path | None:
-    """The model data folder an argument list belongs to: `--pack <data>/packs/<tag>`, else `--mtp <data>/mtp/rt`."""
+    """The model data folder an argument list belongs to: `--pack <data>/packs/<tag>`, `--mtp <data>/mtp/rt`, or `--model` / `--native` under `<data>/models/...`."""
     items = [str(a) for a in args]
     for flag, up in (("--pack", 2), ("--mtp", 2)):
         if flag in items and items.index(flag) + 1 < len(items):
@@ -1891,6 +2340,12 @@ def data_dir_of(args: list[Any]) -> Path | None:
             if flag == "--mtp" and path.name.isdigit():
                 continue
             return path.parents[up - 1] if len(path.parents) >= up else None
+    for flag in ("--model", "--native", "--ple-gguf"):
+        if flag in items and items.index(flag) + 1 < len(items):
+            path = Path(items[items.index(flag) + 1])
+            for parent in path.parents:
+                if parent.name.lower() == "models" and parent.parent != parent:
+                    return parent.parent
     return None
 
 
@@ -1909,6 +2364,60 @@ def _without_flag(args: list[str], flag: str) -> list[str]:
         out.append(args[i])
         i += 1
     return out
+
+
+def _pack_target(path: Path) -> dict[str, Any] | None:
+    try:
+        with path.open("rb") as f:
+            head = f.read(_PACK_HEAD)
+    except OSError:
+        return None
+    if len(head) < 12 or head[:4] != b"DF2P":
+        return None
+    (n,) = struct.unpack_from("<I", head, 8)
+    facts = {}
+    for ln in head[12:12 + n].decode("utf-8", "replace").splitlines():
+        parts = ln.split()
+        if len(parts) >= 3 and parts[0] == "cfg":
+            try:
+                if parts[1] in ("hidden", "vocab"):
+                    facts[parts[1]] = int(parts[2])
+                elif parts[1] == "taps":
+                    facts["taps"] = tuple(int(x) for x in parts[2].split(","))
+            except ValueError:
+                pass
+    return facts
+
+
+def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | None:
+    """An explicit DFlash2 pack for a Qwen4-35B target. Stock Flash-Next packs do not apply to this geometry."""
+    mine = cfg.get("user_args") or []
+    args = cfg.get("args") or []
+
+    def option(flag: str) -> str | None:
+        return _flag_value(mine, flag) or _flag_value(args, flag)
+
+    mode = normalize(cfg.get("drafting"))
+    pack = option("--draft-model")
+    if not pack or (mode == "auto" and option("--draft") != "dflash2"):
+        return None
+    if mode == "auto":  # --draft dflash2 was given explicitly
+        mode = "dflash2"
+    if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in
+           (family, cfg.get("family"), cfg.get("geometry"), cfg.get("arch"), cfg.get("model_name"))):
+        return mode
+    if cfg.get("exe") == "component:strata-q4-lite" or re.search(r"(?:^|/)qwen4-35b-a3b(?:$|[-_.])", str(cfg.get("model_name") or ""), re.I):
+        return mode
+    native = option("--native")
+    directory = Path(cfg.get("cwd") or ".")
+    facts = gguf_facts(directory / native) if native else None
+    if facts:
+        return mode if facts["arch"] == TARGET_ARCH and facts["hidden"] == 2048 and facts["layers"] in (40, 41) else None
+    if TARGET_ARCH in (cfg.get("arch"), family, cfg.get("family")):
+        target = _pack_target(directory / pack)
+        if target and target.get("hidden") == 2048 and target.get("taps") == (19, 23, 27, 31, 35):
+            return mode
+    return None
 
 
 def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | None = None, family: str | None = None,
@@ -1931,9 +2440,34 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     `engine` is the engine program that will start (None: not known, the usual flags): an engine that only takes `--mtp DIR` for the vocabulary gets that
     (still without the MTP layer), and an engine without `--draft-fallback` gets no DFlash2 flag at all (the MTP, said in one line)."""
     args = [str(a) for a in cfg.get("args") or []]
+    if normalize(cfg.get("drafting")) == "manual":
+        # The caller supplies all draft flags, including a model-specific pack.
+        return Decision("manual", "dflash2" if _flag_value(args, "--draft") == "dflash2" else "mtp")
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
     mine = cfg.get("user_args") or []
+    q4_mode = q4_lite_draft_mode(cfg, family)
+    if q4_mode is not None:
+        from . import user_args
+        args = user_args.merge(args, cfg.get("user_args"))
+        if q4_mode in ("off", "mtp"):
+            base = strip_draft_flags(args)
+            cfg["args"] = strip_mtp_flags(base) if q4_mode == "off" else base
+            cfg["mtp"] = q4_mode == "mtp"
+            return Decision(q4_mode, q4_mode)
+        form = engine_form(engine)
+        if backend != "cuda" or form == FORM_NONE:
+            cfg["args"] = strip_draft_flags(args)
+            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
+        pack = _flag_value(args, "--draft-model")
+        head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
+        vocab = None
+        if not str(head).startswith("n") and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):
+            vocab = vocab_path(args, data_dir)
+        tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or _flag_value(args, "--draft-tap") or None)
+        flags = engine_flags(pack, vocab, form, tap=tap, engine=engine)
+        cfg["args"] = user_args.merge(list(flags), _without_flag(args, "--draft"))
+        return Decision("dflash2", "dflash2", flags=flags)
     pinned_pack = _flag_value(mine, "--draft-model")     # the person's own drafter file, in either place: the config's keys or --draft-model in user_args
     name = cfg.get("model_name")
     named_pack = custom_pack(cfg) or (Path(pinned_pack) if pinned_pack else None)     # a named pack is the person's assertion: the family gate does not apply
@@ -1943,12 +2477,63 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         fit = file_fit(args, data_dir, pack=named_pack) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
         if fit == "fits":
             name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
-    if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2", pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
+    named = normalize(cfg.get("drafting")) == "dflash2" or (normalize(cfg.get("drafting")) == "auto" and auto_dflash2_named(backend, archs, name, family))     # the Coder under Auto on an AUTO_DFLASH2_NAMED card
+    if not supported_model(name, family, named=named, pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto elsewhere...)
         asked = normalize(cfg.get("drafting"))
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
             cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
             return Decision(asked, "off")
+        if asked in ("mtp", "dflash2") and is_qwen4_model(name, family, args=args, cfg=cfg) and qwen4_sycl_nofit(backend, name, vram_mib, asked):
+            cfg["mtp"] = False                                    # Intel Arc: the build does not fit the card with the drafter the person named: plain + lookup, never a drafter that changes the answers
+            cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
+            return Decision(asked, "off", QWEN4_SYCL_NOFIT)
+        if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
+            data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
+            tier = is_qwen4_strata_tier(name, args=args, cfg=cfg, backend=backend)
+            if sycl_tier_df2_unflagged(backend, engine, tier):          # Intel Arc: no --draft-fallback / --mtp-draft-vocab in this engine: what Auto starts, and the person is told
+                cfg["args"] = strip_draft_flags(args)
+                if qwen4_auto_plain(backend, name, vram_mib):
+                    cfg["mtp"] = False
+                    cfg["args"] = strip_mtp_flags(cfg["args"])
+                    return Decision(asked, "off", QWEN4_SYCL_TIER_DF2_PLAIN)
+                return Decision(asked, "mtp", QWEN4_SYCL_TIER_DF2_MTP)
+            form = FORM_FILE if tier else engine_form(engine)
+            vocab = vocab_path(args, data)
+            if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
+                vocab = None
+            clean_args = strip_draft_flags(args)
+            blocked_q4 = (request_count(clean_args, slots) > 1) if tier else (
+                blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend) or form == FORM_NONE
+            )
+            q4_mtp_here = True if cfg.get("qwen4_mtp") else mtp_ready(args)
+            tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP
+            decision = decide("dflash2", model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
+                              mtp_here=q4_mtp_here, blocked=blocked_q4, vocab_here=vocab is not None,
+                              args=strip_mtp_flags(clean_args), vram_mib=vram_mib, tap=tap, engine=engine)
+            if decision.drafter == "dflash2" and data is not None:
+                pack = qwen4_pack_path(data, engine, strata_tier=tier)
+                base = strip_mtp_flags(clean_args)
+                vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data)
+                decision.vocab = vocab_line
+                flags = list(engine_flags(pack, vocab, form, tap=tap, engine=engine))
+                kept_conf = _flag_value(mine, "--draft-conf")
+                held = None if tier else slots_of(base, vram_mib)
+                conf_val = qwen4_conf_for(backend, archs, vram_mib, held, strata_tier=tier)
+                win_val = qwen4_window_for(backend, archs, vram_mib, held, strata_tier=tier)
+                flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{conf_val:g}"
+                flags[flags.index("--spec") + 1] = str(win_val)
+                if _flag_value(mine, "--spec") is None:
+                    base = _without_flag(base, "--spec")
+                else:
+                    i = flags.index("--spec")
+                    del flags[i:i + 2]
+                cfg["args"] = base + flags
+                return decision
+            cfg["args"] = clean_args
+            if decision.drafter == "off":
+                cfg["mtp"] = False
+            return decision
         if asked == "dflash2":
             cfg["args"] = strip_draft_flags(args)
             return Decision(asked, "mtp", NOT_SUPPORTED)
@@ -1958,7 +2543,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if asked == "auto" and qwen4_auto_plain(backend, name, vram_mib):             # Qwen4 Ultra on a CUDA card that cannot hold its experts: Auto starts it plain (qwen4_fit.MTP_AUTO_OFF_BUILDS); a named MTP still wins
             cfg["mtp"] = False
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
-            return Decision(asked, "off", QWEN4_PLAIN)
+            return Decision(asked, "off", qwen4_plain_note(backend, name, vram_mib))
         return Decision(asked, "mtp")
     mtp_here = mtp_ready(args)
     vocab = vocab_path(args, data_dir)
@@ -2000,7 +2585,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         base = strip_mtp_flags(strip_draft_flags(args))
         vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir, pack=named_pack)         # the person's own choice, else the computer's language, else the default
         decision.vocab = vocab_line
-        flags = list(engine_flags(pack, vocab, form, tap=tap))
+        flags = list(engine_flags(pack, vocab, form, tap=tap, engine=engine))
         kept_conf = _flag_value(mine, "--draft-conf")
         tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
         held = slots_of(base, vram_mib)
@@ -2031,10 +2616,12 @@ def fallback_note(log_text: str) -> str:
     if "--draft dflash2" not in text:
         return ""
     low = text.lower()
-    if "it is for one card and the cli run" in low or "needs a native pack" in low or "it needs --mtp" in low:
+    if "it is for one card and the cli run" in low or "needs a native pack" in low or "it needs --mtp" in low or "dflash2 is single-slot" in low:
         reason = NOT_HERE
     else:
         reason = DIDNT_FIT
+    if "falling back to plain decode" in low:
+        return line("off", reason)
     return mtp_line(reason)
 
 

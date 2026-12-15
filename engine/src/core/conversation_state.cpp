@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/env_flag.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -39,6 +40,16 @@ bool sync(std::string& error) {
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot synchronize: ") + cudaGetErrorString(status);
     return false;
+}
+
+// Running-state copies use a private nonblocking stream. Drain the producing streams, materialize/reset on the
+// current device, and complete those operations before that stream can read or overwrite the state.
+bool prepare_deferred(const SessionState* from, const SessionState* to, std::string& error) {
+    if ((!from || !from->gdn_defer) && (!to || !to->gdn_defer)) return true;
+    if (!sync(error)) return false;
+    if (from) from->flush_gdn_deferred(nullptr);
+    if (to && !to->reset_gdn_deferred(nullptr)) return fail(error, "deferred GDN reset failed");
+    return sync(error);
 }
 
 bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool queued = false) {
@@ -317,6 +328,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
 #endif
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (!prepare_deferred(&ss, nullptr, error)) return false;
     const size_t layers = owned_qsa(ss);
     static const bool atr = std::getenv("STRATA_PARK_TRACE") != nullptr;
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
@@ -439,6 +451,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
+    if (!prepare_deferred(nullptr, &ss, error)) return false;
     bool from_slot = false;
     if (c.dev_tag != 0) {
         // STRATA_CKPT_VRAM_SLOTS (#6075): looked up and read under the lock a save holds while it takes or refills a slot
@@ -487,6 +500,7 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     if (zf.gdn != zt.gdn || zf.tail != zt.tail || zf.dead != zt.dead || zf.block_pos != zt.block_pos ||
         owned_qsa(from) != owned_qsa(to) || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "direct copy between differently carved sessions");
+    if (!prepare_deferred(&from, &to, error)) return false;
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
     if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
@@ -810,7 +824,8 @@ bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConvers
     // The background park join reports a failed copy only in the log.  Do not
     // destructively exchange an image that could have been filled that way.
     if (!block_bytes || incoming.pending || incoming.live_pending || !incoming.stage_images.empty() ||
-        std::getenv("STRATA_PARK_ASYNC") || std::getenv("STRATA_CKPT_ASYNC") ||
+        strata::core::env_flag_is_1(std::getenv("STRATA_PARK_ASYNC")) ||
+        strata::core::env_flag_is_1(std::getenv("STRATA_CKPT_ASYNC")) ||
         std::getenv("STRATA_SNAPSHOT_VERIFY") || std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") ||
         std::getenv("STRATA_CKPT_REREAD") || incoming.live.dev_tag) return false;
     for (const auto& c : incoming.checkpoints) if (c.dev_tag) return false;

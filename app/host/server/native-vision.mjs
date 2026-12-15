@@ -1,6 +1,6 @@
 /** Prepared vision files stay in the source config; activation belongs to a loaded instance. */
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard } from './native-strata.mjs';
-import { isQwen4, qwen4StandaloneHost, qwen4ModelArg } from './qwen4.mjs';
+import { isQwen4, qwen4StandaloneHost, qwen4ModelArg, QWEN4_STRATA_VISION_BACKENDS } from './qwen4.mjs';
 
 /** A Qwen4 run on the program `strata` (the UD GGUF builds, a .strata tier on a Mac): the reader is the run config's "vision" section (strata-vision + the mmproj), not a `--vision <shard>` argument. */
 export const qwen4ReadsWithASection=config=>isQwen4(config)&&!qwen4StandaloneHost(qwen4ModelArg(config)??config?.model_name,config?.backend);
@@ -33,7 +33,9 @@ export function markPictures(catalog,visionReader){
  if(!catalog||!Array.isArray(catalog.families))return catalog;
  return {...catalog,families:catalog.families.map(f=>{
   const builtin=isNativeStrataFamily(f.family);
-  const ready=(s)=>!!s.images&&(builtin||visionReader===true)&&!(f.family==='qwen4-35b-a3b'&&s.qwen4?.engine_images===false);   // Qwen4: only when the engine says it reads pictures (images=1): the catalog's qwen4.engine_images
+  /* A .strata tier reads pictures only where the released engine does it, measured (QWEN4_STRATA_VISION_BACKENDS: cuda only; hip reads pictures but costs the card its experts at start, see qwen4.mjs): Control's `images` says the engine has the reader, this says the app may turn it on for that make of card. A Mac and the GGUF builds are not in the list (they read through their own path). */
+  const blockedBackend=s=>{if(f.family!=='qwen4-35b-a3b'||!['compact','balanced','ultra'].includes(String(s.model??'').toLowerCase()))return false;const b=String(s.qwen4?.backend??'').toLowerCase();return !!b&&b!=='metal'&&QWEN4_STRATA_VISION_BACKENDS[b]!==true;};
+  const ready=(s)=>!!s.images&&(builtin||visionReader===true)&&!(f.family==='qwen4-35b-a3b'&&s.qwen4?.engine_images===false)&&!blockedBackend(s);   // Qwen4: only when the engine says it reads pictures (images=1): the catalog's qwen4.engine_images
   const sizes=(f.sizes??[]).map(s=>({...s,imagesCapable:!!s.images,images:ready(s)}));
   return {...f,imagesCapable:!!f.images,images:sizes.length?sizes.some(s=>s.images):!!f.images&&(builtin||visionReader===true),sizes};
  })};

@@ -52,14 +52,19 @@ targets=$(engine_targets cmake "$build")
 # shellcheck disable=SC2086
 cmake --build "$build" --target $targets -j "$(nproc)"
 
-# SHAPE=q4_lite: the package carries TWO programs, `strata` (the GGUF engine built above) and `strata-q4-lite` (the standalone host of the
+# One engine (owner decision 2026-12-14, release 0.2.32): a CUDA package carries `strata` ALONE, every Qwen4 .strata tier runs on it; strata-q4-lite is built for AMD only (build_hip_linux.sh)
+# and package_engine.py refuses it in a cuda package (Q4LITE_PACKAGE_BACKENDS).  q4lite_in_cuda_package is the switch of this script: 0 skips the program below (1 only for a lab build; the package step then refuses it).
+q4lite_in_cuda_package=${Q4LITE_IN_CUDA_PACKAGE:-0}
+# (what it was: SHAPE=q4_lite made TWO programs, `strata` (the GGUF engine built above) and `strata-q4-lite` (the standalone host of the
 # owner's .strata files, engine/src/q4lite: its own CMake project, the main engine CMake does not build it).  Its arch lists are Q4-CORE's.
 q4lite_bin=""
-if [ "${SHAPE:-}" = q4_lite ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
-  case "$variant" in cuda12) q4a="60;61;70;75;80;86;89;120" ;; *) q4a="75;86;89;120" ;; esac
+if [ "${SHAPE:-}" = q4_lite ] && [ "$q4lite_in_cuda_package" = 1 ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
+  # cuda13: -DQ4LITE_BW_Q4=ON compiles in the NVIDIA paths an RTX 50 owner can opt in to (STRATA_NV_Q4=1 / STRATA_BW_Q4=1) and adds an
+  # sm_120a image to the sm_120 one.  With neither switch set the program is the stock one (same kernels, same start): REVIEW-NV, 0.1.76.
+  case "$variant" in cuda12) q4a="60;61;70;75;80;86;89;120"; q4bw="" ;; *) q4a="75;86;89;120"; q4bw="-DQ4LITE_BW_Q4=ON" ;; esac
   q4build=${Q4LITE_BUILD:-$repo/build-q4lite-$variant}
   # shellcheck disable=SC2086
-  cmake -G Ninja -S engine/src/q4lite -B "$q4build" -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$q4a" -DQ4LITE_VENDORED_ZSTD=ON -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 $shape_rpath
+  cmake -G Ninja -S engine/src/q4lite -B "$q4build" -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$q4a" -DQ4LITE_VENDORED_ZSTD=ON -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 $q4bw $shape_rpath
   cmake --build "$q4build" --target strata-q4-lite -j "$(nproc)"
   q4lite_bin="$q4build/strata-q4-lite"
 fi
