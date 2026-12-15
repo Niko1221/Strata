@@ -16,7 +16,7 @@ const bundle = async entry => {
   const tmp = mkdtempSync(join(tmpdir(), 'strata-word-table-'));
   try { writeFileSync(join(tmp, 'mod.mjs'), out.outputFiles[0].text); return await import(pathToFileURL(join(tmp, 'mod.mjs')).href); } finally { rmSync(tmp, { recursive: true, force: true }); }
 };
-const { withWordTable } = await bundle('./src/lib/qwen4');
+const { withWordTable, wordTableExtraGb } = await bundle('./src/lib/qwen4');
 
 const OPTIONS = [{ id: 'default', ram_extra_gb: 0, download_extra_gb: 0 }, { id: 'bf16', ram_extra_gb: 19.7, download_extra_gb: 19.2 }];      // 41.0 GB chosen INSTEAD of the 21.8 GB own table
 const FIT = { memoryGb: 45, vramUseGb: 12, ramUseGb: 33, spillGb: 0, known: true };
@@ -50,4 +50,27 @@ test('the Models card uses the adjusted figures for the download line and the me
   assert.match(page, /sizeGb\(q4Figures\.downloadGb \?\? selectedSize\.download_gb\)/);
   assert.match(page, /sizeGb\(q4Figures\.remainingGb!\)/);
   assert.match(page, /fit=\{q4Figures\.fit \?\? null\}/);
+});
+
+test('the option says the same extra the total moves by (the coordinator: "+41 GB" beside 39 -> 59 GB read as a contradiction)', () => {
+  for (const extra of [19.2, 41, 0, -21.8]) {
+    const o = { id: 'bf16', gb: 41, ram_extra_gb: 0, download_extra_gb: extra };
+    const before = 39.3, after = withWordTable({ downloadGb: before }, [o], 'bf16').downloadGb;
+    assert.equal(wordTableExtraGb(o), Math.max(0, extra));
+    assert.equal(Math.round((after - before) * 10) / 10, Math.max(-before, extra), String(extra));
+  }
+  assert.equal(wordTableExtraGb({ gb: 41 }), 41, 'an older Control without the figure: the table size');
+});
+
+test('the select shows the extra, and with Full precision chosen the one-liner (and the PC disk line) under it', () => {
+  const page = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8');
+  assert.match(page, /tr\("\{0\} · \+\{1\} GB download", \[tr\(o\.label\), wordTableExtraGb\(o\)\.toFixed\(0\)\]\)/);
+  assert.match(page, /picked && picked\.id !== 'default' && q4\.ple_hint \? <small className="muted native-ple-hint">\{tr\(q4\.ple_hint\)\}\{picked\.note \? <> \{tr\(picked\.note\)\}<\/> : null\}<\/small> : null/);
+  for (const lang of ['en', 'de', 'es', 'fr', 'pt', 'ru', 'ja', 'ko', 'zh', 'he']) {
+    const cat = JSON.parse(readFileSync(join(root, `src/locales/gtui-${lang}.json`), 'utf8'));
+    assert.ok(cat.q488 && cat.q489, lang);
+  }
+  const en = JSON.parse(readFileSync(join(root, 'src/locales/gtui-en.json'), 'utf8'));
+  assert.equal(en.q488, 'Slightly closer to the original model on the larger builds (up to a few percent on Q4_K_S), no change on the smallest.');
+  assert.equal(en.q489, 'On this PC it is read from the disk: replies start a little slower.');
 });

@@ -376,6 +376,52 @@ class SaveScreenWordTable(unittest.TestCase):
         self.assertIsNone(modelstate.qwen4_ple_part(b, "q8", []))
 
 
+class DownloadExtra(unittest.TestCase):
+    """The option's download figure is what choosing it really adds (the coordinator, 12-15: "+41 GB download" next to a total going 39 -> 59 GB read as a contradiction): ONE function,
+    qwen4_family.ple_download_extra_bytes, for the app's option and total, the TUI notice and setup's question and line."""
+
+    def test_the_extra_is_the_swap_with_each_table_counted_only_when_it_is_not_on_the_disk(self):
+        b = "GSQ-RCO-IQ3_S"
+        q8, bf = F.gguf_files(b)["shard2"][1], BF16[1]
+        for have, want in (({}, bf - q8), ({"ple_bf16"}, -q8), ({"shard2"}, bf), ({"ple_bf16", "shard2"}, 0)):
+            self.assertEqual(F.ple_download_extra_bytes(b, "bf16", lambda r, h=have: r in h), want, have)
+        self.assertEqual(F.ple_download_extra_bytes(b, "default", lambda r: False), 0)
+        self.assertEqual(F.ple_download_extra_bytes("UD-Q4_K_XL", "bf16", lambda r: False), 0)
+        self.assertEqual(F.ple_download_extra_bytes(b, "bf16", lambda r: False),
+                         round((setup.qwen4_gguf_download_gb(build=b, ple="bf16") - setup.qwen4_gguf_download_gb(build=b)) * 1e9))     # = setup's own download figures
+        self.assertEqual(F.ple_extra_words(bf - q8), "+19 GB download")
+        self.assertEqual(F.ple_extra_words(-q8), "+0 GB download")
+        self.assertEqual(F.ple_extra_words(bf), "+41 GB download")
+
+    def test_setup_and_the_launch_notice_say_the_computed_extra(self):
+        b = "GSQ-RCO-IQ3_S"
+        with tempfile.TemporaryDirectory() as d:
+            have = setup.qwen4_ple_have(SimpleNamespace(), b, Path(d), False)
+            self.assertEqual(F.ple_extra_words(F.ple_download_extra_bytes(b, "bf16", have)), "+19 GB download")
+            from strata_cli.launch import settings as S
+            with mock.patch("strata_control.drafting.default_data_dir", lambda: None):
+                notices = S.check_qwen4(S.LaunchSettings(family=F.FAMILY, model=b, ple="bf16", data_dir=d), vram_gb=12, ram_gb=64, vendor="nvidia",
+                                        cards=[{"vendor": "nvidia", "arch": 120, "vram_gb": 12}])
+            texts = [n.text for n in notices]
+            self.assertIn(f"Full-precision word table. {F.PLE_BF16_LINE} +19 GB download.", texts)
+            (Path(d) / "models" / F.FAMILY).mkdir(parents=True)
+            real = F.gguf_files
+
+            def small_q8(build=None):                                                                  # the standard table already in the data folder: the full one adds its whole size
+                out = dict(real(build))
+                out["shard2"] = (out["shard2"][0], 3) + tuple(out["shard2"][2:])
+                return out
+            (Path(d) / "models" / F.FAMILY / F.gguf_files(b)["shard2"][0]).write_bytes(b"123")
+            with mock.patch.object(F, "gguf_files", small_q8), mock.patch("strata_control.drafting.default_data_dir", lambda: None):
+                texts = [n.text for n in S.check_qwen4(S.LaunchSettings(family=F.FAMILY, model=b, ple="bf16", data_dir=d), vram_gb=12, ram_gb=64, vendor="nvidia",
+                                                       cards=[{"vendor": "nvidia", "arch": 120, "vram_gb": 12}])]
+            self.assertIn(f"Full-precision word table. {F.PLE_BF16_LINE} +41 GB download.", texts)
+        src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
+        self.assertIn('qwen4_family.ple_extra_words(qwen4_family.ple_download_extra_bytes(model, w["id"], have))', src)            # the first-install question
+        self.assertIn("A full-precision one is also offered (--ple bf16, {qwen4_family.ple_extra_words(extra)})", src)             # the install's line
+        self.assertNotIn("GB download\" if w[\"id\"]", src)
+
+
 class PleChoice(unittest.TestCase):
     def test_the_rows_that_offer_bf16(self):
         self.assertEqual(sorted(b for b in F.GGUF_BUILDS if F.gguf_ple_options(b)), sorted(WITH_CHOICE))
@@ -423,7 +469,7 @@ class PleChoice(unittest.TestCase):
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, 256.0))
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "default", 16.0, 32.0))
         self.assertIsNone(qwen4_fit.ple_stream_note(b, "bf16", 16.0, None))
-        self.assertEqual(F.PLE_BF16_LINE, "Up to a few percent closer to the original model on Q4_K_S, no change on the smallest builds.")      # golden KL Q4_K_S -5.3% CUDA / -1.6% HIP, Q3_K_XXS none
+        self.assertEqual(F.PLE_BF16_LINE, "Slightly closer to the original model on the larger builds (up to a few percent on Q4_K_S), no change on the smallest.")      # the coordinator's newest wording (12-15)
         mac_bf16 = setup.qwen4_gguf_advise(None, 16.0, unified=True, mac=True, build=b, ple="bf16")
         mac_own = setup.qwen4_gguf_advise(None, 16.0, unified=True, mac=True, build=b)
         self.assertEqual((mac_bf16["mode"], mac_bf16["ram_need_gib"], mac_bf16["ple_note"]), (mac_own["mode"], mac_own["ram_need_gib"], None))   # the Mac plan is the build's own

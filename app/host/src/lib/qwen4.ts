@@ -121,6 +121,10 @@ export function qwen4OnMainPatch(on: boolean, prevEnv?: Record<string, string> |
   return next;
 }
 
+/** What choosing a word table really adds to the download, for its option's words: Control's download_extra_gb (the chosen table INSTEAD of the build's own, each counted only when it is not on
+ *  the disk), never below 0.  withWordTable moves the total by the same figure, so the option and the total always agree. */
+export const wordTableExtraGb = (o: { gb?: number; download_extra_gb?: number }): number => Math.max(0, Number(o.download_extra_gb ?? o.gb) || 0);
+
 /** The Models card with the chosen word table (PLE) of a kquants build or GSQ-RCO-IQ3_S: the download total changes by what setup really fetches (the chosen table INSTEAD of the build's own:
  *  Control's ple_options[].download_extra_gb, which can be negative), and the memory line adds the RAM it takes where this PC holds it in RAM (ram_extra_gb: the same plan as setup and the TUI).
  *  The build's own table, or no choice: the figures as they are. */

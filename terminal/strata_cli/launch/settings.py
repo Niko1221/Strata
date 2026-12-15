@@ -596,6 +596,25 @@ def _qwen4_download_left_gb(model_path: str, files: list[str]) -> float:
         return 0.0
 
 
+def _qwen4_model_dirs(s: LaunchSettings) -> list:
+    """Where this launch's Qwen4 GGUF files are or go: the person's own folder, --data-dir's and the default data folder's models/qwen4-35b-a3b (for ple_have_in)."""
+    from strata_control import qwen4_family
+    out = []
+    if s.model_path:
+        p = Path(s.model_path).expanduser()
+        out.append(p if p.is_dir() else p.parent)
+    if s.data_dir:
+        out.append(Path(s.data_dir).expanduser() / "models" / qwen4_family.FAMILY)
+    try:
+        from strata_control.drafting import default_data_dir
+        d = default_data_dir()
+        if d:
+            out.append(Path(d) / "models" / qwen4_family.FAMILY)
+    except Exception:                                        # noqa: BLE001 - a notice never fails on this
+        pass
+    return out
+
+
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
     """Qwen4-35B-A3B's GGUF builds (Unsloth's UD-* and ISTA-DASLab's GSQ-RCO-*; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
     the --ple word that does not apply, and the Loop help."""
@@ -625,9 +644,10 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
     if s.ple in ("default", "bf16") and qwen4_family.gguf_ple_options(build):          # the word table choice of the kquants builds and GSQ-RCO-IQ3_S: what it costs, and the one line when this PC streams it
         if s.ple == "bf16":
-            size = qwen4_fit.gguf_ple_bytes(build, "bf16") / 1e9
+            have = qwen4_family.ple_have_in(build, _qwen4_model_dirs(s))
+            extra = qwen4_family.ple_download_extra_bytes(build, "bf16", have)          # THE figure (the app's option and total, setup's question use the same function)
             note = qwen4_fit.ple_stream_note(build, "bf16", None if unified else vram_gb, ram_gb, unified=bool(unified), mac=v == "apple", ctx=s.context, kv=kv)
-            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}. {qwen4_family.PLE_BF16_LINE} +{size:.0f} GB download.", note or ""))
+            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}. {qwen4_family.PLE_BF16_LINE} {qwen4_family.ple_extra_words(extra)}.", note or ""))
     elif s.ple in ("default", "bf16"):
         out.append(Notice("warn", f"--ple {s.ple} is not offered for {title}: it runs with its own PLE table.", ""))
     elif s.ple:
