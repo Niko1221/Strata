@@ -1520,9 +1520,14 @@ def ple_have_own(build, dirs):
     return have
 
 
-def ple_extra_words(extra_bytes: int) -> str:
-    """The option's download words: "+19 GB download" (never below +0)."""
-    return f"+{max(0, extra_bytes) / 1e9:.0f} GB download"
+def ple_extra_words(extra_bytes: int, total_bytes: int | None = None) -> str:
+    """The option's download words, never below +0.  With the standard choice's download total (`total_bytes`), the extra is the difference of the two totals as they are SHOWN (whole GB), so
+    the numbers a person sees add up (the coordinator, 12-15: 39 -> 59 GB beside "+19"); the app does the same (lib/qwen4.ts wordTableShownExtra)."""
+    if total_bytes is None:
+        return f"+{max(0, extra_bytes) / 1e9:.0f} GB download"
+    whole = lambda b: int(max(0, b) / 1e9 + 0.5)                            # half up, as the app's Math.round
+    shown = whole(total_bytes + extra_bytes) - whole(total_bytes)
+    return f"+{max(0, shown)} GB download"
 
 
 def ple_choice_words(build=None) -> list[dict]:

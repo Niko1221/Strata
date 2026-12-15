@@ -12740,7 +12740,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         psize = qwen4_family.gguf_files(model)[ple_role][1]
         extra = qwen4_family.ple_download_extra_bytes(model, "bf16", qwen4_ple_have(a, model, folder, own))
         say(f"  {qwen4_family.PLE_CHOICE_LABELS[ple_choice]} ({psize / 1e9:.1f} GB)." + ("" if ple_choice != "default" else
-            f" A full-precision one is also offered (--ple bf16, {qwen4_family.ple_extra_words(extra)}): {qwen4_family.PLE_BF16_LINE}"))
+            f" A full-precision one is also offered (--ple bf16, {qwen4_family.ple_extra_words(extra, round(qwen4_gguf_download_gb(build=model) * 1e9))}): {qwen4_family.PLE_BF16_LINE}"))
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
@@ -13909,7 +13909,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         have = qwen4_ple_have(a, model, qwen4_folder(a), bool(getattr(a, "gguf_dir", None)))
         for i, w in enumerate(words, 1):
             note = qwen4_fit.ple_stream_note(model, w["id"], None if unified else vram_gib, ram_gib, unified=unified, mac=backend == "metal", ctx=ctx) if w["id"] != "default" else None
-            size = f"{w['bytes'] / 1e9:.1f} GB" if w["id"] == "default" else qwen4_family.ple_extra_words(qwen4_family.ple_download_extra_bytes(model, w["id"], have))
+            size = f"{w['bytes'] / 1e9:.1f} GB" if w["id"] == "default" else qwen4_family.ple_extra_words(qwen4_family.ple_download_extra_bytes(model, w["id"], have),
+                                                                                                           round(qwen4_gguf_download_gb(build=model) * 1e9))
             say(f"  {i}) {w['label']} ({size})" + ("   (recommended)" if w["id"] == "default" else "") + (f"   {note}" if note else ""))
         a.ple = words[int(ask("Word table?", [str(i) for i in range(1, len(words) + 1)], "1", a.yes)) - 1]["id"]
     folder = qwen4_folder(a)

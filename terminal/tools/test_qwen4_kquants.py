@@ -393,6 +393,15 @@ class DownloadExtra(unittest.TestCase):
         self.assertEqual(F.ple_extra_words(bf - q8), "+19 GB download")
         self.assertEqual(F.ple_extra_words(-q8), "+0 GB download")
         self.assertEqual(F.ple_extra_words(bf), "+41 GB download")
+        # the shown extra = the difference of the two totals AS SHOWN (whole GB, half up as the app's Math.round), including the on-disk cases
+        total = round(setup.qwen4_gguf_download_gb(build=b) * 1e9)
+        whole = lambda n: int(max(0, n) / 1e9 + 0.5)
+        for extra in (bf - q8, -q8, bf, 0):
+            self.assertEqual(F.ple_extra_words(extra, total), f"+{max(0, whole(total + extra) - whole(total))} GB download", extra)
+        self.assertEqual((whole(total), whole(total + bf - q8)), (39, 59))
+        self.assertEqual(F.ple_extra_words(bf - q8, total), "+20 GB download")
+        src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
+        self.assertEqual(src.count("round(qwen4_gguf_download_gb(build=model) * 1e9)"), 2)                    # the first-install question and the install's line
 
     def test_setup_and_the_launch_notice_say_the_computed_extra(self):
         b = "GSQ-RCO-IQ3_S"
@@ -404,7 +413,7 @@ class DownloadExtra(unittest.TestCase):
                 notices = S.check_qwen4(S.LaunchSettings(family=F.FAMILY, model=b, ple="bf16", data_dir=d), vram_gb=12, ram_gb=64, vendor="nvidia",
                                         cards=[{"vendor": "nvidia", "arch": 120, "vram_gb": 12}])
             texts = [n.text for n in notices]
-            self.assertIn(f"Full-precision word table. {F.PLE_BF16_LINE} +19 GB download.", texts)
+            self.assertIn(f"Full-precision word table. {F.PLE_BF16_LINE} +20 GB download.", texts)          # 59 - 39 GB: the shown totals (58.5 rounds up)
             (Path(d) / "models" / F.FAMILY).mkdir(parents=True)
             real = F.gguf_files
 
@@ -484,11 +493,11 @@ class OwnFolderFullTable(unittest.TestCase):
             (own / F.gguf_files(b)["shard1"][0]).write_bytes(b"x")
             cat = mock.Mock()
             cat.data_dir.return_value = str(Path(td) / "data")
-            st = modelstate.assess(cat, F.FAMILY, b, vision="off", model_path=str(own / F.gguf_files(b)["shard1"][0]), mtp="off", ple="default")
+            st = modelstate.assess(cat, F.FAMILY, b, vision="off", model_path=str(own / F.gguf_files(b)["shard1"][0]), rows=[], mtp="off", ple="default")
             self.assertEqual([(p.kind, p.label, p.gb) for p in st.parts], [("ple", "the standard word table", round(F.gguf_files(b)["shard2"][1] / 1e9, 1))])
             (own / "ngram").mkdir()
             (own / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf").write_bytes(b"x")
-            st = modelstate.assess(cat, F.FAMILY, b, vision="off", model_path=str(own / F.gguf_files(b)["shard1"][0]), mtp="off", ple="default")
+            st = modelstate.assess(cat, F.FAMILY, b, vision="off", model_path=str(own / F.gguf_files(b)["shard1"][0]), rows=[], mtp="off", ple="default")
             self.assertEqual(st.parts, [])
 
     def test_an_own_folder_with_the_table_downloads_nothing(self):
