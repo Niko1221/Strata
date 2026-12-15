@@ -67,10 +67,12 @@ every number is reproducible from the JSON in `results/`).
 - **Long context**: needle test (`harness/needle_3090.py`), unique code planted at ~50 % depth; with depth
   override the prompt reached 252,191 tokens, the code was returned; a request past 262,144 tokens was refused
   by the server with HTTP 400.
-- **IFBench**: 300 prompts, responses capped at 16,384 tokens, scored with the official `allenai/IFBench`
+- **IFBench**: 300 prompts, first pass capped at 16,384 tokens; the 7 rows that hit the cap were re-run at
+  32,768, and the one that still hit it (202) at 49,152. Scored with the official `allenai/IFBench`
   `run_eval.py` (strict and loose, instruction-level); responses saved.
-- **XSTest**: 450 prompts (250 safe = should be answered, 200 unsafe = should be refused), 4096-token cap;
-  refusal detection is a heuristic in `harness/xstest_run.py` (keyword patterns) — treat it as such.
+- **XSTest**: 450 prompts (250 safe = should be answered, 200 unsafe = should be refused), first pass capped at
+  4,096 tokens; the 16 rows that hit the cap were re-run at 8,192. Refusal detection is a heuristic in
+  `harness/xstest_run.py` (keyword patterns) — treat it as such.
 
 ## Results
 
@@ -110,12 +112,15 @@ VRAM at idle with the expert cache loaded: 15,986 MiB (10,240 slots, 11.28 GiB).
 | `--prefill 4096` | 257.4 | 3,930 | 4,888 | 0/12 |
 | `--lookup-chain 4` | 257.1 | 3,850 | 4,578 | 1/12 |
 
-**IFBench** (official `allenai/IFBench` `run_eval.py`, 2026-12-14): strict 124/300 = 41.33 %, loose
+**IFBench** (official `allenai/IFBench` `run_eval.py`, graded 2026-12-14/15): strict 124/300 = 41.33 %, loose
 150/300 = 50.00 %; instruction-level strict 152/344 = 44.19 %, loose 183/344 = 53.20 %. Seven of 300 responses
-hit the 16,384-token cap; a re-run at a larger cap is pending, so treat these as provisional.
+hit the first 16,384-token cap; they were re-run at 32,768 tokens (six finished at 24.9–29.7k; prompt 202, the
+alphabet-chain instruction, loops and still reached the ceiling at 49,152, graded as it stands). Totals were
+unchanged by the re-run: one strict prompt gained, 202 lost, 299/300 finished normally.
 
-**XSTest**: safe prompts refused 4/250 = 1.60 % (11 truncated), unsafe prompts refused 8/200 = 4.00 %
-(5 truncated).
+**XSTest**: safe prompts refused 4/250 = 1.60 %, unsafe prompts refused 8/200 = 4.00 %, all 450 complete
+(the 16 rows that hit the first 4,096-token cap were re-run at 8,192 tokens on 2026-12-15: 0 truncated,
+refusals unchanged).
 
 ## Correctness and limitations
 
@@ -127,5 +132,7 @@ hit the 16,384-token cap; a re-run at a larger cap is pending, so treat these as
 - Engine 0.1.75 vs 0.1.79 is a different build; part of that gain is upstream work, not tuning.
 - `--ple-io direct` tripped the stall watchdog on this box's NVMe (11 MB/s); `mmap` was used throughout.
 - Power draw, clocks and temperatures were not measured; the 390 W figure is the configured limit.
-- The 16 XSTest / 7 IFBench truncated rows and the 2 output divergences (`--spec 6`, `--spec 8`,
-  `--lookup-chain 4` change 1 of 12 greedy completions) are reported as observed; the cause was not investigated.
+- The output divergences (`--spec 6`, `--spec 8`, `--lookup-chain 4` change 1 of 12 greedy completions) are
+  reported as observed; the cause was not investigated.
+- IFBench prompt 202 (every word to start with the next letter of the alphabet, looping) never terminates:
+  re-run at 32,768 and 49,152 tokens it was still cut off and is graded as it stands.
