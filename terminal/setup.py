@@ -11643,6 +11643,12 @@ def qwen4_folder(a) -> Path:
     return Path(getattr(a, "models_dir", None) or (home() / "models")) / qwen4_family.FAMILY
 
 
+def qwen4_strata_folder(a) -> Path:
+    """Strata's own folder of the family (<models>/qwen4-35b-a3b), also when the person's own folder is used (--gguf-dir): where a file setup downloads for them goes (the full-precision word
+    table, the Mac draft layer), so their folder is never written to."""
+    return Path(getattr(a, "models_dir", None) or (home() / "models")) / qwen4_family.FAMILY
+
+
 def qwen4_offered(a=None) -> bool:
     """Is Qwen4-35B-A3B in the menu: released (data/qwen4-sources.json), a source set by hand (STRATA_QWEN4_SOURCE), STRATA_QWEN4_SHOW=1, or a model file already in the folder.  Unreleased
     with none of those, nothing is offered."""
@@ -12033,6 +12039,14 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         alt = qwen4_gguf_own_file(role, folder, build)         # the person's own Unsloth folder keeps shard 2 under its own quant's name (#7881)
         if alt is not None:
             dst, base = alt, alt.name
+    if own and mapped is None and role in {o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values()} and not qwen4_gguf_have(a, dst, size):
+        # a word table the person CHOSE (--ple bf16) that is not in their folder: downloaded from its public repo into Strata's family folder, never into theirs (resumable, checked against its
+        # pin), as the Mac draft layer is (4090 live check, 12-15: an own-folder install stopped with "...-ngram-BF16.gguf is missing", and the kquants exist only as own-folder installs for now)
+        home_dir = qwen4_strata_folder(a)
+        home_dir.mkdir(parents=True, exist_ok=True)
+        if not qwen4_gguf_have(a, home_dir / base, size):
+            say(f"  {base} is not in {folder}: it is downloaded into {home_dir} (your folder is not changed).")
+        folder, own, dst = home_dir, False, home_dir / base
     if qwen4_gguf_have(a, dst, size):
         ok(f"{base} already downloaded")
         if role == "shard1" and build in qwen4_family.GSQ_BUILDS and not own and sha:
@@ -12709,7 +12723,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if ple_choice != "default" and not ple_explicit:                 # the saved choice: used when its table is on the disk; a start or a settings change never downloads a missing one (only the person's own word does)
         pname, psize = qwen4_family.gguf_files(model)[ple_role][:2]
         here = folder / pname.rsplit("/", 1)[-1]
-        if not qwen4_gguf_have(a, here, psize) and not (own and qwen4_gguf_own_file(ple_role, folder, model)):
+        if not qwen4_gguf_have(a, here, psize) and not (own and (qwen4_gguf_own_file(ple_role, folder, model) or qwen4_gguf_have(a, qwen4_strata_folder(a) / here.name, psize))):
             say(f"  The full-precision word table ({pname.rsplit('/', 1)[-1]}) is not on this computer now, so the standard one is used. Choose it again to download it (--ple bf16).")
             ple_choice, ple_role = "default", "shard2"
     kv = kv or qwen4_family.kv_default(model)
@@ -13026,7 +13040,7 @@ def qwen4_engine_first(a, fam, gpu, hip, amd, cuda_tk, backend: str):
 
 def qwen4_ple_have(a, model, folder: Path, own: bool):
     """`have(role)` for qwen4_family.ple_download_extra_bytes as this install sees it: the file in the folder (or its ngram/), or the person's own copy (qwen4_gguf_own_file)."""
-    plain = qwen4_family.ple_have_in(model, [folder])
+    plain = qwen4_family.ple_have_in(model, [folder, qwen4_strata_folder(a)] if own else [folder])
 
     def have(role) -> bool:
         return plain(role) or bool(own and qwen4_gguf_own_file(role, folder, model))

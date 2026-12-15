@@ -5,6 +5,7 @@ and engine versions, the Mac gate), the full-precision BF16 table as a choice (w
 """
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -420,6 +421,68 @@ class DownloadExtra(unittest.TestCase):
         self.assertIn('qwen4_family.ple_extra_words(qwen4_family.ple_download_extra_bytes(model, w["id"], have))', src)            # the first-install question
         self.assertIn("A full-precision one is also offered (--ple bf16, {qwen4_family.ple_extra_words(extra)})", src)             # the install's line
         self.assertNotIn("GB download\" if w[\"id\"]", src)
+
+
+class OwnFolderFullTable(unittest.TestCase):
+    """4090 live check (12-15): `--gguf-dir <own folder> --ple bf16` stopped with "...-ngram-BF16.gguf is missing"; while KQ_PUBLIC is False the kquants exist only as own-folder installs, so
+    their full-precision table could never be had.  The chosen table now downloads from its public repo into Strata's family folder (never the person's), checked against its pin."""
+
+    def _fetch(self, own: Path, strata: Path, build="GSQ-RCO-Q4_K_S"):
+        got = []
+
+        def download(url, dst, base, **kw):
+            got.append((url, Path(dst)))
+            Path(dst).write_bytes(b"table")
+        a = argparse.Namespace(gguf_dir=str(own), models_dir=str(strata), gguf_file=None)
+        quiet = dict(say=lambda *x, **k: None, ok=lambda *x, **k: None, warn=lambda *x, **k: None)
+        with mock.patch.multiple(setup, download=download, verify_sha256=lambda *x, **k: None, **quiet), \
+                mock.patch.object(setup, "qwen4_auto_plan", lambda urls, role, build, size: (urls, (), None)):
+            path = setup.qwen4_gguf_fetch(a, "ple_bf16", own, True, build)
+        return path, got
+
+    def test_an_own_folder_without_the_table_downloads_it_into_strata_s_folder(self):
+        for b in ("GSQ-RCO-Q4_K_S", "GSQ-RCO-IQ3_S"):
+            with tempfile.TemporaryDirectory() as d:
+                own, strata = Path(d) / "own", Path(d) / "models"
+                own.mkdir()
+                (own / F.gguf_files(b)["shard1"][0]).write_bytes(b"x")
+                path, got = self._fetch(own, strata, b)
+                self.assertEqual(path, strata / F.FAMILY / BF16[0], b)
+                self.assertEqual(len(got), 1, b)
+                self.assertTrue(got[0][0].endswith("/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/57c1c9fe6aeb68330d48cbe970f17e514896ba88/ngram/" + BF16[0]), got)   # the public repo, pinned
+                self.assertEqual(sorted(x.name for x in own.iterdir()), [F.gguf_files(b)["shard1"][0]], b)                                   # the person's folder is not written to
+                path2, got2 = self._fetch(own, strata, b)                                                                                   # a second run: it is there now
+                self.assertEqual((path2, got2), (strata / F.FAMILY / BF16[0], []))
+        self.assertFalse(F.KQ_PUBLIC)                                                                                                       # the committed tree: works with the private kquants
+
+    def test_an_own_folder_with_the_table_downloads_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            own, strata = Path(d) / "own", Path(d) / "models"
+            (own / "ngram").mkdir(parents=True)
+            (own / "ngram" / BF16[0]).write_bytes(b"x")
+            path, got = self._fetch(own, strata)
+            self.assertEqual((path, got), (own / "ngram" / BF16[0], []))
+            self.assertFalse((strata / F.FAMILY).exists())
+
+    def test_the_saved_choice_and_the_figures_see_the_table_in_strata_s_folder(self):
+        src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
+        self.assertIn("qwen4_gguf_have(a, qwen4_strata_folder(a) / here.name, psize)", src)
+        b = "GSQ-RCO-Q4_K_S"
+        with tempfile.TemporaryDirectory() as d:
+            own, strata = Path(d) / "own", Path(d) / "models"
+            own.mkdir()
+            a = argparse.Namespace(gguf_dir=str(own), models_dir=str(strata), gguf_file=None)
+            self.assertEqual(F.ple_download_extra_bytes(b, "bf16", setup.qwen4_ple_have(a, b, own, True)), BF16[1] - F.gguf_files(b)["shard2"][1])
+            real = F.gguf_files
+
+            def small(build=None):
+                out = dict(real(build))
+                out["ple_bf16"] = (out["ple_bf16"][0], 5) + tuple(out["ple_bf16"][2:])
+                return out
+            (strata / F.FAMILY).mkdir(parents=True)
+            (strata / F.FAMILY / BF16[0]).write_bytes(b"12345")
+            with mock.patch.object(F, "gguf_files", small):
+                self.assertEqual(F.ple_download_extra_bytes(b, "bf16", setup.qwen4_ple_have(a, b, own, True)), -F.gguf_files(b)["shard2"][1])
 
 
 class PleChoice(unittest.TestCase):
