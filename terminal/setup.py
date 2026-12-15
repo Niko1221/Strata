@@ -1135,11 +1135,31 @@ def warn(msg):
     event("warning", message=str(msg))
 
 
+#: True while a download source is tried and another source follows it (next_source_follows): a fail() then ends only that source - the caller's
+#: loop says "trying the next one" - so neither "Setup stopped" nor an error event is given for it (QA 0.2.32: ModelScope's SSL EOF, then Hugging Face worked).
+_NEXT_SOURCE = [False]
+
+
+@contextlib.contextmanager
+def next_source_follows(follows: bool):
+    """Around one source attempt of a download loop: `follows` = another source is tried if this one fails."""
+    before = _NEXT_SOURCE[0]
+    _NEXT_SOURCE[0] = bool(follows)
+    try:
+        yield
+    finally:
+        _NEXT_SOURCE[0] = before
+
+
 def fail(msg, hint=None, **detail):
-    """Stop setup with exit code 1. ``detail``: machine fields of the --output jsonl error event (kind="no_space" with free_bytes / needed_bytes)."""
+    """Stop setup with exit code 1. ``detail``: machine fields of the --output jsonl error event (kind="no_space" with free_bytes / needed_bytes).
+    Inside next_source_follows(True) only that source ends: the [X] line is printed, the event is a warning, and the caller tries the next source."""
     say(f"\n  [X]  {msg}")
     if hint:
         say(f"       {hint}")
+    if _NEXT_SOURCE[0]:
+        event("warning", message=str(msg), hint=hint, **detail)
+        sys.exit(1)
     say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
     event("error", message=str(msg), hint=hint, exit_code=1, **detail)
     sys.exit(1)
@@ -11026,18 +11046,19 @@ def hy4_fetch(a, name: str, folder: Path, own: bool) -> Path:
         if not urls:
             continue
         try:
-            if len(urls) == 1:
-                download(urls[0], dst, name)
-            else:
-                parts = []
-                for j, u in enumerate(urls, 1):
-                    p = folder / f"{name}.part-{j:02d}"
-                    download(u, p, f"{name} (part {j} of {len(urls)})")
-                    parts.append(p)
-                say(f"  joining {len(parts)} parts of {name} ...")
-                hy4_family.join_parts(parts, dst)
-                mark(dst)
-            hy4_verify(dst, name, own)
+            with next_source_follows(i + 1 < len(srcs)):
+                if len(urls) == 1:
+                    download(urls[0], dst, name)
+                else:
+                    parts = []
+                    for j, u in enumerate(urls, 1):
+                        p = folder / f"{name}.part-{j:02d}"
+                        download(u, p, f"{name} (part {j} of {len(urls)})")
+                        parts.append(p)
+                    say(f"  joining {len(parts)} parts of {name} ...")
+                    hy4_family.join_parts(parts, dst)
+                    mark(dst)
+                hy4_verify(dst, name, own)
             return dst
         except SystemExit as e:                        # fail() ended this source: the next one gets its turn
             last = e
@@ -11259,11 +11280,12 @@ def ling32_fetch(a, name: str, folder: Path, own: bool) -> Path:
         if not urls:
             continue
         try:
-            if len(urls) == 1:
-                download(urls[0], dst, name)
-            else:                                      # a file hosted in parts (kind "http-parts"): one part at a time, each joined as it arrives and then removed
-                ling32_fetch_parts(urls, name, folder, dst)
-            ling32_verify(dst, name, own)
+            with next_source_follows(i + 1 < len(srcs)):
+                if len(urls) == 1:
+                    download(urls[0], dst, name)
+                else:                                      # a file hosted in parts (kind "http-parts"): one part at a time, each joined as it arrives and then removed
+                    ling32_fetch_parts(urls, name, folder, dst)
+                ling32_verify(dst, name, own)
             return dst
         except SystemExit as e:                        # fail() ended this source: the next one gets its turn
             last = e
@@ -12102,7 +12124,8 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         for i, url in enumerate(urls):
             try:
                 dl_kw = {"also": earlier, "also_note": also_note} if earlier else {}
-                download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, **dl_kw)
+                with next_source_follows(i + 1 < len(urls)):
+                    download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, **dl_kw)
                 last = None
                 break
             except SourceTooSlow as e:                 # the other source was measured faster: the same file continues there, what came is kept

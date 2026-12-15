@@ -1,0 +1,101 @@
+"""0.2.32 QA: a download whose first source fails (ModelScope: SSL EOF) and whose next source works printed "Setup stopped. Fix the item above and run it
+again" before it went on and finished (exit 0).  Inside a source loop with another source to come (setup.next_source_follows), fail() ends only that
+source: its [X] line is said, the event is a warning, and the loop's own "trying the next one" line follows.  The last source's failure (and every other
+fail()) still stops setup as before."""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent))
+import setup  # noqa: E402
+
+STOP = "Setup stopped. Fix the item above"
+
+
+class FailInsideASourceLoop(unittest.TestCase):
+    def said(self, fn):
+        lines, events = [], []
+        with mock.patch.object(setup, "say", side_effect=lambda m="": lines.append(str(m))), \
+                mock.patch.object(setup, "event", side_effect=lambda name, **f: events.append(name)):
+            with self.assertRaises(SystemExit) as cm:
+                fn()
+        return "\n".join(lines), events, cm.exception.code
+
+    def test_a_next_source_means_no_stop_line_and_a_warning_event(self):
+        def go():
+            with setup.next_source_follows(True):
+                setup.fail("cannot reach www.modelscope.cn (EOF occurred in violation of protocol)", "check your internet connection")
+        text, events, code = self.said(go)
+        self.assertIn("[X]  cannot reach www.modelscope.cn", text)
+        self.assertNotIn(STOP, text)
+        self.assertEqual((events, code), (["warning"], 1))
+
+    def test_the_last_source_and_a_plain_fail_still_stop(self):
+        for follows in (False, None):
+            def go(follows=follows):
+                if follows is None:
+                    setup.fail("the disk is full")
+                else:
+                    with setup.next_source_follows(follows):
+                        setup.fail("cannot reach huggingface.co")
+            text, events, code = self.said(go)
+            self.assertIn(STOP, text, follows)
+            self.assertEqual((events, code), (["error"], 1), follows)
+
+    def test_the_flag_is_restored_after_the_attempt(self):
+        with setup.next_source_follows(True):
+            with setup.next_source_follows(False):
+                self.assertFalse(setup._NEXT_SOURCE[0])
+            self.assertTrue(setup._NEXT_SOURCE[0])
+        self.assertFalse(setup._NEXT_SOURCE[0])
+
+
+class TheFallbackPath(unittest.TestCase):
+    def test_modelscope_fails_hugging_face_works_and_no_stop_line_is_said(self):
+        """ling32_fetch with two sources: the first download fails as setup.download fails on an SSL EOF, the second writes the file."""
+        lines = []
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+
+            def download(url, dst, what, **kw):
+                if "modelscope" in url:
+                    setup.fail(f"cannot reach {url.split('/')[2]} (EOF occurred in violation of protocol)", "check your internet connection and run it again")
+                Path(dst).write_bytes(b"x")
+
+            with mock.patch.object(setup, "say", side_effect=lambda m="": lines.append(str(m))), \
+                    mock.patch.object(setup.ling32_family, "sources", return_value=["ms", "hf"]), \
+                    mock.patch.object(setup.ling32_family, "urls_for", side_effect=lambda name, src: [f"https://{'www.modelscope.cn' if src == 'ms' else 'huggingface.co'}/x/{name}"]), \
+                    mock.patch.object(setup, "download", side_effect=download), \
+                    mock.patch.object(setup, "ling32_have", return_value=False), \
+                    mock.patch.object(setup, "ling32_verify", return_value=None):
+                got = setup.ling32_fetch(None, "model.gguf", folder, False)
+            self.assertTrue(got.is_file())
+        text = "\n".join(lines)
+        self.assertIn("cannot reach www.modelscope.cn", text)
+        self.assertIn("trying the next one", text)
+        self.assertNotIn(STOP, text)
+
+    def test_every_source_failing_still_stops_with_the_line(self):
+        lines = []
+        with tempfile.TemporaryDirectory() as d:
+            def download(url, dst, what, **kw):
+                setup.fail(f"cannot reach {url.split('/')[2]}", "check your internet connection and run it again")
+
+            with mock.patch.object(setup, "say", side_effect=lambda m="": lines.append(str(m))), \
+                    mock.patch.object(setup.ling32_family, "sources", return_value=["ms", "hf"]), \
+                    mock.patch.object(setup.ling32_family, "urls_for", side_effect=lambda name, src: [f"https://{src}.example/{name}"]), \
+                    mock.patch.object(setup, "download", side_effect=download), \
+                    mock.patch.object(setup, "ling32_have", return_value=False):
+                with self.assertRaises(SystemExit):
+                    setup.ling32_fetch(None, "model.gguf", Path(d), False)
+        self.assertEqual("\n".join(lines).count(STOP), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
