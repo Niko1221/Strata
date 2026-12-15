@@ -2069,7 +2069,7 @@ class Runner:
             raise LaunchError("No model was chosen.", "Choose a model, or use --model NAME (strata launch --help lists them).", 2)
         path, desc = self.installed_state()
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
-                and not getattr(self, "_layer_fetch", False):
+                and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False):     # (the draft-layer repair runs setup again: repair_qwen4_mtp)
             if self.installed_serves_request(path):
                 self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
@@ -3851,7 +3851,7 @@ class Runner:
         lines, then the start decides again. Offline (setup goes on without the layer) or a server that does not answer: the start goes on without, with
         the start's own line. Never stops the launch."""
         if self.is_native_strata_family():                   # no MTP layer to fetch: drafter is embedded in the .strata file
-            return base_path
+            return self.repair_qwen4_mtp(base_path) if self.is_qwen4() else base_path
         from strata_control import drafting
         try:
             cfg = read_config(base_path)
@@ -3873,6 +3873,37 @@ class Runner:
             return base_path
         finally:
             self._layer_fetch = False
+
+    def repair_qwen4_mtp(self, base_path: Path) -> Path:
+        """0.2.32, the owner's "Auto-repair on Load": a Qwen4 .strata tier on the main engine whose draft layer is missing while Drafting Auto means the MTP on this card
+        (strata_control/qwen4_mtp_repair.needed) runs setup again with Drafting still Auto; setup fetches the pinned layer, checks it, converts it and writes the run config's
+        draft-layer keys (install_qwen4_main, qwen4_main_repairs_drafter).  It never stops the start: offline, no room or an error leave the model starting without it."""
+        from strata_control import drafting, qwen4_mtp_repair
+        try:
+            cfg = read_config(base_path)
+            want = self.drafting_inputs(cfg)
+            vram = drafting.card_vram_mib(cfg, want.get("backend"), want.get("archs"))
+            if not qwen4_mtp_repair.needed(cfg, vram_gib=(float(vram) / 1024.0) if vram else None):
+                return base_path
+        except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
+            return base_path
+        self.emit("model", qwen4_mtp_repair.LOAD_LINE.format(gb=qwen4_mtp_repair.mtp_gb()), None)
+        self._qwen4_mtp_repair = True
+        try:
+            got = self.ensure_model()
+        except Cancelled:
+            raise
+        except LaunchError:                                  # the layer could not be had: the start goes on without it and says so
+            self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+            return base_path
+        finally:
+            self._qwen4_mtp_repair = False
+        try:
+            if not qwen4_mtp_repair.layer_present(read_config(got)):
+                self.emit("model", qwen4_mtp_repair.FAILED_LINE, None, level="warn")
+        except Exception:                                    # noqa: BLE001
+            pass
+        return got
 
     def note_setup_lines(self, lines: list[str]) -> None:
         """Remember that setup could not fetch the draft layer because this computer is offline: tools/mtp_fetch.py's own line (netpolicy "offline"),

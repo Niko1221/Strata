@@ -13434,7 +13434,10 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         if sidecar_err:
             fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
     main_here = all(qwen4_have(a, folder / n) for n in files)                        # the tier and its PLE table are already on the disk: a Load / Prepare of an existing model, not a fresh download
-    defer_mtp = mtp_mode != "off" and sidecar_path is None and qwen4_defer_drafter(a, mtp_mode, main_here)
+    defer_mtp = mtp_mode != "off" and sidecar_path is None and qwen4_defer_drafter(a, mtp_mode, main_here) and not (
+        qwen4_family.find_file(qwen4_family.MTP_FILE, None, [folder]) is None and qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, True, model, "metal"))      # the owner's repair (0.2.32): a missing draft layer under Auto is fetched
+    if mtp_mode != "off" and sidecar_path is None and not defer_mtp and qwen4_defer_drafter(a, mtp_mode, main_here):
+        say(QWEN4_MTP_REPAIR_LINE.format(gb=qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9))
     want = list(files) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and sidecar_path is None and not defer_mtp and not own else []) + ([qwen4_family.VISION_FILE] if vision and not own else [])
     left = 0.0
     for n in want:
@@ -14104,7 +14107,10 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         if sidecar_err:
             fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
     main_here = all(qwen4_have(a, folder / n) for n in files)                        # the tier and its PLE table are already on the disk: a Load / Prepare of an existing model, not a fresh download
-    defer_mtp = mtp_mode != "off" and sidecar_path is None and qwen4_defer_drafter(a, mtp_mode, main_here)
+    defer_mtp = mtp_mode != "off" and sidecar_path is None and qwen4_defer_drafter(a, mtp_mode, main_here) and not (
+        qwen4_family.find_file(qwen4_family.MTP_FILE, None, [folder]) is None and qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, unified, model, backend, (gpu or {}).get("name")))      # the owner's repair (0.2.32)
+    if mtp_mode != "off" and sidecar_path is None and not defer_mtp and qwen4_defer_drafter(a, mtp_mode, main_here):
+        say(QWEN4_MTP_REPAIR_LINE.format(gb=qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9))
     want = list(files) + ([qwen4_family.VISION_FILE] if vision and not own else []) + ([qwen4_family.MTP_FILE] if mtp_mode != "off" and sidecar_path is None and not defer_mtp and not own else []) + ([qwen4_family.LOOP_FILE] if loop_on and not own else [])
     for n in want:
         p = folder / n

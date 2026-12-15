@@ -727,6 +727,19 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    return true;}
   catch{if(job.state==='running'){job.drafterNote='The MTP drafter could not be downloaded.';emit();}return false;}/* one short line, not the installer's own text; Drafting below says what runs instead */
  }
+ /* 0.2.32, the owner's "Auto-repair on Load": a Qwen4 .strata tier on the main engine whose draft layer (MTP) is missing while Drafting Auto means the MTP on this card (Control's plan says
+    mtp_repair, strata_control/qwen4_mtp_repair.py) is repaired in the Load: the installer runs with Drafting still Auto (no --mtp word, so the choice stays Auto) and fetches only the missing
+    layer, checked against its pin, converts it and writes the run config's draft-layer keys (setup install_qwen4_main). It never stops the Load: offline, no room or an error leave the model
+    starting without the draft layer, with one plain line; the next Load tries again. */
+ const MTP_REPAIR_SUMMARY='The draft layer (MTP) is missing; downloading it once so replies use it again…';
+ const MTP_REPAIR_FAILED='The draft layer (MTP) could not be downloaded now, so the model starts without it. It is tried again at the next Load.';
+ async function repairMtpLayer(job,args,config){
+  const fam=snapshot.catalog?.families?.find(f=>f.sizes.some(s=>s.id===args.model)),size=fam?.sizes.find(s=>s.id===args.model);
+  if(!fam||!size)return false;
+  job.summary=MTP_REPAIR_SUMMARY;job.details=undefined;emit();
+  try{await install(job,{family:fam.family,model:size.model,vision:args.vision??(config.vision?'yes':'no'),drafterOnly:true});return true;}
+  catch{if(job.state==='running'){job.drafterNote=MTP_REPAIR_FAILED;emit();}return false;}
+ }
  /* Qwen replaced the draft layer of Qwen4-35B-A3B on 2026-12-07. A model set up before that holds the earlier one (the UD / GSQ-RCO GGUF builds' runtime folder, the tiers' MTP.strata): it still works, but the new one drafts better.
     Control (strata drafting refresh) makes it again, once, fetching only that layer; the earlier one stays in place until the new one is whole. It runs in the Load the person presses (no extra click), for a model whose draft layer
     is on, after the engines this load replaces are stopped (never while that model's engine runs: Control also refuses then). It never stops the load: no connection, no room, a wrong file, an error or the person's Stop leave the earlier
@@ -941,6 +954,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   let picturesNote=null;{const got=await ensurePictures(job,args,configFile,config,{missing:entry.picturesMissing===true});if(job.state!=='running')return;config=got.config;args=got.args;picturesNote=got.note;}
   /* One drafter per run (strata_control/drafting.py): switching to the MTP on a model set up for DFlash2 fetches the layer once, here; DFlash2 is fetched below. */
   let drafts=await draftPlan(args,configFile),noSplit=false;
+  /* Auto-repair on Load (0.2.32): a missing draft layer that Auto means to use here is fetched in this Load, whatever button started it; a Load that names another drafter choice does not */
+  if(packaged&&drafts?.mtp_repair===true&&drafts?.mtp_needed===true&&isQwen4(config)&&qwen4MtpChoice(config)==='auto'&&(args.values?.q4_mtp===undefined||args.values.q4_mtp==='auto')&&args.values?.drafting===undefined){
+   await repairMtpLayer(job,args,config);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
+   if(drafts?.mtp_needed===true){job.drafterNote=job.drafterNote??MTP_REPAIR_FAILED;}
+   job.summary='Loading the model…';job.details=undefined;emit();}
   if(args.downloadDrafter===true&&drafts?.mtp_needed===true&&(args.values?.drafting!==undefined||(drafts.split===true||args.firstLoad===true)&&(config.drafting==null||String(config.drafting).toLowerCase()==='auto'))){/* firstLoad: the load right after a setup (Prepare and load), whose plan listed the layer: Auto meaning the MTP on this card fetches it, as the Models screen does (QAGUI 0213) *//* the Models screen's own Load carries the choice; a plain Auto load fetches the layer too when Control says the all-cards split engine will take the start (it runs the MTP and nothing else): the same as the Terminal */await installMtpLayer(job,args,config);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
    /* the offline words say the model starts without a drafter: not when another drafter on this computer stands in (Control's plan names the one the start runs) */
    if(job.drafterNote===MTP_OFFLINE_NOTE&&typeof drafts?.drafter==='string'&&drafts.drafter!=='off'){job.drafterNote=undefined;emit();}

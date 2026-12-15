@@ -372,11 +372,18 @@ class Install(unittest.TestCase):
     @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)
     def test_a_tier_that_is_on_the_disk_never_fetches_the_draft_layer_with_drafting_auto(self):
         seed = (qwen4_family.build_file("Balanced"), qwen4_family.ple_file("Q4"))
-        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed)
+        with mock.patch.object(setup, "qwen4_main_repairs_drafter", return_value=False):            # where Auto does not mean the MTP: the 0.2.28 rule as it was
+            rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed)
         self.assertEqual(rc, 0)
         self.assertNotIn(qwen4_family.MTP_FILE, fetched)
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
+        with mock.patch.object(setup, "qwen4_main_repairs_drafter", return_value=True):             # the owner's repair (0.2.32): Auto means the MTP here and the file is missing: fetched once
+            rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed)
+        self.assertEqual(rc, 0)
+        self.assertIn(qwen4_family.MTP_FILE, fetched)
+        self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any("The draft layer (MTP) is missing; downloading it once" in s for s in says), says)
         rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed, mtp="on")          # named: fetched
         self.assertIn(qwen4_family.MTP_FILE, fetched)
         self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])

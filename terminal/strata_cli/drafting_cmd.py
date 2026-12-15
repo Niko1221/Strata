@@ -260,7 +260,23 @@ def _signals(a, want: dict) -> dict:
         return {"args": [], "vram_mib": None}
 
 
-HY4_DRAFTING_LINE = "Tencent Hy4-Flash has its DFly2 drafter built into the model file; no separate drafter download is needed."
+def _qwen4_mtp_repair(a, sig: dict) -> bool:
+    """Does this Qwen4 run config need its missing draft layer repaired at the Load (strata_control/qwen4_mtp_repair.needed)?  Never raises."""
+    try:
+        from strata_control import qwen4_mtp_repair
+        cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else None
+        vram = sig.get("vram_mib")
+        return qwen4_mtp_repair.needed(cfg, vram_gib=(float(vram) / 1024.0) if vram else None)
+    except Exception:                                        # noqa: BLE001 - an early question is never a reason to stop
+        return False
+
+
+def _qwen4_mtp_gb() -> float:
+    from strata_control import qwen4_mtp_repair
+    return round(qwen4_mtp_repair.mtp_gb(), 2)
+
+
+HY4_DRAFTING_LINE ="Tencent Hy4-Flash has its DFly2 drafter built into the model file; no separate drafter download is needed."
 INKLING_DRAFTING_LINE = ("Inkling-2-Mini's drafter is DFlash 2: dflash2.safetensors (0.55 GB) beside the model file. Setup and update download it; without it the model runs "
                              "with no drafter. This command downloads nothing for Inkling-2-Mini.")
 
@@ -357,7 +373,8 @@ def run(a) -> int:
     is_q4 = drafting.is_qwen4_model(want["model_name"], want["family"], args=sig.get("args"))
     needed = drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig)       # (the tuned drafter is a download of its own, where the set and the card use it)
     tuned_needed = drafting.needs_tuned(**want, **sig)
-    mtp_needed = False if is_q4 else (
+    q4_repair = _qwen4_mtp_repair(a, sig) if is_q4 else False      # 0.2.32: a main-route tier whose draft layer is missing while Auto means the MTP here (strata_control/qwen4_mtp_repair.py)
+    mtp_needed = q4_repair if is_q4 else (
         drafting.needs_mtp(**want, **sig) or (not needed and want["mtp_here"] is False and drafting.normalize(want["mode"]) != "off"
                                               and not drafting.intel_plain(want["backend"], want["model_name"])
                                               and drafting.decide(**want, **sig).drafter == "off")
@@ -371,7 +388,7 @@ def run(a) -> int:
             support = drafting.hardware_support(want["backend"], want["archs"], want["model_name"])
             plan_exe = drafting.installed_engine_exe(want["backend"])
         # serves: this computer's engine can run DFlash2 (the build has the code and the card is one it is made for); the app offers the choice only then
-        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": MTP_FETCH_GB if mtp_needed else 0.0,
+        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": (_qwen4_mtp_gb() if q4_repair else MTP_FETCH_GB) if mtp_needed else 0.0, "mtp_repair": q4_repair,
                   "serves": drafting.ENGINE_SERVES_DFLASH2 and support.can_run, "drafter": decision.drafter,
                   "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), **sig),
                   "split": bool(getattr(a, "_split", False)), "note": decision.note, "line": drafting.summary_line(decision), "support": support.level, "support_line": support.line}

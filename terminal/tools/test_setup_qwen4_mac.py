@@ -383,12 +383,18 @@ class Install(unittest.TestCase):
 
     def test_a_tier_that_is_on_the_disk_never_fetches_the_draft_layer_with_drafting_auto(self):
         seed = (F.build_file("Compact"), F.ple_file("Q4"))
-        rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed)
+        with mock.patch.object(setup, "qwen4_main_repairs_drafter", return_value=False):            # where Auto does not mean the MTP: the 0.2.28 rule as it was
+            rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed)
         self.assertEqual(rc, 0)
         self.assertNotIn(F.MTP_FILE, fetched)
         self.assertNotIn("qwen4_mtp_strata_to_gguf.py", [Path(c[1]).name for c in ran])            # no draft-layer conversion either
         self.assertNotIn(F.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed)              # the owner's repair (0.2.32): a Mac is a unified pool, Auto means the MTP: fetched once
+        self.assertEqual(rc, 0)
+        self.assertIn(F.MTP_FILE, fetched)
+        self.assertIn(F.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any("The draft layer (MTP) is missing; downloading it once" in s for s in says), says)
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed, mtp="on")    # named: fetched and converted
         self.assertIn(F.MTP_FILE, fetched)
         self.assertIn(F.MTP_CONFIG_KEY, w["cfg"])
