@@ -226,6 +226,7 @@
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/core/rtx30_firstuse.hpp"
 #include "strata/core/rtx30_q4_draft.hpp"
+#include "strata/core/rtx30_serving_policy.hpp"
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
 // STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
@@ -7063,6 +7064,45 @@ int main(int argc, char** argv) {
         }
     } conc_worker;
     conc_worker.device = primary_device;
+    // PR 12/13/14 (STRATA_RTX30_Q4 / _EXACT on discrete sm_86, OFF by default):
+    // Enable validated 0-ULP serving defaults (direct D2D slot copy + batchsync, slim slots, Shared KV CoW,
+    // concurrent read + disjoint Green Contexts with min_tokens=64, and DF2 active-slot cap >4) while honoring
+    // every explicit user environment override.
+    if (strata::core::rtx30_q4_active(primary_device) && o.serve && o.batch >= 2 && o.layer_split.empty()) {
+        auto set_rtx30_dflt = [](const char* k, const char* v) {
+#if defined(_WIN32)
+            if (std::getenv(k) == nullptr) _putenv_s(k, v);
+#else
+            setenv(k, v, 0);
+#endif
+        };
+        if (strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SLOT_DIRECT", true)) {
+            set_rtx30_dflt("STRATA_SLOT_COPY_DIRECT", "1");
+            set_rtx30_dflt("STRATA_SLOT_COPY_BATCHSYNC", "1");
+            set_rtx30_dflt("STRATA_SLOT_SLIM", "1");
+        }
+        if (o.kv_resident <= 0 && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SHARED_KV", true)) {
+            set_rtx30_dflt("STRATA_SHARED_KV_POOL", "1");
+            set_rtx30_dflt("STRATA_PREFIX_COW", "1");
+        }
+        if (o.no_prefill_borrow && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_GREEN_SERVE", true)) {
+            const auto card = strata::core::rtx30_q4_card_info(primary_device);
+            const int pf_sms = strata::core::rtx30_default_green_prefill_sms(card.sm_count, card.vram_bytes);
+            set_rtx30_dflt("STRATA_BATCH_CONCURRENT_READ", "1");
+            if (pf_sms > 0) {
+                char sm_buf[16];
+                std::snprintf(sm_buf, sizeof sm_buf, "%d", pf_sms);
+                set_rtx30_dflt("STRATA_GREEN_PREFILL_SMS", sm_buf);
+                set_rtx30_dflt("STRATA_GREEN_PREFILL_MIN_TOKENS", "64");
+            }
+        }
+        if (o.batch > 4 && strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_DF2_CAP", true)) {
+            set_rtx30_dflt("STRATA_DF2_MAX_ACTIVE_SLOTS", "4");
+        }
+        std::fprintf(stderr,
+                     "strata batch: STRATA_RTX30_Q4 serving policy active on CUDA%d (mode=%s, batch=%d, exact-safe PR12/13/14 defaults applied)\n",
+                     primary_device, strata::core::rtx30_q4_fast(primary_device) ? "fast" : "exact", o.batch);
+    }
     const bool conc1 = [] {
         const char* v = std::getenv("STRATA_BATCH_CONCURRENT_READ");
         return v != nullptr && std::atoi(v) != 0;
@@ -19602,6 +19642,7 @@ int main(int argc, char** argv) {
             bool w_lk = false;
             int64_t rounds = 0;            ///< its windows since the admission (the first has no round time)
             Clock::time_point t_round;     ///< its last verdict
+            Clock::time_point rtx30_last_pick{};  ///< STRATA_RTX30_Q4: last admitted decode window timestamp (oldest-ready fairness)
             uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
@@ -20524,6 +20565,52 @@ int main(int argc, char** argv) {
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
+            static const bool rtx30_fair_on =
+                strata::core::rtx30_q4_active(primary_device) &&
+                strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_SERVE_FAIR", true);
+            if (rtx30_fair_on) {
+                static const double rtx30_gap_ms =
+                    (double) std::max(5, strata::core::rtx30_q4_env_int("STRATA_RTX30_Q4_GAP_BUDGET_MS", 35));
+                const auto now_tp = Clock::now();
+                const double now_ms = std::chrono::duration<double, std::milli>(now_tp.time_since_epoch()).count();
+                std::vector<strata::core::WriterSlotDemand> demands;
+                demands.reserve(bs.size());
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    const BSlot& q = bs[b];
+                    if (!q.active) continue;
+                    const auto last_tp = (q.rtx30_last_pick > q.t0) ? q.rtx30_last_pick : q.t0;
+                    const double last_ms = std::chrono::duration<double, std::milli>(last_tp.time_since_epoch()).count();
+                    const int want = skv_no_drafts ? 0
+                        : batch_df2 ? (b < (size_t) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
+                        : (batch_mtp && q.draft_ready) ? 1 : 0;
+                    demands.push_back({(int) b, true, last_ms, want});
+                }
+                const auto wplan = strata::core::plan_rtx30_writer_window(
+                    demands, win_cap, now_ms, rtx30_gap_ms, in_conc_prompt_read || in_prompt_read);
+                for (const auto& pk : wplan.picks) {
+                    const int b = pk.slot;
+                    const int extra = pk.extra_rows;
+                    BSlot& q = bs[(size_t) b];
+                    q.rtx30_last_pick = now_tp;
+                    if (extra && batch_mtp && !q.draft_ready && !batch_df2) {
+                        err = "batch MTP: a live slot has no draft";
+                        return false;
+                    }
+                    first[A] = S;
+                    nrow[A] = 1 + extra;
+                    active[A++] = b;
+                    rows[S] = b;
+                    tok[S] = q.x;
+                    pos[S] = q.p;
+                    ++S;
+                    for (int j = 0; j < extra; ++j) {
+                        rows[S] = b;
+                        tok[S] = q.draft[(size_t) j];
+                        pos[S] = q.p + 1 + j;
+                        ++S;
+                    }
+                }
+            } else {
             const size_t start_slot = strata::program::batch_groups::df2_canonical_slot_order(
                 batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap) ? 0 : next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
@@ -20553,6 +20640,7 @@ int main(int argc, char** argv) {
                 }
             }
             if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            }
             if (S == 0) return true;
             if (slot_kv_elastic && !in_prompt_read) {
                 for (int a = 0; a < A; ++a) {
