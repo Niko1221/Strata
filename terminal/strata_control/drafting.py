@@ -1428,6 +1428,27 @@ _MARK_FILE = b"--mtp-draft-vocab FILE (or --mtp DIR"
 _MARK_DIR = b"--spec 2 or more and --mtp DIR (for DIR/draft_vocab.bin)"
 _MARK_FALLBACK = b"--draft-fallback"
 _forms: dict[tuple[str, int, int], str | None] = {}
+_taps_known: dict[tuple[str, int, int], bool] = {}
+
+
+def knows_draft_tap(exe: str | os.PathLike[str] | None) -> bool:
+    """Does the engine program at `exe` take `--draft-tap`?  True when it cannot be told (no path or unreadable: the usual flags), False only for a
+    readable program without the option (engines from before 2026-12-04).  Read once per path, size and time."""
+    if not exe:
+        return True
+    try:
+        path = Path(exe)
+        stat = path.stat()
+    except (OSError, ValueError):
+        return True
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key not in _taps_known:
+        try:
+            with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _taps_known[key] = data.find(_MARK_DRAFT_TAP) >= 0
+        except (OSError, ValueError):
+            _taps_known[key] = True
+    return _taps_known[key]
 
 
 def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
@@ -1485,15 +1506,17 @@ def sycl_tier_df2_unflagged(backend: str | None, engine: str | os.PathLike[str] 
 
 
 def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | None = None,
-                 tap: str | None = None) -> tuple[str, ...]:
+                 tap: str | None = None, engine: str | os.PathLike[str] | None = None) -> tuple[str, ...]:
     """The engine arguments of a DFlash2 start: the drafter, its file, no MTP layer, the draft vocabulary, the window and the confidence. The vocabulary is
     `--mtp-draft-vocab FILE`, or for an engine that only knows `--mtp DIR` (`form` FORM_DIR) the folder that holds it: the MTP layer is still not loaded.
-    `tap`: which tensor of each target layer the pack reads (TAP_STYLES); None or ``output`` is the pinned packs' tap and adds no flag, ``block-input``
-    adds ``--draft-tap block-input`` (a config-named pack whose checkpoint was trained on the layer input)."""
+    `tap`: which tensor of each target layer the pack reads (TAP_STYLES); None is the engine's own choice and adds no flag, ``block-input``
+    adds ``--draft-tap block-input`` (a config-named pack whose checkpoint was trained on the layer input).  An explicit ``output`` (the config's or the
+    person's own word) is passed as ``--draft-tap output``: the engine picks block-input by itself for a Qwen4 pack when the flag is missing (#8806), and an
+    explicit choice must hold.  Only an `engine` known to lack the flag (an engine from before 2026-12-04) gets no flag; there output is its only tap anyway."""
     where: tuple[str, ...] = ()
     if vocab:
         where = ("--mtp", str(Path(vocab).parent)) if form == FORM_DIR else ("--mtp-draft-vocab", str(vocab))
-    extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and tap != "output" else ()
+    extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and (tap != "output" or knows_draft_tap(engine)) else ()
     return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}", *extra)
 
 
@@ -2142,7 +2165,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         reason = NOT_HERE if (blocked or not vocab_here) else NOT_DOWNLOADED if not qwen4_pack_ready(data_dir, engine, strata_tier=tier) else ""
         if not reason:
             q4_pack = qwen4_pack_path(data_dir, engine, strata_tier=tier)
-            return Decision(asked, "dflash2", flags=engine_flags(q4_pack, tap=tap or QWEN4_TAP))
+            return Decision(asked, "dflash2", flags=engine_flags(q4_pack, tap=tap or QWEN4_TAP, engine=engine))
         return Decision(asked, "mtp", reason) if have_mtp else Decision(asked, "off", NONE_HERE)
     if asked == "auto" and intel_plain(backend, model_name):
         return Decision(asked, "off")                         # no drafter, no note: it is what Auto means here
@@ -2164,7 +2187,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         if reason == NOT_HERE and (slots_none or mtp_dropped):
             reason = NONE_IN_SLOTS
         if not reason:
-            return Decision(asked, "dflash2", flags=engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap))
+            return Decision(asked, "dflash2", flags=engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap, engine=engine))
         return Decision(asked, "mtp", reason) if have_mtp else Decision(asked, "off", NONE_HERE)
     # the MTP: asked for, or all there is where DFlash2 cannot run
     if have_mtp:
@@ -2176,7 +2199,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         return Decision(asked, "mtp", why)
     # the layer is not on this computer: DFlash2 instead when it can run and its pack is here (said), else none (said)
     if runnable and not blocked and vocab_here and ready():
-        return Decision(asked, "dflash2", NO_MTP, engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap))
+        return Decision(asked, "dflash2", NO_MTP, engine_flags(pack if pack is not None else pack_path(data_dir), tap=tap, engine=engine))
     return Decision(asked, "off", NONE_HERE)
 
 
@@ -2406,7 +2429,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if not str(head).startswith("n") and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):
             vocab = vocab_path(args, data_dir)
         tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or _flag_value(args, "--draft-tap") or None)
-        flags = engine_flags(pack, vocab, form, tap=tap)
+        flags = engine_flags(pack, vocab, form, tap=tap, engine=engine)
         cfg["args"] = user_args.merge(list(flags), _without_flag(args, "--draft"))
         return Decision("dflash2", "dflash2", flags=flags)
     pinned_pack = _flag_value(mine, "--draft-model")     # the person's own drafter file, in either place: the config's keys or --draft-model in user_args
@@ -2456,7 +2479,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 base = strip_mtp_flags(clean_args)
                 vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data)
                 decision.vocab = vocab_line
-                flags = list(engine_flags(pack, vocab, form, tap=tap))
+                flags = list(engine_flags(pack, vocab, form, tap=tap, engine=engine))
                 kept_conf = _flag_value(mine, "--draft-conf")
                 held = None if tier else slots_of(base, vram_mib)
                 conf_val = qwen4_conf_for(backend, archs, vram_mib, held, strata_tier=tier)
@@ -2525,7 +2548,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         base = strip_mtp_flags(strip_draft_flags(args))
         vocab, vocab_line = auto_vocab(cfg, args, vocab, form, data_dir, pack=named_pack)         # the person's own choice, else the computer's language, else the default
         decision.vocab = vocab_line
-        flags = list(engine_flags(pack, vocab, form, tap=tap))
+        flags = list(engine_flags(pack, vocab, form, tap=tap, engine=engine))
         kept_conf = _flag_value(mine, "--draft-conf")
         tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
         held = slots_of(base, vram_mib)
