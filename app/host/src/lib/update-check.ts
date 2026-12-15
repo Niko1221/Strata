@@ -10,6 +10,7 @@ import type { UpdateCheckResult } from './types';
 /** The installed versions the cached check belongs to. Same values the Settings version rows show. */
 export function useInstalledVersions(): InstalledVersions {
   const nativeKey = useNative(n => `${n?.available ? '1' : '0'}|${n?.version ?? ''}|${n?.installed?.engine?.version ?? ''}`);
+  const shapeVersions = useNative(n => n?.engine?.shapes?.map(s => `${s.shape}@${s.version ?? ''}`).sort().join('|') || null);
   const [avail, controlVer, instEngineVer] = nativeKey.split('|');
   const storeEngineVersion = useStore(s => s.engine?.engine.version);
   const setupAppVersion = useStore(s => s.setup?.app.version);
@@ -19,7 +20,7 @@ export function useInstalledVersions(): InstalledVersions {
     storeEngineVersion,
   ) ?? null;
   const controlVersion = controlVer || null;
-  return useMemo(() => ({ appVersion, engineVersion, controlVersion }), [appVersion, engineVersion, controlVersion]);
+  return useMemo(() => ({ appVersion, engineVersion, controlVersion, shapeVersions }), [appVersion, engineVersion, controlVersion, shapeVersions]);
 }
 
 /** The one place the app asks the host to check for updates. Called only from a button press. */

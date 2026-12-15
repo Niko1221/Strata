@@ -208,6 +208,22 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
   2048-8192 tokens) they decode for half as long as the chunk took (`STRATA_BATCH_DECODE_SHARE`, default 0.5), so
   a long prompt slows the others down instead of stopping them. The chunks are the ones one uninterrupted read
   takes, so the prompt's arithmetic is unchanged.
+  - **Busy-aware piece cap (opt-in, one GPU):** `STRATA_BATCH_ITL_TARGET_MS=T` (for example `100`) caps both the
+    borrowed prefill layout (`lend()`) and each prefill piece on a single GPU to roughly `T` ms (`T * measured_tok_s`,
+    floored at `STRATA_BATCH_ITL_MIN_CHUNK` or `max(512, stream_floor)` and aligned to 256 tokens) only while at least
+    one slot is actively decoding; when all slots are idle, prompts borrow and read in full chunks as before. Because a
+    capped read cuts its prompt into smaller pieces, the admitted prompt's logits may differ from a full-chunk read
+    (same chunk-size reduction order as a smaller `--prefill` chunk; with `--no-prefill-borrow`, decoding slots stay
+    100% GPU-resident with unchanged arithmetic). (Latency-budget prefill sizing follows Perence's compute+BW chunk
+    sizing, MIT, and vLLM's chunked-prefill token budget, Apache-2.0.)
+  - **Two-way disjoint CUDA Green Contexts (opt-in, one GPU with `--no-prefill-borrow` + `STRATA_BATCH_CONCURRENT_READ=1`):**
+    `STRATA_GREEN_PREFILL_SMS=N` requests prefill SMs. Unset, empty or nonpositive disables the split.
+    Use `--serve` and set `--batch` to at least 2. The planner rounds up to alignment (at least 8 SMs) and caps the request
+    to leave room for decode. Check the startup log for the actual split. Decode streams and graphs use the rest.
+    `STRATA_GREEN_PREFILL_MIN_TOKENS` sets the minimum concurrent chunk size for the prefill partition (default
+    `512` tokens; zero or negative allows every eligible chunk). This needs CUDA 12.4+ headers and a driver with
+    Green Context support including `cuGreenCtxStreamCreate`. Otherwise the engine uses the default streams.
+    (Two-way disjoint partitioning follows Perence, MIT.)
 - **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
   half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
   so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
