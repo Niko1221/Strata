@@ -230,8 +230,8 @@ def _print_check(report: dict) -> None:
     shapes = report.get("shape_engines") or []
     for row in shapes:                                   # the engine of a model of its own (Inkling-2-Mini's), installed beside the Strata engine
         have, new = row.get("installed"), row.get("offered")
-        what = {"available": f"update available: {have} -> {new} ({_mib(row.get('download_bytes'))})", "current": f"{have} is up to date"}.get(
-            row["status"], row.get("note") or row["status"])
+        what = {"available": (f"update available: {have} -> {new} ({_mib(row.get('download_bytes'))})" if have else f"update available: {new} ({_mib(row.get('download_bytes'))})"),
+                "current": f"{have} is up to date"}.get(row["status"], row.get("note") or row["status"])
         print(f"  Engine for {row.get('title') or row['shape']}   {what}")
     pick = eng.get("offered")
     if pick and eng["status"] in ("available", "install", "current"):

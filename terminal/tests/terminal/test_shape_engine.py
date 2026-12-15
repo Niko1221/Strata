@@ -50,14 +50,22 @@ def stub_source(parent: Path, version: str, *, text: str = "stub strata", paddin
     return src
 
 
-def build(parent: Path, version: str, key: dict | None, *, shape: str = SHAPE, padding: int = 0, min_runtime: str | None = None) -> Path:
+def build(parent: Path, version: str, key: dict | None, *, shape: str = SHAPE, padding: int = 0, min_runtime: str | None = None,
+          backend: str = "cuda", variant: str = "cuda13", archs: tuple[str, ...] = ("sm_86",), min_driver: dict | None = None) -> Path:
     out = parent / "built"
     out.mkdir(parents=True, exist_ok=True)
-    folder = package_engine.build(stub_source(parent, version, padding=padding), "cuda", version, components.host_platform(), out, entry=EXE, archs=("sm_86",),
-                                  min_driver={"nvidia": "580.65"}, build_id=f"{shape or 'plain'}-{version}", variant="cuda13", shape=shape, min_runtime=min_runtime)
+    src = stub_source(parent, version, padding=padding)
+    if backend == "hip":
+        (src / "BUILD.json").write_text(json.dumps({"hipblaslt_version": 100202}))   # the hipBLASLt tuning stamp a real HIP package carries (packaging/stage_tuning.py writes it)
+    folder = package_engine.build(src, backend, version, components.host_platform(), out, entry=EXE, archs=archs,
+                                  min_driver={"nvidia": "580.65"} if min_driver is None else min_driver,
+                                  build_id=f"{shape or 'plain'}-{version}", variant=variant, shape=shape, min_runtime=min_runtime)
     if key is not None:
         feed_tool.sign_package(folder, key)
     return folder
+
+
+HIP = {"backend": "hip", "variant": "rdna3", "archs": ("gfx1100",), "min_driver": {}}      # a package for an AMD card (the 7900 XTX's family), as the real feed carries one
 
 
 def tree(d: Path) -> str:
@@ -110,12 +118,15 @@ class Base(unittest.TestCase):
         shutil.copytree(plain, self.comp / "engine" / plain.name)
         self.strata_before = tree(self.comp / "engine")
 
-    def publish(self, *versions, shape: str = SHAPE, models=None, sequence=1, key=None, extra_members=None):
+    def publish(self, *versions, shape: str = SHAPE, models=None, sequence=1, key=None, extra_members=None, hip_versions=()):
         shutil.rmtree(self.release, ignore_errors=True)
         (self.release / "shapes").mkdir(parents=True)
         self.published = getattr(self, "published", 0) + 1
         for v in versions:
             folder = build(self.root / f"pub-{shape}-{v}-{self.published}", v, key or self.key, shape=shape)
+            feed_tool.pack_engine(folder, self.release / "shapes", url_prefix="shapes/")
+        for v in hip_versions:                                        # the HIP build of the same shape and version beside the CUDA one, as a real feed lists them (#8194)
+            folder = build(self.root / f"pubh-{shape}-{v}-{self.published}", v, key or self.key, shape=shape, **HIP)
             feed_tool.pack_engine(folder, self.release / "shapes", url_prefix="shapes/")
         if models:
             (self.release / "models").mkdir()
@@ -657,6 +668,150 @@ class Update(Base):
         rows = ec.status(self.comp)["shapes"]
         self.assertEqual([(r["shape"], r["usable"], r["engine"]["shape"]) for r in rows], [(SHAPE, True, SHAPE)])
         self.assertNotIn("shape", ec.status(self.comp)["engine"], "the Strata engine's own report is what it was")
+
+
+class MixedMakes(Base):
+    """A PC that holds or wants more than one card make of one shape (#8194): an installed CUDA 0.1.77 used to make the HIP 0.1.76 engine "up to date", so a model on
+    the AMD card could never fetch its own engine, `strata update --check` called the other make current, and `components engine --backend amd` reported the CUDA choice."""
+
+    def setUp(self):
+        super().setUp()
+        self.hip_hw = {"platform": host_platform(), "backend": "hip", "runtime": None, "nvidia_driver": None, "cuda_archs": [], "gfx": ["gfx1100"], "gfx_main": "gfx1100"}
+
+    def _hip_pc(self):
+        """This PC is an AMD one now: the hardware dict, the backend detection and the gfx list all say so (the Base mocks answer for the CUDA card)."""
+        self.hw = dict(self.hip_hw)
+        for patcher in (mock.patch.object(ec, "detect_backend", return_value=("hip", "test")),
+                        mock.patch.object(ec, "hip_archs_present", return_value=["gfx1100"])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_newest_version_counts_each_card_make_on_its_own(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())
+        self.assertEqual(shape_engine.newest_version(SHAPE, self.comp), "0.1.59")
+        self.assertEqual(shape_engine.newest_version(SHAPE, self.comp, backend="cuda"), "0.1.59")
+        self.assertIsNone(shape_engine.newest_version(SHAPE, self.comp, backend="hip"))
+        self.assertIsNone(shape_engine.newest_version(SHAPE, self.comp, backend="metal"))
+
+    def test_a_launch_fetches_the_hip_engine_when_only_the_cuda_one_is_installed(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())                                        # the CUDA engine, as before
+        self.publish("0.1.59", sequence=2, hip_versions=("0.1.59",))                  # the feed lists the HIP build of the same version too, as a real feed does
+        self._hip_pc()
+        lines = []
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            exe = self.ensure(lines)
+        self.assertIsNotNone(exe, lines)
+        self.assertEqual(exe.parent.name, f"0.1.59-{host_platform()}-hip-rdna3", "the program the model runs is the HIP engine, beside the CUDA one")
+        self.assertEqual(exe.parent.parent, self.comp / "shapes" / SHAPE / "engine")
+        self.assertEqual(shape_engine.newest_version(SHAPE, self.comp, backend="cuda"), "0.1.59")
+        self.assertEqual(shape_engine.newest_version(SHAPE, self.comp, backend="hip"), "0.1.59")
+        self.assertTrue(any("(hip) is installed" in line for line in lines), lines)
+        self.assertEqual(self.strata_before, tree(self.comp / "engine"))
+
+    def test_an_explicit_update_installs_the_makes_engine_but_never_a_whole_shape(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())
+        self.publish("0.1.59", sequence=2, hip_versions=("0.1.59",))
+        self._hip_pc()
+        ctx = updater.Context(components=self.comp, source=self.url, trusted=signing.load_trusted_keys(), hardware=self.hw)
+        feed = feedmod.fetch(self.url, ctx.trusted)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            result = shape_engine.update_one(ctx, feed, SHAPE, install_missing=False)
+        self.assertEqual((result["status"], result["installed_after"]), ("installed", "0.1.59"),
+                         "the shape has an engine (the CUDA one), so the update brings this PC's engine up to date: the HIP one installs beside it")
+        self.assertIn("-hip-rdna3", result["folder"])
+        self.assertEqual(shape_engine.newest_version(SHAPE, self.comp, backend="cuda"), "0.1.59")
+        empty = self.root / "empty-c"
+        empty.mkdir()
+        nothing = shape_engine.update_one(updater.Context(components=empty, source=self.url, trusted=signing.load_trusted_keys(), hardware=self.hw),
+                                          feed, SHAPE, install_missing=False)
+        self.assertEqual((nothing["status"], nothing["changed"]), ("none-installed", False), "a shape with no engine at all is still never installed by an explicit update")
+
+    def test_the_check_judges_the_offered_makes_engine_only(self):
+        self.publish("0.1.60")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())                                        # the CUDA 0.1.60 installed
+        self.publish("0.1.60", sequence=2, hip_versions=("0.1.59",))                  # the feed: CUDA 0.1.60 and HIP 0.1.59
+        ctx = updater.Context(components=self.comp, source=self.url, trusted=signing.load_trusted_keys(), hardware=self.hw)
+        feed = feedmod.fetch(self.url, ctx.trusted)
+        cuda_row = shape_engine.decide_one(feed, ctx, SHAPE)
+        self.assertEqual((cuda_row["status"], cuda_row["installed"], cuda_row["offered"], cuda_row["backend"]), ("current", "0.1.60", "0.1.60", "cuda"))
+        self._hip_pc()
+        hip_row = shape_engine.decide_one(feed, updater.Context(components=self.comp, source=self.url, trusted=signing.load_trusted_keys(), hardware=self.hw), SHAPE)
+        self.assertEqual((hip_row["status"], hip_row["installed"], hip_row["offered"], hip_row["backend"]), ("available", None, "0.1.59", "hip"),
+                         "the installed CUDA 0.1.60 does not make the HIP 0.1.59 engine up to date (#8194)")
+
+    def test_install_file_of_the_other_card_make_needs_no_force(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())                                        # the CUDA 0.1.59 installed
+        out = self.root / "file-out"
+        out.mkdir()
+        folder = build(self.root / "file-pub", "0.1.59", self.key, shape=SHAPE, **HIP)
+        feed_tool.pack_engine(folder, out, url_prefix="")
+        archive = next(out.glob("*.tar.gz"))
+        staged = self.root / "staged"
+        shutil.copytree(folder, staged)                                                # install_staged moves the folder it is given
+        component = ec.read_manifest(staged, COMP)
+        self._hip_pc()
+        ctx = updater.Context(components=self.comp, source=self.url, trusted=signing.load_trusted_keys(), hardware=self.hw)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            result = shape_engine.install_staged(ctx, component, staged, archive, "tar.gz", archive.stat().st_size)
+        self.assertEqual((result["status"], result["installed_after"]), ("installed", "0.1.59"),
+                         "the CUDA engine beside it neither blocks nor satisfies the HIP file (it used to answer \"not older than this file\" without --force)")
+        self.assertIn("-hip-rdna3", result["folder"])
+        self.assertEqual(shape_engine.newest_version(SHAPE, self.comp, backend="cuda"), "0.1.59")
+
+    def test_prune_keeps_the_two_newest_of_each_card_make(self):
+        place = shape_engine.root(SHAPE, self.comp)
+        (place / "engine").mkdir(parents=True)
+        made = {}
+        for version, backend in [("0.1.58", "cuda"), ("0.1.59", "cuda"), ("0.1.60", "cuda"), ("0.1.58", "hip")]:
+            folder = build(self.root / f"prune-{backend}-{version}", version, self.key, shape=SHAPE, **(HIP if backend == "hip" else {}))
+            shutil.copytree(folder, place / "engine" / folder.name)
+            made[(backend, version)] = folder.name
+        with mock.patch("strata_control.folder_use.in_use", return_value=False):
+            removed = shape_engine._prune(place, SHAPE, made[("cuda", "0.1.60")])
+        self.assertEqual(removed, [made[("cuda", "0.1.58")]], "only the CUDA group is pruned, down to its two newest")
+        self.assertEqual(sorted(p.name for p in (place / "engine").iterdir()),
+                         sorted([made[("cuda", "0.1.59")], made[("cuda", "0.1.60")], made[("hip", "0.1.58")]]),
+                         "the HIP engine beside it survives a CUDA update")
+
+    def test_the_cached_notice_is_judged_for_the_make_it_was_offered_for(self):
+        self.publish("0.1.60")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())                                        # the CUDA 0.1.60 installed
+        self.publish("0.1.60", sequence=2, hip_versions=("0.1.59",))
+        self._hip_pc()
+        ctx = updater.Context(components=self.comp, source=self.url, trusted=signing.load_trusted_keys(), hardware=self.hw)
+        report = updater.check(ctx)
+        row = report["shape_engines"][0]
+        self.assertEqual((row["status"], row["installed"], row["offered"], row["backend"]), ("available", None, "0.1.59", "hip"))
+        self.assertEqual(ec.cached_offers(self.comp)["shapes"], {}, "nothing is installed for the HIP make: no update notice")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())                                        # the HIP 0.1.59 installs beside the CUDA one
+        self.publish("0.1.60", sequence=3, hip_versions=("0.1.59", "0.1.60"))          # the feed now has a HIP 0.1.60
+        updater.check(ctx)
+        offers = ec.cached_offers(self.comp)["shapes"]
+        self.assertEqual(offers.get(SHAPE, {}).get("version"), "0.1.60",
+                         "the across-makes newest (the CUDA 0.1.60) used to call the HIP 0.1.60 offer current, so the notice never came back")
+
+    def test_the_components_report_names_the_make_it_was_asked_for(self):
+        self.publish("0.1.59")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.assertIsNotNone(self.ensure())                                        # the CUDA 0.1.59 installed
+        rows = ec.status(self.comp)["shapes"]
+        self.assertEqual((rows[0]["usable"], rows[0]["engine"]["version"]), (True, "0.1.59"))
+        self._hip_pc()
+        rows = ec.status(self.comp, backend="hip")["shapes"]
+        self.assertFalse(rows[0]["usable"])
+        self.assertIn("cuda", rows[0]["notice"], "the row says why: the installed engine is a CUDA one and this PC needs hip")
+        self.assertFalse(ec.status(self.comp)["shapes"][0]["usable"], "with no --backend the PC's detected backend (HIP) decides, as before")
 
 
 class TitleInLines(Base):
