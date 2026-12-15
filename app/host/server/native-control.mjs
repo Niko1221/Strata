@@ -734,6 +734,13 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  const MTP_REPAIR_SUMMARY='The draft layer (MTP) is missing; downloading it once so replies use it again…';
  const MTP_REPAIR_ON='Turning the draft layer (MTP) back on: its file is already on this computer, nothing is downloaded…';
  const MTP_REPAIR_FAILED='The draft layer (MTP) could not be downloaded now, so the model starts without it. It is tried again at the next Load.';
+ /* A Load's own drafter word counts as Auto when it is absent, null or 'auto' (any case): the Models screen sends values.drafting 'auto' whenever its Drafting menu shows "Auto (recommended)". */
+ const loadSaysAuto=v=>v===undefined||v===null||String(v).trim().toLowerCase()==='auto';
+ /* Control's plan for the repair of a Qwen4 model (strata drafting plan, mode auto): mtp_needed / mtp_repair / mtp_gb (strata_control/qwen4_mtp_repair.py). null when it cannot be asked. */
+ async function qwen4RepairPlan(args,configFile){
+  if(!packaged||typeof control.draftingPlan!=='function')return null;
+  try{return await withPlanFile(args,configFile,planFile=>control.draftingPlan({configPath:planFile,mode:'auto',...(unloadsRunning(args)?{unloading:true}:{})}));}catch{return null;}
+ }
  async function repairMtpLayer(job,args,config,onDisk=false){
   const fam=snapshot.catalog?.families?.find(f=>f.sizes.some(s=>s.id===args.model)),size=fam?.sizes.find(s=>s.id===args.model);
   if(!fam||!size)return false;
@@ -956,9 +963,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   /* One drafter per run (strata_control/drafting.py): switching to the MTP on a model set up for DFlash2 fetches the layer once, here; DFlash2 is fetched below. */
   let drafts=await draftPlan(args,configFile),noSplit=false;
   /* Auto-repair on Load (0.2.32): a missing draft layer that Auto means to use here is fetched in this Load, whatever button started it; a Load that names another drafter choice does not */
-  if(packaged&&drafts?.mtp_repair===true&&drafts?.mtp_needed===true&&isQwen4(config)&&qwen4MtpChoice(config)==='auto'&&(args.values?.q4_mtp===undefined||args.values.q4_mtp==='auto')&&args.values?.drafting===undefined){
-   await repairMtpLayer(job,args,config,drafts?.mtp_gb===0);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
-   if(drafts?.mtp_needed===true){job.drafterNote=job.drafterNote??MTP_REPAIR_FAILED;}
+  /* draftPlan asks Control nothing for a Qwen4 model whose drafter is not DFlash2, so the repair asks its own plan (qwen4RepairPlan); a Load whose Drafting menu says Auto (values.drafting / q4_mtp 'auto') is Auto, as a Load that carries no choice */
+  const q4RepairAsked=packaged&&isQwen4(config)&&qwen4MtpChoice(config)==='auto'&&loadSaysAuto(args.values?.q4_mtp)&&loadSaysAuto(args.values?.drafting);
+  const q4Repair=q4RepairAsked?await qwen4RepairPlan(args,configFile):null;
+  if(q4Repair?.mtp_repair===true&&q4Repair?.mtp_needed===true){
+   await repairMtpLayer(job,args,config,q4Repair?.mtp_gb===0);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
+   if((await qwen4RepairPlan(args,configFile))?.mtp_needed===true){job.drafterNote=job.drafterNote??MTP_REPAIR_FAILED;}
    job.summary='Loading the model…';job.details=undefined;emit();}
   if(args.downloadDrafter===true&&drafts?.mtp_needed===true&&(args.values?.drafting!==undefined||(drafts.split===true||args.firstLoad===true)&&(config.drafting==null||String(config.drafting).toLowerCase()==='auto'))){/* firstLoad: the load right after a setup (Prepare and load), whose plan listed the layer: Auto meaning the MTP on this card fetches it, as the Models screen does (QAGUI 0213) *//* the Models screen's own Load carries the choice; a plain Auto load fetches the layer too when Control says the all-cards split engine will take the start (it runs the MTP and nothing else): the same as the Terminal */await installMtpLayer(job,args,config);if(job.state!=='running')return;await refresh(true);config=checkedSettingsConfig(readFileSync(recordFile(args.model).path,'utf8'));drafts=await draftPlan(args,configFile);
    /* the offline words say the model starts without a drafter: not when another drafter on this computer stands in (Control's plan names the one the start runs) */

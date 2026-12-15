@@ -15,17 +15,39 @@ const src = readFileSync(fileURLToPath(new URL('../server/native-control.mjs', i
 const loadBlock = src.slice(src.indexOf('let drafts=await draftPlan(args,configFile),noSplit=false;'), src.indexOf('const drafterOffer=drafterOfferOf(drafts,config,args)'));
 const repairFn = src.slice(src.indexOf('async function repairMtpLayer('), src.indexOf('/* Qwen replaced the draft layer of Qwen4-35B-A3B on 2026-12-07.'));
 
+const loadSaysAutoSrc = src.slice(src.indexOf('const loadSaysAuto='), src.indexOf(';', src.indexOf('const loadSaysAuto=')) + 1);
+const loadSaysAuto = new Function(`${loadSaysAutoSrc} return loadSaysAuto;`)();
+const repairPlanFn = src.slice(src.indexOf('async function qwen4RepairPlan('), src.indexOf('async function repairMtpLayer('));
+const draftPlanFn = src.slice(src.indexOf('async function draftPlan('), src.indexOf('async function withPlanFile('));
+
 test('the Load repairs a missing draft layer when Control says mtp_repair, whatever button started it', () => {
-  assert.ok(loadBlock.length > 0 && repairFn.length > 0);
-  assert.match(loadBlock, /if\(packaged&&drafts\?\.mtp_repair===true&&drafts\?\.mtp_needed===true&&isQwen4\(config\)&&qwen4MtpChoice\(config\)==='auto'/);
-  assert.doesNotMatch(loadBlock.split('mtp_repair===true')[1].split('{')[0], /downloadDrafter/, 'the repair is not limited to the Models screen\'s own Load');
-  const repairAt = loadBlock.indexOf('await repairMtpLayer(job,args,config,drafts?.mtp_gb===0)'), mtpAt = loadBlock.indexOf('if(args.downloadDrafter===true&&drafts?.mtp_needed===true');
+  assert.ok(loadBlock.length > 0 && repairFn.length > 0 && repairPlanFn.length > 0);
+  assert.match(loadBlock, /const q4RepairAsked=packaged&&isQwen4\(config\)&&qwen4MtpChoice\(config\)==='auto'&&loadSaysAuto\(args\.values\?\.q4_mtp\)&&loadSaysAuto\(args\.values\?\.drafting\);/);
+  assert.match(loadBlock, /if\(q4Repair\?\.mtp_repair===true&&q4Repair\?\.mtp_needed===true\)\{/);
+  assert.doesNotMatch(loadBlock.split('q4RepairAsked=')[1].split('{')[0], /downloadDrafter/, 'the repair is not limited to the Models screen\'s own Load');
+  const repairAt = loadBlock.indexOf('await repairMtpLayer(job,args,config,q4Repair?.mtp_gb===0)'), mtpAt = loadBlock.indexOf('if(args.downloadDrafter===true&&drafts?.mtp_needed===true');
   assert.ok(repairAt > 0 && mtpAt > repairAt, 'the repair runs before the existing drafter steps, which then see the repaired plan');
-  assert.match(loadBlock, /await repairMtpLayer\(job,args,config,drafts\?\.mtp_gb===0\);if\(job\.state!=='running'\)return;await refresh\(true\);config=checkedSettingsConfig\(readFileSync\(recordFile\(args\.model\)\.path,'utf8'\)\);drafts=await draftPlan\(args,configFile\);/);
+  assert.match(loadBlock, /await repairMtpLayer\(job,args,config,q4Repair\?\.mtp_gb===0\);if\(job\.state!=='running'\)return;await refresh\(true\);config=checkedSettingsConfig\(readFileSync\(recordFile\(args\.model\)\.path,'utf8'\)\);drafts=await draftPlan\(args,configFile\);/);
+});
+
+test('0.2.32 QA (Vast RTX 5080, a 0.2.31 install updated): the repair asks Control its own plan, because draftPlan asks nothing for a Qwen4 model that is not on DFlash2', () => {
+  // the cause: draftPlan returns null for every Qwen4 config whose drafter is not DFlash2 (its plan is the DFlash2 pack's), so a repair keyed on draftPlan's answer never ran
+  assert.match(draftPlanFn, /if\(isLing32\(c0\)\|\|\(isQwen4\(c0\)&&!q4Df2\)\)return null;/);
+  assert.doesNotMatch(loadBlock.split('q4RepairAsked=')[1].split('await repairMtpLayer')[0], /drafts\?\.mtp_repair|drafts\?\.mtp_needed/, 'the decision reads qwen4RepairPlan, not draftPlan');
+  assert.match(repairPlanFn, /control\.draftingPlan\(\{configPath:planFile,mode:'auto'/, 'the plan is asked with Drafting Auto');
+  assert.match(loadBlock, /if\(\(await qwen4RepairPlan\(args,configFile\)\)\?\.mtp_needed===true\)\{job\.drafterNote=job\.drafterNote\?\?MTP_REPAIR_FAILED;\}/);
+});
+
+test('a Load whose Drafting menu says Auto is Auto (the Models screen sends values.drafting "auto")', () => {
+  for (const v of [undefined, null, 'auto', 'Auto', ' AUTO ']) assert.equal(loadSaysAuto(v), true, String(v));
+  for (const v of ['off', 'mtp', 'on', 'dflash2', '']) assert.equal(loadSaysAuto(v), false, String(v));
+  // the 0.2.31-written config of that install: "drafting": "off" (DFlash2's word), no draft-layer keys: Auto
+  assert.equal(qwen4MtpChoice({ drafting: 'off', model_name: 'qwen4-35b-a3b-compact', args: ['--pack', 'p', '--native', 'm/main/compact/Qwen4-35B-A3B-Compact.gguf', '--kv-grow', '--spec', '2'] }), 'auto');
 });
 
 test('a Load that names another drafter choice is left alone', () => {
-  assert.match(loadBlock, /\(args\.values\?\.q4_mtp===undefined\|\|args\.values\.q4_mtp==='auto'\)&&args\.values\?\.drafting===undefined/);
+  assert.equal(loadSaysAuto('off'), false);
+  assert.equal(loadSaysAuto('dflash2'), false);
   assert.equal(qwen4MtpChoice({ drafting: 'off' }), 'auto', 'setup writes drafting "off" into every main config: that is DFlash2\'s word, the draft layer is still Auto');
   assert.equal(qwen4MtpChoice({ mtp: false }), 'off');
   assert.equal(qwen4MtpChoice({ mtp: true }), 'on');
@@ -46,6 +68,6 @@ test('a layer file already on the disk (Control: mtp_gb 0) is turned back on wit
 test('a failed download never stops the Load and says one plain line', () => {
   assert.match(src, /const MTP_REPAIR_FAILED='The draft layer \(MTP\) could not be downloaded now, so the model starts without it\. It is tried again at the next Load\.';/);
   assert.match(repairFn, /catch\{if\(job\.state==='running'\)\{job\.drafterNote=MTP_REPAIR_FAILED;emit\(\);\}return false;\}/);
-  assert.match(loadBlock, /if\(drafts\?\.mtp_needed===true\)\{job\.drafterNote=job\.drafterNote\?\?MTP_REPAIR_FAILED;\}/);
+  assert.match(loadBlock, /if\(\(await qwen4RepairPlan\(args,configFile\)\)\?\.mtp_needed===true\)\{job\.drafterNote=job\.drafterNote\?\?MTP_REPAIR_FAILED;\}/);
   assert.match(loadBlock, /job\.summary='Loading the model…';job\.details=undefined;emit\(\);\}/);
 });
