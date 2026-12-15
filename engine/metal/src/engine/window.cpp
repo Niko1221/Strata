@@ -17,6 +17,7 @@
 #include "resource_path.h"
 #include "ref_quant.h"
 #include "arena_budget.h"
+#include "prompt_v6_types.h"
 #include "ple_conv_kw.h"
 #include "stream.h"
 #include "geo.h"
