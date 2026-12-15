@@ -1,0 +1,52 @@
+/**
+ * The Models card follows the chosen Qwen4 word table (PLE): the download total adds the full-precision table unless it is on the disk, the memory line the RAM it adds where this PC holds it
+ * in RAM (Control's ple_options[].download_extra_gb / ram_extra_gb, the same plan as setup and the TUI; the owner's goal: correct fit, RAM and disk numbers).  lib/qwen4.ts withWordTable.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+
+const root = join(import.meta.dirname, '..');
+const bundle = async entry => {
+  const out = await build({ stdin: { contents: `export * from '${entry}';`, resolveDir: root, loader: 'ts' }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' }, logLevel: 'silent' });
+  const tmp = mkdtempSync(join(tmpdir(), 'strata-word-table-'));
+  try { writeFileSync(join(tmp, 'mod.mjs'), out.outputFiles[0].text); return await import(pathToFileURL(join(tmp, 'mod.mjs')).href); } finally { rmSync(tmp, { recursive: true, force: true }); }
+};
+const { withWordTable } = await bundle('./src/lib/qwen4');
+
+const OPTIONS = [{ id: 'default', ram_extra_gb: 0, download_extra_gb: 0 }, { id: 'bf16', ram_extra_gb: 19.7, download_extra_gb: 41 }];
+const FIT = { memoryGb: 45, vramUseGb: 12, ramUseGb: 33, spillGb: 0, known: true };
+
+test('the standard table, or a build without the choice: the figures as they are', () => {
+  const same = { downloadGb: 39.3, remainingGb: null, fit: FIT };
+  assert.deepEqual(withWordTable(same, OPTIONS, 'default'), same);
+  assert.deepEqual(withWordTable(same, [], 'bf16'), same);
+  assert.deepEqual(withWordTable(same, undefined, 'bf16'), same);
+});
+
+test('Full precision: the download total adds the table, the memory line the RAM it adds', () => {
+  const got = withWordTable({ downloadGb: 39.3, remainingGb: 2.1, fit: FIT }, OPTIONS, 'bf16');
+  assert.equal(got.downloadGb, 80.3);
+  assert.equal(got.remainingGb, 43.1);
+  assert.equal(got.fit.ramUseGb, 52.7);
+  assert.equal(got.fit.memoryGb, 64.7);
+  assert.equal(got.fit.vramUseGb, 12, 'the card keeps its share');
+});
+
+test('a table on the disk adds no download; a PC that reads it from the disk keeps its RAM', () => {
+  const got = withWordTable({ downloadGb: 39.3, fit: FIT }, [{ id: 'bf16', ram_extra_gb: 0, download_extra_gb: 0 }], 'bf16');
+  assert.equal(got.downloadGb, 39.3);
+  assert.equal(got.fit.ramUseGb, 33);
+});
+
+test('the Models card uses the adjusted figures for the download line and the memory line', () => {
+  const page = readFileSync(join(root, 'src/components/NativeModels.tsx'), 'utf8');
+  assert.match(page, /const q4Figures = withWordTable\(\{ downloadGb: selectedSize\?\.download_gb \?\? null, remainingGb: selectedSize\?\.remaining_download_gb \?\? null, fit: selectedSize \? fitOn\(selectedSize, labelHardware, true, \{ context, kv \}\) : null \}, q4PleOptions, q4Ple\);/);
+  assert.match(page, /sizeGb\(q4Figures\.downloadGb \?\? selectedSize\.download_gb\)/);
+  assert.match(page, /sizeGb\(q4Figures\.remainingGb!\)/);
+  assert.match(page, /fit=\{q4Figures\.fit \?\? null\}/);
+});
