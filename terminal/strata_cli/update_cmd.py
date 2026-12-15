@@ -175,6 +175,7 @@ def _mib(n: int | None) -> str:
 
 
 def _line(name: str, result: dict) -> str:
+    name = name if len(name) >= 8 else name.ljust(8)      # "Engine (AMD)" is longer than the usual "Engine"
     status = result.get("status")
     if result.get("component") == "engine":
         before = (result.get("installed_before") or {}).get("version")
@@ -233,6 +234,14 @@ def _print_check(report: dict) -> None:
         what = {"available": f"update available: {have} -> {new} ({_mib(row.get('download_bytes'))})", "current": f"{have} is up to date"}.get(
             row["status"], row.get("note") or row["status"])
         print(f"  Engine for {row.get('title') or row['shape']}   {what}")
+    for row in report.get("other_makes") or []:          # the engine of this PC's other card (an AMD card beside an NVIDIA one)
+        other = row.get("engine") or {}
+        have, new = (other.get("installed") or {}).get("version"), (other.get("offered") or {}).get("version")
+        status = str(other.get("status") or "")
+        what = {"available": f"update available: {have} -> {new} ({_mib(other.get('download_bytes'))})",
+                "install": f"{new} would be installed ({_mib(other.get('download_bytes'))})",
+                "current": f"{have} is up to date"}.get(status, other.get("note") or status)
+        print(f"  Engine for {row.get('title')} cards   {what}")
     pick = eng.get("offered")
     if pick and eng["status"] in ("available", "install", "current"):
         # round 8, N9: the list below names only the packages that were NOT chosen; say which one was
@@ -400,9 +409,13 @@ def run(a) -> int:
 
 
 def _show_results(out: dict) -> None:
+    from strata_control import engine_component as ec
     print(f"Feed sequence {out['feed']['sequence']}, signed by {out['feed']['key_id']}")
     for result in out["results"]:
-        print(_line(result["component"].capitalize(), result))
+        name = result["component"].capitalize()
+        if result.get("make"):
+            name = f"{name} ({ec.MAKE_NAMES.get(result['make'], result['make'])})"
+        print(_line(name, result))
     if any(r.get("presets_marked") for r in out["results"]):
         print("Saved tuning presets: marked for the short re-check (nothing was deleted).")
     kept = next((r.get("previous") for r in out["results"] if r.get("status") == "updated" and r["component"] == "engine"), None)
