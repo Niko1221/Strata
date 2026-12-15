@@ -403,13 +403,17 @@ class Qwen4MetalDflash2Tests(unittest.TestCase):
             data_dir, pack_df2, mtp_rt, trunk, shard2, prof, pack_dir = self._seed(root)
             exe_new = _write_fake_gguf_exe(root / "new", with_qwen4_df2=True)
             exe_old = _write_fake_gguf_exe(root / "old", with_qwen4_df2=False)
+            tier_pack = data_dir / "models" / "qwen4-35b-a3b" / qwen4_family.METAL_SUBDIR / "compact" / "pack"      # a Mac tier's own layout (metal_paths): the data folder is above "models"
+            tier_pack.mkdir(parents=True, exist_ok=True)
+            self.assertEqual(drafting.data_dir_of(["--pack", str(tier_pack)]), data_dir)
+            self.assertEqual(drafting.data_dir_of(["--pack", str(data_dir / "packs" / "x")]), data_dir)
             for name, build in (("qwen4-35b-a3b-gsq-rco-q4_k_s", "GSQ-RCO-Q4_K_S"), ("qwen4-35b-a3b-compact", "Compact")):
                 cfg = {
                     "exe": str(exe_new),
                     "arch": qwen4_family.ARCH,
                     "model_name": name,
                     "backend": "metal",
-                    "args": qwen4_family.gguf_engine_args(trunk, shard2, pack=pack_dir, profile=prof, ctx=32768, kv="int8", backend="metal"),
+                    "args": qwen4_family.gguf_engine_args(trunk, shard2, pack=tier_pack if build == "Compact" else pack_dir, profile=prof, ctx=32768, kv="int8", backend="metal"),
                     "qwen4_mtp": str(mtp_rt),
                     "qwen4_mtp_mode": "auto",
                     "drafting": "dflash2",
@@ -421,6 +425,8 @@ class Qwen4MetalDflash2Tests(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--draft-tap") + 1], "block-input", build)
                 self.assertEqual(argv[argv.index("--draft-fallback") + 1], "none", build)
                 self.assertIn("--mtp-draft-vocab", argv, build)
+                self.assertEqual(argv[argv.index("--spec") + 1], "4", build)            # the Mac window (QWEN4_METAL_WINDOW), measured on m1002
+                self.assertEqual(argv[argv.index("--draft-conf") + 1], "0.35", build)
                 # an engine from before MAC-DF2 (no Qwen4 geometry marker) keeps the MTP, said once, and sends no DFlash2 flag
                 old = self._argv({**cfg, "exe": str(exe_old)}, exe_old)
                 self.assertNotIn("--draft", old, build)

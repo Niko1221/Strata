@@ -1082,6 +1082,10 @@ QWEN4_GGUF_WINDOW = 6
 QWEN4_GGUF_CONF = 0.35
 QWEN4_STRATA_WINDOW = 5
 QWEN4_STRATA_CONF = 0.5
+#: A Mac (Metal, M5 Max; both routes run `strata`): the window is 4.  Measured MAC-DF2 2026-12-15: on the .strata tier (Compact) a window of 5 or more verifies in the engine's multi-row path and
+#: the greedy ids can differ from the plain decode (the same flip appears with the MTP at --spec 6, so it is the engine's window, not the drafter); 4 and below were identical on every case.
+QWEN4_METAL_WINDOW = 4
+QWEN4_METAL_CONF = 0.35
 
 
 def qwen4_hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None, *,
@@ -1154,12 +1158,16 @@ def qwen4_window_for(backend: str | None, archs: Any = None, vram_mib: float | N
     """Measured `--spec` window width for Qwen4-35B-A3B DFlash2 on NVIDIA (`sm_75+`):
     - `.strata` (`strata-q4-lite`): 5 (`--spec 5 --draft-conf 0.5` avoids low-acceptance tail expert fan-out, +25..35 tok/s over w=8).
     - GGUF (`strata`): 6 (`--spec 6 --draft-conf 0.35`, 14..15/15 workload wins across sm_120, sm_89, and 12 GB sm_86)."""
+    if str(backend or "").strip().lower() == "metal":
+        return QWEN4_METAL_WINDOW
     return QWEN4_STRATA_WINDOW if strata_tier else QWEN4_GGUF_WINDOW
 
 
 def qwen4_conf_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,
                    slots: int | float | None = None, *, strata_tier: bool = False) -> float:
     """Measured `--draft-conf` for Qwen4-35B-A3B DFlash2 on NVIDIA: 0.5 on `.strata` (`strata-q4-lite`), 0.35 on GGUF (`strata`)."""
+    if str(backend or "").strip().lower() == "metal":
+        return QWEN4_METAL_CONF
     return QWEN4_STRATA_CONF if strata_tier else QWEN4_GGUF_CONF
 
 
@@ -2340,6 +2348,11 @@ def data_dir_of(args: list[Any]) -> Path | None:
             path = Path(items[items.index(flag) + 1])
             if flag == "--mtp" and path.name.isdigit():
                 continue
+            if flag == "--pack" and path.name == "pack" and len(path.parents) > 1 and path.parents[1].name in ("metal", "main"):
+                # a .strata tier's converted files (qwen4_family.metal_paths / main_paths): <data>/models/<family>/<metal|main>/<tier>/pack, not <data>/packs/<tag>
+                for parent in path.parents:
+                    if parent.name.lower() == "models" and parent.parent != parent:
+                        return parent.parent
             return path.parents[up - 1] if len(path.parents) >= up else None
     for flag in ("--model", "--native", "--ple-gguf"):
         if flag in items and items.index(flag) + 1 < len(items):
