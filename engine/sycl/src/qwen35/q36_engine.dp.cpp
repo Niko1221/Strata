@@ -857,7 +857,7 @@ SYCL_ESIMD_FUNCTION static inline simd<sycl::half, 32> unpack_q4_16b(
 }
 
 /// Fused FP16 DPAS FlashAttention-2 prefill on Q4 KV cache (H/HKV=16, HD=256), with causal mask + sigmoid(gate).
-/// 32 ESIMD threads/WG = 8 query tokens x 2 head-halves x 2 dim-halves (128 query rows share each 16-cell K/V tile).
+/// v8: 64 ESIMD threads/WG = 16 query tokens x 2 head-halves x 2 dim-halves (256 query rows share each 16-cell K/V tile).
 static void launch_attn_prefill_dpas(
     sycl::queue& q,
     const float* dQ, const float* dGate,
@@ -866,41 +866,42 @@ static void launch_attn_prefill_dpas(
     int HKV, int p0, int T, int ctx, float scale, float* dAtt) {
     constexpr int G = 16, HD = 256, NG = 8;
     const int H = HKV * G;
-    const int n_qblk = (T + 7) / 8;
+    const int n_qblk = (T + 15) / 16;
     const float scale_log2 = scale * 1.4426950408889634f;
     auto props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::intel::experimental::grf_size<256>};
     q.submit([&](sycl::handler& cgh) {
         cgh.parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, (size_t)HKV, (size_t)n_qblk) * sycl::range<3>(1, 1, 32),
-                              sycl::range<3>(1, 1, 32)),
+            sycl::nd_range<3>(sycl::range<3>(1, (size_t)HKV, (size_t)n_qblk) * sycl::range<3>(1, 1, 64),
+                              sycl::range<3>(1, 1, 64)),
             props, [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
-                slm_init(16384);
+                constexpr uint32_t K_OFF = 0;      // 8 KB
+                constexpr uint32_t V_OFF = 8192;   // 8 KB
+                constexpr uint32_t S_OFF = 16384;  // 32 KB (64 threads x 512 B)
+                slm_init(49152);
 
                 const int kvh = (int)it.get_group(1);
                 const int qblk = (int)it.get_group(2);
                 const int tid = (int)it.get_local_id(2);
-                const int qt = tid >> 2;       // 0..7: token within 8-token block
-                const int ht = (tid >> 1) & 1; // 0..1: head half (0..7 or 8..15)
-                const int dq = tid & 1;        // 0..1: dim half ([0..127] or [128..255])
-                const int ti = qblk * 8 + qt;
-                const int q_pos = p0 + (ti < T ? ti : (T - 1));
+                const int qt = tid >> 2;       // 0..15: token within 16-token block
+                const int ht = (tid >> 1) & 1; // 0..1: head half
+                const int dq = tid & 1;        // 0..1: dim half
+                const int ti = qblk * 16 + qt;
+                const int ti_safe = ti < T ? ti : (T - 1);
+                const int q_pos = p0 + ti_safe;
                 const int h0 = kvh * G + ht * 8;
-                const int max_q_pos = p0 + ((qblk * 8 + 7) < T ? (qblk * 8 + 7) : (T - 1));
+                const int max_q_pos = p0 + ((qblk * 16 + 15) < T ? (qblk * 16 + 15) : (T - 1));
                 const int n_kv = max_q_pos + 1;
 
                 simd<int, 512> Qreg;
-                {
-                    const int ti_safe = ti < T ? ti : (T - 1);
 #pragma unroll
-                    for (int s = 0; s < 8; ++s) {
+                for (int s = 0; s < 8; ++s) {
 #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            simd<float, 16> qf = block_load<float, 16>(
-                                dQ + ((size_t)ti_safe * H + h0 + i) * HD + (dq * 128 + s * 16));
-                            simd<sycl::half, 16> qh = qf;
-                            Qreg.template select<8, 1>(s * 64 + i * 8) = qh.template bit_cast_view<int>();
-                        }
+                    for (int i = 0; i < 8; ++i) {
+                        simd<float, 16> qf = block_load<float, 16>(
+                            dQ + ((size_t)ti_safe * H + h0 + i) * HD + (dq * 128 + s * 16));
+                        simd<sycl::half, 16> qh = qf;
+                        Qreg.template select<8, 1>(s * 64 + i * 8) = qh.template bit_cast_view<int>();
                     }
                 }
 
@@ -913,24 +914,31 @@ static void launch_attn_prefill_dpas(
                 const simd<uint32_t, 8> k_off8(0u, 64u);
                 const simd<uint32_t, 16> v_off16(0u, 4u);
 
-                const int cell_local = tid >> 1;
-                const int half_local = tid & 1;
-                const uint32_t v_row_off = (uint32_t)((cell_local >> 1) * 64 + (cell_local & 1) * 2);
+                const int cell_local = tid >> 2; // 0..15
+                const int q_local = tid & 3;     // 0..3 -> groups 2*q_local and 2*q_local+1
+                const uint32_t v_row_off = V_OFF + (uint32_t)((cell_local >> 1) * 64 + (cell_local & 1) * 2);
 
                 for (int kv0 = 0; kv0 < n_kv; kv0 += 16) {
                     const int c_abs = (kv0 + cell_local) < n_kv ? (kv0 + cell_local) : (n_kv - 1);
                     const size_t krow = (size_t)kvh * ctx + c_abs;
 
                     {
-                        simd<uint8_t, 64> kraw = block_load<uint8_t, 64>(kq_u8 + krow * 128 + half_local * 64);
-                        simd<sycl::half, 4> ksc = block_load<sycl::half, 4>(dKsc + krow * NG + half_local * 4);
+                        simd<uint8_t, 32> kr = block_load<uint8_t, 32>(kq_u8 + krow * 128 + q_local * 32);
+                        simd<sycl::half, 2> ks = block_load<sycl::half, 2>(dKsc + krow * NG + q_local * 2);
+                        simd<uint8_t, 32> vr = block_load<uint8_t, 32>(vq_u8 + krow * 128 + q_local * 32);
+                        simd<sycl::half, 2> vs = block_load<sycl::half, 2>(dVsc + krow * NG + q_local * 2);
 #pragma unroll
-                        for (int g = 0; g < 4; ++g) {
-                            const int g_abs = half_local * 4 + g;
-                            simd<sycl::half, 32> kh = unpack_q4_16b(kraw.template select<16, 1>(g * 16), (sycl::half)ksc[g]);
+                        for (int g = 0; g < 2; ++g) {
+                            const int g_abs = q_local * 2 + g;
+                            simd<sycl::half, 32> kh = unpack_q4_16b(kr.template select<16, 1>(g * 16), (sycl::half)ks[g]);
                             simd<int, 16> kdw = kh.template bit_cast_view<int>();
-                            slm_scatter<int, 8>(k_off8 + (uint32_t)((2 * g_abs) * 512 + cell_local * 4), kdw.template select<8, 1>(0));
-                            slm_scatter<int, 8>(k_off8 + (uint32_t)((2 * g_abs + 1) * 512 + cell_local * 4), kdw.template select<8, 1>(8));
+                            slm_scatter<int, 8>(k_off8 + (K_OFF + (uint32_t)((2 * g_abs) * 512 + cell_local * 4)), kdw.template select<8, 1>(0));
+                            slm_scatter<int, 8>(k_off8 + (K_OFF + (uint32_t)((2 * g_abs + 1) * 512 + cell_local * 4)), kdw.template select<8, 1>(8));
+
+                            simd<sycl::half, 32> vh = unpack_q4_16b(vr.template select<16, 1>(g * 16), (sycl::half)vs[g]);
+                            simd<uint16_t, 32> vu = vh.template bit_cast_view<uint16_t>();
+                            slm_scatter<uint16_t, 16>(v_off16 + (v_row_off + (uint32_t)(2 * g_abs) * 512u), vu.template select<16, 1>(0));
+                            slm_scatter<uint16_t, 16>(v_off16 + (v_row_off + (uint32_t)(2 * g_abs + 1) * 512u), vu.template select<16, 1>(16));
                         }
                     }
                     barrier();
@@ -938,15 +946,14 @@ static void launch_attn_prefill_dpas(
                     simd<float, 128> S = 0.0f;
 #pragma unroll
                     for (int s = 0; s < 8; ++s) {
-                        simd<int, 128> Bk = slm_block_load<int, 128>((uint32_t)(dq * 8 + s) * 512u);
+                        simd<int, 128> Bk = slm_block_load<int, 128>(K_OFF + (uint32_t)(dq * 8 + s) * 512u);
                         simd<int, 64> Aq = Qreg.template select<64, 1>(s * 64);
                         S = dpas_fp16(S, Bk, Aq);
                     }
+                    slm_block_store<float, 128>(S_OFF + (uint32_t)tid * 512u, S);
                     barrier();
 
-                    slm_block_store<float, 128>((uint32_t)tid * 512u, S);
-                    barrier();
-                    S += slm_block_load<float, 128>((uint32_t)(tid ^ 1) * 512u);
+                    S += slm_block_load<float, 128>(S_OFF + (uint32_t)(tid ^ 1) * 512u);
                     S *= scale_log2;
 
                     const bool need_mask = (kv0 + 15) > q_pos;
@@ -975,28 +982,11 @@ static void launch_attn_prefill_dpas(
                         l_run[i] = (float)l_run[i] + sycl::ext::intel::esimd::reduce<float>(p, std::plus<>());
                         PA.template select<16, 1>(i * 16) = simd<sycl::half, 16>(p);
                     }
-                    barrier();
-
-                    {
-                        simd<uint8_t, 64> vraw = block_load<uint8_t, 64>(vq_u8 + krow * 128 + half_local * 64);
-                        simd<sycl::half, 4> vsc = block_load<sycl::half, 4>(dVsc + krow * NG + half_local * 4);
-#pragma unroll
-                        for (int g = 0; g < 4; ++g) {
-                            const int g_abs = half_local * 4 + g;
-                            simd<sycl::half, 32> vh = unpack_q4_16b(vraw.template select<16, 1>(g * 16), (sycl::half)vsc[g]);
-                            simd<uint16_t, 32> vu = vh.template bit_cast_view<uint16_t>();
-                            slm_scatter<uint16_t, 16>(v_off16 + (v_row_off + (uint32_t)(2 * g_abs) * 512u),
-                                                      vu.template select<16, 1>(0));
-                            slm_scatter<uint16_t, 16>(v_off16 + (v_row_off + (uint32_t)(2 * g_abs + 1) * 512u),
-                                                      vu.template select<16, 1>(16));
-                        }
-                    }
-                    barrier();
 
                     simd<int, 64> Ap = PA.template bit_cast_view<int>();
 #pragma unroll
                     for (int dt = 0; dt < 8; ++dt) {
-                        simd<int, 128> Bv = slm_block_load<int, 128>((uint32_t)(dq * 8 + dt) * 512u);
+                        simd<int, 128> Bv = slm_block_load<int, 128>(V_OFF + (uint32_t)(dq * 8 + dt) * 512u);
                         O.template select<128, 1>(dt * 128) = dpas_fp16(O.template select<128, 1>(dt * 128), Bv, Ap);
                     }
                     barrier();
@@ -2058,11 +2048,77 @@ bool load(const std::string &path, Model &m, std::string &err, bool want_mtp,
     return true;
 }
 
+// Host-side 16-row tile packers for IQ3_XXS (18), IQ2_S (22), IQ2_XXS (16) -> exact same byte size, 0 extra VRAM.
+static void pack_iq_matrix_16(int type, const uint8_t* raw, uint8_t* dst, int rows, int nb) {
+    const int ntiles = rows / 16;
+    if (type == 18) { // IQ3_XXS: 98 B/block -> 1568 B/16-row block
+        for (int t = 0; t < ntiles; ++t) {
+            uint8_t* tile = dst + (size_t)t * nb * 1568;
+            for (int kb = 0; kb < nb; ++kb) {
+                uint8_t* blk = tile + (size_t)kb * 1568;
+                for (int r = 0; r < 16; ++r) {
+                    const uint8_t* src = raw + ((size_t)(t * 16 + r) * nb + kb) * 98;
+                    std::memcpy(blk + r * 2, src, 2);
+                    for (int p = 0; p < 8; ++p) {
+                        uint8_t* pl = blk + 32 + p * 192;
+                        std::memcpy(pl + r * 4,       src + 2 + p * 8,     4);
+                        std::memcpy(pl + 64 + r * 4,  src + 2 + p * 8 + 4, 4);
+                        std::memcpy(pl + 128 + r * 4, src + 66 + p * 4,    4);
+                    }
+                }
+            }
+        }
+    } else if (type == 22) { // IQ2_S: 82 B/block -> 1312 B/16-row block
+        for (int t = 0; t < ntiles; ++t) {
+            uint8_t* tile = dst + (size_t)t * nb * 1312;
+            for (int kb = 0; kb < nb; ++kb) {
+                uint8_t* blk = tile + (size_t)kb * 1312;
+                for (int r = 0; r < 16; ++r) {
+                    const uint8_t* src = raw + ((size_t)(t * 16 + r) * nb + kb) * 82;
+                    std::memcpy(blk + r * 2, src, 2);
+                    for (int p = 0; p < 8; ++p) {
+                        uint8_t* pl = blk + 32 + p * 160;
+                        std::memcpy(pl + r * 4,      src + 2 + p * 4,      4); // qs
+                        std::memcpy(pl + 64 + r * 4, src + 2 + 32 + p * 4, 4); // signs
+                        uint16_t aux = (uint16_t)src[2 + 64 + p] | ((uint16_t)src[2 + 64 + 8 + p] << 8);
+                        std::memcpy(pl + 128 + r * 2, &aux, 2);                // qh | (scale << 8)
+                    }
+                }
+            }
+        }
+    } else if (type == 16) { // IQ2_XXS: 66 B/block -> 1056 B/16-row block
+        for (int t = 0; t < ntiles; ++t) {
+            uint8_t* tile = dst + (size_t)t * nb * 1056;
+            for (int kb = 0; kb < nb; ++kb) {
+                uint8_t* blk = tile + (size_t)kb * 1056;
+                for (int r = 0; r < 16; ++r) {
+                    const uint8_t* src = raw + ((size_t)(t * 16 + r) * nb + kb) * 66;
+                    std::memcpy(blk + r * 2, src, 2);
+                    for (int p = 0; p < 8; ++p) {
+                        uint8_t* pl = blk + 32 + p * 128;
+                        std::memcpy(pl + r * 4,      src + 2 + p * 8,     4); // q2
+                        std::memcpy(pl + 64 + r * 4, src + 2 + p * 8 + 4, 4); // aux
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Expert e of layer L as its native blob [gate | up | down] (L.L.bytes) at dst (host memory).
 void expert_blob(const Layer& L, int64_t e, uint8_t* dst) {
-    std::memcpy(dst, L.src_g + (size_t) e * L.src_gsz, L.src_gsz);
-    std::memcpy(dst + L.L.up_off, L.src_u + (size_t) e * L.src_gsz, L.src_gsz);
-    std::memcpy(dst + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz);
+    if (L.L.gu_pack16) {
+        pack_iq_matrix_16(L.L.gu_type, L.src_g + (size_t)e * L.src_gsz, dst, (int)L.L.n_ff, (int)(L.L.n_embd / 256));
+        pack_iq_matrix_16(L.L.gu_type, L.src_u + (size_t)e * L.src_gsz, dst + L.L.up_off, (int)L.L.n_ff, (int)(L.L.n_embd / 256));
+    } else {
+        std::memcpy(dst, L.src_g + (size_t) e * L.src_gsz, L.src_gsz);
+        std::memcpy(dst + L.L.up_off, L.src_u + (size_t) e * L.src_gsz, L.src_gsz);
+    }
+    if (L.L.d_pack16) {
+        pack_iq_matrix_16(L.L.d_type, L.src_d + (size_t)e * L.src_dsz, dst + L.L.down_off, (int)L.L.n_embd, (int)(L.L.n_ff / 256));
+    } else {
+        std::memcpy(dst + L.L.down_off, L.src_d + (size_t) e * L.src_dsz, L.src_dsz);
+    }
 }
 
 // oneMKL rejects CUDA's interleaved-C strided batch (strideC=HD, ldc=H*HD).
@@ -4677,6 +4733,7 @@ work-group size if needed.
         pipe_in_raw = false;
         pipe_first = true;
         pipe_first_raw = true;
+        chunk_pictures(p0, T);
         forward(T, p0, 0, false, false);
         st->memcpy(host_hidden, x, (size_t) T * N * 4).wait_and_throw();
         pipe_first = false;
@@ -4690,6 +4747,7 @@ work-group size if needed.
         st->memcpy(x, host_hidden, (size_t) T * N * 4).wait_and_throw();
         pipe_in = false;
         pipe_in_raw = true;
+        chunk_pictures(p0, T);
         forward(T, p0, heads, false, false);
         pipe_in_raw = false;
     }
@@ -5633,7 +5691,7 @@ work-group size if needed.
                 d_img = (float *)checked_device_alloc(need * 4, q_ct1)));
             img_cap = need;
         }
-        CK(DPCT_CHECK_ERROR(q_ct1.memcpy(d_img, rows.data(), need * 4).wait_and_throw()));
+        if (need > 0) CK(DPCT_CHECK_ERROR(q_ct1.memcpy(d_img, rows.data(), need * 4).wait_and_throw()));
         CK(DPCT_CHECK_ERROR(
             q_ct1.memcpy(d_mtab, mrope.data(), mrope.size() * 4).wait_and_throw()));
         img_map = cell_row;
@@ -6844,8 +6902,16 @@ bool place_experts(Model &m, Engine &E, double vram_gib, int threads,
         }
     }
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
+        const bool pack16_ok = !E.use_mmq && std::getenv("STRATA_Q36_NO_PACK16") == nullptr;
+        int n_gu_p16 = 0, n_d_p16 = 0;
         std::vector<uint8_t> blob;
         for (Layer* L : all) {
+            if (pack16_ok && L->L.tail_off == 0 && (L->L.n_embd % 256) == 0 && (L->L.n_ff % 256) == 0) {
+                L->L.gu_pack16 = (L->L.gu_type == 18 || L->L.gu_type == 22 || L->L.gu_type == 16);
+                L->L.d_pack16  = (L->L.d_type  == 18 || L->L.d_type  == 22 || L->L.d_type  == 16);
+                if (L->L.gu_pack16) ++n_gu_p16;
+                if (L->L.d_pack16) ++n_d_p16;
+            }
             CK(DPCT_CHECK_ERROR(L->blobs = (uint8_t *)checked_device_alloc(
                                     L->stride * (size_t)ne + kMmqTail, q_ct1)));
             CK(DPCT_CHECK_ERROR(
@@ -6862,7 +6928,7 @@ bool place_experts(Model &m, Engine &E, double vram_gib, int threads,
             }
             L->n_slots = (int) ne;
         }
-        std::fprintf(stderr, "strata-q36: every routed expert in VRAM (%.2f GiB) in %.1f s\n", (double) total / (1 << 30),
+        std::fprintf(stderr, "strata-q36: every routed expert in VRAM (%.2f GiB, pack16 %d GU / %d DOWN) in %.1f s\n", (double) total / (1 << 30), n_gu_p16, n_d_p16,
                      ms_since(t0) / 1000.0);
         return true;
     }
@@ -7880,14 +7946,16 @@ int serve_split(Engine& E0, Engine& E1, int ckpt_token) {
             else continue;
         }
         if (line.empty()) continue;
-        if (line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+        const bool geni = line.rfind("GENI ", 0) == 0;
+        if (!geni && line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
             std::fflush(stdout);
             continue;
         }
-        char* p = const_cast<char*>(line.c_str()) + 4;
+        char* p = const_cast<char*>(line.c_str()) + (geni ? 5 : 4);
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
+        std::vector<uint64_t> img_keys;
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -7906,9 +7974,30 @@ int serve_split(Engine& E0, Engine& E1, int ckpt_token) {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "img_keys") {
+                const char* q = v;
+                img_keys.clear();
+                while (*q) {
+                    char* qe = nullptr;
+                    const unsigned long long x = std::strtoull(q, &qe, 16);
+                    if (qe == q) { img_keys.clear(); break; }
+                    img_keys.push_back((uint64_t) x);
+                    q = *qe == ',' ? qe + 1 : qe;
+                    if (*qe != ',' && *qe != '\0') { img_keys.clear(); break; }
+                }
+            }
+        }
+        std::string emb;
+        if (geni) {
+            while (*p == ' ') ++p;
+            const char* e = p;
+            while (*e && *e != ' ') ++e;
+            emb.assign(p, (size_t) (e - p));
+            p = const_cast<char*>(e);
         }
         const std::vector<int32_t> ids = parse_ids(p);
-        if (max_new < 1 || ids.empty()) { std::printf("ERR bad request: max_new or the ids\n"); std::fflush(stdout); continue; }
+        if (max_new < 1 || ids.empty() || (geni && emb.empty())) { std::printf("ERR bad request: max_new or the ids\n"); std::fflush(stdout); continue; }
+        if (geni && !E0.vision) { std::printf("ERR this engine was started without --vision\n"); std::fflush(stdout); continue; }
         if ((int64_t) ids.size() + max_new > ctx) {
             std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%d)\n", ids.size(), max_new, ctx);
             std::fflush(stdout);
@@ -7917,12 +8006,26 @@ int serve_split(Engine& E0, Engine& E1, int ckpt_token) {
         bool bad = false;
         for (int32_t t : ids) bad |= t < 0 || t >= (int32_t) g.n_vocab;
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); continue; }
+        ImgReq ir;
+        if (geni) {
+            const std::string ve = build_images(emb, ids, g.n_embd, img_keys, ir);
+            if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); continue; }
+        }
         stop.store(false);
         size_t reuse = 0;
-        // The furthest checkpoint the prompt still shares: put the recurrence back there and read from it.  The client's
-        // re-rendered assistant turn differs from what the engine generated, so only the point before the answer's role
-        // token (and the prompt's end) are safe - the recurrence cannot step back.
         int rslot = -1;
+        if (geni || E0.img_active) {
+            dpct::select_device(0); E0.select(0); E0.reset(); E0.clear_images();
+            dpct::select_device(1); E1.select(0); E1.reset(); E1.clear_images();
+            live.clear();
+            ck_at[0] = ck_at[1] = -1;
+            if (geni) {
+                dpct::select_device(0);
+                E0.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
+                dpct::select_device(1);
+                E1.set_images({}, {}, ir.mrope, (int64_t) ids.size(), ir.delta);
+            }
+        } else {
         for (int s_ = 1; s_ >= 0 && rslot < 0; --s_)
             if (ck_at[s_] > 0 && (size_t) ck_at[s_] <= ids.size() && (size_t) ck_at[s_] <= ck_src.size() &&
                 std::equal(ck_src.begin(), ck_src.begin() + (long) ck_at[s_], ids.begin()))
@@ -7947,6 +8050,7 @@ int serve_split(Engine& E0, Engine& E1, int ckpt_token) {
                 live.clear();
                 ck_at[0] = ck_at[1] = -1;
             }
+        }
         }
         const int64_t fresh = (int64_t) ids.size() - (int64_t) reuse;
         if (std::getenv("STRATA_Q36_SERVE_DEBUG") != nullptr) {
@@ -8125,7 +8229,7 @@ int serve_split(Engine& E0, Engine& E1, int ckpt_token) {
 }
 
 /// --serve --split: load both halves once and serve on them (the bench's loading, without tokens).
-int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int ckpt_token, double expert_vram) {
+int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int ckpt_token, double expert_vram, bool vision) {
     std::string err;
     dpct::select_device(0);
     Model m0;
@@ -8135,7 +8239,7 @@ int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int c
     }
     Engine E0;
     const int C = chunk > 0 ? std::min(chunk, 4096) : 4096;
-    E0.init(m0, ctx, C, 1, false);
+    E0.init(m0, ctx, C, 1, vision);
     E0.alloc_checkpoint();   // before place_experts: the expert budget must see it
     if (!place_experts(m0, E0, expert_vram, 8, 128, 0, err)) {
         std::fprintf(stderr, "strata-q36: first half: %s\n", err.c_str());
@@ -8148,7 +8252,7 @@ int serve_pipeline(const std::string& path, int split, int ctx, int chunk, int c
         return 1;
     }
     Engine E1;
-    E1.init(m1, ctx, C, 1, false);
+    E1.init(m1, ctx, C, 1, vision);
     E1.alloc_checkpoint();
     if (!place_experts(m1, E1, expert_vram, 8, 128, 0, err)) {
         std::fprintf(stderr, "strata-q36: second half: %s\n", err.c_str());
@@ -8450,7 +8554,7 @@ int strata::qwen35::run(int argc, char** argv) {
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "strata-q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "strata-q36: bad --chunk / --max-context\n"); return 2; }
     if (split_at > 0 && serve_mode)
-        return serve_pipeline(model, split_at, ctx, chunk ? chunk : 512, ckpt_token, expert_vram);
+        return serve_pipeline(model, split_at, ctx, chunk ? chunk : 512, ckpt_token, expert_vram, vision);
     if (split_at > 0)
         return pipeline_bench(model, split_at, ctx, chunk ? chunk : 512, tokens, n_gen, mtp_d, expert_vram);
     Model m;
