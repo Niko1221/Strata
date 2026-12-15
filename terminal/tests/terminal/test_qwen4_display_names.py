@@ -79,6 +79,54 @@ class ComponentsListing(unittest.TestCase):
         self.assertIn("engine for q4_lite", self.listing("hip"))
 
 
+class EnginesAndUpdateLines(unittest.TestCase):
+    """`strata components engines` (the group heading) and the lines of the update check / the cached "update available" notice: the shape is a model name off AMD, never q4_lite."""
+
+    def engines_output(self, backend):
+        from strata_cli import update_cmd
+        listing = {"total_bytes": 1_100_000_000, "families": [
+            {"family": "qwen", "title": "Qwen and other models", "engines": []},
+            {"family": "shape:q4_lite", "shape": "q4_lite", "title": None,
+             "engines": [{"version": "0.1.80", "bytes": 1_100_000_000, "backend": "cuda", "variant": "cuda13", "active": True, "newest": True, "fits": True, "why_not": None}]}]}
+        args = type("A", (), {"components_command": "engines"})()
+        out = io.StringIO()
+        with on(backend), mock.patch("strata_control.engine_library.list_engines", return_value=listing), contextlib.redirect_stdout(out):
+            update_cmd._engines_command(args, type("C", (), {})(), False, lambda *a, **k: None)
+        return out.getvalue()
+
+    def test_the_engines_listing_heads_the_group_with_the_model_name_off_amd(self):
+        for backend in NOT_AMD:
+            text = self.engines_output(backend)
+            self.assertIn("Qwen4-35B-A3B", text, backend)
+            self.assertNotRegex(text, LITE, backend)
+        self.assertIn("\nq4_lite\n", self.engines_output("hip"))                              # AMD: today's text
+
+    def test_the_cached_update_notice_names_the_model(self):
+        from strata_control import engine_component as ec
+        offers = {"engine": None, "app": None, "shapes": {"q4_lite": {"version": "0.1.81"}}}
+        for backend in NOT_AMD:
+            with on(backend), mock.patch.object(ec, "cached_offers", return_value=offers):
+                notice = ec.cached_notice()
+            self.assertIn("engine 0.1.81 for Qwen4-35B-A3B", notice, backend)
+            self.assertNotRegex(notice, LITE, backend)
+        with on("hip"), mock.patch.object(ec, "cached_offers", return_value=offers):
+            self.assertIn("for q4_lite", ec.cached_notice())
+
+    def test_the_update_check_line_names_the_model(self):
+        from strata_cli import update_cmd
+        report = {"feed": {"sequence": 1, "channel": "stable", "key_id": "k", "trusted_by": "builtin"}, "engine": {"installed": {"version": "0.1.80"}, "offered": {"version": "0.1.80"}, "status": "current", "download_bytes": 0},
+                  "control": {"status": "current"}, "app": {"status": "current"}, "shape_engines": [{"shape": "q4_lite", "status": "current", "installed": "0.1.80", "offered": "0.1.80"}]}
+        for backend in NOT_AMD:
+            out = io.StringIO()
+            with on(backend), contextlib.redirect_stdout(out):
+                try:
+                    update_cmd._print_check(report)
+                except Exception:                                                              # (the lines after the shape rows need more of the report: only the shape row matters here)
+                    pass
+            self.assertIn("Engine for Qwen4-35B-A3B", out.getvalue(), backend)
+            self.assertNotRegex(out.getvalue(), LITE, backend)
+
+
 class Messages(unittest.TestCase):
     def test_the_disk_message_names_no_engine_where_there_is_none_to_stay_on(self):
         for backend in NOT_AMD:
