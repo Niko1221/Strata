@@ -2745,6 +2745,34 @@ template <bool PackedSigns> struct IQ2SMulti {   // iq2_s
     }
 };
 
+template <> struct Multi<19> {   // IQ1_S (used by rows_dot_reuse with sumy)
+    static constexpr bool has = false; static constexpr int NW = 8;
+    __dpct_inline__ static void prep(const void* vbq, int kbx, int iqs, MultiW& m, const void* = nullptr) {
+        const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
+        const int qs_packed = get_int_b2(bq1->qs, iqs);
+        const uint8_t* qs = (const uint8_t*) &qs_packed;
+        const uint16_t qh = bq1->qh[iqs];
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int grid = iq1s_grid_gpu[qs[l0 / 2] | (((qh >> (3 * (l0 / 2))) & 0x07) << 8)];
+            m.w[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
+            m.w[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
+        }
+        m.a = (qh & 0x8000) ? 1 : 0;
+        m.b = 2 * ((qh >> 12) & 0x07) + 1;
+        m.d = sycl::vec<sycl::half, 1>(bq1->d).convert<float, sycl::rounding_mode::automatic>()[0];
+    }
+    __dpct_inline__ static void acts(const block_q8_1* y, int iqs, int* u, float& ds) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u[j] = get_int_b4(y[iqs].qs, j);
+        ds = y[iqs].ds[0];
+    }
+    __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds, int sumy = 0) {
+        const float delta = m.a ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+        return (m.d * ds) * m.b * ((s0 + s1) + delta * sumy);
+    }
+};
+
 template <> struct Multi<22> : IQ2SMulti<false> {};
 template <> struct Multi<10022> : IQ2SMulti<true> {};
 
@@ -4683,12 +4711,14 @@ template<int TY, int E>
 __dpct_inline__ void rows_dot_reuse(const uintptr_t (&rows)[2],
                                    const block_q8_1* const* xs, int nb, int sub,
                                    float (&out)[2][E]) {
-    static_assert(TY == 22 || TY == 18 || TY == 21);
+    static_assert(TY == 22 || TY == 18 || TY == 21 || TY == 16 || TY == 19);
     using F = Fmt<TY>;
     using M = Multi<TY>;
     static_assert(F::qk % 32 == 0 && 8 % F::ipb == 0 && M::NW == 8);
     constexpr int BS = TY == 22 ? sizeof(block_iq2_s) :
-                       TY == 21 ? sizeof(block_iq3_s) : sizeof(block_iq3_xxs);
+                       TY == 21 ? sizeof(block_iq3_s) :
+                       TY == 16 ? sizeof(block_iq2_xxs) :
+                       TY == 19 ? sizeof(block_iq1_s) : sizeof(block_iq3_xxs);
     constexpr int KSTEP = 8 / F::ipb, XB = F::qk / 32;
     const int iqs = F::step * (sub % F::ipb), kb0 = sub / F::ipb;
     uintptr_t wp[2] = {rows[0] + (size_t) kb0 * BS, rows[1] + (size_t) kb0 * BS};
@@ -4701,9 +4731,19 @@ __dpct_inline__ void rows_dot_reuse(const uintptr_t (&rows)[2],
     for (int kb = kb0; kb < nb; kb += KSTEP) {
         int u[E][M::NW];
         float ds[E];
+        int sumy[E];
 #pragma unroll
-        for (int e = 0; e < E; ++e)
+        for (int e = 0; e < E; ++e) {
             M::acts((const block_q8_1*) (uintptr_t(xs[e]) + xoff), iqs, u[e], ds[e]);
+            if constexpr (TY == 19) {
+                int sy = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) sy = ggml_cuda_dp4a(u[e][j], 0x01010101, sy);
+                sumy[e] = sy;
+            } else {
+                sumy[e] = 0;
+            }
+        }
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             MultiW m;
@@ -4715,7 +4755,8 @@ __dpct_inline__ void rows_dot_reuse(const uintptr_t (&rows)[2],
                 for (int j = 0; j < M::NW / 2; ++j) s0 = ggml_cuda_dp4a(m.w[j], u[e][j], s0);
 #pragma unroll
                 for (int j = M::NW / 2; j < M::NW; ++j) s1 = ggml_cuda_dp4a(m.w[j], u[e][j], s1);
-                sum[r][e] += M::finish(s0, s1, m, ds[e]);
+                if constexpr (TY == 19) sum[r][e] += M::finish(s0, s1, m, ds[e], sumy[e]);
+                else sum[r][e] += M::finish(s0, s1, m, ds[e]);
             }
             wp[r] += (size_t) KSTEP * BS;
         }
@@ -4811,6 +4852,74 @@ void launch_gu_row_reuse(unsigned groups, dpct::queue_ptr s,
                           sycl::range<3>(1, 1, 256)), props,
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
             native_gu_row_reuse_kernel<TG>(ptr, start, ng, tok, xq, L, gate, up);
+        });
+}
+
+template<int TD>
+__dpct_inline__ void native_down_row_reuse_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+    float* __restrict__ out) {
+    auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int ng = *n_groups;
+    if ((int) it.get_group(1) >= ng) return;
+    const int rib = (int) it.get_local_id(2) / 8, sub = (int) it.get_local_id(2) % 8;
+    const int row0 = (int) it.get_group(2) * 64 + rib, nrows = (int) L.n_embd;
+    if (row0 >= nrows) return;
+    const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+    const bool has_tail = L.tail_off != 0;
+    size_t off[2];
+    int rr[2];
+    bool live[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int v = row0 + r * 32;
+        live[r] = v < nrows;
+        rr[r] = live[r] ? v : row0;
+        off[r] = L.down_off + (size_t) rr[r] * L.d_row;
+    }
+    for (int g = (int) it.get_group(1); g < ng; g += (int) it.get_group_range(1)) {
+        const uintptr_t base = uintptr_t(grp_ptr[g]);
+        const uintptr_t rows[2] = {base + off[0], base + off[1]};
+        const float sd = has_tail ? ((const float*) (base + L.tail_off))[2] : 1.0f;
+        const int e1 = grp_start[g + 1];
+        int e = grp_start[g];
+        auto pass = [&](auto ec) {
+            constexpr int E = decltype(ec)::value;
+            const block_q8_1* xs[E];
+#pragma unroll
+            for (int j = 0; j < E; ++j) xs[j] = hq + (size_t) (e + j) * hb;
+            float o[2][E];
+            rows_dot_reuse<TD, E>(rows, xs, nb, sub, o);
+            if (sub == 0)
+#pragma unroll
+                for (int r = 0; r < 2; ++r) if (live[r])
+#pragma unroll
+                    for (int j = 0; j < E; ++j)
+                        out[(size_t) ent_dst[e + j] * L.n_embd + rr[r]] = has_tail ? o[r][j] * sd : o[r][j];
+            e += E;
+        };
+        for (; e + 4 <= e1;) pass(std::integral_constant<int, 4>{});
+        if (e + 2 <= e1) pass(std::integral_constant<int, 2>{});
+        if (e < e1) pass(std::integral_constant<int, 1>{});
+    }
+}
+
+template<int TD>
+void launch_down_row_reuse(unsigned groups, dpct::queue_ptr s,
+                           const unsigned long long* ptr, const int32_t* start,
+                           const int32_t* ng, const int32_t* ent_dst,
+                           const block_q8_1* hq, const NativeExpertLayout& L,
+                           float* out) {
+    const unsigned gx = (unsigned) ((L.n_embd + 63) / 64);
+    auto props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+    s->parallel_for<dpct_kernel_name<class native_down_row_reuse, dpct_kernel_scalar<TD>>>(
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256),
+                          sycl::range<3>(1, 1, 256)), props,
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+            native_down_row_reuse_kernel<TD>(ptr, start, ng, ent_dst, hq, L, out);
         });
 }
 
@@ -6670,13 +6779,15 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
         if (g_iq2xxs_reuse) { launch_gu_iq2xxs_reuse(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); return; }
     }
 #if !STRATA_GRID_SLM
-    if constexpr ((TG == 22 || TG == 18) && LN == 8) {
-        static const bool reuse = strata::bm_default_on(TG == 22 ? "STRATA_IQ2S_GU_ROW_REUSE" : "STRATA_IQ3XXS_GU_ROW_REUSE", s->get_device());
+    if constexpr ((TG == 22 || TG == 18 || TG == 16 || TG == 19) && LN == 8) {
+        static const bool reuse = strata::bm_default_on(
+            TG == 22 ? "STRATA_IQ2S_GU_ROW_REUSE" : TG == 18 ? "STRATA_IQ3XXS_GU_ROW_REUSE" : TG == 19 ? "STRATA_IQ1S_ROW_REUSE" : "STRATA_IQ2XXS_GU_ROW_REUSE",
+            s->get_device());
         if (reuse && !g_old_kernels && !g_split_multi &&
             strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
             static const bool note = [] {
                 std::fprintf(stderr, "strata: %s raw two-row GU reuse enabled (8 lanes, SIMD16)\n",
-                             TG == 22 ? "IQ2_S" : "IQ3_XXS");
+                             TG == 22 ? "IQ2_S" : TG == 18 ? "IQ3_XXS" : TG == 19 ? "IQ1_S" : "IQ2_XXS");
                 return true;
             }();
             (void) note;
@@ -6729,6 +6840,22 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
                       const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq,
                       const NativeExpertLayout &L, float *out) {
     if (launch_down_fast<TD, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)) return;   // STRATA_IQ_DECODE_FAST=1
+#if !STRATA_GRID_SLM
+    if constexpr ((TD == 22 || TD == 18 || TD == 16 || TD == 19) && LN == 8) {
+        static const bool reuse = strata::bm_default_on("STRATA_IQ_DOWN_ROW_REUSE", s->get_device());
+        if (reuse && !g_old_kernels && !g_split_multi &&
+            strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
+            static const bool note = [] {
+                std::fprintf(stderr, "strata: %s raw two-row DOWN reuse enabled (8 lanes, SIMD16)\n",
+                             TD == 22 ? "IQ2_S" : TD == 18 ? "IQ3_XXS" : TD == 19 ? "IQ1_S" : "IQ2_XXS");
+                return true;
+            }();
+            (void) note;
+            launch_down_row_reuse<TD>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
+    }
+#endif
     constexpr int ROWS = 256 / LN;
     const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_port, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
