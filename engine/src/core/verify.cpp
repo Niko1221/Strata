@@ -13,6 +13,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_parallel.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -58,6 +59,7 @@
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #include "strata/core/nv8211.hpp"
 #endif
+#include "strata/core/kqp_parallel.hpp"
 namespace {
 // REVIEW-NV M3: the #8211 batch-window widths (grouped GDN recurrences of any width up to kVerifyMaxT slot runs, attention rows up to
 // kAttnRowsMax = 16 in one launch) only on a CUDA card of the strata/core/nv8211.hpp table; HIP (gfx1100 / gfx1151 set
@@ -69,7 +71,7 @@ bool nv8211_batch_wide() {
 #elif defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
     return false;
 #else
-    return strata::nv8211_current();
+    return strata::nv8211_current() || strata::core::kqp_parallel_active();
 #endif
 }
 }  // namespace
@@ -408,7 +410,7 @@ const bool g_no_batch_kv = env_on("STRATA_NO_BATCH_KV_STEP");   // #783 PR-d: pe
 bool r9700_batch_env(const char* name) {
     const char* v = std::getenv(name);
     if (v != nullptr && v[0] != '\0') return v[0] != '0';
-    return strata::core::r9700_q4_active();
+    return strata::core::r9700_q4_active() || strata::core::kqp_parallel_active();
 }
 bool batch_self_commit_on() { static const bool v = r9700_batch_env("STRATA_BATCH_SELF_COMMIT"); return v; }
 #define g_batch_self_commit (batch_self_commit_on())
@@ -425,7 +427,14 @@ bool qsa_slots_on() { static const bool v = r9700_batch_env("STRATA_QSA_SLOTS");
 bool batch_qsa_stream_opt_on() { static const bool v = r9700_batch_env("STRATA_BATCH_QSA_STREAM_OPT"); return v; }
 // STRATA_BATCH_SIDE_MIXER=1 (opt-in, default OFF): enable STRATA_SIDE_MIXER=1/2 branches in batch windows
 // (GDN gates + wg on side_/side2_; QSA indexer + scores + top-k on side_, q_chain on side2_).
-bool batch_side_mixer_on() { static const bool v = env_on("STRATA_BATCH_SIDE_MIXER"); return v; }
+bool batch_side_mixer_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_BATCH_SIDE_MIXER");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        return strata::core::kqp_parallel_active();
+    }();
+    return v;
+}
 // STRATA_BATCH_ATTN_ROWS=1 / STRATA_BATCH_GDN_GROUPS=1 (opt-in, #2234): see record_window and capture_commit_batch.  Read at the
 // first use, like the switches above (main() sets platform defaults after the namespace-scope constants are initialised).
 bool env_nonzero(const char* name) {
@@ -2759,7 +2768,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
 #if !defined(STRATA_GPU_METAL)
                     if ((g_qfuse() || strata::core::r9700_q4_gdn_fuse_q8()) && tb == 0 &&
-                        (!keep_rows || strata::core::r9700_q4_active())) {
+                        (!keep_rows || strata::core::r9700_q4_active() || strata::core::kqp_parallel_active())) {
                         strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                                  y_, (int) HK, (int) HV, keep_rows, cs, false, (void*) xq_);
                         gdn_q_done = true;
@@ -2983,7 +2992,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_USE_HIP)
                         && strata::core::r9700_q4_active()
 #endif
-                        && (te - tb <= QsaIndexerAppendGroups::kMax || strata::core::r9700_q4_active())) {
+                        && (te - tb <= QsaIndexerAppendGroups::kMax || strata::core::r9700_q4_active() || strata::core::kqp_parallel_active())) {
                         // Validate distinct slots & non-aliasing buffers across all runs in [tb, te), then launch in chunks of kMax (16).
                         int run_first[strata::kernels::kWindowMaxT];
                         int run_ntok[strata::kernels::kWindowMaxT];
@@ -3348,7 +3357,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_USE_HIP)
                     && strata::core::r9700_q4_active()
 #endif
-                    && (te - tb <= kKvAppendMaxGroups || strata::core::r9700_q4_active())) {
+                    && (te - tb <= kKvAppendMaxGroups || strata::core::r9700_q4_active() || strata::core::kqp_parallel_active())) {
                     int run_first[strata::kernels::kWindowMaxT];
                     int run_ntok[strata::kernels::kWindowMaxT];
                     int n_runs = 0;
@@ -3582,7 +3591,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         static const bool wide_attn_on = [] {
                             const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
                             if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
-                            return strata::core::r9700_q4_active();
+                            return strata::core::r9700_q4_active() || strata::core::kqp_parallel_active();
                         }();
                         const int attn_group = wide_attn_on ? kQsaAttnMaxSlots : 8;
                         for (int t0 = tb; t0 < te; t0 += attn_group) {

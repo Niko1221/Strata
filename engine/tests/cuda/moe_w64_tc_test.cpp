@@ -46,7 +46,32 @@ uint16_t rand_fp16_scale(std::mt19937& rng, bool allow_neg) {
 
 void fill_kquant_blob(int ty, uint8_t* dst, size_t n_rows, int n_in, std::mt19937& rng) {
     const size_t n_sb = n_rows * (size_t) (n_in / 256);
-    if (ty == 12) {   // Q4_K: 144 B (half d, half dmin, uint8 scales[12], uint8 qs[128])
+    if (ty == 10) {   // Q2_K: 84 B (uint8 scales[16], uint8 qs[64], half d at 80, half dmin at 82)
+        for (size_t b = 0; b < n_sb; ++b) {
+            uint8_t* p = dst + b * 84u;
+            for (int i = 0; i < 80; ++i) p[i] = (uint8_t) (rng() & 0xffu);
+            // Guarantee distinct halves (s0 != s1, m0 != m1) on block 0
+            if (b == 0) {
+                for (int i = 0; i < 16; ++i) p[i] = (uint8_t) (((i & 1) ? 0xE3u : 0x5Au));
+            }
+            const uint16_t d = rand_fp16_scale(rng, false);
+            const uint16_t dm = rand_fp16_scale(rng, false);
+            std::memcpy(p + 80, &d, 2);
+            std::memcpy(p + 82, &dm, 2);
+        }
+    } else if (ty == 11) {   // Q3_K: 110 B (uint8 hmask[32], uint8 qs[64], uint8 scales[12], half d at 108)
+        for (size_t b = 0; b < n_sb; ++b) {
+            uint8_t* p = dst + b * 110u;
+            for (int i = 0; i < 108; ++i) p[i] = (uint8_t) (rng() & 0xffu);
+            // Force extreme Q3_K (-32)*(-4) = +128 pair on block 0!
+            if (b == 0) {
+                std::memset(p, 0, 96);         // hmask=0, qs=0 -> q = -4
+                std::memset(p + 96, 0, 12);    // raw scale=0 -> s = -32
+            }
+            const uint16_t d = rand_fp16_scale(rng, true);
+            std::memcpy(p + 108, &d, 2);
+        }
+    } else if (ty == 12) {   // Q4_K: 144 B (half d, half dmin, uint8 scales[12], uint8 qs[128])
         for (size_t b = 0; b < n_sb; ++b) {
             uint8_t* p = dst + b * 144u;
             const uint16_t d = rand_fp16_scale(rng, false);
@@ -71,6 +96,21 @@ void fill_kquant_blob(int ty, uint8_t* dst, size_t n_rows, int n_in, std::mt1993
             for (int i = 192; i < 208; ++i) p[i] = (uint8_t) (int8_t) ((int) (rng() % 63u) - 31);
             const uint16_t d = rand_fp16_scale(rng, true);
             std::memcpy(p + 208, &d, 2);
+        }
+    } else if (ty == 23) {   // IQ4_XS: 136 B (half d at 0, uint16 scales_h at 2, uint8 scales_l[4] at 4, uint8 qs[128] at 8)
+        for (size_t b = 0; b < n_sb; ++b) {
+            uint8_t* p = dst + b * 136u;
+            const uint16_t d = rand_fp16_scale(rng, true);
+            std::memcpy(p + 0, &d, 2);
+            for (int i = 2; i < 136; ++i) p[i] = (uint8_t) (rng() & 0xffu);
+        }
+    } else if (ty == 42) {   // Q2_0: 18 B per 64 weights (half d at 0, uint8 qs[16] at 2)
+        const size_t n_q2 = n_rows * (size_t) (n_in / 64);
+        for (size_t b = 0; b < n_q2; ++b) {
+            uint8_t* p = dst + b * 18u;
+            const uint16_t d = rand_fp16_scale(rng, true);
+            std::memcpy(p + 0, &d, 2);
+            for (int i = 2; i < 18; ++i) p[i] = (uint8_t) (rng() & 0xffu);
         }
     }
 }
@@ -387,8 +427,209 @@ int main(int argc, char** argv) {
                     tot40_m2, 100.0 * (tot40_m2 - tot40_base) / tot40_base, tot40_m2 - tot40_base);
     }
 
+    // ---- Phase 2C + GSQ-RCO 18-pair Multiplicity-Bucketed MoE (mode=8) & All-TC (mode=9) verification ----
+    {
+        const std::pair<int, int> gsq_pairs[] = {
+            {10, 10}, {10, 11}, {10, 23},
+            {11, 10}, {11, 11}, {11, 12}, {11, 23}, {11, 42},
+            {12, 12}, {12, 23},
+            {13, 10},
+            {23, 11}, {23, 12}, {23, 23},
+            {42, 10}, {42, 11}, {42, 12}, {42, 42},
+        };
+        std::printf("--- GSQ-RCO 18-pair + Phase 2C Descriptor Safety (T=8..64, 256x2 @ min_cnt=2, NaN-poisoned) ---\n");
+        for (auto [tg, td] : gsq_pairs) {
+            const k::NativeExpertLayout L = k::native_expert_layout(tg, td, n_embd, n_ff);
+            const size_t slot = (L.bytes + 255u) & ~(size_t) 255u;
+            const int n_blobs = (bench && (tg == 23 || tg == 11 || tg == 10 || tg == 42))
+                                    ? std::max(32, std::min(224, (int) ((size_t(280u) * 1024u * 1024u) / slot)))
+                                    : 16;
+            uint8_t* d_blobs = nullptr;
+            ck(cudaMalloc(&d_blobs, (size_t) n_blobs * slot), "gsq_blobs");
+            std::vector<uint8_t> hb(L.bytes, 0);
+            for (int b = 0; b < std::min(n_blobs, 16); ++b) {
+                fill_kquant_blob(tg, hb.data(), (size_t) n_ff, n_embd, rng);
+                fill_kquant_blob(tg, hb.data() + L.up_off, (size_t) n_ff, n_embd, rng);
+                fill_kquant_blob(td, hb.data() + L.down_off, (size_t) n_embd, n_ff, rng);
+                ck(cudaMemcpy(d_blobs + (size_t) b * slot, hb.data(), L.bytes, cudaMemcpyHostToDevice), "gsq_bcp");
+            }
+            for (int b = 16; b < n_blobs; ++b) {
+                ck(cudaMemcpy(d_blobs + (size_t) b * slot, d_blobs + (size_t) (b % 16) * slot, L.bytes, cudaMemcpyDeviceToDevice), "gsq_bd2d");
+            }
+            ck(cudaStreamSynchronize(s), "gsq_bsync");
+
+            for (int T : {8, 16, 64}) {
+                const int cap = T * 8;
+                std::vector<unsigned long long> hptr;
+                std::vector<int32_t> hstart, hdst, htok;
+                int ng = 0;
+                build_zipf_plan(T, n_blobs, d_blobs, slot, hptr, hstart, hdst, htok, ng);
+                ck(cudaMemcpy(d_ptr, hptr.data(), (size_t) cap * 8, cudaMemcpyHostToDevice), "gup");
+                ck(cudaMemcpy(d_start, hstart.data(), (size_t) (cap + 1) * 4, cudaMemcpyHostToDevice), "gus");
+                ck(cudaMemcpy(d_ng, &ng, 4, cudaMemcpyHostToDevice), "gung");
+                ck(cudaMemcpy(d_dst, hdst.data(), (size_t) cap * 4, cudaMemcpyHostToDevice), "gud");
+                ck(cudaMemcpy(d_tok, htok.data(), (size_t) cap * 4, cudaMemcpyHostToDevice), "gut");
+
+                const size_t n_el = (size_t) cap * (size_t) n_embd;
+                ck(cudaMemsetAsync(d_out0, 0x7f, n_el * 4, s), "gpoison0");   // NaN poison
+                k::native_expert_set_mode(8, 0);
+                set_env("STRATA_MOE_W64_TC", "0");
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out0, s, 0);
+                ck(cudaStreamSynchronize(s), "gsync0");
+                std::vector<float> o0(n_el), o1(n_el);
+                ck(cudaMemcpy(o0.data(), d_out0, n_el * 4, cudaMemcpyDeviceToHost), "gr0");
+
+                for (const char* ms : {"8", "9"}) {
+                    ck(cudaMemsetAsync(d_out1, 0x7f, n_el * 4, s), "gpoison1");   // NaN poison: catches any skipped/dropped route!
+                    k::native_expert_set_mode(-1, 0);
+                    set_env("STRATA_MOE_W64_TC", ms);
+                    k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out1, s, 0);
+                    ck(cudaStreamSynchronize(s), "gsync1");
+                    ck(cudaMemcpy(o1.data(), d_out1, n_el * 4, cudaMemcpyDeviceToHost), "gr1");
+                    double sd = 0.0, sr = 0.0; float ma = 0.0f; int n_nan = 0;
+                    for (size_t i = 0; i < n_el; ++i) {
+                        if (!std::isfinite(o1[i])) ++n_nan;
+                        const double d = (double) o1[i] - (double) o0[i];
+                        ma = std::max(ma, (float) std::fabs(d));
+                        sd += d * d; sr += (double) o0[i] * (double) o0[i];
+                    }
+                    const double rel = std::sqrt(sd / std::max(sr, 1e-12));
+                    if (n_nan > 0 || rel > 2e-3) {
+                        std::fprintf(stderr, "FAIL gsq m=%s (%d,%d) T=%d ng=%d nan=%d max_abs=%.3e rel_rms=%.3e\n",
+                                     ms, tg, td, T, ng, n_nan, ma, rel);
+                        return 1;
+                    }
+                }
+            }
+
+            // Phase 2C critical safety stress test: 256 groups of cnt=2 (512 entries) with min_cnt=2 (emits 256 tile descriptors!)
+            // plus NaN-poisoned destination buffer verifying every single route is written cleanly.
+            if ((tg == 23 && td == 23) || (tg == 10 && td == 11) || (tg == 11 && td == 23) || (tg == 42 && td == 10)) {
+                std::vector<unsigned long long> hpt(256);
+                std::vector<int32_t> hst(257), htok(512), hdst(512);
+                hst[0] = 0;
+                for (int g = 0; g < 256; ++g) {
+                    hpt[g] = (unsigned long long) (d_blobs + (size_t) (g % n_blobs) * slot);
+                    htok[2 * g + 0] = (2 * g + 0) % 64;
+                    htok[2 * g + 1] = (2 * g + 1) % 64;
+                    hdst[2 * g + 0] = (2 * g * 5 + 1) % 512;
+                    hdst[2 * g + 1] = ((2 * g + 1) * 5 + 1) % 512;
+                    hst[g + 1] = 2 * (g + 1);
+                }
+                const int32_t ng256 = 256;
+                const size_t nel = 512u * (size_t) n_embd;
+                ck(cudaMemcpy(d_ptr, hpt.data(), 256 * 8, cudaMemcpyHostToDevice), "p2c_p");
+                ck(cudaMemcpy(d_start, hst.data(), 257 * 4, cudaMemcpyHostToDevice), "p2c_s");
+                ck(cudaMemcpy(d_ng, &ng256, 4, cudaMemcpyHostToDevice), "p2c_n");
+                ck(cudaMemcpy(d_tok, htok.data(), 512 * 4, cudaMemcpyHostToDevice), "p2c_t");
+                ck(cudaMemcpy(d_dst, hdst.data(), 512 * 4, cudaMemcpyHostToDevice), "p2c_d");
+
+                ck(cudaMemsetAsync(d_out0, 0x7f, nel * 4, s), "p2c_z0");
+                k::native_expert_set_mode(8, 0);
+                set_env("STRATA_MOE_W64_TC", "0");
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, 512, 512, d_xq, d_scr, d_out0, s, 0);
+                ck(cudaStreamSynchronize(s), "p2c_sync0");
+                std::vector<float> o0(nel), o1(nel);
+                ck(cudaMemcpy(o0.data(), d_out0, nel * 4, cudaMemcpyDeviceToHost), "p2c_r0");
+
+                // Test min_cnt=2 (256 descriptors!) AND min_cnt=5 (256 compact cold groups!)
+                for (const char* tc_min : {"2", "5"}) {
+                    ck(cudaMemsetAsync(d_out1, 0x7f, nel * 4, s), "p2c_z1");
+                    k::native_expert_set_mode(-1, 0);
+                    set_env("STRATA_MOE_W64_TC", "8");
+                    set_env("STRATA_KQP_PARALLEL_MOE_TC_MIN", tc_min);
+                    k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, 512, 512, d_xq, d_scr, d_out1, s, 0);
+                    ck(cudaStreamSynchronize(s), "p2c_sync1");
+                    ck(cudaMemcpy(o1.data(), d_out1, nel * 4, cudaMemcpyDeviceToHost), "p2c_r1");
+                    double sd = 0.0, sr = 0.0; int n_nan = 0;
+                    for (size_t i = 0; i < nel; ++i) {
+                        if (!std::isfinite(o1[i])) ++n_nan;
+                        const double d = (double) o1[i] - (double) o0[i];
+                        sd += d * d; sr += (double) o0[i] * (double) o0[i];
+                    }
+                    const double rel = std::sqrt(sd / std::max(sr, 1e-12));
+                    if (n_nan > 0 || rel > 2e-3) {
+                        std::fprintf(stderr, "FAIL Phase2C 256x2 (%d,%d) tc_min=%s nan=%d rel=%.3e\n", tg, td, tc_min, n_nan, rel);
+                        return 1;
+                    }
+                    std::printf("  PASS Phase2C 256x2 (%2d,%2d) tc_min=%s: nan=0 rel_rms=%.2e\n", tg, td, tc_min, rel);
+                }
+                set_env("STRATA_KQP_PARALLEL_MOE_TC_MIN", nullptr);
+            }
+
+            // Realistic independent-chat T=64 (U=222 groups: 69x1, 69x2, 46x3, 21x4, 17x5..8) benchmark!
+            if (bench && ((tg == 23 && td == 23) || (tg == 23 && td == 12) || (tg == 11 && td == 23) ||
+                          (tg == 11 && td == 11) || (tg == 10 && td == 10) || (tg == 42 && td == 10))) {
+                std::vector<int> ucnts;
+                for (int i = 0; i < 69; ++i) ucnts.push_back(1);
+                for (int i = 0; i < 69; ++i) ucnts.push_back(2);
+                for (int i = 0; i < 46; ++i) ucnts.push_back(3);
+                for (int i = 0; i < 21; ++i) ucnts.push_back(4);
+                for (int i = 0; i < 10; ++i) ucnts.push_back(5);
+                for (int i = 0; i < 5; ++i) ucnts.push_back(6);
+                for (int i = 0; i < 2; ++i) ucnts.push_back(7);
+                // total = 69 + 138 + 138 + 84 + 50 + 30 + 14 = 523 -> trim to 512
+                int sum_c = 0; for (int c : ucnts) sum_c += c;
+                while (sum_c > 512) { ucnts.front()--; sum_c--; if (ucnts.front() == 0) ucnts.erase(ucnts.begin()); }
+                const int32_t ung = (int32_t) ucnts.size();
+                std::vector<unsigned long long> hpt(ung);
+                std::vector<int32_t> hst(ung + 1, 0), htok(512), hdst(512);
+                int cur = 0;
+                for (int g = 0; g < ung; ++g) {
+                    hpt[g] = (unsigned long long) (d_blobs + (size_t) (g % n_blobs) * slot);
+                    hst[g] = cur;
+                    for (int j = 0; j < ucnts[g]; ++j) {
+                        htok[cur] = (cur + j * 3) % 64;
+                        hdst[cur] = (cur * 5 + 1) % 512;
+                        ++cur;
+                    }
+                }
+                hst[ung] = cur;
+                ck(cudaMemcpy(d_ptr, hpt.data(), (size_t) ung * 8, cudaMemcpyHostToDevice), "ubp");
+                ck(cudaMemcpy(d_start, hst.data(), (size_t) (ung + 1) * 4, cudaMemcpyHostToDevice), "ubs");
+                ck(cudaMemcpy(d_ng, &ung, 4, cudaMemcpyHostToDevice), "ubn");
+                ck(cudaMemcpy(d_tok, htok.data(), 512 * 4, cudaMemcpyHostToDevice), "ubt");
+                ck(cudaMemcpy(d_dst, hdst.data(), 512 * 4, cudaMemcpyHostToDevice), "ubd");
+
+                cudaEvent_t e0, e1;
+                cudaEventCreate(&e0); cudaEventCreate(&e1);
+                auto run_u = [&](const char* m, const char* tc_min) {
+                    k::native_expert_set_mode(m[0] == '0' ? 8 : -1, 0);
+                    set_env("STRATA_MOE_W64_TC", m);
+                    set_env("STRATA_KQP_PARALLEL_MOE_TC_MIN", tc_min);
+                    cudaGraph_t bg = nullptr; cudaGraphExec_t bge = nullptr;
+                    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "ubc0");
+                    k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, 512, 512, d_xq, d_scr, d_out1, s, 0);
+                    ck(cudaStreamEndCapture(s, &bg), "ubc1");
+                    ck(cudaGraphInstantiate(&bge, bg, nullptr, nullptr, 0), "ubi");
+                    ck(cudaGraphDestroy(bg), "ubd");
+                    for (int w = 0; w < 5; ++w) ck(cudaGraphLaunch(bge, s), "ubw");
+                    ck(cudaStreamSynchronize(s), "ubws");
+                    cudaEventRecord(e0, s);
+                    for (int it = 0; it < 30; ++it) ck(cudaGraphLaunch(bge, s), "ubit");
+                    cudaEventRecord(e1, s);
+                    ck(cudaEventSynchronize(e1), "ubes");
+                    float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+                    ck(cudaGraphExecDestroy(bge), "ubgd");
+                    return (double) ms / 30.0;
+                };
+                const double b0 = run_u("0", nullptr);
+                const double b8_5 = run_u("8", "5");
+                const double b8_inf = run_u("8", "9999");
+                const double b9 = run_u("9", nullptr);
+                set_env("STRATA_KQP_PARALLEL_MOE_TC_MIN", nullptr);
+                std::printf("  BENCH GSQ U=%d (%2d,%2d) T=64: base=%.3f  m8(bkt5)=%.3f (%+.1f%%)  m8(dp4a_compact)=%.3f (%+.1f%%)  m9(allTC)=%.3f (%+.1f%%) ms/L\n",
+                            ung, tg, td, b0, b8_5, 100.0 * (b8_5 - b0) / b0, b8_inf, 100.0 * (b8_inf - b0) / b0, b9, 100.0 * (b9 - b0) / b0);
+                cudaEventDestroy(e0); cudaEventDestroy(e1);
+            }
+            cudaFree(d_blobs);
+        }
+        std::printf("  PASS all 18 GSQ-RCO pairs x {T=8,16,64} x {mode=8,9}!\n");
+    }
+
     k::native_expert_set_mode(-1, 0);
     set_env("STRATA_MOE_W64_TC", nullptr);
+    set_env("STRATA_KQP_PARALLEL_MOE_TC_MIN", nullptr);
     cudaFree(d_xf); cudaFree(d_xq); cudaFree(d_scr); cudaFree(d_out0); cudaFree(d_out1); cudaFree(d_out2);
     cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaStreamDestroy(s);

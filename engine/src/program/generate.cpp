@@ -24,6 +24,7 @@
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#include "strata/core/kqp_parallel.hpp"
 #include "strata/core/prompt_checkpoint_grid.hpp"
 #include "strata/core/reader_room.hpp"
 #include "strata/core/residency_trim.hpp"
@@ -9053,7 +9054,7 @@ int main(int argc, char** argv) {
     auto slots_in_windows = [&](int n) {
         const int cap = batch_win_cap;
         if (batch_mtp || n <= cap) return n;
-        if (strata::core::halo_q4_active() && stages.empty())
+        if ((strata::core::halo_q4_active() || strata::core::kqp_parallel_active()) && stages.empty())
             return std::min(n, (int) strata::kernels::kBatchMaxSlots);
         const int asked = o.batch;
         for (; n > cap; --n) {
@@ -9124,7 +9125,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         const bool slot_kv_default = false;     // the default is NVIDIA's (measured on an RTX 4090); the HIP engine keeps what it did
 #else
-        const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && q4s_layout();
+        const bool kqp_kv_elastic = strata::core::kqp_parallel_active() &&
+            ([] { const char* k = std::getenv("STRATA_KQP_PARALLEL_KV"); return k == nullptr || k[0] == '\0' || std::strcmp(k, "elastic") == 0; }());
+        const bool slot_kv_default = !asked && (slot_kv_env == nullptr || slot_kv_env[0] == '\0') && (q4s_layout() || kqp_kv_elastic);
 #endif
         if (slot_kv_default) asked = true;
         if (asked && !shared_kv_arenas.empty()) {
@@ -9217,7 +9220,26 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        const bool slot_slim = strata::program::slot_slim_enabled(std::getenv("STRATA_SLOT_SLIM"));
+        const bool slot_slim = strata::program::slot_slim_enabled(std::getenv("STRATA_SLOT_SLIM")) ||
+                               (strata::core::kqp_parallel_active() && std::getenv("STRATA_SLOT_SLIM") == nullptr);
+        // STRATA_KQP_PARALLEL=1 (CUDA single-GPU): enable zero-copy D2D slot transfers + checkpoint pooling by default
+        // (respecting explicit user overrides) so C8..C64 slot admissions never round-trip through host RAM.
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (strata::core::kqp_parallel_active() && stages.empty() && !multi_gpu) {
+            auto set_kqp_dflt = [](const char* k, const char* v) {
+#if defined(_WIN32)
+                if (std::getenv(k) == nullptr) _putenv_s(k, v);
+#else
+                setenv(k, v, 0);
+#endif
+            };
+            set_kqp_dflt("STRATA_SLOT_COPY_DIRECT", "1");
+            set_kqp_dflt("STRATA_SLOT_COPY_BATCHSYNC", "1");
+            set_kqp_dflt("STRATA_CKPT_POOL", "1");
+            set_kqp_dflt("STRATA_CKPT_POOL_READY", "4");
+            set_kqp_dflt("STRATA_SLOT_CKPT_MOVE", "1");
+        }
+#endif
         // R9700 (STRATA_R9700_Q4=1): enable zero-copy D2D slot transfers + checkpoint pooling by default (respecting explicit user overrides)
         // and enforce context-aware VRAM slot admission so 100% of experts (10,240 / 10,240) remain VRAM-resident with zero eviction!
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -9570,6 +9592,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+    int df2_lease_cap = 0;
     if (!o.mtp.empty() || df2_solo) {   // (df2_solo: o.mtp is empty and no MTP layer is loaded; only the DFlash2 block below runs)
         if (o.spec < 2) {
             std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
@@ -9714,8 +9737,11 @@ int main(int argc, char** argv) {
         }
         if (batch_df2_wanted && batch_mtp) {   // the slots' DFlash2 drafters: streams and buffers now (the cache is sized around them); the head binds later
             if (use_df2) {
+                const int want_lease = strata::core::kqp_parallel_df2_lease_count();
+                if (want_lease > 0 && o.batch > want_lease) df2_lease_cap = want_lease;
+                const int n_df2_alloc = df2_lease_cap > 0 ? df2_lease_cap : o.batch;
                 std::string e2;
-                for (int b = 0; b < o.batch; ++b) {
+                for (int b = 0; b < n_df2_alloc; ++b) {
                     auto d = std::make_unique<strata::core::Dflash2Drafter>();
                     if (green_part.active() && !multi_gpu) d->set_green_ctx(&green_part);
                     if (!d->clone_alloc(df2, e2)) {
@@ -9727,9 +9753,17 @@ int main(int argc, char** argv) {
                 batch_df2 = true;
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
-                std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: %d slot drafters on CUDA%d (%.0f MiB of private K/V ring and buffers each, sharing the "
-                                     "solo drafter's pack); %.2f GiB free there\n", (int) slot_df2.size(), df2.device(),
-                             (double) slot_df2.front()->vram_bytes() / 1048576.0, (double) fb / 1073741824.0);
+                if (df2_lease_cap > 0) {
+                    const double per_mib = (double) slot_df2.front()->vram_bytes() / 1048576.0;
+                    const double saved_gib = (double) (o.batch - n_df2_alloc) * (double) slot_df2.front()->vram_bytes() / 1073741824.0;
+                    std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2 (STRATA_KQP_PARALLEL_DF2_LEASE=%d): %d leased drafter workspaces on CUDA%d "
+                                         "for %d slots (%.0f MiB each, saved %.2f GiB vs eager %d clones); %.2f GiB free there\n",
+                                 df2_lease_cap, n_df2_alloc, df2.device(), o.batch, per_mib, saved_gib, o.batch, (double) fb / 1073741824.0);
+                } else {
+                    std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: %d slot drafters on CUDA%d (%.0f MiB of private K/V ring and buffers each, sharing the "
+                                         "solo drafter's pack); %.2f GiB free there\n", (int) slot_df2.size(), df2.device(),
+                                 (double) slot_df2.front()->vram_bytes() / 1048576.0, (double) fb / 1073741824.0);
+                }
             } else {
                 std::fprintf(stderr, "strata generate: WARNING: STRATA_BATCH_DF2 is off: DFlash2 is not running\n");
                 batch_mtp = false;
@@ -19551,10 +19585,63 @@ int main(int argc, char** argv) {
         // STRATA_DF2_MAX_ACTIVE_SLOTS=<N> / STRATA_DF2_BATCH_AUTO=1 (opt-in, #8956): back off batch DFlash2 drafting
         // cleanly when active slots exceed threshold (default 4 for GGUF native experts), keeping B=1..N at full DF2
         // speed while avoiding extra verify rows, MoE expert fan-out, and per-slot D2H tap copies at high concurrency.
-        const int batch_df2_max_active = batch_df2
+        int batch_df2_max_active = batch_df2
             ? strata::program::batch_groups::df2_max_active_slots(
                   std::getenv("STRATA_DF2_MAX_ACTIVE_SLOTS"), std::getenv("STRATA_DF2_BATCH_AUTO"), native_pack)
             : 0;
+#if defined(STRATA_HAVE_DFLASH2)
+        if (batch_df2 && df2_lease_cap > 0) {
+            batch_df2_max_active = (batch_df2_max_active > 0) ? std::min(batch_df2_max_active, df2_lease_cap) : df2_lease_cap;
+        }
+        std::vector<int> df2_lease_owner(slot_df2.size(), -1);
+        std::vector<uint64_t> df2_lease_gen(slot_df2.size(), 0);
+        std::vector<int> df2_slot_ws(bs.size(), -1);
+        auto df2_for_slot = [&](int b) -> strata::core::Dflash2Drafter* {
+            if (!batch_df2 || b < 0) return nullptr;
+            if (df2_lease_cap <= 0) return ((size_t) b < slot_df2.size()) ? slot_df2[(size_t) b].get() : nullptr;
+            if ((size_t) b >= df2_slot_ws.size()) return nullptr;
+            const int w = df2_slot_ws[(size_t) b];
+            if (w >= 0 && (size_t) w < slot_df2.size() && df2_lease_owner[(size_t) w] == b && df2_lease_gen[(size_t) w] == bs[(size_t) b].req_gen)
+                return slot_df2[(size_t) w].get();
+            return nullptr;
+        };
+        auto df2_acquire_lease = [&](int b) -> strata::core::Dflash2Drafter* {
+            if (!batch_df2 || b < 0) return nullptr;
+            if (df2_lease_cap <= 0) return ((size_t) b < slot_df2.size()) ? slot_df2[(size_t) b].get() : nullptr;
+            if (auto* cur = df2_for_slot(b)) return cur;
+            int pick = -1;
+            for (size_t w = 0; w < slot_df2.size(); ++w) {
+                if (df2_lease_owner[w] < 0) { pick = (int) w; break; }
+            }
+            if (pick < 0) {
+                for (size_t w = 0; w < slot_df2.size(); ++w) {
+                    const int ow = df2_lease_owner[w];
+                    if (ow >= 0 && (size_t) ow < bs.size() && !bs[(size_t) ow].active) { pick = (int) w; break; }
+                }
+            }
+            if (pick < 0) return nullptr;
+            const int old_owner = df2_lease_owner[(size_t) pick];
+            if (old_owner >= 0 && (size_t) old_owner < df2_slot_ws.size() && df2_slot_ws[(size_t) old_owner] == pick)
+                df2_slot_ws[(size_t) old_owner] = -1;
+            auto& d = *slot_df2[(size_t) pick];
+            const strata::core::OnDevice on_d(d.device());
+            (void) cudaStreamSynchronize(d.stream());
+            d.reset();
+            df2_lease_owner[(size_t) pick] = b;
+            df2_lease_gen[(size_t) pick] = bs[(size_t) b].req_gen;
+            df2_slot_ws[(size_t) b] = pick;
+            return &d;
+        };
+        auto df2_release_lease = [&](int b) {
+            if (df2_lease_cap <= 0 || b < 0 || (size_t) b >= df2_slot_ws.size()) return;
+            const int w = df2_slot_ws[(size_t) b];
+            if (w >= 0 && (size_t) w < df2_lease_owner.size() && df2_lease_owner[(size_t) w] == b) {
+                df2_lease_owner[(size_t) w] = -1;
+                df2_lease_gen[(size_t) w] = 0;
+            }
+            df2_slot_ws[(size_t) b] = -1;
+        };
+#endif
         int64_t bt_df2_backoff_windows = 0;
         (void) bt_df2_backoff_windows;
         if (batch_df2 && batch_df2_max_active > 0) {
@@ -19916,7 +20003,16 @@ int main(int argc, char** argv) {
             if (batch_df2) {
                 // The solo drafter's ring holds the prompt (its taps came with the prompt read): the slot's drafter starts from an exact copy of it.
 #if defined(STRATA_HAVE_DFLASH2)
-                if (!slot_df2[(size_t) b]->copy_state_from(df2, e)) return false;
+                int active_now = 0;
+                for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active || (int) bi == b) ++active_now;
+                if (df2_lease_cap > 0 && strata::program::batch_groups::df2_batch_backoff(active_now, batch_df2_max_active)) {
+                    bs[(size_t) b].df2_skipped = true;
+                } else if (auto* dp = df2_acquire_lease(b)) {
+                    if (!dp->copy_state_from(df2, e)) return false;
+                    bs[(size_t) b].df2_skipped = false;
+                } else {
+                    bs[(size_t) b].df2_skipped = true;
+                }
 #endif
             } else
             if (batch_mtp) {
@@ -20002,9 +20098,10 @@ int main(int argc, char** argv) {
             }
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
-                if (bs[(size_t) b].df2_skipped) {
-                    df2.reset();   // slot skipped DF2 taps during high-batch backoff: never copy a stale ring
-                } else if (!df2.copy_state_from(*slot_df2[(size_t) b], e)) {
+                auto* dp = df2_for_slot(b);
+                if (bs[(size_t) b].df2_skipped || dp == nullptr) {
+                    df2.reset();   // slot skipped DF2 taps during high-batch backoff or released lease: never copy a stale ring
+                } else if (!df2.copy_state_from(*dp, e)) {
                     return false;   // a returning solo request goes on from the slot's ring
                 }
 #endif
@@ -20382,7 +20479,9 @@ int main(int argc, char** argv) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
                     if (b >= 64 || df2_extra[b] == 0 || q.draft_ready || used_sfx[b] || q.df2_skipped) continue;
-                    strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
+                    auto* dp = df2_for_slot(b);
+                    if (dp == nullptr) { df2_extra[b] = 0; q.df2_skipped = true; continue; }
+                    strata::core::Dflash2Drafter& d = *dp;
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     const size_t row_bytes = (size_t) d.n_taps() * (size_t) g.n_embd * 4;
@@ -20831,19 +20930,24 @@ int main(int argc, char** argv) {
                         if (slot_kv_elastic && !sl.cached && !in_prompt_read) shrink_slot_kv(b, slot_kv_init);
                         else prepare_finished_pad(b);
                         if (!sl.cached) shared_kv_pending_release.push_back(b);
+#if defined(STRATA_HAVE_DFLASH2)
+                        if (batch_df2) df2_release_lease(b);
+#endif
                         break;
                     }
                     sl.x = y;
                     sl.p += 1;
                 }
 #if defined(STRATA_HAVE_DFLASH2)
-                if (batch_df2 && sl.active && !strata::program::batch_groups::df2_collect_taps(
-                        df2_backoff, sl.df2_skipped, *slot_df2[(size_t) b])) {
+                auto* dp_tap = batch_df2 ? df2_for_slot(b) : nullptr;
+                if (batch_df2 && sl.active && (dp_tap == nullptr || !strata::program::batch_groups::df2_collect_taps(
+                        df2_backoff, sl.df2_skipped, *dp_tap))) {
+                    if (dp_tap == nullptr) sl.df2_skipped = true;
                     sl.draft_ready = false;
                 } else if (batch_df2 && sl.active) {
                     // The slot's committed rows' taps (every stage's share, landed on the drafter's card) are its drafter's next context; its drafts follow
                     // from the last committed token.  The window's host sync is behind us, so the taps are final.
-                    strata::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
+                    strata::core::Dflash2Drafter& d = *dp_tap;
                     const int kp = keep[b];
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
@@ -20925,7 +21029,9 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 BSlot& sl = bs[(size_t) b];
-                if (!slot_df2[(size_t) b]->draft_finish(dd, pp, err)) {
+                auto* dp = df2_for_slot(b);
+                if (dp == nullptr) continue;
+                if (!dp->draft_finish(dd, pp, err)) {
                     std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                     return false;
                 }
@@ -23916,7 +24022,8 @@ int main(int argc, char** argv) {
             // - #5864's STRATA_SLOT_PARK_SKIP - the turn after it read the slot's K/V instead of the parked image and one
             // token differed from the park as before)
             bool slot_holds_live = false;
-            if (ss.shared_kv && strata::core::prefix_cow_enabled() && live_ok && !live.empty() && !from_live &&
+            const bool kqp_slot_live_ok = strata::core::kqp_parallel_active() && !multi_gpu && stages.empty() && admit_slot >= 0;
+            if (((ss.shared_kv && strata::core::prefix_cow_enabled()) || kqp_slot_live_ok) && live_ok && !live.empty() && !from_live &&
                 !incoming && !borrow && req_imgs.empty() && want_cvec == cvec_cached) {
                 for (const BSlot& bsl : bs) {
                     if ((bsl.active || bsl.cached) && !bsl.tainted && bsl.cvec == cvec_cached &&
@@ -29462,12 +29569,12 @@ int main(int argc, char** argv) {
                     if (batch_df2) {
                         int active_after = 0;
                         for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active || (int) bi == admit_slot) ++active_after;
-                        if (strata::program::batch_groups::df2_batch_backoff(active_after, batch_df2_max_active)) {
+                        if (strata::program::batch_groups::df2_batch_backoff(active_after, batch_df2_max_active) || df2_for_slot(admit_slot) == nullptr) {
                             sl.draft_ready = false;
                             sl.df2_skipped = true;
                         } else {
                             // the slot's first drafts: the last prompt row's taps (still in the verifiers from the admission's window) and the token it produced
-                            strata::core::Dflash2Drafter& d = *slot_df2[(size_t) admit_slot];
+                            strata::core::Dflash2Drafter& d = *df2_for_slot(admit_slot);
                             int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                             float pp[strata::core::Dflash2Drafter::kDrafts];
                             if (!ver.gather_taps(d.landing(), d.device(), 0, 1, 0, d.stream(), err) ||
