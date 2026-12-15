@@ -245,6 +245,49 @@ class MacDraftLayer(unittest.TestCase):
                     self.assertEqual([p for p in st.parts if p.kind == "mtp"], [])
 
 
+class CardFigures(unittest.TestCase):
+    """The Models card follows the chosen word table (owner's goal: correct fit / RAM / disk numbers): Control gives each option what choosing it adds, from the plan setup and the TUI use."""
+
+    def _row(self, build, ram, gpus, models_dir):
+        import os
+        import strata_mcp as M
+        with mock.patch.dict(os.environ, {F.SHOW_ENV: "1"}):
+            srv = M.Strata(HERE.parent)
+            with mock.patch.object(srv, "_candidate_models_dirs", lambda *a, **k: [Path(models_dir)]):
+                return srv.qwen4_fit_row(build, ram, gpus)
+
+    def test_ram_and_download_follow_the_full_precision_table(self):
+        b = "GSQ-RCO-IQ3_S"
+        nv = [{"vendor": "nvidia", "vram_gb": 12.0, "arch": "120", "usable": True}]
+        with tempfile.TemporaryDirectory() as d:
+            opts = {o["id"]: o for o in self._row(b, 64.0, nv, d)["ple_options"]}
+            self.assertEqual((opts["default"]["ram_extra_gb"], opts["default"]["download_extra_gb"]), (0.0, 0.0))
+            plain = setup.qwen4_gguf_advise(12.0, 64.0, build=b)
+            full = setup.qwen4_gguf_advise(12.0, 64.0, build=b, ple="bf16")
+            self.assertGreater(full["ram_need_gib"], plain["ram_need_gib"])                     # 64 GB holds it: the plan's RAM grows by the table's difference
+            self.assertAlmostEqual(opts["bf16"]["ram_extra_gb"], round((full["ram_need_gib"] - plain["ram_need_gib"]) * qwen4_fit.GIB_TO_GB, 1), places=1)
+            self.assertEqual(opts["bf16"]["download_extra_gb"], round(BF16[1] / 1e9, 1))
+            self.assertIsNone(opts["bf16"]["note"])
+            small = {o["id"]: o for o in self._row(b, 32.0, [{"vendor": "nvidia", "vram_gb": 16.0, "arch": "86", "usable": True}], d)["ple_options"]}
+            self.assertEqual(small["bf16"]["ram_extra_gb"], 0.0)                                  # the plan reads it from the disk: the RAM stays, the PC line says so
+            self.assertEqual(small["bf16"]["note"], F.PLE_BF16_STREAM_LINE)
+            mac = {o["id"]: o for o in self._row("GSQ-RCO-Q4_K_S", 64.0, [{"vendor": "apple", "unified_gb": 64.0, "usable": True, "arch": "apple-gpu"}], d)["ple_options"]} \
+                if F.KQ_PUBLIC else None
+            if mac is not None:
+                self.assertEqual((mac["bf16"]["ram_extra_gb"], mac["bf16"]["note"]), (0.0, None))
+            real = F.gguf_files
+
+            def small_table(build=None):                                                          # the table already in the models folder (a small stand-in for the 41 GB file)
+                out = dict(real(build))
+                out["ple_bf16"] = (out["ple_bf16"][0], 5) + tuple(out["ple_bf16"][2:])
+                return out
+            (Path(d) / F.FAMILY / "ngram").mkdir(parents=True)
+            (Path(d) / F.FAMILY / "ngram" / BF16[0]).write_bytes(b"12345")
+            with mock.patch.object(F, "gguf_files", small_table):
+                here = {o["id"]: o for o in self._row(b, 64.0, nv, d)["ple_options"]}
+            self.assertEqual(here["bf16"]["download_extra_gb"], 0.0)
+
+
 class PleChoice(unittest.TestCase):
     def test_the_rows_that_offer_bf16(self):
         self.assertEqual(sorted(b for b in F.GGUF_BUILDS if F.gguf_ple_options(b)), sorted(WITH_CHOICE))

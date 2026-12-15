@@ -120,3 +120,18 @@ export function qwen4OnMainPatch(on: boolean, prevEnv?: Record<string, string> |
   else delete next[QWEN4_ON_MAIN_ENV];
   return next;
 }
+
+/** The Models card with the chosen word table (PLE) of a kquants build or GSQ-RCO-IQ3_S: the download total adds the full-precision table unless it is on the disk, and the memory line the RAM it
+ *  adds where this PC holds it in RAM (Control's ple_options[].download_extra_gb / ram_extra_gb: the same plan as setup and the TUI). The build's own table, or no choice: the figures as they are. */
+export function withWordTable<F extends { ramUseGb: number; memoryGb: number }>(figures: { downloadGb?: number | null; remainingGb?: number | null; fit?: F | null },
+  options: readonly { id: string; ram_extra_gb?: number; download_extra_gb?: number }[] | null | undefined, chosen: string | null | undefined): { downloadGb?: number | null; remainingGb?: number | null; fit?: F | null } {
+  const o = (options ?? []).find(x => x.id === chosen && x.id !== 'default');
+  if (!o) return figures;
+  const dl = Number(o.download_extra_gb) || 0, ram = Number(o.ram_extra_gb) || 0;
+  const r1 = (n: number) => Math.round(n * 10) / 10;
+  return {
+    downloadGb: typeof figures.downloadGb === 'number' ? r1(figures.downloadGb + dl) : figures.downloadGb,
+    remainingGb: typeof figures.remainingGb === 'number' ? r1(figures.remainingGb + dl) : figures.remainingGb,
+    fit: figures.fit ? { ...figures.fit, ramUseGb: r1(figures.fit.ramUseGb + ram), memoryGb: r1(figures.fit.memoryGb + ram) } : figures.fit,
+  };
+}

@@ -972,8 +972,10 @@ class Strata:
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
                 # the word table choice (the kquants builds, GSQ-RCO-IQ3_S; [] elsewhere): each table's size and, for the full-precision one, the ONE line when this PC streams it from the drive
+                # plus what choosing it changes on the card (qwen4_ple_figures: the same plan as setup and the TUI): the RAM it adds where it is held in RAM, the download it adds unless it is on the disk
                 "ple_options": [{"id": w["id"], "label": w["label"], "kind": w["kind"], "gb": round(w["bytes"] / 1e9, 1),
-                                 "note": None if w["id"] == "default" else qwen4_fit.ple_stream_note(build, w["id"], vram_gib, ram_gib, unified=unified, mac=backend == "metal", ctx=ctx, kv=kv_eff)}
+                                 "note": None if w["id"] == "default" else qwen4_fit.ple_stream_note(build, w["id"], vram_gib, ram_gib, unified=unified, mac=backend == "metal", ctx=ctx, kv=kv_eff),
+                                 **self.qwen4_ple_figures(build, w, adv, vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop, kv=kv_eff, backend=backend)}
                                 for w in (qwen4_family.ple_choice_words(build) if qwen4_family.is_gguf_build(build) else [])],
                 "ple_hint": qwen4_family.PLE_CHOICE_HINT if qwen4_family.ple_choice_words(build) else None,
                 # parallel requests (the .strata builds on strata-q4-lite; READY-TO-FILL: parallel_ready stays False until Q4-CORE's batching is merged)
@@ -1009,6 +1011,30 @@ class Strata:
         cards = [g for g in (usable or []) if g.get("usable", True)]
         card = max(cards, key=lambda g: float(g.get("vram_gb") or g.get("unified_gb") or 0.0), default=None)
         return {"apple": "metal", "amd": "hip", "intel": "sycl"}.get(str((card or {}).get("vendor") or "").lower(), "cuda")
+
+    def qwen4_ple_figures(self, build, word: dict, adv: dict, vram_gib, ram_gib, *, unified=False, ctx=None, vision=True, loop=False, kv=None, backend=None) -> dict:
+        """What choosing word table `word` changes on the Models card, from the plan setup and the TUI use (setup.qwen4_gguf_advise with ple=...): `ram_extra_gb` = the RAM it adds over the build's own
+        table where this PC holds it in RAM (0 where the plan reads it from the disk, and on a Mac, whose engine always does), `download_extra_gb` = its size unless the file is already in a models folder.
+        The build's own table: both 0."""
+        if word["id"] == "default":
+            return {"ram_extra_gb": 0.0, "download_extra_gb": 0.0}
+        from strata_control import qwen4_family, qwen4_fit
+        try:
+            chosen = self.setup_module().qwen4_gguf_advise(vram_gib, ram_gib, unified=unified, ctx=ctx, vision=vision, loop=loop and qwen4_family.loop_ready(build, backend), kv=kv, build=build,
+                                                           ple=word["id"], mac=backend == "metal")
+            extra_ram = max(0.0, (float(chosen["ram_need_gib"]) - float(adv["ram_need_gib"])) * qwen4_fit.GIB_TO_GB)
+        except Exception:                                                     # noqa: BLE001 - no figure: the card keeps the build's own
+            extra_ram = 0.0
+        name, size = qwen4_family.gguf_files(build)[qwen4_family.gguf_ple_role(build, word["id"])][:2]
+        name = name.rsplit("/", 1)[-1]
+        here = False
+        for base in self._candidate_models_dirs():
+            for p in (base / qwen4_family.FAMILY / name, base / qwen4_family.FAMILY / "ngram" / name):
+                try:
+                    here = here or (p.is_file() and p.stat().st_size == size)
+                except OSError:
+                    pass
+        return {"ram_extra_gb": round(extra_ram, 1), "download_extra_gb": 0.0 if here else round(size / 1e9, 1)}
 
     def qwen4_size(self, family, model) -> dict | None:
         """One build of Qwen4-35B-A3B as a model-table row: the download is the build, its Q4 PLE table, the Loop file and the Vision shard and MTP sidecar (both on by default)."""
