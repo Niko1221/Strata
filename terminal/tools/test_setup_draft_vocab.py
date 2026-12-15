@@ -182,5 +182,39 @@ class SmallCardNote(unittest.TestCase):
             self.assertAlmostEqual(setup.DRAFT_VOCAB_MIB[choice], want, delta=3)
 
 
+class Qwen4GgufDrafter(unittest.TestCase):
+    """#9005: the Qwen4 GGUF builds' drafter runtime (the BF16-route `mtp-rt` of the Unsloth builds) gets the chosen draft vocabulary, at install and
+    on `setup --update` (the config names it under `qwen4_mtp`, not in its arguments)."""
+
+    def _sha(self, p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def test_a_current_runtime_gets_the_subset(self):
+        from unittest import mock
+        if not (ROOT / "data" / setup.DRAFT_VOCABS["en"]).exists():
+            self.skipTest("data/draft_vocab_en.bin is not in this checkout")
+        with tempfile.TemporaryDirectory() as d:
+            rt = Path(d) / "mtp-rt"
+            rt.mkdir()
+            (rt / "dense.bin").write_bytes(b"x")
+            with mock.patch.object(setup.drafter_source, "recover"), mock.patch.object(setup, "prepared_again", return_value=False), \
+                    mock.patch.object(setup.drafter_source, "state", return_value="current"):
+                self.assertEqual(setup.qwen4_gguf_mtp_rt(Path(d), "UD-Q4_K_XL", vocab="en"), rt)
+            self.assertEqual(self._sha(rt / "draft_vocab.bin"), self._sha(ROOT / "data" / setup.DRAFT_VOCABS["en"]))
+
+    def test_update_refreshes_the_folder_the_config_names(self):
+        if not (ROOT / "data" / setup.DRAFT_VOCABS["latin"]).exists():
+            self.skipTest("data/draft_vocab_latin.bin is not in this checkout")
+        with tempfile.TemporaryDirectory() as d:
+            rt = Path(d) / "mtp-rt"
+            rt.mkdir()
+            setup.refresh_shared_draft_vocab({"args": ["--native", "t.gguf"], "qwen4_mtp": str(rt), "draft_vocab": "latin"}, set())
+            self.assertEqual(self._sha(rt / "draft_vocab.bin"), self._sha(ROOT / "data" / setup.DRAFT_VOCABS["latin"]))
+            side = Path(d) / "Qwen4-35B-A3B-MTP.strata"                 # a .strata tier's sidecar is a file: nothing is written next to it
+            side.write_bytes(b"x")
+            setup.refresh_shared_draft_vocab({"args": ["--model", "m.strata"], "qwen4_mtp": str(side)}, set())
+            self.assertFalse((Path(d) / "draft_vocab.bin").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
