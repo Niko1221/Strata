@@ -528,6 +528,10 @@ target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
 if(MSVC)
   target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
 endif()
+# 0.2.32 (the kquants on Battlemage): the grouped expert products against the current path on a GGUF's real expert matrices.  Built only on
+# request (cmake --build <dir> --target xmx_kq_parity), in the release configuration: the same Gemm::f16 route as strata.exe.
+add_executable(xmx_kq_parity EXCLUDE_FROM_ALL src/prefill/xmx_kq_parity.cpp)
+target_link_libraries(xmx_kq_parity PRIVATE strata_prefill strata_engine strata_kernels)
 
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
