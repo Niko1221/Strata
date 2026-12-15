@@ -56,7 +56,9 @@ struct Args {
     std::vector<int> paths;                   // default: auto + every forced path
     int incumbent = sp::kGdnKeyHead;          // the path others are compared with (falls to pipe where ineligible)
     bool parity = true, bench = false, ref = true;
-    std::vector<int> ref_heads = {0, 17, 34, 5, 22, 47};
+    std::vector<int> ref_heads = (HV >= 48)
+        ? std::vector<int>{0, 17, 34, 5, 22, 47}
+        : std::vector<int>{0, 17 % HV, 34 % HV, 5 % HV, 22 % HV, HV - 1};
     int reps = 7, warmup = 2;
     bool any_sms = false;
     int gsb = 0;

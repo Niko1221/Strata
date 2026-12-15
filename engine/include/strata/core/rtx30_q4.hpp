@@ -178,9 +178,14 @@ inline Rtx30CardInfo probe_device(int dev) {
 }  // namespace rtx30_detail
 
 /// Per-device mode: 0 = off (or refused), 1 = exact, 2 = fast. Zero CUDA calls when switch is off.
+/// Passing dev < 0 queries the caller's active CUDA device (same as the zero-arg overload).
+inline int rtx30_q4_mode();
+inline Rtx30CardInfo rtx30_q4_card_info();
+
 inline int rtx30_q4_mode(int dev) {
     const int m = rtx30_detail::env_mode();
     if (m == 0) return 0;
+    if (dev < 0) return rtx30_q4_mode();
     return rtx30_detail::probe_device(dev).ok ? m : 0;
 }
 
@@ -188,18 +193,19 @@ inline int rtx30_q4_mode() {
     if (rtx30_detail::env_mode() == 0) return 0;
 #if STRATA_RTX30_Q4_CUDA_RUNTIME
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
         (void) cudaGetLastError();
         return 0;
     }
-    return rtx30_q4_mode(dev);
+    return rtx30_detail::probe_device(dev).ok ? rtx30_detail::env_mode() : 0;
 #else
-    return rtx30_q4_mode(0);
+    return rtx30_detail::probe_device(0).ok ? rtx30_detail::env_mode() : 0;
 #endif
 }
 
 inline Rtx30CardInfo rtx30_q4_card_info(int dev) {
     if (rtx30_detail::env_mode() == 0) return {};
+    if (dev < 0) return rtx30_q4_card_info();
     return rtx30_detail::probe_device(dev);
 }
 

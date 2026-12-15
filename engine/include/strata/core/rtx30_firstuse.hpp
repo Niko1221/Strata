@@ -25,6 +25,9 @@
 
 #include <cstdint>
 #include <cstdlib>
+#if !defined(_WIN32) && STRATA_RTX30_Q4_CUDA_RUNTIME
+#include <dlfcn.h>
+#endif
 
 namespace strata::core {
 
@@ -47,6 +50,46 @@ inline bool rtx30_want_lazy_modules_from(bool cuda_runtime,
     return true;
 }
 
+/// Pre-CUDA-context NVML check: returns false when NVML is loaded, enumerates >= 1 GPUs, and NONE is sm_86,
+/// so setting STRATA_RTX30_Q4=1 on an RTX 40/50/A100/H100 machine leaves CUDA_MODULE_LOADING untouched.
+inline bool rtx30_nvml_may_have_sm86() noexcept {
+#if !defined(_WIN32) && STRATA_RTX30_Q4_CUDA_RUNTIME
+    void* h = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return true;
+    using InitFn = int (*)();
+    using ShutFn = int (*)();
+    using CountFn = int (*)(unsigned int*);
+    using HandleFn = int (*)(unsigned int, void**);
+    using CapFn = int (*)(void*, int*, int*);
+    auto fn_init = reinterpret_cast<InitFn>(dlsym(h, "nvmlInit_v2"));
+    auto fn_shut = reinterpret_cast<ShutFn>(dlsym(h, "nvmlShutdown"));
+    auto fn_cnt  = reinterpret_cast<CountFn>(dlsym(h, "nvmlDeviceGetCount_v2"));
+    auto fn_dev  = reinterpret_cast<HandleFn>(dlsym(h, "nvmlDeviceGetHandleByIndex_v2"));
+    auto fn_cap  = reinterpret_cast<CapFn>(dlsym(h, "nvmlDeviceGetCudaComputeCapability"));
+    bool allow = true;
+    if (fn_init && fn_cnt && fn_dev && fn_cap && fn_init() == 0) {
+        unsigned int n = 0;
+        if (fn_cnt(&n) == 0 && n > 0) {
+            bool found_86 = false;
+            for (unsigned int i = 0; i < n; ++i) {
+                void* dev = nullptr;
+                int maj = 0, min = 0;
+                if (fn_dev(i, &dev) == 0 && fn_cap(dev, &maj, &min) == 0 && maj == 8 && min == 6) {
+                    found_86 = true;
+                    break;
+                }
+            }
+            allow = found_86;
+        }
+        if (fn_shut) (void) fn_shut();
+    }
+    dlclose(h);
+    return allow;
+#else
+    return true;
+#endif
+}
+
 /// Sets CUDA_MODULE_LOADING=LAZY before the first CUDA call when STRATA_RTX30_Q4 / _EXACT is requested and the
 /// caller did not explicitly set CUDA_MODULE_LOADING.  Returns true only if this helper actually set LAZY.
 inline bool rtx30_apply_lazy_module_loading() noexcept {
@@ -62,6 +105,7 @@ inline bool rtx30_apply_lazy_module_loading() noexcept {
                                       std::getenv("CUDA_MODULE_LOADING"))) {
         return false;
     }
+    if (!rtx30_nvml_may_have_sm86()) return false;
 #if defined(_WIN32)
     _putenv_s("CUDA_MODULE_LOADING", "LAZY");
 #else

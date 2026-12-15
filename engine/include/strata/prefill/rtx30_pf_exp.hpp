@@ -13,12 +13,9 @@
 namespace strata::prefill {
 
 inline bool rtx30_q4_pf_exp(int device = -1) noexcept {
-    if (!strata::core::rtx30_q4_fast(device)) return false;
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_RTX30_Q4_PF_EXP");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
-    return on;
+    const bool fast = (device >= 0) ? strata::core::rtx30_q4_fast(device) : strata::core::rtx30_q4_fast();
+    if (!fast) return false;
+    return strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_PF_EXP", false);
 }
 
 }  // namespace strata::prefill
