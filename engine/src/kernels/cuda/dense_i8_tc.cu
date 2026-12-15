@@ -1612,11 +1612,13 @@ __device__ __forceinline__ void mma_s8_m16n8k32_magic(int32_t (&d)[4], uint32_t 
 }
 
 __device__ __forceinline__ float magic_dotf(int32_t d) { return __int_as_float(d) - 12582912.0f; }
+#endif  // STRATA_DENSE_I8_SM80: the kernel itself is always defined (the launcher names it on every arch), a trap where it cannot run
+#if !defined(__HIPCC__)   // no HIP twin: the launcher below is CUDA-only
 
 __global__ void __launch_bounds__(256) dense_q8_0_tc_prefill_sm80_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if !STRATA_DENSE_I8_SM80 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
     __trap();   // mma.m16n8k32 needs sm_80 (never launched below it)
 #else
     constexpr int BM = 128;
@@ -1796,7 +1798,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_tc_prefill_sm80_kernel(
     }
 #endif  // __CUDA_ARCH__ < 800
 }
-#endif
+#endif  // !__HIPCC__
 
 // ---- Prompt Prefill Kernel: 8 warps (256 threads) = 64 output rows x 64 tokens per CTA ----
 // Grid: (ceil(T / 64), min(65535, ceil(N / 64))). Token axis T sits on gridDim.x (2^31 - 1 limit).
