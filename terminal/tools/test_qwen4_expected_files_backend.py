@@ -44,7 +44,10 @@ class ExpectedFilesBackend(unittest.TestCase):
 
     def test_no_backend_keeps_the_old_answer(self):
         _names, asked = self.names(None)
-        self.assertEqual(asked, ["metal" if sys.platform == "darwin" else None])
+        self.assertEqual(asked, ["metal" if M.sys.platform == "darwin" else None])          # the platform strata_mcp sees (tools/conftest.py shows it "linux" on a Mac)
+        with mock.patch.object(M.sys, "platform", "darwin"):
+            _names, asked = self.names(None)
+        self.assertEqual(asked, ["metal"])                                                  # a Mac with no backend named: the Metal rule
 
     def test_files_here_passes_it_on(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(M, "expected_files", return_value=[]) as ef:
