@@ -976,6 +976,11 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
       target_link_libraries(sycl_q4s_parity PRIVATE strata_kernels strata_kernels_cpu)
       add_test(NAME sycl_q4s_parity COMMAND sycl_q4s_parity)
       set_tests_properties(sycl_q4s_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      if(_q4s_gdn_c16)
+        add_test(NAME sycl_q4s_resident_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_Q4S_XMX_1PASS=1
+                 $<TARGET_FILE:sycl_q4s_parity> --resident)
+        set_tests_properties(sycl_q4s_resident_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      endif()
     endif()
     # MODEL-UPDATE: the CPU pool's expert rows per format against the RAM bandwidth (as the top-level build's)
     add_executable(kq_cpu_bench ${STRATA_ROOT}/src/kernels/cpu/kq_cpu_bench.cpp)

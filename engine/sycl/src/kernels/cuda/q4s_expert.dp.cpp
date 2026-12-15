@@ -389,6 +389,30 @@ inline void fwht128_warp(sycl::sub_group sg, float v[4]) {
     for (int i = 0; i < 4; ++i) v[i] *= kNorm128;
 }
 
+// A 32-lane subgroup has just finished one 128-element transform. The two
+// 64-channel halves use independent, exact power-of-two activation scales.
+template<bool Packed>
+inline void store_rotated(sycl::sub_group sg, float* dst, int k, int off, float v[4]) {
+    if constexpr (!Packed) {
+        for (int j = 0; j < 4; ++j) dst[off + j] = v[j];
+        return;
+    }
+    float m = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) m = sycl::fmax(m, sycl::fabs(v[j]));
+#pragma unroll
+    for (int mask = 8; mask; mask >>= 1) m = sycl::fmax(m, sycl::permute_group_by_xor(sg, m, mask));
+    const int e = sycl::max(int((sycl::bit_cast<uint32_t>(m) >> 23) & 255) - 127, -100);
+    const float sc = sycl::bit_cast<float>(uint32_t(127 + 10 - e) << 23);
+    // The FP16 row occupies the first half of the existing FP32 row.
+    // The inverse scales follow it, one FP32 per 64 columns.
+    if (!(off & 63)) dst[k / 2 + off / 64] = sycl::bit_cast<float>(uint32_t(127 + e - 10) << 23);
+    sycl::half4 hi;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) hi[j] = sycl::half(v[j] * sc);
+    *reinterpret_cast<sycl::half4*>(reinterpret_cast<sycl::half*>(dst) + off) = hi;
+}
+
 // Use a two-bit signed representation for ternary weights in the
 // native panels and ordered dots. Keep the byte table for legacy XMX.
 template <int C>
@@ -708,18 +732,18 @@ constexpr int kScaleGroup = 64;
 // At 64 tokens, give the packed activations to twice as many output
 // columns. Shorter panels retain the smaller group for better occupancy.
 template <int M> inline constexpr int kPanelN = M == 64 ? 512 : 256;
-template <int PanelM> struct alignas(32) PanelScratch {
+template <int PanelM, bool Single = false> struct alignas(32) PanelScratch {
     // Only the largest panel has enough work between swaps to amortize
     // a second tile. Smaller panels reuse the same memory after a barrier.
     static constexpr int planes = PanelM == 64 ? 2 : 1;
     // Each activation fragment reads 8 rows with a stride of 16,
     // independently of the scale group shared by the four fragments.
     sycl::half hi[planes][4][PanelM][16];
-    sycl::half lo[planes][4][PanelM][16];
-    alignas(32) float inverse[planes][PanelM];
+    sycl::half lo[Single ? 1 : planes * 4 * PanelM * 16];
+    alignas(32) float inverse[Single ? 32 : planes][PanelM];
     int src[PanelM];
     int dst[PanelM];
-    uint32_t table[512];
+    alignas(16) uint32_t table[Single ? 2048 : 512];
 };
 
 template <int PanelM>
@@ -758,8 +782,9 @@ inline void pack_panel_rows(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const
         }
         hi.store(0, sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
                         &sm.hi[plane][kk / 16][r][kk % 16]));
-        lo.store(0, sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
-                        &sm.lo[plane][kk / 16][r][kk % 16]));
+        auto* dst = sm.lo + ((plane * 4 + kk / 16) * PanelM + r) * 16 + kk % 16;
+        lo.store(0, sycl::address_space_cast<sycl::access::address_space::local_space,
+                    sycl::access::decorated::no>(dst));
     }
 }
 
@@ -832,9 +857,9 @@ inline void panel_weight16(const uint8_t* block, int chunk, const uint32_t* tabl
 // outside the K loop so all of its DPAS fragments issue unconditionally.
 // An incomplete panel loads two 8-row fragments at a time. Unused rows
 // read the first valid token and never write to the output.
-template <int C, int PanelM, bool Full = false>
-inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const uint8_t* wbase, int columns, int K,
-                          const float* x, float* out, int nt, int n0, const uint32_t* e8p) {
+template <int C, int PanelM, bool Full, bool Single, typename Out>
+inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM, Single>& sm, const uint8_t* wbase, int columns, int K,
+                          const float* x, Out* out, int nt, int n0, const uint32_t* e8p) {
     namespace jm = sycl::ext::oneapi::experimental::matrix;
     using Acc = jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16>;
     using Activation = jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::a, 8, 16, jm::layout::row_major>;
@@ -842,31 +867,85 @@ inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const u
     auto sg = it.get_sub_group();
     const int col = n0 + int(it.get_local_id(0));
     constexpr int tiles = PanelM / 8;
-    fill_dot_table<C>(it, sm.table, e8p);
+    if constexpr (C == 7 && Single) {
+        static_assert(kPanelN<PanelM> == 512);
+        // Each E8P code has a magnitude index and a sign mask. Tabulate
+        // both as four FP16 pairs per index. The K loop only XORs them.
+        const unsigned tid = it.get_local_id(0);
+        const unsigned v = e8p[tid];
+        const auto bytes = sycl::bit_cast<sycl::uchar4>(v);
+        reinterpret_cast<sycl::half4*>(sm.table)[tid] = bytes.convert<sycl::half>();
+        const unsigned mask = tid & 255;
+        const int pair = (tid >> 8) * 2;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const unsigned b = mask >> (2 * (j + pair));
+            sm.table[1024 + mask * 4 + pair + j] = ((b << 15) | (b << 30)) & 0x80008000u;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+    } else {
+        fill_dot_table<C>(it, sm.table, e8p);
+    }
     const uint8_t* row = wbase + size_t(col) * (K / 256) * q4s_sb_bytes(C);
     Acc total[tiles];
 #pragma unroll
     for (int i = 0; i < tiles; ++i) jm::joint_matrix_fill(sg, total[i], 0.f);
 
+    sycl::half8 next;
+    const sycl::half* packed = nullptr;
+    const int tid = int(it.get_local_id(0));
+    const int pack_row = tid / 8, lane = tid % 8;
+    if constexpr (Single) {
+        // Eight lanes own one row of the FWHT output. Stage the complete
+        // scale vector once while the first activation fragment is in flight.
+        static_assert(PanelM == 64 && kPanelN<PanelM> == 512);
+        const auto* input = x + size_t(sm.src[pack_row]) * K;
+        packed = reinterpret_cast<const sycl::half*>(input) + lane * 8;
+        next = *reinterpret_cast<const sycl::half8*>(packed);
+        const auto* scale = input + K / 2;
+        if (K == 2048) {
+            const auto v = reinterpret_cast<const sycl::float4*>(scale)[lane];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sm.inverse[lane * 4 + j][pack_row] = v[j];
+        } else {
+            sm.inverse[lane][pack_row] = scale[lane];
+        }
+    }
     for (int k = 0; k < K; k += kScaleGroup) {
-        const int plane = k / kScaleGroup % PanelScratch<PanelM>::planes;
-        pack_panel_rows(it, sm, x, K, k, Full ? PanelM : nt, plane);
+        const int plane = k / kScaleGroup % PanelScratch<PanelM, Single>::planes;
+        if constexpr (Single) {
+            *reinterpret_cast<sycl::half8*>(&sm.hi[plane][lane / 2][pack_row][lane % 2 * 8]) = next;
+            if (k + kScaleGroup < K)
+                next = *reinterpret_cast<const sycl::half8*>(packed + k + kScaleGroup);
+        } else {
+            pack_panel_rows(it, sm, x, K, k, Full ? PanelM : nt, plane);
+        }
         auto ph = sycl::address_space_cast<sycl::access::address_space::local_space,
             sycl::access::decorated::no>(&sm.hi[plane][0][0][0]);
-        auto pl = sycl::address_space_cast<sycl::access::address_space::local_space,
-            sycl::access::decorated::no>(&sm.lo[plane][0][0][0]);
+
         const uint8_t* block = row + (k / 256) * q4s_sb_bytes(C);
         const int group = k / kScaleGroup % 4;
         const float eff = h2f(uint16_t(ld16(block))) * q4s_div255(block[2 + group]);
         it.barrier(sycl::access::fence_space::local_space);
-        // Accumulate hi, lo for each K tile before applying this group's scale.
+        // Accumulate the selected activation components before applying the group scale.
         Acc acc[tiles];
 #pragma unroll
         for (int i = 0; i < tiles; ++i) jm::joint_matrix_fill(sg, acc[i], 0.f);
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             uint32_t decoded[8];
-            panel_weight16<C>(block, group * 4 + s, sm.table, decoded);
+            if constexpr (C == 7 && Single) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const auto* table = reinterpret_cast<const sycl::uint4*>(sm.table);
+                    const uint32_t code = ld16(block + 6 + group * 16 + s * 4 + j * 2);
+                    const auto words = table[code & 255u] ^ table[256 + (code >> 8)];
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) decoded[4 * j + u] = words[u];
+                }
+            } else {
+                panel_weight16<C>(block, group * 4 + s, sm.table, decoded);
+            }
             // On BMG the packed 16x16 B fragment holds one output column per lane,
             // with consecutive pairs of K in each word. Keep it in registers for
             // all 8x16 products. Only the token panel crosses subgroups.
@@ -882,11 +961,16 @@ inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const u
 #pragma unroll
             for (int i = 0; i < tiles; ++i) {
                 if (!Full && (PanelM == 64 ? i / 2 * 16 : i * 8) >= nt) continue;
-                Activation h, l;
+                Activation h;
                 jm::joint_matrix_load(sg, h, ph + (s * PanelM + i * 8) * 16, 16);
-                jm::joint_matrix_load(sg, l, pl + (s * PanelM + i * 8) * 16, 16);
                 jm::joint_matrix_mad(sg, acc[i], h, w, acc[i]);
-                jm::joint_matrix_mad(sg, acc[i], l, w, acc[i]);
+                if constexpr (!Single) {
+                    Activation l;
+                    auto pl = sycl::address_space_cast<sycl::access::address_space::local_space,
+                        sycl::access::decorated::no>(sm.lo + plane * 4 * PanelM * 16);
+                    jm::joint_matrix_load(sg, l, pl + (s * PanelM + i * 8) * 16, 16);
+                    jm::joint_matrix_mad(sg, acc[i], l, w, acc[i]);
+                }
             }
         }
 #pragma unroll
@@ -895,28 +979,34 @@ inline void q4s_xmx_panel(sycl::nd_item<1> it, PanelScratch<PanelM>& sm, const u
             int j = 0;
             sycl::float8 inv;
             inv.load(0, sycl::address_space_cast<sycl::access::address_space::local_space,
-                         sycl::access::decorated::no>(sm.inverse[plane] + 8 * i));
+                         sycl::access::decorated::no>(sm.inverse[Single ? k / kScaleGroup : plane] + 8 * i));
             jm::joint_matrix_apply(sg, total[i], acc[i],
                         [&](float& sum, float& v) { sum += (eff * inv[j++]) * v; });
         }
         // With two planes the next pack writes a disjoint tile. Its barrier
         // also finishes every reader before this tile can be overwritten.
-        if constexpr (PanelScratch<PanelM>::planes == 1) it.barrier(sycl::access::fence_space::local_space);
+        if constexpr (PanelScratch<PanelM, Single>::planes == 1) it.barrier(sycl::access::fence_space::local_space);
     }
 #pragma unroll
     for (int i = 0; i < tiles; i++) {
         int j = i * 8;
         jm::joint_matrix_apply(sg, total[i], [&](float& v) {
             const int r = j++;
-            if (Full || r < nt) out[size_t(sm.dst[r]) * columns + col] = v;
+            if (Full || r < nt) {
+                const size_t ix = size_t(sm.dst[r]) * columns + col;
+                if constexpr (std::is_same_v<Out, sycl::half>)
+                    out[ix] = sycl::half(sycl::clamp(v, -65504.f, 65504.f));
+                else
+                    out[ix] = v;
+            }
         });
     }
 }
 
-template <bool DN, int PanelM>
+template <bool DN, int PanelM, bool Single = false, typename Out = float>
 void launch_q4s_panel_gemm(sycl::queue& q, const uint8_t* const* grp_ptr, const int32_t* grp_start,
                            const int32_t* ent_tok, const int32_t* ent_dst, int n_groups, int n_entries, int rows,
-                           int K, const float* x, float* out, const uint32_t* e8p) {
+                           int K, const float* x, Out* out, const uint32_t* e8p) {
     constexpr int PanelN = kPanelN<PanelM>;
     constexpr int Grf = PanelM == 64 ? 256 : 128;
     const int column_panels = rows / PanelN;
@@ -925,13 +1015,13 @@ void launch_q4s_panel_gemm(sycl::queue& q, const uint8_t* const* grp_ptr, const 
     // A hot expert no longer pads the launch for every other expert.
     const int grid = column_panels * (n_entries / PanelM + n_groups);
     static const bool reported = [] {
-        std::fprintf(stderr, "strata prefill: Q4S BMG XMX %s active (%d rows, %d columns)\n",
-                     DN ? "down" : "gate/up", PanelM, PanelN);
+        std::fprintf(stderr, "strata prefill: Q4S BMG XMX %s active (%d rows, %d columns%s)\n",
+                     DN ? "down" : "gate/up", PanelM, PanelN, Single ? ", single pass" : "");
         return true;
     }();
     (void)reported;
     strata::kprof::kp(&q, __FILE__, DN ? "q4s_panel_down" : "q4s_panel_gu", __LINE__)->submit([&](sycl::handler& h) {
-        sycl::local_accessor<PanelScratch<PanelM>, 1> lm(sycl::range<1>(1), h);
+        sycl::local_accessor<PanelScratch<PanelM, Single>, 1> lm(sycl::range<1>(1), h);
         h.parallel_for(sycl::nd_range<1>(size_t(grid) * PanelN, PanelN),
                        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<Grf>},
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -960,7 +1050,7 @@ void launch_q4s_panel_gemm(sycl::queue& q, const uint8_t* const* grp_ptr, const 
                            if (tid < PanelM) {
                                const int e = (tid < nt) ? e0 + tid : e0;
                                sm.src[tid] = DN ? e : ent_tok[e];
-                               sm.dst[tid] = DN ? ent_dst[e] : e;
+                               sm.dst[tid] = DN && !Single ? ent_dst[e] : e;
                            }
                            it.barrier(sycl::access::fence_space::local_space);
                            dispatch_code(code, [&](auto cc) {
@@ -968,11 +1058,11 @@ void launch_q4s_panel_gemm(sycl::queue& q, const uint8_t* const* grp_ptr, const 
                                const int n0 = bid % column_panels * PanelN;
                                if constexpr (PanelM == 64) {
                                    if (nt == PanelM) {
-                                       q4s_xmx_panel<c, PanelM, true>(it, sm, wbase, rows, K, x, out, nt, n0, e8p);
+                                       q4s_xmx_panel<c, PanelM, true, Single>(it, sm, wbase, rows, K, x, out, nt, n0, e8p);
                                        return;
                                    }
                                }
-                               q4s_xmx_panel<c, PanelM>(it, sm, wbase, rows, K, x, out, nt, n0, e8p);
+                               q4s_xmx_panel<c, PanelM, false, Single>(it, sm, wbase, rows, K, x, out, nt, n0, e8p);
                            });
                        });
     });
@@ -1176,13 +1266,14 @@ bool q4s_init(void* stream) {
     return q4s_init(*strata::q_of(stream));
 }
 
-void q4s_fwht128(const float* x, float* y, int M, int K, void* stream) {
+template<bool Packed>
+static void launch_fwht128(const float* x, float* y, int M, int K, void* stream) {
     if (M <= 0 || K <= 0) return;
     sycl::queue& q = *strata::q_of(stream);
     const int nblk = K / 128;
     const int warps = std::min(nblk, 8);
     const int block = warps * 32;
-    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+    strata::kprof::kp(&q, __FILE__, "q4s_fwht128", __LINE__)->submit([&](sycl::handler& h) {
         h.parallel_for(
             sycl::nd_range<1>(static_cast<size_t>(M) * block, static_cast<size_t>(block)),
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -1196,13 +1287,14 @@ void q4s_fwht128(const float* x, float* y, int M, int K, void* stream) {
                     const int off = blk * 128 + lane * 4;
                     float v[4] = {xr[off], xr[off + 1], xr[off + 2], xr[off + 3]};
                     fwht128_warp(sg, v);
-                    yr[off] = v[0];
-                    yr[off + 1] = v[1];
-                    yr[off + 2] = v[2];
-                    yr[off + 3] = v[3];
+                    store_rotated<Packed>(sg, yr, K, off, v);
                 }
             });
     });
+}
+
+void q4s_fwht128(const float* x, float* y, int M, int K, void* stream) {
+    launch_fwht128<false>(x, y, M, K, stream);
 }
 
 void q4s_expert_grouped(const unsigned long long* grp_ptr,
@@ -1383,6 +1475,140 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr,
     }
 }
 
+#ifdef STRATA_Q4S_BMG_AOT
+bool q4s_group_routes(sycl::queue& q, const Q4sResidentLayer& layer, const int32_t* ids, int tokens,
+                      Q4sDeviceRows rows, void* scratch, size_t scratch_bytes, int64_t* active) {
+#if !Q4S_HAVE_XMX_SG16 || !Q4S_HAVE_GRF
+    return false;
+#else
+    constexpr int parts = 32, experts = 256, top = 8;
+    if (tokens < 1 || tokens > 262144 || !q.is_in_order() || !layer.cache || !ids || !rows.weights ||
+        !rows.offsets || !rows.tokens || !rows.experts || !rows.slots || !active || !scratch ||
+        scratch_bytes < parts * experts * sizeof(int32_t)) return false;
+    auto* hist = static_cast<int32_t*>(scratch);
+    const int entries = tokens * top;
+    const int slice = (entries + parts - 1) / parts;
+    // Local ranks avoid global atomics. They are not a reduction order:
+    // the consumer still combines the contributions in router rank order.
+    using Inc = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>;
+    strata::kprof::kp(&q, __FILE__, "q4s_route_counts", __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<int32_t, 1> counts(experts, h);
+        h.parallel_for(sycl::nd_range<1>{parts * experts, experts}, [=](sycl::nd_item<1> it) {
+            const int id = it.get_local_id(0), part = it.get_group(0);
+            counts[id] = 0;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (int j = id; j < slice; j += experts) {
+                const int i = part * slice + j;
+                if (i < entries) rows.slots[i] = Inc(counts[ids[i]]).fetch_add(1);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            hist[part * experts + id] = counts[id];
+        });
+    });
+    strata::kprof::kp(&q, __FILE__, "q4s_route_offsets", __LINE__)->parallel_for(
+        sycl::nd_range<1>{experts, experts}, [=](sycl::nd_item<1> it) {
+            const int e = it.get_local_id(0);
+            int total = 0;
+#pragma unroll
+            for (int j = 0; j < parts; ++j) total += hist[j * experts + e];
+            int off = sycl::exclusive_scan_over_group(it.get_group(), total, sycl::plus<int>());
+            const int used = sycl::reduce_over_group(it.get_group(), int(total > 0), sycl::plus<int>());
+            rows.offsets[e] = off;
+            rows.weights[e] = layer.cache + size_t(layer.lines[e]) * 64;
+            if (!e) {
+                rows.offsets[experts] = entries;
+                *active += used;
+            }
+#pragma unroll
+            for (int j = 0; j < parts; ++j) {
+                int& n = hist[j * experts + e];
+                const int count = n;
+                n = off;
+                off += count;
+            }
+        });
+    strata::kprof::kp(&q, __FILE__, "q4s_route_scatter", __LINE__)->parallel_for(
+        sycl::range<1>{size_t(entries)}, [=](sycl::id<1> idx) {
+            const int i = idx[0], e = ids[i];
+            const int at = hist[(i / slice) * experts + e] + rows.slots[i];
+            rows.slots[i] = at;
+            rows.tokens[at] = i / top;
+            rows.experts[at] = e;
+        });
+    return true;
+#endif
+}
+#endif
+
+// Stage 2 is shared with the host-grouped path. Avoid a launch padded to
+// the hottest group when each sorted row already has its expert index.
+template <bool Sorted>
+static void q4s_swiglu(sycl::queue& q, const uint8_t* const* grp_ptr_dev, const int32_t* grp_start_dev,
+                        const int32_t* entry_expert, int n_groups, int n_entries, int max_tiles, int I,
+                        const float* gu_scratch, float* act_scratch) {
+    const int I2 = 2 * I;
+    const int nblk = I / 128;
+    const int warps = std::min(nblk, 8);
+    const int block = warps * 32;
+    const size_t total_wgs = Sorted ? size_t(n_entries) : size_t(n_groups) * max_tiles;
+    strata::kprof::kp(&q, __FILE__, Sorted ? "q4s_sorted_swiglu" : "q4s_prefill_grouped", __LINE__)->submit([&](sycl::handler& h) {
+        h.parallel_for(
+            sycl::nd_range<1>(total_wgs * block, static_cast<size_t>(block)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const int bid = static_cast<int>(it.get_group(0));
+                const int g = Sorted ? entry_expert[bid] : bid / max_tiles;
+                const int g_end = Sorted ? bid + 1 : grp_start_dev[g + 1];
+                const int e0 = Sorted ? bid : grp_start_dev[g] + (bid % max_tiles) * kPfNT;
+                if (e0 >= g_end) return;
+                const uint8_t* blob = grp_ptr_dev[g];
+                if (!blob) return;
+                const auto* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
+                const uint8_t* body = blob + kQ4sHeaderBytes;
+                const bool has_sxd = ((hdr->flags & kQ4sFlagHasSxd) != 0) && (hdr->sxd_off >= 0);
+                const uint16_t* sxd = has_sxd ? reinterpret_cast<const uint16_t*>(body + hdr->sxd_off) : nullptr;
+                auto sg = it.get_sub_group();
+                const int lane = static_cast<int>(sg.get_local_linear_id());
+                const int warp = static_cast<int>(it.get_local_id(0)) >> 5;
+                const int e1 = sycl::min(e0 + kPfNT, g_end);
+                for (int e = e0; e < e1; ++e) {
+                    const float* ge = gu_scratch + static_cast<size_t>(e) * I2;
+                    float* dst = act_scratch + static_cast<size_t>(e) * I;
+                    for (int blk = warp; blk < nblk; blk += warps) {
+                        float v[4];
+                        const int base = blk * 128 + lane * 4;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int idx = base + i;
+                            float val = q4s_silu(ge[idx]) * ge[I + idx];
+                            if (has_sxd) val = val / h2f(sxd[idx]);
+                            v[i] = val;
+                        }
+                        fwht128_warp(sg, v);
+                        store_rotated<Sorted>(sg, dst, I, base, v);
+                    }
+                }
+            });
+    });
+}
+
+#ifdef STRATA_Q4S_BMG_AOT
+void q4s_project_routes(sycl::queue& q, Q4sDeviceRows rows, int groups, int entries,
+                        const float* input, int tokens, float* rotated, float* gate_up, float* hidden,
+                        sycl::half* down) {
+#if Q4S_HAVE_XMX_SG16 && Q4S_HAVE_GRF
+    constexpr int d = 2048, ff = 512;
+    const auto* table = get_e8p_table(q);
+    launch_fwht128<true>(input, rotated, tokens, d, &q);
+    launch_q4s_panel_gemm<false, 64, true>(q, rows.weights, rows.offsets, rows.tokens, nullptr,
+                                           groups, entries, 2 * ff, d, rotated, gate_up, table);
+    q4s_swiglu<true>(q, rows.weights, rows.offsets, rows.experts, groups, entries, 1, ff, gate_up, hidden);
+    launch_q4s_panel_gemm<true, 64, true>(q, rows.weights, rows.offsets, nullptr, nullptr,
+                                          groups, entries, d, ff, hidden, down, table);
+#endif
+}
+#endif
+
 void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
                          const int32_t* grp_start_dev,
                          const int32_t* ent_tok_dev,
@@ -1419,56 +1645,8 @@ void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
                                          n_groups, max_tiles, I2, D, xr_f32, gu_scratch, e8p);
     }
 
-    // Stage 2: SwiGLU (/ S_xd) + FWHT-128 across all tiles (parallel over (group, tile_entry))
-    {
-        const int nblk = I / 128;
-        const int warps = std::min(nblk, 8);
-        const int block = warps * 32;
-        const size_t total_wgs = static_cast<size_t>(n_groups) * static_cast<size_t>(max_tiles);
-        strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
-            h.parallel_for(
-                sycl::nd_range<1>(total_wgs * block, static_cast<size_t>(block)),
-                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-                    const int bid = static_cast<int>(it.get_group(0));
-                    const int tile = bid % max_tiles;
-                    const int g = bid / max_tiles;
-                    const int g_start = grp_start_dev[g];
-                    const int g_end = grp_start_dev[g + 1];
-                    const int e0 = g_start + tile * kPfNT;
-                    if (e0 >= g_end) return;
-                    const uint8_t* blob = grp_ptr_dev[g];
-                    if (!blob) return;
-                    const auto* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
-                    const uint8_t* body = blob + kQ4sHeaderBytes;
-                    const bool has_sxd = ((hdr->flags & kQ4sFlagHasSxd) != 0) && (hdr->sxd_off >= 0);
-                    const uint16_t* sxd = has_sxd ? reinterpret_cast<const uint16_t*>(body + hdr->sxd_off) : nullptr;
-                    auto sg = it.get_sub_group();
-                    const int lane = static_cast<int>(sg.get_local_linear_id());
-                    const int warp = static_cast<int>(it.get_local_id(0)) >> 5;
-                    const int e1 = sycl::min(e0 + kPfNT, g_end);
-                    for (int e = e0; e < e1; ++e) {
-                        const float* ge = gu_scratch + static_cast<size_t>(e) * I2;
-                        float* dst = act_scratch + static_cast<size_t>(e) * I;
-                        for (int blk = warp; blk < nblk; blk += warps) {
-                            float v[4];
-                            const int base = blk * 128 + lane * 4;
-#pragma unroll
-                            for (int i = 0; i < 4; ++i) {
-                                const int idx = base + i;
-                                float val = q4s_silu(ge[idx]) * ge[I + idx];
-                                if (has_sxd) val = val / h2f(sxd[idx]);
-                                v[i] = val;
-                            }
-                            fwht128_warp(sg, v);
-                            dst[base] = v[0];
-                            dst[base + 1] = v[1];
-                            dst[base + 2] = v[2];
-                            dst[base + 3] = v[3];
-                        }
-                    }
-                });
-        });
-    }
+    q4s_swiglu<false>(q, grp_ptr_dev, grp_start_dev, nullptr, n_groups, n_entries, max_tiles, I,
+                      gu_scratch, act_scratch);
 
     // Stage 3: Down
     bool dn_done = false;

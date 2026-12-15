@@ -19,22 +19,35 @@ struct Q4sCombine {
 
 // Consume routed rows in rank order, once per token, before the four HC
 // streams read the result in local memory.
+template<bool Half>
 inline sycl::float4 routed_mix4(const Q4sCombine& input, size_t token, int col) {
     sycl::float4 mix(0.f);
 #pragma unroll
     for (int rank = 0; rank < 8; ++rank) {
         const size_t i = token * 8 + rank;
         const size_t row = input.slots[i];
-        const auto x = *reinterpret_cast<const sycl::float4*>(input.rows + row * N + col);
+        sycl::float4 x;
+        if constexpr (Half)
+            x = reinterpret_cast<const sycl::half4*>(input.rows)[(row * N + col) / 4].convert<float>();
+        else
+            x = *reinterpret_cast<const sycl::float4*>(input.rows + row * N + col);
         mix = sycl::fma(sycl::float4(input.weights[i]), x, mix);
     }
     const auto sh = *reinterpret_cast<const sycl::float4*>(input.shared + token * N + col);
     return sycl::fma(sh, sycl::float4(1.f / (1.f + sycl::native::exp(-input.gate[token]))), mix);
 }
 
+inline void combine_half(sycl::queue& q, Q4sCombine input, float* out, int rows) {
+    strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::range<1>{size_t(rows) * (N / 4)}, [=](sycl::id<1> ix) {
+            const size_t i = ix[0];
+            reinterpret_cast<sycl::float4*>(out)[i] = routed_mix4<true>(input, i / (N / 4), int(i % (N / 4)) * 4);
+        });
+}
+
 // Each work-item handles two original channels. Fold the same eight warp sums
 // in the same FP32 order as gr_write_norm_rs_kernel.
-template <bool Combine = false>
+template <bool Combine = false, bool Half = false>
 inline void write_norm(sycl::queue &q, float *r, const float *bo, const float *inj, int stride, const float *weight,
                        float eps, float *rs, uint16_t *hi, uint16_t *lo, int rows, int image_stride,
                        Q4sCombine input = {}) {
@@ -53,7 +66,7 @@ inline void write_norm(sycl::queue &q, float *r, const float *bo, const float *i
                              const int t = row / HC, c = row % HC, id = tid % threads;
                              const int off_c = Combine ? c * 8 : 0;
                              if constexpr (Combine) {
-                                 mix[tid] = routed_mix4(input, t, tid * 4);
+                                 mix[tid] = routed_mix4<Half>(input, t, tid * 4);
                                  it.barrier(sycl::access::fence_space::local_space);
                              }
                              auto sg = it.get_sub_group();

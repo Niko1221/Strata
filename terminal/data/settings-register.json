@@ -79170,7 +79170,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3760,
+     "line": 3079,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79184,11 +79184,42 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:20"
+    "docs/INTEL.md:20",
+    "docs/INTEL.md:21"
    ],
    "status": "opt-in",
    "owner": "",
-   "note": "Mode 3 enables paired BF16 GDN and HC prompt projections on eligible native Qwen4 Q4S Battlemage AOT builds. This can change the output.",
+   "note": "Mode 3 pairs GDN and HC projections on BMG for native Qwen4 Q4S. Mode 4 also reuses normalized BF16 activations and caches FP16 projections if they fit. This can change the output.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_QWEN4_DEVICE_EXPERTS",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 3085,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:26"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Group resident Q4S prompt routes on BMG, use single-pass XMX and combine compact FP16 expert results in FP32. This can change the output.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -84514,5 +84545,5 @@
    }
   }
  ],
- "count": 2108
+ "count": 2117
 }

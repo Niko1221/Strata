@@ -92,6 +92,7 @@ struct SessionState {
     // For an automatically avoided Q4S loan, keep the per-request cut that
     // determines the scalar/XMX arithmetic. No cache entry is invalidated.
     int32_t q4s_loan_cut = -1;
+    uint64_t q4s_reserve_bytes = 0;  // Leave this and future KV growth out of the optional projection cache.
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10

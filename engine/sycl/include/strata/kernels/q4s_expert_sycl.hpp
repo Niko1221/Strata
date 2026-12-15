@@ -169,4 +169,33 @@ void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
                          void* stream,
                          bool force_exact = false);
 
+#if defined(STRATA_Q4S_BMG_AOT) || defined(STRATA_HAS_QWEN4_GDN_C16)
+// Per-layer cache offsets in 64-byte units. The prompt path checks residency
+// again when the context grows and slots can be reclaimed by the KV cache.
+struct Q4sResidentLayer {
+    const uint8_t* cache;
+    uint32_t lines[256];
+};
+
+// Existing prompt buffers. Sorted rows are contiguous within each expert.
+// slots[token * 8 + rank] is the inverse map needed for ordered combine.
+struct Q4sDeviceRows {
+    const uint8_t** weights;  // [256]
+    int32_t* offsets;         // [257]
+    int32_t* tokens;          // [T * 8]
+    int32_t* experts;         // [T * 8]
+    int32_t* slots;           // [T * 8]
+};
+
+bool q4s_group_routes(sycl::queue& q, const Q4sResidentLayer& layer, const int32_t* ids, int tokens,
+                      Q4sDeviceRows rows, void* scratch, size_t scratch_bytes, int64_t* active);
+
+// Q4S 2048 x 512 prompt projections. Rotate the input with FWHT-128 once per token.
+// Use the upper FP16 component of each scaled activation, FP32 accumulation
+// and a compact FP16 output in sorted order for the rank-ordered combine.
+void q4s_project_routes(sycl::queue& q, Q4sDeviceRows rows, int groups, int entries,
+                        const float* input, int tokens, float* rotated, float* gate_up, float* hidden,
+                        sycl::half* down);
+#endif
+
 }  // namespace strata::kernels

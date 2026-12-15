@@ -43,6 +43,7 @@ double reference(const uint16_t* x, const uint16_t* w, int n) {
     return sum;
 }
 
+template<bool Packed = false>
 bool routed_write(Buffers& b, bool low) {
     constexpr int count = 259, n = 2048, hc = 4;
     constexpr int elements = count * n, pitch = hc * n + 16;
@@ -65,15 +66,30 @@ bool routed_write(Buffers& b, bool low) {
         return ptr;
     };
     auto *ha = image(), *hz = image(), *la = low ? image() : nullptr, *lz = low ? image() : nullptr;
+    float* rows = dm;
+    if constexpr (Packed) {
+        auto* half = b.get<sycl::half>(elements * 8);
+        for (int j = 0; j < elements * 8; ++j) {
+            half[j] = sycl::half(dm[j]);
+            dm[j] = float(half[j]);
+        }
+        rows = reinterpret_cast<float*>(half);
+    }
     moe_combine(dm, ids, weights, shared, gate, bo, count, &b.q);
+    if constexpr (Packed) {
+        float* result = b.get<float>(elements);
+        bmg_gdn_residual::combine_half(b.q, {rows, ids, weights, shared, gate}, result, count);
+        b.q.wait_and_throw();
+        if (std::memcmp(result, bo, elements * sizeof(float))) return false;
+    }
     gr_write_norm_rs(a, bo, inj, hc, w, 1.e-6f, sa, ha, count, &b.q, la, pitch);
-    bmg_gdn_residual::write_norm<true>(b.q, z, nullptr, inj, hc, w, 1.e-6f, sz, hz, lz, count, pitch,
-                                        {dm, ids, weights, shared, gate});
+    bmg_gdn_residual::write_norm<true, Packed>(b.q, z, nullptr, inj, hc, w, 1.e-6f, sz, hz, lz, count, pitch,
+                                        {rows, ids, weights, shared, gate});
     b.q.wait_and_throw();
     const bool ok = !std::memcmp(a, z, elements * hc * sizeof(float)) &&
         !std::memcmp(sa, sz, count * hc * sizeof(float)) &&
         std::equal(ha, ha + count * pitch, hz) && (!low || std::equal(la, la + count * pitch, lz));
-    std::printf("Q4S MoE combine and write-norm, low=%d %s\n", int(low), ok ? "PASS" : "FAIL");
+    std::printf("Q4S MoE combine and write-norm, packed=%d low=%d %s\n", int(Packed), int(low), ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -140,6 +156,21 @@ bool upmix(Buffers& b, int rows) {
     for (int i = count; i < count + n; ++i)
         ok &= y[i] == 55.f && bf[i] == 0xbeef && h[i] == 0xbeef;
     std::printf("HC upmix vs BF16 projection and residual mix, %d rows %s\n", rows, ok ? "PASS" : "FAIL");
+    // Compute an independent reference with the BF16 input expanded to FP32
+    // and unit scales. Keep the original, unrelated residual on the test path.
+    auto* normalized = b.sample(rows * d);
+    auto* expanded = b.get<float>(rows * d);
+    auto* unit = b.get<float>(std::max(d, rows * 4));
+    std::fill_n(unit, std::max(d, rows * 4), 1.f);
+    for (int i = 0; i < rows * d; ++i) expanded[i] = expand(normalized[i]);
+    gr_mix_r(expanded, unit, unit, gates, ref, ref_bf, rows, &b.q, ref_h);
+    if (!hc_read_panels::upmix(b.q, low, up, r, rs, norm, y, bf, h, rows, normalized)) return false;
+    b.q.wait_and_throw();
+    ok &= !std::memcmp(ref, y, count * sizeof(float)) && std::equal(ref_bf, ref_bf + count, bf) &&
+          std::equal(ref_h, ref_h + count, h);
+    for (int i = count; i < count + n; ++i)
+        ok &= y[i] == 55.f && bf[i] == 0xbeef && h[i] == 0xbeef;
+    std::printf("HC normalized BF16 reuse, %d rows %s\n", rows, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -197,7 +228,8 @@ int main() {
     sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
     if (!qwen4_gdn_mixer::supports(q.get_device())) return 77;
     Buffers b{q, {}};
-    if (!gates(b) || !routed_write(b, false) || !routed_write(b, true)) return 1;
+    if (!gates(b) || !routed_write(b, false) || !routed_write(b, true) ||
+        !routed_write<true>(b, false) || !routed_write<true>(b, true)) return 1;
 #ifndef STRATA_SYCL_NO_ONEMKL
     for (int n : {256, 257, 527, 1024, 2048, 4096}) {
         Buffers test{q, {}};

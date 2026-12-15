@@ -7163,6 +7163,8 @@ int main(int argc, char **argv) try {
                 o.no_prefill_borrow = true;
                 o.prefill_auto = false;
                 ss.q4s_loan_cut = int32_t(xcache.slots());
+                // Keep the same floor as the Q4S KV grower before retaining expanded projections.
+                ss.q4s_reserve_bytes = uint64_t(std::max(960, o.vram_reserve_mib)) << 20;
                 std::fprintf(stderr, "strata generate: keeping all %zu Q4S experts resident, "
                              "prefill owns %llu MiB for its %lld-token chunk\n", host_res.size(),
                              (unsigned long long)(owned >> 20), (long long)o.prefill_chunk);

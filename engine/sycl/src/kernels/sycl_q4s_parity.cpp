@@ -370,9 +370,57 @@ static bool check_cached_pair(sycl::queue& q, int a_rows, int b_rows) {
     for (void* p : std::vector<void*>{a, b, x, xq, y}) sycl::free(p, q);
     return ok;
 }
+
+// The output order within an expert is intentionally unspecified. Every
+// (token, rank) must recover its own input and weight through the inverse map.
+static bool check_device_groups(sycl::queue& q, int tokens) {
+    using namespace strata::kernels;
+    constexpr int experts = 256, k = 8;
+    const int entries = tokens * k;
+    auto* arena = sycl::malloc_shared<int32_t>(4 * entries + experts + 1, q);
+    auto* ptrs = sycl::malloc_shared<const uint8_t*>(experts, q);
+    auto* scratch = sycl::malloc_device<int32_t>(32 * experts, q);
+    auto* weights = sycl::malloc_device<uint8_t>(experts * 64, q);
+    auto* active = sycl::malloc_shared<int64_t>(1, q);
+    if (!arena || !ptrs || !scratch || !weights || !active) throw std::bad_alloc();
+    auto *ids = arena, *slots = ids + entries, *tok = slots + entries;
+    auto *owner = tok + entries, *starts = owner + entries;
+    Q4sResidentLayer layer{weights, {}};
+    for (int i = 0; i < experts; ++i) layer.lines[i] = (i * 31 + 5) % experts;
+    std::vector<int> counts(experts);
+    for (int j = 0; j < entries; ++j) {
+        // One expert per token is hot. Some experts receive no rows.
+        ids[j] = j % k == 0 ? 255 : ((j / k * 17 + j % k * 31) % 233);
+        ++counts[ids[j]];
+    }
+    *active = 7;
+    auto group = [&](size_t bytes) {
+        return q4s_group_routes(q, layer, ids, tokens, {ptrs, starts, tok, owner, slots},
+                                scratch, bytes, active);
+    };
+    bool ok = !group(1) && group(32 * experts * sizeof(int32_t));
+    q.wait_and_throw();
+    ok &= starts[0] == 0 && starts[experts] == entries &&
+          *active == 7 + std::count_if(counts.begin(), counts.end(), [](int n) { return n != 0; });
+    for (int i = 0; i < experts; ++i)
+        ok &= starts[i+1] - starts[i] == counts[i] && ptrs[i] == weights + layer.lines[i] * 64;
+    std::vector<bool> seen(entries);
+    for (int i = 0; i < entries && ok; ++i) {
+        const int j = slots[i], e = ids[i];
+        ok = j >= starts[e] && j < starts[e+1] && !seen[j] && tok[j] == i / k && owner[j] == e;
+        if (ok) seen[j] = true;
+    }
+    for (void* p : std::vector<void*>{arena, ptrs, scratch, weights, active}) sycl::free(p, q);
+    std::printf("Q4S device groups (%d tokens) %s\n", tokens, ok ? "PASS" : "FAIL");
+    return ok;
+}
 #endif
 
-int main() {
+int main(int argc, char** argv) {
+    const bool resident = argc == 2 && !std::strcmp(argv[1], "--resident");
+#ifndef STRATA_Q4S_BMG_AOT
+    if (resident) return 77;
+#endif
     // Skip cleanly (exit 77) when no SYCL GPU device is present.
     sycl::queue* q = nullptr;
     try {
@@ -406,6 +454,14 @@ int main() {
     std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
     bool all_ok = true;
 #ifdef STRATA_Q4S_BMG_AOT
+    if (resident) {
+        if (strata::intel_gpu_gen(q->get_device()) != strata::IntelGpuGen::Battlemage ||
+            strata::intel_gpu_xe3(q->get_device())) return 77;
+        const char* mode = std::getenv("STRATA_Q4S_XMX_1PASS");
+        if (!mode || std::strcmp(mode, "1")) return 1;
+        for (int tokens : {1, 1535, 1536, 1537, 4095, 4096})
+            all_ok &= check_device_groups(*q, tokens);
+    }
     if (strata::kernels::b60_mtp_q8_cache_requested()) {
         all_ok &= check_cached_pair(*q, 8192, 4096);
         all_ok &= check_cached_pair(*q, 512, 512);
@@ -667,6 +723,7 @@ int main() {
 
     // ---- 5. q4s_prefill_grouped: exact (0 ULP) and auto/XMX (tight FP32 tolerance) ----
     for (int panel : {0, 16, 32, 64}) {
+        if (resident && panel != 64) continue;
         // Include empty groups, a partial first panel and a group spanning three
         // panels. Reverse the destinations to catch stores to the group index.
         const bool wide = panel != 0;
@@ -745,11 +802,42 @@ int main() {
         strata::kernels::q4s_prefill_grouped(d_ptr, d_start, d_tok, d_dst, G, E, max_rows,
                                              d_xr, d_gu, d_act, d_out, kD, kI, q, /*force_exact=*/false);
         q->memcpy(h_got.data(), d_out, h_got.size() * sizeof(float)).wait();
-        all_ok &= check_close(wide ? "q4s_prefill_panels_auto" : "q4s_prefill_grouped_auto",
-                              h_got, h_ref, 5e-3, 1e-5, 1e-3);
-
 #ifdef STRATA_Q4S_BMG_AOT
-        if (wide && strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Battlemage) {
+        if (resident) {
+            // The reference above uses main's original 16-row one-pass XMX.
+            // Match all eight weight codes, uneven panels, and a reversed
+            // destination map after rounding each down result just once.
+            auto* owner = sycl::malloc_shared<int32_t>(E, *q);
+            for (int g = 0; g < G; ++g)
+                std::fill(owner + grp_start[g], owner + grp_start[g + 1], g);
+            auto* input = sycl::malloc_device<float>(h_x.size(), *q);
+            q->memcpy(input, h_x.data(), h_x.size() * sizeof(float));
+            auto* down = reinterpret_cast<sycl::half*>(d_out);
+            q->memset(down, 0xff, h_got.size() * sizeof(sycl::half));
+            strata::kernels::q4s_project_routes(*q, {d_ptr, d_start, d_tok, owner, nullptr}, G, E,
+                                                input, T, d_xr, d_gu, d_act, down);
+            std::vector<uint16_t> packed(h_got.size());
+            q->memcpy(packed.data(), down, packed.size() * sizeof(uint16_t)).wait_and_throw();
+            size_t errors = 0;
+            for (int e = 0; e < E; ++e) {
+                for (int d = 0; d < kD; ++d) {
+                    float ref = h_got[size_t(ent_dst[e]) * kD + d];
+                    const auto expected = float_to_half_host(std::clamp(ref, -65504.f, 65504.f));
+                    errors += !std::isfinite(ref) || packed[size_t(e) * kD + d] != expected;
+                }
+            }
+            std::printf("Q4S resident one-pass vs original, %zu / %zu unequal\n", errors, packed.size());
+            all_ok &= !errors;
+            sycl::free(input, *q);
+            sycl::free(owner, *q);
+        } else
+#endif
+        {
+            all_ok &= check_close(wide ? "q4s_prefill_panels_auto" : "q4s_prefill_grouped_auto",
+                                  h_got, h_ref, 5e-3, 1e-5, 1e-3);
+        }
+#ifdef STRATA_Q4S_BMG_AOT
+        if (!resident && wide && strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Battlemage) {
             // Append empty groups. The original XMX path handles an average
             // of six entries per group, without changing any nonempty group,
             // arithmetic inputs, or destinations. No test dispatch flag.

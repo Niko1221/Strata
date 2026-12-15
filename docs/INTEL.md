@@ -18,7 +18,17 @@ Set `STRATA_PROMPT_ATTN_ESIMD=2` to try packed INT8 prompt attention on the same
 It reads selected KV rows directly at longer contexts. This option can change outputs.
 With packed INT8 attention, `STRATA_SELECT_GEMM=2` tries the packed FP16 indexer scorer and the streaming Top-K on long prompts.
 Set `STRATA_SYCL_QWEN4_DENSE_PROMPT=3` to try paired GDN alpha/beta and HC down/inject projections on native Q4S.
-The paired reductions and packed scorer can change the output.
+Set `STRATA_SYCL_QWEN4_DENSE_PROMPT=4` to also read the normalized BF16 image for eligible HC
+mixes and retain expanded FP16 projections when they fit alongside the remaining KV growth and VRAM reserve.
+Compact v3 on a B70 uses 2,680 MiB for 250 projections. The cache is built on the first eligible prompt.
+If it does not fit, the engine continues to expand the weights per layer.
+
+Set `STRATA_SYCL_QWEN4_DEVICE_EXPERTS=1` for native Q4S prompt chunks of at least 1,536 rows on BMG.
+The GPU groups routes, uses one scaled FP16 activation component for XMX, and rounds each down result
+to FP16 before combining the experts in rank order in FP32. This needs a BMG-only AOT build, one request
+slot and all experts resident with a separate prompt workspace selected automatically. Explicit Q4S
+arithmetic or XMX overrides, CPU or peer expert staging and smaller chunks keep their existing paths.
+The paired projections, packed scorer, normalized BF16 input and single-pass expert math can change the output.
 
 On a BMG-only AOT build, native Q4S batches DFlash 2 prompt taps in 64-row panels.
 
