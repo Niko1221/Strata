@@ -1082,6 +1082,13 @@ bool Dflash2Drafter::load(const std::string& pack_path, int device, std::string&
     uint64_t total = 0, data_off = 0;
     if (!strata::metal_engine::df2_read_index(pack_path, taps, ten, total, data_off, cfg, err)) return false;
     taps_ = taps;
+    // The pack's own shape, as the CUDA loader (src/core/dflash2.cpp load) reads it: generate.cpp checks n_embd() against the target and the header's defaults are
+    // Flash-Next's (2560 / 32 heads / 8 KV / 7680), so a Qwen4 pack (2048 / 16 / 2 / 6144) was refused with "pack hidden=2560" before this.
+    auto geti = [&](const char* k, int def) { auto it = cfg.find(k); return it == cfg.end() ? def : std::atoi(it->second.c_str()); };
+    N_ = geti("hidden", N_); L_ = geti("layers", L_); NH_ = geti("heads", NH_); NKV_ = geti("kv_heads", NKV_); HD_ = geti("head_dim", HD_); I_ = geti("inter", I_);
+    window_ = geti("window", window_); group_ = geti("conv_group", group_); rank_ = geti("rank", rank_);
+    if (cfg.count("tap")) pack_tap_ = cfg["tap"];
+    if (cfg.count("source")) pack_source_ = cfg["source"];
     if (cfg.count("mask_token")) mask_token_ = std::atoi(cfg["mask_token"].c_str());
     g_df2_pack_path = pack_path;
     return true;
