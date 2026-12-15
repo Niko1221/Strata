@@ -102,7 +102,7 @@ def drafting_for_family(choice: str | None, family: str | None) -> str | None:
     if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b"):
         return choice if choice in ("auto", "off") else None
     from strata_control import drafting as _d
-    return choice if (not family or family in _d.SUPPORTED_FAMILIES) else None
+    return choice if (not family or family in _d.SUPPORTED_FAMILIES + _d.NAMED_ONLY_FAMILIES) else None
 
 
 def drafting_to_save(key: str, saved: object) -> str | None:

@@ -504,6 +504,18 @@ def class_entry(backend: str | None, model_name: str | None, archs: Any = None, 
     return None
 
 
+#: The owner (2026-12-15, 0.2.32, "Auto = DFlash2 + menu"): the cards where Auto starts DFlash2 for the Coder (NAMED_ONLY_FAMILIES), keyed (engine family, first architecture) like
+#: AUTO_MTP. Only the cards it was MEASURED faster on (decode, the same greedy answer): #5240 (RTX 4090, 45/45 agent tasks, +21-37% decode) and the 2026-12-15 Control-argv A/B
+#: (phaseA-tests/pr0232/quants/coder_ab/). Every other card keeps the MTP under Auto; DFlash2 by name still runs the Coder everywhere DFlash2 runs.
+AUTO_DFLASH2_NAMED = {("cuda", "sm_89"): "RTX 4090: DFlash2 measured faster than the MTP", ("cuda", "sm_120"): "RTX 50: DFlash2 measured faster than the MTP"}
+
+
+def auto_dflash2_named(backend: str | None, archs: Any = None, model_name: str | None = None, family: str | None = None) -> bool:
+    """Does Auto start DFlash2 for this named-only model (the Coder) on this card (AUTO_DFLASH2_NAMED)?"""
+    named_only = (family is not None and family.lower() in NAMED_ONLY_FAMILIES) or (family is None and bool(model_name and _NAMED_ONLY_NAME.match(str(model_name))))
+    return named_only and (str(backend or "").strip().lower(), first_arch(archs)) in AUTO_DFLASH2_NAMED
+
+
 def auto_mtp_only(backend: str | None, archs: Any = None) -> bool:
     """Is this card one where Auto starts the MTP (AUTO_MTP)? Auto only: a DFlash2 asked for by name is not looked at here."""
     return (str(backend or "").strip().lower(), first_arch(archs)) in AUTO_MTP
@@ -2146,7 +2158,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
         return "mtp"                                          # this set on this class of card (CLASS_DEFAULTS)
     if asked == "auto" and klass is None and auto_mtp_faster(backend, archs, model_name, args=args, vram_mib=vram_mib):
         return "mtp"                                          # a card where the MTP measured faster than DFlash2 (AUTO_MTP_FASTER, sm_86); a class entry still wins
-    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) else "mtp"
+    named = asked == "dflash2" or (asked == "auto" and auto_dflash2_named(backend, archs, model_name, family))      # the Coder on a card where Auto is DFlash2 (AUTO_DFLASH2_NAMED)
+    return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=named, pack=pack) else "mtp"
 
 
 def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
@@ -2193,7 +2206,8 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
     # start never goes without a drafter while one is on disk; not where Auto keeps the MTP because DFlash2 stalls there (AUTO_MTP, gfx1201)
     # (and never as the stand-in for a chosen MTP either: owner 11-15, a chosen drafter stays chosen and its fallback must be safe on the card; DFlash2 named by
     # itself is the person's own choice and is not looked at here)
-    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) and not (asked != "dflash2" and auto_mtp_only(backend, archs))
+    runnable = can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2" or (asked == "auto" and auto_dflash2_named(backend, archs, model_name, family)),
+                               pack=pack) and not (asked != "dflash2" and auto_mtp_only(backend, archs))
     if asked != "dflash2" and str(backend or "").strip().lower() != "metal" and canonical_pack(args):
         runnable = False                            # #7090: not a stand-in on a canonical pack either (the engine refuses it: "it needs a native pack"); the start goes without a drafter, and the safety net fetches the MTP
 
@@ -2459,7 +2473,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         fit = file_fit(args, data_dir, pack=named_pack) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
         if fit == "fits":
             name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
-    if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2", pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
+    named = normalize(cfg.get("drafting")) == "dflash2" or (normalize(cfg.get("drafting")) == "auto" and auto_dflash2_named(backend, archs, name, family))     # the Coder under Auto on an AUTO_DFLASH2_NAMED card
+    if not supported_model(name, family, named=named, pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto elsewhere...)
         asked = normalize(cfg.get("drafting"))
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here

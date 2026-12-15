@@ -91,7 +91,7 @@ def drafting_choice_available(ctx, family: str | None = None) -> bool:
     (the Model step asks for the one under the cursor); default the chosen one."""
     from strata_control import drafting
     family = family if family is not None else getattr(getattr(ctx, "settings", None), "family", None)
-    if family not in drafting.SUPPORTED_FAMILIES or not drafting.ENGINE_SERVES_DFLASH2:
+    if family not in drafting.SUPPORTED_FAMILIES + drafting.NAMED_ONLY_FAMILIES or not drafting.ENGINE_SERVES_DFLASH2:      # the Coder too (owner 2026-12-15: "Auto = DFlash2 + menu")
         return False
     catalog = getattr(ctx, "catalog", None)
     backend, archs = drafting.hardware_for(catalog.installed_backend() if catalog is not None else None)   # #5109: the installed engine's family
