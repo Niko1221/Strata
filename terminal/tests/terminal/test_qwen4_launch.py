@@ -787,12 +787,12 @@ class LoopComing(unittest.TestCase):
 
     GGUF_CUDA = {(s, b): (s, b) == ("gguf", "cuda") for s in ("strata", "gguf") for b in ("cuda", "hip", "metal")}   # the whole table, only gguf/cuda ready
 
-    def test_every_combination_but_gguf_hip_is_ready_in_this_release(self):
+    def test_every_combination_is_ready_in_this_release(self):
         self.assertEqual(set(F.LOOP_READY), {(s, b) for s in ("strata", "gguf") for b in ("cuda", "hip", "metal")})
-        self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda"), ("gguf", "metal"), ("strata", "cuda"), ("strata", "hip"), ("strata", "metal")})
+        self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda"), ("gguf", "hip"), ("gguf", "metal"), ("strata", "cuda"), ("strata", "hip"), ("strata", "metal")})
         for build in F.ALL_BUILDS:
             for be in (None, "cuda", "hip", "metal"):
-                want = (F.loop_source(build) == "gguf" and be in (None, "cuda", "metal")) or (F.loop_source(build) == "strata" and be in (None, "cuda", "hip", "metal"))    # no backend means cuda
+                want = be in (None, "cuda", "hip", "metal")    # no backend means cuda; every source is ready on every backend with an engine Loop row (sycl has none)
                 self.assertEqual(F.loop_ready(build, be), want, (build, be))
         self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
         self.assertFalse(F.loop_ready("Nope", "cuda"))
@@ -825,10 +825,10 @@ class LoopComing(unittest.TestCase):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         amd_cards = [{"vendor": "amd", "arch": "gfx1100", "vram_gb": 24}]
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=amd_cards)
-        self.assertTrue(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "hip") for n in out), "UD-Q4_K_XL on AMD")      # the GGUF build on HIP: Loop is not ready (the qwen4exp engine has it on CUDA and Metal)
+        self.assertTrue(any(n.text == F.LOOP_HELP for n in out), "UD-Q4_K_XL on AMD: the main engine's HIP q4_lite build carries the Loop")
+        self.assertFalse(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "hip") for n in out))
         compact_amd = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=amd_cards)
         self.assertTrue(any(n.text == F.LOOP_HELP for n in compact_amd), "Compact on AMD: the standalone host takes the Loop (INT #55)")
-        self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
         strata = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         self.assertTrue(any(n.text == F.LOOP_HELP for n in strata), "Compact on CUDA: the standalone host takes the Loop (INT #48)")
         ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
