@@ -2023,7 +2023,7 @@ def gguf_run_args(backend=None, *, env: dict | None = None, archs=None, platform
     base = list(HALO_GGUF_RUN_ARGS) if halo_q4_active(backend or "cuda", env=env, archs=archs) else list(GGUF_RUN_ARGS)
     return _with_kv_grow(base) if gguf_kv_grow(backend, platform, archs=archs) else base
 GGUF_PLAIN_SPEC = ["--spec", "2"]
-GGUF_SPEC_MIN_P = "0.5"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)
+GGUF_SPEC_MIN_P = "0.7"                                      # `--spec-min-p` with --mtp <rt>; K is qwen4_fit.mtp_spec_k(card) and the config's qwen4_mtp_spec (default 3)
 GGUF_SPEC_DEFAULT_K = 3
 
 
