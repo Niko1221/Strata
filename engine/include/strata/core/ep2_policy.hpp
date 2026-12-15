@@ -261,18 +261,18 @@ inline uint32_t ep2_head_tag(uint32_t win_gen) {
 
 // `deterministic` is --deterministic / STRATA_DETERMINISTIC=1: the adaptive residency swaps land when the copies finish, so which experts run on
 // a card and which on the CPU (the two round differently) follows timing.  Repeatable answers need them off; STRATA_EP2_ADAPT=1 still wins.
-inline bool ep2_adapt_enabled_of(const char* env, int check_mode, bool deterministic = false) {
+inline bool ep2_adapt_enabled_of(const char* env, int check_mode, bool deterministic = false, bool full = false) {
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return check_mode == 0 && !deterministic;
+    return check_mode == 0 && !deterministic && !full;
 }
 
 inline bool ep2_deterministic_of(const char* env) {
     return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
-inline bool ep2_adapt_enabled(int check_mode) {
+inline bool ep2_adapt_enabled(int check_mode, bool full) {
     return ep2_adapt_enabled_of(std::getenv("STRATA_EP2_ADAPT"), check_mode,
-                                ep2_deterministic_of(std::getenv("STRATA_DETERMINISTIC")));
+                                ep2_deterministic_of(std::getenv("STRATA_DETERMINISTIC")), full);
 }
 
 inline int ep2_adapt_every_of(const char* env, int64_t window_idx) {
@@ -702,25 +702,30 @@ inline void ep2_fill_commit_buf(int64_t pos0, int n_keep, int max_t, int32_t* ou
 
 // Four bits identify a slot. Absolute positions change at replay and are never
 // part of a graph key. Require contiguous rows within every sequence.
-// The low eight nibbles encode slot ids. The graph can skip query projection
-// and scoring only when every row selects its complete prefix.
-inline constexpr uint64_t ep2_identity_selection = 1ull << 32;
-inline uint64_t ep2_slot_layout(const int* rows, const int64_t* pos, int T, int slots, int64_t cells,
+inline constexpr int kEp2MaxT = 16;
+// All 64 bits can be occupied by nonzero slot nibbles.
+struct Ep2LayoutKey {
+    uint64_t slots = 0;
+    bool identity = false;
+    explicit operator bool() const { return slots != 0; }
+    bool operator==(Ep2LayoutKey rhs) const { return slots == rhs.slots && identity == rhs.identity; }
+    bool operator!=(Ep2LayoutKey rhs) const { return !(*this == rhs); }
+};
+inline Ep2LayoutKey ep2_slot_layout(const int* rows, const int64_t* pos, int T, int slots, int64_t cells,
                                 int64_t selection_cap = 0) {
-    if (T < 1 || T > 8 || slots < 1 || slots > 8) return 0;
+    if (T < 1 || T > kEp2MaxT || slots < 1 || slots > 8) return {};
     uint64_t key = 0;
     unsigned seen = 0;
     for (int t = 0; t < T; ++t) {
         const int b = rows[t];
-        if (b < 0 || b >= slots || pos[t] < 0 || pos[t] >= cells) return 0;
+        if (b < 0 || b >= slots || pos[t] < 0 || pos[t] >= cells) return {};
         if (t && rows[t - 1] == b) {
-            if (pos[t] != pos[t - 1] + 1) return 0;
-        } else if (seen & (1u << b)) return 0;
+            if (pos[t] != pos[t - 1] + 1) return {};
+        } else if (seen & (1u << b)) return {};
         seen |= 1u << b;
         key = (key << 4) | (b + 1);
     }
-    if (*std::max_element(pos, pos + T) < selection_cap) key |= ep2_identity_selection;
-    return key;
+    return {key, *std::max_element(pos, pos + T) < selection_cap};
 }
 
 struct Ep2PolicyInput {

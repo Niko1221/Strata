@@ -103,9 +103,15 @@ ep2_prologue_copy_kernel(uint32_t* __restrict__ d_win_gen, uint32_t* __restrict_
 // Each CTA exchanges its own float4 stripe, including its own ready flag. A rank
 // must finish the kernel before the next collective on this stream, so two
 // alternating slots still suffice. Both mailbox allocators reserve 64 flag bytes.
-// Keep stripes live even on shorter windows so tag wrap never matches a stale flag.
-static constexpr int kArBlocks = 4;
-static_assert(2 * kArBlocks * sizeof(uint32_t) <= 64);
+// All reductions in a decode window use the same shape. Even on generation
+// wrap, a dormant stripe holds the final layer's step tags, never the first
+// layer's. The first two steps refresh both slots before later steps reuse them.
+static constexpr int kMaxArBlocks = 8;
+static_assert(2 * kMaxArBlocks * sizeof(uint32_t) <= 64);
+static int ar_blocks(int floats) {
+    if (floats <= 2048) return 2;
+    return floats <= 8 * 2048 ? 4 : kMaxArBlocks;
+}
 
 union WirePair { __nv_bfloat162 pair; unsigned bits; };
 __device__ inline unsigned wire_bits(float x, float y) {
@@ -652,11 +658,11 @@ void ep2_allreduce_f32(float* x, int n_floats, float* peer_buf, const float* loc
         std::exit(1);
     }
     if (stamp_out != nullptr) {
-        ep2_allreduce_f32_kernel<true><<<kArBlocks, 256, 0, (cudaStream_t) stream>>>(
+        ep2_allreduce_f32_kernel<true><<<ar_blocks(n_floats), 256, 0, (cudaStream_t) stream>>>(
             x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
             d_win_gen, step, rank, timeout_cycles, spin_ns, stamp_out, ep2_bf16_wire());
     } else {
-        ep2_allreduce_f32_kernel<false><<<kArBlocks, 256, 0, (cudaStream_t) stream>>>(
+        ep2_allreduce_f32_kernel<false><<<ar_blocks(n_floats), 256, 0, (cudaStream_t) stream>>>(
             x, n_floats, peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag,
             d_win_gen, step, rank, timeout_cycles, spin_ns, nullptr, ep2_bf16_wire());
     }
@@ -912,7 +918,7 @@ void ep2_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, void* xq
 }
 
 template <bool Stamped>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(512)
 ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                     float* __restrict__ weights, int n_tok,
                                     const int32_t* __restrict__ res_layer, const uint8_t* cache_base,
@@ -930,10 +936,10 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
     constexpr int NE = 256;
     constexpr int K = 8;
     constexpr int V = NE / 32;
-    __shared__ int32_t s_raw_ids[64];
-    __shared__ int32_t s_hit_ids[64];
-    __shared__ int32_t s_excl[64];
-    __shared__ int32_t s_wsum[2];
+    __shared__ int32_t s_raw_ids[128];
+    __shared__ int32_t s_hit_ids[128];
+    __shared__ int32_t s_excl[128];
+    __shared__ int32_t s_wsum[4];
     __shared__ uint32_t s_tok_miss_mask;
 
     const int lane = (int) threadIdx.x;
@@ -1004,7 +1010,7 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
     }
     int32_t eid = -1;
     int32_t slot = -1;
-    if (tid < 64) {
+    if (tid < 128) {
         if (tid < n) {
             eid = s_raw_ids[tid];
             slot = (eid >= 0 && eid < NE) ? res_layer[eid] : -1;
@@ -1031,7 +1037,7 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
             for (int t = 0; t < n_tok; ++t) {
                 if ((miss_mask & (1u << t)) == 0u) continue;
                 const size_t base4 = (size_t) t * (size_t) emb4;
-                for (int i = tid; i < emb4; i += 256) mx4[base4 + i] = x4[base4 + i];
+                for (int i = tid; i < emb4; i += blockDim.y * 32) mx4[base4 + i] = x4[base4 + i];
             }
             if (tid < n) ((volatile int32_t*) m_ids)[tid] = s_raw_ids[tid];
             __syncthreads();
@@ -1053,8 +1059,10 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
     int count_same = 0;
     const bool hit = (tid < n && slot >= 0);
     bool is_first = false;
-    if (tid < 64) {
-        if (hit) {
+    if (tid < 128) {
+        if (hit && n_tok == 1) {
+            count_same = 1;
+        } else if (hit) {
             for (int j = 0; j < n; ++j) {
                 if (s_hit_ids[j] == eid) {
                     if (j < first_j) first_j = j;
@@ -1077,7 +1085,7 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
     }
     __syncthreads();
 
-    if (tid < 64) {
+    if (tid < 128) {
         int32_t* counts = pl;
         int32_t* start = pl + 4;
         int32_t* dst = start + capx + 1;
@@ -1087,20 +1095,22 @@ ep2_route_plan_publish_256x8_kernel(const float* __restrict__ logits, int32_t* _
         int32_t* start2 = pl + ptr_off + 4 * capx;
 
         if (is_first) {
-            const int tot = s_excl[tid] + (warp == 1 ? s_wsum[0] : 0);
+            int tot = s_excl[tid];
+            for (int w = 0; w < warp; ++w) tot += s_wsum[w];
             const int grp_idx = tot & 0xffff;
             const int ent_start = tot >> 16;
             ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
             start[grp_idx] = ent_start;
         }
         if (hit) {
-            const int fj_tot = s_excl[first_j] + ((first_j >> 5) == 1 ? s_wsum[0] : 0);
+            int fj_tot = s_excl[first_j];
+            for (int w = 0; w < (first_j >> 5); ++w) fj_tot += s_wsum[w];
             const int out_idx = (fj_tot >> 16) + rank_in_group;
             dst[out_idx] = tid;
             tok[out_idx] = tid >> 3;
         }
         if (tid == 0) {
-            const int tot = s_wsum[0] + s_wsum[1];
+            const int tot = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3];
             const int groups = tot & 0xffff;
             const int entries = tot >> 16;
             start[groups] = entries;
@@ -1128,17 +1138,17 @@ void ep2_route_plan_publish_256x8(const float* logits, int32_t* ids, float* weig
                                   int32_t* m_all_ids,
                                   unsigned long long* d_group_count,
                                   unsigned long long* stamp_out) {
-    if (n_tok < 1 || n_tok > 8 || (n_embd & 3) != 0) {
+    if (n_tok < 1 || n_tok > 16 || (n_embd & 3) != 0) {
         std::fprintf(stderr, "ep2_route_plan_publish_256x8: invalid n_tok=%d n_embd=%d\n", n_tok, n_embd);
         std::exit(1);
     }
     if (stamp_out != nullptr) {
-        ep2_route_plan_publish_256x8_kernel<true><<<1, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+        ep2_route_plan_publish_256x8_kernel<true><<<1, dim3(32, n_tok > 8 ? 16 : 8), 0, (cudaStream_t) stream>>>(
             logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
             x, res_union_layer, n_embd, layer, m_x, m_ids, m_miss_layer, m_miss_seq,
             d_miss_seq, d_has_miss, d_miss_layers, m_all_ids, d_group_count, stamp_out);
     } else {
-        ep2_route_plan_publish_256x8_kernel<false><<<1, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+        ep2_route_plan_publish_256x8_kernel<false><<<1, dim3(32, n_tok > 8 ? 16 : 8), 0, (cudaStream_t) stream>>>(
             logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
             x, res_union_layer, n_embd, layer, m_x, m_ids, m_miss_layer, m_miss_seq,
             d_miss_seq, d_has_miss, d_miss_layers, m_all_ids, d_group_count, nullptr);
@@ -1163,10 +1173,10 @@ ep2_moe_combine_allreduce_kernel(const float* __restrict__ hit_out, const int32_
                                  unsigned long long* __restrict__ spin_miss_ns,
                                  unsigned long long* __restrict__ spin_ar_ns,
                                  unsigned long long* __restrict__ stamp_out, bool bf16) {
-    __shared__ uint8_t s_hit[64];
-    __shared__ uint8_t s_miss[64];
-    __shared__ float s_w[64];
-    __shared__ float s_sh_scale[8];
+    __shared__ uint8_t s_hit[128];
+    __shared__ uint8_t s_miss[128];
+    __shared__ float s_w[128];
+    __shared__ float s_sh_scale[16];
     __shared__ int s_has_miss;
     __shared__ int s_err;
 
@@ -1355,21 +1365,21 @@ void ep2_moe_combine_allreduce(const float* hit_out, const int32_t* p_dst, const
                                unsigned long long* stamp_out) {
     const int n4 = (n_tok * n_embd) >> 2;
     const int iters = (n4 + 255) / 256;
-    if (n_tok < 1 || n_tok > 8 || k < 1 || k > 8 || n_tok * k > 64 || (n_embd & 3) != 0 || iters > 16) {
+    if (n_tok < 1 || n_tok > 16 || k < 1 || k > 8 || n_tok * k > 128 || (n_embd & 3) != 0 || iters > 4 * ar_blocks(n_tok * n_embd)) {
         std::fprintf(stderr, "ep2_moe_combine_allreduce: invalid shape (T=%d N=%d K=%d iters=%d)\n",
                      n_tok, n_embd, k, iters);
         std::exit(1);
     }
     cudaStream_t cs = (cudaStream_t) stream;
-    constexpr int max_v4 = (16 + kArBlocks - 1) / kArBlocks;
+    constexpr int max_v4 = 4;
     if (stamp_out != nullptr) {
-        ep2_moe_combine_allreduce_kernel<max_v4, true><<<kArBlocks, 256, 0, cs>>>(
+        ep2_moe_combine_allreduce_kernel<max_v4, true><<<ar_blocks(n_tok * n_embd), 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,
             step, rank, timeout_cycles, spin_miss_ns, spin_ar_ns, stamp_out, ep2_bf16_wire());
     } else {
-        ep2_moe_combine_allreduce_kernel<max_v4, false><<<kArBlocks, 256, 0, cs>>>(
+        ep2_moe_combine_allreduce_kernel<max_v4, false><<<ar_blocks(n_tok * n_embd), 256, 0, cs>>>(
             hit_out, p_dst, p_count_entries, weights, shared, sh_g, bo_out, n_tok, n_embd, k,
             m_ymiss, ids, res_union_layer, n_expert, d_has_miss, m_miss_ack, d_hit_count,
             peer_buf, local_buf, stride_floats, peer_flag, local_flag, err_flag, d_win_gen,

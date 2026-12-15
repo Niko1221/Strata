@@ -36,7 +36,8 @@ public:
         std::vector<SessionState*> slots;
         int dev0 = 0;
         int dev1 = 1;
-        int max_t = strata::kernels::kVerifyNarrowT;
+        int max_t = kEp2MaxT;
+        bool grouped_self_commit = false;
         int reserve_mib = 512;
         uint64_t reserve0_extra_bytes = 0;
         bool width_prompt = false;
@@ -202,14 +203,14 @@ private:
     };
     struct Span { int slot, first, count; };
     struct SlotGraphs {
-        uint64_t key = 0;
+        Ep2LayoutKey key{};
         uint64_t used = 0;
         cudaGraphExec_t forward[2]{}, commit[2]{};
     };
     std::vector<Slot> slots_;
     std::vector<Span> spans_;
-    int slot_rows_[strata::kernels::kVerifyNarrowT]{};
-    int64_t slot_pos_[strata::kernels::kVerifyNarrowT]{};
+    int slot_rows_[kEp2MaxT]{};
+    int64_t slot_pos_[kEp2MaxT]{};
     SlotGraphs graphs_[12]{};
     SlotGraphs* current_ = nullptr;
     int32_t* slot_history_ = nullptr;
@@ -368,9 +369,9 @@ private:
         uint32_t* m_err = nullptr;
         int32_t* m_all_ids = nullptr;
 
-        // Captured CUDA graphs (index = T in 1..kVerifyNarrowT)
-        cudaGraphExec_t exec[strata::kernels::kVerifyNarrowT + 1] = {};
-        size_t exec_nodes[strata::kernels::kVerifyNarrowT + 1] = {};
+        // Captured CUDA graphs (index = T in 1..kEp2MaxT)
+        cudaGraphExec_t exec[kEp2MaxT + 1] = {};
+        size_t exec_nodes[kEp2MaxT + 1] = {};
         cudaGraphExec_t commit_exec = nullptr;
         cudaEvent_t commit_done = nullptr;
         cudaEvent_t adapt_done = nullptr;
@@ -483,6 +484,7 @@ private:
     int stamps_every_ = 0;
     bool commit_async_ = true;
     bool commit_pending_ = false;
+    bool grouped_self_commit_ = false;
     bool adapt_enabled_ = false;
     bool adapt_pending_[2] = {false, false};
     int64_t adapt_windows_ = 0;
@@ -504,7 +506,7 @@ private:
     const Verifier* block_taps_ = nullptr;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[strata::kernels::kVerifyNarrowT] = {};
+    int32_t last_tokens_[kEp2MaxT] = {};
     int64_t n_vocab_ = 0;
     int64_t cap_ = 0;
     int64_t max_blocks_ = 0;

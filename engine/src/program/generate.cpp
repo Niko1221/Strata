@@ -8702,10 +8702,14 @@ int main(int argc, char** argv) {
     };
     const bool tensor_slots = o.batch > 0 && strata::core::ep2_requested();
     const int tensor_requested_slots = tensor_slots ? o.batch : 0;
+    // Give each drafting slot a proposal row. A larger DFlash2 budget at
+    // four slots would spend the spare rows on deeper, less useful drafts.
+    const int tensor_window = tensor_slots && batch_mtp && o.batch > 4
+                                  ? strata::core::kEp2MaxT : strata::kernels::kVerifyNarrowT;
     if (o.batch > 0) resolve_groups_auto();
     if (tensor_slots && (o.batch > 8 || o.batch_groups < 1 || o.batch % o.batch_groups ||
-                         o.batch / o.batch_groups > strata::kernels::kVerifyNarrowT / (batch_mtp ? 2 : 1))) {
-        std::fprintf(stderr, "strata generate: tensor slots need groups dividing --batch and fitting eight rows\n");
+                         o.batch / o.batch_groups > tensor_window / (batch_mtp ? 2 : 1))) {
+        std::fprintf(stderr, "strata generate: tensor slots need groups dividing --batch and fitting %d rows\n", tensor_window);
         return 2;
     }
     if (o.batch > 0 && o.batch_groups > 1 && ((stages.empty() && !tensor_slots) || o.batch % o.batch_groups != 0)) {
@@ -9024,7 +9028,8 @@ int main(int argc, char** argv) {
         // the next window's drafts), and the round/step graphs carry the forcing kernel
         // (--lookup-max-t past kVerifyNarrowT: the drafter keeps kVerifyNarrowT rows, MtpDrafter::draft_long catches a
         // longer window up in parts)
-        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
+        const bool full_draft = tensor_slots && batch_mtp && !batch_df2_wanted && o.batch == 8;
+        const int mtp_t = o.pipeline_windows >= 2 || full_draft ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
@@ -11371,13 +11376,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             for (auto& slot : bslot_ss.front()) ecfg.slots.push_back(slot.get());
-            std::fprintf(stderr, "strata ep2: %d rotating groups of up to %d slots per two-rank window\n",
-                         o.batch_groups, o.batch / o.batch_groups);
+            std::fprintf(stderr, "strata ep2: %d groups of %d slots, packing up to %d rows per two-rank window\n",
+                         o.batch_groups, o.batch / o.batch_groups, tensor_window);
         }
         ecfg.width_prompt = o.serve && o.prefill_chunk > 0;
         ecfg.dev0 = primary_device;
         ecfg.dev1 = (primary_device == 0) ? 1 : 0;
-        ecfg.max_t = strata::kernels::kVerifyNarrowT;
+        ecfg.max_t = tensor_window;
+        ecfg.grouped_self_commit = tensor_slots && !batch_mtp && !batch_df2;
         ecfg.reserve_mib = o.vram_reserve_mib;
         ecfg.reserve0_extra_bytes = (!o.mtp.empty() && native_head.loaded())
                                         ? mtp.bind_bytes(native_head.row_bytes(), n_vocab)
@@ -19054,26 +19060,32 @@ int main(int argc, char** argv) {
         auto batch_step = [&](bool allow_overlap = false) -> bool {
         retry_batch_df2:
             int S = 0;
-            int rows[strata::kernels::kVerifyMaxT] = {};
-            int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
-            int64_t pos[strata::kernels::kVerifyMaxT] = {};
-            int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
+            constexpr int row_capacity = std::max<int>(strata::core::kEp2MaxT, strata::kernels::kVerifyMaxT);
+            int rows[row_capacity] = {};
+            int32_t tok[row_capacity] = {}, outb[row_capacity] = {};
+            int64_t pos[row_capacity] = {};
+            int first[row_capacity] = {}, active[row_capacity] = {};
             static size_t next_slot = 0;
-            // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
             // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16 or 32 rows across active slots!)
-            const int win_cap = tensor_slots ? (int) strata::kernels::kVerifyNarrowT : batch_df2
+            const int win_cap = tensor_slots ? tensor_window : batch_df2
                                     ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
                                     : batch_mtp ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
-            int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
+            int tensor_cap = 0;
+            if (tensor_slots) {
+                const int width = o.batch / o.batch_groups;
+                const int pack = batch_df2 ? (o.batch < win_cap ? o.batch_groups : 1)
+                                 : std::min(o.batch_groups, win_cap / ((batch_mtp ? 2 : 1) * width));
+                tensor_cap = width * pack;
+            }
+            int nrow[row_capacity] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             int df2_extra[64] = {};
             bool used_sfx[64] = {};
             int nact_all = 0;
             if (batch_df2) {
                 int act_ids[64] = {}, nact = 0;
-                // A tensor window processes just the next rotating group. Budget draft
-                // rows for those slots in the same order as the row packer below.
-                const int group_cap = ep2_req ? o.batch / o.batch_groups : (int) (sizeof act_ids / sizeof act_ids[0]);
+                // Reserve proposal rows for the same slots the packer admits.
+                const int group_cap = tensor_slots ? tensor_cap : (int) (sizeof act_ids / sizeof act_ids[0]);
                 for (size_t offset = 0; offset < bs.size() && nact < group_cap; ++offset) {
                     const size_t b = ep2_req ? (next_slot + offset) % bs.size() : offset;
                     if (bs[b].active) act_ids[nact++] = (int) b;
@@ -19159,13 +19171,7 @@ int main(int argc, char** argv) {
                 if (!bs[(size_t) b].active) continue;
                 // Both ranks process each group together. Rotate from the last
                 // admitted row, packing active slots across holes after departures.
-                // Adjacent MTP groups that fit one reduction share a replay.
-                // Larger groups rotate as units (4 x two-row slots on this build).
-                if (tensor_slots) {
-                    const int width = o.batch / o.batch_groups;
-                    const int pack = batch_df2 || !batch_mtp ? 1 : std::min(o.batch_groups, win_cap / (2 * width));
-                    if (A >= width * pack) break;
-                }
+                if (tensor_slots && A >= tensor_cap) break;
                 const int extra = tensor_slots && bs[b].p + 1 >= o.max_context ? 0 : batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
                 if (S + 1 + extra > win_cap) break;
                 BSlot& q = bs[(size_t) b];
@@ -19271,7 +19277,7 @@ int main(int argc, char** argv) {
             if (tensor_slots && o.batch_groups == 2 && o.ple_io == "direct" && !batch_df2 && ss.ple.ready()) {
                 // Only another group's inputs are known before this forward.
                 constexpr int heads = strata::kernels::PLE_N_HEADS;
-                uint32_t keys[strata::kernels::kVerifyNarrowT * heads];
+                uint32_t keys[strata::core::kEp2MaxT * heads];
                 int n = 0;
                 for (size_t i = 0; i < bs.size() && n < win_cap; ++i) {
                     const int b = (int) ((next_slot + i) % bs.size());

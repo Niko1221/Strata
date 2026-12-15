@@ -782,7 +782,7 @@ void Ep2Decode::close() {
     for (int rk = 0; rk < 2; ++rk) {
         if (r_[rk].dev < 0) continue;
         OnDevice on(r_[rk].dev);
-        for (int t = 0; t <= strata::kernels::kVerifyNarrowT; ++t) {
+        for (int t = 0; t <= kEp2MaxT; ++t) {
             if (r_[rk].exec[t]) { cudaGraphExecDestroy(r_[rk].exec[t]); r_[rk].exec[t] = nullptr; }
             r_[rk].exec_nodes[t] = 0;
         }
@@ -966,7 +966,7 @@ bool Ep2Decode::init(const Config& cfg,
     stamps_every_ = ep2_stamps_every();
     commit_async_ = ep2_commit_async_enabled();
     commit_pending_ = false;
-    adapt_enabled_ = ep2_adapt_enabled(check_mode_);
+    grouped_self_commit_ = cfg.grouped_self_commit;
     adapt_pending_[0] = false;
     adapt_pending_[1] = false;
     adapt_windows_ = 0;
@@ -1009,7 +1009,7 @@ bool Ep2Decode::init(const Config& cfg,
     if (stamps_every_ > 0) {
         h_stamps_scratch_.assign(2u * (size_t) ep2_stamp_total_slots(g.n_layers), 0ull);
     }
-    max_t_ = std::max(1, std::min(cfg.max_t, strata::kernels::kVerifyNarrowT));
+    max_t_ = std::max(1, std::min(cfg.max_t, kEp2MaxT));
     n_vocab_ = g.n_vocab;
 
     if (!validate_weights(wt0, head0, ss0, err)) {
@@ -1173,7 +1173,6 @@ bool Ep2Decode::init(const Config& cfg,
     std::fprintf(stderr, "strata ep2: expert width %s (eligible=%d, need=%llu MiB, budgets=%llu/%llu MiB)\n",
                  width_split_ ? "256" : "512", int(eligible), shard_bytes >> 20, width_budget0 >> 20, budget1 >> 20);
     if (width_split_) {
-        adapt_enabled_ = false;
         r_[0].vram_keep += cfg.width_prompt_bytes;
     }
     Ep2ExpertUnionPlan uplan = ep2_plan_expert_union(
@@ -1372,6 +1371,7 @@ bool Ep2Decode::init(const Config& cfg,
             if (profile_rank_[idx] == (int32_t) total_pairs) profile_rank_[idx] = (int32_t) i;
         }
     }
+    adapt_enabled_ = !width_split_ && ep2_adapt_enabled(check_mode_, union_resident_ == total_pairs);
     adapt_usage_.assign((size_t) total_pairs, 0.0f);
     adapt_load_[0].assign((size_t) g.n_layers, 0.0f);
     adapt_load_[1].assign((size_t) g.n_layers, 0.0f);
@@ -2010,7 +2010,9 @@ bool Ep2Decode::init_weights(WeightTable& wt0, NativeDense* native_dense0, const
         if (!hd_chk || !hu_chk || hd_chk->hc_q8 == nullptr || hu_chk->hc_q8 == nullptr) all_hc_q8 = false;
     }
     hc_q8_active_ = all_hc_q8;
-    hc_split_active_ = all_hc_q8 && ep2_hc_split_enabled() && g_.n_embd == 2048 && g_.hc == 4 && g_.hc_lr == 256;
+    // Wide replays use the replicated HC reader, even when split HC was requested.
+    hc_split_active_ = all_hc_q8 && max_t_ <= strata::kernels::kVerifyNarrowT &&
+                       ep2_hc_split_enabled() && g_.n_embd == 2048 && g_.hc == 4 && g_.hc_lr == 256;
     hc_fast_active_ = all_hc_q8 && !hc_split_active_ && ep2_hc_fast_enabled() && g_.n_embd == 2048 && g_.hc == 4 && g_.hc_lr == 256;
     const size_t hc_down_row_b = (size_t) ((g_.hc * g_.n_embd) / 32) * 34u;
     const size_t hc_up_row_b = (size_t) (g_.hc_lr / 32) * 34u;
@@ -2878,8 +2880,8 @@ bool Ep2Decode::init_workspace(int rk, const SessionState& ss0, std::string& err
         r_[rk].xn = b.take<float>(T * HC * N);
         r_[rk].ple = b.take<float>(T * N);
         r_[rk].hist_snap = b.take<float>(T * HS);
-        r_[rk].xq = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) max_in, (int) T));
-        r_[rk].xil = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes((int) max_in, (int) T));
+        r_[rk].xq = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) max_in, 1) * T);
+        r_[rk].xil = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes((int) max_in, std::min<int>(T, 8)));
         r_[rk].qcnt = b.take<unsigned>(N / 32);
         r_[rk].nat_xq = b.take<uint8_t>(T * (N / 32) * 36);
         r_[rk].nat_xr = had_gu_any ? b.take<float>(T * N) : nullptr;
@@ -3378,6 +3380,21 @@ void Ep2Decode::record_prologue(int rk, int T, cudaStream_t cs, unsigned long lo
     broadcast_streams(R.emb, R.R, N, (int) HC, T, cs);
 }
 
+static void ep2_bf16_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                          int64_t n_in, int64_t n_out, int rows, cudaStream_t cs) {
+    using namespace strata::kernels;
+    for (int i = 0; i < rows; i += kVerifyNarrowT)
+        bf16_gemv_fp32_mmvf_multi(x + i * ldx, ldx, w, y + i * ldy, ldy, n_in, n_out,
+                                  std::min(rows - i, kVerifyNarrowT), cs);
+}
+
+// The shared verifier can still be built for eight columns.
+static void quantize_ep2(const float* x, uint8_t* dst, int n, int rows, cudaStream_t cs) {
+    using namespace strata::kernels;
+    for (int i = 0; i < rows; i += kVerifyNarrowT)
+        native_quantize_q8_1(x + i * n, dst + i * native_q8_1_bytes(n, 1), n, std::min(rows - i, kVerifyNarrowT), cs);
+}
+
 void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t qi, uint32_t& ar_step,
                                    bool self_commit, cudaStream_t cs, const ProfileHooks* prof,
                                    unsigned long long* stamps) {
@@ -3412,7 +3429,7 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         }
     };
     const bool select = rk == index_owner(qi, 2);
-    const bool identity = current_ && (current_->key & ep2_identity_selection);
+    const bool identity = current_ && current_->key.identity;
 
     if (l == 1 && ple_enabled_) {
         if (stamps != nullptr) {
@@ -3432,16 +3449,18 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
             // regions for the per-slot post-ops and keep a snapshot per row.
             if (pending) gr_write_multi(R.R, R.bo, R.inj2, gs, R.R, T, cs);
             if (pw.key_bf16) {
-                bf16_gemv_fp32_mmvf_multi(R.ple, N, pw.key_bf16, R.xn, HC * N, N, HC * N, T, cs);
+                ep2_bf16_rows(R.ple, N, pw.key_bf16, R.xn, HC * N, N, HC * N, T, cs);
             } else {
-                native_quantize_q8_1(R.ple, R.xq, (int) N, T, cs);
+                quantize_ep2(R.ple, R.xq, (int) N, T, cs);
                 native_mmvq(pw.key_native_type, pw.key_native_data, R.xq, R.xn, (int) N, (int) (HC * N), T, cs);
             }
-            bf16_gemv_fp32_mmvf_multi(R.ple, N, pw.value_bf16, R.z, N, N, N, T, cs);
-            float* histories[kVerifyNarrowT]{};
+            ep2_bf16_rows(R.ple, N, pw.value_bf16, R.z, N, N, N, T, cs);
+            float* histories[kEp2MaxT]{};
             for (int t = 0; t < T; ++t) histories[t] = slots_[slot_rows_[t]].ple[rk];
-            native_ple_postops_slot_batch(R.xn, R.R, R.z, histories, pw, R.hit_out, R.hit_out + T * HC * N,
-                                          R.lo, T, R.hist_snap, cs);
+            for (int i = 0; i < T; i += kVerifyNarrowT)
+                native_ple_postops_slot_batch(R.xn + i * HC * N, R.R + i * HC * N, R.z + i * N,
+                                              histories + i, pw, R.hit_out, R.hit_out + T * HC * N,
+                                              R.lo, std::min(T - i, kVerifyNarrowT), R.hist_snap + i * HS, cs);
         } else {
             float* normalized = reinterpret_cast<float*>(
                 reinterpret_cast<uint8_t*>(R.ple_scratch) + ple_block_scratch_bytes());
@@ -3461,7 +3480,7 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
     }
 
     bool q8_mix = false;
-    if (hc_split_active_) {
+    if (hc_split_active_ && T <= kVerifyNarrowT) {
         ep2_hc_q8_split_multi(R.R, R.bo, R.inj2, pending, ls.hc_norm[0], ls.hc_q8_down[0], ls.hc_q8_up[0],
                               rk == 0 ? (int) N : (int) (N / 2), ls.hc_q8_inj[0], ls.hc_inj[0], EPS, T,
                               R.xn, R.rs, R.lo, R.inj, R.mixed, R.xq,
@@ -3469,12 +3488,12 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
                               R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step, rk,
                               timeout_cycles_, cs);
         q8_mix = true;
-    } else if (hc_fast_active_) {
+    } else if (hc_fast_active_ && T <= kVerifyNarrowT) {
         ep2_hc_q8_pascal_multi(R.R, R.bo, R.inj2, pending, ls.hc_norm[0], ls.hc_q8_down[0], ls.hc_q8_up[0],
                                ls.hc_q8_inj[0], ls.hc_inj[0], EPS, T, R.xn, R.rs, R.inj, R.mixed, R.xq, cs);
         q8_mix = true;
     } else {
-        FusedGrArgs fa[kFusedGrMaxT];
+        FusedGrArgs fa[kEp2MaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
             a.R = Rt(t); a.R_out = Rt(t); a.apply = pending;
@@ -3491,7 +3510,9 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
             a.q8_cnt = R.qcnt;
             a.q8_mixed = R.xq + (size_t) t * (size_t) (N / 32) * 36;
         }
-        q8_mix = fused_gr_read_multi(fa, T, R.xn, cs);
+        q8_mix = true;
+        for (int i = 0; i < T; i += kFusedGrMaxT)
+            q8_mix &= fused_gr_read_multi(fa + i, std::min(T - i, kFusedGrMaxT), R.xn + i * N, cs);
     }
 #if defined(STRATA_HAVE_DFLASH2)
     if (rk == 0 && block_taps_) block_taps_->record_block_taps(l, R.mixed, 0, T, cs);
@@ -3503,16 +3524,16 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
     const auto index_stream = side ? R.side2_cs : cs;
     bool il_ready = false;
     auto prepare = [&](bool both) {
-        if (!q8_mix) native_quantize_q8_1(R.mixed, R.xq, (int) N, T, cs);
+        if (!q8_mix) quantize_ep2(R.mixed, R.xq, (int) N, T, cs);
         if (!side) return;
-        if (ep2_mmvq_il_on() && T >= 2) {
+        if (T <= kVerifyNarrowT && ep2_mmvq_il_on() && T >= 2) {
             native_q8_1_interleave(R.xq, R.xil, (int) N, T, cs);
             il_ready = true;
         }
         R.branch(cs, both);
     };
     auto mm = [&](const NativeSlice& w, float* out, int n_in, int n_out, cudaStream_t stream) {
-        if (ep2_mmvq_il_on() && native_mmvq_il_supported(w.type, T, n_out)) {
+        if (T <= kVerifyNarrowT && ep2_mmvq_il_on() && native_mmvq_il_supported(w.type, T, n_out)) {
             if (!il_ready && T >= 2) {
                 native_q8_1_interleave(R.xq, R.xil, n_in, T, cs);
                 il_ready = true;
@@ -3534,22 +3555,34 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         mm(ls.gdn_qkv, qkv, (int) N, (int) C, cs);
         mm(ls.gdn_gate, R.z, (int) N, (int) ZV, query);
         if (current_ && spans_.size() > 1) {
+            // Keep each sequence intact when the verifier was built for eight rows.
+            int base = 0;
             GdnConvGroups conv{};
             GdnGroups groups{};
+            auto flush = [&](int end) {
+                gdn_conv_l2_groups(conv, qkv + base * C, ls.gdn_conv, hb + base * C, (int) C,
+                                   (int) (2 * HK), EPS, self_commit, cs);
+                gdn_ab_multi(R.mixed + base * N, ls.gdn_alpha, ls.gdn_beta, ls.gdn_dt, ls.gdn_a,
+                             gate + base * HV, beta + base * HV, (int) N, (int) HV, end - base, index_stream);
+                conv.n = 0;
+                base = end;
+            };
             for (const auto& span : spans_) {
-                const int i = groups.n++;
+                if (span.first + span.count - base > kVerifyMaxT) flush(span.first);
+                const int i = groups.n++, j = conv.n++;
                 groups.state[i] = slots_[span.slot].gdn[rk] + gi * gdn_floats;
-                conv.conv[i] = groups.state[i] + gh.ssm_state_size * HV * gh.ssm_state_size;
-                groups.first[i] = conv.first[i] = span.first;
-                groups.ntok[i] = conv.ntok[i] = span.count;
+                groups.keep[i] = self_commit ? R.one : nullptr;
+                conv.conv[j] = groups.state[i] + gh.ssm_state_size * HV * gh.ssm_state_size;
+                groups.first[i] = span.first;
+                conv.first[j] = span.first - base;
+                groups.ntok[i] = conv.ntok[j] = span.count;
             }
-            conv.n = groups.n;
-            gdn_conv_l2_groups(conv, qkv, ls.gdn_conv, hb, (int) C, (int) (2 * HK), EPS, false, cs);
-            gdn_ab_multi(R.mixed, ls.gdn_alpha, ls.gdn_beta, ls.gdn_dt, ls.gdn_a,
-                         gate, beta, (int) N, (int) HV, T, index_stream);
+            flush(T);
             if (side) R.rejoin(cs, true);
             gdn_step_norm_groups_q8(groups, hb, (int) C, gate, beta, R.z, ls.gdn_norm, EPS, R.y,
-                                    (int) HK, (int) HV, false, cs, false, R.xq);
+                                    (int) HK, (int) HV, self_commit, cs, false, R.xq);
+            // The committing variant writes FP32 outputs only.
+            if (self_commit) quantize_ep2(R.y, R.xq, (int) ZV, T, cs);
         } else sequences([&](int first, int count, float* base, auto&, float*) {
             float* state = base + gi * gdn_floats;
             float* conv = state + gh.ssm_state_size * HV * gh.ssm_state_size;
@@ -3575,11 +3608,11 @@ void Ep2Decode::record_layer_mixer(int rk, int T, int64_t l, int64_t gi, int64_t
         if (format.kv_rot) fwht256_inplace_cuda(R.qcur, (int64_t) T * NH, query);
 
         if (select && !identity) {
-            bf16_gemv_fp32_mmvf_multi(R.mixed, N, ls.idx_q, R.qidx, IQ * ID, N, IQ * ID, T, index_stream);
+            ep2_bf16_rows(R.mixed, N, ls.idx_q, R.qidx, IQ * ID, N, IQ * ID, T, index_stream);
             native_qsa_rms_norm_rope(R.qidx, (int) ID, ls.idx_q_norm, R.qidx, (int) (T * IQ), (int) ID,
                                      (int) sh.n_rot, EPS, rope_scaling(), pos_i, index_stream);
         }
-        if (select) bf16_gemv_fp32_mmvf_multi(R.mixed, N, ls.idx_k, idx_raw, ID, N, ID, T, index_stream);
+        if (select) ep2_bf16_rows(R.mixed, N, ls.idx_k, idx_raw, ID, N, ID, T, index_stream);
         mm(ls.qsa_k, R.kcur, (int) N, (int) (NKV * HD), cs);
         mm(ls.qsa_v, R.vcur, (int) N, (int) (NKV * HD), cs);
         native_qsa_rms_norm_rope(R.kcur, (int) HD, ls.qsa_k_norm, R.kcur, (int) (T * NKV), (int) HD,
@@ -3669,7 +3702,7 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
     const LayerShard& ls = R.layers[(size_t) l];
 
     bool q8_ffn = false;
-    if (hc_split_active_) {
+    if (hc_split_active_ && T <= kVerifyNarrowT) {
         ep2_hc_q8_split_multi(R.R, R.bo, R.inj, true, ls.hc_norm[1], ls.hc_q8_down[1], ls.hc_q8_up[1],
                               rk == 0 ? (int) N : (int) (N / 2), ls.hc_q8_inj[1], ls.hc_inj[1], EPS, T,
                               R.xn, R.rs, R.lo, R.inj2, R.mixed, R.nat_xq,
@@ -3677,12 +3710,12 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
                               R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step, rk,
                               timeout_cycles_, cs);
         q8_ffn = true;
-    } else if (hc_fast_active_) {
+    } else if (hc_fast_active_ && T <= kVerifyNarrowT) {
         ep2_hc_q8_pascal_multi(R.R, R.bo, R.inj, true, ls.hc_norm[1], ls.hc_q8_down[1], ls.hc_q8_up[1],
                                ls.hc_q8_inj[1], ls.hc_inj[1], EPS, T, R.xn, R.rs, R.inj2, R.mixed, R.nat_xq, cs);
         q8_ffn = true;
     } else {
-        FusedGrArgs fa[kFusedGrMaxT];
+        FusedGrArgs fa[kEp2MaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
             a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
@@ -3699,7 +3732,9 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
             a.q8_cnt = R.qcnt;
             a.q8_mixed = R.nat_xq + (size_t) t * (size_t) (N / 32) * 36;
         }
-        q8_ffn = fused_gr_read_multi(fa, T, R.xn, cs);
+        q8_ffn = true;
+        for (int i = 0; i < T; i += kFusedGrMaxT)
+            q8_ffn &= fused_gr_read_multi(fa + i, std::min(T - i, kFusedGrMaxT), R.xn + i * N, cs);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[3], cs);
 
@@ -3709,7 +3744,7 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
                                                  ls.shexp_gate_inp, R.sh_g, 1, cs);
     }
     if (!sg_ready) {
-        bf16_gemv_fp32_mmvf_multi(R.mixed, N, ls.router, R.router_logits, NE, N, NE, T, cs);
+        ep2_bf16_rows(R.mixed, N, ls.router, R.router_logits, NE, N, NE, T, cs);
     }
 
     const int64_t capx = (int64_t) max_t_ * K;
@@ -3717,7 +3752,7 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
     ep2_route_plan_publish_256x8(R.router_logits, R.ids, R.w, T,
                                  R.d_res + l * NE, R.cache_base, R.slot_off_d, (long long) R.blob_max,
                                  R.plan, (long long) capx,
-                                 R.mixed, rk == 0 ? (R.d_res_union + l * NE) : nullptr, (int) N, (int) l,
+                                 R.mixed, rk == 0 && !width_split_ ? (R.d_res_union + l * NE) : nullptr, (int) N, (int) l,
                                  rk == 0 ? R.m_x : nullptr, rk == 0 ? R.m_ids : nullptr,
                                  rk == 0 ? R.m_miss_layer : nullptr, rk == 0 ? R.m_miss_seq : nullptr,
                                  rk == 0 ? R.d_miss_seq : nullptr, rk == 0 ? R.d_has_miss : nullptr,
@@ -3743,8 +3778,13 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
         nsw.q8_1_il = ep2_mmvq_il_on() ? R.xil : nullptr;
         if (!shared_expert_native_bf16_enabled()) f32_to_bf16_bulk(R.mixed, R.sh_bf16, (int64_t) T * N, shared_cs);
         const int lfuse = (sg_ready ? 1 : 0) | (T >= 2 ? 2 : 0);
-        shared_expert_multi(T, R.mixed, R.sh_bf16, nsw, ls.shexp_gate_inp,
-                            R.sh_gate, R.sh_up, R.sh_g, R.shared, N, gh.n_ff_shexp, shared_cs, R.nat_xq, lfuse);
+        for (int i = 0; i < T; i += kVerifyNarrowT) {
+            const auto offset = i * gh.n_ff_shexp;
+            shared_expert_multi(std::min(T - i, kVerifyNarrowT), R.mixed + i * N, R.sh_bf16 + i * N, nsw,
+                                ls.shexp_gate_inp, R.sh_gate + offset, R.sh_up + offset, R.sh_g + i,
+                                R.shared + i * N, N, gh.n_ff_shexp, shared_cs,
+                                R.nat_xq + i * native_q8_1_bytes(N, 1), lfuse);
+        }
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[5], cs);
 
@@ -3808,7 +3848,7 @@ void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, c
     auto Rt = [&](int t) { return R.R + (size_t) t * HC * N; };
 
     bool q8_head = false;
-    if (hc_split_active_) {
+    if (hc_split_active_ && T <= kVerifyNarrowT) {
         ep2_hc_q8_split_multi(R.R, R.bo, R.inj2, true, R.head.hc_norm, R.head.hc_q8_down, R.head.hc_q8_up,
                               rk == 0 ? (int) N : (int) (N / 2), nullptr, nullptr, EPS, T,
                               R.xn, R.rs, R.lo, nullptr, R.head_mixed, R.xq,
@@ -3816,12 +3856,12 @@ void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, c
                               R.mbox_peer_flag, R.mbox_local_flag, R.m_err, R.d_win_gen, ar_step, rk,
                               timeout_cycles_, cs);
         q8_head = true;
-    } else if (hc_fast_active_) {
+    } else if (hc_fast_active_ && T <= kVerifyNarrowT) {
         ep2_hc_q8_pascal_multi(R.R, R.bo, R.inj2, true, R.head.hc_norm, R.head.hc_q8_down, R.head.hc_q8_up,
                                nullptr, nullptr, EPS, T, R.xn, R.rs, nullptr, R.head_mixed, R.xq, cs);
         q8_head = true;
     } else {
-        FusedGrArgs fa[kFusedGrMaxT];
+        FusedGrArgs fa[kEp2MaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
             a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
@@ -3837,11 +3877,13 @@ void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, c
             a.q8_cnt = R.qcnt;
             a.q8_mixed = R.xq + (size_t) t * (size_t) (N / 32) * 36;
         }
-        q8_head = fused_gr_read_multi(fa, T, R.xn, cs);
+        q8_head = true;
+        for (int i = 0; i < T; i += kFusedGrMaxT)
+            q8_head &= fused_gr_read_multi(fa + i, std::min(T - i, kFusedGrMaxT), R.xn + i * N, cs);
     }
     if (prof && prof->ev) cudaEventRecord(prof->ev[0], cs);
-    if (!q8_head) native_quantize_q8_1(R.head_mixed, R.xq, (int) N, T, cs);
-    if (ep2_mmvq_il_on() && native_mmvq_il_supported(R.head.type, T, R.head.rows)) {
+    if (!q8_head) quantize_ep2(R.head_mixed, R.xq, (int) N, T, cs);
+    if (T <= kVerifyNarrowT && ep2_mmvq_il_on() && native_mmvq_il_supported(R.head.type, T, R.head.rows)) {
         if (T >= 2) native_q8_1_interleave(R.xq, R.xil, (int) N, T, cs);
         native_mmvq_il(R.head.type, R.head.w, R.xq, R.xil, R.head_logits, (int) N, R.head.rows, T, cs);
     } else {
@@ -3876,7 +3918,7 @@ void Ep2Decode::record_head(int rk, int T, uint32_t& ar_step, cudaStream_t cs, c
 
 bool Ep2Decode::record_rank(int rk, int T, cudaStream_t cs, std::string& err) {
     (void) err;
-    const bool self_commit = !current_ && T == 1;  // grouped rows must pass the nonfinite check first
+    const bool self_commit = current_ ? grouped_self_commit_ : T == 1;
     unsigned long long* const st = r_[rk].d_stamps;
     record_prologue(rk, T, cs, st);
     int64_t gi = 0, qi = 0;
@@ -4216,13 +4258,17 @@ bool Ep2Decode::run_slots(const int* rows, int T, const int32_t* tokens, const i
     if (current_ || T < 1 || T > max_t_) { err = "ep2: invalid group window"; return false; }
     if (!wait_commit(err)) return false;
     spans_.clear();
-    const uint64_t key = ep2_slot_layout(rows, pos, T, (int) slots_.size(), ss0_->max_cells, cap_);
+    const auto key = ep2_slot_layout(rows, pos, T, (int) slots_.size(), ss0_->max_cells, cap_);
     if (!key) { err = "ep2: invalid slot order or position"; return false; }
     for (int t = 0; t < T; ++t) {
         if (!t || rows[t] != rows[t-1]) spans_.push_back({rows[t], t, 0});
         ++spans_.back().count;
         slot_rows_[t] = rows[t];
         slot_pos_[t] = pos[t];
+    }
+    if (grouped_self_commit_ && (int) spans_.size() != T) {
+        err = "ep2: self-commit requires one row per slot";
+        return false;
     }
     SlotGraphs* chosen = &graphs_[0];
     for (auto& g : graphs_) {
@@ -4249,7 +4295,7 @@ bool Ep2Decode::commit_slots(const int* keep, std::string& err) {
         const auto& span = spans_[i];
         const int n = keep[span.slot];
         if (n < 1 || n > span.count) { err = "ep2: invalid slot keep count"; return false; }
-        ep2_fill_commit_buf(slot_pos_[span.first], n, max_t_, h_commit_ + i * (2 + max_t_));
+        if (!grouped_self_commit_) ep2_fill_commit_buf(slot_pos_[span.first], n, max_t_, h_commit_ + i * (2 + max_t_));
         total += n;
     }
     const bool ok = commit(total, err);
@@ -4263,6 +4309,19 @@ bool Ep2Decode::commit_slots(const int* keep, std::string& err) {
         }
     }
     return true;
+}
+
+// The host pool's per-call tables can be narrower than a TP replay.
+// Keep the layer mailbox outstanding until every slice has completed.
+static void dispatch_ep2_misses(ExpertDispatch& dispatch, const ModelGeometry& g, int rows,
+                                const float* x, const int32_t* ids, float* out) {
+    constexpr int cap = strata::kernels::kWindowMaxT;
+    for (int i = 0; i < rows; i += cap) {
+        const auto entry = i * g.n_expert_used;
+        expert_pool_dispatch_multi(dispatch, x + i * g.n_embd, ids + entry, std::min(rows - i, cap),
+                                   g.n_expert_used, out + entry * g.n_embd);
+        if (dispatch.failed) return;
+    }
 }
 
 bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& cpu_dispatch,
@@ -4288,14 +4347,15 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
                                     : !r_[0].exec[T] || !r_[1].exec[T];
     if (first_cap && !wait_commit(err)) return false;
     if (!capture_rank(0, T, err) || !capture_rank(1, T, err)) return false;
-    if ((current_ || T > 1) && (!capture_commit_rank(0, err) || !capture_commit_rank(1, err))) return false;
+    if ((current_ ? !grouped_self_commit_ : T > 1) && (!capture_commit_rank(0, err) || !capture_commit_rank(1, err))) return false;
     if (first_cap) {
-        std::fprintf(stderr, "strata ep2: captured T=%d decode graphs: GPU%d=%zu nodes, GPU%d=%zu nodes\n",
-                     T, r_[0].dev, r_[0].exec_nodes[T], r_[1].dev, r_[1].exec_nodes[T]);
+        std::fprintf(stderr, "strata ep2: captured T=%d decode graphs: GPU%d=%zu nodes, GPU%d=%zu nodes, identity=%d self_commit=%d\n",
+                     T, r_[0].dev, r_[0].exec_nodes[T], r_[1].dev, r_[1].exec_nodes[T],
+                     current_ && current_->key.identity, current_ ? grouped_self_commit_ : T == 1);
     }
 
     bool ple_hit = false;
-    uint32_t ple_rows[strata::kernels::kVerifyNarrowT * strata::kernels::PLE_N_HEADS];
+    uint32_t ple_rows[kEp2MaxT * strata::kernels::PLE_N_HEADS];
     if (ple_enabled_) {
         int32_t pv[2] = {ss0_->ple_prev[0], ss0_->ple_prev[1]};
         for (int t = 0; t < T; ++t) {
@@ -4398,7 +4458,7 @@ bool Ep2Decode::run(int T, const int32_t* tokens, int64_t pos0, ExpertDispatch& 
                 ++stat_cpu_miss_layers_;
                 const int32_t layer = *(volatile const int32_t*) h_miss_layer_;
                 cpu_dispatch.layers = layer;
-                expert_pool_dispatch_multi(cpu_dispatch, h_x_, h_ids_, T, g_.n_expert_used, h_ymiss_);
+                dispatch_ep2_misses(cpu_dispatch, g_, T, h_x_, h_ids_, h_ymiss_);
                 if (cpu_dispatch.failed) {
                     *(volatile uint32_t*) h_err_ = 5u;
                     store_fence();
@@ -4540,6 +4600,7 @@ bool Ep2Decode::commit(int n_keep, std::string& err) {
         }
     }
     stat_tokens_ += n_keep;
+    if (current_ && grouped_self_commit_) return true;
     if (!current_ && last_t_ == 1 && n_keep == 1) return true;   // self-committed inside T=1 graph
     if (commit_pending_ && !wait_commit(err)) return false;
     if (!current_) ep2_fill_commit_buf(last_pos0_, n_keep, max_t_, h_commit_);
@@ -4881,7 +4942,7 @@ bool Ep2Decode::run_profiled_replay(int T, bool self_commit, ExpertDispatch& cpu
             ++stat_cpu_miss_layers_;
             const int32_t layer = *(volatile const int32_t*) h_miss_layer_;
             cpu_dispatch.layers = layer;
-            expert_pool_dispatch_multi(cpu_dispatch, h_x_, h_ids_, T, g_.n_expert_used, h_ymiss_);
+            dispatch_ep2_misses(cpu_dispatch, g_, T, h_x_, h_ids_, h_ymiss_);
             if (cpu_dispatch.failed) {
                 *(volatile uint32_t*) h_err_ = 5u;
                 store_fence();

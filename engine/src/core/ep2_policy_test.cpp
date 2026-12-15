@@ -173,10 +173,10 @@ int main() {
         check(!ep2_check(bad).ok, "more than eight slots refused");
         const int rows[] = {5,5,6,6,7,7,0,0};
         int64_t pos[] = {3,4,21,22,15,16,1,2};
-        check(ep2_slot_layout(rows, pos, 8, 8, 23) == 0x66778811ull, "rotated slot key");
-        check(ep2_slot_layout(rows, pos, 8, 8, 23, 23) == (ep2_identity_selection | 0x66778811ull),
+        check(ep2_slot_layout(rows, pos, 8, 8, 23) == Ep2LayoutKey{0x66778811ull, false}, "rotated slot key");
+        check(ep2_slot_layout(rows, pos, 8, 8, 23, 23) == Ep2LayoutKey{0x66778811ull, true},
               "every row fits at the selection boundary");
-        check(ep2_slot_layout(rows, pos, 8, 8, 23, 22) == 0x66778811ull,
+        check(ep2_slot_layout(rows, pos, 8, 8, 23, 22) == Ep2LayoutKey{0x66778811ull, false},
               "one long row requires scoring on the same rotated layout");
         check(!ep2_slot_layout(rows, pos, 8, 8, 22), "context limit on every slot");
         check(!ep2_slot_layout(rows, pos, 8, 4, 23), "out-of-range slot");
@@ -652,6 +652,17 @@ int main() {
         check(ep2_head_tag(1u) < ep2_mbox_tag(2u, 0u), "head tag fits strictly below next window step 0 tag");
 
         // EP2 adaptive residency policy + load-balanced swap planner.
+        check(!ep2_adapt_enabled_of(nullptr, 0, false, true), "full residency skips adaptation");
+        check(ep2_adapt_enabled_of("1", 0, false, true), "forced full residency adaptation");
+        for (int n = 9; n <= 16; ++n) {
+            int ids[16]{};
+            int64_t positions[16]{};
+            for (int t = 0; t < n; ++t) positions[t] = 2048 + t;
+            auto scored = ep2_slot_layout(ids, positions, n, 8, 4096, 2048);
+            auto identity = ep2_slot_layout(ids, positions, n, 8, 4096, 4096);
+            check(scored && !scored.identity && identity.identity && scored.slots == identity.slots &&
+                  scored != identity, "wide graph distinguishes scored and identity selection");
+        }
         check(ep2_adapt_enabled_of(nullptr, 0), "adapt default on in normal EP2");
         check(!ep2_adapt_enabled_of(nullptr, 1), "adapt default off in STRATA_EP2_CHECK=1");
         check(!ep2_adapt_enabled_of("0", 0), "STRATA_EP2_ADAPT=0 disables adapt");
