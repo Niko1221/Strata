@@ -1,11 +1,14 @@
 #pragma once
 // engine/include/strata/core/r9700_q4_pf.hpp
-// Off-by-default R9700 (gfx1201, discrete, >= 30 GiB VRAM) Qwen4 prefill switch & card guard.
-// Umbrella: STRATA_R9700_Q4=1 (fast), STRATA_R9700_Q4=1 STRATA_R9700_Q4_EXACT=1 (exact).
+// R9700 (gfx1201, discrete, >= 30 GiB VRAM) Qwen4 prefill switch & card guard.
+// Umbrella (resolved once for the whole main engine by r9700_q4_resolve, strata/core/r9700_q4.hpp):
+//   unset = exact on a validated R9700 (default), =0 off, =1 fast, =1 + STRATA_R9700_Q4_EXACT=1 exact.
 // Sub-switches: STRATA_R9700_Q4_PF_*
 
 #include <cstdlib>
 #include <cstring>
+
+#include "strata/core/r9700_q4.hpp"
 
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
 #include <hip/hip_runtime.h>
@@ -13,16 +16,8 @@
 
 namespace strata::core {
 
-inline int r9700_pf_env_mode() {
-    static const int v = []() -> int {
-        const char* e = std::getenv("STRATA_R9700_Q4");
-        if (e == nullptr || e[0] != '1' || e[1] != '\0') return 0;
-        const char* ex = std::getenv("STRATA_R9700_Q4_EXACT");
-        if (ex != nullptr && ex[0] == '1' && ex[1] == '\0') return 1;
-        return 2;
-    }();
-    return v;
-}
+// 0 = off, 1 = exact, 2 = fast (the same request as r9700_q4.hpp and r9700_q4_draft.hpp)
+inline int r9700_pf_env_mode() { return r9700_q4_request().mode; }
 
 inline bool r9700_pf_sub(const char* name, bool def_val) {
     const char* v = std::getenv(name);

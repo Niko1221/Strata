@@ -4,8 +4,14 @@
 // include/strata/core/r9700_q4.hpp - Per-device Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >=30 GiB discrete)
 // switch for the main `strata` GGUF engine.
 //
-//   STRATA_R9700_Q4=1         R9700 (gfx1201) speed paths. Off by default.
-//   STRATA_R9700_Q4_EXACT=1   Exact/lossless mode (100% bit-identical greedy output vs switch off).
+//   STRATA_R9700_Q4 unset     EXACT mode by default, on a card that passes the R9700 guard (r9700-0232, owner decision
+//                             2026-12-15): greedy ids bit-identical to the stock path, measured faster on the R9700.
+//                             Every other card: the guard refuses silently and the stock path runs.
+//   STRATA_R9700_Q4=0         off: the stock path.
+//   STRATA_R9700_Q4=1         fast mode (opt-in; answers may change). With STRATA_R9700_Q4_EXACT=1: exact mode.
+//   STRATA_R9700_Q4_EXACT=1   exact mode (also on its own). STRATA_R9700_Q4_EXACT=0 with STRATA_R9700_Q4 unset: off.
+// This is the main `strata` engine's switch (this header, r9700_q4_pf.hpp and r9700_q4_draft.hpp all resolve it through
+// r9700_q4_resolve below). strata-q4-lite has its own (src/q4lite/q4_r9700.hpp): off unless STRATA_R9700_Q4=1 there.
 #pragma once
 
 #include <atomic>
@@ -40,23 +46,52 @@ inline int r9700_q4_env_int(const char* name, int dflt) {
     return std::atoi(v);
 }
 
-namespace r9700_detail {
-
-inline int env_mode() {
-    static const int m = []() -> int {
-        const bool req = r9700_q4_env_truthy(std::getenv("STRATA_R9700_Q4"));
-        const bool ex  = r9700_q4_env_truthy(std::getenv("STRATA_R9700_Q4_EXACT"));
-        if (!req && !ex) return -1;
-        return ex ? 1 : 2;
-    }();
-    return m;
+/// The main engine's STRATA_R9700_Q4 request (pure: the env values are passed in, so the rule is unit-tested).
+/// mode: 0 = off, 1 = exact, 2 = fast. explicit_req: the user set a switch (a refusal on a card that is not an R9700 is
+/// reported only then; the unset default is refused silently).
+struct R9700Request {
+    int mode;
+    bool explicit_req;
+};
+inline R9700Request r9700_q4_resolve(const char* q, const char* ex) {
+    const bool q_set = q != nullptr && q[0] != '\0';
+    const bool ex_set = ex != nullptr && ex[0] != '\0';
+    if (q_set) {
+        if (!r9700_q4_env_truthy(q)) return {0, true};                          // =0: off
+        return {(ex_set && r9700_q4_env_truthy(ex)) ? 1 : 2, true};             // =1: fast, + EXACT=1: exact
+    }
+    if (ex_set) return {r9700_q4_env_truthy(ex) ? 1 : 0, true};                 // EXACT alone: exact (=0: off)
+    return {1, false};                                                          // unset: exact by default
 }
+inline R9700Request r9700_q4_request() {
+    static const R9700Request r = r9700_q4_resolve(std::getenv("STRATA_R9700_Q4"), std::getenv("STRATA_R9700_Q4_EXACT"));
+    return r;
+}
+
+namespace r9700_detail {
 
 inline bool is_gfx1201(const char* gcn) {
     if (!gcn) return false;
     if (std::strncmp(gcn, "gfx1201", 7) != 0) return false;
     const char c = gcn[7];
     return c == '\0' || c == ':' || c == '-';
+}
+
+}  // namespace r9700_detail
+
+/// The card guard's rule (pure): a discrete Radeon AI PRO R9700 = gfx1201, not integrated, >= 30 GiB, 64 CUs (Linux) or
+/// 32 WGPs (Windows). RX 9070 / 9070 XT (16 GB) and gfx1151 fail it.
+inline bool r9700_card_props_ok(const char* gcn_arch, int integrated, uint64_t total_mem, int mp_count) {
+    return r9700_detail::is_gfx1201(gcn_arch) && integrated == 0 && total_mem >= kR9700MinVramBytes &&
+           (mp_count == 64 || mp_count == 32);
+}
+
+namespace r9700_detail {
+
+// -1 = off, 1 = exact, 2 = fast
+inline int env_mode() {
+    const int m = r9700_q4_request().mode;
+    return m == 0 ? -1 : m;
 }
 
 inline bool card_ok(int dev) {
@@ -68,12 +103,11 @@ inline bool card_ok(int dev) {
     cudaDeviceProp p{};
     const bool got = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
     if (!got) (void)cudaGetLastError();
-    const bool ok = got && is_gfx1201(p.gcnArchName) && p.integrated == 0 &&
-                    static_cast<uint64_t>(p.totalGlobalMem) >= kR9700MinVramBytes &&
-                    (p.multiProcessorCount == 64 || p.multiProcessorCount == 32);
+    const bool ok = got && r9700_card_props_ok(p.gcnArchName, p.integrated, static_cast<uint64_t>(p.totalGlobalMem),
+                                               p.multiProcessorCount);
     int exp = 0;
     if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
-        if (!ok) {
+        if (!ok && r9700_q4_request().explicit_req) {   // the unset default is refused silently on every other card
             std::fprintf(stderr,
                          "strata: STRATA_R9700_Q4 refused on device %d (%s, %d CUs, %.1f GiB, %s): "
                          "requires discrete Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >=30 GiB)\n",
@@ -85,7 +119,7 @@ inline bool card_ok(int dev) {
     return ok;
 #else
     int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
+    if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel) && r9700_q4_request().explicit_req) {
         std::fprintf(stderr, "strata: STRATA_R9700_Q4 refused on non-HIP build (device %d); running stock path\n", dev);
     }
     return false;

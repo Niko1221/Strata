@@ -4,7 +4,7 @@
 // src/q4lite/q4_r9700.hpp - Per-device Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >=30 GiB discrete)
 // guard and granular sub-switches for strata-q4-lite.
 //
-//   STRATA_R9700_Q4=1         R9700 (gfx1201) speed paths. Off by default.
+//   STRATA_R9700_Q4=1         R9700 (gfx1201) speed paths. Off by default on strata-q4-lite (the main engine differs).
 //   STRATA_R9700_Q4_EXACT=1   Exact/lossless mode (100% bit-identical greedy output vs switch off).
 //                             (Note: all target-pass math in default STRATA_R9700_Q4=1 is also lossless.)
 //
@@ -20,15 +20,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "q4_r9700_env.hpp"   // env_truthy, resolve_mode (strata-q4-lite: off unless STRATA_R9700_Q4 is set)
+
 namespace strata::q4lite::r9700 {
 
 constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMinVramBytes = 30ULL * kGiB;
-
-inline bool env_truthy(const char* v) {
-    if (!v || !v[0]) return false;
-    return v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
-}
 
 inline bool env_sub(const char* name, bool dflt) {
     const char* v = std::getenv(name);
@@ -46,12 +43,7 @@ namespace detail {
 
 // -1 = off, 1 = exact, 2 = fast (both lossless on target verifier)
 inline int env_mode() {
-    static const int m = []() -> int {
-        const bool req = env_truthy(std::getenv("STRATA_R9700_Q4"));
-        const bool ex  = env_truthy(std::getenv("STRATA_R9700_Q4_EXACT"));
-        if (!req && !ex) return -1;
-        return ex ? 1 : 2;
-    }();
+    static const int m = resolve_mode(std::getenv("STRATA_R9700_Q4"), std::getenv("STRATA_R9700_Q4_EXACT"));
     return m;
 }
 
