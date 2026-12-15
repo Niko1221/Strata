@@ -43,7 +43,8 @@ def main_route_fakes(eng, gpu):
     """The conversion of the main route (converters, tokenizer, reader) needs the real tools and files: stand-ins that say it worked, so the install goes on to write its config."""
     tok = {n: Path("tok") / n for n in F.TOKENIZER_FILES}
     return {"qwen4_main_prepare": lambda mp, strata, ple, tok_, mtp, vision, **kw: {"ok": True, "reason": None, "message": None, "mtp_ok": mtp is not None, "vision_ok": vision is not None},
-            "qwen4_tokenizer_raw": lambda *a, **k: tok, "qwen4_ensure_zstd": lambda *a, **k: None}
+            "qwen4_tokenizer_raw": lambda *a, **k: tok, "qwen4_ensure_zstd": lambda *a, **k: None,
+            "free_gb": lambda *a, **k: 10_000.0}          # (the install checks the free disk for the conversion; the test PC's own disk must not decide)
 
 
 class StrataTiers(unittest.TestCase):
