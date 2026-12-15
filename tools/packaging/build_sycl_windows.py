@@ -197,6 +197,8 @@ def main(argv=None) -> int:
                "--platform", "windows-x86_64", "--build-id", f"release-{ver}-sycl-win", "--entrypoint", "strata.exe", "--include", "licenses/*", *search]
         if shape:
             cmd += ["--shape", shape]
+            if os.environ.get("MIN_RUNTIME"):          # release 0.2.32 (one engine): the oldest Control that may install this shape package (shape_build.sh does the same on Linux)
+                cmd += ["--min-runtime", os.environ["MIN_RUNTIME"]]
         if reader_exe is not None:
             cmd += ["--include", "strata-vision.exe"]
         print("+", subprocess.list2cmdline(cmd), flush=True)

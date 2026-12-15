@@ -461,6 +461,8 @@ def main(argv: list[str] | None = None) -> int:
         if not vendor or not version:
             ap.error(f"--min-driver {item!r} is not VENDOR=VERSION")
         drivers[vendor] = version
+    if a.min_runtime and not re.fullmatch(r"\d+\.\d+\.\d+(\.\d+)?", a.min_runtime):
+        ap.error(f"--min-runtime {a.min_runtime!r} is not a Control version like 0.1.81")
     a.out.mkdir(parents=True, exist_ok=True)
     folder = build(a.src, a.backend, a.version, a.platform or host_platform(), a.out, entry=a.entrypoint,
                    archs=tuple(a.arch), min_driver=drivers, build_id=a.build_id, min_runtime=a.min_runtime,

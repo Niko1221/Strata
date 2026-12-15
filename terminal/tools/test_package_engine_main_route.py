@@ -115,5 +115,63 @@ class OneEnginePackages(unittest.TestCase):
         self.assertIn('q4lite_bin="$OUT/bq/strata-q4-lite"', (PACK / "build_hip_linux.sh").read_text(encoding="utf-8"))          # AMD still builds it
 
 
+class GatedOneEnginePackages(unittest.TestCase):
+    """Release 0.2.32 (D1): the cuda / aarch64 / sycl q4_lite packages of 0.1.81 hold no strata-q4-lite and say min_runtime 0.1.81 (env MIN_RUNTIME of the build scripts); the 0.1.79 rows of those
+    backends stay in the feed, so a Control 0.1.80 keeps the package whose program its saved configs name until it has updated itself, and a Control 0.1.81 takes 0.1.81."""
+
+    def test_min_runtime_lands_in_the_manifest(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "src"
+            src.mkdir()
+            (src / "strata").write_bytes(b"#!/bin/sh\n")          # not an ELF: binary_deps reads only real binaries
+            folder = package_engine.build(src, "cuda", "0.1.81", "linux-x86_64", root / "out", archs=("sm_86",), shape="q4_lite", variant="cuda13", min_runtime="0.1.81")
+            manifest = json.loads((Path(folder) / "engine-component.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["min_runtime"], "0.1.81")
+            self.assertEqual(manifest["shape"], "q4_lite")
+            self.assertNotIn("strata-q4-lite", [f["path"] for f in manifest["files"]])
+
+    def test_a_min_runtime_that_is_not_a_version_is_refused(self):
+        with self.assertRaises(SystemExit):
+            package_engine.main(["--src", ".", "--backend", "cuda", "--version", "0.1.81", "--out", "never-made", "--min-runtime", "yes"])
+
+    def test_the_build_scripts_pass_min_runtime(self):
+        self.assertIn('if [ -n "${MIN_RUNTIME:-}" ]; then shape_pkg="$shape_pkg --min-runtime $MIN_RUNTIME"; fi', (PACK / "shape_build.sh").read_text(encoding="utf-8"))
+        for script in ("build_cuda_linux.sh", "build_cuda_linux_aarch64.sh", "build_sycl_linux.sh"):
+            text = (PACK / script).read_text(encoding="utf-8")
+            self.assertIn("shape_setup", text, script)            # shape_pkg (with --min-runtime) comes from shape_build.sh
+            self.assertIn("shape_pkg", text, script)
+        for script in ("build_cuda_windows.py", "build_sycl_windows.py"):
+            self.assertIn('cmd += ["--min-runtime", os.environ["MIN_RUNTIME"]]', (PACK / script).read_text(encoding="utf-8"), script)
+
+    def test_the_aarch64_pair_neither_builds_nor_includes_the_program(self):
+        spark = (PACK.parent.parent / "engine" / "spark" / "build_engine.sh").read_text(encoding="utf-8")
+        self.assertIn("q4lite_in_cuda_package=${Q4LITE_IN_CUDA_PACKAGE:-0}", spark)
+        self.assertIn('if [ "${SHAPE:-}" = q4_lite ] && [ "$q4lite_in_cuda_package" = 1 ]', spark)
+        aarch = (PACK / "build_cuda_linux_aarch64.sh").read_text(encoding="utf-8")
+        self.assertIn('$( [ "${Q4LITE_IN_CUDA_PACKAGE:-0}" = 1 ] && [ -f "$stage/engine/strata-q4-lite" ] && echo "--include strata-q4-lite" )', aarch)
+        self.assertIn("req=$shape_pkg", aarch)                   # --min-runtime comes with shape_pkg (shape_build.sh)
+
+    def test_no_other_non_hip_script_includes_the_program(self):
+        for script in ("build_sycl_linux.sh", "build_sycl_windows.py", "mac/build_engine.sh"):
+            text = (PACK / script).read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r'--include"?,? ?"?strata-q4-lite|--target strata-q4-lite|cp [^\n]*strata-q4-lite', text), script)
+
+    def test_a_0_1_80_control_keeps_0_1_79_and_a_0_1_81_control_takes_0_1_81(self):
+        from strata_control import feed as feedmod
+
+        def pkg(version, min_runtime):
+            return feedmod.EnginePackage(version=version, platform="linux-x86_64", backend="cuda", variant="cuda13", archs=("sm_86", "compute_120"), min_driver={}, min_runtime=min_runtime,
+                                         build_id="t", url="u-" + version, format="tar.gz", size=1, sha256="0" * 64, manifest_sha256="0" * 64, installed_bytes=1, shape="q4_lite")
+        rows = [pkg("0.1.79", None), pkg("0.1.81", "0.1.81")]
+        hw = {"platform": "linux-x86_64", "backend": "cuda", "cuda_archs": ["sm_86"]}
+        old, _why = feedmod.select_engine(rows, dict(hw, runtime="0.1.80"))
+        new, _ = feedmod.select_engine(rows, dict(hw, runtime="0.1.81"))
+        self.assertEqual(old.version, "0.1.79")
+        self.assertEqual(new.version, "0.1.81")
+
+
 if __name__ == "__main__":
     unittest.main()

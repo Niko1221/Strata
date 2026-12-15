@@ -250,6 +250,8 @@ def main(argv: list[str]) -> int:
                "--include", "strata-vision.exe", "--include", "strata_kq.dll"]
         if shape:
             cmd += ["--shape", shape]
+            if os.environ.get("MIN_RUNTIME"):          # release 0.2.32 (one engine): the oldest Control that may install this shape package (shape_build.sh does the same on Linux)
+                cmd += ["--min-runtime", os.environ["MIN_RUNTIME"]]
         if q4lite_exe is not None:
             cmd += ["--include", "strata-q4-lite.exe"]
         run(cmd, env)
