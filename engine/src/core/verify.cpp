@@ -13,6 +13,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -900,6 +901,7 @@ Verifier::~Verifier() {
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
+    if (slot_hist_h_) cudaFreeHost(slot_hist_h_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -4592,8 +4594,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+        bool need_full_logits = logits_dump;
+        if (!need_full_logits && strata::core::kqp_amd_head()) {
+            auto sp_needs_logits = [](const strata::kernels::SamplerParams& s) {
+                const bool pen = s.penalty_last_n > 0 &&
+                    (s.penalty_repeat != 1.0f || s.penalty_freq != 0.0f || s.penalty_present != 0.0f);
+                return (!s.greedy && s.temperature > 0.0f) || pen || s.logit_bias != nullptr;
+            };
+            if (batch_rec_) {
+                for (int t = 0; t < T && !need_full_logits; ++t) {
+                    const int sl = brow_[t];
+                    if (sl >= 0 && (size_t) sl < slot_sp_.size() && sp_needs_logits(slot_sp_[(size_t) sl]))
+                        need_full_logits = true;
+                }
+            } else if (head_sampling_ && sp_needs_logits(sampling_)) {
+                need_full_logits = true;
+            }
+        }
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= kVerifyMaxT && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
+                                  T <= kVerifyMaxT && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !need_full_logits;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
@@ -7910,7 +7929,27 @@ bool Verifier::sample_rows(int S, std::string& err) {
     (void) S;
     err = "verify batch: sample_rows is the CUDA / HIP path";
     return false;
-#elif !defined(STRATA_USE_HIP)
+#else
+#if defined(STRATA_USE_HIP)
+    if (!strata::core::kqp_amd_sampler()) {
+        bool any = false;
+        std::vector<int32_t> hrows;
+        for (int t = 0; t < S; ++t) {
+            strata::kernels::SamplerParams sp;
+            const int32_t* hist = nullptr;
+            int hlen = 0;
+            const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
+            if (r < 0) return false;
+            if (r == 0) continue;
+            ensure_full_logits(S, false);
+            ensure_head_logits(S, false);
+            strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
+            any = true;
+        }
+        if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+        return true;
+    }
+#endif
     const OnDevice on_device(device_);
     using strata::kernels::SamplerSlotRow;
     constexpr int kSlotHistMax = 4096;
@@ -7928,16 +7967,34 @@ bool Verifier::sample_rows(int S, std::string& err) {
         draws.push_back(row);
     }
     if (draws.empty()) return true;
-    std::vector<int32_t> hrows;
+    std::vector<int32_t> hrows_fallback;
     if (max_hlen > 0) {
         std::vector<const int32_t*> tails(slots_.size(), nullptr);
         std::vector<int64_t> n_tails(slots_.size(), 0);
         for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
             tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size();
         }
-        const size_t need = (size_t) S * max_hlen;
-        hrows.assign(need, -1);
-        strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), max_hlen, hrows.data());
+        const size_t need = (size_t) S * (size_t) max_hlen;
+        int32_t* hbuf = nullptr;
+        if (strata::core::kqp_amd_sampler()) {
+            if (slot_hist_h_cap_ < need) {
+                if (slot_hist_h_) { cudaFreeHost(slot_hist_h_); slot_hist_h_ = nullptr; slot_hist_h_cap_ = 0; }
+                if (cudaHostAlloc((void**) &slot_hist_h_, need * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
+                    slot_hist_h_cap_ = need;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (slot_hist_h_ != nullptr && slot_hist_h_cap_ >= need) {
+                std::fill_n(slot_hist_h_, need, -1);
+                hbuf = slot_hist_h_;
+            }
+        }
+        if (hbuf == nullptr) {
+            hrows_fallback.assign(need, -1);
+            hbuf = hrows_fallback.data();
+        }
+        strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), max_hlen, hbuf);
         if (slot_hist_cap_ < need) {
             if (slot_hist_d_) cudaFree(slot_hist_d_);
             slot_hist_d_ = nullptr; slot_hist_cap_ = 0;
@@ -7946,7 +8003,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
             }
             slot_hist_cap_ = need;
         }
-        if (cudaMemcpyAsync(slot_hist_d_, hrows.data(), need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        if (cudaMemcpyAsync(slot_hist_d_, hbuf, need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "verify batch: the penalty-history copy failed"; return false;
         }
         for (auto& row : draws) if (row.params.penalty_last_n > 0) {
@@ -7970,23 +8027,6 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                           row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
     }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
-    return true;
-#else
-    bool any = false;
-    std::vector<int32_t> hrows;
-    for (int t = 0; t < S; ++t) {
-        strata::kernels::SamplerParams sp;
-        const int32_t* hist = nullptr;
-        int hlen = 0;
-        const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
-        if (r < 0) return false;
-        if (r == 0) continue;
-        ensure_full_logits(S, false);
-        ensure_head_logits(S, false);
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
-        any = true;
-    }
-    if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 #endif
 }

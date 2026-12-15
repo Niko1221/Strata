@@ -16,6 +16,7 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -6995,7 +6996,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16) ||
-                                     (R97_SUB8 && TD == 21 && n_items == 16));
+                                     (R97_SUB8 && (TD == 10 || TD == 11 || TD == 21 || TD == 23 || TD == 42) && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
     for (int c0 = e0; c0 < e1; c0 += LNT) {
@@ -7031,12 +7032,12 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                             return;
                         }
                     }
-                    if constexpr (kSplit<TD> && (TD == 40 || TD == 42)) {
-                        if (n_items == 20 || (NV16_SUB8 && TD == 40 && n_items == 16)) {
+                    if constexpr (kSplit<TD> && (TD == 40 || TD == 42 || (R97_SUB8 && (TD == 10 || TD == 11 || TD == 23)))) {
+                        if (n_items == 20 || (((NV16_SUB8 && TD == 40) || (R97_SUB8 && (TD == 10 || TD == 11 || TD == 23 || TD == 42))) && n_items == 16)) {
                             int off[NTC];
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) off[j] = j * hb;
-                            if constexpr (NV16_SUB8 && TD == 40) {
+                            if constexpr ((NV16_SUB8 && TD == 40) || (R97_SUB8 && (TD == 10 || TD == 11 || TD == 23 || TD == 42))) {
                                 if (n_items == 16) row_dot_20_sub8<TD, NTC, true, 16>(w, sh, off, NTC, slane, s);
                                 else row_dot_20_sub8<TD, NTC, true>(w, sh, off, NTC, slane, s);
                             } else {
@@ -9206,6 +9207,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 default: break;
             }
+        } else if (strata::core::kqp_amd_dec() && L.n_embd == 2048 &&
+                   (L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23 || L.gu_type == 42)) {
+        // KQP AMD bit-exact 2-3 CTA/CU LNT=8 dual-row 16-lane sub-warp GU for scalar K-quants & Q2_0 (18 KiB LDS vs 45 KiB).
+        const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        switch (L.gu_type) {
+            case 10: native_gu_fused_kernel<10, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 11: native_gu_fused_kernel<11, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 12: native_gu_fused_kernel<12, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 13: native_gu_fused_kernel<13, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 23: native_gu_fused_kernel<23, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 42: native_gu_fused_kernel<42, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            default: break;
+        }
         } else if (strata::core::r9700_q4_moe_lds8() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_GU8", true) && L.n_embd == 2048 &&
                    (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22)) {
         const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
@@ -9491,11 +9505,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
 #endif
         } else {
-        const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active()) ? 1 : 0;
+        const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) ? 1 : 0;
+        const bool kqp_sub8 = strata::core::kqp_amd_dec() && L.n_ff == 512;
+#define STRATA_DOWN_LDS_PDL_S8(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, false, LDS_NT, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
         switch (L.d_type) {
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
-            case 10: STRATA_DOWN_LDS_PDL(10); break;
-            case 11: STRATA_DOWN_LDS_PDL(11); break;
+            case 10: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(10); else STRATA_DOWN_LDS_PDL(10); break;
+            case 11: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(11); else STRATA_DOWN_LDS_PDL(11); break;
             case 12: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(12); else STRATA_DOWN_LDS_PDL(12); break;
             case 13: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(13); else STRATA_DOWN_LDS_PDL(13); break;
 #ifdef STRATA_Q6K_EXPERTS
@@ -9526,7 +9542,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 STRATA_DOWN_LDS_PDL(21); break;
             case 22: STRATA_DOWN_LDS_PDL(22); break;
-            case 23: STRATA_DOWN_LDS_PDL(23); break;
+            case 23: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(23); else STRATA_DOWN_LDS_PDL(23); break;
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
                 static const bool sub8 = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
@@ -9537,8 +9553,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                     STRATA_DOWN_LDS_PDL(40);
                 break;
             }
-            default: STRATA_DOWN_LDS_PDL(42); break;
+            default: if (kqp_sub8 && L.d_type == 42) STRATA_DOWN_LDS_PDL_S8(42); else STRATA_DOWN_LDS_PDL(42); break;
         }
+#undef STRATA_DOWN_LDS_PDL_S8
         }
 #undef STRATA_DOWN_LDS_PDL_512
 #undef STRATA_DOWN_LDS_PDL_H

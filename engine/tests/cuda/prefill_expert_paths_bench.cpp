@@ -159,6 +159,16 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
             std::memcpy(blk + 48, s16, 8);
             continue;
         }
+        if (t == GGML_TYPE_Q2_K) {   // scales[16], qs[64], d (80), dmin (82)
+            const ggml_fp16_t h2 = ggml_fp32_to_fp16(sc(rng));
+            std::memcpy(blk + 80, &h, 2);
+            std::memcpy(blk + 82, &h2, 2);
+            continue;
+        }
+        if (t == GGML_TYPE_Q3_K) {   // hmask[32], qs[64], scales[12], d (108)
+            std::memcpy(blk + 108, &h, 2);
+            continue;
+        }
         std::memcpy(blk + (t == GGML_TYPE_Q6_K ? 208 : 0), &h, 2);   // (Q6_K keeps d at its end; its 16 int8 scales stay random bytes)
         if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q5_1) {   // the minimum's scale, either sign
             const ggml_fp16_t h2 = ggml_fp32_to_fp16(sc(rng) * ((rng() & 1) ? 1.0f : -1.0f) * (t == GGML_TYPE_Q5_1 ? 4.0f : 1.0f));
@@ -475,7 +485,7 @@ struct FusedQ36 {
 
 struct FusedBase {
     virtual ~FusedBase() = default;
-    virtual void run(const float* x_dev, cudaStream_t st) = 0;
+    virtual void run(const float* x_dev, const uint16_t* x16_dev, cudaStream_t st) = 0;
     virtual const Dev& slot() const = 0;
 };
 template <class F>
@@ -489,14 +499,17 @@ struct FusedPath : FusedBase {
     int64_t rows;
     FusedPath(const Pair& p, const Geo& geo, const Shape& s_, int T_, int64_t rows_, const std::vector<int32_t>& ids_h,
               const std::vector<const uint8_t*>& blob_, const Dev& dm_)
-        : xa(fused::act_bytes(T_, s_.N)), ha(fused::act_bytes(rows_, s_.FF)), scratch(fused::group_bytes(rows_, s_.E)), slot_((size_t) rows_ * 4),
+        : xa(fused::act_bytes(T_, s_.N)), ha(std::max<size_t>(fused::act_bytes(rows_, s_.FF), (size_t) rows_ * (size_t) s_.FF * 2)),
+          scratch(fused::group_bytes(rows_, s_.E)), slot_((size_t) rows_ * 4),
           src_((size_t) rows_ * 4), ids((size_t) rows_ * 4), s(s_), blob(blob_), dm(dm_), T(T_), rows(rows_) {
         ng = {};
         ng.gu_type = (int) p.gu; ng.d_type = (int) p.d; ng.gu_row = geo.gu_row; ng.d_row = geo.d_row; ng.up_off = geo.up_off; ng.down_off = geo.down_off;
         ck(cudaMemcpy(ids.p, ids_h.data(), ids_h.size() * 4, cudaMemcpyHostToDevice), "ids");
     }
-    void run(const float* x_dev, cudaStream_t st) override {
-        F::quant(x_dev, T, s.N, xa.p, st);
+    void run(const float* x_dev, const uint16_t* x16_dev, cudaStream_t st) override {
+        if (!fused::h11p_wanted() || !fused::h11p_takes_pair(ng.gu_type, ng.d_type))
+            F::quant(x_dev, T, s.N, xa.p, st);
+        fused::p1a_input(x16_dev, ha.n);
         fused::group(ids.as<int32_t>(), rows, s.K, s.E, scratch.p, slot_.as<int32_t>(), src_.as<int32_t>(), st);
         for (int e0 = 0; e0 < s.E; e0 += F::kMaxB) {
             typename F::Batch bt;
@@ -505,6 +518,7 @@ struct FusedPath : FusedBase {
             for (int e = bt.e0; e < bt.e1; ++e) bt.blob[e - bt.e0] = blob[(size_t) e];
             F::experts(bt, ng, s.E, rows, scratch.p, xa.p, src_.as<int32_t>(), ha.p, dm.as<float>(), st);
         }
+        fused::p1a_input(nullptr, 0);
     }
     const Dev& slot() const override { return slot_; }
 };
@@ -659,6 +673,16 @@ const std::vector<Pair>& all_pairs() {
         // Qwen3.6's K-quant downs (n_ff 512 is a whole number of 256-value blocks)
         {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, "Q4_K / Q5_K"},         {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K"},
         {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"},
+        // GSQ-RCO scalar K-quant pairs (Q2_K, Q3_K, Q2_0, Q4_K, Q5_K, IQ4_XS; n_ff 512)
+        {GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, "Q2_0 / Q2_K"},         {GGML_TYPE_Q2_0, GGML_TYPE_Q3_K, "Q2_0 / Q3_K"},
+        {GGML_TYPE_Q2_K, GGML_TYPE_Q2_0, "Q2_K / Q2_0"},         {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, "Q2_K / Q2_K"},
+        {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, "Q2_K / Q3_K"},         {GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, "Q3_K / Q2_K"},
+        {GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, "Q3_K / Q3_K"},         {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, "Q3_K / Q4_K"},
+        {GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, "Q3_K / IQ4_XS"},     {GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, "Q4_K / Q3_K"},
+        {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K / Q4_K"},         {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, "Q4_K / IQ4_XS"},
+        {GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K, "IQ4_XS / Q3_K"},     {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+        {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, "IQ4_XS / IQ4_XS"}, {GGML_TYPE_Q5_K, GGML_TYPE_Q2_K, "Q5_K / Q2_K"},
+        {GGML_TYPE_Q5_K, GGML_TYPE_Q3_K, "Q5_K / Q3_K"},
         // NVFP4 (ModelOpt packs: Strata's GPTQ pack, NVIDIA's): NVFP4 gate/up and down, the blob's tail = the per-expert scales
         {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
     return pairs;
@@ -777,7 +801,7 @@ void run_cell(const Pair& p, const Shape& s, int T, const Opts& o, const Card& c
             paths.push_back({tm_names[std::min(std::max(tm, 1), 8) - 1], [&, tm] { set_i8_tm(tm); ip->run_i8(x_dev.as<float>(), st); }, pair_rows, {}, {}, {}, 0});
         }
     }
-    if (fu) paths.push_back({"FUSED", [&] { fu->run(x_dev.as<float>(), st); },
+    if (fu) paths.push_back({"FUSED", [&] { fu->run(x_dev.as<float>(), x16_dev.as<uint16_t>(), st); },
                              [&] {
                                  std::vector<int32_t> slot((size_t) rows);
                                  ck(cudaMemcpy(slot.data(), fu->slot().p, slot.size() * 4, cudaMemcpyDeviceToHost), "slot");

@@ -78,6 +78,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
 #include "strata/core/co_read.hpp"
@@ -9046,6 +9047,11 @@ int main(int argc, char** argv) {
     // stalled on an R9700 (p620 gate, --batch 64, no progress for 60 s), and 16 is what int-0232b runs there.
     const int batch_win_cap = [] {
 #if defined(STRATA_USE_HIP)
+        if (strata::core::kqp_amd_batch()) {
+            const int ov = strata::core::kqp_amd_win_cap();
+            if (ov > 0) return std::min(ov, (int) strata::kernels::kVerifyMaxT);
+            return (int) strata::kernels::kVerifyMaxT;
+        }
         if ((int) strata::kernels::kVerifyMaxT > 16 && !strata::core::r9700_q4_active()) return 16;
 #endif
         return (int) strata::kernels::kVerifyMaxT;
@@ -9053,7 +9059,7 @@ int main(int argc, char** argv) {
     auto slots_in_windows = [&](int n) {
         const int cap = batch_win_cap;
         if (batch_mtp || n <= cap) return n;
-        if (strata::core::halo_q4_active() && stages.empty())
+        if ((strata::core::halo_q4_active() || strata::core::kqp_amd_batch()) && stages.empty())
             return std::min(n, (int) strata::kernels::kBatchMaxSlots);
         const int asked = o.batch;
         for (; n > cap; --n) {
@@ -9221,7 +9227,7 @@ int main(int argc, char** argv) {
         // R9700 (STRATA_R9700_Q4=1): enable zero-copy D2D slot transfers + checkpoint pooling by default (respecting explicit user overrides)
         // and enforce context-aware VRAM slot admission so 100% of experts (10,240 / 10,240) remain VRAM-resident with zero eviction!
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if (strata::core::r9700_q4_active() && stages.empty() && !multi_gpu) {
+        if ((strata::core::r9700_q4_active() || strata::core::kqp_amd_batch()) && stages.empty() && !multi_gpu) {
             auto set_r97_dflt = [](const char* k, const char* v) {
 #if defined(_WIN32)
                 if (std::getenv(k) == nullptr) _putenv_s(k, v);
@@ -21072,7 +21078,7 @@ int main(int argc, char** argv) {
                                                               "(STRATA_SLOT_READ_AHEAD)" : "")).c_str() : "",
                          (long long) slot_read_max);
         if (GS > strata::kernels::kVerifyMaxT && !batch_mtp &&
-            !(strata::core::halo_q4_active() && !piped && o.batch <= (int) strata::kernels::kBatchMaxSlots)) {   // (slots_in_windows keeps it so: a group's window is
+            !((strata::core::halo_q4_active() || strata::core::kqp_amd_batch()) && !piped && o.batch <= (int) strata::kernels::kBatchMaxSlots)) {   // (slots_in_windows keeps it so: a group's window is
             // PGroup's rows, and the serial windows reach only the first kVerifyMaxT slots)
             std::fprintf(stderr, "strata generate: --batch %d in %d group%s: more than %d rows per window\n",
                          o.batch, std::max(o.batch_groups, 1), o.batch_groups > 1 ? "s" : "",
