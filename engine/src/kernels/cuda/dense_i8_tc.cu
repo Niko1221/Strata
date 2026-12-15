@@ -1594,6 +1594,7 @@ __global__ void __launch_bounds__(WARPS * 32) dense_i8_tc_decode_kernel(
 // ---- Fast Ampere+ (sm_80+) Block-32 Q8_0 x Q8_1 Prefill Kernel: BM=128, BN=64, BK=64 ----
 // Coalesced 8-thread-per-row Q8_0 & Q8_1 SMEM staging + ldmatrix.m8n8.x4 + MAGIC-biased mma.m16n8k32
 // (0-ULP bit-exact I2F) + 100% coalesced 2-pass SMEM epilogue. Keeps exact block-32 Q8_0 x Q8_1 math!
+// mma.m16n8k32 needs sm_80: the sm_70 / sm_75 code of the release arch lists holds a trap in its place (the launcher below only runs on sm_80+).
 #if STRATA_DENSE_I8_SM80
 __device__ __forceinline__ void ldsm4_q8pf(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -1615,6 +1616,9 @@ __device__ __forceinline__ float magic_dotf(int32_t d) { return __int_as_float(d
 __global__ void __launch_bounds__(256) dense_q8_0_tc_prefill_sm80_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    __trap();   // mma.m16n8k32 needs sm_80 (never launched below it)
+#else
     constexpr int BM = 128;
     constexpr int BN = 64;
     constexpr int LD_Q = 80;     // 64 int8 + 16B bank-conflict padding (16B aligned)
@@ -1790,6 +1794,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_tc_prefill_sm80_kernel(
             __syncthreads();
         }
     }
+#endif  // __CUDA_ARCH__ < 800
 }
 #endif
 
@@ -6064,7 +6069,7 @@ DenseI8PrefillStatus dense_i8_tc_prefill_from_q8(const void* xq_in, int ggml_typ
 
     switch (ggml_type) {
         case kTypeQ8_0: {
-            if ((K & 63) == 0 && ((uintptr_t) w & 1u) == 0) {
+            if ((K & 63) == 0 && ((uintptr_t) w & 1u) == 0 && current_cc() >= 80) {
                 const unsigned gy128 = (unsigned) std::min<int64_t>((N + 127) / 128, 65535LL);
                 dense_q8_0_tc_prefill_sm80_kernel<<<dim3(gx, gy128), 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta);
             } else {
