@@ -111,12 +111,12 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run, arch)
 
             # Apple silicon (Metal, MAC-DF2): offered for both Mac routes (the .strata tiers and the GGUF builds both run `strata`, strata_tier False) when the installed engine
-            # carries the Qwen4 geometry and --draft-tap markers; an engine from before that (0.1.81) is not offered it; "untested" until a card class is measured
+            # carries the Qwen4 geometry and --draft-tap markers; an engine from before that (0.1.81) is not offered it; "tested" (measured on an M5 Max)
             for strata_tier in (False,):
                 for name in ("qwen4-35b-a3b-compact", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-gsq-rco-q4_k_s"):
                     sup_m = drafting.qwen4_hardware_support("metal", [], name, engine=gguf_new, strata_tier=strata_tier)
                     self.assertTrue(sup_m.can_run, name)
-                    self.assertEqual(sup_m.level, "untested", name)
+                    self.assertEqual(sup_m.level, "tested", name)
                     self.assertFalse(drafting.qwen4_hardware_support("metal", [], name, engine=gguf_old, strata_tier=strata_tier).can_run, name)
             empty = root / "no_components"
             for build in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "GSQ-RCO-Q4_K_S"):

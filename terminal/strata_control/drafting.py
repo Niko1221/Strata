@@ -1097,6 +1097,8 @@ def qwen4_hardware_support(backend: str | None, archs: Any = None, model_name: s
     exe = installed_qwen4_engine_exe(model_name, backend) if engine is None else engine
     if exe is not None and not engine_reads_qwen4_dflash2(exe, strata_tier=tier):
         return Support(False, "none", "")
+    if str(backend or "").strip().lower() == "metal":
+        return Support(True, "tested", LINE_TESTED)               # MAC-DF2, M5 Max, both Mac routes: about as fast as the MTP, faster on some text and slower on others
     arch = first_arch(archs)
     if arch in QWEN4_TESTED_ARCHS:
         return Support(True, "tested", LINE_TESTED)
