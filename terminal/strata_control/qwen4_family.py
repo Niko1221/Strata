@@ -1495,6 +1495,31 @@ def ple_have_in(build, dirs):
     return have
 
 
+def ple_have_own(build, dirs):
+    """`have(role)` for the person's own folders: ple_have_in, and for the build's own table (shard 2) also the names setup's own-folder lookup takes (setup.qwen4_gguf_own_file): another quant's
+    file 2 of 2, ISTA's link name, the n-gram tables."""
+    plain = ple_have_in(build, dirs)
+
+    def have(role) -> bool:
+        if plain(role):
+            return True
+        if role != "shard2":
+            return False
+        names = {n for n, _b, _s in gguf_ple_files_of(build)} | {"Qwen4-35B-A3B-ngram-Q8_0.gguf"}
+        for d in dirs:
+            if not d:
+                continue
+            try:
+                if any(p.is_file() for p in Path(d).glob("Qwen4-35B-A3B-*-00002-of-00002.gguf")) or any(p.is_file() for p in Path(d).glob("Swift-Qwen4-35B-A3B-*-00002-of-00002.gguf")):
+                    return True
+                if any((Path(d) / n).is_file() or (Path(d) / "ngram" / n).is_file() for n in names):
+                    return True
+            except OSError:
+                pass
+        return False
+    return have
+
+
 def ple_extra_words(extra_bytes: int) -> str:
     """The option's download words: "+19 GB download" (never below +0)."""
     return f"+{max(0, extra_bytes) / 1e9:.0f} GB download"

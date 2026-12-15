@@ -427,7 +427,7 @@ class OwnFolderFullTable(unittest.TestCase):
     """4090 live check (12-15): `--gguf-dir <own folder> --ple bf16` stopped with "...-ngram-BF16.gguf is missing"; while KQ_PUBLIC is False the kquants exist only as own-folder installs, so
     their full-precision table could never be had.  The chosen table now downloads from its public repo into Strata's family folder (never the person's), checked against its pin."""
 
-    def _fetch(self, own: Path, strata: Path, build="GSQ-RCO-Q4_K_S"):
+    def _fetch(self, own: Path, strata: Path, build="GSQ-RCO-Q4_K_S", role="ple_bf16"):
         got = []
 
         def download(url, dst, base, **kw):
@@ -437,7 +437,7 @@ class OwnFolderFullTable(unittest.TestCase):
         quiet = dict(say=lambda *x, **k: None, ok=lambda *x, **k: None, warn=lambda *x, **k: None)
         with mock.patch.multiple(setup, download=download, verify_sha256=lambda *x, **k: None, **quiet), \
                 mock.patch.object(setup, "qwen4_auto_plan", lambda urls, role, build, size: (urls, (), None)):
-            path = setup.qwen4_gguf_fetch(a, "ple_bf16", own, True, build)
+            path = setup.qwen4_gguf_fetch(a, role, own, True, build)
         return path, got
 
     def test_an_own_folder_without_the_table_downloads_it_into_strata_s_folder(self):
@@ -454,6 +454,42 @@ class OwnFolderFullTable(unittest.TestCase):
                 path2, got2 = self._fetch(own, strata, b)                                                                                   # a second run: it is there now
                 self.assertEqual((path2, got2), (strata / F.FAMILY / BF16[0], []))
         self.assertFalse(F.KQ_PUBLIC)                                                                                                       # the committed tree: works with the private kquants
+
+    def test_the_standard_table_follows_the_same_rule(self):
+        """The coordinator (12-15): the build's own table (shard 2, Q8_0) missing from the person's folder is downloaded from Unsloth's pinned repo into Strata's folder too (it used to stop)."""
+        q8 = F.gguf_files("GSQ-RCO-Q4_K_S")["shard2"][0]
+        with tempfile.TemporaryDirectory() as d:
+            own, strata = Path(d) / "own", Path(d) / "models"
+            own.mkdir()
+            path, got = self._fetch(own, strata, role="shard2")
+            self.assertEqual(path, strata / F.FAMILY / q8)
+            self.assertEqual(len(got), 1)
+            self.assertIn("/resolve/" + F.GGUF_REVISION + "/", got[0][0])                                # Unsloth's pinned revision
+            self.assertEqual(list(own.iterdir()), [])
+        with tempfile.TemporaryDirectory() as d:                                                       # theirs (ISTA's n-gram name) is used: nothing is downloaded
+            own, strata = Path(d) / "own", Path(d) / "models"
+            (own / "ngram").mkdir(parents=True)
+            (own / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf").write_bytes(b"x")
+            path, got = self._fetch(own, strata, role="shard2")
+            self.assertEqual((path, got), (own / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf", []))
+            self.assertTrue(F.ple_have_own("GSQ-RCO-Q4_K_S", [own])("shard2"))
+        self.assertFalse(F.ple_have_own("GSQ-RCO-Q4_K_S", [])("shard2"))
+
+    def test_the_save_screen_counts_a_missing_standard_table_for_own_files(self):
+        from strata_cli.launch import modelstate
+        b = "GSQ-RCO-Q4_K_S"
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td) / "own"
+            own.mkdir()
+            (own / F.gguf_files(b)["shard1"][0]).write_bytes(b"x")
+            cat = mock.Mock()
+            cat.data_dir.return_value = str(Path(td) / "data")
+            st = modelstate.assess(cat, F.FAMILY, b, vision="off", model_path=str(own / F.gguf_files(b)["shard1"][0]), mtp="off", ple="default")
+            self.assertEqual([(p.kind, p.label, p.gb) for p in st.parts], [("ple", "the standard word table", round(F.gguf_files(b)["shard2"][1] / 1e9, 1))])
+            (own / "ngram").mkdir()
+            (own / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf").write_bytes(b"x")
+            st = modelstate.assess(cat, F.FAMILY, b, vision="off", model_path=str(own / F.gguf_files(b)["shard1"][0]), mtp="off", ple="default")
+            self.assertEqual(st.parts, [])
 
     def test_an_own_folder_with_the_table_downloads_nothing(self):
         with tempfile.TemporaryDirectory() as d:
