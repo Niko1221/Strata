@@ -12,6 +12,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata complete --shell X     X has & | < > ^ " % and spaces in it: it must reach Python unchanged
     strata scan not-a-model.gguf  bin/strata-gguf must answer for the Python code ("not a GGUF file")
     machine.cpu(), nvidia(), amd() bin/strata-machine must name the processor and list the graphics cards (none here) for setup
+    fetch.sha256(setup.py)        bin/strata-fetch must hash a file for the Python code (setup checks its downloads there)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -25,6 +26,7 @@ The script is one foreground run: the mock server it starts is a child that is s
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -184,6 +186,11 @@ def main() -> int:
         python = root / ("python/python.exe" if os.name == "nt" else "python/bin/python3")
         r = run([str(python), "-c", "from strata_control import machine as m; print(m.cpu()['name'], len(m.nvidia()), len(m.amd()))"], env, root)
         check("bin/strata-machine names the processor and lists the graphics cards", r["rc"] == 0 and bool(r["stdout"].strip()),
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+
+        r = run([str(python), "-c", "from strata_control import fetch; print(fetch.sha256('setup.py')[0])"], env, root)
+        expected = hashlib.sha256((root / "setup.py").read_bytes()).hexdigest()
+        check("bin/strata-fetch hashes a file", r["rc"] == 0 and r["stdout"].strip() == expected,
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

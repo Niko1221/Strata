@@ -217,13 +217,6 @@ pub fn write_file(file: &RenderedFile, home: &Path, options: WriteOptions) -> io
     })
 }
 
-/// The system's words for a failed file operation, without Rust's `(os error N)`.
-pub fn reason(error: &io::Error) -> String {
-    let text = error.to_string();
-    text.rsplit_once(" (os error ")
-        .map_or(text.clone(), |(words, _)| words.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -532,13 +525,5 @@ mod tests {
         assert_eq!(expand("~", home), home.to_path_buf());
         assert_eq!(expand("/etc/x", home), PathBuf::from("/etc/x"));
         assert_eq!(expand("~other/x", home), PathBuf::from("~other/x"));
-        assert_eq!(
-            reason(&io::Error::from_raw_os_error(2)),
-            io::Error::from_raw_os_error(2)
-                .to_string()
-                .split(" (os error")
-                .next()
-                .unwrap()
-        );
     }
 }

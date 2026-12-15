@@ -11,7 +11,6 @@ by `resolve_ref`, which refuses a reference that leaves the source.
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import ipaddress
 import os
@@ -28,6 +27,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
+from strata_control import fetch
 from strata_control import netpolicy
 from strata_control import tls
 
@@ -336,11 +336,7 @@ def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, 
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(CHUNK), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return fetch.sha256(path)[0]
 
 
 _PARALLEL_LOCK = threading.Lock()

@@ -1,11 +1,18 @@
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, Read, Write};
 use std::process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use serde_json::{Value, json};
 
 /// The protocol version in the command line and in every answer.
 pub const PROTOCOL: u32 = 1;
+
+/// The code of the refusal a long command gives when it was asked to stop.
+pub const STOPPED: u8 = 130;
 
 /// A refusal: the exit code the caller maps it to, and its message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +41,49 @@ impl From<String> for Refusal {
 
 /// What a command gives back: its `result`, or a refusal.
 pub type Reply = Result<Value, Refusal>;
+
+/// The system's words for a failed file operation, without Rust's `(os error N)`.
+pub fn reason(error: &io::Error) -> String {
+    let text = error.to_string();
+    text.rsplit_once(" (os error ")
+        .map_or(text.clone(), |(words, _)| words.to_owned())
+}
+
+/// Sends one event of a long command, before its answer: the line `{"protocol": 1, "event": ...}`.
+pub fn event(event: Value) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{}", json!({ "protocol": PROTOCOL, "event": event }));
+    let _ = out.flush();
+}
+
+/// Whether the caller asked a long command to stop: it does so by closing the command's input.
+#[derive(Clone)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    /// Watches the standard input: the stop is asked when it ends.
+    pub fn watch() -> Self {
+        let stop = Self(Arc::new(AtomicBool::new(false)));
+        let asked = stop.0.clone();
+        thread::spawn(move || {
+            let mut input = io::stdin();
+            let mut sink = [0; 64];
+            while matches!(input.read(&mut sink), Ok(1..)) {}
+            asked.store(true, Ordering::SeqCst);
+        });
+        stop
+    }
+
+    /// The stop has been asked.
+    pub fn asked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// The refusal of a command that stopped.
+    pub fn refusal() -> Refusal {
+        Refusal::new(STOPPED, "stopped")
+    }
+}
 
 /// Runs the command line `--strata-protocol 1 <command> <args...>` through `answer` and prints exactly one JSON object.
 /// `answer` returns None for a command or arguments it does not know; that, and any other command line, is a usage error:
@@ -106,6 +156,14 @@ mod tests {
                 "error": { "code": 4, "message": "credential rejected" },
             }))
         );
+    }
+
+    #[test]
+    fn reasons_have_no_os_error_number() {
+        let error = io::Error::from_raw_os_error(2);
+        let text = error.to_string();
+        assert_eq!(reason(&error), text.split(" (os error").next().unwrap());
+        assert_eq!(reason(&io::Error::other("plain")), "plain");
     }
 
     #[test]

@@ -1,10 +1,11 @@
 """The contract with the Terminal's Rust programs (strata_control/native_helpers.py), with stand-in programs: required and found in one place
 only, one versioned envelope, bounded, strict JSON, schema-checked. Anything that breaks the contract is an error, and so is a refusal the
 program gives within it: there is no second implementation to fall back to. The real strata-gguf is checked against the files of
-test_own_files.py, test_custom_models_0223.py and test_model_scan.py."""
+test_own_files.py, test_custom_models_0223.py and test_model_scan.py; the real strata-fetch hashes a file here (LongCommands)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from strata_control import gguf_preflight, native_helpers
+from strata_control import fetch, gguf_preflight, native_helpers
 from strata_control.profiles import ProfileError
 from tests.terminal.test_own_files import gguf_bytes
 
@@ -129,6 +130,86 @@ class Contract(unittest.TestCase):
     def test_the_general_name_never_raises(self):
         self.helper("raise SystemExit(70)\n")
         self.assertIsNone(gguf_preflight.general_name(self.model))
+
+
+@unittest.skipIf(os.name == "nt", "script stand-ins for the program; the Windows program needs a real .exe")
+class LongCommands(unittest.TestCase):
+    """native_helpers.stream: events before the answer, no time limit, and a stop asked by closing the command's input."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="strata-stream-")
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        self.programs = os.environ.get(native_helpers.DIR_ENV)        # where the real programs are (tools/check builds them elsewhere)
+        env = mock.patch.dict(os.environ, {native_helpers.DIR_ENV: str(self.dir)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def helper(self, body: str) -> None:
+        """A stand-in strata-test that runs `body` (Python) with `event` and `answer` in scope."""
+        path = self.dir / "strata-test"
+        path.write_text(f"#!{sys.executable}\n"
+                        "import json, os, sys, time\n"
+                        "def event(e): print(json.dumps({'protocol': 1, 'event': e}), flush=True)\n"
+                        "def answer(r): print(json.dumps({'protocol': 1, 'ok': True, 'result': r}), flush=True)\n"
+                        + body, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    def run_it(self, on_event=None):
+        seen = []
+        result = native_helpers.stream("test", "go", [], validate=lambda r: isinstance(r, dict),
+                                       validate_event=lambda e: isinstance(e, dict) and set(e) == {"n"},
+                                       on_event=on_event or seen.append)
+        return result, seen
+
+    def test_events_then_the_answer(self):
+        self.helper("for n in range(3):\n    event({'n': n})\nanswer({'sid': os.getsid(0)})\n")
+        result, seen = self.run_it()
+        self.assertEqual(seen, [{"n": 0}, {"n": 1}, {"n": 2}])
+        self.assertNotEqual(result["sid"], os.getsid(0))           # its own session: Ctrl+C in the terminal reaches this process only
+
+    def test_broken_streams(self):
+        for body in ("event({'other': 1})\nanswer({})\n",          # not one of its events
+                     "answer({})\nevent({'n': 1})\n",              # more after the answer
+                     "sys.stdout.write('x' * (2 << 20))\n",         # a line too long
+                     "event({'n': 1})\n",                           # no answer
+                     "print('{\"protocol\": 1, \"event\": {\"n\": NaN}}')\nanswer({})\n"):
+            self.helper(body)
+            with self.assertRaisesRegex(native_helpers.HelperError, "does not follow its protocol", msg=body):
+                self.run_it()
+
+    def test_a_refusal_keeps_its_code(self):
+        self.helper("print(json.dumps({'protocol': 1, 'ok': False, 'error': {'code': 130, 'message': 'stopped'}}))\n")
+        with self.assertRaises(native_helpers.HelperError) as caught:
+            self.run_it()
+        self.assertEqual((caught.exception.code, caught.exception.message), (native_helpers.STOPPED, "stopped"))
+
+    def test_ctrl_c_closes_its_input_and_it_ends_cleanly(self):
+        marker = self.dir / "ended.txt"
+        self.helper("event({'n': 1})\nsys.stdin.read()\n"
+                    f"open({str(marker)!r}, 'w').write('clean')\n"
+                    "print(json.dumps({'protocol': 1, 'ok': False, 'error': {'code': 130, 'message': 'stopped'}}))\n")
+
+        def interrupt(_event):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_it(interrupt)
+        self.assertEqual(marker.read_text(), "clean")
+
+    def test_the_real_strata_fetch_hashes_a_file(self):
+        with mock.patch.dict(os.environ):
+            if self.programs is None:
+                os.environ.pop(native_helpers.DIR_ENV)
+            else:
+                os.environ[native_helpers.DIR_ENV] = self.programs
+            data = os.urandom(3 << 20)
+            path = self.dir / "file.bin"
+            path.write_bytes(data)
+            seen = []
+            self.assertEqual(fetch.sha256(path, seen.append), (hashlib.sha256(data).hexdigest(), len(data)))
+            self.assertEqual(seen, [len(data)])
+            with self.assertRaisesRegex(OSError, "cannot read"):
+                fetch.sha256(self.dir / "missing.bin")
 
 
 class StrictJson(unittest.TestCase):

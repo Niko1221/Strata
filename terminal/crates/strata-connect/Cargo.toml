@@ -10,6 +10,7 @@ description = "The setup of the coding apps that talk to a Strata server: their 
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 strata-client = { path = "../strata-client" }
+strata-helper = { path = "../strata-helper" }
 
 [dev-dependencies]
 tempfile = "3.27"

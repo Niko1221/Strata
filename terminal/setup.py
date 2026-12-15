@@ -79,6 +79,7 @@ from strata_control import drafter_source
 from strata_control import state_epoch
 from strata_control import draft_layer
 from strata_control import engine_component
+from strata_control import fetch
 from strata_control import machine
 from strata_control import sysinfo
 from strata_control.discovery import in_trash
@@ -3947,25 +3948,22 @@ HASH_PROGRESS_FROM = 1 << 30    # a check of a file at least this big shows its 
 
 
 def _hash_file(s: Path, size: int, clock=time.time) -> str:
-    h = hashlib.sha256()
-    seen, last = 0, 0.0
+    """The SHA-256 of `s` (strata-fetch reads it); a file of at least HASH_PROGRESS_FROM bytes shows how far the check is."""
     big = size >= HASH_PROGRESS_FROM
     label = verify_label(s.name)
-    with open(s, "rb") as f:
-        while True:
-            b = f.read(16 << 20)
-            if not b:
-                break
-            h.update(b)
-            seen += len(b)
-            if big and clock() - last > 2:                       # a figure for the app and the Terminal: hashing 60 GB takes minutes
-                last = clock()
-                print(f"\r  checking {s.name}: {progress_figures(seen, size)}   ", end="", flush=True)   # (the text line keeps its "checking" form: the app's parser keys on it)
-                progress_event(label, seen, size)
+    last = 0.0
+
+    def seen(read: int) -> None:
+        nonlocal last
+        if big and clock() - last > 2:                           # a figure for the app and the Terminal: hashing 60 GB takes minutes
+            last = clock()
+            print(f"\r  checking {s.name}: {progress_figures(read, size)}   ", end="", flush=True)   # (the text line keeps its "checking" form: the app's parser keys on it)
+            progress_event(label, read, size)
+    digest, read = fetch.sha256(s, seen)
     if big:
-        print(f"\r  checking {s.name}: {progress_figures(seen, size)}   ")
-        progress_event(label, seen, size)                        # the last one: always sent
-    return h.hexdigest()
+        print(f"\r  checking {s.name}: {progress_figures(read, size)}   ")
+        progress_event(label, read, size)                        # the last one: always sent
+    return digest
 
 
 def own_gguf_is_whole(path: Path) -> bool:
@@ -6267,15 +6265,8 @@ def verify_engine_archive(z: Path, asset: str, base: str) -> None:
     if have != size:
         drop_download(z)
         raise UnverifiedEngine(f"{z.name} is {have:,} bytes, not the published {size:,}")
-    h = hashlib.sha256()
-    with open(z, "rb") as f:
-        while True:
-            b = f.read(16 << 20)
-            if not b:
-                break
-            h.update(b)
-    if h.hexdigest() != sha:
-        got = h.hexdigest()
+    got = fetch.sha256(z)[0]
+    if got != sha:
         drop_download(z)
         raise UnverifiedEngine(f"{z.name} has the wrong SHA-256 ({got}, expected {sha})")
     ok(f"{z.name}: SHA-256 checksum verified against GitHub's ({sha[:12]}...)")

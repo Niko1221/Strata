@@ -1167,6 +1167,17 @@ dependencies = [
  "chrono",
  "serde_json",
  "strata-client",
+ "strata-helper",
+ "tempfile",
+]
+
+[[package]]
+name = "strata-fetch"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "strata-helper",
  "tempfile",
 ]
 

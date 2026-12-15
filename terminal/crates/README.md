@@ -12,6 +12,7 @@ back to.
 | `strata-monitor` | (library) | The monitor's screens in a terminal (ratatui): Overview, Serving, Requests, Engine, Hardware, Logs and, for `strata launch`, Connect; and the plain text of `strata status`. |
 | `strata-gguf` | `strata-gguf` | Reads GGUF headers in bounded memory: `inspect` (import preview), `general-name`, `tensor-types`, `identity` (`strata scan`). Its ggml type table is `terminal/data/ggml_types.json`, which `tools/gguf_reader.py` reads too. |
 | `strata-machine` | `strata-machine` | Reads this computer: `memory` gives the total and available RAM in bytes, and the limit of a Linux container (cgroup v1 or v2), whose clean file cache counts as available. On macOS available is vm_stat's free, inactive and speculative pages; on Windows it comes from the system through `sysinfo`. Setup, `strata tune` and the split engine read the RAM only here (`strata_control/machine.py`). `cpu` gives the processor's name (/proc/cpuinfo, lscpu on Arm, the registry on Windows), the instruction sets the engine builds are chosen by (AVX-512 with VNNI and VBMI, AVX2, AVX, SSE4.2 with POPCNT, from CPUID with the OS support) and, from Linux's sysfs, the performance and efficiency cores of a hybrid CPU and the sockets; setup reads its processor there. `nvidia` lists the NVIDIA cards from nvidia-smi (number, name, memory and free memory in MiB, compute capability, driver), and `nvidia-display`, `nvidia-mode` and `nvidia-link` give one card's desktop, compute mode and PCIe link; setup reads its NVIDIA cards there. `amd <sysfs root>` lists the AMD GPUs of the kernel's KFD topology (architecture, SIMD count, product name, VRAM and GTT in bytes, PCI id) and `amd-pci <sysfs root>` the AMD display devices of class/drm; on Windows `video-controllers` lists the display adapters (Win32_VideoController, one PowerShell start, read as UTF-8) and `display-drivers` the display-class registry entries (VRAM past 4 GiB). Setup names the cards and counts an APU's unified memory from these. |
+| `strata-fetch` | `strata-fetch` | Downloads and their checks: `hash <file>` gives the SHA-256 and the size of a file, with an event after every 16 MiB (setup's and the updater's checks of what they download). |
 | `strata-helper` | (library) | The helper contract below, shared by every helper program. |
 
 ## Where the programs are
@@ -72,6 +73,11 @@ same `strata.py`.
 or `{"protocol": 1, "ok": false, "error": {"code": N, "message": "..."}}`. Any other command line is a usage error: exit 2, nothing
 on stdout. Python checks the shape of every `result`, bounds the time and the size of the answer, and shows the `message` of a
 refusal as it is.
+
+A long command (a download, the SHA-256 of tens of GB) is run by `native_helpers.stream`: no time limit, and before its answer it
+sends events, one line `{"protocol": 1, "event": {...}}` each, which Python checks and hands on as they come. It runs in its own
+process group, so Ctrl+C reaches Python only; Python then closes the command's input, which is how a stop is asked (`Stop`), and
+the command ends cleanly with the refusal 130 `stopped`.
 
 ## Rules
 

@@ -1,0 +1,18 @@
+[package]
+name = "strata-fetch"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Downloads for Strata and the SHA-256 checks of what they bring."
+
+[dependencies]
+serde_json = "1.0"
+sha2 = "0.10"
+strata-helper = { path = "../strata-helper" }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

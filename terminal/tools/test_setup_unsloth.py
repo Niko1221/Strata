@@ -113,13 +113,13 @@ class Sha256(unittest.TestCase):
         code, out = quiet(setup.verify_sha256, self.f, 6000, self.sha)
         self.assertIsNone(code, out)
         self.assertIn(f"sha256 {self.sha}", self.f.with_name(self.f.name + ".done").read_text())
-        with mock.patch("hashlib.sha256", side_effect=AssertionError("hashed again")):
+        with mock.patch.object(setup.fetch, "sha256", side_effect=AssertionError("hashed again")):
             code, out = quiet(setup.verify_sha256, self.f, 6000, self.sha)    # the mark says it was checked
         self.assertIsNone(code, out)
 
     def test_a_download_mark_alone_is_not_enough(self):
         setup.mark(self.f)                                             # the download's finish mark (a date)
-        with mock.patch("hashlib.sha256", wraps=hashlib.sha256) as h:
+        with mock.patch.object(setup.fetch, "sha256", wraps=setup.fetch.sha256) as h:      # (strata-fetch hashes the file)
             code, out = quiet(setup.verify_sha256, self.f, 6000, self.sha)
         self.assertIsNone(code, out)
         self.assertTrue(h.called)

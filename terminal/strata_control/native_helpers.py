@@ -10,6 +10,9 @@
   "..."}}``.
 * **Bounded.** A wall-clock timeout (the child is killed), at most ``MAX_OUTPUT`` bytes of output, a strict JSON parser (duplicate keys,
   NaN / Infinity and trailing data are refused), then the caller's schema check of ``result``.
+* **Long commands** (a download, the SHA-256 of tens of GB) run through ``stream``: no time limit; before the answer they send events, one
+  line ``{"protocol": 1, "event": {...}}`` each (at most ``MAX_LINE`` bytes); their input stays open, and closing it asks them to stop:
+  they end cleanly and answer the refusal ``STOPPED``.
 """
 
 from __future__ import annotations
@@ -24,7 +27,9 @@ from typing import Callable
 PROTOCOL = 1
 DIR_ENV = "STRATA_NATIVE_HELPER_DIR"
 MAX_OUTPUT = 64 << 20
+MAX_LINE = 1 << 20
 DEFAULT_TIMEOUT = 120.0
+STOPPED = 130
 
 
 class HelperError(Exception):
@@ -74,10 +79,7 @@ def parse(text: str) -> dict:
     return value
 
 
-def call(name: str, command: str, args: list[str], *, validate: Callable[[object], bool], timeout: float | None = None,
-         environ=None, env: dict[str, str] | None = None) -> dict:
-    """Run one helper command under the contract and return its validated `result`; HelperError otherwise. `env` adds variables
-    to the helper's environment (a credential goes there, never on its command line)."""
+def _checked(name: str, environ) -> Path:
     exe = program(name, environ)
     try:
         regular = stat.S_ISREG(exe.stat().st_mode)
@@ -86,6 +88,30 @@ def call(name: str, command: str, args: list[str], *, validate: Callable[[object
     if not regular:
         raise HelperError(f"{exe} is missing. Reinstall Strata; in a source checkout, build it: "
                           f"cargo install --locked --root terminal --path terminal/crates/strata-{name}")
+    return exe
+
+
+def _result(exe: Path, answer: dict, returncode: int, validate: Callable[[object], bool]) -> object:
+    """The validated `result` of a helper's answer; HelperError for its refusal or a broken answer."""
+    broken = HelperError(f"{exe.name} gave an answer that does not follow its protocol (exit {returncode})")
+    if answer.get("protocol") != PROTOCOL or type(answer.get("ok")) is not bool:
+        raise broken
+    if answer["ok"]:
+        if returncode != 0 or set(answer) != {"protocol", "ok", "result"} or not validate(answer["result"]):
+            raise broken
+        return answer["result"]
+    error = answer.get("error")
+    if set(answer) != {"protocol", "ok", "error"} or not isinstance(error, dict) or type(error.get("code")) is not int or \
+            not isinstance(error.get("message"), str) or not 1 <= error["code"] <= 255 or len(error["message"]) > 1000:
+        raise broken
+    raise HelperError(error["message"], error["code"])
+
+
+def call(name: str, command: str, args: list[str], *, validate: Callable[[object], bool], timeout: float | None = None,
+         environ=None, env: dict[str, str] | None = None) -> dict:
+    """Run one helper command under the contract and return its validated `result`; HelperError otherwise. `env` adds variables
+    to the helper's environment (a credential goes there, never on its command line)."""
+    exe = _checked(name, environ)
     argv = [str(exe), "--strata-protocol", str(PROTOCOL), command, *map(str, args)]
     try:
         done = subprocess.run(argv, capture_output=True, timeout=DEFAULT_TIMEOUT if timeout is None else timeout,
@@ -95,21 +121,64 @@ def call(name: str, command: str, args: list[str], *, validate: Callable[[object
         raise HelperError(f"{exe.name} did not answer in time") from None
     except OSError as exc:
         raise HelperError(f"{exe.name} could not be started: {exc}") from None
-    broken = HelperError(f"{exe.name} gave an answer that does not follow its protocol (exit {done.returncode})")
-    if len(done.stdout) > MAX_OUTPUT:
-        raise broken
     try:
+        if len(done.stdout) > MAX_OUTPUT:
+            raise ValueError("too long")
         answer = parse(done.stdout.decode("utf-8"))
     except (UnicodeError, ValueError):
-        raise broken from None
-    if answer.get("protocol") != PROTOCOL or type(answer.get("ok")) is not bool:
-        raise broken
-    if answer["ok"]:
-        if done.returncode != 0 or set(answer) != {"protocol", "ok", "result"} or not validate(answer["result"]):
-            raise broken
-        return answer["result"]
-    error = answer.get("error")
-    if set(answer) != {"protocol", "ok", "error"} or not isinstance(error, dict) or type(error.get("code")) is not int or \
-            not isinstance(error.get("message"), str) or not 1 <= error["code"] <= 255 or len(error["message"]) > 1000:
-        raise broken
-    raise HelperError(error["message"], error["code"])
+        raise HelperError(f"{exe.name} gave an answer that does not follow its protocol (exit {done.returncode})") from None
+    return _result(exe, answer, done.returncode, validate)
+
+
+def stream(name: str, command: str, args: list[str], *, validate: Callable[[object], bool],
+           validate_event: Callable[[object], bool], on_event: Callable[[dict], None], environ=None) -> object:
+    """Run a long helper command (no time limit) and return its validated `result`; HelperError otherwise. Each event it sends first goes
+    to `on_event` once `validate_event` accepts it. It runs in its own process group, so Ctrl+C reaches this process only: that closes the
+    command's input, it ends cleanly, and KeyboardInterrupt goes on (a second Ctrl+C stops it at once)."""
+    exe = _checked(name, environ)
+    argv = [str(exe), "--strata-protocol", str(PROTOCOL), command, *map(str, args)]
+    own_group = {} if os.name == "nt" else {"start_new_session": True}
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **own_group)
+    except OSError as exc:
+        raise HelperError(f"{exe.name} could not be started: {exc}") from None
+    answer, interrupted = None, False
+    try:
+        while True:
+            try:
+                line = proc.stdout.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                value = parse(line.decode("utf-8")) if len(line) <= MAX_LINE and answer is None else None
+                if value is None:
+                    raise ValueError("too long, or more after the answer")
+                if set(value) == {"protocol", "event"} and value["protocol"] == PROTOCOL:
+                    if not validate_event(value["event"]):
+                        raise ValueError("not one of its events")
+                    on_event(value["event"])
+                else:
+                    answer = value
+            except KeyboardInterrupt:
+                if interrupted:
+                    raise
+                interrupted = True
+                proc.stdin.close()
+        proc.wait()
+    except (UnicodeError, ValueError):
+        proc.kill()
+        proc.wait()
+        raise HelperError(f"{exe.name} gave an answer that does not follow its protocol") from None
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        proc.stdout.close()
+        if not proc.stdin.closed:
+            proc.stdin.close()
+    if interrupted:
+        raise KeyboardInterrupt
+    if answer is None:
+        raise HelperError(f"{exe.name} gave an answer that does not follow its protocol (exit {proc.returncode})")
+    return _result(exe, answer, proc.returncode, validate)
