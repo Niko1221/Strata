@@ -196,6 +196,8 @@ With `--output json` the object has the file and environment fields, `checks` (o
 `seconds`) and `checked_server`. `ok` is true only when both checks passed. The exit code is 0 when both worked and 1 otherwise;
 then `error` says which check failed or that the server could not be reached.
 
+The OpenCode setup includes image input when the running Strata server reports it for the selected model.
+
 Each configuration was tested against a Strata server at 32K context. Known limits are printed in plain words, for example:
 Claude Code needs `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; OpenCode needs `limit.input`; Hermes refuses windows under 64K unless set up
 as the config does; OpenClaw needs Node 24.16 or newer.
