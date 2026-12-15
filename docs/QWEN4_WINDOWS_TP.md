@@ -175,6 +175,40 @@ operations on the two parts of the cache.
 - FP32 is the default for all-reduce. `STRATA_EP2_AR_BF16=1` opts into
   lower precision. Compare the output distribution as well as speed.
 
+### How TP packs a window
+
+T counts rows in a verifier replay. A row can hold the current token
+or a draft proposal. The scheduler can combine slots across groups.
+At four and eight active slots, undrafted requests use four and eight
+rows. They commit recurrent state, KV and PLE in the same replay.
+MTP uses eight and sixteen rows. DFlash2 uses eight rows at four slots.
+At eight slots it shares one extra proposal row for a total of nine.
+As requests finish, more rows become available for drafts.
+Setting `STRATA_BATCH_DF2_DEFER=0` disables deferral and the extra row.
+
+Only the TP verifier extends to 16 rows. Layer Split keeps its compiled
+eight-row limit. The [layout key](../engine/include/strata/core/ep2_policy.hpp)
+(`Ep2LayoutKey`) keeps slot order and the identity flag separate so
+different layouts cannot collide. Four warps scan up to 128 routes.
+All-reduce uses stripes of two, four or eight blocks. Rank 1 can fuse
+MTP drafting across eight slots. `PleTable::prefetch_rows` starts reading
+the anchor token's PLE rows before the packed window needs them.
+
+With every expert present (`missing == 0`), TP skips placement updates
+by default. `STRATA_EP2_ADAPT=1` can force them for whole experts.
+Width splitting keeps them off.
+
+### How TP reads a long prompt
+
+When older KV cells move to RAM, each rank stages its own pages with
+`kv_stage_from_host`. This lets attention keep working on up to 256
+queries at once across all five cache formats. Resident prefill reuses
+the shared pooled index for eligible peer layers. It waits for remote
+appends when attention needs them. Where the selection fits below
+65,536 cells, it can send indices as `uint16`. On this Windows pair
+of sm_86 cards, eligible single-request runs with full expert coverage
+use a 96-slot expert ring.
+
 ## Reproduce the comparison
 
 Use the three original MTP profiles with absolute paths. Run from the
@@ -209,8 +243,8 @@ single-stream length. The concurrent phase uses 256 input tokens per slot.
 Windows 11 build 26300, two GeForce RTX 3090 cards (24 GiB each),
 driver 616.56, CUDA 13.3, mapped host transport. Qwen4-35B-A3B
 UD-Q5_K_S, prepared 40-layer trunk, all 10,240 experts resident.
-Engine revision `d060113c910e08f8cad50ae0a96e4aeca0f827e4`.
-Executable SHA-256 `53bb2a4f9bd47342d20e694b2ed7bc3b13f9aa1540e40b53ef4f2570922d9e15`.
+Engine revision `d169df352c507ebd63340eeefc029f13ff361bd6`.
+Executable SHA-256 `1b0b2e39aa39a0c8a9717dc0b66caf3b569de0b491fa7909ec5fbbbe66b8c217`.
 Layer Split starts GPU 1 at layer 23 for solo and 22 for grouped runs.
 
 The tables give **Layer Split / TP** in tokens per second. Each sampled
@@ -226,161 +260,189 @@ PP divides newly read tokens by summed engine read time. TG counts all
 tokens after each stream's first over the span from earliest first to
 latest last. E2E counts all output tokens over wall time including input.
 Draft counts sum accepted and offered tokens across the displayed rounds.
-Throughput runs used no diagnostic stamps or logit dumps.
+The nine sampled pairs and greedy references used no diagnostic stamps
+or logit dumps. One slot means 512K, four means 512K per slot and eight
+means 256K per slot. Each concurrent prompt had 256 tokens. The local
+Stage 7B evidence is under `.local_bench/stage7b/`. Each `matched`
+folder holds the pair report and both engine logs.
 
-| Draft and slots | PP | TG | E2E | Accepted/offered |
+TP generated tokens faster in eight of nine sampled configurations.
+The exception was eight undrafted slots. Layer Split can pipeline two
+groups across its two stages. TP trailed by 8.3%. For a cold
+solo request, Layer Split finished sooner in all three draft modes.
+TP had lower peaks on both cards in all nine pairs. The smallest
+difference was 24 MiB, so other desktop activity could change that result.
+
+### Sampled throughput
+
+| Run | PP | TG | E2E | Accepted/offered |
 | --- | --- | --- | --- | --- |
-| none 1x cold | 3597.4 [2838.5-3634.4] / 2649.1 [2625.0-2697.9] | 151.6 [150.8-151.8] / 152.4 [152.2-152.5] | 113.4 [105.4-113.8] / 103.5 [103.1-103.8] | - |
-| none 1x repeat | 173.2 [168.8-174.7] / 119.4 [115.9-119.4] | 151.6 [151.5-151.8] / 152.4 [152.1-152.4] | 149.5 [149.4-149.7] / 147.6 [147.2-147.7] | - |
-| none 4x | 1368.6 [1317.9-1377.8] / 1426.0 [1381.9-1431.6] | 306.0 [304.4-312.2] / 230.4 [229.2-232.3] | 290.3 [286.4-296.1] / 221.7 [219.7-223.4] | - |
-| none 8x | 1380.3 [1354.1-1385.8] / 1438.9 [1415.4-1441.6] | 392.9 [391.4-393.5] / 306.1 [303.6-308.5] | 380.3 [376.9-380.9] / 298.8 [295.6-301.1] | - |
-| none 1x greedy cold | 2742.7 / 2695.4 | 153.5 / 155.7 | 105.8 / 105.1 | - |
-| none 1x greedy repeat | 172.4 / 115.9 | 153.3 / 155.5 | 151.1 / 150.5 | - |
-| none 1x bf16 cold | 3030.5 / 2706.5 | 151.3 / 152.9 | 107.8 / 104.0 | - |
-| none 1x bf16 repeat | 173.9 / 118.0 | 151.2 / 153.1 | 149.1 / 148.2 | - |
-| mtp 1x cold | 3254.9 [2886.5-3262.2] / 2608.3 [2582.6-2649.4] | 195.6 [189.6-200.2] / 197.7 [191.2-199.5] | 129.0 [125.9-133.9] / 121.7 [118.6-122.3] | 314/365 / 295/365 |
-| mtp 1x repeat | 217.4 [215.1-218.6] / 113.3 [110.8-114.0] | 197.4 [189.8-198.9] / 196.5 [192.0-203.4] | 193.8 [186.6-195.3] / 187.9 [183.7-193.9] | 313/363 / 293/351 |
-| mtp 4x | 1345.2 [1291.6-1350.2] / 1295.4 [1257.1-1296.9] | 323.9 [319.1-329.1] / 324.5 [315.1-327.3] | 302.7 [301.8-310.3] / 305.0 [295.2-307.6] | 1277/1772 / 1282/1776 |
-| mtp 8x | 1354.4 [1328.7-1359.8] / 1302.0 [1285.1-1306.0] | 350.3 [347.6-356.3] / 310.8 [310.4-313.2] | 338.5 [337.6-345.9] / 302.0 [301.5-304.6] | 2520/3589 / 2539/3579 |
-| mtp 1x greedy cold | 2612.6 / 2653.2 | 204.7 / 215.1 | 125.0 / 128.0 | 113/123 / 113/126 |
-| mtp 1x greedy repeat | 216.2 / 111.1 | 207.0 / 215.9 | 203.1 / 205.3 | 113/122 / 111/124 |
-| mtp 1x bf16 cold | 2789.4 / 2661.5 | 195.8 / 204.4 | 124.4 / 124.5 | 106/119 / 106/126 |
-| mtp 1x bf16 repeat | 217.4 / 110.5 | 197.7 / 203.4 | 194.2 / 193.9 | 106/118 / 102/119 |
-| dflash2 1x cold | 3518.3 [2648.7-3535.3] / 2331.2 [2321.7-2360.3] | 200.8 [192.4-209.4] / 217.1 [208.5-227.1] | 133.6 [127.4-137.4] / 121.8 [119.1-124.8] | 413/724 / 430/747 |
-| dflash2 1x repeat | 203.0 [198.0-203.0] / 26.7 [26.5-26.9] | 203.0 [190.2-217.8] / 211.0 [207.2-214.4] | 199.0 [186.7-213.0] / 182.4 [179.1-184.4] | 419/740 / 404/727 |
-| dflash2 4x | 1388.1 [1325.7-1389.4] / 970.1 [949.2-970.3] | 215.8 [215.7-218.7] / 197.5 [197.1-204.1] | 208.1 [206.6-210.7] / 187.8 [187.4-193.2] | 1193/1702 / 1590/2745 |
-| dflash2 8x | 1393.5 [1367.2-1396.3] / 985.3 [977.8-987.8] | 267.6 [264.4-271.4] / 239.7 [235.0-245.9] | 262.0 [258.0-265.8] / 232.8 [228.0-238.7] | 83/115 / 2387/3336 |
-| dflash2 1x greedy cold | 3006.0 / 2388.9 | 202.7 / 249.2 | 130.6 / 131.8 | 138/224 / 160/220 |
-| dflash2 1x greedy repeat | 198.0 / 26.7 | 212.4 / 274.5 | 207.8 / 227.4 | 140/216 / 168/236 |
+| 1x none cold | 3608.8 [2983.7-3623.5] / 2644.3 [2625.0-2685.2] | 151.4 [151.3-151.4] / 162.8 [162.3-162.9] | 113.3 [107.5-113.4] / 107.9 [107.9-108.2] | - |
+| 1x none repeat | 171.7 [170.9-173.2] / 119.4 [119.0-119.8] | 151.3 [151.2-151.4] / 162.6 [162.6-162.9] | 149.2 [149.1-149.3] / 157.3 [156.9-157.5] | - |
+| 1x MTP cold | 3254.9 [2677.5-3272.1] / 2608.3 [2597.0-2669.1] | 196.0 [189.6-199.2] / 200.5 [196.2-209.4] | 129.0 [122.7-133.6] / 123.0 [121.1-125.8] | 313/365 / 298/357 |
+| 1x MTP repeat | 216.2 [216.2-217.4] / 119.0 [117.0-119.0] | 197.5 [189.8-199.1] / 205.3 [195.0-209.4] | 194.0 [186.6-195.5] / 196.0 [186.8-199.9] | 313/364 / 299/357 |
+| 1x DFlash2 cold | 3509.9 [3015.8-3532.3] / 2330.7 [2321.5-2390.3] | 200.7 [191.8-208.9] / 213.5 [206.9-228.5] | 133.3 [133.2-137.3] / 120.8 [118.9-125.2] | 413/725 / 410/685 |
+| 1x DFlash2 repeat | 199.0 [195.1-200.0] / 26.7 [26.7-26.7] | 202.8 [191.5-217.7] / 215.7 [215.4-228.8] | 198.7 [187.9-212.8] / 185.7 [185.5-195.4] | 420/739 / 411/679 |
+| 4x none | 1371.6 [1316.9-1372.8] / 1419.1 [1378.6-1431.2] | 306.8 [293.1-311.3] / 319.9 [313.0-320.7] | 291.1 [276.4-295.3] / 303.1 [295.2-303.6] | - |
+| 4x MTP | 1342.6 [1250.2-1347.9] / 1295.4 [1260.6-1299.7] | 321.5 [318.9-327.5] / 325.1 [317.7-326.4] | 301.5 [299.0-308.7] / 305.4 [297.6-306.9] | 1290/1759 / 1281/1776 |
+| 4x DFlash2 | 1379.7 [1325.1-1383.4] / 974.9 [953.5-977.6] | 220.1 [217.1-220.4] / 254.1 [251.2-256.7] | 212.0 [208.0-212.5] / 237.2 [235.7-240.5] | 1189/1685 / 1221/1704 |
+| 8x none | 1380.3 [1355.5-1384.3] / 1442.5 [1417.7-1445.3] | 389.1 [388.4-389.3] / 356.7 [350.6-357.4] | 377.0 [374.2-377.0] / 346.6 [339.9-347.3] | - |
+| 8x MTP | 1349.5 [1327.4-1355.8] / 1349.9 [1332.7-1351.3] | 347.0 [346.7-354.8] / 352.1 [352.0-355.3] | 336.7 [335.3-344.2] / 341.5 [340.6-344.5] | 2521/3587 / 2525/3592 |
+| 8x DFlash2 | 1394.1 [1367.6-1397.2] / 982.4 [971.2-984.9] | 273.8 [268.7-275.3] / 283.4 [276.8-285.8] | 268.0 [262.1-269.4] / 273.8 [267.0-276.1] | 106/143 / 726/1051 |
 
-### Whole-card memory
+Changes compare TP with Layer Split on the frozen build. The last two columns compare TP generation with the Stage 4 medians on the same workload (build `53bb2a4f`).
 
-Peaks in MiB on GPU 0, GPU 1 across the entire run, including startup,
-single-stream probes and repeats. Sampling used nvidia-smi every 100 ms.
-Delta is TP minus Layer Split per card. Groups, MTP device and logged
-CUDA or nonfinite errors use Layer Split / TP order. Width is for TP.
-Solo MTP device follows the default placement in the source. Grouped
-placement comes from the slot drafter log.
+| Run | PP | TG | E2E | Stage 4 to final TG | TG change |
+| --- | --- | --- | --- | --- | --- |
+| 1x none cold | -26.7% | +7.6% | -4.8% | 152.4 to 162.8 | +6.8% |
+| 1x none repeat | -30.4% | +7.5% | +5.4% | 152.4 to 162.6 | +6.7% |
+| 1x MTP cold | -19.9% | +2.3% | -4.7% | 197.7 to 200.5 | +1.4% |
+| 1x MTP repeat | -44.9% | +3.9% | +1.0% | 196.5 to 205.3 | +4.5% |
+| 1x DFlash2 cold | -33.6% | +6.4% | -9.4% | 217.1 to 213.5 | -1.7% |
+| 1x DFlash2 repeat | -86.6% | +6.4% | -6.5% | 211.0 to 215.7 | +2.2% |
+| 4x none | +3.5% | +4.3% | +4.1% | 230.4 to 319.9 | +38.9% |
+| 4x MTP | -3.5% | +1.1% | +1.3% | 324.5 to 325.1 | +0.2% |
+| 4x DFlash2 | -29.3% | +15.5% | +11.9% | 197.5 to 254.1 | +28.7% |
+| 8x none | +4.5% | -8.3% | -8.1% | 306.1 to 356.7 | +16.5% |
+| 8x MTP | +0.0% | +1.5% | +1.4% | 310.8 to 352.1 | +13.3% |
+| 8x DFlash2 | -29.5% | +3.5% | +2.1% | 239.7 to 283.4 | +18.2% |
 
-| Run | Layer | TP | Delta | Groups | Width | MTP device | Errors |
+### Peak memory and replay
+
+Both grouped MTP runs on TP used rank 1. Each pair of MiB values lists GPU 0, then GPU 1. Delta is TP minus Layer Split. Whole-card samples every 100 ms include startup and solo probes. Width and maximum captured T come from the TP log. Groups and logged CUDA or nonfinite errors follow Layer Split / TP order.
+
+| Run | Layer MiB | TP MiB | Delta MiB | Groups | Width | Max T | Errors |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| none 1x | 17958, 16181 | 16194, 16157 | -1764, -24 | 1 / 1 | 512 | - / - | 0 / 0 |
-| none 4x | 21800, 21243 | 21054, 19675 | -746, -1568 | 2 / 2 | 256 | - / - | 0 / 0 |
-| none 8x | 22492, 21891 | 22236, 20635 | -256, -1256 | 2 / 2 | 256 | - / - | 0 / 0 |
-| none 1x greedy | 17958, 16175 | 16194, 16151 | -1764, -24 | 1 / 1 | 512 | - / - | 0 / 0 |
-| none 1x bf16 | 17958, 16175 | 16194, 16151 | -1764, -24 | 1 / 1 | 512 | - / - | 0 / 0 |
-| mtp 1x | 17976, 17691 | 17214, 16665 | -762, -1026 | 1 / 1 | 512 | 1 / 0 | 0 / 0 |
-| mtp 4x | 21876, 22463 | 21086, 21519 | -790, -944 | 2 / 2 | 256 | 1 / 1 | 0 / 0 |
-| mtp 8x | 22716, 23449 | 22254, 22651 | -462, -798 | 2 / 2 | 256 | 1 / 1 | 0 / 0 |
-| mtp 1x greedy | 17976, 17685 | 17214, 16659 | -762, -1026 | 1 / 1 | 512 | 1 / 0 | 0 / 0 |
-| mtp 1x bf16 | 17976, 17685 | 17214, 16659 | -762, -1026 | 1 / 1 | 512 | 1 / 0 | 0 / 0 |
-| dflash2 1x | 18020, 16843 | 16622, 16359 | -1398, -484 | 1 / 1 | 512 | - / - | 0 / 0 |
-| dflash2 4x | 22292, 22441 | 21842, 19763 | -450, -2678 | 1 / 2 | 256 | - / - | 0 / 0 |
-| dflash2 8x | 22840, 23057 | 21656, 22149 | -1184, -908 | 1 / 2 | 512 | - / - | 0 / 0 |
-| dflash2 1x greedy | 18024, 16841 | 16622, 16353 | -1402, -488 | 1 / 1 | 512 | - / - | 0 / 0 |
+| 1x none | 17958, 16210 | 16194, 16186 | -1764, -24 | 1 / 1 | 512 | 3 | 0 / 0 |
+| 1x MTP | 17976, 17720 | 17214, 16694 | -762, -1026 | 1 / 1 | 512 | 4 | 0 / 0 |
+| 1x DFlash2 | 18020, 16872 | 16614, 16382 | -1406, -490 | 1 / 1 | 512 | 6 | 0 / 0 |
+| 4x none | 21800, 21278 | 21054, 19710 | -746, -1568 | 2 / 2 | 256 | 4 | 0 / 0 |
+| 4x MTP | 21894, 22510 | 21096, 21572 | -798, -938 | 2 / 2 | 256 | 8 | 0 / 0 |
+| 4x DFlash2 | 22138, 22330 | 21846, 19800 | -292, -2530 | 1 / 2 | 256 | 8 | 0 / 0 |
+| 8x none | 22510, 21940 | 22238, 20672 | -272, -1268 | 2 / 2 | 256 | 8 | 0 / 0 |
+| 8x MTP | 22720, 23494 | 22310, 22766 | -410, -728 | 2 / 2 | 256 | 16 | 0 / 0 |
+| 8x DFlash2 | 22774, 23036 | 21702, 22228 | -1072, -808 | 1 / 2 | 512 | 9 | 0 / 0 |
 
-The greedy and BF16 rows are single runs. Greedy sets temperature to zero.
-The BF16 rows use profile sampling and change only the TP reduction setting.
-The other TP runs in these tables use FP32. The DFlash2 pack was
-`qwen4-35b-a3b-dflash2.q4_0-selq4.pack` with the shipped vocabulary.
-Grouped DFlash2 used one group for Layer Split because two groups turn off
-per-slot drafts there. TP used two groups.
+### Greedy solo
 
-Cold solo TP decoded faster in all three sampled comparisons. Layer Split
-finished each cold workload faster. At four slots MTP decode was close
-(323.9 / 324.5 tok/s). At eight slots MTP fell from 350.3 to 310.8 tok/s
-with TP. Eight-slot DFlash2 had at least 5.334 / 5.544 seconds per round
-when all eight streams were generating. Layer Split offered just 115
-drafts across the three rounds. TP offered 3,336. On TP the width split
-needed 10,528 MiB per card. GPU 0 had a budget of 10,488 MiB, so the
-engine used whole experts.
+One round per mode. The three digest flags compare cold with repeat on Layer Split, cold with repeat on TP, then both outputs across modes. Peaks cover both requests.
 
-Both card peaks were lower with TP in all nine sampled pairs. The smallest
-saving was 24 MiB. Other processes and sampling intervals affect these
-numbers. They do not guarantee a saving on another run.
+| Run | PP | TG | E2E | Accepted/offered | Peak MiB | Exact L / TP / across |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1x none cold | 2837.7 / 2702.2 | 152.9 / 165.8 | 106.4 / 109.4 | - | 17958, 16210 / 16194, 16186 | yes / yes / no |
+| 1x none repeat | 168.1 / 116.6 | 153.0 / 166.0 | 150.8 / 160.4 | - | 17958, 16210 / 16194, 16186 | yes / yes / no |
+| 1x MTP cold | 2684.1 / 2668.8 | 205.3 / 213.8 | 126.4 / 127.9 | 113/123 / 109/125 | 17976, 17720 / 17214, 16694 | yes / yes / no |
+| 1x MTP repeat | 216.2 / 116.3 | 207.6 / 217.4 | 203.7 / 206.9 | 113/121 / 110/127 | 17976, 17720 / 17214, 16694 | yes / yes / no |
+| 1x DFlash2 cold | 2945.5 / 2397.0 | 203.7 / 241.5 | 130.1 / 129.9 | 138/224 / 154/223 | 18024, 16876 / 16622, 16388 | yes / yes / no |
+| 1x DFlash2 repeat | 198.0 / 26.7 | 211.4 / 251.0 | 206.9 / 211.2 | 140/216 / 154/223 | 18024, 16876 / 16622, 16388 | yes / yes / no |
 
-### Correctness checks
+### Streamed 32K MTP
 
-- The default Layer Split cold and repeat first-logit files each matched
-  their Stage 1 counterpart byte for byte (0 differences in 993,280 bytes
-  each). The comparison used the frozen build's Stage 3 captures.
-- Greedy output hashes matched cold to repeat on Layer Split for all three
-  draft modes. They differed on TP for all three. No pair passed exact
-  cross-mode agreement. The throughput checks require completed streams,
-  valid reuse and draft counts, without requiring identical output.
-- The frozen build's four-slot rank-1 MTP snapshot verification used five
-  waves of four 2,051-token requests. The last three waves reused 2,047
-  tokens in every slot, both with the MTP ring and with `--mtp-window 0`.
-  These separate checks used forced rank 1 and fixed card costs.
+One sampled round with 32,768 input tokens, 8,192 resident cells and 256 output tokens. The repeat reused 32,764 tokens.
 
-### Streamed KV and vision
+| Run | PP | TG | E2E | Accepted/offered | Peak MiB |
+| --- | --- | --- | --- | --- | --- |
+| 1x MTP cold | 5971.9 / 2803.4 | 167.2 / 175.6 | 36.4 / 19.4 | 90/112 / 94/121 | 15914, 15098 / 14330, 13866 |
+| 1x MTP repeat | 173.9 / 135.6 | 168.2 / 177.8 | 164.4 / 172.2 | 90/115 / 94/122 | 15914, 15098 / 14330, 13866 |
 
-On the 512K solo profile with MTP, a greedy 32,768-token input and
-256-token continuation crossed the 8,192-cell resident limit. Layer
-Split reported 173.5 MiB read from RAM on the reporting stage. TP logged
-86,825 / 86,784 misses on GPU 0 / 1 (174.9 / 174.8 MiB transferred)
-and zero overflows. Both outputs recognized the repeated source excerpt
-and outlined a benchmark and tests. This checks that generation continued
-through refills. It does not measure retrieval accuracy.
+The four first-logit dumps each contained 248,320 finite values.
+All four continuations outlined a concurrent benchmark and tests.
+There were no logged CUDA or nonfinite errors. This tests generation
+through refills. It does not establish long-range retrieval accuracy.
 
-The CPU vision reader used the recipe's BF16 projector, 16 threads and
-the same trunk. It encoded a 448 by 448 test image into 196 tokens.
-With `--vision`, both engines answered "The image shows a large **red
-circle** on a white background." This tests one image through the native
-embedding path. It does not cover the HTTP API.
+### Prefill scaling
 
-| Diagnostic | Layer GPU 0, 1 MiB | TP GPU 0, 1 MiB | Delta MiB | CUDA or nonfinite errors |
+PP columns give Layer Split / TP in tokens per second. One MTP request per length and mode generated 16 tokens with the recipe sampler. Each read the full prompt. Extra seconds subtract resident prompt time from streamed prompt time. The first two prompts fit inside the 8,192-cell window. Small differences can include startup and timing noise.
+
+| Input | Streamed PP | Resident PP | Layer extra s | TP extra s |
 | --- | --- | --- | --- | --- |
-| 32K input | 15914, 15063 | 14304, 13813 | -1610, -1250 | 0 / 0 |
-| Vision | 17960, 17681 | 17192, 16643 | -768, -1038 | 0 / 0 |
+| 2K | 2791.3 / 2472.2 | 2797.8 / 2531.5 | +0.002 | +0.019 |
+| 8K | 5202.6 / 2579.8 | 5208.5 / 2699.2 | +0.002 | +0.140 |
+| 16K | 5722.9 / 2672.4 | 5790.0 / 2731.8 | +0.033 | +0.133 |
+| 32K | 5944.4 / 2683.6 | 6057.4 / 2723.0 | +0.103 | +0.177 |
 
-A separate profile-sampled run used the same 32K input and resident limit
-without a logit dump. One round, 256 output tokens. The repeat reused
-32,764 tokens. Both runs had the same peaks as the 32K diagnostic and
-zero logged errors. The cold prefill slowdown outweighed faster decode.
+The earlier Stage 6 baseline took 30.609 s streamed and 12.865 s
+resident for 32K. TP streamed PP rose from 1,070.5 to 2,683.6 tok/s.
+The extra prompt time fell from 17.744 s to 0.177 s. Those earlier
+runs generated 64 tokens, so this comparison covers prompt time only.
+Dense prefill still runs on the primary GPU. Layer Split read the
+streamed 32K prompt 2.22 times as fast in this sweep.
 
-| 32K MTP | PP | TG | E2E | Accepted/offered |
+### Crossing the cache boundary
+
+TP used MTP, 10,240 input tokens, 4,096 resident cells and 64 sampled output tokens. The last two columns count finite first logits and logged errors.
+
+| KV | PP | Peak MiB | Finite | Errors |
 | --- | --- | --- | --- | --- |
-| Cold | 5960.0 / 1093.3 | 167.5 / 178.2 | 36.3 / 8.1 | 90/112 / 94/121 |
-| Repeat | 174.7 / 131.6 | 168.8 / 183.8 | 165.5 / 177.9 | 90/115 / 96/112 |
+| fp16 | 2369.0 | 14360, 13864 | 248,320 | 0 |
+| int8 | 2666.7 | 14300, 13836 | 248,320 | 0 |
+| q4_0 | 2552.7 | 14278, 13828 | 248,320 | 0 |
+| k8v4 | 2514.1 | 14298, 13832 | 248,320 | 0 |
+| fp8 | 2311.9 | 14300, 13836 | 248,320 | 0 |
 
-### Cache formats and precision
+All five continuations recognized the benchmark request and discussed
+how to implement it. These short samples check that generation continued
+across the boundary. Only the first logits were checked for finiteness.
 
-Each solo TP smoke test used MTP with a 2,048-token input, greedy
-decoding and 64 generated tokens. All 248,320 first-token logits were
-finite in every test here and in both diagnostic pairs above. Subsequent
-tokens were checked through output and error logs.
+### Vision and state checks
 
-| KV | TP peak GPU 0, 1 MiB | Tokens | CUDA or nonfinite errors |
-| --- | --- | --- | --- |
-| fp16 | 19862, 19467 | 64 | 0 |
-| int8 | 17214, 16659 | 64 | 0 |
-| q4_0 | 15944, 15297 | 64 | 0 |
-| k8v4 | 16616, 16061 | 64 | 0 |
-| fp8 | 17214, 16659 | 64 | 0 |
+The CPU encoder used 16 threads and `mmproj-BF16.gguf`. It turned a
+448 by 448 image into 196 image tokens. Both native embedding runs
+had 248,320 finite first logits and zero logged errors. This test
+did not use the HTTP API.
 
-With int8 KV the first-token KL divergence from FP32 to BF16
-all-reduce was 0.001094 nats. Both chose token 760. This compares
-one prompt across two starts with automatic placement. It cannot
-isolate rounding from placement changes or establish model quality.
+| Mode | Answer | GPU 0, 1 MiB |
+| --- | --- | --- |
+| Layer Split | The image shows a large **red circle** on a white background. | 17964, 17716 |
+| TP | The image features a large **red circle** centered on a white background. | 17188, 16678 |
+
+The Stage 7B audit checked the Stage 7A captures against the frozen
+binary hash. Layer Split's cold and repeat first logits each differed
+from Stage 1 in **0 of 993,280 bytes**. All four files had SHA-256
+`1671af2107673a08b964e885633aefd4e9595094972d995ade90f82c5c217ac5`.
+
+The ordered rank-1 MTP tests used fixed card costs and snapshot
+verification. Each ran five waves of four 2,051-token requests.
+With the ring and with `--mtp-window 0`, all 12 restored requests
+per test reused 2,047 tokens and matched their earlier 64-token
+outputs. The separate synchronous controls used a different binary.
+
+### Experiments kept out of the defaults
+
+The early estimate of an 18 to 20 percent slowdown with
+`STRATA_EP2_HC_SPLIT=1` came from different builds and output lengths
+(167.6 tok/s over 128 tokens with a diagnostic guard versus 204.6 over
+256 tokens). The frozen build's three-round solo MTP comparison
+measured a 19.7% drop in cold TG (200.5 to 160.9 tok/s) and a 21.5%
+drop on repeat (205.3 to 161.2). The split remains opt-in and requires
+a verifier capacity of eight rows or fewer.
+
+Earlier nine-prompt checks compared the distribution from FP32
+all-reduce with lower precision on the wire. The maximum KL divergence
+was 0.598 nats with FP16 and 0.626 with BF16. Both exceeded the 0.005
+limit. The FP16 trial was dropped. BF16 remains opt-in. These are
+historical comparisons recalculated from the Stage 5 and Stage 2 dumps.
+
+The local evidence includes `audit.log` for the earlier captures,
+`sweep` and `boundary` for the cache runs, `large_text.json` for the
+long outputs, `vision_layer.json` and `vision_tensor.json` for vision,
+and `hc` for the split test.
 
 ## Repository validation on Windows
 
-The full check was red. The following results include targeted reruns.
-The engine and server suites cover more than this feature.
+The Stage 7B policy executable passed. The server TP and pair harness
+unit tests passed (18 total). The settings register passed all 17
+tests, docs passed all seven checks and the app gate passed all seven.
+`git diff --check` passed. The gate needed the installed user site on
+`PYTHONPATH` so its isolated process could import pytest. The local
+logs are named `check_*.log`.
 
-| Result | Checks | Evidence and limits |
-| --- | --- | --- |
-| Passed | TP policy, server TP tests, paired harness | Native policy test passed. Both Python suites passed nine tests each. |
-| Passed | Docs, settings register, app gate | All seven docs checks passed after registering five TP switches and archiving drafts. All 17 register tests and seven app gate checks passed. |
-| Failed | CPU build | MSVC C3312 at `nv8211_rule_test.cpp` line 27 on a braced range. CTest could not run. |
-| Failed | Server | 2,666 passed and 68 skipped initially. Restoring Jinja2 fixed 111 of 114 failures. The child process record was missing, Ultra file detection returned false and a catalog default was 1 instead of 9. |
-| Failed | Terminal | After resolving collection dependencies, 5,859 passed, 169 skipped and 337 failed. Retrying those failures without inaccessible search paths gave 287 passes, five skips and 45 failures. They include Windows privilege errors, feed and UI failures. |
-| Failed | Snapshot | The suite exceeded its timeout. Four missing-dependency cases passed on retry. Two Arc A750 snapshots still differed on the SYCL backend argument. |
-| Failed | Python tools | The process stopped at 43% without a test summary. The cause is unresolved. The paired harness and feed-model tests passed together (46 tests). |
-| Not run | Host typecheck, tests and build | npm could not fetch dependencies (EACCES). |
-| Not run | Optional Python, native HIP, Metal and SYCL | The optional fixture needs separate lab files. Native backend builds were outside this frozen Windows CUDA run. |
-
-The failing CPU test and the server, Terminal and snapshot test sources
-were unchanged across the three engine commits. No clean upstream rerun
-established that every remaining failure predates the branch.
+The full `python tools/check` run from Stage 4 remains unresolved.
+Stage 7B ran the targeted checks above. The earlier CPU build hit
+MSVC C3312 in `nv8211_rule_test.cpp`. Server and Terminal failures
+remained after dependency fixes. Two Arc A750 snapshots still differed.
+The tools suite stopped without a summary. npm could not fetch the host
+dependencies. The optional fixture needs separate lab files. A clean
+upstream comparison has yet to establish which failures predate this
+branch. Native HIP, Metal and SYCL toolchains were unavailable on this
+Windows CUDA host.

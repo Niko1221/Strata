@@ -2649,13 +2649,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18315,
+     "line": 8709,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -2670,7 +2670,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "program",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "note": "On by default. Skip DFlash2 drafting for slots without proposal rows. Eight-slot TP reserves one extra row for a proposal. A value starting with 0 disables deferral and this reservation.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -9611,7 +9611,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ep2_policy.hpp",
-     "line": 248,
+     "line": 274,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -9627,7 +9627,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "core",
-   "note": "Adjust expert placement at run time. Disabled by default in deterministic and reference check modes.",
+   "note": "Adjust whole-expert placement at run time. Off by default with full coverage, deterministic mode or reference checks. A nonempty value overrides that default (zero disables it). Width splitting always disables adaptation.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -9941,7 +9941,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/ep2_policy.hpp",
-     "line": 209,
+     "line": 235,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -9957,7 +9957,7 @@
    "doc_mentions": [],
    "status": "research",
    "owner": "core",
-   "note": "Split hyper-connection work between cards.",
+   "note": "Opt in to splitting Q8_0 hyper-connections on compatible models. Requires a verifier capacity of at most eight rows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25256,7 +25256,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 6043,
+     "line": 5951,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 6254,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -25283,7 +25289,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "prefill",
-   "note": "[reviewed] Code: debug check, \"Debug: syncs per layer\". [src/prefill/prefill.cpp]",
+   "note": "Presence enables a per-layer debug comparison of FP16 and FP32 index selections. It also disables shared pooled-index reuse in split prefill.",
    "retire_after": "",
    "retired_in": ""
   },
