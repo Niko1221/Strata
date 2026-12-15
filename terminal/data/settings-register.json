@@ -1102,7 +1102,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:637"
+    "docs/INTEL.md:638"
    ],
    "first_commit": "ab06bb8473",
    "first_date": "2026-12-08",
@@ -1966,8 +1966,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:606",
-    "docs/INTEL.md:633"
+    "docs/INTEL.md:607",
+    "docs/INTEL.md:634"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -2162,9 +2162,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:467",
-    "docs/INTEL.md:567",
-    "docs/INTEL.md:568"
+    "docs/INTEL.md:468",
+    "docs/INTEL.md:568",
+    "docs/INTEL.md:569"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -2281,7 +2281,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1461",
-    "docs/INTEL.md:638"
+    "docs/INTEL.md:639"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -2324,7 +2324,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1466",
-    "docs/INTEL.md:638",
+    "docs/INTEL.md:639",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:341"
    ],
    "first_commit": "4058aa782b",
@@ -3000,7 +3000,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:48",
-    "docs/INTEL.md:660"
+    "docs/INTEL.md:661"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3189,7 +3189,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7560,
+     "line": 7562,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -3236,7 +3236,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:631"
+    "docs/INTEL.md:632"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -4896,7 +4896,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5054,
+     "line": 5056,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4963,7 +4963,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6388,
+     "line": 6390,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5002,7 +5002,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6701,
+     "line": 6703,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5108,7 +5108,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:222",
-    "docs/INTEL.md:456"
+    "docs/INTEL.md:457"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -6110,7 +6110,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6100,
+     "line": 6102,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6191,7 +6191,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:544",
-    "docs/INTEL.md:473",
+    "docs/INTEL.md:474",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:3",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:93",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:58",
@@ -10094,8 +10094,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:657",
-    "docs/INTEL.md:659"
+    "docs/INTEL.md:658",
+    "docs/INTEL.md:660"
    ],
    "first_commit": "97d1aa08e3",
    "first_date": "2026-12-08",
@@ -10130,7 +10130,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:657"
+    "docs/INTEL.md:658"
    ],
    "first_commit": "97d1aa08e3",
    "first_date": "2026-12-08",
@@ -10165,7 +10165,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:658"
+    "docs/INTEL.md:659"
    ],
    "first_commit": "97d1aa08e3",
    "first_date": "2026-12-08",
@@ -10200,7 +10200,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:658"
+    "docs/INTEL.md:659"
    ],
    "first_commit": "97d1aa08e3",
    "first_date": "2026-12-08",
@@ -10247,7 +10247,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:659"
+    "docs/INTEL.md:660"
    ],
    "first_commit": "97d1aa08e3",
    "first_date": "2026-12-08",
@@ -10282,7 +10282,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:659"
+    "docs/INTEL.md:660"
    ],
    "first_commit": "97d1aa08e3",
    "first_date": "2026-12-08",
@@ -11133,7 +11133,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:469"
+    "docs/INTEL.md:470"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11766,7 +11766,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:463"
+    "docs/INTEL.md:464"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11949,7 +11949,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6335,
+     "line": 6337,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13111,7 +13111,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:546"
+    "docs/INTEL.md:547"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13954,9 +13954,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:276",
-    "docs/INTEL.md:454",
-    "docs/INTEL.md:551",
-    "docs/INTEL.md:565"
+    "docs/INTEL.md:455",
+    "docs/INTEL.md:552",
+    "docs/INTEL.md:566"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -15317,7 +15317,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:635",
+    "docs/INTEL.md:636",
     "docs/bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md:82"
    ],
    "first_commit": "d31256b79d",
@@ -18066,7 +18066,7 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:325",
     "docs/AMD_HIP.md:818",
-    "docs/INTEL.md:634",
+    "docs/INTEL.md:635",
     "docs/LOOPED_ADAPTER.md:66",
     "docs/MAC.md:145",
     "docs/MAC.md:296",
@@ -24839,7 +24839,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:660"
+    "docs/INTEL.md:661"
    ],
    "first_commit": "a8fadb672b",
    "first_date": "2026-12-08",
@@ -36746,7 +36746,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:468"
+    "docs/INTEL.md:469"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -36948,7 +36948,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:630"
+    "docs/INTEL.md:631"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -36983,7 +36983,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:630"
+    "docs/INTEL.md:631"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -42175,13 +42175,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4996,
+     "line": 4998,
      "backend": "hip",
      "fn": "env_on"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5640,
+     "line": 5642,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -42329,7 +42329,7 @@
    "doc_mentions": [
     "docs/INTEL.md:224",
     "docs/INTEL.md:440",
-    "docs/INTEL.md:461",
+    "docs/INTEL.md:462",
     "docs/INTEL_ARC.md:191"
    ],
    "first_commit": "4058aa782b",
@@ -42614,13 +42614,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4592,
+     "line": 4594,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6075,
+     "line": 6077,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -42778,7 +42778,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6370,
+     "line": 6372,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -46172,7 +46172,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:639"
+    "docs/INTEL.md:640"
    ],
    "first_commit": "2f48dc4c57",
    "first_date": "2026-12-08",
@@ -46215,7 +46215,7 @@
    "doc_mentions": [
     "docs/INTEL.md:134",
     "docs/INTEL.md:449",
-    "docs/INTEL.md:461",
+    "docs/INTEL.md:462",
     "docs/INTEL_ARC.md:64",
     "docs/INTEL_ARC.md:147",
     "docs/INTEL_ARC.md:191",
@@ -46256,7 +46256,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:640"
+    "docs/INTEL.md:641"
    ],
    "first_commit": "2f48dc4c57",
    "first_date": "2026-12-08",
@@ -46836,7 +46836,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:464"
+    "docs/INTEL.md:465"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -47212,7 +47212,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:629"
+    "docs/INTEL.md:630"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -47253,7 +47253,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:465"
+    "docs/INTEL.md:466"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -47540,7 +47540,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:464"
+    "docs/INTEL.md:465"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -48876,7 +48876,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 8210,
+     "line": 8212,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48911,7 +48911,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 8221,
+     "line": 8223,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51070,7 +51070,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1297",
-    "docs/INTEL.md:645"
+    "docs/INTEL.md:646"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -51091,7 +51091,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6216,
+     "line": 6218,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52774,7 +52774,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:636"
+    "docs/INTEL.md:637"
    ],
    "first_commit": "ab06bb8473",
    "first_date": "2026-12-08",
@@ -54515,6 +54515,41 @@
    "status": "opt-in",
    "owner": "sycl/prefill",
    "note": "[reviewed] Int8 prompt path on B70, +20% at 1K prompt, identical output. [phaseA-tests/notes-151-b70.md:15]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_KQ_GROUP",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 382,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:453"
+   ],
+   "first_commit": "1fdb22f896",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "d78572329d",
+   "last_date": "2026-12-15",
+   "status": "rollback",
+   "owner": "sycl/prefill",
+   "note": "[reviewed] The kquants' (GSQ-RCO-Q3_K_XXS / Q3_K / Q3_K_XL / Q4_K_S) Q2_K / Q3_K / Q2_0 expert layers on the grouped XMX GEMM on Battlemage. Default: on in builds without oneMKL (STRATA_SYCL_NO_ONEMKL: the Windows package), off in oneMKL builds; =0 off (one expert at a time), =1 on (also in a oneMKL build, not measured there); STRATA_PF_XMX set decides alone. Only those four builds have such layers (kq_group_test pins 91 published layouts). B70: prompt x1.07-x2.5, golden and greedy ids identical. [phaseA-tests/pr0232/QUANTS-RESULTS.md, B70 follow-up]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56339,7 +56374,8 @@
    "doc_mentions": [
     "docs/INTEL.md:278",
     "docs/INTEL.md:452",
-    "docs/INTEL.md:570",
+    "docs/INTEL.md:453",
+    "docs/INTEL.md:571",
     "docs/release-notes-0.2.0.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -59472,7 +59508,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:210",
-    "docs/INTEL.md:460"
+    "docs/INTEL.md:461"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -60116,7 +60152,7 @@
     "docs/AMD_HIP_PERFORMANCE.md:15",
     "docs/AMD_HIP_PERFORMANCE.md:19",
     "docs/INTEL.md:247",
-    "docs/INTEL.md:458",
+    "docs/INTEL.md:459",
     "docs/INTEL_INT8_EXPERTS.md:15",
     "docs/INTEL_INT8_EXPERTS.md:16",
     "docs/INTEL_INT8_EXPERTS.md:18",
@@ -60541,7 +60577,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:459"
+    "docs/INTEL.md:460"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62133,7 +62169,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:627"
+    "docs/INTEL.md:628"
    ],
    "first_commit": "71e109b844",
    "first_date": "2026-12-08",
@@ -62252,8 +62288,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:422",
-    "docs/INTEL.md:470",
-    "docs/INTEL.md:566"
+    "docs/INTEL.md:471",
+    "docs/INTEL.md:567"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -62514,7 +62550,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1300",
-    "docs/INTEL.md:660"
+    "docs/INTEL.md:661"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -67636,7 +67672,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:466"
+    "docs/INTEL.md:467"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -69070,7 +69106,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:633"
+    "docs/INTEL.md:634"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -69343,7 +69379,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:632"
+    "docs/INTEL.md:633"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -78568,7 +78604,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:626"
+    "docs/INTEL.md:627"
    ],
    "first_commit": "71e109b844",
    "first_date": "2026-12-08",
@@ -83917,7 +83953,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:649"
+    "docs/INTEL.md:650"
    ],
    "first_commit": "e657550b28",
    "first_date": "2026-12-08",
@@ -83952,7 +83988,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:455"
+    "docs/INTEL.md:456"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -84093,7 +84129,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:160",
-    "docs/INTEL.md:471"
+    "docs/INTEL.md:472"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -84470,7 +84506,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:646"
+    "docs/INTEL.md:647"
    ],
    "first_commit": "d086997d77",
    "first_date": "2026-12-08",
@@ -84512,7 +84548,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:326",
-    "docs/INTEL.md:453"
+    "docs/INTEL.md:454"
    ],
    "first_commit": "9b61b6918f",
    "first_date": "2026-11-23",
@@ -84763,7 +84799,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:625"
+    "docs/INTEL.md:626"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -87123,7 +87159,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:648",
+    "docs/INTEL.md:649",
     "docs/INTEL_ARC.md:188"
    ],
    "first_commit": "e657550b28",
@@ -87635,7 +87671,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5659,
+     "line": 5661,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -88218,7 +88254,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:462"
+    "docs/INTEL.md:463"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -88248,19 +88284,19 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4892,
+     "line": 4894,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4920,
+     "line": 4922,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4931,
+     "line": 4933,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -88648,7 +88684,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5813,
+     "line": 5815,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89236,7 +89272,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:644"
+    "docs/INTEL.md:645"
    ],
    "first_commit": "ab06bb8473",
    "first_date": "2026-12-08",
