@@ -346,7 +346,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         profile = folder / qwen4_family.GGUF_PROFILE_FILE
         if not profile.is_file():
             try:
-                qwen4_family.write_uniform_profile(profile)
+                qwen4_family.write_uniform_profile(profile, backend=backend)
             except OSError:
                 profile = None
         # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them

@@ -15,7 +15,9 @@ struct GemvArgs {
     uint y_stride;   // floats between tokens' y rows
 };
 
-constant int NTOK [[function_constant(0)]];   // tokens of the window (1..8): the token loops are specialised
+constant int NTOK [[function_constant(0)]];   // tokens of the window (1..8; or 1..16 via wide gemv_w16 under STRATA_KQP_METAL_ON): the token loops are specialised
+// Keep stock gemv/gemv_pair/gemv16/gemv_cat/gemv_x at [8] so T=1..8 pays ZERO extra register pressure on Apple M-series!
+#define GEMV_MAXT 8
 // a bench probe (function constant 9): 1 = tokens past the first reuse token 0's x (no load; wrong values),
 // 2 = tokens past the first skip the combine (wrong values)
 constant int GEMV_PROBE [[function_constant(9)]];
@@ -46,7 +48,7 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
         y += ulong(tg.y) * GEMV_HY;
     }
     threadgroup uint tab[fmt<F>::TAB];
-    threadgroup float red[KS > 1 ? KS * RS * RG * NR * 8 : 1];
+    threadgroup float red[KS > 1 ? KS * RS * RG * NR * GEMV_MAXT : 1];
     load_tab<F>(tab, tid, SG * 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int ks = sg / RS, rs = sg % RS;
@@ -55,7 +57,7 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
     const int row0 = int(tg.x) * RS * RG * NR + lrow0;
     const int U = int(a.n_in) / UNIT;
     const int u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
-    float acc[NR][8];
+    float acc[NR][GEMV_MAXT];
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NTOK; ++t) acc[r][t] = 0.0f;
     device const uchar* rp[NR];
@@ -93,7 +95,7 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
             if (KS == 1) {
                 if (li == 0 && row0 + r < int(a.n_out)) y[t * int(a.y_stride) + row0 + r] = v;
             } else if (li == 0) {
-                red[(ks * RPT + lrow0 + r) * 8 + t] = v;
+                red[(ks * RPT + lrow0 + r) * GEMV_MAXT + t] = v;
             }
         }
     if (KS > 1) {
@@ -102,7 +104,7 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
             for (int r = 0; r < NR; ++r)
                 for (int t = 0; t < NTOK; ++t) {
                     float v = 0.0f;
-                    for (int k = 0; k < KS; ++k) v += red[(k * RPT + lrow0 + r) * 8 + t];
+                    for (int k = 0; k < KS; ++k) v += red[(k * RPT + lrow0 + r) * GEMV_MAXT + t];
                     if (row0 + r < int(a.n_out)) y[t * int(a.y_stride) + row0 + r] = v;
                 }
     }
@@ -143,8 +145,8 @@ kernel void gemv_pair(device const uchar* Wg [[buffer(0)]], device const float* 
     device const uchar* rg = Wg + ulong(rr) * a.row_bytes;
     device const uchar* ru = Wu + ulong(rr) * rb_up;
     const int s16n = int(a.n_in) / 16;
-    float ag[8], au[8];
-    for (int t = 0; t < 8; ++t) ag[t] = au[t] = 0.0f;
+    float ag[GEMV_MAXT], au[GEMV_MAXT];
+    for (int t = 0; t < NTOK; ++t) ag[t] = au[t] = 0.0f;
     for (int u = li; u < int(a.n_in) / U1; u += LPR) {
         float q[U1];
         float4 sc;
@@ -189,7 +191,7 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
                    ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int UNIT = fmt<F>::UNIT, RS = SG / KS, RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    threadgroup float red[KS > 1 ? KS * RS * RG * NR * 8 : 1];
+    threadgroup float red[KS > 1 ? KS * RS * RG * NR * GEMV_MAXT : 1];
     load_tab<F>(tab, tid, SG * 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int ks = sg / RS, rs = sg % RS;
@@ -198,7 +200,7 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
     const int row0 = int(tg.x) * RS * RG * NR + lrow0;
     const int U = int(a.n_in) / UNIT;
     const int u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
-    float acc[NR][8];
+    float acc[NR][GEMV_MAXT];
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NTOK; ++t) acc[r][t] = 0.0f;
     device const uchar* rp[NR];
@@ -222,7 +224,7 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
             if (KS == 1) {
                 if (li == 0 && row0 + r < int(a.n_out)) y[t * int(a.y_stride) + row0 + r] = v;
             } else if (li == 0) {
-                red[(ks * RPT + lrow0 + r) * 8 + t] = v;
+                red[(ks * RPT + lrow0 + r) * GEMV_MAXT + t] = v;
             }
         }
     if (KS > 1) {
@@ -231,7 +233,7 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
             for (int r = 0; r < NR; ++r)
                 for (int t = 0; t < NTOK; ++t) {
                     float v = 0.0f;
-                    for (int k = 0; k < KS; ++k) v += red[(k * RPT + lrow0 + r) * 8 + t];
+                    for (int k = 0; k < KS; ++k) v += red[(k * RPT + lrow0 + r) * GEMV_MAXT + t];
                     if (row0 + r < int(a.n_out)) y[t * int(a.y_stride) + row0 + r] = v;
                 }
     }
@@ -261,7 +263,7 @@ kernel void gemv_cat(device const uchar* W [[buffer(0)]], device const float* xp
     const int li = lane % LPR;
     const int row0 = int(tg.x) * SG * RG * NR + (sg * RG + lane / LPR) * NR;
     const int U = int(a.n_in) / UNIT, sp = int(n_split);
-    float acc[NR][8];
+    float acc[NR][GEMV_MAXT];
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NTOK; ++t) acc[r][t] = 0.0f;
     device const uchar* rp[NR];
@@ -321,7 +323,7 @@ kernel void gemv_x(device const uchar* W [[buffer(0)]], device const float* xp [
     const int li = lane % LPR;
     const int row0 = int(tg.x) * SG * RG * NR + (sg * RG + lane / LPR) * NR;
     const int U = n / UNIT;
-    float acc[NR][8];
+    float acc[NR][GEMV_MAXT];
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NTOK; ++t) acc[r][t] = 0.0f;
     device const uchar* rp[NR];
@@ -347,3 +349,180 @@ kernel void gemv_x(device const uchar* W [[buffer(0)]], device const float* xp [
                    GVX(F, 4, 2, 4) GVX(F, 16, 2, 8) GVX(F, 8, 2, 8) GVX(F, 16, 4, 4) GVX(F, 32, 2, 8) GVX(F, 2, 2, 4)
 GVX_SET(T_BF16) GVX_SET(T_Q8_0) GVX_SET(T_Q4_0) GVX_SET(T_Q5_0) GVX_SET(T_IQ4_NL) GVX_SET(T_IQ4_XS) GVX_SET(T_Q2_0)
 GVX_SET(T_IQ3_XXS) GVX_SET(T_IQ3_S) GVX_SET(T_Q2_K) GVX_SET(T_Q3_K) GVX_SET(T_Q4_K) GVX_SET(T_Q5_K) GVX_SET(T_Q6_K) GVX_SET(T_NVFP4)
+
+#ifdef STRATA_KQP_METAL_ON
+// Wide dense GEMV for NTOK = 9..16 batch windows ONLY (leaves stock gemv's [8] registers untouched for T=1..8).
+// Loops over tokens in chunks of 8 (zero register spill, exact same arithmetic & lane_sum order as gemv).
+template <int F, int LPR, int NR, int SG, int KS>
+kernel void gemv_w16(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
+                     device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int UNIT = fmt<F>::UNIT, RS = SG / KS, RG = 32 / LPR;
+    if (gemv_heads) {
+        W += ulong(tg.y) * GEMV_HW;
+        xp += ulong(tg.y) * GEMV_HX;
+        s16 += ulong(tg.y) * GEMV_HX;
+        y += ulong(tg.y) * GEMV_HY;
+    }
+    threadgroup uint tab[fmt<F>::TAB];
+    threadgroup float red[KS > 1 ? KS * RS * RG * NR * 8 : 1];
+    load_tab<F>(tab, tid, SG * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int ks = sg / RS, rs = sg % RS;
+    const int li = lane % LPR;
+    const int lrow0 = (rs * RG + lane / LPR) * NR;
+    const int row0 = int(tg.x) * RS * RG * NR + lrow0;
+    const int U = int(a.n_in) / UNIT;
+    const int u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
+    device const uchar* rp[NR];
+    for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
+    const int s16n = int(a.n_in) / 16;
+    constexpr int RPT = RS * RG * NR;
+    for (int t0 = 0; t0 < NTOK; t0 += 8) {
+        const int tn = min(8, NTOK - t0);
+        float acc[NR][8];
+        for (int r = 0; r < NR; ++r)
+            for (int t = 0; t < tn; ++t) acc[r][t] = 0.0f;
+        for (int u = u0 + li; u < u1; u += LPR) {
+            float q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec<F>::run(rp[r], u, q[r], sc[r], tab);
+            float xs[UNIT], xsum[2];
+            for (int t = 0; t < tn; ++t) {
+                X<F>::load(xp + (t0 + t) * int(a.x_stride), s16 + (t0 + t) * s16n, u, xs, xsum);
+                for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+            }
+        }
+        for (int r = 0; r < NR; ++r)
+            for (int t = 0; t < tn; ++t) {
+                const float v = lane_sum<LPR>(acc[r][t]);
+                if (KS == 1) {
+                    if (li == 0 && row0 + r < int(a.n_out)) y[(t0 + t) * int(a.y_stride) + row0 + r] = v;
+                } else if (li == 0) {
+                    red[(ks * RPT + lrow0 + r) * 8 + t] = v;
+                }
+            }
+        if (KS > 1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (ks == 0 && li == 0)
+                for (int r = 0; r < NR; ++r)
+                    for (int t = 0; t < tn; ++t) {
+                        float v = 0.0f;
+                        for (int k = 0; k < KS; ++k) v += red[(k * RPT + lrow0 + r) * 8 + t];
+                        if (row0 + r < int(a.n_out)) y[(t0 + t) * int(a.y_stride) + row0 + r] = v;
+                    }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+#define GVW(F, L, R, S, K) template [[host_name("gemvw_" #F "_" #L "_" #R "_" #S "_" #K)]] kernel decltype(gemv_w16<F, L, R, S, K>) gemv_w16<F, L, R, S, K>;
+#define GVW_SET(F) GVW(F, 32, 1, 4, 1) GVW(F, 32, 2, 4, 1) GVW(F, 16, 1, 4, 1) GVW(F, 16, 2, 4, 1) GVW(F, 8, 1, 4, 1) \
+                   GVW(F, 8, 2, 4, 1) GVW(F, 4, 2, 4, 1) GVW(F, 4, 1, 4, 1) GVW(F, 32, 1, 8, 2) GVW(F, 32, 2, 4, 2)
+GVW_SET(T_F32) GVW_SET(T_BF16) GVW_SET(T_Q8_0) GVW_SET(T_Q4_0) GVW_SET(T_Q5_0) GVW_SET(T_IQ4_NL) GVW_SET(T_IQ4_XS)
+GVW_SET(T_Q2_0) GVW_SET(T_Q2_0R) GVW_SET(T_Q2_K) GVW_SET(T_Q3_K) GVW_SET(T_Q4_K) GVW_SET(T_Q5_K) GVW_SET(T_Q6_K) GVW_SET(T_NVFP4)
+
+template <int F, int LPR, int NR, int SG>
+kernel void gemv_cat_w16(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
+                         device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
+                         device const uchar* W2 [[buffer(5)]], device float* y2 [[buffer(6)]], constant uint& n_split [[buffer(7)]],
+                         uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int UNIT = fmt<F>::UNIT, RG = 32 / LPR;
+    threadgroup uint tab[fmt<F>::TAB];
+    load_tab<F>(tab, tid, SG * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int li = lane % LPR;
+    const int row0 = int(tg.x) * SG * RG * NR + (sg * RG + lane / LPR) * NR;
+    const int U = int(a.n_in) / UNIT, sp = int(n_split);
+    device const uchar* rp[NR];
+    for (int r = 0; r < NR; ++r) {
+        const int row = min(row0 + r, int(a.n_out) - 1);
+        rp[r] = row < sp ? W + (ulong)row * a.row_bytes : W2 + (ulong)(row - sp) * a.row_bytes;
+    }
+    const int s16n = int(a.n_in) / 16;
+    for (int t0 = 0; t0 < NTOK; t0 += 8) {
+        const int tn = min(8, NTOK - t0);
+        float acc[NR][8];
+        for (int r = 0; r < NR; ++r)
+            for (int t = 0; t < tn; ++t) acc[r][t] = 0.0f;
+        for (int u = li; u < U; u += LPR) {
+            float q[NR][UNIT];
+            float4 sc[NR];
+            for (int r = 0; r < NR; ++r) Dec<F>::run(rp[r], u, q[r], sc[r], tab);
+            for (int t = 0; t < tn; ++t) {
+                float xs[UNIT], xsum[2];
+                X<F>::load(xp + (t0 + t) * int(a.x_stride), s16 + (t0 + t) * s16n, u, xs, xsum);
+                for (int r = 0; r < NR; ++r) acc[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
+            }
+        }
+        for (int r = 0; r < NR; ++r)
+            for (int t = 0; t < tn; ++t) {
+                const float v = lane_sum<LPR>(acc[r][t]);
+                const int row = row0 + r;
+                if (li == 0 && row < int(a.n_out)) {
+                    if (row < sp) y[(t0 + t) * int(a.y_stride) + row] = v;
+                    else y2[(t0 + t) * int(a.y_stride) + row - sp] = v;
+                }
+            }
+    }
+}
+#define GVCW_(F, L, R, S) template [[host_name("gemvcw_" #F "_" #L "_" #R "_" #S)]] kernel decltype(gemv_cat_w16<F, L, R, S>) gemv_cat_w16<F, L, R, S>;
+#define GVCW(F, L, R, S) GVCW_(F, L, R, S)
+GVCW(T_BF16, 32, 1, 4) GVCW(T_BF16, 32, 1, 8) GVCW(T_BF16, 16, 1, 4) GVCW(T_BF16, 32, 2, 4)
+GVCW(T_F32, 32, 1, 4) GVCW(T_F32, 32, 1, 8) GVCW(T_F32, 16, 1, 4) GVCW(T_F32, 32, 2, 4)
+
+template <int F1, int F2, int LPR, int SG>
+kernel void gemv_pair_w16(device const uchar* Wg [[buffer(0)]], device const float* xg [[buffer(1)]],
+                          device const uchar* Wu [[buffer(2)]], device const float* xu [[buffer(3)]],
+                          device const float* s16 [[buffer(4)]], device float* h [[buffer(5)]],
+                          constant GemvArgs& a [[buffer(6)]], constant uint& rb_up [[buffer(7)]],
+                          uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int U1 = fmt<F1>::UNIT, U2 = fmt<F2>::UNIT, RG = 32 / LPR;
+    threadgroup uint tab1[fmt<F1>::TAB];
+    threadgroup uint tab2[fmt<F2>::TAB];
+    load_tab<F1>(tab1, tid, SG * 32);
+    load_tab<F2>(tab2, tid, SG * 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int li = lane % LPR;
+    const int row = (int(tg.x) * SG + sg) * RG + lane / LPR;
+    const int rr = min(row, int(a.n_out) - 1);
+    device const uchar* rg = Wg + ulong(rr) * a.row_bytes;
+    device const uchar* ru = Wu + ulong(rr) * rb_up;
+    const int s16n = int(a.n_in) / 16;
+    for (int t0 = 0; t0 < NTOK; t0 += 8) {
+        const int tn = min(8, NTOK - t0);
+        float ag[8], au[8];
+        for (int t = 0; t < tn; ++t) ag[t] = au[t] = 0.0f;
+        for (int u = li; u < int(a.n_in) / U1; u += LPR) {
+            float q[U1];
+            float4 sc;
+            Dec<F1>::run(rg, u, q, sc, tab1);
+            for (int t = 0; t < tn; ++t) {
+                float xs[U1], xsum[2];
+                X<F1>::load(xg + (t0 + t) * int(a.x_stride), s16 + (t0 + t) * s16n, u, xs, xsum);
+                ag[t] += unit_combine<U1>(q, sc, xs, xsum);
+            }
+        }
+        for (int u = li; u < int(a.n_in) / U2; u += LPR) {
+            float q[U2];
+            float4 sc;
+            Dec<F2>::run(ru, u, q, sc, tab2);
+            for (int t = 0; t < tn; ++t) {
+                float xs[U2], xsum[2];
+                X<F2>::load(xu + (t0 + t) * int(a.x_stride), s16 + (t0 + t) * s16n, u, xs, xsum);
+                au[t] += unit_combine<U2>(q, sc, xs, xsum);
+            }
+        }
+        for (int t = 0; t < tn; ++t) {
+            const float gv = lane_sum<LPR>(ag[t]), uv = lane_sum<LPR>(au[t]);
+            if (li == 0 && row < int(a.n_out)) h[(t0 + t) * int(a.y_stride) + row] = gv / (1.0f + exp(-gv)) * uv;
+        }
+    }
+}
+#define GPW_(F1, F2) template [[host_name("gemv_pair_w_" #F1 "_" #F2)]] kernel decltype(gemv_pair_w16<F1, F2, 32, 4>) gemv_pair_w16<F1, F2, 32, 4>;
+#define GPW(F1, F2) GPW_(F1, F2)
+#define GPW_ROW(F1) GPW(F1, T_Q2_0) GPW(F1, T_Q2_K) GPW(F1, T_Q3_K) GPW(F1, T_Q4_K) GPW(F1, T_Q5_K) GPW(F1, T_Q6_K) GPW(F1, T_IQ4_XS) GPW(F1, T_Q8_0)
+GPW_ROW(T_Q2_0) GPW_ROW(T_Q2_K) GPW_ROW(T_Q3_K) GPW_ROW(T_Q4_K) GPW_ROW(T_Q5_K) GPW_ROW(T_Q6_K) GPW_ROW(T_IQ4_XS) GPW_ROW(T_Q8_0)
+#endif   // STRATA_KQP_METAL_ON

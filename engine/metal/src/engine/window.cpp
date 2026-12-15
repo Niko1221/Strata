@@ -34,6 +34,8 @@
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/q4_arch_switch.hpp"
+#include "strata/core/kqp_switches.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -130,7 +132,8 @@ std::string kq_down_prelude(const gguf::File& f) {
 }
 
 namespace geo = strata_metal::geo;   // engine/geo.h: the shape this build is compiled for (kCompiledGeometry); Flash-Next's numbers by default
-constexpr int N = geo::N, HC = geo::HC, LR = geo::LR, NFF = geo::NFF, TOPK = geo::TOPK, NEXP = geo::NEXP, MAXT = 8, NVOCAB_MAX = 248320;
+constexpr int N = geo::N, HC = geo::HC, LR = geo::LR, NFF = geo::NFF, TOPK = geo::TOPK, NEXP = geo::NEXP,
+              MAXT = strata::kernels::kWindowMaxT, NVOCAB_MAX = 248320;
 constexpr int G_NL = geo::NL, G_QI = geo::QI, G_NGDN = geo::NGDN, G_SS = geo::SS, G_HK = geo::HK, G_HV = geo::HV, G_CONV = geo::CONV,
               G_ZV = geo::ZV, G_GDNF = geo::GDN_FUSED, G_QH = geo::QH, G_QKV = geo::QKV, G_QD = geo::QD, G_IH = geo::IH, G_ID = geo::ID,
               G_BUD = geo::BUD, G_QCHUNKS = geo::QCHUNKS, G_QCHUNKS2 = geo::QCHUNKS2, G_QPREP = geo::QPREP, G_HCD = geo::HCD, G_QFULL = geo::QFULL, G_QOUT = geo::QOUT,
@@ -141,7 +144,7 @@ constexpr size_t HIST_B = (size_t) 4 * G_CONV * 3;                              
 constexpr size_t PLEH_B = (size_t) 4 * strata::kernels::NG_HIST * G_HCD;        // PLE history
 constexpr size_t TAIL_B = (size_t) 4 * 4 * G_ID;                                // indexer raw tail (4 cells)
 constexpr size_t DEAD_B = (size_t) 4 * G_ID;                                    // indexer tail-block key
-constexpr int P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
+constexpr int P_MAXE = 256, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE, P_ETOK = P_GSTART + P_MAXE + 4,
               P_EW = P_ETOK + P_MAXE, P_TOKENT = P_EW + P_MAXE, P_INTS = P_TOKENT + P_MAXE, P_IGU = 4, P_IDN = 8;
 struct GemvArgs { uint32_t n_in, n_out, n_tok, row_bytes, x_stride, y_stride; };
 struct GrArgs { uint32_t n_embd, hc, hc_lr, n_tok, apply; float eps; };
@@ -305,7 +308,7 @@ public:
     // slot b's state <-> the main one (the GPU is idle between windows): the running state and the first `upto` cells of K/V
     bool slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::string& err);
     void activate(int set);
-    void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
+    void set_max_t(int t) { max_t_ = std::min(t, kqp_metal_on_ ? MAXT : 8); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
     bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
@@ -489,6 +492,9 @@ private:
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
     mtl::Buffer h16_;   // STRATA_METAL_F16: the routed gate/up's h as half, for the down
+    // STRATA_KQP_METAL=1 (opt-in, OFF by default): Apple Silicon M-series kquant MoE & wide batch optimizations.
+    bool kqp_metal_on_ = false;
+    mtl::Buffer hprep_, hs16_;   // pre-scaled h and sequential per-16 sums for K-quant moe_down_w (0-ULP bit-exact)
     int cur_inj_ = 0;
     // state
     std::vector<mtl::Buffer> gst_, ghist_[2], kq_, vq_, ksc_, vsc_, tail_, dead_, pooled_;
@@ -922,10 +928,20 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     n_vocab_ = (int64_t) T("output.weight").shape[1];
     if (const gguf::Tensor* e0 = f_.find("blk.0.ffn_gate_exps.weight")) gyro_dense_ = e0->type >= 144;
+    if (strata::core::kqp_metal_enabled()) {
+        if (strata::core::kqp_metal_device_ok(cx_->device_name())) {
+            kqp_metal_on_ = true;
+            std::fprintf(stderr, "strata metal: STRATA_KQP_METAL=1 active on %s (MAXT=%d, slot_cap=%d, exact=%d)\n",
+                         cx_->device_name().c_str(), MAXT, g_slot_cap, strata::core::kqp_metal_exact() ? 1 : 0);
+        } else {
+            std::fprintf(stderr, "strata metal: STRATA_KQP_METAL=1 refused on unsupported device '%s' (keeping stock path)\n",
+                         cx_->device_name().c_str());
+        }
+    }
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_)));
+        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_));
         lgdn_ = cc(lib_gdn());
         lqsa_ = cc(lib_qsa());
         lsmp_ = cc(lib_sample());
@@ -978,6 +994,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     };
     XA_ = act(N); XF_ = act(N); XY_ = act(G_ZV); XQ_ = act(G_QOUT); XH_ = act(NFF); XE_ = act(N);
     if (metal_f16()) h16_ = A(2 * (size_t) MAXT * TOPK * NFF);
+    if (kqp_metal_on_) {
+        hprep_ = A(4 * (size_t) MAXT * TOPK * NFF);
+        hs16_ = A(4 * (size_t) MAXT * TOPK * (NFF / 16));
+    }
     {   // Gyro (native_experts.txt v5 + hadamard.txt): the rotation's signs and the rotated gate/up input
         const auto& hs = strata::kernels::cpu::hadamard_spec();
         had_on_ = hs.any();
@@ -1196,9 +1216,10 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
             if (K == 1 || (L == 32 && K == 2)) Rr = 2;
         }
     }
-    const int k16 = f16_enc_ && x.n == n_in ? x16_kind(ty) : -1;
+    const bool wide_gemv = kqp_metal_on_ && ntok > 8;
+    const int k16 = (!wide_gemv && f16_enc_ && x.n == n_in) ? x16_kind(ty) : -1;
     const bool f16 = k16 >= 0 && gemv16_tile(L, Rr, S, K);
-    const std::string fn = std::string(f16 ? "gemv16_" : "gemv_") + std::to_string(ty) + "_" + std::to_string(L) + "_" +
+    const std::string fn = std::string(wide_gemv ? "gemvw_" : (f16 ? "gemv16_" : "gemv_")) + std::to_string(ty) + "_" + std::to_string(L) + "_" +
                            std::to_string(Rr) + "_" + std::to_string(S) + "_" + std::to_string(K);
     const mtl::Pipeline* p = P(lib_, fn, mtl::Constants().i(0, ntok), fn + "#" + std::to_string(ntok));
     GemvArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ntok, (uint32_t) ref::row_bytes(t.type, n_in), (uint32_t) n_in,
@@ -1268,8 +1289,10 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const bool injf = !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
     mtl::Dispatch d2;
     static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
-    const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
-                        : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
+    const bool wide = kqp_metal_on_ && ntok > 8;
+    const char* dn = wide ? (q8 ? (injf ? "gr_downw_q8f_8_8" : "gr_downw_q8_8_8") : (injf ? "gr_downw_bf16f_8_8" : "gr_downw_8_8"))
+                          : (q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
+                                : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8"));
     d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
@@ -1277,7 +1300,7 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     d2.tg[0] = 256;
     push(ds, d2);
     mtl::Dispatch d3;
-    const char* up = q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up";
+    const char* up = wide ? (q8u ? "gr_upw_q8" : "gr_upw") : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up");
     d3.p = P(lib_, up, x16c(mtl::Constants().i(1, ntok)), x16k(std::string(up) + "#" + std::to_string(ntok)));
     GrArgs au = a;
     au.n_tok = MAXT;   // the plane stride of the prepared activation
@@ -1633,6 +1656,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool m4 = !m5_layout();
         int dl = dq2 || (m4 && td.type == ref::Q8_0) ? 8 : 4,
             dr = dq2 || (m4 && (td.type == ref::Q8_0 || td.type == ref::Q5_1 || td.type == ref::Q5_0)) ? 1 : 2;
+        bool gu_user_ov = false, dn_user_ov = false;
         {   // STRATA_METAL_MOE_GU=L,R,S / STRATA_METAL_MOE_DN=L,R,S (tile screens: lanes per row, rows per lane, simdgroups; an instantiated moe_gu_ / moe_down_ combination)
             static const auto parse = [](const char* name, int* o) {
                 const char* e = std::getenv(name);
@@ -1640,10 +1664,19 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             };
             static int gu_o[3], dn_o[3];
             static const bool gu_e = parse("STRATA_METAL_MOE_GU", gu_o), dn_e = parse("STRATA_METAL_MOE_DN", dn_o);
+            gu_user_ov = gu_e;
+            dn_user_ov = dn_e;
             if (gu_e && !tq_) { gl = gu_o[0]; gr = gu_o[1]; gs = gu_o[2]; }
             if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
         }
         const bool m16 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
+        const bool kqp_dn_k = td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K;
+        static const bool kqp_hprep_en = [] {
+            const char* e = std::getenv("STRATA_KQP_METAL_HPREP");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        const bool use_hprep = kqp_metal_on_ && !m16 && kqp_hprep_en && kqp_dn_k &&
+                               ((dl == 8 || dl == 4) && (dr == 1 || dr == 2 || dr == 4) && ds_ == 4);
         a.gx_gu = NFF / (gs * (32 / gl) * gr);
         a.gx_dn = N / (ds_ * (32 / dl) * dr);
         mtl::Dispatch r;
@@ -1662,9 +1695,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             nb_ = true;
             push(ds, d);
         }
-        const std::string gun = std::string(m16 ? "moe_gu16_" : "moe_gu_") + std::to_string(tg_.type) + "_" + std::to_string(gl) +
-                                "_" + std::to_string(gr) + "_" + std::to_string(gs);
-        const std::string dnn = std::string(m16 ? "moe_down16_" : "moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
+        const std::string gun = std::string(m16 ? "moe_gu16_" : "moe_gu_") + std::to_string(tg_.type) + "_" +
+                                std::to_string(gl) + "_" + std::to_string(gr) + "_" + std::to_string(gs);
+        const std::string dnn = std::string(m16 ? "moe_down16_" : (use_hprep ? "moe_down_p_" : "moe_down_")) + std::to_string(dq2 ? 142 : td.type) + "_" +
                                 std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
         const mtl::Buffer& EW = stream_ ? st_->chunk(0) : W_;
@@ -1695,9 +1728,21 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
         loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
         if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);   // H h, in place
+        if (use_hprep) {
+            const uint32_t hp_nff = NFF, hp_ent = (uint32_t) (ntok * TOPK),
+                           hp_kind = (td.type == ref::Q4_K || td.type == ref::Q5_K) ? 4u : 2u;
+            mtl::Dispatch hp;
+            hp.p = P(lib_, "moe_hprep", {}, "moe_hprep");
+            hp.args = {mtl::Arg::B(h_), mtl::Arg::B(hprep_), mtl::Arg::B(hs16_),
+                       mtl::Arg::V(hp_nff), mtl::Arg::V(hp_ent), mtl::Arg::V(hp_kind)};
+            hp.tg[0] = 256;
+            hp.grid[0] = ((NFF / 16) * hp_ent + 255) / 256;
+            push(ds, hp);
+        }
         mtl::Dispatch dd;
         dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
-        dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
+        dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(use_hprep ? hprep_ : h_), mtl::Arg::B(ye_),
+                   mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(use_hprep ? hs16_ : h_)};
         if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         if (stream_)
             for (int c = -1; c < 3; ++c)
@@ -3252,8 +3297,9 @@ bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, s
     membp_ = &mpemb_;
     std::vector<mtl::Dispatch> ds;
     nb_ = false;
-    for (int64_t c = 0; c < n; c += MAXT) {
-        const int k = (int) std::min<int64_t>(MAXT, n - c);
+    constexpr int64_t kMtpChunk = 8;   // gr_read_m / gm() use the 1..8-token kernels
+    for (int64_t c = 0; c < n; c += kMtpChunk) {
+        const int k = (int) std::min<int64_t>(kMtpChunk, n - c);
         mtp_encode(ds, mpsrc_ ? *mpsrc_ : mtp_src_ ? *mtp_src_ : R_, (size_t) c * HC * N * 4, k, next_tokens + c,
                    cell0 + c, false, (int) c, 0);
     }
@@ -3950,7 +3996,10 @@ std::string g_shard1;
 void window_register(void* w);
 bool mtp_load_pending(Window* w, std::string& err);
 void set_model_shard(const char* shard1) { g_shard1 = shard1 ? shard1 : ""; }
-void set_batch_slots(int n) { g_slot_cap = n > 0 ? std::min(n, 8) : 0; }
+void set_batch_slots(int n) {
+    const int cap = strata::core::kqp_metal_enabled() ? 64 : 8;
+    g_slot_cap = n > 0 ? std::min(n, cap) : 0;
+}
 
 // The draft vocabulary the build ships (data/draft_vocab.bin beside the build, else the compiled-in data folder): what a DFlash2-alone start without <mtp>/draft_vocab.bin
 // uses (generate.cpp), and what Window::df2_bind falls back to.  STRATA_METAL_DRAFT_VOCAB names another file, or "full" for the whole head.
@@ -4130,9 +4179,10 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
             return ok;
         }
     }
-    int32_t tk[MAXT], out[MAXT];
-    for (int64_t c = 0; c < n; c += MAXT) {
-        const int k = (int) std::min<int64_t>(MAXT, n - c);
+    constexpr int64_t kWinPromptChunk = 8;
+    int32_t tk[8], out[8];
+    for (int64_t c = 0; c < n; c += kWinPromptChunk) {
+        const int k = (int) std::min<int64_t>(kWinPromptChunk, n - c);
         for (int i = 0; i < k; ++i) tk[i] = (int32_t) tokens[c + i];
         if (!g_window->run(k, tk, pos0 + c, false, out, err) || !g_window->commit(k, err)) return false;
         if (!g_window->tap_deliver_dec(k, pos0 + c, err)) return false;   // DFlash2
