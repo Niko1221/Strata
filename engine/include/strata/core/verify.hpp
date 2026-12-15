@@ -139,6 +139,9 @@ public:
     /// Spec S2 (STRATA_UBTREE): verify a compact T<=8 rooted tree (Bole/TreeWY GDN + QSA ancestor append).
     bool run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
                   int32_t* out, std::string& err);
+    /// R9700 (STRATA_R9700_Q4=1): verify a compact T<=16 rooted tree (zero-copy split-8 DFS GDN + QSA ancestor append).
+    bool run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t pos0, PoolMultiFn pool, void* user,
+                    int32_t* out, std::string& err);
     /// Diagnostic (STRATA_UBTREE=4): use sequential gdn_step_norm_multi inside tree capture (linear chains only).
     void set_tree_seq_gdn(bool on) { tree_seq_gdn_ = on; }
     /// Returns true if the linear CUDA graph for width T (current sel_long_/ar_off_ mode) is already captured.
@@ -158,6 +161,9 @@ public:
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+    /// Read-only access to the latest QSA layer's selected cell IDs [T, cap] on device (R9700 sparse drafter KV).
+    const int32_t* qsa_sel_dev() const { return sel_; }
+    int64_t qsa_sel_cap() const { return cap_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
     /// checks its T rows on the device beside the greedy pick (logits_nonfinite_rows into mapped flags, read after
@@ -296,6 +302,8 @@ public:
     bool commit(int n_keep, std::string& err);
     /// Spec S2 (STRATA_UBTREE): commit the accepted tree path `path[0..n_keep-1]` (GDN + QSA KV/indexer + taps).
     bool commit_tree(const int32_t* path, int n_keep, std::string& err);
+    /// R9700 (STRATA_R9700_Q4=1): commit an accepted T<=16 tree path `path[0..n_keep-1]`.
+    bool commit_tree16(const int32_t* path, int n_keep, std::string& err);
 
     /// Is the last window's state change still undone (only `commit` / `pl_commit_async` advances it)?  False for a one-token
     /// window that advanced the state itself (see commit), and on every stage of a chain.  serve_skip_stopped_window asks this
@@ -824,12 +832,15 @@ private:
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
     cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
     const strata::spec::TreePlan* active_tree_ = nullptr;
+    const strata::spec::TreePlan16* active_tree16_ = nullptr;
+    bool has_active_tree() const { return active_tree_ != nullptr || active_tree16_ != nullptr; }
     bool tree_rec_ = false;
     bool tree_seq_gdn_ = false;
-    cudaGraphExec_t exec_tree_[2][strata::spec::TreePlan::kMaxT + 1] = {};
-    cudaGraphExec_t exec_tree_nr_[2][strata::spec::TreePlan::kMaxT + 1] = {};
-    bool launched_tree_[2][strata::spec::TreePlan::kMaxT + 1] = {};
-    bool launched_tree_nr_[2][strata::spec::TreePlan::kMaxT + 1] = {};
+    static constexpr int kTreeCap = strata::spec::TreePlan16::kMaxT;
+    cudaGraphExec_t exec_tree_[2][kTreeCap + 1] = {};
+    cudaGraphExec_t exec_tree_nr_[2][kTreeCap + 1] = {};
+    bool launched_tree_[2][kTreeCap + 1] = {};
+    bool launched_tree_nr_[2][kTreeCap + 1] = {};
     cudaGraphExec_t commit_tree_exec_ = nullptr;
     int32_t *h_tree_parent_ = nullptr, *m_tree_parent_ = nullptr, *d_tree_parent_ = nullptr;
     uint32_t *h_tree_anc_ = nullptr, *m_tree_anc_ = nullptr, *d_tree_anc_ = nullptr;

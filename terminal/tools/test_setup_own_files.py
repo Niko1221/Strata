@@ -80,7 +80,7 @@ class FileMap(unittest.TestCase):
                     mock.patch.object(setup, "free_gb", side_effect=lambda p: 0.25 if p == folder else 100), \
                     mock.patch.object(setup, "pip_install", side_effect=FirstInstallStep):
                 def install():
-                    setup.install_qwen4_gguf(args, qwen4_family.FAMILY, {}, None, False, None, None, 8080, False,
+                    setup.install_qwen4_gguf(args, qwen4_family.FAMILY, {}, None, False, None, None, 8080, None,
                                              model="UD-Q4_K_XL", ctx=262144, tag="custom", folder=folder, own=True,
                                              backend="hip", vram_gib=16, ram_gib=64, unified=False,
                                              vision=False, mtp_mode="off", effort=None, loop_on=False, ple_asked=False)

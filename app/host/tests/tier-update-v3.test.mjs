@@ -153,7 +153,7 @@ test('Update: Control runs `models update` for the model\'s run config with an a
 
 test('a failed update is one plain sentence from Control and the model stays listed ready with the offer still there (v2 keeps running)', async () => {
   for (const [label, modelUpdate] of [
-    ['Control says it could not', async () => ({ ok: true, event: 'result', updated: false, needed: true, failed: true, note: 'Not enough free disk space for the update: it needs about 18.3 GB and 4.0 GB are free. The model keeps running as it is.' })],
+    ['Control says it could not', async () => ({ ok: true, event: 'result', updated: false, needed: true, failed: true, note: 'Not enough free disk space for the update: it needs about 18.3 GB and 4.0 GB are free. Nothing was changed.' })],
     ['Control errors', async () => { throw new Error('The model could not be updated.'); }]]) {
     const f = fixture({ modelUpdate });
     try {
