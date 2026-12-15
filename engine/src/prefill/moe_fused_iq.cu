@@ -4028,6 +4028,47 @@ void hadamard128_rows(float* x, int64_t rows, int64_t cols, const float* signs, 
     ck(cudaGetLastError(), "hadamard128_rows");
 }
 
+#if defined(__HIPCC__)
+// Keep every HIP kernel launch in its own non-inlined wrapper taking `const Batch&` so Clang-CL on Windows
+// (1 MiB default thread stack) never accumulates 100+ by-value `Batch` stack copies inside `experts_native`.
+template<int T, bool GU, bool DM16>
+__attribute__((noinline)) static void hip_launch_w12p(unsigned grid, const Batch& b, const NativeGeom& g,
+        const Tables& tb, const uint8_t* act, const int32_t* src, uint8_t* out, float* dm, cudaStream_t s) {
+    native_w12p_kernel<T, GU, DM16><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
+}
+template<int T, bool GU, bool DM16, bool EXACT>
+__attribute__((noinline)) static void hip_launch_h12p_bk32(unsigned grid, const Batch& b, const NativeGeom& g,
+        const Tables& tb, const _Float16* act, const int32_t* src, _Float16* out, float* dm, cudaStream_t s) {
+    native_h12p_bk32_kernel<T, GU, DM16, EXACT><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
+}
+template<int T, bool GU, bool DM16>
+__attribute__((noinline)) static void hip_launch_h12p_dirb(unsigned grid, const Batch& b, const NativeGeom& g,
+        const Tables& tb, const _Float16* act, const int32_t* src, _Float16* out, float* dm, cudaStream_t s) {
+    native_h12p_dirb_kernel<T, GU, DM16><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
+}
+template<int T, bool GU, bool DM16>
+__attribute__((noinline)) static void hip_launch_h12p_t64(unsigned grid, const Batch& b, const NativeGeom& g,
+        const Tables& tb, const _Float16* act, const int32_t* src, _Float16* out, float* dm, cudaStream_t s) {
+    native_h12p_t64_kernel<T, GU, DM16><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
+}
+template<int T, bool GU, bool DM16>
+__attribute__((noinline)) static void hip_launch_h12p(unsigned grid, const Batch& b, const NativeGeom& g,
+        const Tables& tb, const _Float16* act, const int32_t* src, _Float16* out, float* dm, cudaStream_t s) {
+    native_h12p_kernel<T, GU, DM16><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
+}
+template<int T, bool GU, bool DM16>
+__attribute__((noinline)) static void hip_launch_h11p(unsigned grid, const Batch& b, const NativeGeom& g,
+        const Tables& tb, const _Float16* act, const int32_t* src, _Float16* out, float* dm, cudaStream_t s) {
+    native_h11p_kernel<T, GU, DM16><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
+}
+template<int T, bool GU, bool OCC = false>
+__attribute__((noinline)) static void hip_launch_w11(unsigned grid, const Batch& b, const NativeGeom& g,
+        const Tables& tb, const uint8_t* act, const int32_t* src, uint8_t* out, float* dm, cudaStream_t s) {
+    if constexpr (OCC) native_w11_kernel<T, GU, true, NW_LB><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
+    else native_w11_kernel<T, GU><<<grid, NW_THREADS, 0, s>>>(b, g, tb, act, src, out, dm);
+}
+#endif
+
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     g_dm16_used = false;
@@ -4080,7 +4121,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             uint8_t* ha8 = (uint8_t*) ha;
             const bool d16_h = g_dm16_want;
             g_dm16_used = d16_h;
-#define STRATA_NW12_GU(T) native_w12p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nw12_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr)
+#define STRATA_NW12_GU(T) hip_launch_w12p<T, true, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nw12_blocks_wgp<T, true, false>()), b, g, tb, xa8, src, ha8, nullptr, s)
             switch (g.gu_type) {
                 case T_IQ1_M:   STRATA_NW12_GU(T_IQ1_M);   break;
                 case T_IQ2_XXS: STRATA_NW12_GU(T_IQ2_XXS); break;
@@ -4099,8 +4140,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             }
 #undef STRATA_NW12_GU
 #define STRATA_NW12_D(T) do { \
-    if (d16_h) native_w12p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nw12_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); \
-    else native_w12p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nw12_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); \
+    if (d16_h) hip_launch_w12p<T, false, true>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nw12_blocks_wgp<T, false, true>()), b, g, tb, ha8, src, nullptr, dm, s); \
+    else hip_launch_w12p<T, false, false>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nw12_blocks_wgp<T, false, false>()), b, g, tb, ha8, src, nullptr, dm, s); \
 } while (0)
             if (g.d_type == T_Q2_0) STRATA_NW12_D(T_Q2_0);
             else if (g.d_type == T_Q5_0) STRATA_NW12_D(T_Q5_0);
@@ -4143,11 +4184,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t t64_gu_items = tiles * (GU_ROWS_N / NW_ROWS);
             const int64_t t64_d_items = tiles * (D_ROWS_N / NW_ROWS);
 #define STRATA_NH12_GU(T) do { \
-    if (exact_moe) native_h12p_bk32_kernel<T, true, false, true><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
-    else if (dirb_on) native_h12p_dirb_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
-    else if (t64_on && grid_bytes(T) <= 4096) native_h12p_t64_kernel<T, true, false><<<(unsigned) std::min<int64_t>(t64_gu_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
-    else if (bk32_on) native_h12p_bk32_kernel<T, true, false, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
-    else native_h12p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr); \
+    if (exact_moe) hip_launch_h12p_bk32<T, true, false, true>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), b, g, tb, x16, src, h16, nullptr, s); \
+    else if (dirb_on) hip_launch_h12p_dirb<T, true, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, true, false>()), b, g, tb, x16, src, h16, nullptr, s); \
+    else if (t64_on && grid_bytes(T) <= 4096) hip_launch_h12p_t64<T, true, false>((unsigned) std::min<int64_t>(t64_gu_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, true, false>()), b, g, tb, x16, src, h16, nullptr, s); \
+    else if (bk32_on) hip_launch_h12p_bk32<T, true, false, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, true, false>()), b, g, tb, x16, src, h16, nullptr, s); \
+    else hip_launch_h12p<T, true, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh12_blocks_wgp<T, true, false>()), b, g, tb, x16, src, h16, nullptr, s); \
 } while (0)
             switch (g.gu_type) {
                 case T_IQ1_M:   STRATA_NH12_GU(T_IQ1_M);   break;
@@ -4168,19 +4209,19 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #undef STRATA_NH12_GU
 #define STRATA_NH12_D(T) do { \
     if (exact_moe) { \
-        native_h12p_bk32_kernel<T, false, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        hip_launch_h12p_bk32<T, false, false, true>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), b, g, tb, h16, src, nullptr, dm, s); \
     } else if (dirb_on) { \
-        if (d16_h) native_h12p_dirb_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-        else native_h12p_dirb_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        if (d16_h) hip_launch_h12p_dirb<T, false, true>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, false, true>()), b, g, tb, h16, src, nullptr, dm, s); \
+        else hip_launch_h12p_dirb<T, false, false>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_dirb_blocks_wgp<T, false, false>()), b, g, tb, h16, src, nullptr, dm, s); \
     } else if (t64_on && grid_bytes(T) <= 4096) { \
-        if (d16_h) native_h12p_t64_kernel<T, false, true><<<(unsigned) std::min<int64_t>(t64_d_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-        else native_h12p_t64_kernel<T, false, false><<<(unsigned) std::min<int64_t>(t64_d_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        if (d16_h) hip_launch_h12p_t64<T, false, true>((unsigned) std::min<int64_t>(t64_d_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, false, true>()), b, g, tb, h16, src, nullptr, dm, s); \
+        else hip_launch_h12p_t64<T, false, false>((unsigned) std::min<int64_t>(t64_d_items, (int64_t) d.sms * nh12_t64_blocks_wgp<T, false, false>()), b, g, tb, h16, src, nullptr, dm, s); \
     } else if (bk32_on) { \
-        if (d16_h) native_h12p_bk32_kernel<T, false, true, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-        else native_h12p_bk32_kernel<T, false, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        if (d16_h) hip_launch_h12p_bk32<T, false, true, false>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, true>()), b, g, tb, h16, src, nullptr, dm, s); \
+        else hip_launch_h12p_bk32<T, false, false, false>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_bk32_blocks_wgp<T, false, false>()), b, g, tb, h16, src, nullptr, dm, s); \
     } else { \
-        if (d16_h) native_h12p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-        else native_h12p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+        if (d16_h) hip_launch_h12p<T, false, true>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_blocks_wgp<T, false, true>()), b, g, tb, h16, src, nullptr, dm, s); \
+        else hip_launch_h12p<T, false, false>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh12_blocks_wgp<T, false, false>()), b, g, tb, h16, src, nullptr, dm, s); \
     } \
 } while (0)
             if (g.d_type == T_Q2_0) STRATA_NH12_D(T_Q2_0);
@@ -4215,7 +4256,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             _Float16* h16 = (_Float16*) ha;
             const bool d16_h = g_dm16_want;
             g_dm16_used = d16_h;
-#define STRATA_NH_GU(T) native_h11p_kernel<T, true, false><<<(unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false>()), NW_THREADS, 0, s>>>(b, g, tb, x16, src, h16, nullptr)
+#define STRATA_NH_GU(T) hip_launch_h11p<T, true, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false>()), b, g, tb, x16, src, h16, nullptr, s)
             switch (g.gu_type) {
                 case T_IQ1_M: STRATA_NH_GU(T_IQ1_M); break;
                 case T_IQ2_XXS: STRATA_NH_GU(T_IQ2_XXS); break;
@@ -4235,8 +4276,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             }
 #undef STRATA_NH_GU
 #define STRATA_NH_D(T) do { \
-    if (d16_h) native_h11p_kernel<T, false, true><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
-    else native_h11p_kernel<T, false, false><<<(unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false>()), NW_THREADS, 0, s>>>(b, g, tb, h16, src, nullptr, dm); \
+    if (d16_h) hip_launch_h11p<T, false, true>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, true>()), b, g, tb, h16, src, nullptr, dm, s); \
+    else hip_launch_h11p<T, false, false>((unsigned) std::min<int64_t>(gp_d_items, (int64_t) d.sms * nh_blocks_wgp<T, false, false>()), b, g, tb, h16, src, nullptr, dm, s); \
 } while (0)
             if (g.d_type == T_Q2_0) STRATA_NH_D(T_Q2_0);
             else if (g.d_type == T_Q5_0) STRATA_NH_D(T_Q5_0);
@@ -4316,7 +4357,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                                           (int64_t) d.sms * (occ_d ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
-#define STRATA_NW_GU(T) do { if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
+#define STRATA_NW_GU(T) do { if (occ_gu) hip_launch_w11<T, true, true>(g_gu, b, g, tb, xa8, src, ha8, nullptr, s); else hip_launch_w11<T, true, false>(g_gu, b, g, tb, xa8, src, ha8, nullptr, s); } while (0)
         // STRATA_PF_F16=1: gfx11's F16 matrix cores - the K-quants' kernels (moe_f16_kq.cu) and native_f16_kernel for
         // f16_gu / f16_d (gfx12's WMMA layout differs, so it keeps the int8 kernels)
         const bool f16 = !d.w12 && f16::requested();
@@ -4353,21 +4394,21 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             case T_IQ3_XXS: STRATA_NW_GU(T_IQ3_XXS); break;
             case T_IQ3_S: STRATA_NW_GU(T_IQ3_S); break;
             case T_Q2_0: STRATA_NW_GU(T_Q2_0); break;
-            case T_Q2_K: native_w11_kernel<T_Q2_K, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); break;
-            case T_Q3_K: native_w11_kernel<T_Q3_K, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); break;
+            case T_Q2_K: hip_launch_w11<T_Q2_K, true>(g_gu, b, g, tb, xa8, src, ha8, nullptr, s); break;
+            case T_Q3_K: hip_launch_w11<T_Q3_K, true>(g_gu, b, g, tb, xa8, src, ha8, nullptr, s); break;
             case T_Q4_K: STRATA_NW_GU(T_Q4_K); break;
             case T_Q5_K: STRATA_NW_GU(T_Q5_K); break;
             // (STRATA_PF_FUSED_TQ=1, gfx12) the trellis gate/up: the plain launch; a folded down (set_down_rotation) takes H as FP32 rows in dm
             // (STRATA_PF_FUSED_Q8GU=1, gfx12) the Q8_0 gate/up (a Q8_0 down behind it): the plain launch
-            case T_Q8_0: native_w11_kernel<T_Q8_0, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); break;
+            case T_Q8_0: hip_launch_w11<T_Q8_0, true>(g_gu, b, g, tb, xa8, src, ha8, nullptr, s); break;
             // (STRATA_PF_FUSED_Q6K=1, gfx12) the Q6_K gate/up (a Q8_0 down behind it): the plain launch
-            case T_Q6_K: native_w11_kernel<T_Q6_K, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); break;
-            case T_TQK6: native_w11_kernel<T_TQK6, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;
-            case T_TQ2_T: native_w11_kernel<T_TQ2_T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr); break;
+            case T_Q6_K: hip_launch_w11<T_Q6_K, true>(g_gu, b, g, tb, xa8, src, ha8, nullptr, s); break;
+            case T_TQK6: hip_launch_w11<T_TQK6, true>(g_gu, b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr, s); break;
+            case T_TQ2_T: hip_launch_w11<T_TQ2_T, true>(g_gu, b, g, tb, xa8, src, ha8, g_rot_on ? dm : nullptr, s); break;
             default: STRATA_NW_GU(T_IQ4_XS); break;
         }
 #undef STRATA_NW_GU
-#define STRATA_NW_D(T) do { if (occ_d) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
+#define STRATA_NW_D(T) do { if (occ_d) hip_launch_w11<T, false, true>(g_d, b, g, tb, ha8, src, nullptr, dm, s); else hip_launch_w11<T, false, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s); } while (0)
         if (f16 && f16kq::covers_down(g.d_type)) f16kq::down(b, g, tb.ts, tb.tiles, tb.off, n, n_expert, tiles, ha8, dm, s, d16);
         else if ((f16 && f16_d(g.d_type)) || f16_q8d) {
             if (g.d_type == T_Q2_0) STRATA_F16_LAUNCH(T_Q2_0, false, f16::D_NFB, ha8, nullptr, dm);
@@ -4392,17 +4433,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
         else if constexpr (D_ROWS_K % 256 == 0) {
-            if (g.d_type == T_IQ2_XXS) native_w11_kernel<T_IQ2_XXS, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_IQ2_XS) native_w11_kernel<T_IQ2_XS, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_IQ2_S) native_w11_kernel<T_IQ2_S, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_IQ3_XXS) native_w11_kernel<T_IQ3_XXS, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_IQ3_S) native_w11_kernel<T_IQ3_S, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_IQ4_XS) native_w11_kernel<T_IQ4_XS, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_Q2_K) native_w11_kernel<T_Q2_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_Q3_K) native_w11_kernel<T_Q3_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_Q4_K) native_w11_kernel<T_Q4_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
-            else if (g.d_type == T_Q6_K) native_w11_kernel<T_Q6_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            if (g.d_type == T_IQ2_XXS) hip_launch_w11<T_IQ2_XXS, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_IQ2_XS) hip_launch_w11<T_IQ2_XS, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_IQ2_S) hip_launch_w11<T_IQ2_S, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_IQ3_XXS) hip_launch_w11<T_IQ3_XXS, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_IQ3_S) hip_launch_w11<T_IQ3_S, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_IQ4_XS) hip_launch_w11<T_IQ4_XS, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_Q2_K) hip_launch_w11<T_Q2_K, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_Q3_K) hip_launch_w11<T_Q3_K, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_Q4_K) hip_launch_w11<T_Q4_K, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_Q5_K) hip_launch_w11<T_Q5_K, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
+            else if (g.d_type == T_Q6_K) hip_launch_w11<T_Q6_K, false>(g_d, b, g, tb, ha8, src, nullptr, dm, s);
             else STRATA_NW_D(T_IQ4_NL);
         }
         else STRATA_NW_D(T_IQ4_NL);
