@@ -73,7 +73,8 @@ class SyclAutoRule(unittest.TestCase):
             self.assertFalse(qwen4_fit.mtp_auto_on(4.0, False, "Compact", None, be))
             self.assertTrue(qwen4_fit.mtp_auto_on(16.0, False, "GSQ-RCO-IQ2_S", None, be))
         self.assertFalse(qwen4_fit.mtp_auto_on(16.0, False, "Ultra", None, "cuda"))
-        self.assertTrue(qwen4_fit.mtp_auto_on(16.0, False, "Ultra", None, "hip"))
+        self.assertFalse(qwen4_fit.mtp_auto_on(16.0, False, "Ultra", None, "hip"))          # AMD: a spilled tier starts plain under Auto (qwen4_fit.HIP_SPILL_PLAIN_WHY; tests/terminal/test_qwen4_hip_spill_plain.py)
+        self.assertTrue(qwen4_fit.mtp_auto_on(32.0, False, "Ultra", None, "hip"))
         for be in ("cuda", "hip", "metal"):
             for b in ("UD-Q4_K_XL", "Compact", "GSQ-RCO-IQ2_S"):
                 self.assertFalse(drafting.qwen4_auto_plain(be, name(b), 24 * 1024.0), (be, b))
@@ -223,8 +224,9 @@ class WhatTheLinesSay(unittest.TestCase):
         self.assertEqual(drafting.qwen4_plain_note("sycl", name("UD-Q4_K_XL"), self.B70), drafting.QWEN4_PLAIN_SYCL)
         self.assertEqual(drafting.qwen4_plain_note("sycl", name("UD-Q6_K_XL"), self.B70), drafting.QWEN4_SYCL_NOFIT)
         self.assertEqual(drafting.QWEN4_PLAIN_SYCL, "On Intel Arc, plain decoding with lookup is as fast as the draft layer for this build; Drafting MTP turns it on")
-        for be in ("cuda", "hip", "metal", None):
+        for be in ("cuda", "metal", None):
             self.assertEqual(drafting.qwen4_plain_note(be), drafting.QWEN4_PLAIN)
+        self.assertEqual(drafting.qwen4_plain_note("hip"), drafting.QWEN4_PLAIN_HIP)         # AMD: a spilled tier (test_qwen4_hip_spill_plain.py)
         d = drafting.decide("auto", model_name=name("UD-Q4_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
         self.assertEqual((d.drafter, d.note), ("off", drafting.QWEN4_PLAIN_SYCL))
         self.assertNotIn("experts don't all fit", d.note)                       # UD-Q4_K_XL is resident on a B70: the CUDA sentence would be false
@@ -424,6 +426,7 @@ class SyclTierDflash2WithoutTheFlags(unittest.TestCase):
                 self.assertIn("--draft-fallback", argv, build)
                 self.assertNotIn(self.NOTE, said, build)
 
+    @unittest.skip("one engine (owner 2026-12-14): the SYCL strata-q4-lite port is retired, a tier on Intel runs on the main strata where Auto drafts with MTP; only a saved config that still names the port reaches this rule, and its start is the old one")
     def test_the_choice_and_the_decision_follow_what_auto_starts(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

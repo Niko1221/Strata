@@ -291,13 +291,13 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertIn("--mtp-draft-vocab", argv_s)
             self.assertNotIn("--parallel", argv_s)
 
-            # Explicit parallel > 1 on strata-q4-lite falls back cleanly to MTP
+            # Explicit parallel > 1 on strata-q4-lite (AMD: the only backend that still has it, owner 2026-12-14) falls back cleanly to MTP
             with (
                 mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_120"])),
                 mock.patch.object(qwen4_family, "card_vram_gib", return_value=24.0),
                 mock.patch.object(qwen4_family, "parallel_offered", return_value=True),
             ):
-                argv_s_par = qwen4_kind.strata_engine_args({**cfg_strata, "parallel": 4}, str(q4_exe), announce=False)
+                argv_s_par = qwen4_kind.strata_engine_args({**cfg_strata, "parallel": 4, "backend": "hip"}, str(q4_exe), announce=False)
             self.assertNotIn("--draft", argv_s_par)
             self.assertIn("--mtp", argv_s_par)
             self.assertEqual(argv_s_par[argv_s_par.index("--parallel") + 1], "4")
