@@ -9762,6 +9762,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EP2_AR_BF16",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/ep2_kernels.cu",
+     "line": 42,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_WINDOWS_TP.md:175"
+   ],
+   "status": "research",
+   "owner": "core",
+   "note": "Set to 1 to exchange BF16 values during tensor all-reduce. The default uses FP32.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EP2_CARD_COST",
    "backends": [
     "cuda"
@@ -9814,6 +9844,64 @@
    "status": "research",
    "owner": "core",
    "note": "Check tensor decoding against the reference path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_EXPERT_TP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 1149,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_WINDOWS_TP.md:168"
+   ],
+   "status": "research",
+   "owner": "core",
+   "note": "Use auto for width splitting on eligible grouped runs, 0 for whole experts or 1 to request a width split.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_FULL_LOGITS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 4085,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "Set to 1 to bypass compact top-64 sampling for diagnostics.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -9936,6 +10024,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EP2_MTP_RANK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 9007,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_WINDOWS_TP.md:172"
+   ],
+   "status": "research",
+   "owner": "core",
+   "note": "Select tensor rank 0 or 1 for MTP. Auto can use the second card for grouped requests.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EP2_MTP_SPLIT_REDUCE",
    "backends": [
     "cuda"
@@ -10050,6 +10168,36 @@
    "status": "research",
    "owner": "core",
    "note": "Windows between timing samples when profiling.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EP2_SIDE_MIXER",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/ep2_decode.cpp",
+     "line": 69,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_WINDOWS_TP.md:163"
+   ],
+   "status": "research",
+   "owner": "core",
+   "note": "Set to 0 to disable the side streams used to overlap independent decode work.",
    "retire_after": "",
    "retired_in": ""
   },
