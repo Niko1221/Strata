@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -766,8 +767,9 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
         return {false, "STRATA_EP2=1 with Qwen4 DFlash2 requires --draft-tap block-input"};
     if (in.has_mtp && in.has_spec_prob)
         return {false, "STRATA_EP2=1 with --mtp does not support STRATA_SPEC_PROB=1 yet"};
-    if (in.has_mtp && in.mtp_device >= 0 && in.mtp_device != in.primary_device)
-        return {false, "STRATA_EP2=1 requires the MTP drafter on rank 0 (primary GPU)"};
+    if (in.has_mtp && in.mtp_device >= 0 && in.mtp_device != in.primary_device &&
+        in.mtp_device != (in.primary_device == 0 ? 1 : 0))
+        return {false, "STRATA_EP2=1 requires the MTP drafter on one of the two ranks"};
 
     const ModelGeometry& g = in.g;
     const bool shape_ok =
@@ -843,6 +845,20 @@ inline void ep2_partition_experts(const std::vector<std::pair<int32_t, int32_t>>
 inline double ep2_expert_rank_weight(int layer_rank) {
     const int r = layer_rank > 0 ? layer_rank : 0;
     return 1.0 / std::sqrt((double) r + 6.0);
+}
+
+// Gate and up are row shards. Each down row has two independent K-blocks.
+inline void ep2_slice_expert(uint8_t* dst, const uint8_t* src, size_t up, size_t down_row,
+                             int64_t rows, int rank) {
+    const size_t half = up / 2, block = down_row / 2;
+    std::memcpy(dst, src + rank * half, half);
+    std::memcpy(dst + half, src + up + rank * half, half);
+    for (int64_t i = 0; i < rows; ++i)
+        std::memcpy(dst + up + i * block, src + 2 * up + i * down_row + rank * block, block);
+}
+
+inline bool ep2_width_fits(uint64_t bytes, uint64_t budget0, uint64_t budget1) {
+    return bytes && bytes <= budget0 && bytes <= budget1;
 }
 
 struct Ep2ExpertUnionPlan {

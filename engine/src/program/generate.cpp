@@ -9001,7 +9001,25 @@ int main(int argc, char** argv) {
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
         // with a layer split across GPUs the drafter reads the last stage's residual: it lives on that device
-        const strata::core::OnDevice on_mtp(last_st && !mtp_first ? last_st->dev : -1);
+        int draft_device = last_st && !mtp_first ? last_st->dev : -1;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (!o.mtp.empty() && strata::core::ep2_requested() && !multi_gpu) {
+            const char* rank = std::getenv("STRATA_EP2_MTP_RANK");
+            const int peer = primary_device == 0 ? 1 : 0;
+            int count = 0;
+            if (cudaGetDeviceCount(&count) == cudaSuccess && peer < count &&
+                strata::core::native_embed() && !strata::core::native_embed()->in_vram()) {
+                size_t local_free = 0, peer_free = 0, total = 0;
+                cudaMemGetInfo(&local_free, &total);
+                const strata::core::OnDevice on_peer(peer);
+                if (cudaMemGetInfo(&peer_free, &total) == cudaSuccess &&
+                    (rank && !std::strcmp(rank, "1") ||
+                     ((!rank || !std::strcmp(rank, "auto")) && tensor_slots && peer_free > local_free)))
+                    draft_device = peer;
+            }
+        }
+#endif
+        const strata::core::OnDevice on_mtp(draft_device);
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
         // the next window's drafts), and the round/step graphs carry the forcing kernel
         // (--lookup-max-t past kVerifyNarrowT: the drafter keeps kVerifyNarrowT rows, MtpDrafter::draft_long catches a
@@ -11356,6 +11374,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata ep2: %d rotating groups of up to %d slots per two-rank window\n",
                          o.batch_groups, o.batch / o.batch_groups);
         }
+        ecfg.width_prompt = o.serve && o.prefill_chunk > 0;
         ecfg.dev0 = primary_device;
         ecfg.dev1 = (primary_device == 0) ? 1 : 0;
         ecfg.max_t = strata::kernels::kVerifyNarrowT;
@@ -11365,8 +11384,19 @@ int main(int argc, char** argv) {
                                         : 0ull;
         for (const auto& drafter : slot_mtp)
             ecfg.reserve0_extra_bytes += drafter->bind_bytes(native_head.row_bytes(), n_vocab);
-        if (tensor_slots && !pf_borrow && o.prefill_chunk > 0)
-            ecfg.reserve0_extra_bytes += strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, true);
+        // Rank-one drafting owns its logits and, without a subset file, a
+        // local copy of the entire vocabulary. Reserve it before cache sizing.
+        uint64_t draft_reserve1 = 0;
+        if (!o.mtp.empty() && mtp.device() == ecfg.dev1) {
+            draft_reserve1 = ecfg.reserve0_extra_bytes +
+                (uint64_t) n_vocab * (native_head.row_bytes() + sizeof(int32_t));
+            ecfg.reserve0_extra_bytes = 0;
+        }
+        if (o.prefill_chunk > 0) {
+            const auto prompt = strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, true);
+            if (tensor_slots && !pf_borrow) ecfg.reserve0_extra_bytes += prompt;
+            else ecfg.width_prompt_bytes = prompt;
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {
             ecfg.reserve0_extra_bytes += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);
@@ -11378,13 +11408,18 @@ int main(int argc, char** argv) {
         ecfg.graph_headroom0_bytes = (strata::core::ep2_check_mode() == 0)
                                          ? (64ull << 20)
                                          : (160ull << 20);
-        ecfg.graph_headroom1_bytes = 64ull << 20;
+        ecfg.graph_headroom1_bytes = (64ull << 20) + draft_reserve1;
         if (!ep2.init(ecfg, wt, &native_dense, g, ss, native_head, xcache, *srcp, profile, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
         o.adapt_every = 0;
         o.expert_cache = (int) xcache.slots();
+        if (ep2.width_split()) {
+            // A loan would evict partial rows and refill them with full blobs.
+            pf_borrow = false;
+            o.no_prefill_borrow = true;
+        }
         if (g_lend_keep == 128 && o.prefill_chunk > 0 && pf_borrow && o.prefill_auto && !o.vram_reserve_given &&
             xcache.slots() > 0) {
             const int64_t blob_s = (int64_t) nibble_max_slot_bytes();
@@ -14437,9 +14472,14 @@ int main(int argc, char** argv) {
         // The peer's streaming and a split's helpers live INSIDE the layout (`set_peer` / `set_stage_helper` build
         // them in the path's own Impl), so a path that is laid out again - the prompt room, below - has to be armed
         // again.  Both calls start by dropping what they built before, and both leave `err` clear on a decline.
-        auto arm_prompt_helpers = [&]() {
+        auto arm_prompt_helpers = [&]() -> bool {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            if (ep2.active() && !sp.set_peer_cache(ep2.dev1(), ep2.cache1(), ep2.host_res1(), err)) {
+            if (ep2.active() && !sp.set_peer_cache(ep2.dev1(), ep2.cache1(), ep2.host_res1(), err, ep2.width_split())) {
+                // A local-only fallback would read half blobs with full-width offsets.
+                if (ep2.width_split()) {
+                    std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                    return false;
+                }
                 std::fprintf(stderr, "strata serve: %s - the prompt path stays on the primary GPU\n", err.c_str());
                 err.clear();
                 (void) cudaGetLastError();
@@ -14466,8 +14506,9 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            return true;
         };
-        arm_prompt_helpers();
+        if (!arm_prompt_helpers()) return 1;
         mem_mark("the head and the prompt path");
         // #340: STRATA_SPLIT_SMALL_OWN=S (tokens): on a layer split, every stage that borrows keeps the slots for an
         // S-token chunk's buffers for the whole session (0.1.29's own buffers, carved from the tail of its cache):
@@ -14878,13 +14919,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
-            if (use_mtp && (mtp.device() != ep2.dev0() ||
+            if (use_mtp && ((mtp.device() != ep2.dev0() && mtp.device() != ep2.dev1()) ||
                             (native_head.loaded() && native_head.device() >= 0 && native_head.device() != ep2.dev0()))) {
-                std::fprintf(stderr, "strata serve: STRATA_EP2=1 requires MTP drafter and native head on rank 0 (CUDA%d)\n",
+                std::fprintf(stderr, "strata serve: STRATA_EP2=1 requires MTP on a tensor rank and native head on rank 0 (CUDA%d)\n",
                              ep2.dev0());
                 return 1;
             }
-            serve_mtp_R = ep2.final_R_all();
+            serve_mtp_R = ep2.final_R_all(mtp.device());
         }
 #endif
         if (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -15975,6 +16016,7 @@ int main(int argc, char** argv) {
         };
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
+            if (use_mtp && mtp.kv_state().snapshot_device >= 0 && !mtp.idle(err)) return false;
             const size_t n_st = stages.size();
 #ifdef STRATA_WITH_LOOP
             ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
@@ -18996,7 +19038,20 @@ int main(int argc, char** argv) {
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
-        auto batch_step = [&]() -> bool {
+        // Only the idle serve loop can defer a draft. Drain before processing
+        // input (including cancellation, slot reuse and prompt admission).
+        std::vector<int> drafting_slots;
+        auto join_drafts = [&]() -> bool {
+            if (drafting_slots.empty()) return true;
+            if (!mtp.finish_slots(err)) {
+                std::printf("ERR batch MTP join: %s\n", err.c_str());
+                return false;
+            }
+            for (int b : drafting_slots) bs[(size_t) b].draft_ready = true;
+            drafting_slots.clear();
+            return true;
+        };
+        auto batch_step = [&](bool allow_overlap = false) -> bool {
         retry_batch_df2:
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
@@ -19240,6 +19295,7 @@ int main(int argc, char** argv) {
                 tensor_slots ? ep2.run_slots(rows, S, tok, pos, drive.d, outb, err) :
 #endif
                 ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
+            if (!join_drafts()) return false;
             if (!group_ok || drive.d.failed) {
                 const int retry_cap = strata::core::df2_batch_retry_cap(tensor_slots, S, A, batch_df2_win_cap);
                 if (batch_df2 && !drive.d.failed && retry_cap > 0 && err.find("out of memory") != std::string::npos) {
@@ -19548,12 +19604,19 @@ int main(int argc, char** argv) {
                         items[i].out_prob = nullptr;
                     }
                     if (items.size() >= 2 && mtp.can_draft_slots(items.data(), (int) items.size())) {
-                        if (!mtp.draft_slots(items.data(), (int) items.size(), err)) {
+                        // With two full rotating groups the next window cannot read
+                        // this group's drafts. Partial occupancy can rotate back early.
+                        const bool defer = allow_overlap && tensor_slots && o.batch_groups == 2 &&
+                            A * 2 == (int) bs.size() && (int) items.size() == A &&
+                            std::all_of(bs.begin(), bs.end(), [](const BSlot& slot) { return slot.active; });
+                        if (!mtp.draft_slots(items.data(), (int) items.size(), err, defer)) {
                             std::printf("ERR batch MTP fused: %s\n", err.c_str());
                             return false;
                         }
-                        for (const PendingSlotMtp& pm : pending_mtp)
-                            bs[(size_t) pm.b].draft_ready = true;
+                        for (const PendingSlotMtp& pm : pending_mtp) {
+                            if (defer) drafting_slots.push_back(pm.b);
+                            else bs[(size_t) pm.b].draft_ready = true;
+                        }
                     } else {
                         for (const PendingSlotMtp& pm : pending_mtp) {
                             BSlot& sl = bs[(size_t) pm.b];
@@ -20637,9 +20700,13 @@ int main(int argc, char** argv) {
             }
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
-                    if (!(piped ? pump(true) : batch_step())) return 1;
+                    if (!(piped ? pump(true) : batch_step(true))) {
+                        join_drafts();
+                        return 1;
+                    }
                     continue;
                 }
+                if (!join_drafts()) return 1;
                 // a request reads its prompt through every stage: the groups in flight finish first
                 // (STRATA_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below)
                 if (piped && line.rfind("BSTOP ", 0) != 0 &&
@@ -21516,7 +21583,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
                     return 1;
                 }
-                arm_prompt_helpers();   // the rebuild above dropped them (they live inside the layout)
+                if (!arm_prompt_helpers()) return 1;   // the rebuild above dropped them (they live inside the layout)
                 std::fprintf(stderr, "strata serve: --prefill-head-alias: prompt workspace rebuilt in %.1f ms\n",
                              std::chrono::duration<double, std::milli>(Clock::now() - head_t0).count());
             }
@@ -22112,6 +22179,10 @@ int main(int argc, char** argv) {
                     const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
 #endif
                     strata::core::ConversationSwapPlan plan;
+                    if (use_mtp && mtp.kv_state().snapshot_device >= 0 && !mtp.idle(err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
                     if (strata::core::conversation_snapshot_swap_prepare(plan, *incoming, view, ss, g,
                             use_mtp ? &mtp.kv_state() : nullptr, swap_block_bytes, err)) {
                         // As in park_source, quiesce device work before reclaiming either pool.
@@ -22365,7 +22436,7 @@ int main(int argc, char** argv) {
                 if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
                     uint64_t draft_hash = 0;
                     const auto& draft_kv = stages.empty() || mtp_first ? incoming->kv.back() : incoming->stage_images.back().kv.back();
-                    const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
+                    const strata::core::OnDevice on_d(stages.empty() && ep2_req ? mtp.device() : stages.empty() || mtp_first ? 0 : stages.back()->dev);
                     if (!strata::core::conversation_kv_verify(draft_kv, mtp.kv_state(), g,
                             int64_t(incoming->live.ids.size()), false, draft_hash, err)) {
                         std::printf("ERR verifying restored draft KV: %s\n", err.c_str());
@@ -24208,7 +24279,7 @@ int main(int argc, char** argv) {
                 if (nonfinite_hit(ep2, "prompt")) {
                     cancelled = true;
                 } else if (!ep2.commit(T, err) || !ep2.wait_commit(err) ||
-                           (use_mtp && !mtp.prefill(ep2.final_R_all(), tail.data() + 1, T, ep2_tail, err))) {
+                           (use_mtp && !mtp.prefill(ep2.final_R_all(mtp.device()), tail.data() + 1, T, ep2_tail, err))) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 } else {
@@ -25790,7 +25861,7 @@ int main(int argc, char** argv) {
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                if (merged && use_mtp && !mtp.prefill(ep2.active() ? ep2.final_R_all() : ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
+                if (merged && use_mtp && !mtp.prefill(ep2.active() ? ep2.final_R_all(mtp.device()) : ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
 #else
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
 #endif
@@ -25811,7 +25882,7 @@ int main(int argc, char** argv) {
                         keep_pending = true;
                     } else if (use_mtp) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-                        const float* keep_R = ep2.active() ? ep2.final_R_all() : ver.final_R_all();
+                        const float* keep_R = ep2.active() ? ep2.final_R_all(mtp.device()) : ver.final_R_all();
 #else
                         const float* keep_R = ver.final_R_all();
 #endif
@@ -27362,13 +27433,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
-            if (use_mtp && (mtp.device() != ep2.dev0() ||
+            if (use_mtp && ((mtp.device() != ep2.dev0() && mtp.device() != ep2.dev1()) ||
                             (native_head.loaded() && native_head.device() >= 0 && native_head.device() != ep2.dev0()))) {
-                std::fprintf(stderr, "strata generate: STRATA_EP2=1 requires MTP drafter and native head on rank 0 (CUDA%d)\n",
+                std::fprintf(stderr, "strata generate: STRATA_EP2=1 requires MTP on a tensor rank and native head on rank 0 (CUDA%d)\n",
                              ep2.dev0());
                 return 1;
             }
-            cli_mtp_R = ep2.final_R_all();
+            cli_mtp_R = ep2.final_R_all(mtp.device());
         }
 #endif
         if (use_mtp && !mtp.bind(wt, &native_head, cli_mtp_R, err)) {

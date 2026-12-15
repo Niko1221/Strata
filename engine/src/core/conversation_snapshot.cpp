@@ -481,9 +481,28 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
     return conversation_kv_capture_bytes({}, st, g, upto, index, bytes, error) ? bytes : 0;
 }
 
+// A nonblocking MTP stream does not join the prompt device's default
+// stream. Quiesce its owner before accessing the draft, including mapped
+// host pages. Check the switch before launching any work on its pointers.
+static bool draft_ready(int device, std::string& error) {
+    if (device < 0) return true;
+    int current = -1;
+    auto status = cudaGetDevice(&current);
+    if (status == cudaSuccess && current != device) {
+        error = "conversation snapshot: cannot select draft GPU";
+        return false;
+    }
+    if (status == cudaSuccess) status = cudaDeviceSynchronize();
+    if (status == cudaSuccess) return true;
+    error = std::string("conversation snapshot draft sync: ") + cudaGetErrorString(status);
+    return false;
+}
+
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
                           int64_t unchanged_tokens, size_t* reused_bytes) {
+    OnDevice owner(st.snapshot_device);
+    if (!draft_ready(st.snapshot_device, error)) return false;
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
@@ -654,7 +673,9 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
     }
-    const auto status = cudaGetLastError();
+    auto status = cudaGetLastError();
+    // The next draft runs on a nonblocking stream. Finish reset or refill first.
+    if (status == cudaSuccess && st.snapshot_device >= 0) status = cudaStreamSynchronize(nullptr);
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
     return false;
@@ -765,6 +786,8 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
+    OnDevice owner(st.snapshot_device);
+    if (!draft_ready(st.snapshot_device, error)) return false;
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
     const VramKvSlot* slot = st.kv_external ? nullptr : vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
@@ -805,6 +828,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
+    OnDevice owner(st.snapshot_device);
+    if (!draft_ready(st.snapshot_device, error)) return false;
     const VramKvSlot* slot = st.kv_external ? nullptr : vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
     if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
@@ -955,6 +980,8 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
     for (size_t j = 0; j < incoming.kv.size(); ++j) {
         const bool index = j < main_layers;
         const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
+        OnDevice owner(st.snapshot_device);
+        if (!draft_ready(st.snapshot_device, error)) return false;
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
         if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
@@ -1065,6 +1092,11 @@ void conversation_kv_swap_rollback(ConversationSwapPlan& plan) {
 bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeometry& g,
                                    int64_t incoming_tokens, uint8_t* scratch, size_t block_bytes,
                                    bool& written, std::string& error) {
+    // Check every owner before the first destructive host exchange.
+    for (const auto& layer : plan.layers) {
+        OnDevice owner(layer.state->snapshot_device);
+        if (!draft_ready(layer.state->snapshot_device, error)) return false;
+    }
     for (auto& layer : plan.layers) {
         const auto buffers = swap_buffers(*layer.image);
         for (size_t i = 0; i < 4; ++i) {
@@ -1078,6 +1110,7 @@ bool conversation_kv_swap_exchange(ConversationSwapPlan& plan, const ModelGeomet
     // The device index is not a CPU mapping. Restore it using the existing
     // transfer path, then invalidate streaming slots or refill the draft ring.
     for (auto& layer : plan.layers) {
+        OnDevice owner(layer.state->snapshot_device);
         void* target = pools(*layer.state)[4];
         if (!layer.image->pooled.visit(0, layer.incoming_bytes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(target ? static_cast<uint8_t*>(target) + at : nullptr, p, n, error);
@@ -1102,6 +1135,8 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
 
 bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, std::string& error) {
+    OnDevice owner(st.snapshot_device);
+    if (!draft_ready(st.snapshot_device, error)) return false;
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     SessionKvSource s;
@@ -1111,7 +1146,8 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why, split = st.kv_external ? st.ep2_kv : nullptr, pages = l.cells / l.page_size](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, sizes, why, device = st.snapshot_device, split = st.kv_external ? st.ep2_kv : nullptr, pages = l.cells / l.page_size](size_t part, size_t offset, void* dst, size_t n) {
+        OnDevice owner(device);
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
         if (split)
             return split_transfer(*split, part, sizes[part], pages, static_cast<uint8_t*>(dst), n, offset, *why);
@@ -1124,6 +1160,8 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error) {
+    OnDevice owner(st.snapshot_device);
+    if (!draft_ready(st.snapshot_device, error)) return false;
     conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     std::array<uint8_t, 65536> buffer;

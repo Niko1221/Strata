@@ -239,7 +239,7 @@ public:
     bool set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err);
     /// Borrow a second rank's expert cache and current residency table. The owner must finish any
     /// placement changes before each prompt and keep both objects alive until the last prompt.
-    bool set_peer_cache(int dev, const core::ExpertCache& cache, const std::vector<int32_t>& resident, std::string& err);
+    bool set_peer_cache(int dev, const core::ExpertCache& cache, const std::vector<int32_t>& resident, std::string& err, bool width_split);
 
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its

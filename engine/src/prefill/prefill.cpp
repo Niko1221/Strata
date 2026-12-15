@@ -1427,6 +1427,7 @@ struct Stager {
 // primary would (gathered from its own slots), and copies the result rows back into the primary's Dm rows - the rows
 // are laid out local-first, so the peer's are one contiguous block at the end.
 struct PeerPrefill {
+    std::unique_ptr<strata::kernels::cpu::ExpertLayout> shards;
     core::PeerExperts* peer = nullptr;
     const core::ExpertCache* cache = nullptr;
     const std::vector<int32_t>* resident = nullptr;
@@ -3644,7 +3645,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     return set_peer_impl(peer, cap_rows, peer->device(), nullptr, nullptr, err);
 }
 
-bool Prefill::set_peer_cache(int dev, const core::ExpertCache& cache, const std::vector<int32_t>& resident, std::string& err) {
+bool Prefill::set_peer_cache(int dev, const core::ExpertCache& cache, const std::vector<int32_t>& resident, std::string& err, bool width_split) {
     Impl& m = *impl_;
     m.pp.reset();
     const char* gather = std::getenv("STRATA_PREFILL_GROUP_GATHER");
@@ -3654,7 +3655,19 @@ bool Prefill::set_peer_cache(int dev, const core::ExpertCache& cache, const std:
         err = "prefill peer cache: needs resident experts and the grouped prompt path";
         return false;
     }
-    return set_peer_impl(nullptr, m.T_max * K, dev, &cache, &resident, err);
+    if (!set_peer_impl(nullptr, m.T_max * K, dev, &cache, &resident, err)) return false;
+    if (width_split) {
+        if (!m.pp || !m.pp->sums) { err = "prefill: width split needs peer sums"; return false; }
+        m.pp->shards = std::make_unique<strata::kernels::cpu::ExpertLayout>(strata::kernels::cpu::expert_layout());
+        for (auto& f : m.pp->shards->fmt) {
+            f.n_ff /= 2;
+            f.d_row /= 2;
+            f.up_off /= 2;
+            f.down_off /= 2;
+            f.bytes /= 2;
+        }
+    }
+    return true;
 }
 
 bool Prefill::set_peer_impl(core::PeerExperts* peer, int64_t cap_rows, int dev, const core::ExpertCache* cache,
@@ -5079,7 +5092,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // Short chunks also use the peer when the few-rows kernels are enabled. Otherwise
         // stay local below the int8 crossover, with the same kernels as a primary-only prompt.
-        const bool peer_chunk = m.pp && (!m.pp->cache ||
+        const bool peer_chunk = m.pp && (m.pp->shards || !m.pp->cache ||
             strata::kernels::native_expert_i8_few_rows_limit() > 0 ||
             (int64_t) T * K >= strata::kernels::kI8MinGroupEntries * ((m.g->n_expert + MMQ_GROUP - 1) / MMQ_GROUP));
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
@@ -6408,7 +6421,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // activations in Xq, the int8 H in H, the grouping tables in GU).  Chunks below stream_all_min()
                     // keep MMQ; without the variable nothing here runs.  A native pack's layer takes the native kernels
                     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
-                    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+                    const bool width_split = m.pp && m.pp->shards;
+                    const auto& lay = width_split ? *m.pp->shards : strata::kernels::cpu::expert_layout();
+                    const int kFF = (int) m.g->n_ff / (width_split ? 2 : 1);
+                    const int kFF2 = 2 * kFF;
                     // APR (prism.hadamard): folded gate/up take H (s * x), folded down H (s * h), on the FP16 and MMQ
                     // paths and on the multi-GPU prompt paths (the peer, the layer split's helper: MMQ); the fused
                     // kernels do not rotate (and have no trellis types), so a folded layer takes MMQ instead
@@ -6918,7 +6934,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             rows_local -= rows_cpu;
                         }
                         cpu_at = cpu_mid ? rows_local : T * K - rows_cpu;              // the CPU's first row
-                        const int64_t peer_at = cpu_mid ? rows_local + rows_cpu : rows_local;       // the peer's first row
+                        const int64_t peer_at = width_split ? 0 : cpu_mid ? rows_local + rows_cpu : rows_local;       // the peer's first row
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
                         for (int64_t i = 0; i < T * K; ++i) {
                             const int32_t e = ids_h[(size_t) i];
@@ -7006,6 +7022,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 std::fwrite(ids_h, sizeof(int32_t), (size_t) (T * K), f);
                                 std::fclose(f);
                             }
+                        }
+                        // Both devices use the same sorted row offsets. Return a weighted
+                        // sum for all rows and retain all local rows in the combine.
+                        if (width_split) {
+                            if (rows_local != T * K || rows_cpu) {
+                                err = "prefill: width split requires full residency";
+                                return false;
+                            }
+                            order_peer = order;
+                            rows_peer = rows_local;
                         }
                         n_order = order.size();
                         // set_cpu_pool: the CPU's experts on a thread while this one streams and runs the GPU's; their
@@ -7581,7 +7607,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else if (P.p2p) cudaMemcpyPeerAsync(P.mixed, P.dev, wmma_l ? (const void*) m.mixed_h : (const void*) m.mixed, prevd, (size_t) T * N * (wmma_l ? 2 : 4), ps);
                             else if (P.input_f16()) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
                             else copy_f32_wide(P.mixed, P.host_x, T * N, ps);
-                            P.back_at = peer_at;
+                            P.back_at = width_split ? T * K : peer_at;
                             P.back_rows = rows_peer;
                             if (P.p2p) {
                                 // multi-GPU: the mapped table when on; src_host (a pageable vector) goes up from a pinned slot (#1996)
@@ -9460,7 +9486,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // no layer-major form
     const bool split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
     if (hand_in_ != nullptr) { why = "a layer split's chunk hand-off is in use"; return 0; }
-    if ((m.pp && !m.pp->cache) || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
+    if ((m.pp && (!m.pp->cache || m.pp->shards)) || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
     // the PLE block (layer 1) reads the token history: on a split it runs in a first stage that holds layers 0 and 1
     // (a later stage never reaches it)
     if (split && m.ss->ple.ready() && stage_lb_ <= 1 && !(stage_lb_ == 0 && stage_le_ >= 2)) {

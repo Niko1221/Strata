@@ -1,5 +1,6 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#include "strata/core/device.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/per_device_flag.hpp"
@@ -739,21 +740,29 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
+    const QsaState* rope = &ss.qsa_states[ss.qsa_primary()];
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_CPU)
+    // The target session is still on the prompt rank at load time.
+    if (ep2_requested() && device_ != primary_device()) rope = shared ? &shared->st_ : nullptr;
+#endif
+    uint64_t sb = qsa_state_bytes(g, max_cells, !rope, ring);
     if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+    if (qsa_state_init(g, max_cells, state_arena_, st_, rope, ring) == 0) {
         if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
         std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
         cudaGetLastError();
         cudaFree(state_arena_);
         st_ = QsaState{};
         ring = -1;   // fully resident
-        sb = qsa_state_bytes(g, max_cells, false, ring);
+        sb = qsa_state_bytes(g, max_cells, !rope, ring);
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+        if (qsa_state_init(g, max_cells, state_arena_, st_, rope, ring) == 0) { err = "mtp: state init failed"; return false; }
     }
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_CPU)
+    if (ep2_requested() && device_ != primary_device()) st_.snapshot_device = device_;
+#endif
     qsa_state_zero(st_, g, nullptr);
     cudaDeviceSynchronize();
     vram_ += sb;
@@ -1190,9 +1199,13 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         owns_draft_head_ = false;
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
-    if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
+    bool remote_head = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_CPU)
+    remote_head = ep2_requested() && head->device() >= 0 && device_ != head->device();
+#endif
+    if (dhead_ == nullptr && shared == nullptr && (!full_head_env() || remote_head)) {
         std::vector<uint8_t> raw;
-        bool have_vocab = read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0;
+        bool have_vocab = !full_head_env() && read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0;
         const bool force_mtp_sub = std::getenv("STRATA_RDNA23_MTP_SUB") != nullptr &&
                                    std::getenv("STRATA_RDNA23_MTP_SUB")[0] == '1';
         if (!have_vocab && n_vocab_ >= 200000 &&
@@ -1223,6 +1236,15 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 (void) cudaGetLastError();
             }
         }
+        // The native head belongs to the prompt device. On the other rank,
+        // gather all rows once, in vocabulary order, through the subset path.
+        const bool whole = remote_head && !have_vocab;
+        if (whole) {
+            raw.resize((size_t) n_vocab_ * sizeof(int32_t));
+            for (int32_t i = 0; i < n_vocab_; ++i)
+                std::memcpy(raw.data() + (size_t) i * sizeof(i), &i, sizeof(i));
+            have_vocab = true;
+        }
         if (have_vocab) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
@@ -1240,6 +1262,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             const int head_dev = head->device();
             if (head->is_split()) {
                 if (!head->gather_rows(dvocab_host_.data(), n_dvocab_, device_, dhead_, err)) return false;
+            } else if (whole) {
+                if (cudaMemcpy(dhead_, head->weights(), (size_t) n_vocab_ * row_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    err = "mtp: copying the full draft head failed";
+                    return false;
+                }
             } else if (head_dev >= 0 && head_dev != device_) {
                 // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
                 // gathered where the head is and the subset copied over once
@@ -3139,7 +3166,21 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
     return true;
 }
 
-bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::string& err) {
+bool MtpDrafter::finish_slots(std::string& err) {
+#if !defined(STRATA_GPU_METAL)
+    if (bm_pending_) {
+        const OnDevice on_device(device_);
+        if (!idle(err)) return false;
+        strata_load_fence();
+        for (int i = 0; i < bm_pending_; ++i)
+            *bm_dest_[i] = ((volatile int32_t*) h_bm_out_)[i];
+        bm_pending_ = 0;
+    }
+#endif
+    return true;
+}
+
+bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::string& err, bool defer) {
 #if defined(STRATA_GPU_METAL)
     (void) items; (void) n_items;
     err = "mtp batch: unsupported on Metal";
@@ -3151,7 +3192,10 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         return false;
     }
     const OnDevice on_device(device_);
+    if (bm_pending_) { err = "mtp batch: previous group still in flight"; return false; }
     if (!ensure_batch_mtp_buffers(err)) return false;
+    defer = defer && n_items <= bm_max_t_;
+    for (int i = 0; i < n_items; ++i) defer = defer && !items[i].out_prob;
 
     // Canonicalize order by slot pointer so round-robin slot rotation reuses the exact same captured graphs (<= 16 for 4 slots).
     std::vector<int> order((size_t) n_items);
@@ -3226,6 +3270,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 return false;
             }
         }
+        // The next verification can overwrite final_R once all selected
+        // rows are in private staging. The graph reads only those copies.
+        if (defer && !idle(err)) return false;
         if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
             err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -3255,6 +3302,16 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             }
         }
 
+        if (defer) {
+            for (int i = 0; i < chunk; ++i) {
+                const auto& it = items[order[(size_t) i]];
+                bm_dest_[i] = it.out_drafts;
+                for (int j = 1; j < it.slot->max_t_ - 1; ++j) it.out_drafts[j] = 0;
+                ++it.slot->rounds;
+            }
+            bm_pending_ = chunk;
+            return true;
+        }
         progress_at("mtp batch draft: waiting for the GPU");
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());

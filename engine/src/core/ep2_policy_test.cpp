@@ -44,6 +44,17 @@ void check(bool cond, const char* msg) {
 
 int main() {
     {
+        const uint8_t blob[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+        for (int rank = 0; rank < 2; ++rank) {
+            uint8_t shard[8] = {};
+            ep2_slice_expert(shard, blob, 4, 4, 2, rank);
+            for (int i = 0; i < 8; ++i)
+                check(shard[i] == 4 * (i / 2) + rank * 2 + i % 2, "expert row and block offsets");
+        }
+        check(ep2_width_fits(10528, 10528, 10528) && !ep2_width_fits(10528, 10527, 12000) &&
+              !ep2_width_fits(10528, 12000, 10527), "both ranks must fit every shard");
+    }
+    {
         auto g = make_q4_lite();
         const auto p = tp_partition(g, 2);
         check(p.valid && p.local.n_head == 8 && p.local.n_head_kv == 1 && p.routed_aligned(256), "q4 shards");
@@ -211,6 +222,8 @@ int main() {
         bad.has_mtp = true;
         bad.primary_device = 0;
         bad.mtp_device = 1;
+        check(ep2_check(bad).ok, "rank 1 MTP allowed");
+        bad.mtp_device = 2;
         check(!ep2_check(bad).ok, "MTP on wrong device refused");
     }
     {

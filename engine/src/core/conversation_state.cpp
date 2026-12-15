@@ -693,7 +693,8 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     };
     for (size_t j = 0; j < layers; ++j) kv_need += stage_bytes(owned(ss, j), true);
     if (draft) kv_need += stage_bytes(*draft, false);
-    const bool staged = conversation_park_async_begin(kv_need);
+    // The asynchronous staging arena and its stream belong to the session GPU.
+    const bool staged = (!draft || draft->snapshot_device < 0) && conversation_park_async_begin(kv_need);
     const auto p4 = now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
     double kv_max = 0, kv_sum = 0;   // (STRATA_PARK_TRACE: the per-layer save time)

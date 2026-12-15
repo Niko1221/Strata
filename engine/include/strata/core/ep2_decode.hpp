@@ -39,6 +39,8 @@ public:
         int max_t = strata::kernels::kVerifyNarrowT;
         int reserve_mib = 512;
         uint64_t reserve0_extra_bytes = 0;
+        bool width_prompt = false;
+        uint64_t width_prompt_bytes = 0;  // half experts cannot be lent as full slots
         uint64_t graph_headroom0_bytes = 96ull << 20;
         uint64_t graph_headroom1_bytes = 64ull << 20;
         int64_t max_slots_gpu1 = 0;
@@ -56,6 +58,7 @@ public:
               std::string& err);
 
     void close();
+    bool width_split() const { return width_split_; }
     bool active() const { return active_; }
     int nonfinite_row() const { return nf_row_; }
     int64_t nonfinite_pos() const { return nf_pos_; }
@@ -79,7 +82,7 @@ public:
     int64_t kv_resident_cells() const { return kv_resident_cells_; }
     uint64_t host_kv_bytes() const { return r_[0].host_kv_bytes + r_[1].host_kv_bytes; }
     double probe_us() const { return probe_us_; }
-    const float* final_R_all() const { return active_ ? r_[0].R : nullptr; }
+    const float* final_R_all(int device = -1) const { return active_ ? r_[device == r_[1].dev ? 1 : 0].R : nullptr; }
     const float* final_R(int t) const {
         return active_ ? (r_[0].R + (size_t) t * (size_t) (g_.hc * g_.n_embd)) : nullptr;
     }
@@ -465,6 +468,7 @@ private:
         std::vector<std::vector<float>> ref_ple_hist;
     };
 
+    bool width_split_ = false;
     bool active_ = false;
     bool p2p_active_ = false;
     bool gdn_grouped_ = false;

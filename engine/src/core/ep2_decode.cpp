@@ -5,6 +5,7 @@
 #include "ep2_internal.hpp"
 #include "strata/core/split_kv_ops.hpp"
 #include "strata/core/tp_partition.hpp"
+#include "strata/quant/types.hpp"
 
 #include "strata/core/device.hpp"
 #include "strata/core/verify.hpp"
@@ -897,6 +898,7 @@ void Ep2Decode::close() {
     adapt_load_[1].clear();
     adapt_active_.clear();
     active_ = false;
+    width_split_ = false;
     p2p_active_ = false;
     hc_q8_active_ = false;
     hc_fast_active_ = false;
@@ -1144,6 +1146,36 @@ bool Ep2Decode::init(const Config& cfg,
     const uint64_t budget1 = free_budget_on(1);
     const int64_t cap0_slots = cache0.valid() ? cache0.slots() : -1;
     const int64_t cap1_slots = cfg.max_slots_gpu1 > 0 ? cfg.max_slots_gpu1 : -1;
+    const char* width = std::getenv("STRATA_EP2_EXPERT_TP");
+    const char* sums = std::getenv("STRATA_PF_PEER_SUMS");
+    const auto partition = tp_partition(g, 2);
+    const char* host_bridge = std::getenv("STRATA_PF_PEER_HOST");
+    const char* gather = std::getenv("STRATA_PREFILL_GROUP_GATHER");
+    bool eligible = cfg.width_prompt && (!host_bridge || std::atoi(host_bridge)) &&
+        (!gather || std::atoi(gather)) && partition.routed_aligned(256) && partition.local.n_ff == 256 &&
+        !cache0.valid() && cap1_slots < 0 && !cost_deterministic && (!sums || std::atoi(sums)) &&
+        lay.fmt.size() == (size_t) g.n_layers;
+    uint64_t shard_bytes = 0;
+    for (const auto& f : lay.fmt) {
+        using Type = strata::quant::Type;
+        eligible = eligible && f.n_ff == g.n_ff && f.n_embd == g.n_embd && !f.had_block && !f.tail_off &&
+            ((f.gu_type == int(Type::IQ4_XS) && f.d_type == int(Type::Q5_K)) ||
+             ((f.gu_type == int(Type::Q4_K) || f.gu_type == int(Type::Q5_K)) && f.d_type == int(Type::Q6_K))) &&
+            f.down_off == 2 * f.up_off && f.bytes == f.down_off + f.n_embd * f.d_row;
+        shard_bytes += g.n_expert * ExpertCache::slot_stride(f.bytes / 2, 0);
+    }
+    const auto width_budget0 = budget0 - std::min(budget0, cfg.width_prompt_bytes);
+    // Solo can lend whole slots to prefill. Keeping two full sets of
+    // half experts instead requires an additional owned prompt workspace.
+    const bool automatic = !width || !std::strcmp(width, "auto");
+    width_split_ = eligible && (automatic ? !slots_.empty() : !std::strcmp(width, "1")) &&
+                   ep2_width_fits(shard_bytes, width_budget0, budget1);
+    std::fprintf(stderr, "strata ep2: expert width %s (eligible=%d, need=%llu MiB, budgets=%llu/%llu MiB)\n",
+                 width_split_ ? "256" : "512", int(eligible), shard_bytes >> 20, width_budget0 >> 20, budget1 >> 20);
+    if (width_split_) {
+        adapt_enabled_ = false;
+        r_[0].vram_keep += cfg.width_prompt_bytes;
+    }
     Ep2ExpertUnionPlan uplan = ep2_plan_expert_union(
         ranked, g.n_layers, g.n_expert, layer_slot_bytes,
         budget0, budget1, cap0_slots, cap1_slots);
@@ -1170,12 +1202,17 @@ bool Ep2Decode::init(const Config& cfg,
         std::vector<int64_t> sb;
         sb.reserve((size_t) total);
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            const int64_t b = (int64_t) lay.blob_bytes(l);
+            const int64_t b = (int64_t) lay.blob_bytes(l) / (width_split_ ? 2 : 1);
             for (int64_t k = 0; k < counts[(size_t) l]; ++k) sb.push_back(b);
         }
         return ec.open_sized(sb, g.n_layers, g.n_expert, err);
     };
 
+    if (width_split_) {
+        uplan.n0.assign(g.n_layers, g.n_expert);
+        uplan.n1 = uplan.n0;
+        uplan.cnt0 = uplan.cnt1 = g.n_layers * g.n_expert;
+    }
     const auto fill_t0 = std::chrono::steady_clock::now();
     if (!open_cache_from_plan(0, cache0, uplan.n0, uplan.cnt0) ||
         !open_cache_from_plan(1, cache1_, uplan.n1, uplan.cnt1)) {
@@ -1184,7 +1221,7 @@ bool Ep2Decode::init(const Config& cfg,
     }
 
     const char* cost_source = cost_deterministic ? "deterministic" : (cost_from_env ? "env" : "default");
-    if (!cost_from_env) {
+    if (!width_split_ && !cost_from_env) {
         double pms0 = 0.0, pms1 = 0.0;
         int64_t probe_layer = -1;
         int probe_slots = 0, probe_evals = 0;
@@ -1206,11 +1243,20 @@ bool Ep2Decode::init(const Config& cfg,
     }
 
     std::vector<std::pair<int32_t, int32_t>> p0, p1;
-    const Ep2PlacementSummary psum = ep2_assign_expert_union(uplan, card_cost_[0], card_cost_[1], p0, p1);
+    Ep2PlacementSummary psum;
+    if (width_split_) {
+        cost_source = "width";
+        for (int32_t l = 0; l < g.n_layers; ++l)
+            for (int32_t e = 0; e < g.n_expert; ++e) p0.emplace_back(l, e);
+        p1 = p0;
+    } else {
+        psum = ep2_assign_expert_union(uplan, card_cost_[0], card_cost_[1], p0, p1);
+    }
 
     auto fill_cache = [&](int rank, ExpertCache& ec, const std::vector<std::pair<int32_t, int32_t>>& pairs) -> bool {
         OnDevice on(r_[rank].dev);
         if (pairs.empty()) return true;
+        std::vector<uint8_t> shard;
         bool queued = false;
         for (const auto& pr : pairs) {
             const int32_t slot = ec.admit(pr.first, pr.second);
@@ -1218,10 +1264,20 @@ bool Ep2Decode::init(const Config& cfg,
                 err = "ep2: expert cache slot exhaustion during fill";
                 return false;
             }
-            const int64_t nb = (int64_t) lay.blob_bytes(pr.first);
+            const int64_t nb = (int64_t) lay.blob_bytes(pr.first) / (width_split_ ? 2 : 1);
             if ((int64_t) ec.slot_capacity(slot) < nb) {
                 err = "ep2: expert cache slot capacity mismatch during fill";
                 return false;
+            }
+            if (width_split_) {
+                const auto& f = lay.fmt[pr.first];
+                const auto* blob = src.blob_stable(pr.first, pr.second);
+                if (!blob) { err = "ep2: missing expert source"; return false; }
+                shard.resize(nb);
+                ep2_slice_expert(shard.data(), blob, f.up_off, f.d_row, f.n_embd, rank);
+                if (!ec.fill_slot_blocking(slot, shard.data(), err, nb) ||
+                    (slot == 0 && !ec.verify_slot(slot, shard.data(), err, nb))) return false;
+                continue;
             }
             BlobPart parts[4];
             const int count = src.blob_parts(pr.first, pr.second, parts);
@@ -1235,7 +1291,7 @@ bool Ep2Decode::init(const Config& cfg,
         }
         if (queued && !ec.sync_queued(err)) return false;
         const int32_t s0 = ec.slot_of(pairs[0].first, pairs[0].second);
-        if (s0 >= 0 && !ec.verify_slot(s0, src.blob_stable(pairs[0].first, pairs[0].second), err,
+        if (!width_split_ && s0 >= 0 && !ec.verify_slot(s0, src.blob_stable(pairs[0].first, pairs[0].second), err,
                                        (int64_t) lay.blob_bytes(pairs[0].first)))
             return false;
         return true;
@@ -3703,7 +3759,7 @@ bool Ep2Decode::record_layer_ffn_local(int rk, int T, int64_t l, uint32_t& ar_st
     const int32_t* p_dst = p_start + capx + 1;
     const int32_t* p_tok = p_dst + capx;
     const unsigned long long* p_ptr = reinterpret_cast<const unsigned long long*>(R.plan + plan_ptr_off_);
-    auto L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+    auto L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, width_split_ ? f.n_ff / 2 : f.n_ff);
     if (f.had_d) { L.had_block = f.had_block; L.d_signs = R.had_sh; }
     native_expert_grouped(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap_t, cap_t,
                           R.nat_xq, R.hit_scratch, R.hit_out, cs);

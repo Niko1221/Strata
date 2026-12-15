@@ -257,6 +257,8 @@ struct QsaState {
     bool kv_external = false;
     bool borrows_idx_pooled = false;
     Ep2KvSplit* ep2_kv = nullptr;
+    // A remote MTP draft has a different owner from the session being parked.
+    int snapshot_device = -1;
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;

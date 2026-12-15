@@ -177,7 +177,9 @@ public:
     /// True when every item meets the preconditions for batched multi-slot drafting; false falls back cleanly to per-slot draft().
     bool can_draft_slots(const BatchSlotDraft* items, int n_items) const;
     /// Executes one batched multi-slot draft round (1 draft per slot) on this drafter's stream and workspace.
-    bool draft_slots(const BatchSlotDraft* items, int n_items, std::string& err);
+    bool draft_slots(const BatchSlotDraft* items, int n_items, std::string& err, bool defer = false);
+    // Deferred outputs belong to live slots. Join before another launch or any slot mutation.
+    bool finish_slots(std::string& err);
 
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
@@ -434,6 +436,8 @@ private:
     // STRATA_BATCH_MTP_FUSED=1: lazily allocated only on first draft_slots() call (0 B when off)
     bool bm_ready_ = false;
     int bm_max_t_ = 0;
+    int bm_pending_ = 0;
+    int32_t* bm_dest_[8] = {};
     void* bm_arena_ = nullptr;
     float *bm_Rin_cu_ = nullptr, *bm_Rin_acc_ = nullptr;
     int32_t *bm_tok_ = nullptr, *bm_step_ = nullptr, *bm_pos_ = nullptr;
