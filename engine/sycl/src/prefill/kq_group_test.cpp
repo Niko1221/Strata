@@ -18,6 +18,16 @@ std::vector<Fmt> layout(std::initializer_list<std::pair<int, int>> pairs, int64_
     for (const auto& p : pairs) v.push_back({p.first, p.second, n_embd});
     return v;
 }
+// Every published build Strata offers on Intel Arc (and the ones it does not, from the same repos), from the GGUF headers at the pinned
+// revisions: Flash-Next (ISTA GSQ-RCO, Swift 1.5, Coder, Gyro, Unsloth 38bb39 and v3.1 d96201, incl. UD-Q2_K_XL / UD-Q3_K_XL), Qwen4
+// (Unsloth UD-* incl. UD-Q2_K_XL / UD-Q3_K_XL, ISTA GSQ-RCO IQ* / Q2_K_XL, SC117, UkisAI), Ornith, and the four kquants.
+struct Build { const char* repo; const char* name; int64_t n_embd; bool kquants; std::vector<std::pair<int, int>> pairs; };
+const std::vector<Build>& builds() {
+    static const std::vector<Build> b = {
+#include "kq_group_layouts.inc"
+    };
+    return b;
+}
 }  // namespace
 
 int main() {
@@ -82,6 +92,34 @@ int main() {
     expect(kg::slots(2, false, false, 16, 2) == 2, true, "STRATA_PF_XMX=2: slots 2");
     // the gate off: no layer grouped
     for (const auto& f : q3kxxs) expect(kg::grouped(false, f.gu_type, f.d_type, f.n_embd), false, "gate off: grouped");
+
+    // the real layouts: a build is in scope exactly when it is one of the kquants; every other build carves the 2 slots and groups no layer
+    int n_kq = 0, n_other = 0;
+    for (const Build& b : builds()) {
+        std::vector<Fmt> lay;
+        for (const auto& p : b.pairs) lay.push_back({p.first, p.second, b.n_embd});
+        const bool in = kg::any_layer_in_scope(lay);
+        if (in != b.kquants) std::fprintf(stderr, "FAIL %s %s: in scope %d, kquants %d\n", b.repo, b.name, (int) in, (int) b.kquants);
+        expect(in, b.kquants, "real layout: in scope exactly for the kquants");
+        expect(kg::slots(0, gate_on, gate_on && in, 16, 2) == (b.kquants ? 16 : 2), true, "real layout: slots");
+        int grouped = 0;
+        for (const Fmt& f : lay) {
+            const bool g = kg::grouped(gate_on, f.gu_type, f.d_type, f.n_embd);
+            grouped += g;
+            if (!b.kquants && g) std::fprintf(stderr, "FAIL %s %s: layer %d/%d grouped\n", b.repo, b.name, f.gu_type, f.d_type);
+            if (!b.kquants) expect(g, false, "real layout outside the kquants: a layer grouped");
+            // inside the kquants: only the Q2_K / Q3_K / Q2_0-gate/up pairs; IQ4_XS / Q4_K / Q5_K-only layers keep their path
+            if (b.kquants) {
+                const bool want = f.gu_type == Q2_K || f.gu_type == Q3_K || f.d_type == Q2_K || f.d_type == Q3_K || f.gu_type == Q2_0;
+                expect(g, want, "kquants layer");
+            }
+        }
+        if (b.kquants) { ++n_kq; expect(grouped > 0 && grouped < (int) lay.size(), true, "kquants: some pairs grouped, some not"); }
+        else ++n_other;
+    }
+    expect(n_kq == 4, true, "the table holds the four kquants");
+    expect(n_other >= 80, true, "the table holds the other published builds");
+    std::printf("kq_group_test: %d real layouts (%d kquants, %d others)\n", n_kq + n_other, n_kq, n_other);
     if (fails) { std::fprintf(stderr, "kq_group_test: %d failures\n", fails); return 1; }
     std::printf("kq_group_test: ok\n");
     return 0;
