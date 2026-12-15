@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 import setup  # noqa: E402
 
-GB10 = "0, NVIDIA GB10, [N/A], 12.1, 580.95.05\n"
+GB10 = {"index": 0, "name": "NVIDIA GB10", "memory": None, "free": None, "compute_cap": "12.1", "driver": "580.95.05"}
 MEMINFO = "MemTotal:       130000000 kB\nMemFree:         1000000 kB\n"
 
 
@@ -27,11 +27,11 @@ def machine_cpu(name: str, avx: bool = False, sse42: bool = False):
 
 class UnifiedMemoryCard(unittest.TestCase):
     def test_a_card_without_a_memory_figure_is_unlisted_on_x86_as_before(self):
-        with mock.patch.object(setup, "out", return_value=GB10), mock.patch.object(setup, "is_arm64", return_value=False):
+        with mock.patch.object(setup.machine, "nvidia", return_value=[GB10]), mock.patch.object(setup, "is_arm64", return_value=False):
             self.assertEqual(setup.gpus(), [])
 
     def test_gb10_is_a_unified_memory_gpu_with_the_ram_less_the_os_share(self):
-        with mock.patch.object(setup, "out", return_value=GB10), mock.patch.object(setup, "is_arm64", return_value=True), \
+        with mock.patch.object(setup.machine, "nvidia", return_value=[GB10]), mock.patch.object(setup, "is_arm64", return_value=True), \
                 mock.patch.object(setup, "ram_gb", return_value=130000000 / 1024.0 / 1024.0):
             found = setup.gpus()
         self.assertEqual(len(found), 1)
@@ -59,7 +59,8 @@ class UnifiedMemoryCard(unittest.TestCase):
         self.assertFalse(setup.is_gb10({"arch": "121", "vram_gb": 32.0, "name": "a discrete card"}))
 
     def test_a_normal_card_is_unchanged(self):
-        with mock.patch.object(setup, "out", return_value="0, NVIDIA GeForce RTX 5070, 12227, 12.0, 580.1\n"):
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 5070", "memory": 12227.0, "free": None, "compute_cap": "12.0", "driver": "580.1"}
+        with mock.patch.object(setup.machine, "nvidia", return_value=[card]):
             found = setup.gpus()
         self.assertAlmostEqual(found[0]["vram_gb"], 12227 / 1024.0, places=6)
 

@@ -27,9 +27,9 @@ class Mode(unittest.TestCase):
             self.assertIn("nvidia-smi -i 2 -c DEFAULT", w)
 
     def test_query(self):
-        with mock.patch.object(setup, "out", return_value="Exclusive_Process\n") as o:
+        with mock.patch.object(setup.machine, "nvidia_mode", return_value="Exclusive_Process") as asked:
             self.assertEqual(setup.gpu_compute_mode(1), "Exclusive_Process")
-        self.assertIn("compute_mode", " ".join(o.call_args[0][0]))
+        asked.assert_called_once_with(1)
 
 
 if __name__ == "__main__":

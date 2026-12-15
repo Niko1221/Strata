@@ -5,6 +5,7 @@ mod cpu;
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+pub mod nvidia;
 mod run;
 #[cfg(any(target_os = "linux", test))]
 mod topology;

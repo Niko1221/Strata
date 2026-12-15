@@ -117,19 +117,11 @@ class CarryOver(unittest.TestCase):
 
     def test_display_tip_and_typed_ahead_flush(self):
         # #779: the tip only when nvidia-smi says the card drives a display; #841: typed-ahead keys are dropped on a tty
-        with unittest.mock.patch.object(setup, "out", lambda cmd: "Enabled\n"):
-            self.assertTrue(setup.gpu_drives_display({"index": 0}))
-        with unittest.mock.patch.object(setup, "out", lambda cmd: "Disabled\n"), unittest.mock.patch.object(setup, "out") as o:
-            o.return_value = "Disabled\n"
-            self.assertFalse(setup.gpu_drives_display({"index": 1}))
-            self.assertIn("1", o.call_args[0][0])
-        with unittest.mock.patch.object(setup, "out", lambda cmd: ""):
-            self.assertFalse(setup.gpu_drives_display({"index": 0}))
-        # #4641: On Windows, nvidia-smi display_active reports Disabled: memory.used > 400 identifies desktop compositor
-        with unittest.mock.patch.object(setup, "out", lambda cmd: "Disabled, 850\n"), unittest.mock.patch.object(setup.os, "name", "nt"):
-            self.assertTrue(setup.gpu_drives_display({"index": 0}))
-        with unittest.mock.patch.object(setup, "out", lambda cmd: "Disabled, 120\n"), unittest.mock.patch.object(setup.os, "name", "nt"):
-            self.assertFalse(setup.gpu_drives_display({"index": 0}))
+        # (strata-machine reads display_active, and on Windows #4641 memory.used > 400: terminal/crates/strata-machine/src/nvidia.rs)
+        with unittest.mock.patch.object(setup.machine, "nvidia_display", side_effect=lambda index: index == 1) as asked:
+            self.assertTrue(setup.gpu_drives_display({"index": 1}))
+            self.assertFalse(setup.gpu_drives_display({}))
+        self.assertEqual([c.args for c in asked.call_args_list], [(1,), (0,)])
         with unittest.mock.patch.object(setup.sys, "stdin") as stdin:
             stdin.isatty.return_value = False
             setup.flush_typed_ahead()                      # a pipe: nothing touched

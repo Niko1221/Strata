@@ -1,5 +1,5 @@
 """Step 1's PCIe line: the generation card and board both run, the lanes, and a warning when the card runs on fewer
-lanes than it has.  No GPU needed: nvidia-smi's answer is given.
+lanes than it has.  No GPU needed: the link is given (strata-machine reads it from nvidia-smi and has the tests of that).
 
     python -m unittest tools.test_setup_pcie
 """
@@ -16,12 +16,11 @@ import setup  # noqa: E402
 
 
 class Link(unittest.TestCase):
-    def test_parse(self):
-        with mock.patch.object(setup, "out", return_value="3, 4, 3, 8, 8\n"):
-            self.assertEqual(setup.pcie_link(0), {"gen": 3, "gpu_gen": 4, "host_gen": 3, "width": 8, "max_width": 8})
-        for bad in ("", "[N/A], 4, 3, 8, 8\n", "garbage"):
-            with mock.patch.object(setup, "out", return_value=bad):
-                self.assertIsNone(setup.pcie_link(0), bad)
+    def test_the_link_is_strata_machines(self):
+        link = {"gen": 3, "gpu_gen": 4, "host_gen": 3, "width": 8, "max_width": 8}
+        with mock.patch.object(setup.machine, "nvidia_link", return_value=link) as asked:
+            self.assertEqual(setup.pcie_link(2), link)
+        asked.assert_called_once_with(2)
 
     def test_board_limit_and_slow_link(self):   # llmserver: RTX 4060 Ti (4.0 x8) on an X99 board (3.0)
         line, warn = setup.pcie_lines({"gen": 3, "gpu_gen": 4, "host_gen": 3, "width": 8, "max_width": 8})

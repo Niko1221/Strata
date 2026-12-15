@@ -1751,45 +1751,25 @@ def cpu_floor(avx2: bool) -> str:
 
 
 def gpus():
-    """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use).
-    Queries memory.free alongside memory.total (#6662) while tolerating 5-column test stubs."""
-    s = out(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version,memory.free",
-             "--format=csv,noheader,nounits"])
+    """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use), from strata-machine.
+    free_gb: memory.free (#6662), when nvidia-smi gives it."""
     found = []
-    for line in s.strip().splitlines():
-        try:
-            parts = [x.strip() for x in line.split(",")]
-            if len(parts) < 5:
-                continue
-            idx, name, mem, cc, drv = parts[:5]
-            free_gb_val = None
-            if len(parts) >= 6:
-                try:
-                    free_gb_val = float(parts[5]) / 1024.0
-                except ValueError:
-                    free_gb_val = None
-            try:
-                mem_gb = float(mem) / 1024.0   # nvidia-smi nounits: MiB
-            except ValueError:
-                if not is_arm64():
-                    raise   # as before on x86: a card whose memory nvidia-smi does not report is not listed
-                # a DGX Spark (GB10): one memory for the CPU and the GPU, and nvidia-smi gives memory.total as [N/A]. Counted as
-                # Strix Halo's is (amd_apply_uma): the GPU may use all of the RAM but the OS's share, and none of it is extra room
-                # beside the RAM (dedicated_gb 0), so the low-RAM rules do not count it twice
-                shared = max(0.0, ram_gb() - UMA_OS_LEFT_GB)
-                entry = {"index": int(idx), "name": name, "vram_gb": shared, "arch": cc.replace(".", ""),
-                         "driver": drv, "uma": True, "dedicated_gb": 0.0, "shared_gb": shared}
-                if free_gb_val is not None:
-                    entry["free_gb"] = free_gb_val
-                found.append(entry)
-                continue
-            entry = {"index": int(idx), "name": name, "vram_gb": mem_gb, "arch": cc.replace(".", ""),
-                     "driver": drv}
-            if free_gb_val is not None:
-                entry["free_gb"] = free_gb_val
-            found.append(entry)
-        except ValueError:
-            continue
+    for card in machine.nvidia():
+        if card["memory"] is not None:
+            entry = {"index": card["index"], "name": card["name"], "vram_gb": card["memory"] / 1024.0,
+                     "arch": card["compute_cap"].replace(".", ""), "driver": card["driver"]}
+        elif is_arm64():
+            # a DGX Spark (GB10): one memory for the CPU and the GPU, and nvidia-smi gives memory.total as [N/A]. Counted as
+            # Strix Halo's is (amd_apply_uma): the GPU may use all of the RAM but the OS's share, and none of it is extra room
+            # beside the RAM (dedicated_gb 0), so the low-RAM rules do not count it twice
+            shared = max(0.0, ram_gb() - UMA_OS_LEFT_GB)
+            entry = {"index": card["index"], "name": card["name"], "vram_gb": shared, "arch": card["compute_cap"].replace(".", ""),
+                     "driver": card["driver"], "uma": True, "dedicated_gb": 0.0, "shared_gb": shared}
+        else:
+            continue   # as before on x86: a card whose memory nvidia-smi does not report is not listed
+        if card["free"] is not None:
+            entry["free_gb"] = card["free"] / 1024.0
+        found.append(entry)
     return found
 
 
@@ -1807,21 +1787,14 @@ def effective_vram_gb(g) -> float:
 
 def gpu_drives_display(g) -> bool:
     """#779: True when nvidia-smi says this card has a display attached (display_active Enabled, or >400 MiB used
-    on Windows #4641): its desktop needs VRAM too, and a full expert cache beside it has crashed laptops."""
-    text = out(["nvidia-smi", "-i", str(g.get("index", 0)), "--query-gpu=display_active,memory.used",
-                "--format=csv,noheader,nounits"])
-    parts = [x.strip() for x in text.strip().split(",")]
-    if parts and parts[0].lower() == "enabled":
-        return True
-    if os.name == "nt" and len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) > 400:
-        return True
-    return False
+    on Windows #4641; strata-machine reads it): its desktop needs VRAM too, and a full expert cache beside it has crashed laptops."""
+    return machine.nvidia_display(int(g.get("index", 0)))
 
 
 def gpu_compute_mode(index: int) -> str:
     """#1445: nvidia-smi's compute mode for this card ("Default", "Exclusive_Process", "Prohibited", ...); "" when it
     does not say."""
-    return out(["nvidia-smi", "-i", str(index), "--query-gpu=compute_mode", "--format=csv,noheader"]).strip()
+    return machine.nvidia_mode(index)
 
 
 def compute_mode_warning(index: int, mode: str) -> str | None:
@@ -1840,13 +1813,7 @@ def pcie_link(index: int) -> dict | None:
     """The NVIDIA card's PCIe link: {"gen": the generation card and board both run (an idle card drops to a lower
     one, so the current generation is not asked), "gpu_gen", "host_gen", "width", "max_width"}; None when nvidia-smi
     does not say."""
-    s = out(["nvidia-smi", "-i", str(index), "--query-gpu=pcie.link.gen.max,pcie.link.gen.gpumax,pcie.link.gen.hostmax,"
-             "pcie.link.width.current,pcie.link.width.max", "--format=csv,noheader,nounits"])
-    try:
-        gen, gpu_gen, host_gen, width, max_width = (int(x.strip()) for x in s.strip().splitlines()[0].split(","))
-    except (ValueError, IndexError):
-        return None
-    return {"gen": gen, "gpu_gen": gpu_gen, "host_gen": host_gen, "width": width, "max_width": max_width}
+    return machine.nvidia_link(index)
 
 
 PCIE_GBPS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.97, 5: 3.94}    # GB/s per lane, each direction

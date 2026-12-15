@@ -1,14 +1,9 @@
-#[cfg(not(windows))]
-use std::fs;
-use std::time::Duration;
-
 use crate::Cpu;
-use crate::run::output;
 #[cfg(not(windows))]
 use crate::run::success;
-
-/// How long a program that names the processor may take, as setup waited for one.
-const LIMIT: Duration = Duration::from_secs(60);
+use crate::run::{LIMIT, output};
+#[cfg(not(windows))]
+use std::fs;
 
 /// The instruction sets the engine builds are chosen by, each with the OS saving its registers.
 #[derive(Default)]

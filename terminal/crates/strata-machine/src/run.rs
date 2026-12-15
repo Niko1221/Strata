@@ -4,6 +4,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// How long a program setup asks about this computer may take, as setup waited for one.
+pub const LIMIT: Duration = Duration::from_secs(60);
+
 /// What `program` wrote on its standard output (invalid UTF-8 replaced) when it ended within `limit`, whatever its exit code.
 /// None when it cannot be started or does not end in time; it is stopped then.
 pub fn output(program: &str, args: &[&str], limit: Duration) -> Option<String> {

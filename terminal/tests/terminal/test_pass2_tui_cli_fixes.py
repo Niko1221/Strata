@@ -438,8 +438,8 @@ class GgufFactsStringArray6695Tests(unittest.TestCase):
 
 class GpuFreeVram6662Tests(unittest.TestCase):
     def test_gpus_records_free_gb_and_tolerates_legacy_5_column_output(self):
-        csv_6 = "0, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57, 8192\n"
-        with mock.patch.object(setup, "out", return_value=csv_6):
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "memory": 24576.0, "free": 8192.0, "compute_cap": "8.9", "driver": "565.57"}
+        with mock.patch.object(setup.machine, "nvidia", return_value=[card]):
             found = setup.gpus()
         self.assertEqual(len(found), 1)
         self.assertAlmostEqual(found[0]["vram_gb"], 24.0, places=2)
@@ -450,9 +450,8 @@ class GpuFreeVram6662Tests(unittest.TestCase):
         self.assertAlmostEqual(setup.low_ram_vram(found[0]), 8.0, places=2)
         self.assertEqual(setup.tier_pick(40.0, setup.low_ram_vram(found[0])), ("swift", "IQ2_XS"))
 
-        # Legacy 5-column mock keeps working cleanly with vram_gb fallback
-        csv_5 = "0, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57\n"
-        with mock.patch.object(setup, "out", return_value=csv_5):
+        # an older nvidia-smi without memory.free (strata-machine reads its 5 columns): the vram_gb fallback
+        with mock.patch.object(setup.machine, "nvidia", return_value=[{**card, "free": None}]):
             found5 = setup.gpus()
         self.assertEqual(len(found5), 1)
         self.assertNotIn("free_gb", found5[0])
