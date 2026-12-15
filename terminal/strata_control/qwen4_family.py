@@ -1813,7 +1813,11 @@ MAIN_SPEC_ARGS = ["--spec", "2"]
 #: N tokens, one draft from there (the engine's --spec-long-ctx N; the verified tokens are the same as with --spec 2, only the speed differs).  Measured (tok/s at d0 / 1K / 2K / 3K /
 #: 4K / 8K / 16K; --spec 2 against this): RTX 5070 v2 Compact 112.2 / 118.0 / 137.0 / 171.7 / 161.7 / 156.4 / 165.0 against 130.7 / 125.3 / 146.0 / 170.2 / 161.8 / 176.9 / 175.9;
 #: Tesla P100 v3 Compact 54.6 / 54.0 / 56.2 / 65.9 / 60.1 / 56.8 / 57.7 against 62.9 / 59.5 / 59.7 / 62.2 / 59.6 / 57.1 / 58.2.  A K the config names (qwen4_mtp_spec) wins.
-MAIN_SPEC_DEEP = {"cuda": ("3", "3072")}
+#: AMD-ONE (hip): --spec 3 at every context (N None: no --spec-long-ctx, so no engine word is needed; every main engine takes --spec 3).  Measured with the Control's argv, pictures
+#: off, 3 interleaved rounds, greedy ids the same as --spec 2 in every (round, context) pair: RX 7900 XT Compact d0 / 1K / 2K / 4K / 16K 108.1 / 103.2 / 113.2 / 131.7 / 104.7 against
+#: 128.5 / 120.3 / 119.8 / 134.3 / 112.4; RX 6700 XT Compact 43.4 / 47.3 / 58.2 / 62.8 / 46.0 against 46.0 / 50.8 / 61.9 / 64.7 / 47.0; Strix Halo 8060S (Windows) Ultra
+#: 63.6 / 60.2 / 62.3 / 73.8 / 65.9 against 75.2 / 69.5 / 66.3 / 77.2 / 71.5; R9700 Ultra d0 / 4K / 16K about 110.7 / 117.9 / 111.9 against 133 / 128 / 121.
+MAIN_SPEC_DEEP = {"cuda": ("3", "3072"), "hip": ("3", None)}
 MAIN_DISK_HEADROOM_BYTES = 5_000_000_000      # 5 GB headroom required above conversion outputs
 MAIN_PACK_OVERHEAD_BYTES = 100_000_000        # pack/ + profile.bin (< 0.1 GB)
 MAIN_MTP_RT_BYTES = 120_000_000               # dense.bin (~70-100 MB; zero 240 MB experts.bin copy on disk)
@@ -2785,14 +2789,18 @@ SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
 def main_spec_deep_backend(backend, components=None) -> str | None:
     """The backend name for mtp_engine_args(main_deep=...) when the main route's MTP depth follows the context (MAIN_SPEC_DEEP and an engine that declares strata_spec_long_ctx), else None."""
     be = str(backend or "cuda").strip().lower()
-    return be if be in MAIN_SPEC_DEEP and engine_declares_for(ENGINE_CAPABILITY_FLAGS["spec_long_ctx"], components, be) else None
+    if be not in MAIN_SPEC_DEEP:
+        return None
+    if MAIN_SPEC_DEEP[be][1] is None:              # no context cutoff (hip): plain --spec 3, which every main engine takes
+        return be
+    return be if engine_declares_for(ENGINE_CAPABILITY_FLAGS["spec_long_ctx"], components, be) else None
 
 
 def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False, main: bool = False, main_deep: str | None = None) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements).
     On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2); with `main_deep` (a backend of MAIN_SPEC_DEEP whose engine
-    declares strata_spec_long_ctx) and no K of its own: `--mtp <rt> --spec 3 --spec-long-ctx N`."""
+    declares strata_spec_long_ctx) and no K of its own: `--mtp <rt> --spec 3 --spec-long-ctx N`; hip (no cutoff): `--mtp <rt> --spec 3`."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
     if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p
@@ -2802,6 +2810,8 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
     if main:
         deep = MAIN_SPEC_DEEP.get(str(main_deep or "").lower()) if not spec_k else None
         if deep:
+            if deep[1] is None:                            # hip: the deeper window at every context
+                return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", deep[0]]
             return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", deep[0], "--spec-long-ctx", deep[1]]
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp), "--spec", str(int(spec_k) if spec_k else 2)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
