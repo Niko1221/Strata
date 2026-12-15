@@ -1281,6 +1281,10 @@ class StrataEngine:
                     "programs or choosing a smaller model will not help. Please report it at github.com/Niko1221/Strata/issues with the engine log"
                     + (" and the Application error entry of Windows Event Viewer (Windows Logs, Application: the faulting module and offset)."
                        if windows else "."))
+        if not windows and rc == -int(signal.SIGABRT) and not ram_in_log:  # an abort without memory evidence does not explain the cause
+            return ("The engine aborted (" + engine_exit_words(rc) + "). Check the engine log "
+                    "for the cause. If it repeats, please report it at "
+                    "github.com/Niko1221/Strata/issues with the engine log.")
         if windows and not ram_in_log:
             return ("The engine ended and Windows gave no exit status, so the cause is not known. It is not known to be a memory problem: "
                     "Windows slows down when it runs short of memory, it does not end programs. If it repeats, please report it at "

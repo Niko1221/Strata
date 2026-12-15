@@ -6254,6 +6254,22 @@ class SilentEngine(unittest.TestCase):
                 f.write("cudaMalloc: out of memory\n")
             self.assertIn("running out of RAM", engine.death_note())
 
+    def test_death_note_reports_abort_on_posix_sigabrt_without_memory_evidence(self):
+        self._as_a_posix_pc()
+        # #9850: on POSIX, SIGABRT (-6) with no GPU/RAM/watchdog evidence in the log is an explicit abort, not an OOM kill
+        import tempfile
+        engine = self.bare(0.3)
+        with tempfile.TemporaryDirectory() as d:
+            engine.log_path = os.path.join(d, "e.log")
+            open(engine.log_path, "w").close()
+            engine.proc.poll.return_value = -6
+            note = engine.death_note()
+        self.assertIn("aborted", note)
+        self.assertIn("SIGABRT", note)
+        self.assertIn("engine log", note)
+        self.assertNotIn("running out of RAM", note)
+        self.assertNotIn("dmesg", note)
+
     def test_death_note_names_a_finite_rttime_limit_on_signal_9(self):
         self._as_a_posix_pc()
         # #3238: a hard RLIMIT_RTTIME of 0 (PipeWire without rtkit) kills with -9 and no OOM; say so, not "out of RAM"
