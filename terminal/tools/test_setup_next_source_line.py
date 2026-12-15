@@ -81,6 +81,36 @@ class TheFallbackPath(unittest.TestCase):
         self.assertIn("trying the next one", text)
         self.assertNotIn(STOP, text)
 
+    def test_qa_s_case_the_mtp_strata_through_qwen4_fetch(self):
+        """QA, Linux 0.2.32, the Load repair of the main route: Qwen4-35B-A3B-MTP.strata, ModelScope ended with an SSL EOF, Hugging Face worked
+        (phaseA-tests/rel0232/evidence-mtp/linux-vast-lin5-setup-log-load1.txt).  qwen4_fetch -> qwen4_download over the two hosts."""
+        name = setup.qwen4_family.MTP_FILE
+        lines, events = [], []
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+
+            def download(url, dst, what, **kw):
+                if "modelscope" in url:
+                    setup.fail("cannot reach www.modelscope.cn (<urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1010)>)",
+                               "check your internet connection and run it again")
+                Path(dst).write_bytes(b"x")
+
+            urls = [f"https://www.modelscope.cn/models/x/resolve/master/{name}", f"https://huggingface.co/x/resolve/abc/{name}"]
+            with mock.patch.object(setup, "say", side_effect=lambda m="": lines.append(str(m))), \
+                    mock.patch.object(setup, "event", side_effect=lambda n, **f: events.append(n)), \
+                    mock.patch.object(setup, "qwen4_have", return_value=False), \
+                    mock.patch.object(setup.qwen4_family, "sources", return_value=["auto"]), \
+                    mock.patch.object(setup, "qwen4_repo_plan", return_value=(urls, (), None)), \
+                    mock.patch.object(setup, "download", side_effect=download), \
+                    mock.patch.object(setup, "qwen4_verify", return_value=None):
+                got = setup.qwen4_fetch(None, name, folder, False)
+            self.assertTrue(got.is_file())
+        text = "\n".join(lines)
+        self.assertIn("[X]  cannot reach www.modelscope.cn", text)
+        self.assertIn("did not work; trying the next host (huggingface.co)", text)
+        self.assertNotIn(STOP, text)
+        self.assertNotIn("error", events)
+
     def test_every_source_failing_still_stops_with_the_line(self):
         lines = []
         with tempfile.TemporaryDirectory() as d:
