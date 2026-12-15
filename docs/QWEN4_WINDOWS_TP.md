@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on two CUDA GPUs in Windows
 
-Layer Split is the default. Set `STRATA_EP2=1` to try tensor parallelism
+Layer Split is the default. Add `--tensor-parallel` or `--tp` to try tensor parallelism
 (TP) on two CUDA cards. Use the [measurements](#measured-results) for
 your draft mode and number of requests. The best choice depends on both.
 
@@ -41,13 +41,12 @@ program serves a different model family.
 2. Set `exe` in the copy to the absolute path printed above. Use forward slashes
    or escape each backslash in JSON. Keep `arch` set to `qwen4exp_q4_lite`
    so the Terminal recognizes the model with the new executable name.
-3. Merge these fields into the copy. Preserve the other entries in `env`.
+3. Merge these fields into the copy. Keep the other profile settings.
 
 ```json
 {
   "backend": "cuda",
-  "gpu": [0, 1],
-  "env": { "STRATA_EP2": "1" }
+  "gpu": [0, 1]
 }
 ```
 
@@ -64,16 +63,17 @@ arguments. Only the second starts the foreground server.
 
 ```powershell
 $runConfig = (Resolve-Path -LiteralPath (Read-Host "Copied run config JSON")).Path
-$serveArgs = @("serve", "--profile", $runConfig, "--host", "127.0.0.1", "--port", "9932", "--offline")
+$serveArgs = @("serve", "--profile", $runConfig, "--host", "127.0.0.1", "--port", "9932", "--offline", "--tensor-parallel")
 python .\terminal\strata.py @serveArgs --plan
 if ($LASTEXITCODE) { throw "Check the profile before starting" }
 python .\terminal\strata.py @serveArgs
 ```
 
-For a temporary override you can set `$env:STRATA_EP2 = "1"` in a dedicated
-PowerShell session instead of editing `env`. A profile value takes precedence,
-including `"0"`. Avoid a system-wide override since other profiles may be
-incompatible.
+The same flag works with `strata.exe`, `server.py --engine strata` and
+`strata serve`. Both `--tensor-parallel` and `--tp` take no value. Either
+overrides `STRATA_EP2=0`. Without a flag, `STRATA_EP2=1` still enables TP
+for compatibility. The profile's `env` value takes precedence over the shell.
+With neither selector active, the two cards use Layer Split.
 
 ## Slots, drafts and memory
 
@@ -143,9 +143,9 @@ driver modes. The transport can affect speed.
   Ctrl+C.
 - If startup fails, check the executable path, GPU order, draft files and
   available memory. To revert, stop the foreground server with Ctrl+C,
-  close the temporary shell and restart the original layer profile without
-  the override. To compare on the same binary set `"STRATA_EP2": "0"`
-  in the copy and keep the original `layer_split` value.
+  omit both TP flags and keep the original `layer_split` value. If the
+  shell or profile enables the compatibility alias, set `"STRATA_EP2": "0"`
+  in the copied profile's `env`.
 
 
 ## How work is split
@@ -233,6 +233,9 @@ foreach ($size in '512k','4x512k','8x256k') {
 }
 ```
 
+The harness clears `STRATA_EP2` for both runs and passes `--tensor-parallel`
+only to the tensor run.
+
 For greedy solo runs use `--sampling greedy --rounds 1` with the 512k
 profile. For the long prompt set `--kv-resident 8192` in a private copy
 of that profile and use `--prompt-tokens 32768`. The option sets the
@@ -244,7 +247,10 @@ Windows 11 build 26300, two GeForce RTX 3090 cards (24 GiB each),
 driver 616.56, CUDA 13.3, mapped host transport. Qwen4-35B-A3B
 UD-Q5_K_S, prepared 40-layer trunk, all 10,240 experts resident.
 Engine revision `d169df352c507ebd63340eeefc029f13ff361bd6`.
-Executable SHA-256 `1b0b2e39aa39a0c8a9717dc0b66caf3b569de0b491fa7909ec5fbbbe66b8c217`.
+Stage 7B benchmark executable SHA-256 `1b0b2e39aa39a0c8a9717dc0b66caf3b569de0b491fa7909ec5fbbbe66b8c217`.
+The Stage 8 build with the CLI selector has SHA-256
+`159292b984e8ca4cab2a7dd441531abb5c38b1e1bf0339ece778a2138529aa90`.
+The tables below retain the Stage 7B measurements.
 Layer Split starts GPU 1 at layer 23 for solo and 22 for grouped runs.
 
 The tables give **Layer Split / TP** in tokens per second. Each sampled

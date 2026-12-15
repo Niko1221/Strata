@@ -1069,7 +1069,7 @@ class StrataEngine:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
-        if tensor_parallel_requested({}, env):
+        if tensor_parallel_requested({"args": args}, env):
             mismatch = tensor_start_mismatch(args, self.info, self.max_context)
             if mismatch:
                 self.close()
@@ -4093,7 +4093,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if tp:
             check_tensor_args(cfg, result)
             if announce:
-                print(f"[strata] tensor parallelism requested on GPUs {gpu_list(cfg)} (STRATA_EP2=1)", flush=True)
+                print(f"[strata] tensor parallelism requested on GPUs {gpu_list(cfg)}", flush=True)
         return result
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         return hy4_kind.engine_args(cfg, exe, announce=announce)
@@ -9985,6 +9985,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--shutdown-timeout", type=float, default=None,
                     help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
+    ap.add_argument("--tensor-parallel", "--tp", action="store_true", help="use two CUDA GPUs for Qwen4 tensor parallelism")
     ap.add_argument("--parallel", type=int, default=None,
                     help="request this many simultaneous engine slots without changing the saved config")
     ap.add_argument("--batch-groups", default=None,
@@ -10109,6 +10110,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--queue-timeout / queue_timeout must be finite seconds in 0.1..600")
     if queue_timeout is not None and max_queue is None:
         ap.error("--queue-timeout requires --max-queue / max_queue to bound pending calls")
+    if a.tensor_parallel:
+        if a.engine != "strata":
+            ap.error("--tensor-parallel requires the Strata engine")
+        cfg.setdefault("args", []).append("--tensor-parallel")
     if a.parallel is not None:
         if a.parallel < 1 or a.parallel > 1024:
             ap.error("--parallel must be in 1..1024; the engine may reduce it to the supported count")
@@ -10134,6 +10139,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                               "prefill_gpu": int(pair[0]), "decode_gpu": int(pair[1])}
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+    if a.tensor_parallel:
+        try:
+            check_tensor_profile(cfg)
+        except ValueError as exc:
+            ap.error(str(exc))
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \

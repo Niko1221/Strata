@@ -433,10 +433,14 @@ def _flag(args: list, name: str) -> str | None:
 
 
 def tensor_parallel_requested(cfg: dict, environ: dict | None = None) -> bool:
-    """EP2 uses the main engine. Match child_env precedence (profile over inherited)."""
+    """Explicit engine flags win, then the profile environment, then inherited settings."""
     import os
 
     env = os.environ if environ is None else environ
+    for key in ("args", "user_args"):
+        args = cfg.get(key) or []
+        if "--tensor-parallel" in args or "--tp" in args:
+            return True
     value = str((cfg.get("env") or {}).get("STRATA_EP2", env.get("STRATA_EP2", ""))).strip()
     if value not in ("", "0", "1"):
         raise ValueError("Set STRATA_EP2 to 1 for tensor parallelism or 0 to disable it.")

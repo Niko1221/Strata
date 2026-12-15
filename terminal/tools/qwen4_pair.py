@@ -45,6 +45,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 from serve.server_parts.http_api import SAMPLING_ALIASES, sampling_defaults_from_config
 
+TENSOR_FLAG = "--tensor-parallel"
 CONTEXT = {1: 524288, 4: 524288, 8: 262144}
 SAMPLER = {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
            "seed", *SAMPLING_ALIASES, *SAMPLING_ALIASES.values()}
@@ -102,12 +103,16 @@ def prepare(cfg, opt, spec, server, drafting, temp):
                      "--mtp-draft-vocab", str(drafting.shipped_vocab())])
 
     plans = {}
+    # Mask inherited/profile settings during planning and drop the mask before launch.
+    cfg["env"]["STRATA_EP2"] = "0"
     for mode in ("layer", "tensor"):
-        cfg["env"]["STRATA_EP2"] = "1" if mode == "tensor" else "0"
+        if mode == "tensor":
+            cfg["args"].append(TENSOR_FLAG)
         if spec["slots"] > 1:
             cfg["args"][cfg["args"].index("--batch-groups") + 1] = str(spec["groups"][mode])
         args = server.engine_args(cfg, str(opt.exe), announce=False)
         env = server.child_env(cfg, offline=True)
+        env.pop("STRATA_EP2", None)
         if opt.draft == "none":
             # Native packs require a verify window even without a drafter.
             args = drafting.strip_mtp_flags(args)
@@ -128,8 +133,8 @@ def prepare(cfg, opt, spec, server, drafting, temp):
               Path(value(tensor, "--mtp-draft-vocab")).resolve() == drafting.shipped_vocab().resolve(),
               "DFlash2 asset selection changed")
     cards = [int(i) for i in base["CUDA_VISIBLE_DEVICES"].split(",")]
-    check(len(set(cards)) == len(cards) == 2 and base["STRATA_EP2"] == "0" and
-          dict(base, STRATA_EP2="1") == other, "Unmatched engine environments or GPU order")
+    check(len(set(cards)) == len(cards) == 2 and "STRATA_EP2" not in base and
+          base == other, "Unmatched engine environments or GPU order")
     return plans, cards
 
 
@@ -141,7 +146,8 @@ def validate_args(layer, tensor, spec):
         for mode, args in (("layer", layer), ("tensor", tensor)):
             check(int(value(args, "--batch-groups")) == spec["groups"][mode], "Batch groups changed")
         matched[matched.index("--batch-groups") + 1] = value(tensor, "--batch-groups")
-    check(0 < split < 40 and tensor == matched, "Unmatched split arguments")
+    check(tensor.count("--tensor-parallel") == 1 and "--tp" not in tensor, "Expected one tensor selector")
+    check(0 < split < 40 and [a for a in tensor if a != "--tensor-parallel"] == matched, "Unmatched split arguments")
     n = spec["slots"]
     check(int(value(tensor, "--max-context")) == spec["context"], "Context changed")
     if n > 1:
@@ -378,7 +384,7 @@ def main():
     opt = parser.parse_args()
     cfg = json.loads(opt.profile.read_text(encoding="utf-8-sig"))
     spec = workload(cfg, opt)
-    report = dict(workload=spec, run=opt.run)
+    report = dict(workload=spec, run=opt.run, tensor_flag=TENSOR_FLAG)
     if not opt.run:
         print(json.dumps(report))
         return 0

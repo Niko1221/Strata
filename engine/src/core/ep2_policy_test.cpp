@@ -44,6 +44,26 @@ void check(bool cond, const char* msg) {
 
 int main() {
     {
+        auto set_ep2 = [](const char* value) {
+#ifdef _WIN32
+            check(_putenv_s("STRATA_EP2", value) == 0, "set test environment");
+#else
+            check((*value ? setenv("STRATA_EP2", value, 1) : unsetenv("STRATA_EP2")) == 0, "set test environment");
+#endif
+        };
+        set_ep2("");
+        check(!ep2_requested(), "tensor parallelism defaults off");
+        ep2_cli_requested = true;
+        check(ep2_requested(), "CLI alone enables tensor parallelism");
+        set_ep2("0");
+        check(ep2_requested(), "CLI overrides STRATA_EP2=0");
+        ep2_cli_requested = false;
+        check(!ep2_requested(), "STRATA_EP2=0 alone stays off");
+        set_ep2("1");
+        check(ep2_requested(), "legacy STRATA_EP2=1 enables tensor parallelism");
+        set_ep2("");
+    }
+    {
         const uint8_t blob[] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
         for (int rank = 0; rank < 2; ++rank) {
             uint8_t shard[8] = {};

@@ -42,8 +42,11 @@ inline bool ep2_env_on(const char* v) {
     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
 }
 
+// Set once during argument parsing, before any rank or prefill workers start.
+inline bool ep2_cli_requested = false;
+
 inline bool ep2_requested() {
-    return ep2_env_on(std::getenv("STRATA_EP2"));
+    return ep2_cli_requested || ep2_env_on(std::getenv("STRATA_EP2"));
 }
 
 /// Whether EP2 may split the output head across the two cards over P2P.  The head is loaded before the EP2 allreduce

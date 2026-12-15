@@ -9599,7 +9599,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "core",
-   "note": "Set to 1 to split Qwen4-35B-A3B on two CUDA cards using the main GGUF engine. The default keeps layer splitting.",
+   "note": "Compatibility alias for --tensor-parallel. Set to 1 for Qwen4-35B-A3B GGUF on two CUDA cards. An explicit --tensor-parallel or --tp overrides 0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -82809,6 +82809,19 @@
   }
  ],
  "launch_settings": [
+  {
+   "name": "--tensor-parallel",
+   "kind": "engine-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "off",
+   "note": "Use two CUDA GPUs for Qwen4 GGUF tensor parallelism. Alias --tp. Both flags take no value and override STRATA_EP2=0. Layer Split remains the default.",
+   "where": {
+    "terminal/strata_cli/cli.py": "\"--tensor-parallel\"",
+    "terminal/serve/server.py": "\"--tp\"",
+    "engine/src/program/generate.cpp": "\"--tensor-parallel\""
+   }
+  },
   {
    "name": "--thinking on|off",
    "kind": "launcher-flag",

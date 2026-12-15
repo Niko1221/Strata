@@ -71,6 +71,7 @@ def parser() -> argparse.ArgumentParser:
                             "no GPU and no model")
     serve.add_argument("--host")
     serve.add_argument("--port", type=int)
+    serve.add_argument("--tensor-parallel", "--tp", action="store_true", help="use two CUDA GPUs for Qwen4 tensor parallelism")
     serve.add_argument("--parallel", type=int, help="requested concurrent engine slots")
     serve.add_argument("--batch-groups", help="requested pipeline groups (auto or positive integer)")
     serve.add_argument("--max-queue", type=int, help="maximum pending inference calls beyond effective slots")
@@ -939,6 +940,11 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
         ready_path = str(ready_preflight(cli.ready_file))
         server_args += ["--ready-file", ready_path]
     effective_cfg = {**cfg, "args": list(cfg["args"])}
+    if getattr(cli, "tensor_parallel", False):
+        if cli.engine != "strata":
+            raise ProfileError("--tensor-parallel requires the Strata engine")
+        server_args.append("--tensor-parallel")
+        effective_cfg["args"].append("--tensor-parallel")
     if values["parallel"] is not None:
         effective_cfg["parallel"] = values["parallel"]
     if values["batch_groups"] is not None:

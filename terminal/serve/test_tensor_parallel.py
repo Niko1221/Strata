@@ -44,6 +44,41 @@ class TensorProfiles(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_flag_selects_main_engine_and_serve_forwards_it(self):
+        from strata_cli import cli
+
+        for flag in ("--tensor-parallel", "--tp"):
+            with self.subTest(flag=flag):
+                cfg = profile()
+                cfg.pop("env")
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("STRATA_EP2", None)
+                    layer = server.engine_args(cfg, announce=False)
+                    self.assertIn("--layer-split", layer)
+                a = cli.parser().parse_args(["serve", "--profile", "run.json", flag])
+                with mock.patch.object(cli, "_source", return_value=(Path("run.json"), None, None, cfg)):
+                    plan, argv = cli._launch_plan("run.json", a)
+                self.assertEqual(argv.count("--tensor-parallel"), 1)
+                self.assertIn("--tensor-parallel", plan["engine_argv"])
+                self.assertNotIn("--layer-split", plan["engine_argv"])
+                with mock.patch.object(server.lifeline, "install_stop_handlers"), \
+                        mock.patch.object(Path, "read_bytes", return_value=b"{}"), \
+                        mock.patch.object(server, "parse_config_text", return_value=cfg), \
+                        mock.patch.object(server, "apply_saved_tuning", return_value=cfg), \
+                        mock.patch.object(server, "check_tensor_profile", side_effect=StopIteration), \
+                        self.assertRaises(StopIteration):
+                    server.main(["--engine", "strata", "--config", "run.json", flag])
+                self.assertEqual(split_engine.mode(cfg), "off")
+                self.assertFalse(split_engine.apply_to_config(cfg, exe_for_cards=None, mode_="on").use_split)
+                args = server.engine_args(cfg, announce=False)
+                self.assertEqual(args.count("--tensor-parallel"), 1)
+                self.assertNotIn("--layer-split", args)
+                cut = layer.index("--layer-split")
+                self.assertEqual([a for a in args if a != "--tensor-parallel"], layer[:cut] + layer[cut + 2:])
+                for option in ("--peer-device", "--layer-split", "--pipeline-windows", "--kv-grow"):
+                    with self.assertRaisesRegex(ValueError, option):
+                        server.engine_args(dict(cfg, user_args=[option, "1"]), announce=False)
+
     def test_profiles_keep_their_slot_context_draft_and_memory_settings(self):
         for n in (1, 4, 8):
             with self.subTest(n=n):
@@ -135,11 +170,16 @@ class TensorProfiles(unittest.TestCase):
         self.assertTrue(server.tensor_start_mismatch(args, info, 131072))
 
     def test_legacy_ready_is_closed_and_rejected_even_on_lazy_load(self):
+        for args, env in (([], {"STRATA_EP2": "1"}), (["--tensor-parallel"], {"STRATA_EP2": "0"})):
+            with self.subTest(args=args):
+                self.check_legacy_ready(args, env)
+
+    def check_legacy_ready(self, args, env):
         proc = mock.Mock(stdin=io.StringIO(), stdout=io.StringIO("INFO context=524288\nREADY 524288 stop\n"))
         proc.poll.side_effect = [None, 0]
         with mock.patch.object(server, "popen", return_value=proc), mock.patch.object(server, "end_leftover_engines"), \
                 mock.patch.object(server.oomd_pacer, "make_room"), mock.patch.object(server.oomd_pacer, "start"):
-            engine = server.StrataEngine("strata", [], env={"STRATA_EP2": "1"}, lazy=True)
+            engine = server.StrataEngine("strata", args, env=env, lazy=True)
             with self.assertRaisesRegex(server.EngineDied, "two active tensor ranks"):
                 engine.restart()
             self.assertTrue(proc.stdin.closed)

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import qwen4_pair as pair
@@ -72,12 +73,31 @@ class Pair(unittest.TestCase):
                 self.assertEqual(spec["groups"], groups)
                 if slots > 1:
                     layer[layer.index("--batch-groups") + 1] = str(groups["layer"])
+                with self.assertRaises(pair.CheckError):
+                    pair.validate_args(layer, args, spec)
+                args.append("--tensor-parallel")
                 pair.validate_args(layer, args, spec)
                 pair.ready(dict(info, batch_groups=groups["layer"]), log + " session [22, 40)", "layer", layer, spec)
                 pair.ready(dict(info, tp_size=2, tp_transport="mapped-host"), log, "tensor", args, spec)
                 if slots > 1 and draft == "dflash2":
                     with self.assertRaises(pair.CheckError):
-                        pair.validate_args(args + ["--layer-split", "22"], args, spec)
+                        pair.validate_args(args[:-1] + ["--layer-split", "22"], args, spec)
+
+    def test_prepare_clears_profile_and_inherited_selector(self):
+        from strata_control.split_engine import tensor_parallel_requested
+
+        args, spec, _, _ = fixture(1)
+        cfg = dict(args=args, env={"STRATA_EP2": "1"})
+        opt = argparse.Namespace(exe=Path("strata.exe"), pack=None, draft="mtp")
+        server = mock.Mock()
+        inherited = {"STRATA_EP2": "1", "CUDA_VISIBLE_DEVICES": "0,1"}
+        server.child_env.side_effect = lambda cfg, offline: {**inherited, **cfg["env"]}
+        server.engine_args.side_effect = lambda cfg, exe, announce: (
+            list(cfg["args"]) if tensor_parallel_requested(cfg, inherited) else cfg["args"] + ["--layer-split", "23"])
+        plans, _ = pair.prepare(cfg, opt, spec, server, None, Path("."))
+        self.assertEqual(plans["layer"], (args + ["--layer-split", "23"], {"CUDA_VISIBLE_DEVICES": "0,1"}))
+        self.assertEqual(plans["tensor"], (args + ["--tensor-parallel"], {"CUDA_VISIBLE_DEVICES": "0,1"}))
+        self.assertEqual(cfg["env"]["STRATA_EP2"], "1")
 
     def test_lengths_and_rounds(self):
         for rounds in (1, 3):
@@ -95,6 +115,7 @@ class Pair(unittest.TestCase):
     def test_fallback_or_drift_fails(self):
         args, spec, info, log = fixture()
         layer = args + ["--layer-split", "22"]
+        args.insert(0, "--tensor-parallel")
         for changed in (args + ["--spec", "1"], args + ["--extra"], args[:-1]):
             with self.assertRaises(pair.CheckError):
                 pair.validate_args(layer, changed, spec)
