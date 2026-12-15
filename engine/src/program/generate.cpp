@@ -9041,8 +9041,17 @@ int main(int argc, char** argv) {
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
     // group for --adapt-async 1), dividing the slots, each at most kVerifyMaxT, all at most one group's worth per
     // stage.  (--batch-mtp: n, as before.)
+    // r9700-0232: a gfx1201-only HIP build compiles 64-row windows for the R9700 path (STRATA_R9700_Q4). With the switch off,
+    // the stock HIP path keeps the 16-row batch windows every other HIP build has: a 64-slot window with the switch off
+    // stalled on an R9700 (p620 gate, --batch 64, no progress for 60 s), and 16 is what int-0232b runs there.
+    const int batch_win_cap = [] {
+#if defined(STRATA_USE_HIP)
+        if ((int) strata::kernels::kVerifyMaxT > 16 && !strata::core::r9700_q4_active()) return 16;
+#endif
+        return (int) strata::kernels::kVerifyMaxT;
+    }();
     auto slots_in_windows = [&](int n) {
-        const int cap = strata::kernels::kVerifyMaxT;
+        const int cap = batch_win_cap;
         if (batch_mtp || n <= cap) return n;
         if (strata::core::halo_q4_active() && stages.empty())
             return std::min(n, (int) strata::kernels::kBatchMaxSlots);
@@ -9058,7 +9067,7 @@ int main(int argc, char** argv) {
     };
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
-        const int cap = strata::kernels::kVerifyMaxT;
+        const int cap = batch_win_cap;
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
