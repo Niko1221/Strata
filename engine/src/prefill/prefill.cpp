@@ -314,7 +314,7 @@ namespace {
 bool ple_compact_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PLE_COMPACT");
-        if (v != nullptr && v[0] != ' ') return v[0] == '1';
+        if (v != nullptr && v[0] != '\0') return v[0] == '1';
         return strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_COMPACT", true);
     }();
     return on;
@@ -324,7 +324,7 @@ bool ple_compact_on() {
 bool ple_copy_stream_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PLE_COPY_STREAM");
-        if (v != nullptr && v[0] != ' ') return v[0] == '1';
+        if (v != nullptr && v[0] != '\0') return v[0] == '1';
         return strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_COMPACT", true);
     }();
     return on;

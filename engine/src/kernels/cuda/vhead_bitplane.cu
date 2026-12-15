@@ -775,9 +775,17 @@ __device__ __forceinline__ float exact_dot_q6_k_warp(const uint8_t* __restrict__
             const float d8 = __low2float(xb[bq8_offset + 2 * i].ds);
             sumf += d8 * (float) (STRATA_DP4A((int) vi, u, 0) * sc);
         }
+#if defined(__HIPCC__)
         ps[sb & 3] += d_all * sumf;
+#else
+        ps[0] += d_all * sumf;   // CUDA: the v0.2.31 single running sum (ps[1..3] stay 0, so the sum below is ps[0])
+#endif
     }
+#if defined(__HIPCC__)
     float sum = ((ps[0] + ps[1]) + ps[2]) + ps[3];
+#else
+    float sum = ps[0];
+#endif
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     return sum;

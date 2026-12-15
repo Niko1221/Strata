@@ -328,7 +328,11 @@ __global__ void __launch_bounds__(S) k_bw_gdn_conv_l2_tree(
     x[0] = (a0 >= 0) ? qkv[static_cast<size_t>(a0) * C + c] : hist[static_cast<size_t>(c) * 3 + (a0 == -1 ? 2 : (a0 == -2 ? 1 : 0))];
     const float sum = x[0] * w[static_cast<size_t>(c) * 4] + x[1] * w[static_cast<size_t>(c) * 4 + 1] +
                       x[2] * w[static_cast<size_t>(c) * 4 + 2] + x[3] * w[static_cast<size_t>(c) * 4 + 3];
-    float y = sum / (1.0f + __expf(-sum));
+#if defined(__HIPCC__)
+    float y = sum / (1.0f + __expf(-sum));   // R9700 branch: HIP form (Ultra GDN expf parity)
+#else
+    float y = sum / (1.0f + expf(-sum));     // CUDA: the v0.2.31 form
+#endif
     if (static_cast<int>(blockIdx.y) < qk_heads) {
         float sq = bw_gdn_sq_warp_sum(y);
         if ((threadIdx.x & (kWarp - 1)) == 0) part[threadIdx.x / kWarp] = sq;
