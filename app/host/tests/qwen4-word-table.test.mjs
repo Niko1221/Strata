@@ -18,7 +18,7 @@ const bundle = async entry => {
 };
 const { withWordTable } = await bundle('./src/lib/qwen4');
 
-const OPTIONS = [{ id: 'default', ram_extra_gb: 0, download_extra_gb: 0 }, { id: 'bf16', ram_extra_gb: 19.7, download_extra_gb: 41 }];
+const OPTIONS = [{ id: 'default', ram_extra_gb: 0, download_extra_gb: 0 }, { id: 'bf16', ram_extra_gb: 19.7, download_extra_gb: 19.2 }];      // 41.0 GB chosen INSTEAD of the 21.8 GB own table
 const FIT = { memoryGb: 45, vramUseGb: 12, ramUseGb: 33, spillGb: 0, known: true };
 
 test('the standard table, or a build without the choice: the figures as they are', () => {
@@ -28,18 +28,19 @@ test('the standard table, or a build without the choice: the figures as they are
   assert.deepEqual(withWordTable(same, undefined, 'bf16'), same);
 });
 
-test('Full precision: the download total adds the table, the memory line the RAM it adds', () => {
+test('Full precision: the download total changes by the swap setup makes, the memory line adds the RAM it takes', () => {
   const got = withWordTable({ downloadGb: 39.3, remainingGb: 2.1, fit: FIT }, OPTIONS, 'bf16');
-  assert.equal(got.downloadGb, 80.3);
-  assert.equal(got.remainingGb, 43.1);
+  assert.equal(got.downloadGb, 58.5);
+  assert.equal(got.remainingGb, 21.3);
   assert.equal(got.fit.ramUseGb, 52.7);
   assert.equal(got.fit.memoryGb, 64.7);
   assert.equal(got.fit.vramUseGb, 12, 'the card keeps its share');
 });
 
-test('a table on the disk adds no download; a PC that reads it from the disk keeps its RAM', () => {
-  const got = withWordTable({ downloadGb: 39.3, fit: FIT }, [{ id: 'bf16', ram_extra_gb: 0, download_extra_gb: 0 }], 'bf16');
-  assert.equal(got.downloadGb, 39.3);
+test('a chosen table on the disk takes the own table out of the download, never below 0; a PC that reads it from the disk keeps its RAM', () => {
+  const got = withWordTable({ downloadGb: 39.3, remainingGb: 0, fit: FIT }, [{ id: 'bf16', ram_extra_gb: 0, download_extra_gb: -21.8 }], 'bf16');
+  assert.equal(got.downloadGb, 17.5);
+  assert.equal(got.remainingGb, 0);
   assert.equal(got.fit.ramUseGb, 33);
 });
 
