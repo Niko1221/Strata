@@ -5408,7 +5408,7 @@ int main(int argc, char** argv) {
             };
             // Give back model file page cache during/after arena fill (page_cache_drop.hpp; Linux only, honors STRATA_NO_ARENA_CACHE_DROP=1).
             strata::core::arena_cache_drop_flag().store(true, std::memory_order_relaxed);
-            // Bitwise-exact decode/prefill/verify defaults for both RX 7900 XT (gfx1100) and RX 6700 XT (gfx1031).
+            // Bitwise-exact decode/prefill/verify defaults for the RX 7900 XT (gfx1100) and the Navi 22 cards (gfx1031: RX 6700 XT, RX 6750 XT, RX 6700).
             set_rdna23_env("STRATA_ATTN_LANECELL", "0", rdna23_user_env.attn_lanecell);
             set_rdna23_env("STRATA_VERIFY_DEVICE_PLAN", "0", rdna23_user_env.verify_device_plan);
             set_rdna23_env("STRATA_VERIFY_DEVICE_HITS", "0", rdna23_user_env.verify_device_hits);
@@ -5431,7 +5431,8 @@ int main(int argc, char** argv) {
             }
             set_default_env("STRATA_PF_SHARE_OWN", "1");
             set_default_env("STRATA_Q80_ROWS1", "1");
-            if (card == strata::core::Rdna23Card::Rx6700Xt) {
+            // Navi 22 (RX 6700 XT, RX 6750 XT, RX 6700: one die): the RX 6700 XT's list, as everywhere else rdna23_rx6700xt() decides
+            if (strata::core::rdna23_is_navi22(card)) {
                 const bool gdn_split_unset = std::getenv("STRATA_GDN_SPLIT") == nullptr;
                 static const char* const kRx6700XtExact[][2] = {
                     {"STRATA_HC_SPLIT", "1"},

@@ -123,6 +123,11 @@ inline const char* rdna23_card_name(Rdna23Card c) noexcept {
     }
 }
 
+// Navi 22 (gfx1031): the RX 6700 XT, the RX 6750 XT and the RX 6700 are one die (40, 40 and 36 CUs enabled) and take the same paths.
+inline bool rdna23_is_navi22(Rdna23Card c) noexcept {
+    return c == Rdna23Card::Rx6700Xt || c == Rdna23Card::Rx6750Xt || c == Rdna23Card::Rx6700;
+}
+
 #if (defined(STRATA_USE_HIP) || defined(__HIPCC__)) && !defined(STRATA_HIP_GFX906)
 
 inline uint16_t rdna23_read_pci_id(int dev) noexcept {
@@ -218,11 +223,7 @@ inline bool rdna23_active_for(int dev) noexcept {
 
 inline bool rdna23_active() noexcept { return rdna23_active_card() != Rdna23Card::None; }
 inline bool rdna23_rx7900xt() noexcept { return rdna23_active_card() == Rdna23Card::Rx7900Xt; }
-// Navi 22 (gfx1031): the RX 6700 XT, the RX 6750 XT and the RX 6700 are one die (40, 40 and 36 CUs enabled) and take the same paths.
-inline bool rdna23_rx6700xt() noexcept {
-    const Rdna23Card c = rdna23_active_card();
-    return c == Rdna23Card::Rx6700Xt || c == Rdna23Card::Rx6750Xt || c == Rdna23Card::Rx6700;
-}
+inline bool rdna23_rx6700xt() noexcept { return rdna23_is_navi22(rdna23_active_card()); }
 
 inline void rdna23_warn_non_amd(int) noexcept {}
 
