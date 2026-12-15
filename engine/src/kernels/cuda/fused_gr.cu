@@ -7596,6 +7596,9 @@ struct GrContigR97 {
     bool has_inj;
     bool want_q8;
 };
+// The R9700 kernels below are for the Qwen4 q4_lite geometry only. In any other geometry (Flash-Next default build,
+// HY4, ...) fused_gr_q8_r97_exact returns false before any launch, so they still compile there but never run.
+constexpr bool kR97GrGeom = (N == 2048 && HC == 4 && LR == 256);
 
 __device__ __forceinline__ uint32_t gr_r97_ld32_u(const uint8_t* p) {
     uint32_t v;
@@ -7683,7 +7686,7 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_r97_kernel(GrContigR97 
     constexpr int RG_ = LR / (WARPS * RPW);  // 256 / 16 = 16 (+ 1 inj = 17)
     constexpr int KTILE = 256;               // 256 floats/tile -> xs[16][256] = 16 KB LDS (fits 3 CTAs/CU!)
     constexpr int NTILES = Q8_KC / KTILE;    // 1024 / 256 = 4 tiles per kc chunk
-    static_assert(Q8_KC % KTILE == 0 && (KTILE / 4) <= THREADS, "r97 down tile geometry");
+    static_assert(!kR97GrGeom || (Q8_KC % KTILE == 0 && (KTILE / 4) <= THREADS), "r97 down tile geometry");
     __shared__ __align__(16) float xs[T][KTILE];
 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -7928,7 +7931,7 @@ static void launch_gr_q8_r97_t(const GrContigR97& g, float* part, float* ssg_w, 
 
 static bool fused_gr_q8_r97_exact(const FusedGrArgs* a, int n_tok, void* stream,
                                   unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
-    if constexpr (!(N == 2048 && HC == 4 && LR == 256)) {
+    if constexpr (!kR97GrGeom) {
         (void) a; (void) n_tok; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
         return false;
     }
