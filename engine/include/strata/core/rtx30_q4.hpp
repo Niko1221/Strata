@@ -236,4 +236,15 @@ inline bool rtx30_q4_feature_fast(const char* sub_env, bool dflt_on = true) {
     return rtx30_q4_env_sub(sub_env, dflt_on);
 }
 
+/// True on >= 20 GiB sm_86 cards (RTX 3090 / 3090 Ti / RTX A5000 / A6000) where Qwen4 IQ3_S/Compact fits resident.
+inline bool rtx30_q4_resident_card() {
+    if (!rtx30_q4_active()) return false;
+    return rtx30_q4_card_info().vram_bytes >= 20ULL * kRtx30GiB;
+}
+
+/// 0-ULP exact intra-window QSA block scoring for tree verification up to 128K context on sm_86.
+inline bool rtx30_q4_tree_exact() {
+    return rtx30_q4_feature_exact("STRATA_RTX30_Q4_TREE_EXACT", true);
+}
+
 }  // namespace strata::core

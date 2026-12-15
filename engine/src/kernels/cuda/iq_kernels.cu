@@ -16,6 +16,7 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/rtx30_q4.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -8512,7 +8513,8 @@ static bool sh9_dev_cc_ok() {
 
 static bool iq3_sh9_env() {
     const char* v = std::getenv("STRATA_IQ3_SH9");
-    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    return strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_IQ3_SH9", true);
 }
 
 static bool iq3_sh9_nt512_ok(bool iq_en) {

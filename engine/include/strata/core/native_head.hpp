@@ -53,12 +53,14 @@ public:
     void run_verify_split(const void* xq, void* xil, float* head_logits_dev0, int h0, int HT, bool use_il,
                           void* arg_scratch0, int32_t* m_out_row, uint32_t* m_nf_row, void* stream0) const;
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
+    /// Lazily build exact bit-plane LM head after expert residency is known (only if >= min_free_bytes VRAM free).
+    bool ensure_bitplane(uint64_t min_free_bytes = 2048ull << 20) const;
 
 private:
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
-    strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
+    mutable strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
