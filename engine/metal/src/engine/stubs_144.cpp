@@ -9,6 +9,7 @@
 
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
+#include "strata/kernels/coprune.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -67,5 +68,11 @@ void resident_hits_plan(const int32_t*, int, int, const int32_t*, int, const uin
 }
 void route_tail_renorm(const int32_t*, float*, const int32_t*, int, int, int, int, void*) {
     strata::metal_engine::missing("strata::kernels::route_tail_renorm");
+}
+void coprune_window(int32_t*, float*, int, int, const CoPruneConfig&, void*) {
+    strata::metal_engine::missing("strata::kernels::coprune_window");
+}
+void native_moe_combine_multi_skip_zero(const float*, const float*, const float*, float*, int64_t, int64_t, int, void*) {
+    strata::metal_engine::missing("strata::kernels::native_moe_combine_multi_skip_zero");
 }
 }  // namespace strata::kernels
