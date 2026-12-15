@@ -11762,8 +11762,21 @@ def qwen4_explicit_mtp(a, mtp_mode: str) -> bool:
 
 def qwen4_defer_drafter(a, mtp_mode: str, main_present: bool) -> bool:
     """The owner rule (0.2.28): the draft layer is downloaded by a FRESH download of a model, or when the person names it (Drafting MTP); a Load / Prepare / Use-my-files Start of a model whose main files are
-    already on the disk with Drafting Auto never fetches it (the model starts without drafting, the Drafting menu offers it).  True = leave the fetch out."""
+    already on the disk with Drafting Auto never fetches it (the model starts without drafting, the Drafting menu offers it).  True = leave the fetch out.
+    Narrowed by the owner (2026-12-15, 0.2.32, "Auto-repair on Load"): Auto still never downloads, EXCEPT to repair a missing MTP file on the main route where Auto means the MTP on this card
+    (qwen4_main_repairs_drafter; install_qwen4_main says so with REPAIR_LINE)."""
     return mtp_mode == "auto" and bool(main_present) and not qwen4_explicit_mtp(a, mtp_mode)
+
+
+def qwen4_main_repairs_drafter(mtp_mode: str, own: bool, vram_gib, unified: bool, build: str | None, backend: str | None, card_name: str | None = None) -> bool:
+    """0.2.32: a Load / Prepare of a .strata tier on the main route whose draft layer file is missing fetches it when Drafting Auto means the MTP on this card (qwen4_fit.mtp_auto_on).
+    A fresh 0.2.31 install on the main route never got the file (the main_here check ran after the downloads, fixed by 75ec4d5ac7), so the deferral rule above would keep those installs
+    without drafting for good.  Never for the person's own folder (Use my files: nothing is downloaded there), never for Off or an explicit choice (those have their own path)."""
+    return mtp_mode == "auto" and not own and bool(qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, card_name, backend))
+
+
+#: The line a Load prints when it repairs the missing draft layer (QA and the logs look for it).
+QWEN4_MTP_REPAIR_LINE = "  The draft layer (MTP) is missing; downloading it once ({gb:.2f} GB): Drafting Auto uses it on this card."
 
 
 def qwen4_drafter_deferred_line(gb: float) -> None:
@@ -13870,12 +13883,16 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     extra = [data / "models" / qwen4_family.FAMILY]
     if sidecar_path is not None:
         mtp_strata = sidecar_path
-    elif mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here):
+    elif mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here) and not (
+            qwen4_family.find_file(qwen4_family.MTP_FILE, strata, [folder, *extra]) is None
+            and qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, unified, model, backend, gpu.get("name") if isinstance(gpu, dict) else None)):
         mtp_strata = qwen4_family.find_file(qwen4_family.MTP_FILE, strata, [folder, *extra])
         if mtp_strata is None:
             qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
     else:
-        mtp_strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, strata, extra, "MTP") if mtp_mode != "off" else None
+        if mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here):            # here only as the repair: Auto, the main files present, the draft layer missing, Auto means the MTP on this card
+            say(QWEN4_MTP_REPAIR_LINE.format(gb=qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9))
+        mtp_strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, strata, extra, "MTP") if mtp_mode != "off" else None      # (also a Load whose draft layer is missing while Auto means the MTP here: qwen4_main_repairs_drafter)
     if mtp_strata is not None and sidecar_path is None and not own:
         mtp_strata = qwen4_refresh_sidecar(a, mtp_strata)
     vision_strata = qwen4_optional(a, qwen4_family.VISION_FILE, folder, own, strata, extra, "pictures")
