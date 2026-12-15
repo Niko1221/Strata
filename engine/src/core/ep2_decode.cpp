@@ -387,8 +387,11 @@ bool ep2_kv_pack_plane(int d0, int d1, bool p2p, cudaStream_t cs,
             }
             {
                 OnDevice on1(d1);
+                // A pageable cudaMemcpy H2D can return before its DMA lands, and it runs on the legacy stream,
+                // which the ranks' non-blocking streams do not wait for: finish it before rank 1 reads the plane.
                 if (!ck(cudaMemcpy(d1_base + (size_t) p0 * (size_t) head_stride_b, h.data(), nb, cudaMemcpyHostToDevice),
-                        "kv h2d1", err))
+                        "kv h2d1", err) ||
+                    !ck(cudaStreamSynchronize(0), "sync kv h2d1", err))
                     return false;
             }
         }
@@ -427,7 +430,9 @@ bool ep2_kv_unpack_plane(int d0, int d1, bool p2p, cudaStream_t cs,
                         "kv d2h1", err))
                     return false;
             }
-            if (!ck(cudaMemcpy(tmp, h.data(), nb, cudaMemcpyHostToDevice), "kv h2d0 back", err)) return false;
+            // Order the copy on cs, ahead of the kernel that reads tmp (cs is non-blocking, so a legacy-stream
+            // cudaMemcpy here is not ordered before it).
+            if (!ck(cudaMemcpyAsync(tmp, h.data(), nb, cudaMemcpyHostToDevice, cs), "kv h2d0 back", err)) return false;
             strata::kernels::ep2_copy_kv_head_bytes(
                 d_base + (size_t) p0 * 2u * (size_t) head_stride_b, tmp, np, head_stride_b, 1, false, cs);
             if (!ck(cudaStreamSynchronize(cs), "sync kv tmp back", err)) return false;
