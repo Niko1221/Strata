@@ -2810,12 +2810,19 @@ SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
 
 def main_spec_deep_backend(backend, components=None, archs=None) -> str | None:
     """The backend name for mtp_engine_args(main_deep=...) when the main route's MTP depth follows the context (MAIN_SPEC_DEEP and an engine that declares strata_spec_long_ctx), else None.
-    hip: "hip-wmma" (--spec 4) when every HIP card (``archs``, else the ones this PC shows) is a gfx11 / gfx12 part, else "hip" (--spec 3)."""
+    hip: "hip-wmma" (--spec 4) when every HIP card the engine runs on (``archs``: serve.qwen4_kind.engine_card_archs, the card of the start; else the ones this PC shows) is a
+    gfx11 / gfx12 part, else "hip" (--spec 3).  Integrated chips (engine_component.HIP_IGPU_ARCHS) are left out while a card with memory of its own is there, as the
+    Windows probe and the Automatic card choice do: a Linux AM5 PC lists its gfx1036 iGPU in the KFD topology beside the RX 7900.  An arch that cannot be read: "hip"."""
     be = str(backend or "cuda").strip().lower()
     if be not in MAIN_SPEC_DEEP:
         return None
     if be == "hip":
         found = _hip_archs_detected(archs)
+        try:
+            from strata_control.engine_component import HIP_IGPU_ARCHS as igpu
+        except Exception:                                # noqa: BLE001 - no list: every card counts, as before
+            igpu = ()
+        found = [a for a in found if a not in igpu] or found
         return "hip-wmma" if found and all(HIP_WMMA_ARCH.match(a) for a in found) else "hip"
     if MAIN_SPEC_DEEP[be][1] is None:              # no context cutoff: plain --spec K, which every main engine takes
         return be

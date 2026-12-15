@@ -67,5 +67,46 @@ class Qwen4DflashTwoOnAmd(unittest.TestCase):
         self.assertIn("gfx1201", drafting.QWEN4_TESTED_ARCHS)
 
 
+class MtpDepthFollowsTheEnginesCard(unittest.TestCase):
+    """The depth is decided by the card the engine runs on (the config's card, else the Automatic choice), and an integrated chip beside a card with memory of
+    its own does not count (a Linux AM5 PC lists its iGPU in the KFD topology)."""
+
+    def depth(self, cfg, kfd, vram=None, environ=None, platform="linux"):
+        from serve import qwen4_kind as K
+        return F.main_spec_deep_backend("hip", archs=K.engine_card_archs({"backend": "hip", **cfg}, kfd=kfd, vram_mib=vram or {}, environ=environ or {}, platform=platform))
+
+    def test_an_igpu_beside_an_rx_7900_leaves_the_7900_four_deep(self):
+        for igpu in ("gfx1036", "gfx1103"):
+            self.assertEqual(self.depth({}, {0: igpu, 1: "gfx1100"}, {0: 512, 1: 20464}), "hip-wmma", igpu)          # Automatic: the 7900, not the iGPU at ordinal 0
+            self.assertEqual(self.depth({}, {0: "gfx1100", 1: igpu}, {0: 20464, 1: 512}), "hip-wmma", igpu)
+            self.assertEqual(self.depth({"gpu": 1}, {0: igpu, 1: "gfx1100"}), "hip-wmma", igpu)
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[igpu, "gfx1100"]), "hip-wmma", igpu)             # the PC's own probe: the iGPU is left out too
+            with mock.patch.object(F, "_hip_archs_detected", return_value=[igpu, "gfx1201"]):
+                self.assertEqual(F.main_spec_deep_backend("hip"), "hip-wmma", igpu)
+
+    def test_7900_beside_6700_follows_the_card_the_engine_runs_on(self):
+        kfd = {0: "gfx1100", 1: "gfx1031"}
+        self.assertEqual(self.depth({"gpu": 0}, kfd), "hip-wmma")
+        self.assertEqual(self.depth({"gpu": 1}, kfd), "hip")
+        self.assertEqual(self.depth({}, kfd, {0: 20464, 1: 12272}), "hip-wmma")                                       # Automatic: device 0, the 7900
+        self.assertEqual(self.depth({}, kfd, environ={"HIP_VISIBLE_DEVICES": "1"}), "hip")                           # the person's own choice of the 6700
+        self.assertEqual(self.depth({"args": ["--device", "1"]}, kfd), "hip")
+        self.assertEqual(self.depth({"gpu": [0, 1]}, kfd), "hip")                                                     # a split over both: the older card decides
+
+    def test_strix_halo_alone_is_four_deep(self):
+        self.assertEqual(self.depth({}, {0: "gfx1151"}), "hip-wmma")
+        self.assertEqual(F.main_spec_deep_backend("hip", archs=["gfx1151"]), "hip-wmma")
+
+    def test_a_card_that_cannot_be_read_is_three_deep(self):
+        from serve import qwen4_kind as K
+        self.assertIsNone(K.engine_card_archs({"backend": "hip"}, kfd={}, platform="linux"))
+        self.assertIsNone(K.engine_card_archs({"backend": "hip"}, kfd={0: "gfx1100"}, platform="win32"))           # Windows: the probe, which drops UMA parts itself
+        with mock.patch.object(F, "_hip_archs_detected", return_value=[]):
+            self.assertEqual(F.main_spec_deep_backend("hip"), "hip")
+        self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")
+        with mock.patch.object(F, "_hip_archs_detected", return_value=[]):
+            self.assertEqual(self.depth({"gpu": 3}, {0: "gfx1100"}), "hip")                                           # a card the topology does not list
+
+
 if __name__ == "__main__":
     unittest.main()
