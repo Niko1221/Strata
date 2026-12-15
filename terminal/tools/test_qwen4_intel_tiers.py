@@ -16,7 +16,7 @@ from strata_control import qwen4_family as F, qwen4_fit  # noqa: E402
 
 TIERS = tuple(F.BUILDS)
 UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)
-ALL_GGUFS = tuple(F.GGUF_BUILDS)
+ALL_GGUFS = tuple(g for g in F.GGUF_BUILDS if g not in F.KQ_BUILDS)          # the kquants rows stay hidden while their files are not published (KQ_PUBLIC) and below engine 0.1.80
 FLAG = F.ENGINE_CAPABILITY_FLAGS["sycl_tiers"]
 
 
