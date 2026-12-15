@@ -1,5 +1,6 @@
-// keeping the KFD quiet on an integrated gfx11 GPU under Linux (include/strata/core/kfd_quiet.hpp).  No GPU: the switch rule and the
-// load order's rule.  (The device rule itself is igpu_kfd_settle_default, checked in src/core/arch_defaults_test.cpp.)
+// keeping the KFD quiet on an integrated gfx11 GPU under Linux (include/strata/core/kfd_quiet.hpp), and the XFER fix on discrete
+// RDNA2 (#9873).  No GPU: the switch rule and the load order's rule.  (The device rule itself is igpu_kfd_settle_default, checked in
+// src/core/arch_defaults_test.cpp.)
 #include "strata/core/kfd_quiet.hpp"
 
 #include <cstdio>
@@ -63,6 +64,10 @@ const char* k890M = "simd_count 32\ngfx_target_version 110500\n";
 const char* k8060S = "simd_count 80\r\ngfx_target_version 110501\r\n";   // \r tolerated: the number ends at the first non-digit
 const char* k7900 = "simd_count 192\ngfx_target_version 110000\n";        // a discrete RX 7900 XTX
 const char* kR9700 = "simd_count 128\ngfx_target_version 120001\n";
+const char* kRx6800 = "simd_count 144\ngfx_target_version 103000\n";      // gfx1030: RX 6800 / 6900
+const char* kRx6700 = "simd_count 128\ngfx_target_version 103001\n";      // gfx1031: RX 6700 XT
+const char* kRx6650 = "simd_count 128\ngfx_target_version 103002\n";      // gfx1032: RX 6650 XT (#9873)
+const char* k680M = "simd_count 12\ngfx_target_version 103005\n";         // gfx1035: integrated, not the discrete class
 
 void topology() {
     {
@@ -89,6 +94,30 @@ void topology() {
     CHECK(!cls({kCpuNode, kR9700}));
     CHECK(!cls({kCpuNode, k780M, k7900}));  // a 780M beside a discrete card: not the class (the card keeps its path)
     CHECK(!cls({kCpuNode, k890M, kR9700}));
+    // #9873: discrete RDNA2 (gfx1030 / gfx1031 / gfx1032) is XFER's second class; every GPU node must be one of the three.
+    // The integrated gfx1035 is not in it (it shares memory with the CPU).
+    auto rdna2 = [](std::vector<const char*> nodes) {
+        std::vector<Node> v;
+        for (const char* t : nodes) v.push_back(parse_node_properties(t));
+        return nodes_in_rdna2_class(v);
+    };
+    CHECK(gfx_in_rdna2_class(103000));   // gfx1030
+    CHECK(gfx_in_rdna2_class(103001));   // gfx1031
+    CHECK(gfx_in_rdna2_class(103002));   // gfx1032
+    CHECK(!gfx_in_rdna2_class(103003));  // gfx1033: not a discrete card of the package
+    CHECK(!gfx_in_rdna2_class(103005));  // gfx1035: integrated 680M
+    CHECK(!gfx_in_rdna2_class(110003));
+    CHECK(!gfx_in_rdna2_class(110000));
+    CHECK(rdna2({kCpuNode, kRx6800}));
+    CHECK(rdna2({kCpuNode, kRx6700}));
+    CHECK(rdna2({kCpuNode, kRx6650}));
+    CHECK(rdna2({kCpuNode, kRx6800, kRx6700}));   // two discrete RDNA2 cards: still the class
+    CHECK(!rdna2({}));                            // no topology
+    CHECK(!rdna2({kCpuNode}));                    // no GPU node
+    CHECK(!rdna2({kCpuNode, k7900}));             // a discrete gfx11 is not RDNA2
+    CHECK(!rdna2({kCpuNode, kRx6650, k7900}));    // RDNA2 beside another GPU: not the class
+    CHECK(!rdna2({kCpuNode, k680M}));             // the integrated 680M: not the class
+    CHECK(!rdna2({kCpuNode, k780M}));             // the integrated class is not RDNA2 (nodes_in_class covers it)
     // the value: only in the class, only with the switches on, never over the caller's own value
     CHECK(xfer_value(true, nullptr, nullptr, nullptr) != nullptr && std::string(xfer_value(true, nullptr, nullptr, nullptr)) == "1000000");
     CHECK(xfer_value(false, nullptr, nullptr, nullptr) == nullptr);
