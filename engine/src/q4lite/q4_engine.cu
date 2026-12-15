@@ -967,15 +967,39 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // Stage 8: Lazily allocate double-buffered ping-pong VRAM stager on dedicated copy stream for partial-VRAM prefill
     if (!I.pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
         I.pf_stage_tried = true;
+        const auto& prof = bw::device_profile(opt.device);
+        const bool rtx30_small = prof.rtx30_optin;
+        const int nbuf_ov = rtx30_small ? bw::rtx30_stage_nbuf_override() : -1;
+        const int mib_ov  = rtx30_small ? bw::rtx30_stage_mib_override() : 0;
         size_t freeb = 0, totb = 0;
-        // Keep >= 384 MiB free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM on 12-24 GB cards
-        if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (448ULL << 20)) {
-            const size_t avail = freeb - (384ULL << 20);
+        const size_t headroom = rtx30_small ? ((prof.vram_bytes <= 13ULL * bw::kGiB) ? (128ULL << 20) : (256ULL << 20)) : (384ULL << 20);
+        const size_t min_cap  = rtx30_small ? (32ULL << 20) : (64ULL << 20);
+        // Keep safe free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM
+        if (nbuf_ov != 0 && cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (headroom + min_cap)) {
+            const size_t avail = freeb - headroom;
             const size_t nsl = static_cast<size_t>(c.n_layers) * static_cast<size_t>(c.n_exp);
-            int want_nbuf = (avail >= (256ULL << 20)) ? 2 : 1;
-            size_t cap = (want_nbuf == 2) ? (std::min<size_t>(256ULL << 20, avail / 2) & ~size_t(255))
-                                          : (std::min<size_t>(256ULL << 20, avail) & ~size_t(255));
-            bool ok_st = (cap >= (64ULL << 20)) &&
+            int want_nbuf = 0;
+            size_t cap = 0;
+            if (rtx30_small && (nbuf_ov > 0 || mib_ov > 0)) {
+                want_nbuf = (nbuf_ov == 1 || nbuf_ov == 2) ? nbuf_ov : ((avail >= (128ULL << 20)) ? 2 : 1);
+                const size_t max_one = (mib_ov >= 32 && mib_ov <= 256) ? (static_cast<size_t>(mib_ov) << 20) : (96ULL << 20);
+                cap = std::min<size_t>(max_one, avail / static_cast<size_t>(want_nbuf)) & ~size_t(255);
+                if (cap < min_cap && want_nbuf == 2 && nbuf_ov < 0) {
+                    want_nbuf = 1;
+                    cap = std::min<size_t>(max_one, avail) & ~size_t(255);
+                }
+            } else if (rtx30_small && prof.vram_bytes <= 13ULL * bw::kGiB) {
+                // Opt-in small-card sm_86 staging: choose 1 or 2 buffers of 32/64/96 MiB according to free VRAM
+                if (avail >= (192ULL << 20))      { want_nbuf = 2; cap = 96ULL << 20; }
+                else if (avail >= (128ULL << 20)) { want_nbuf = 2; cap = 64ULL << 20; }
+                else if (avail >= (64ULL << 20))  { want_nbuf = 2; cap = 32ULL << 20; }
+                else                              { want_nbuf = 1; cap = 32ULL << 20; }
+            } else {
+                want_nbuf = (avail >= (256ULL << 20)) ? 2 : 1;
+                cap = (want_nbuf == 2) ? (std::min<size_t>(256ULL << 20, avail / 2) & ~size_t(255))
+                                       : (std::min<size_t>(256ULL << 20, avail) & ~size_t(255));
+            }
+            bool ok_st = (want_nbuf >= 1) && (cap >= min_cap) &&
                          cudaStreamCreateWithFlags(&I.s_copy, cudaStreamNonBlocking) == cudaSuccess &&
                          cudaEventCreateWithFlags(&I.ev_stage_done[0], cudaEventDisableTiming) == cudaSuccess &&
                          cudaEventCreateWithFlags(&I.ev_stage_done[1], cudaEventDisableTiming) == cudaSuccess &&
@@ -990,7 +1014,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 I.pf_stage_nbuf = want_nbuf;
                 I.pf_stage_cap = cap;
                 I.pf_slabs_n = nsl;
-                std::fprintf(stderr, "q4lite nv: async prefill host-expert DMA stager ready (%d x %.0f MiB VRAM)\n", want_nbuf, cap / 1048576.0);
+                std::fprintf(stderr, "q4lite nv: async prefill host-expert DMA stager ready (%d x %.0f MiB VRAM, free_before=%.0f MiB)\n",
+                             want_nbuf, cap / 1048576.0, freeb / 1048576.0);
             } else {
                 (void)cudaGetLastError();
                 if (I.s_copy) { cudaStreamDestroy(I.s_copy); I.s_copy = nullptr; }
