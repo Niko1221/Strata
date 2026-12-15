@@ -8336,6 +8336,8 @@ int pipeline_bench(const std::string& path, int split, int ctx, int chunk, const
     E1.st->memcpy(&x, E1.pick, 4).wait_and_throw();
     gen.push_back(x);
     const double prefill_ms = ms_since(t0);
+    E0.prof_dump("prefill0", (int) ids.size());
+    E1.prof_dump("prefill1", (int) ids.size());
     E0.prof_reset();
     E1.prof_reset();
 

@@ -6907,8 +6907,342 @@ dot_dispatch(const uint8_t* tile, int nb, const block_q8_1* const* xs, es::simd<
 template <int TY>
 constexpr size_t tile_block_bytes() { return TY == 18 ? 1568 : (TY == 22 ? 1312 : 1056); }
 
+namespace xmx = sycl::ext::intel::esimd::xmx;
+
+SYCL_ESIMD_FUNCTION static inline es::simd<int32_t, 128>
+dpas8(es::simd<int32_t, 128> acc, es::simd<int32_t, 128> b, es::simd<int32_t, 64> a) {
+    return xmx::dpas<8, 8, int32_t, int32_t, int32_t, int32_t,
+                     xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(acc, b, a);
+}
+
+template <int NB8, bool CONTIG_X>
+SYCL_ESIMD_FUNCTION static inline void
+dot_iq3xxs_dpas(const uint8_t* tile, int nb, const block_q8_1* xbase,
+                const int32_t* tok, int e0, int rem, int xb_stride,
+                es::simd<float, 128>& acc0, es::simd<float, 128>& acc1) {
+    acc0 = 0.0f;
+    if constexpr (NB8 > 1) acc1 = 0.0f;
+    int32_t tk0[8], tk1[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const int idx = e < rem ? e : rem - 1;
+        tk0[e] = CONTIG_X ? (e0 + idx) : tok[idx];
+    }
+    if constexpr (NB8 > 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int idx = (8 + e) < rem ? (8 + e) : rem - 1;
+            tk1[e] = CONTIG_X ? (e0 + idx) : tok[idx];
+        }
+    }
+    for (int kb = 0; kb < nb; ++kb) {
+        const uint8_t* blk = tile + (size_t)kb * 1568;
+        es::simd<uint16_t, 16> db = es::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(blk));
+        es::simd<float, 16> d = db.template bit_cast_view<sycl::half>().read();
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const uint8_t* pl = blk + 32 + p * 192;
+            es::simd<uint32_t, 16> q0 = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(pl));
+            es::simd<uint32_t, 16> q1 = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(pl + 64));
+            es::simd<uint32_t, 16> ss = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(pl + 128));
+            es::simd<int32_t, 128> B;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                es::simd<uint32_t, 16> qa = (l0 < 4) ? q0 : q1;
+                const int sh = (l0 & 3) * 8;
+                es::simd<uint32_t, 16> idx0 = (qa >> sh) & 255u;
+                es::simd<uint32_t, 16> idx1 = (qa >> (sh + 8)) & 255u;
+                es::simd<uint32_t, 16> g0 = es::slm_gather<uint32_t, 16>(idx0 * 4u);
+                es::simd<uint32_t, 16> g1 = es::slm_gather<uint32_t, 16>(idx1 * 4u);
+                es::simd<uint32_t, 16> s7 = (ss >> (7 * (l0 / 2))) & 127u;
+                es::simd<uint32_t, 16> signs = s7 | ((es::cbit(s7) & 1u) << 7);
+                B.template select<16, 1>(16 * (l0 + 0)) = apply_sign4(g0, signs);
+                B.template select<16, 1>(16 * (l0 + 1)) = apply_sign4(g1, signs >> 4);
+            }
+            es::simd<int32_t, 16> a = es::simd<int32_t, 16>(ss >> 28);
+            auto do_batch = [&](const int32_t (&tk)[8], es::simd<float, 128>& acc) {
+                es::simd<int32_t, 64> A;
+                es::simd<float, 8> ds;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const block_q8_1* xb = xbase + (size_t)tk[e] * xb_stride + kb * 8 + p;
+                    A.template select<8, 1>(8 * e) = es::block_load<int32_t, 8>(reinterpret_cast<const int32_t*>(xb->qs));
+                    ds[e] = (float)sycl::bit_cast<sycl::half>(*reinterpret_cast<const uint16_t*>(xb));
+                }
+                es::simd<int32_t, 128> D = dpas8(es::simd<int32_t, 128>(0), B, A);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    es::simd<int32_t, 16> sumi = D.template select<16, 1>(16 * e);
+                    es::simd<int32_t, 16> scaled = (a * sumi + sumi / 2) / 2;
+                    acc.template select<16, 1>(16 * e) += (d * (float)ds[e]) * es::simd<float, 16>(scaled);
+                }
+            };
+            do_batch(tk0, acc0);
+            if constexpr (NB8 > 1) do_batch(tk1, acc1);
+        }
+    }
+}
+
+template <int NB8, bool CONTIG_X>
+SYCL_ESIMD_FUNCTION static inline void
+dot_iq2s_dpas(const uint8_t* tile, int nb, const block_q8_1* xbase,
+              const int32_t* tok, int e0, int rem, int xb_stride,
+              es::simd<float, 128>& acc0, es::simd<float, 128>& acc1) {
+    acc0 = 0.0f;
+    if constexpr (NB8 > 1) acc1 = 0.0f;
+    int32_t tk0[8], tk1[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const int idx = e < rem ? e : rem - 1;
+        tk0[e] = CONTIG_X ? (e0 + idx) : tok[idx];
+    }
+    if constexpr (NB8 > 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int idx = (8 + e) < rem ? (8 + e) : rem - 1;
+            tk1[e] = CONTIG_X ? (e0 + idx) : tok[idx];
+        }
+    }
+    for (int kb = 0; kb < nb; ++kb) {
+        const uint8_t* blk = tile + (size_t)kb * 1312;
+        es::simd<uint16_t, 16> db = es::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(blk));
+        es::simd<float, 16> d = db.template bit_cast_view<sycl::half>().read();
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const uint8_t* pl = blk + 32 + p * 160;
+            es::simd<uint32_t, 16> qs = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(pl));
+            es::simd<uint32_t, 16> sg = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(pl + 64));
+            es::simd<uint16_t, 16> aux = es::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(pl + 128));
+            es::simd<uint32_t, 16> qh = aux & 255u;
+            es::simd<uint32_t, 16> sc = aux >> 8;
+            es::simd<int32_t, 128> B;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                es::simd<uint32_t, 16> idx = ((qs >> (8 * j)) & 255u) | ((qh << (8 - 2 * j)) & 0x300u);
+                es::simd<uint32_t, 16> lo = es::slm_gather<uint32_t, 16>(idx * 8u);
+                es::simd<uint32_t, 16> hi = es::slm_gather<uint32_t, 16>(idx * 8u + 4u);
+                B.template select<16, 1>(16 * (2 * j + 0)) = apply_sign4(lo, sg >> (8 * j));
+                B.template select<16, 1>(16 * (2 * j + 1)) = apply_sign4(hi, sg >> (8 * j + 4));
+            }
+            es::simd<int32_t, 16> a = es::simd<int32_t, 16>(sc & 15u);
+            es::simd<int32_t, 16> b = es::simd<int32_t, 16>(sc >> 4);
+            auto do_batch = [&](const int32_t (&tk)[8], es::simd<float, 128>& acc) {
+                es::simd<int32_t, 64> Alo = 0, Ahi = 0;
+                es::simd<float, 8> ds;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const block_q8_1* xb = xbase + (size_t)tk[e] * xb_stride + kb * 8 + p;
+                    es::simd<int32_t, 8> xv = es::block_load<int32_t, 8>(reinterpret_cast<const int32_t*>(xb->qs));
+                    Alo.template select<4, 1>(8 * e + 0) = xv.template select<4, 1>(0);
+                    Ahi.template select<4, 1>(8 * e + 4) = xv.template select<4, 1>(4);
+                    ds[e] = (float)sycl::bit_cast<sycl::half>(*reinterpret_cast<const uint16_t*>(xb));
+                }
+                es::simd<int32_t, 128> D0 = dpas8(es::simd<int32_t, 128>(0), B, Alo);
+                es::simd<int32_t, 128> D1 = dpas8(es::simd<int32_t, 128>(0), B, Ahi);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    es::simd<int32_t, 16> s0 = D0.template select<16, 1>(16 * e);
+                    es::simd<int32_t, 16> s1 = D1.template select<16, 1>(16 * e);
+                    es::simd<int32_t, 16> scaled = (s0 * a + s1 * b + (s0 + s1) / 2) / 4;
+                    acc.template select<16, 1>(16 * e) += (d * (float)ds[e]) * es::simd<float, 16>(scaled);
+                }
+            };
+            do_batch(tk0, acc0);
+            if constexpr (NB8 > 1) do_batch(tk1, acc1);
+        }
+    }
+}
+
+template <int NB8, bool CONTIG_X>
+SYCL_ESIMD_FUNCTION static inline void
+dot_iq2xxs_dpas(const uint8_t* tile, int nb, const block_q8_1* xbase,
+                const int32_t* tok, int e0, int rem, int xb_stride,
+                es::simd<float, 128>& acc0, es::simd<float, 128>& acc1) {
+    acc0 = 0.0f;
+    if constexpr (NB8 > 1) acc1 = 0.0f;
+    int32_t tk0[8], tk1[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const int idx = e < rem ? e : rem - 1;
+        tk0[e] = CONTIG_X ? (e0 + idx) : tok[idx];
+    }
+    if constexpr (NB8 > 1) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int idx = (8 + e) < rem ? (8 + e) : rem - 1;
+            tk1[e] = CONTIG_X ? (e0 + idx) : tok[idx];
+        }
+    }
+    for (int kb = 0; kb < nb; ++kb) {
+        const uint8_t* blk = tile + (size_t)kb * 1056;
+        es::simd<uint16_t, 16> db = es::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(blk));
+        es::simd<float, 16> d = db.template bit_cast_view<sycl::half>().read();
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const uint8_t* pl = blk + 32 + p * 128;
+            es::simd<uint32_t, 16> qs = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(pl));
+            es::simd<uint32_t, 16> aux = es::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(pl + 64));
+            es::simd<int32_t, 128> B;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                es::simd<uint32_t, 16> idx = (qs >> (8 * j)) & 255u;
+                es::simd<uint32_t, 16> lo = es::slm_gather<uint32_t, 16>(idx * 8u);
+                es::simd<uint32_t, 16> hi = es::slm_gather<uint32_t, 16>(idx * 8u + 4u);
+                es::simd<uint32_t, 16> s7 = (aux >> (7 * j)) & 127u;
+                es::simd<uint32_t, 16> signs = s7 | ((es::cbit(s7) & 1u) << 7);
+                B.template select<16, 1>(16 * (2 * j + 0)) = apply_sign4(lo, signs);
+                B.template select<16, 1>(16 * (2 * j + 1)) = apply_sign4(hi, signs >> 4);
+            }
+            es::simd<int32_t, 16> a = es::simd<int32_t, 16>((aux >> 27) | 1u);
+            auto do_batch = [&](const int32_t (&tk)[8], es::simd<float, 128>& acc) {
+                es::simd<int32_t, 64> A;
+                es::simd<float, 8> ds;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const block_q8_1* xb = xbase + (size_t)tk[e] * xb_stride + kb * 8 + p;
+                    A.template select<8, 1>(8 * e) = es::block_load<int32_t, 8>(reinterpret_cast<const int32_t*>(xb->qs));
+                    ds[e] = (float)sycl::bit_cast<sycl::half>(*reinterpret_cast<const uint16_t*>(xb));
+                }
+                es::simd<int32_t, 128> D = dpas8(es::simd<int32_t, 128>(0), B, A);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    es::simd<int32_t, 16> sumi = D.template select<16, 1>(16 * e);
+                    es::simd<int32_t, 16> scaled = (sumi * a) / 8;
+                    acc.template select<16, 1>(16 * e) += (d * (float)ds[e]) * es::simd<float, 16>(scaled);
+                }
+            };
+            do_batch(tk0, acc0);
+            if constexpr (NB8 > 1) do_batch(tk1, acc1);
+        }
+    }
+}
+
+template <int TY, int NB8, bool CONTIG_X>
+SYCL_ESIMD_FUNCTION static inline void
+dot_dpas_dispatch(const uint8_t* tile, int nb, const block_q8_1* xbase,
+                  const int32_t* tok, int e0, int rem, int xb_stride,
+                  es::simd<float, 128>& acc0, es::simd<float, 128>& acc1) {
+    if constexpr (TY == 18) dot_iq3xxs_dpas<NB8, CONTIG_X>(tile, nb, xbase, tok, e0, rem, xb_stride, acc0, acc1);
+    else if constexpr (TY == 22) dot_iq2s_dpas<NB8, CONTIG_X>(tile, nb, xbase, tok, e0, rem, xb_stride, acc0, acc1);
+    else dot_iq2xxs_dpas<NB8, CONTIG_X>(tile, nb, xbase, tok, e0, rem, xb_stride, acc0, acc1);
+}
+
 template <int TG> class Pack16GuKernel;
 template <int TD> class Pack16DownKernel;
+template <int TG> class Pack16GuDpasKernel;
+template <int TD> class Pack16DownDpasKernel;
+
+template <int TG>
+static void launch_pack16_gu_dpas(unsigned groups, dpct::queue_ptr s,
+                                  const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                  const int32_t* n_groups, const int32_t* ent_tok,
+                                  const block_q8_1* xq, const NativeExpertLayout& L,
+                                  float* gate, float* up) {
+    const int ntiles_one = (int)(L.n_ff / 16);
+    const int ntiles_all = 2 * ntiles_one;
+    const int nb = (int)(L.n_embd / 256);
+    const int xb = (int)(L.n_embd / 32);
+    const size_t tile_bytes = (size_t)nb * tile_block_bytes<TG>();
+    const size_t wg_x = (size_t)((ntiles_all + 3) / 4);
+    auto props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<128>};
+    s->submit([&](sycl::handler& cgh) {
+        cgh.parallel_for<Pack16GuDpasKernel<TG>>(
+            sycl::nd_range<3>(sycl::range<3>(1, groups, wg_x * 4), sycl::range<3>(1, 1, 4)),
+            props, [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+                stage_grid_slm<TG>((int)it.get_local_id(2));
+                const int ng = *n_groups;
+                const int t_all = (int)it.get_global_id(2);
+                if (t_all >= ntiles_all) return;
+                const bool is_up = t_all >= ntiles_one;
+                const int t = is_up ? (t_all - ntiles_one) : t_all;
+                const int row = t * 16;
+                float* dst_base = is_up ? up : gate;
+                const size_t mat_off = (is_up ? L.up_off : 0) + (size_t)t * tile_bytes;
+
+                for (int g = (int)it.get_group(1); g < ng; g += (int)it.get_group_range(1)) {
+                    const uint8_t* tile = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + mat_off;
+                    int e = grp_start[g], e1 = grp_start[g + 1];
+                    while (e1 - e >= 9) {
+                        const int rem = (e1 - e < 16) ? (e1 - e) : 16;
+                        es::simd<float, 128> acc0, acc1;
+                        dot_dpas_dispatch<TG, 2, false>(tile, nb, xq, ent_tok + e, e, rem, xb, acc0, acc1);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            es::block_store<float, 16>(dst_base + (size_t)(e + j) * L.n_ff + row, acc0.template select<16, 1>(16 * j));
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            if (8 + j < rem)
+                                es::block_store<float, 16>(dst_base + (size_t)(e + 8 + j) * L.n_ff + row, acc1.template select<16, 1>(16 * j));
+                        e += rem;
+                    }
+                    if (e < e1) {
+                        const int rem = e1 - e;
+                        es::simd<float, 128> acc0, acc1;
+                        dot_dpas_dispatch<TG, 1, false>(tile, nb, xq, ent_tok + e, e, rem, xb, acc0, acc1);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            if (j < rem)
+                                es::block_store<float, 16>(dst_base + (size_t)(e + j) * L.n_ff + row, acc0.template select<16, 1>(16 * j));
+                    }
+                }
+            });
+    });
+}
+
+template <int TD>
+static void launch_pack16_down_dpas(unsigned groups, dpct::queue_ptr s,
+                                    const unsigned long long* grp_ptr, const int32_t* grp_start,
+                                    const int32_t* n_groups, const int32_t* ent_dst,
+                                    const block_q8_1* hq, const NativeExpertLayout& L,
+                                    float* out) {
+    const int ntiles = (int)(L.n_embd / 16);
+    const int nb = (int)(L.n_ff / 256);
+    const int hb = (int)(L.n_ff / 32);
+    const size_t tile_bytes = (size_t)nb * tile_block_bytes<TD>();
+    const size_t wg_x = (size_t)((ntiles + 3) / 4);
+    auto props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<128>};
+    s->submit([&](sycl::handler& cgh) {
+        cgh.parallel_for<Pack16DownDpasKernel<TD>>(
+            sycl::nd_range<3>(sycl::range<3>(1, groups, wg_x * 4), sycl::range<3>(1, 1, 4)),
+            props, [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+                stage_grid_slm<TD>((int)it.get_local_id(2));
+                const int ng = *n_groups;
+                const int t = (int)it.get_global_id(2);
+                if (t >= ntiles) return;
+                const int row = t * 16;
+                const size_t mat_off = L.down_off + (size_t)t * tile_bytes;
+
+                for (int g = (int)it.get_group(1); g < ng; g += (int)it.get_group_range(1)) {
+                    const uint8_t* tile = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + mat_off;
+                    int e = grp_start[g], e1 = grp_start[g + 1];
+                    while (e1 - e >= 9) {
+                        const int rem = (e1 - e < 16) ? (e1 - e) : 16;
+                        es::simd<float, 128> acc0, acc1;
+                        dot_dpas_dispatch<TD, 2, true>(tile, nb, hq, nullptr, e, rem, hb, acc0, acc1);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            es::block_store<float, 16>(out + (size_t)ent_dst[e + j] * L.n_embd + row, acc0.template select<16, 1>(16 * j));
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            if (8 + j < rem)
+                                es::block_store<float, 16>(out + (size_t)ent_dst[e + 8 + j] * L.n_embd + row, acc1.template select<16, 1>(16 * j));
+                        e += rem;
+                    }
+                    if (e < e1) {
+                        const int rem = e1 - e;
+                        es::simd<float, 128> acc0, acc1;
+                        dot_dpas_dispatch<TD, 1, true>(tile, nb, hq, nullptr, e, rem, hb, acc0, acc1);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            if (j < rem)
+                                es::block_store<float, 16>(out + (size_t)ent_dst[e + j] * L.n_embd + row, acc0.template select<16, 1>(16 * j));
+                    }
+                }
+            });
+    });
+}
 
 template <int TG>
 static void launch_pack16_gu(unsigned groups, dpct::queue_ptr s,
@@ -6916,6 +7250,11 @@ static void launch_pack16_gu(unsigned groups, dpct::queue_ptr s,
                              const int32_t* n_groups, const int32_t* ent_tok,
                              const block_q8_1* xq, const NativeExpertLayout& L,
                              float* gate, float* up) {
+    static const bool no_dpas = std::getenv("STRATA_Q36_NO_PACK16_DPAS") != nullptr;
+    if (groups > 16 && !no_dpas) {
+        launch_pack16_gu_dpas<TG>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up);
+        return;
+    }
     const int ntiles_one = (int)(L.n_ff / 16);
     const int ntiles_all = 2 * ntiles_one;
     const int nb = (int)(L.n_embd / 256);
@@ -6975,6 +7314,11 @@ static void launch_pack16_down(unsigned groups, dpct::queue_ptr s,
                                const int32_t* n_groups, const int32_t* ent_dst,
                                const block_q8_1* hq, const NativeExpertLayout& L,
                                float* out) {
+    static const bool no_dpas = std::getenv("STRATA_Q36_NO_PACK16_DPAS") != nullptr;
+    if (groups > 16 && !no_dpas) {
+        launch_pack16_down_dpas<TD>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        return;
+    }
     const int ntiles = (int)(L.n_embd / 16);
     const int nb = (int)(L.n_ff / 256);
     const int hb = (int)(L.n_ff / 32);
