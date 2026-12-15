@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { makePrivate } from './private-file.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
+import { modelContextMax } from './announced-context.mjs';
 
 export const PROVIDER_CATALOG = [
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', protocol: 'openai-responses' },
@@ -51,15 +52,6 @@ export function normalizeBaseUrl(value) {
 }
 const publicConnection = ({ apiKey, ...connection }) => ({ ...connection, apiKeySet: !!apiKey });
 const numeric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
-/** The context a provider model row advertises, across the field names servers use (see announced-context.mjs). null when it advertises none. */
-export function providerContextMax(row) {
-  if (!row || typeof row !== 'object') return null;
-  for (const value of [row.contextMax, row.context_length, row.max_context_length, row.max_model_len, row.context_window, row.meta?.n_ctx, row.limit?.context]) {
-    const n = numeric(value);
-    if (n !== null && n > 0) return n;
-  }
-  return null;
-}
 
 /**
  * The history an API model gets. The UI replays earlier pictures as OpenAI content blocks (#4311): their words always go, and to a model
@@ -198,7 +190,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       if (connection.protocol !== 'anthropic' || !data.has_more) break;
       after = data.last_id; if (!after) break;
     }
-    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: providerContextMax(m), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: modelContextMax(m), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
     return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
   }
   /** The context the server itself advertises for this model, fetched once per connection/model and cached. null when it advertises none. */
@@ -210,7 +202,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       const res = await request(connection, 'models', { signal: AbortSignal.timeout(3000) });
       const data = await res.json().catch(() => null);
       const row = Array.isArray(data?.data) ? data.data.find(m => m?.id === modelId) : null;
-      const found = providerContextMax(row);
+      const found = modelContextMax(row);
       if (found !== null) announcedCache.set(key, found);
       return found;
     } catch { return null; }

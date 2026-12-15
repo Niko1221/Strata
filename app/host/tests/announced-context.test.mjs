@@ -4,8 +4,7 @@
 // request is a 400.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { announcedContext, effectiveContext, announcedContextNote } from '../server/announced-context.mjs';
-import { providerContextMax } from '../server/model-providers.mjs';
+import { announcedContext, effectiveContext, announcedContextNote, modelContextMax } from '../server/announced-context.mjs';
 import { nativeFixture, finishJob } from './helpers/native-fixture.mjs';
 import { compactionThreshold, localOutputBudget } from '../server/agent/profile.mjs';
 
@@ -36,11 +35,11 @@ test('the note says both numbers only when the server serves less', () => {
 });
 
 test('a provider row context is read from the fields servers actually send', () => {
-  assert.equal(providerContextMax({ id: 'qwen4-35b-a3b', meta: { n_ctx: 1048576 } }), 1048576);
-  assert.equal(providerContextMax({ context_length: 32768, meta: { n_ctx: 1048576 } }), 32768, 'an explicit context_length wins over meta');
-  assert.equal(providerContextMax({ limit: { context: 8192 } }), 8192);
-  assert.equal(providerContextMax({}), null);
-  assert.equal(providerContextMax(null), null);
+  assert.equal(modelContextMax({ id: 'qwen4-35b-a3b', meta: { n_ctx: 1048576 } }), 1048576);
+  assert.equal(modelContextMax({ context_length: 32768, meta: { n_ctx: 1048576 } }), 32768, 'an explicit context_length wins over meta');
+  assert.equal(modelContextMax({ limit: { context: 8192 } }), 8192);
+  assert.equal(modelContextMax({}), null);
+  assert.equal(modelContextMax(null), null);
 });
 
 test('a Load whose engine announces less keeps the smaller window, the asked-for one and the note', async () => {
