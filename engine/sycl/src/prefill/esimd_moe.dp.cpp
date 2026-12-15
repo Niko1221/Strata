@@ -1293,10 +1293,10 @@ void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float
                 if (i < a.n && T >= a.tile0[i]) { t0e = a.tile0[i]; r0e = a.row0[i]; r1e = a.row0[i + 1]; }
             const int cnt = r1e - r0e;
             simd<float, 8> dxv = 0.f;
+            simd<uint32_t, 64> qall = 0u;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int rl = (T - t0e) * 8 + r;
-                simd<uint32_t, 8> qd = 0u;
                 if (rl < cnt) {
                     simd<half, 32> xh = block_load<half, 32>(Xh + ((size_t) (r0e + rl)) * a.ld + kb * 32);
                     simd<float, 32> x = xh;
@@ -1308,11 +1308,11 @@ void quantize_rows(const uint16_t* X, const Layout& lo, int K, int8_t* Xq, float
                     adj.merge(simd<float, 32>(-0.5f), y < 0.f);
                     simd<int, 32> qi = convert<int>(y + adj);
                     simd<int8_t, 32> q8 = convert<int8_t>(qi);
-                    qd = q8.template bit_cast_view<uint32_t>();
+                    qall.template select<8, 1>(r * 8) = q8.template bit_cast_view<uint32_t>();
                     dxv[r] = dd;
                 }
-                block_store<uint32_t, 8>(Xd + ((size_t) T * a.nkb + kb) * 64 + r * 8, qd);
             }
+            block_store<uint32_t, 64>(Xd + ((size_t) T * a.nkb + kb) * 64, qall);
             block_store<float, 8>(dx + ((size_t) T * a.nkb + kb) * 8, dxv);
         });
     });
@@ -1338,10 +1338,10 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
                 if (i < a.n && T >= a.tile0[i]) { t0e = a.tile0[i]; r0e = a.row0[i]; r1e = a.row0[i + 1]; }
             const int cnt = r1e - r0e;
             simd<float, 8> dxv = 0.f;
+            simd<uint32_t, 64> qall = 0u;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int rl = (T - t0e) * 8 + r;
-                simd<uint32_t, 8> qd = 0u;
                 if (rl < cnt) {
                     simd<float, 64> v = block_load<float, 64>(GU + ((size_t) (r0e + rl)) * a.ld + kb * 64);
                     simd<float, 32> g = v.template select<32, 2>(0);
@@ -1355,11 +1355,11 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
                     adj.merge(simd<float, 32>(-0.5f), y < 0.f);
                     simd<int, 32> qi = convert<int>(y + adj);
                     simd<int8_t, 32> q8 = convert<int8_t>(qi);
-                    qd = q8.template bit_cast_view<uint32_t>();
+                    qall.template select<8, 1>(r * 8) = q8.template bit_cast_view<uint32_t>();
                     dxv[r] = dd;
                 }
-                block_store<uint32_t, 8>(Hd + ((size_t) T * a.nkb + kb) * 64 + r * 8, qd);
             }
+            block_store<uint32_t, 64>(Hd + ((size_t) T * a.nkb + kb) * 64, qall);
             block_store<float, 8>(dh + ((size_t) T * a.nkb + kb) * 8, dxv);
         });
     });
