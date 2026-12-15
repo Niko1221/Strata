@@ -49,10 +49,14 @@ class FailInsideASourceLoop(unittest.TestCase):
             self.assertEqual((events, code), (["error"], 1), follows)
 
     def test_the_flag_is_restored_after_the_attempt(self):
-        with setup.next_source_follows(True):
-            with setup.next_source_follows(False):
-                self.assertFalse(setup._NEXT_SOURCE[0])
-            self.assertTrue(setup._NEXT_SOURCE[0])
+        with setup.next_source_follows(False):
+            self.assertFalse(setup._NEXT_SOURCE[0])
+            with setup.next_source_follows(True):
+                self.assertTrue(setup._NEXT_SOURCE[0])
+            self.assertFalse(setup._NEXT_SOURCE[0])
+        with setup.fail_carries_on():
+            with setup.next_source_follows(False):          # the last host inside a step setup goes on without: still no stop
+                self.assertTrue(setup._NEXT_SOURCE[0])
         self.assertFalse(setup._NEXT_SOURCE[0])
 
 
@@ -108,6 +112,31 @@ class TheFallbackPath(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn("[X]  cannot reach www.modelscope.cn", text)
         self.assertIn("did not work; trying the next host (huggingface.co)", text)
+        self.assertNotIn(STOP, text)
+        self.assertNotIn("error", events)
+
+    def test_an_optional_file_that_no_host_has_goes_on_without_it(self):
+        """qwen4_optional (the Vision file / the draft layer): every host fails, setup goes on without the file: the [X] lines, the plain
+        "could not be fetched: <what> is off" line, no "Setup stopped", no error event, and None returned."""
+        name = setup.qwen4_family.VISION_FILE
+        lines, events = [], []
+        with tempfile.TemporaryDirectory() as d:
+            def download(url, dst, what, **kw):
+                setup.fail(f"cannot reach {url.split('/')[2]}", "check your internet connection and run it again")
+
+            urls = [f"https://www.modelscope.cn/m/{name}", f"https://huggingface.co/m/{name}"]
+            with mock.patch.object(setup, "say", side_effect=lambda m="": lines.append(str(m))), \
+                    mock.patch.object(setup, "event", side_effect=lambda n, **f: events.append(n)), \
+                    mock.patch.object(setup, "qwen4_have", return_value=False), \
+                    mock.patch.object(setup.qwen4_family, "find_file", return_value=None), \
+                    mock.patch.object(setup.qwen4_family, "sources", return_value=["auto"]), \
+                    mock.patch.object(setup, "qwen4_repo_plan", return_value=(urls, (), None)), \
+                    mock.patch.object(setup, "download", side_effect=download):
+                got = setup.qwen4_optional(None, name, Path(d), False, None, what="pictures")
+        self.assertIsNone(got)
+        text = "\n".join(lines)
+        self.assertEqual(text.count("[X]  cannot reach"), 2)
+        self.assertIn("could not be fetched: pictures is off", text)
         self.assertNotIn(STOP, text)
         self.assertNotIn("error", events)
 

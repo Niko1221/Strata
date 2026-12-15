@@ -1144,11 +1144,17 @@ _NEXT_SOURCE = [False]
 def next_source_follows(follows: bool):
     """Around one source attempt of a download loop: `follows` = another source is tried if this one fails."""
     before = _NEXT_SOURCE[0]
-    _NEXT_SOURCE[0] = bool(follows)
+    _NEXT_SOURCE[0] = bool(follows) or before          # inside a step setup goes on without (fail_carries_on), the last host's failure does not stop setup either
     try:
         yield
     finally:
         _NEXT_SOURCE[0] = before
+
+
+def fail_carries_on():
+    """Around an optional step whose fail() setup catches and goes on without (the picture reader, a draft layer, a tokenizer file): the [X] line is said,
+    the event is a warning, no "Setup stopped" (the caller says what it goes on without)."""
+    return next_source_follows(True)
 
 
 def fail(msg, hint=None, **detail):
@@ -10799,11 +10805,12 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             vision = "none"
         else:
             try:
-                if have(mmproj):
-                    ok(f"{mmproj.name} already downloaded")
-                else:
-                    download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
-                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=mmproj_own)
+                with fail_carries_on():
+                    if have(mmproj):
+                        ok(f"{mmproj.name} already downloaded")
+                    else:
+                        download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
+                    verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=mmproj_own)
                 ok(f"vision encoder: {mmproj}")
             except SystemExit:                          # a picture reader that cannot be fetched or checked never stops the model's install
                 warn(f"the picture reader ({mmproj.name}) could not be fetched or checked: pictures are off (run this again when it can, or put the file in {folder})")
@@ -11357,7 +11364,8 @@ def ling32_fetch_vision(a, folder: Path, own: bool, extra_dirs=()) -> Path | Non
         warn(f"{name} is not beside your file: pictures are off (put it in {folder} to read pictures)")
         return None
     try:
-        return ling32_fetch(a, name, folder, False)
+        with fail_carries_on():
+            return ling32_fetch(a, name, folder, False)
     except SystemExit:
         warn(f"{name} could not be fetched: pictures are off (run this again when a source has it)")
         return None
@@ -11385,7 +11393,8 @@ def ling32_fetch_mtp(a, folder: Path, own: bool, model: Path | None = None, extr
         warn(f"{name} is not beside your file: MTP is off (put it in {folder} to use it)")
         return None
     try:
-        return ling32_fetch(a, name, folder, False)
+        with fail_carries_on():
+            return ling32_fetch(a, name, folder, False)
     except SystemExit:
         warn(f"{name} could not be fetched: MTP is off (run this again when a source has it, or put the file in {folder})")
         return None
@@ -12465,7 +12474,8 @@ def qwen4_refresh_sidecar(a, path: Path) -> Path:
             bad.unlink()
         say(f"  Updating the draft layer to Qwen's new version ({size / 1e6:.0f} MB, one time) ...")
         try:
-            qwen4_download(name, new, name, size=size, sha=sha, verify=lambda p: verify_sha256(p, size, sha))      # resumes a .part an earlier try left; a host that fails hands over (a wrong file is kept as .bad, removed above)
+            with fail_carries_on():
+                qwen4_download(name, new, name, size=size, sha=sha, verify=lambda p: verify_sha256(p, size, sha))      # resumes a .part an earlier try left; a host that fails hands over (a wrong file is kept as .bad, removed above)
         except SystemExit:
             pass
         if not new.is_file():
@@ -12989,7 +12999,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             say(f"  The other word table ({other.name}, {other.stat().st_size / 1e9:.1f} GB) stays in {folder}; Strata does not delete it (other builds may use it). Delete it yourself if you want the space back.")
     mmproj = None
     try:                                                                  # always downloaded with the model (owner): the Read pictures box only decides USE
-        mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
+        with fail_carries_on():
+            mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
     except SystemExit:
         warn("the picture reader could not be fetched: pictures are off (run this again when it can, or put the file in " + str(folder) + ")")
     if not vision:
@@ -13175,7 +13186,8 @@ def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, ex
         warn(f"{name} is not beside your file: {what or name} is off (put it in {folder} to use it)")
         return None
     try:
-        return qwen4_fetch(a, name, folder, False)
+        with fail_carries_on():
+            return qwen4_fetch(a, name, folder, False)
     except SystemExit:
         warn(f"{name} could not be fetched: {what or name} is off (run this again when a source has it, or put the file in {folder})")
         return None
@@ -13255,7 +13267,8 @@ def qwen4_tokenizer_raw(model: Path | None, out: Path, folder: Path | None = Non
             size, sha = qwen4_family.TOKENIZER_FILES[name]
             try:
                 raw.mkdir(parents=True, exist_ok=True)
-                qwen4_download(name, raw / name, name, subdir=qwen4_family.TOKENIZER_DIR, size=size, sha=sha, verify=lambda q, size=size, sha=sha: verify_sha256(q, size, sha))
+                with fail_carries_on():
+                    qwen4_download(name, raw / name, name, subdir=qwen4_family.TOKENIZER_DIR, size=size, sha=sha, verify=lambda q, size=size, sha=sha: verify_sha256(q, size, sha))
                 p = raw / name
             except SystemExit:
                 warn(f"{name}: no source had it")
@@ -14369,10 +14382,11 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     data0, _ = data_folder_for(a)
     for n in files:
         try:
-            if local_native is not None:
-                paths[n] = local_native if n == local_native.name else hy4_companion(a, n, folder, data0)
-            else:
-                paths[n] = hy4_fetch(a, n, folder, own)
+            with (fail_carries_on() if n == hy4_family.VISION_FILE else contextlib.nullcontext()):         # only the picture reader is optional
+                if local_native is not None:
+                    paths[n] = local_native if n == local_native.name else hy4_companion(a, n, folder, data0)
+                else:
+                    paths[n] = hy4_fetch(a, n, folder, own)
         except SystemExit:
             if n != hy4_family.VISION_FILE:
                 raise
@@ -14816,8 +14830,9 @@ def inkling_fetch(a, name: str, folder: Path, own: bool) -> Path:
         if not urls:
             continue
         try:
-            download(urls[0], dst, name)
-            inkling_verify(dst, name, own)
+            with next_source_follows(i + 1 < len(srcs)):
+                download(urls[0], dst, name)
+                inkling_verify(dst, name, own)
             return dst
         except SystemExit as e:
             last = e
@@ -14837,7 +14852,8 @@ def inkling_fetch_dflash2(a, folder: Path, own: bool) -> Path | None:
     dst = folder / name
     if inkling_have(a, dst):
         try:
-            inkling_verify(dst, name, own)
+            with fail_carries_on():
+                inkling_verify(dst, name, own)
         except SystemExit:
             warn(f"{name} does not check out; the model runs without a drafter")
             return None
@@ -15091,7 +15107,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         paths = {}
         for n in files:
             try:
-                paths[n] = inkling_fetch(a, n, folder, own)
+                with (fail_carries_on() if n == inkling_family.VISION_FILE else contextlib.nullcontext()):        # only the picture reader is optional
+                    paths[n] = inkling_fetch(a, n, folder, own)
             except SystemExit:
                 if n != inkling_family.VISION_FILE:
                     raise
