@@ -12052,9 +12052,10 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         alt = qwen4_gguf_own_file(role, folder, build)         # the person's own Unsloth folder keeps shard 2 under its own quant's name (#7881)
         if alt is not None:
             dst, base = alt, alt.name
-    if own and mapped is None and role in {o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values()} and not qwen4_gguf_have(a, dst, size):
-        # a word table the person CHOSE (--ple bf16) that is not in their folder: downloaded from its public repo into Strata's family folder, never into theirs (resumable, checked against its
-        # pin), as the Mac draft layer is (4090 live check, 12-15: an own-folder install stopped with "...-ngram-BF16.gguf is missing", and the kquants exist only as own-folder installs for now)
+    if own and mapped is None and role in {"shard2", *(o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values())} and not qwen4_gguf_have(a, dst, size):
+        # a word table (the build's own shard 2, or the one the person CHOSE: --ple bf16) that is not in their folder: downloaded from its pinned public repo into Strata's family folder, never
+        # into theirs (resumable, checked against its pin), as the Mac draft layer is (4090 live check, 12-15: an own-folder install stopped with "...-ngram-BF16.gguf is missing", and the
+        # kquants exist only as own-folder installs for now; the coordinator: the same for the standard table)
         home_dir = qwen4_strata_folder(a)
         home_dir.mkdir(parents=True, exist_ok=True)
         if not qwen4_gguf_have(a, home_dir / base, size):

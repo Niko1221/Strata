@@ -182,9 +182,13 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
                 st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
             if family == "qwen4-35b-a3b" and model:
-                full = qwen4_ple_part(model, ple, [own_dir, *[Path(d) / "models" / qwen4_family.FAMILY for d in data_places(catalog, data) if d]])
+                strata_dirs = [Path(d) / "models" / qwen4_family.FAMILY for d in data_places(catalog, data) if d]
+                full = qwen4_ple_part(model, ple, [own_dir, *strata_dirs])
                 if full is not None:
                     st.parts.append(full)
+                elif qwen4_family.is_gguf_build(model) and qwen4_family.gguf_ple_choice(model, ple) == "default" and not qwen4_family.ple_have_own(model, [own_dir, *strata_dirs])("shard2"):
+                    # the standard table missing from the person's folder: setup downloads it into Strata's folder (the same rule as the chosen one)
+                    st.parts.append(Part("ple", "the standard word table", round(qwen4_family.gguf_files(model)["shard2"][1] / 1e9, 1)))
             return st
         first = _first_gguf(Path(model_path))
         beside = discovery.prepared_beside(first, data_places(catalog, data)) if first else {}     # the model folder's own layout, then --data-dir and the remembered folder (where setup writes the draft layer)
