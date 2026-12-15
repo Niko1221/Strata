@@ -15,6 +15,7 @@
 #include "q4_mtp.hpp"
 #include "q4_tree_bw.hpp"
 #include "q4_vhead_bw.hpp"
+#include "ling32_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -199,10 +200,15 @@ private:
     float*   fn_rot_ = nullptr;         // [8 * N_] (FWHT-128 rotated draft head input)
     float*   hsel_= nullptr;            // [8 * rank_]
 
-    // Draft head scratch: either compact vhead_bp scratch (~2 MiB) or fallback logits+topscratch
+    // Draft head scratch: either compact vhead_bp scratch (~2 MiB), R9700 Q4_G64 BPE+special shortlist, or fallback full S8_K
     gpu::BwVheadScratch vhead_sc_;
-    float*    logits_     = nullptr;    // fallback only when !target.vhead_bp.valid()
-    uint32_t* topscratch_ = nullptr;    // fallback only
+    uint32_t*   sl_q4_      = nullptr;  // R9700 GPU-quantized Q4_G64 shortlist [sl_rows_, N_/8] (~51 MiB)
+    float*      sl_sc_      = nullptr;  // R9700 Q4_G64 group scales [sl_rows_, N_/64]
+    int32_t*    sl_id_map_  = nullptr;  // R9700 shortlist row -> true vocab ID map [sl_rows_]
+    strata::ling32::gpu::Q8Blk* sl_xq_ = nullptr;  // R9700 Q8_1 quantized fn_rot_ [kDrafts, N_/64]
+    int         sl_rows_    = 0;
+    float*      logits_     = nullptr;  // [kDrafts, sl_rows_ or vocab_]
+    uint32_t*   topscratch_ = nullptr;  // df2_topk scratch
     float*    topval_     = nullptr;    // [8 * 16]
     int32_t*  toptok_     = nullptr;    // [8 * 16]
 

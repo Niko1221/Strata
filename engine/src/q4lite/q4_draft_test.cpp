@@ -125,6 +125,21 @@ int main() {
         const int k = hd.propose(8, out, &src, &match);
         check(k >= 4 && src == strata::q4lite::kSrcLookup && out[0] == 6003, "suffix lookup on a repeated text");
     }
+    // B8: HostDrafter supports Wide-64 (up to 63 draft tokens, lifted from 15)
+    {
+        LookupCfg c;
+        c.min_match = 3;
+        c.max_t = 64;
+        HostDrafter hd(c, 4096);
+        std::vector<int> h;
+        for (int i = 0; i < 80; ++i) h.push_back(7000 + i);
+        h.push_back(7000); h.push_back(7001); h.push_back(7002); h.push_back(7003);
+        hd.rebuild(h);
+        int out[64] = {}, src = -1, match = 0;
+        const int k = hd.propose(63, out, &src, &match);
+        check(k == 63 && src == strata::q4lite::kSrcLookup && out[0] == 7004 && out[62] == 7066,
+              "B8 HostDrafter proposes up to 63 tokens (Wide-64)");
+    }
     std::printf("%s\n", fails ? "FAILED" : "ALL PASS");
     return fails ? 1 : 0;
 }
