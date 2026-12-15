@@ -158,6 +158,15 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 /// bitwise the two calls. Returns false (nothing launched) where that is not the case (Q8_0, 2-8 columns only).
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream);
+/// Bespoke RDNA3 Q4_K/Q5_K/IQ4_XS/IQ3_S pair launch for two matrices sharing x_q8_1 with different n_out (e.g. qkv + z).
+bool native_mmvq_pair_diff(int ggml_type, const void* w1, int n_out1, const void* w2, int n_out2,
+                           const void* x_q8_1, float* y1, float* y2, int n_in, int ncols, void* stream);
+/// Bespoke RDNA3 single-launch Q8_0 packed triple (e.g. QSA attn_q + attn_k + attn_v sharing x_q8_1), bitwise exact.
+bool native_mmvq_triple(int ggml_type,
+                        const void* w1, int n_out1, float* y1,
+                        const void* w2, int n_out2, float* y2,
+                        const void* w3, int n_out3, float* y3,
+                        const void* x_q8_1, int n_in, int ncols, void* stream);
 
 // Fork F4 (Eddoursul): 2..4 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
 // columns) or 4 (3-4), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32 pm[8][nb][CP]
