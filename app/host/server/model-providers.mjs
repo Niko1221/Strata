@@ -51,6 +51,15 @@ export function normalizeBaseUrl(value) {
 }
 const publicConnection = ({ apiKey, ...connection }) => ({ ...connection, apiKeySet: !!apiKey });
 const numeric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+/** The context a provider model row advertises, across the field names servers use (see announced-context.mjs). null when it advertises none. */
+export function providerContextMax(row) {
+  if (!row || typeof row !== 'object') return null;
+  for (const value of [row.contextMax, row.context_length, row.max_context_length, row.max_model_len, row.context_window, row.meta?.n_ctx, row.limit?.context]) {
+    const n = numeric(value);
+    if (n !== null && n > 0) return n;
+  }
+  return null;
+}
 
 /**
  * The history an API model gets. The UI replays earlier pictures as OpenAI content blocks (#4311): their words always go, and to a model
@@ -100,6 +109,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
   mkdirSync(directory, { recursive: true });
   const file = join(directory, 'model-providers.json');
   let connections = [];
+  const announcedCache = new Map(); // connectionId/modelId -> the context the server advertises for it, fetched once
   if (existsSync(file)) {
     // Do not silently erase connections if a credentials file needs repair.
     const saved = JSON.parse(readFileSync(file, 'utf8'));
@@ -188,8 +198,22 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       if (connection.protocol !== 'anthropic' || !data.has_more) break;
       after = data.last_id; if (!after) break;
     }
-    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: numeric(m.context_length ?? m.max_context_length ?? m.context_window), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: providerContextMax(m), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
     return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
+  }
+  /** The context the server itself advertises for this model, fetched once per connection/model and cached. null when it advertises none. */
+  async function announcedContextMax(connection, modelId) {
+    const key = `${connection.id}/${modelId}`;
+    if (announcedCache.has(key)) return announcedCache.get(key);
+    if (connection.protocol === 'anthropic') return null;
+    try {
+      const res = await request(connection, 'models', { signal: AbortSignal.timeout(3000) });
+      const data = await res.json().catch(() => null);
+      const row = Array.isArray(data?.data) ? data.data.find(m => m?.id === modelId) : null;
+      const found = providerContextMax(row);
+      if (found !== null) announcedCache.set(key, found);
+      return found;
+    } catch { return null; }
   }
   async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, signal, onFrame }) {
     const { connection, model } = resolve(selection);
@@ -227,7 +251,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const requestSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]) : AbortSignal.timeout(10 * 60 * 1000);
     const res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
     if (!res.body) fail('The model API returned an empty response.');
-    onFrame({ type: 'start', model: model.name, contextMax: model.contextMax, demo: false });
+    onFrame({ type: 'start', model: model.name, contextMax: model.contextMax ?? await announcedContextMax(connection, model.id).catch(() => null), demo: false });
     let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false;
     function emit(type, value) {
       if (typeof value !== 'string' || !value) return;
@@ -292,5 +316,5 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
   }
   /** Connections WITH their keys, for the host's own agent bridge only; never serialised to a client. */
   function withSecrets() { return connections.map(c => ({ ...c, models: c.models.map(m => ({ ...m })) })); }
-  return { list, save, remove, discover, resolve, stream, withSecrets };
+  return { list, save, remove, discover, resolve, stream, announcedContextMax, withSecrets };
 }

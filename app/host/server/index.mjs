@@ -2732,7 +2732,7 @@ async function api(req, res, path, method, url) {
                 apiKey: resolved.connection.apiKey || '',
                 modelId: resolved.model.id,
                 label: resolved.model.name || resolved.model.id,
-                contextMax: resolved.model.contextMax ?? 128000,
+                contextMax: resolved.model.contextMax ?? await modelProviders.announcedContextMax(resolved.connection, resolved.model.id).catch(() => null) ?? 0,
                 vision: resolved.model.vision !== false,
                 remoteModel: true,
               };
