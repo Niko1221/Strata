@@ -3611,8 +3611,9 @@ class Tools:
                 here = files_here(s.setup_module(), family, model, target / "models", vision in ("yes", "gpu", "cpu"))
             except Exception:                           # noqa: BLE001 - a hint for the page: never break the plan
                 here = None
+        download_gb = 0.0 if gguf_dir and family == "qwen36" else md["download_gb"]
         plan = {"title": f"{families[family]['title']} {model}", "family": family, "model": model,
-                "context": context, "images": vision or "no", "download_gb": md["download_gb"], "install_names": md.get("qwen4_names"),
+                "context": context, "images": vision or "no", "download_gb": download_gb, "install_names": md.get("qwen4_names"),
                 "partly_downloaded": partly, "files_complete": here["complete"] if here else None,
                 "download_left_gb": here["left_gb"] if here else None, "ram": fit, "data_folder": str(target), "model_folder": str(have_dir),
                 "disk_free_gb": free,

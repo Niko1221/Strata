@@ -44,13 +44,13 @@ test('a model the person pointed at their own GGUF folder keeps that folder for 
  await f.control.plan({family:'qwen',model:'IQ3_S',context:131072});const other=f.rpcCalls.filter(c=>c.name==='strata_install').pop();assert.equal(other.arguments.gguf_dir,undefined,'a model Strata downloaded itself keeps its normal folders');
 }finally{await f.cleanup();}});
 
-function addCustomQwen(f,model,source,options={}){
- const label='Qwen4 Custom Compact',family='qwen4-35b-a3b',baseModel='Compact';
+function addCustomQwen(f,model,source,{label='Qwen4 Custom Compact',family='qwen4-35b-a3b',
+  baseModel='Compact',context=32768,...options}={}){
  const config=`strata-${model}.json`,path=join(f.repo,config);
- f.installed.models.push({model,config,model_name:label,context:32768,images:'off',ready:true,kv:'int8',
+ f.installed.models.push({model,config,model_name:label,context,images:'off',ready:true,kv:'int8',
   custom:true,base_family:family,base_model:baseModel,display_name:label});
  writeFileSync(path,JSON.stringify({model,model_name:label,custom:true,display_name:label,
-  base_family:family,base_model:baseModel,custom_source:source,args:['--max-context','32768'],...options}));
+  base_family:family,base_model:baseModel,custom_source:source,args:['--max-context',String(context)],...options}));
  return path;
 }
 
@@ -102,5 +102,42 @@ test('re-preparing a missing custom model leaves the active instance running',as
   assert.deepEqual(f.control.state().instances.map(i=>i.id),[active.result.instanceId]);
   await assert.rejects(f.control.plan({...args,customModelId:'iq2_xs'}),/Choose an installed custom model/);
   assert.equal(f.rpcCalls.some(c=>c.name==='strata_install'),false);
+ }finally{await f.cleanup();}
+});
+
+test('re-preparing custom Qwen3.6 models keeps the local folder, label, and 8192 context (#9830)',async()=>{
+ const f=nativeFixture();try{
+  const variants=[
+   ['qwen36-custom-ud-iq4-xs','Qwen3.6 Custom UD-IQ4_XS','ud-iq4-xs','Qwen3.6-35B-A3B-UD-IQ4_XS.gguf'],
+   ['qwen36-custom-ud-q4-k-m','Qwen3.6 Custom UD-Q4_K_M','ud-q4-k-m','Qwen3.6-35B-A3B-UD-Q4_K_M.gguf'],
+  ].map(([id,label,dir,file])=>{
+   const source=join(f.directory,dir);
+   mkdirSync(source,{recursive:true});
+   writeFileSync(join(source,file),'fixture');
+   addCustomQwen(f,id,source,{label,family:'qwen36',baseModel:'UD-Q4_K_XL',context:131072});
+   return {id,label,source};
+  });
+  await f.control.refresh(true);
+  for(const {id,label,source} of variants){
+   const args={family:'qwen36',model:'UD-Q4_K_XL',customModelId:id,context:8192};
+   const beforePlan=f.rpcCalls.length;
+   await f.control.plan(args);
+   const preview=f.rpcCalls.slice(beforePlan).find(c=>c.name==='strata_install')?.arguments;
+   assert.ok(preview);
+   const beforeInstall=f.rpcCalls.length;
+   const job=await finishJob(f.control,f.control.operation('install',args).id);
+   assert.equal(job.state,'done',job.error);
+   const confirmed=f.rpcCalls.slice(beforeInstall).find(c=>c.name==='strata_install'&&c.arguments?.confirm===true)?.arguments;
+   assert.ok(confirmed);
+   for(const [request,confirm] of [[preview,false],[confirmed,true]]){
+    assert.equal(request.confirm,confirm);
+    assert.equal(request.gguf_dir,source);
+    assert.equal(request.custom_label,label);
+    assert.equal(request.family,'qwen36');
+    assert.equal(request.model,'UD-Q4_K_XL');
+    assert.equal(request.context,8192);
+    assert.equal(request.customModelId,undefined);
+   }
+  }
  }finally{await f.cleanup();}
 });
