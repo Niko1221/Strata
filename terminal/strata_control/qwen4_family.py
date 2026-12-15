@@ -1545,7 +1545,7 @@ PLE_CHOICE_KIND = {"bf16": "BF16"}
 PLE_CHOICE_LABELS = {"default": "Standard word table", "bf16": "Full-precision word table"}
 #: THE one line of what the full-precision table buys (coordinator-approved text, 2026-12-14).  Measured (golden KL against BF16, lane QUANTS): GSQ-RCO-Q4_K_S 0.02146 with the Q8_0 table, 0.02033 with BF16 on CUDA (-5.3%; -1.6% on HIP)
 #: GSQ-RCO-Q3_K_XXS 0.0982 / 0.0991 (no change).  One string: change it here when new builds are measured.
-PLE_BF16_LINE = "Up to a few percent closer to the original model on Q4_K_S, no change on the smallest builds."
+PLE_BF16_LINE = "Slightly closer to the original model on the larger builds (up to a few percent on Q4_K_S), no change on the smallest."
 PLE_CHOICE_HINT = PLE_BF16_LINE
 #: one plain line when this PC cannot keep the BF16 table in memory (the fit rule's "drive" with that table): it still runs, the table is read from the disk.  Recommend and warn, never hide or force.
 #: Measured (lane QUANTS): read from the SSD, decoding is unchanged and reading a 1K-4K prompt is 21-23% slower; kept in RAM the table adds about 18 GB of RSS.  Never on a Mac: the Mac engine always reads
@@ -1568,6 +1568,40 @@ def gguf_ple_role(build=None, choice=None) -> str:
     """The file role of the PLE table this build runs with for the choice: "shard2" (its own table) or the option's role ("ple_bf16")."""
     c = gguf_ple_choice(build, choice)
     return GGUF_PLE_OPTIONS[PLE_CHOICE_KIND[c]]["role"] if c != "default" else "shard2"
+
+
+def ple_download_extra_bytes(build, choice, have) -> int:
+    """THE figure of what choosing word table `choice` changes the download by (the app's option and total, the TUI notice and Download list, setup's question and line all use it): setup fetches
+    the chosen table INSTEAD of the build's own (install_qwen4_gguf's roles), so it is the chosen table's size minus the build's own, each counted only when `have(role)` says it is not on the disk
+    yet.  Negative when the chosen one is there and the build's own is not; 0 for the build's own table or a build without the choice."""
+    role = gguf_ple_role(build, gguf_ple_choice(build, choice))
+    if role == "shard2":
+        return 0
+    files = gguf_files(build)
+    return (0 if have(role) else int(files[role][1])) - (0 if have("shard2") else int(files["shard2"][1]))
+
+
+def ple_have_in(build, dirs):
+    """`have(role)` for ple_download_extra_bytes: the role's file in one of `dirs` (or its ngram/) at its pinned size."""
+    def have(role) -> bool:
+        name, size = gguf_files(build)[role][:2]
+        name = str(name).rsplit("/", 1)[-1]
+        for d in dirs:
+            if not d:
+                continue
+            for p in (Path(d) / name, Path(d) / "ngram" / name):
+                try:
+                    if p.is_file() and p.stat().st_size == size:
+                        return True
+                except OSError:
+                    pass
+        return False
+    return have
+
+
+def ple_extra_words(extra_bytes: int) -> str:
+    """The option's download words: "+19 GB download" (never below +0)."""
+    return f"+{max(0, extra_bytes) / 1e9:.0f} GB download"
 
 
 def ple_choice_words(build=None) -> list[dict]:

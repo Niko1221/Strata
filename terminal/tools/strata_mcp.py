@@ -1027,20 +1027,8 @@ class Strata:
             extra_ram = max(0.0, (float(chosen["ram_need_gib"]) - float(adv["ram_need_gib"])) * qwen4_fit.GIB_TO_GB)
         except Exception:                                                     # noqa: BLE001 - no figure: the card keeps the build's own
             extra_ram = 0.0
-        bases = list(self._candidate_models_dirs())
-
-        def to_fetch(role) -> int:                                            # bytes setup would download for this role: 0 when a models folder holds it at its pinned size
-            name, size = qwen4_family.gguf_files(build)[role][:2]
-            name = name.rsplit("/", 1)[-1]
-            for base in bases:
-                for p in (base / qwen4_family.FAMILY / name, base / qwen4_family.FAMILY / "ngram" / name):
-                    try:
-                        if p.is_file() and p.stat().st_size == size:
-                            return 0
-                    except OSError:
-                        pass
-            return int(size)
-        delta = to_fetch(qwen4_family.gguf_ple_role(build, word["id"])) - to_fetch("shard2")
+        have = qwen4_family.ple_have_in(build, [Path(b) / qwen4_family.FAMILY for b in self._candidate_models_dirs()])
+        delta = qwen4_family.ple_download_extra_bytes(build, word["id"], have)              # THE figure (the TUI and setup use the same function)
         return {"ram_extra_gb": round(extra_ram, 1), "download_extra_gb": round(delta / 1e9, 1)}
 
     def qwen4_size(self, family, model) -> dict | None:
