@@ -62072,6 +62072,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PROMPT_V7",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/engine/prompt_chain.inc",
+     "line": 119,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "metal/engine",
+   "note": "Q6_K prompt experts: \"0\" (the v6 kernels) or \"GU_TN,DN_TN\", the v7 row-split tile widths (gate/up 32 or 64, down 64 or 128; a width of 0 keeps that side on v6; default 32,64 for all-Q6_K expert models). Not a flag: any other value (\"1\", \"on\") is ignored with a warning",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PW_WITH_BATCH",
    "backends": [
     "cuda-hip",
