@@ -33,15 +33,16 @@ steering-vector build, not to stock Qwen4.
   layers 1..39, `--control-vector-scaled`). Every number in this report is for that build.
 - MTP drafter `rt-q4_0-4kxl-e45bb95` with `draft_vocab_en.bin`; `--spec 4 --spec-min-p 0.35 --mtp-q4 all
   --mtp-hnorm stream`.
-- Context 262,144; `--kv q4_0 --kv-grow`; `--expert-cache auto` (10,240 slots, 11.28 GiB); `--prefill 2048`;
-  conversation cache 1024 MiB, min 4096 tokens; speed requests at temperature 0.
+- Context 262,144; `--kv q4_0 --kv-grow`; `--expert-cache auto` (10,240 slots, 11.28 GiB); `--prefill 4096`
+  (was 2048 during the sweep — the chunk comparison below is what moved it); conversation cache 1024 MiB,
+  min 4096 tokens; speed requests at temperature 0.
 
 ```text
 strata --serve --pack <pack-gsq-iq3xxs> --native <trunk40-gsq-iq3xxs.gguf> \
   --native-dense-gguf <trunk40-gsq-iq3xxs.gguf> --ple-gguf <ngram-Q8_0.gguf> --ple-io mmap \
   --mtp <rt-q4_0-4kxl-e45bb95> --mtp-hnorm stream --mtp-q4 all --mtp-draft-vocab <draft_vocab_en.bin> \
   --spec 4 --spec-min-p 0.35 --expert-profile <expert-profile-40x256-gsq.bin> --expert-cache auto \
-  --prefill 2048 --kv q4_0 --kv-grow --max-context 262144 \
+  --prefill 4096 --kv q4_0 --kv-grow --max-context 262144 \
   --control-vector-scaled <cvec-nht.gguf>:1.0 --cvec-mode project --control-vector-layer-range 1 39 \
   --conversation-cache-slots 0 --conversation-cache-min-tokens 4096 --conversation-spill-mib 0 \
   --conversation-cache-mib 1024
@@ -111,6 +112,24 @@ VRAM at idle with the expert cache loaded: 15,986 MiB (10,240 slots, 11.28 GiB).
 | `--kv fp8` | 244.6 | 3,337 | 3,634 | 0/12 |
 | `--prefill 4096` | 257.4 | 3,930 | 4,888 | 0/12 |
 | `--lookup-chain 4` | 257.1 | 3,850 | 4,578 | 1/12 |
+
+**Second sweep** (cache size, KV type and opt-in flags; 2026-12-15; same harness, base re-measured at
+258.6 tok/s, pp 3,879 / 4,577):
+
+| arm | change | decode tok/s | pp2048 | pp8192 | diverged of 12 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| base0179 | — | 258.6 | 3,879 | 4,577 | 0/12 |
+| `--prefill 4096` | adopted | 258.2 | **4,102** | **4,854** | 0/12 |
+| `--expert-cache 12288` | was auto (10,240) | 257.6 | 3,869 | 4,557 | 0/12 |
+| `--expert-cache 14336` | | 256.6 | 3,847 | 2,756 | 0/12 |
+| `--kv k8v4` | was `q4_0` | 224.0 | 2,249 | 3,636 | 1/12 (first diff 6) |
+| `--kv-resident 20480` | | 255.5 | 3,835 | 4,517 | 0/12 |
+| `--prefill-head-alias` | | — | — | — | did not start: needs `--short-read 0` |
+| `--native-qsa-indexer` | | 258.5 | 3,893 | 4,567 | 0/12 |
+
+No arm lifts decode: `auto` already fills the VRAM that helps, 14,336 slots squeeze the prefill buffers,
+`k8v4` is 15 % slower and changes output, `--kv-resident` and `--native-qsa-indexer` are flat. The only win
+remains `--prefill 4096` (+5.7 % / +6.1 % prefill here, decode flat), which the lane now runs.
 
 **IFBench** (official `allenai/IFBench` `run_eval.py`, graded 2026-12-14/15): strict 124/300 = 41.33 %, loose
 150/300 = 50.00 %; instruction-level strict 152/344 = 44.19 %, loose 183/344 = 53.20 %. Seven of 300 responses
