@@ -113,21 +113,25 @@ class StaleAnswer(unittest.TestCase):
         self.assertEqual(seen, {"fresh": False, "stale_ok": True})
 
 
-ROWS = ("AMD Radeon AI PRO R9700|PCI\\VEN_1002&DEV_7551&SUBSYS_0000&REV_00\\4&1|4293918720|32.0.13031.3015|3840\r\n"
-        "Microsoft Basic Display Adapter|PCI\\VEN_1002&DEV_164E&SUBSYS_0000&REV_00\\4&2|536870912|10.0.19041.1|0\r\n"
-        "Remote Display||0||0\r\n")
+ROWS = [{"name": "AMD Radeon AI PRO R9700", "pnp": "PCI\\VEN_1002&DEV_7551&SUBSYS_0000&REV_00\\4&1", "ram": 4293918720,
+         "driver": "32.0.13031.3015", "res": 3840},
+        {"name": "Microsoft Basic Display Adapter", "pnp": "PCI\\VEN_1002&DEV_164E&SUBSYS_0000&REV_00\\4&2", "ram": 536870912,
+         "driver": "10.0.19041.1", "res": 0},
+        {"name": "Remote Display", "pnp": "", "ram": 0, "driver": "", "res": 0}]
 
 
 class OneDisplayRead(unittest.TestCase):
+    """strata-machine runs the Win32_VideoController query (its tests read the rows); here each call of it is one PowerShell start."""
+
     def setUp(self):
         import setup
         self.setup = setup
         self.calls = []
 
-        def out(cmd):
-            self.calls.append(cmd)
-            return ROWS
-        p = mock.patch.object(setup, "out", out)
+        def video_controllers():
+            self.calls.append("Win32_VideoController")
+            return [dict(r) for r in ROWS]
+        p = mock.patch.object(setup.machine, "video_controllers", video_controllers)
         p.start()
         self.addCleanup(p.stop)
 
@@ -135,7 +139,6 @@ class OneDisplayRead(unittest.TestCase):
         rows = self.setup.win_video_rows()
         self.assertEqual([r["name"] for r in rows], ["AMD Radeon AI PRO R9700", "Microsoft Basic Display Adapter", "Remote Display"])
         self.assertEqual((rows[0]["ram"], rows[0]["driver"], rows[0]["res"]), (4293918720, "32.0.13031.3015", 3840))
-        self.assertEqual(rows[1]["res"], 0)
 
     def test_the_adapter_list_keeps_its_shape_and_leaves_out_a_row_with_no_pci_id(self):
         found = self.setup._win_display_adapters()
@@ -162,12 +165,6 @@ class OneDisplayRead(unittest.TestCase):
             self.setup.win_video_rows()[0]["name"] = "changed"
             self.assertEqual(self.setup.win_video_rows()[0]["name"], "AMD Radeon AI PRO R9700")
 
-    def test_the_old_three_column_answer_still_parses(self):
-        with mock.patch.object(self.setup, "out", return_value="Some GPU|PCI\\VEN_10DE&DEV_0A60&SUBSYS|0\r\n"):
-            found = self.setup._win_display_adapters()
-        self.assertEqual(len(found), 1)
-        self.assertIn("VEN_10DE", found[0]["pnp"])
-
 
 class WindowsHardwareRead(unittest.TestCase):
     """One hardware read on a Windows PC starts ONE process for the display adapters, not three."""
@@ -181,22 +178,27 @@ class WindowsHardwareRead(unittest.TestCase):
         S = s.setup_module()
         calls = []
 
-        def out(cmd):
-            calls.append(cmd)
-            return ROWS
+        def out(cmd, *a, **k):
+            calls.append(" ".join(map(str, cmd)))
+            return ""
+
+        def video_controllers():
+            calls.append("Win32_VideoController (strata-machine)")
+            return [dict(r) for r in ROWS]
         card = {"index": 0, "name": "AMD Radeon AI PRO R9700", "vram_gb": 32.0, "arch": "gfx1201", "driver": "32.0", "pci_id": 0x7551}
 
         def amd_gpus():
             S._win_display_adapters()                       # what the real one does first on Windows (amd_gpus_windows)
             return [dict(card)]
         # the registry and the HIP runtime are not the point here; the display adapters are
-        with mock.patch.object(M, "WIN", True), mock.patch.object(S, "out", out), mock.patch.object(M, "run_quiet", lambda cmd, t=60: out(cmd)), \
+        with mock.patch.object(M, "WIN", True), mock.patch.object(S, "out", out), mock.patch.object(M, "run_quiet", out), \
+                mock.patch.object(S.machine, "video_controllers", video_controllers), \
                 mock.patch.object(S, "gpus", lambda: []), mock.patch.object(S, "amd_gpus", amd_gpus), \
                 mock.patch.object(S, "ram_gb", lambda: 63.6), mock.patch.object(S, "page_file_gb", lambda: 10.0), \
                 mock.patch.object(S, "cpu_info", lambda: ("AMD Ryzen 7 5700X", True, False)), \
                 mock.patch.object(S, "amd_problem", lambda g: None):
             hw = s._hardware()
-        self.assertEqual(len([c for c in calls if "Win32_VideoController" in " ".join(map(str, c))]), 1, calls)
+        self.assertEqual(len([c for c in calls if "Win32_VideoController" in c]), 1, calls)
         self.assertTrue(hw["gpus"][0]["drives_display"])                  # the desktop resolution came from the same read
         self.assertEqual([d["name"] for d in hw["display_adapters"]],
                          ["AMD Radeon AI PRO R9700", "Microsoft Basic Display Adapter", "Remote Display"])

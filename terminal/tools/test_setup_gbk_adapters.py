@@ -24,13 +24,10 @@ class GbkOutput(unittest.TestCase):
         self.assertIn("VEN_10DE", text)
 
     def test_adapter_list_never_gets_none(self):
+        # strata-machine reads PowerShell's answer as UTF-8 (a GBK name is replaced, its PCI id kept: crates/strata-machine/src/display.rs)
         from unittest import mock
-        with mock.patch.object(setup, "out", return_value=None):
+        with mock.patch.object(setup.machine, "video_controllers", return_value=[]):
             self.assertEqual(setup._win_display_adapters(), [])
-        with mock.patch.object(setup, "out", return_value=GBK_LINE.decode("utf-8", "replace")):
-            found = setup._win_display_adapters()
-        self.assertEqual(len(found), 1)
-        self.assertIn("VEN_10DE", found[0]["pnp"])
 
     def test_the_tuning_probe_keeps_what_a_child_printed_with_odd_bytes(self):
         # #4629: the reader thread's UnicodeDecodeError left stdout None

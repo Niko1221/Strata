@@ -1,6 +1,8 @@
 use serde::Serialize;
 
+pub mod amd;
 mod cpu;
+pub mod display;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(any(target_os = "macos", test))]

@@ -11,7 +11,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata --version              must name the interpreter inside the extracted folder
     strata complete --shell X     X has & | < > ^ " % and spaces in it: it must reach Python unchanged
     strata scan not-a-model.gguf  bin/strata-gguf must answer for the Python code ("not a GGUF file")
-    machine.cpu(), nvidia()       bin/strata-machine must name the processor and list the NVIDIA cards (none here) for setup
+    machine.cpu(), nvidia(), amd() bin/strata-machine must name the processor and list the graphics cards (none here) for setup
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -182,8 +182,8 @@ def main() -> int:
               rc=r["rc"], output=r["stdout"].strip()[-300:])
 
         python = root / ("python/python.exe" if os.name == "nt" else "python/bin/python3")
-        r = run([str(python), "-c", "from strata_control import machine; print(machine.cpu()['name'], len(machine.nvidia()))"], env, root)
-        check("bin/strata-machine names the processor and lists the NVIDIA cards", r["rc"] == 0 and bool(r["stdout"].strip()),
+        r = run([str(python), "-c", "from strata_control import machine as m; print(m.cpu()['name'], len(m.nvidia()), len(m.amd()))"], env, root)
+        check("bin/strata-machine names the processor and lists the graphics cards", r["rc"] == 0 and bool(r["stdout"].strip()),
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

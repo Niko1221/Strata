@@ -5083,79 +5083,33 @@ def amd_rank(g):
 
 
 def amd_pci_devices(sysfs="/sys") -> list[dict]:
-    """The AMD (vendor 0x1002) display devices the kernel lists in /sys/class/drm/card*/device, as [{"pci_id",
+    """The AMD (vendor 0x1002) display devices the kernel lists in /sys/class/drm/card*/device (strata-machine), as [{"pci_id",
     "vram_gb", "gtt_gb", "arch"}] with the arch AMD_IGPU_PCI knows ("" when it does not).  The KFD topology answers the
     same without ROCm; this one only names a card the topology does not list (a kernel without /dev/kfd)."""
-    found = []
-    base = Path(sysfs) / "class/drm"
-    if not base.is_dir():
-        return found
-    for card in sorted(base.glob("card[0-9]*")):
-        if not card.name[4:].isdigit():
-            continue
-        try:
-            dev = card / "device"
-            if int((dev / "vendor").read_text().strip(), 16) != 0x1002:
-                continue
-            did = int((dev / "device").read_text().strip(), 16)
-        except (OSError, ValueError):
-            continue
-        row = {"pci_id": did, "arch": AMD_IGPU_PCI.get(did, ""), "vram_gb": 0.0, "gtt_gb": 0.0}
-        for key, f in (("vram_gb", "mem_info_vram_total"), ("gtt_gb", "mem_info_gtt_total")):
-            try:
-                row[key] = int((dev / f).read_text()) / 2 ** 30
-            except (OSError, ValueError):
-                pass
-        found.append(row)
-    return found
+    return [{"pci_id": d["pci_id"], "arch": AMD_IGPU_PCI.get(d["pci_id"], ""), "vram_gb": (d["vram"] or 0) / 2 ** 30,
+             "gtt_gb": (d["gtt"] or 0) / 2 ** 30} for d in machine.amd_pci(sysfs)]
 
 
 def amd_gpus(sysfs="/sys"):
-    """AMD GPUs from the kernel's KFD topology (the amdgpu driver; no ROCm needed), numbered as HIP numbers them:
-    the GPU nodes in order, the CPU nodes skipped.  Integrated GPUs are listed too (not supported).
+    """AMD GPUs from the kernel's KFD topology (the amdgpu driver; no ROCm needed; strata-machine reads it), numbered as HIP numbers
+    them: the GPU nodes in order, the CPU nodes skipped.  Integrated GPUs are listed too (not supported).
     sysfs: the tree to read (tools/test_setup_amd.py passes a mocked one).  Windows: amd_gpus_win."""
     if WIN:
         return amd_gpus_win()
-    base = Path(sysfs) / "class/kfd/kfd/topology/nodes"
     found = []
-    if not base.is_dir():
-        return found
-    for node in sorted((p for p in base.iterdir() if p.name.isdigit()), key=lambda p: int(p.name)):
-        try:
-            props = {}
-            for line in (node / "properties").read_text().splitlines():
-                k, _, v = line.partition(" ")
-                props[k] = v.strip()
-            ver = int(props.get("gfx_target_version") or 0)
-            if ver == 0 or int(props.get("simd_count") or 0) == 0:
-                continue
-        except (OSError, ValueError):
-            continue
-        arch = f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}"
-        dev = Path(sysfs) / f"class/drm/renderD{props.get('drm_render_minor', '')}/device"
-        try:
-            vram = int((dev / "mem_info_vram_total").read_text()) / 2 ** 30
-        except (OSError, ValueError):
-            vram = 0.0
-        try:
-            name = (dev / "product_name").read_text().strip() or f"AMD Radeon ({arch})"
-        except OSError:
-            name = f"AMD Radeon ({arch})"
+    for gpu in machine.amd(sysfs):
+        arch = gpu["arch"]
+        name = gpu["product"] or f"AMD Radeon ({arch})"
         if name == f"AMD Radeon ({arch})" and arch in AMD_NAMES:
             name = AMD_NAMES[arch]
-            if gfx_arch_is(arch, STRIX_HALO_ARCH) and int(props.get("simd_count") or 0) in STRIX_HALO_BY_SIMDS:
-                name = (f"AMD Radeon {STRIX_HALO_BY_SIMDS[int(props['simd_count'])]} "
+            if gfx_arch_is(arch, STRIX_HALO_ARCH) and gpu["simds"] in STRIX_HALO_BY_SIMDS:
+                name = (f"AMD Radeon {STRIX_HALO_BY_SIMDS[gpu['simds']]} "
                         "(Ryzen AI Max, Strix Halo, gfx1151)")   # the CU count tells the 8060S / 8050S / 8040S apart
-        try:
-            gtt = int((dev / "mem_info_gtt_total").read_text()) / 2 ** 30
-        except (OSError, ValueError):
-            gtt = 0.0
-        g = {"index": len(found), "name": name, "vram_gb": vram, "arch": arch, "driver": "amdgpu", "vendor": "amd"}
-        try:
-            g["pci_id"] = int((dev / "device").read_text().strip(), 16)
-        except (OSError, ValueError):
-            pass
-        found.append(amd_apply_uma(g, gtt))            # Strix Halo: unified memory (carve-out + shared)
+        g = {"index": len(found), "name": name, "vram_gb": (gpu["vram"] or 0) / 2 ** 30, "arch": arch, "driver": "amdgpu",
+             "vendor": "amd"}
+        if gpu["pci_id"] is not None:
+            g["pci_id"] = gpu["pci_id"]
+        found.append(amd_apply_uma(g, (gpu["gtt"] or 0) / 2 ** 30))   # Strix Halo: unified memory (carve-out + shared)
     return found
 
 
@@ -5251,7 +5205,6 @@ _WIN_AMD_NAME = ((re.compile(r"\b80[456]0S\b", re.I), "gfx1151"),               
                  (re.compile(r"RX\s*7600|W7600|W7500", re.I), "gfx1102"),
                  (re.compile(r"RX\s*6800(?!\s*[MS])|RX\s*6900|RX\s*6950|W6800", re.I), "gfx1030"),
                  (re.compile(r"RX\s*6600|RX\s*6650|W6600", re.I), "gfx1032"))
-_DISPLAY_CLASS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 
 
 _VIDEO_SCOPE = threading.local()
@@ -5276,22 +5229,11 @@ class win_video_scope:
 
 def win_video_rows() -> list[dict]:
     """Every Windows display adapter, one dict each: name, pnp (PNPDeviceID), ram (AdapterRAM bytes, 0 = unknown), driver (DriverVersion) and
-    res (CurrentHorizontalResolution, 0 = no monitor on it).  One PowerShell start; inside a win_video_scope the answer is read once."""
+    res (CurrentHorizontalResolution, 0 = no monitor on it).  One PowerShell start (strata-machine); inside a win_video_scope the answer is read once."""
     scope = getattr(_VIDEO_SCOPE, "rows", None)
     if scope is not None and "rows" in scope:
         return [dict(r) for r in scope["rows"]]
-    ps = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "      # the pipe is read as UTF-8 (#4675)
-          "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name + '|' + $_.PNPDeviceID + '|' + "
-          "$_.AdapterRAM + '|' + $_.DriverVersion + '|' + $_.CurrentHorizontalResolution }")
-    text = out(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps])
-    rows = []
-    for line in (text or "").splitlines():
-        parts = [p.strip() for p in line.strip().split("|")]
-        if len(parts) < 2 or not (parts[0] or parts[1]):
-            continue
-        num = lambda k: int(parts[k]) if len(parts) > k and parts[k].isdigit() else 0           # noqa: E731
-        rows.append({"name": parts[0], "pnp": parts[1], "ram": num(2),
-                     "driver": parts[3] if len(parts) > 3 else "", "res": num(4)})
+    rows = machine.video_controllers()
     if scope is not None:
         scope["rows"] = rows
     return [dict(r) for r in rows]
@@ -5303,35 +5245,11 @@ def _win_display_adapters() -> list[dict]:
 
 
 def _win_display_registry() -> list[dict]:
-    """Each display driver instance's description, matching PCI id and VRAM size (the 64-bit value; the WMI one stops
-    at 4 GB), from the display-class registry key - readable without admin."""
-    found = []
-    try:
-        import winreg
-        cls = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS)
-    except (ImportError, OSError):
-        return found
-    i = 0
-    while True:
-        try:
-            sub = winreg.EnumKey(cls, i)
-        except OSError:
-            break
-        i += 1
-        if not sub.isdigit():
-            continue
-        try:
-            key = winreg.OpenKey(cls, sub)
-        except OSError:
-            continue
-        vals = {}
-        for name in ("DriverDesc", "MatchingDeviceId", "HardwareInformation.qwMemorySize", "DriverVersion"):
-            try:
-                vals[name] = winreg.QueryValueEx(key, name)[0]
-            except OSError:
-                pass
-        found.append(vals)
-    return found
+    """Each display driver instance's description, matching PCI id, VRAM size (the 64-bit value; the WMI one stops
+    at 4 GB) and driver version, from the display-class registry key (strata-machine) - readable without admin."""
+    names = (("description", "DriverDesc"), ("device", "MatchingDeviceId"), ("memory", "HardwareInformation.qwMemorySize"),
+             ("version", "DriverVersion"))
+    return [{name: d[key] for key, name in names if d[key] is not None} for d in machine.display_drivers()]
 
 
 def _pci_device_id(text: str) -> int | None:
@@ -5370,8 +5288,6 @@ def amd_gpus_windows(adapters=None, registry=None) -> list[dict]:
                     and r["DriverDesc"].strip() != ad["name"].strip()):
                 continue
             mem = r.get("HardwareInformation.qwMemorySize")
-            if isinstance(mem, bytes):
-                mem = int.from_bytes(mem[:8], "little")
             mem = int(mem) if isinstance(mem, int) and mem > 0 else 0
             live = bool(ad.get("driver")) and str(r.get("DriverVersion") or "") == str(ad["driver"])
             cands.append((mem > 0, live, k, mem, r))

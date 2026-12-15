@@ -263,13 +263,13 @@ class WindowsDetection(unittest.TestCase):
         {"name": "AMD Radeon(TM) Graphics", "pnp": r"PCI\VEN_1002&DEV_164E&SUBSYS_88771043&REV_C1\4&3", "ram": 536870912},
         {"name": "AMD Radeon RX 7800 XT", "pnp": r"PCI\VEN_1002&DEV_7499&SUBSYS_0000&REV_C8\6&4", "ram": 4293918720},
     ]
-    REGISTRY = [  # the display class's driver instances: 64-bit VRAM size (as int, or as bytes)
+    REGISTRY = [  # the display class's driver instances: 64-bit VRAM size (strata-machine reads a QWORD or binary value as a number)
         {"DriverDesc": "NVIDIA GeForce RTX 5070", "MatchingDeviceId": r"PCI\VEN_10DE&DEV_2F04",
          "HardwareInformation.qwMemorySize": 12 << 30},
         {"DriverDesc": "AMD Radeon RX 6600", "MatchingDeviceId": r"PCI\VEN_1002&DEV_73FF",     # a removed card (gfx1032 by its id, #5174)
          "HardwareInformation.qwMemorySize": 8 << 30},
         {"DriverDesc": "AMD Radeon RX 9070 XT", "MatchingDeviceId": r"PCI\VEN_1002&DEV_7550&REV_C0",
-         "HardwareInformation.qwMemorySize": (16 << 30).to_bytes(8, "little"), "DriverVersion": "32.0.21013.1000"},
+         "HardwareInformation.qwMemorySize": 16 << 30, "DriverVersion": "32.0.21013.1000"},
         {"DriverDesc": "AMD Radeon(TM) Graphics", "MatchingDeviceId": r"PCI\VEN_1002&DEV_164E&REV_C1",
          "HardwareInformation.qwMemorySize": 512 << 20},
         {"DriverDesc": "AMD Radeon RX 7800 XT", "MatchingDeviceId": r"PCI\VEN_1002&DEV_7499",
