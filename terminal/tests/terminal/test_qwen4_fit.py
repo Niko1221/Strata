@@ -285,11 +285,11 @@ class EngineFlags(unittest.TestCase):
         word = F.ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]
         with mock.patch.object(F, "engine_declares_for", side_effect=lambda w, c=None, b=None: w == word):
             self.assertEqual(F.main_spec_deep_backend("cuda"), "cuda")
-            self.assertEqual(F.main_spec_deep_backend("hip"), "hip")
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")
             self.assertIsNone(F.main_spec_deep_backend("sycl"))
         with mock.patch.object(F, "engine_declares_for", return_value=False):                                                               # an engine without --spec-long-ctx (0.1.79)
             self.assertIsNone(F.main_spec_deep_backend("cuda"))
-            self.assertEqual(F.main_spec_deep_backend("hip"), "hip")                                                                     # hip needs no word: no --spec-long-ctx
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")                                                           # hip needs no word: no --spec-long-ctx
         from strata_control import drafting, draft_layer
         self.assertTrue(drafting.MTP_ONLY_FLAGS["--spec-long-ctx"] and draft_layer.MTP_FLAGS["--spec-long-ctx"])                           # it goes with the draft layer
 

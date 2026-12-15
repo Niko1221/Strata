@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -1832,7 +1833,13 @@ def main_run_args(backend=None) -> list[str]:
 #: off, 3 interleaved rounds, greedy ids the same as --spec 2 in every (round, context) pair: RX 7900 XT Compact d0 / 1K / 2K / 4K / 16K 108.1 / 103.2 / 113.2 / 131.7 / 104.7 against
 #: 128.5 / 120.3 / 119.8 / 134.3 / 112.4; RX 6700 XT Compact 43.4 / 47.3 / 58.2 / 62.8 / 46.0 against 46.0 / 50.8 / 61.9 / 64.7 / 47.0; Strix Halo 8060S (Windows) Ultra
 #: 63.6 / 60.2 / 62.3 / 73.8 / 65.9 against 75.2 / 69.5 / 66.3 / 77.2 / 71.5; R9700 Ultra d0 / 4K / 16K about 110.7 / 117.9 / 111.9 against 133 / 128 / 121.
-MAIN_SPEC_DEEP = {"cuda": ("3", "3072"), "hip": ("3", None)}
+#: AMD-ONE (0.2.33): --spec 4 on gfx11 / gfx12 ("hip-wmma": every HIP card of the PC is an RDNA3 / RDNA3.5 / RDNA4 part), --spec 3 on any other HIP card or one the Control cannot read.
+#: Measured on engine w4 (the batched verify-window router on by default), the Control's argv, 3 interleaved rounds, greedy ids the same as --spec 3 in every (round, context) pair;
+#: tok/s at d0 / d4k / d8k / d16k, --spec 3 against --spec 4: RX 7900 XT Compact 131.5 / 129.2 / 119.2 / 115.4 against 142.6 / 141.7 / 121.0 / 116.1 (w3; w4: 138.2 / 136.3 / - / 120.9 against
+#: 152.2 / 151.1 / - / 124.1); R9700 Ultra 148.4 / 145.7 / 145.3 / 134.0 against 162.8 / 157.7 / 154.6 / 134.9; Strix Halo Ultra 76.9 / 78.9 / 77.3 / 72.8 against 83.8 / 78.3 / 81.1 / 73.9.
+#: RX 6700 XT (gfx1031) stays at 3: --spec 4 x1.057 / x0.968 / x0.99 / x0.915.  Wider than 4 is not used on gfx11: a verify window of 6+ rows there gives other greedy ids (7900 and Strix Halo).
+MAIN_SPEC_DEEP = {"cuda": ("3", "3072"), "hip": ("3", None), "hip-wmma": ("4", None)}
+HIP_WMMA_ARCH = re.compile(r"^gfx1(1[05]|20)[0-9]$")      # gfx1100-gfx1103, gfx1150-gfx1152 (RDNA3 / 3.5), gfx1200 / gfx1201 (RDNA4)
 MAIN_DISK_HEADROOM_BYTES = 5_000_000_000      # 5 GB headroom required above conversion outputs
 MAIN_PACK_OVERHEAD_BYTES = 100_000_000        # pack/ + profile.bin (< 0.1 GB)
 MAIN_MTP_RT_BYTES = 120_000_000               # dense.bin (~70-100 MB; zero 240 MB experts.bin copy on disk)
@@ -2801,12 +2808,16 @@ METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted
 SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
 
 
-def main_spec_deep_backend(backend, components=None) -> str | None:
-    """The backend name for mtp_engine_args(main_deep=...) when the main route's MTP depth follows the context (MAIN_SPEC_DEEP and an engine that declares strata_spec_long_ctx), else None."""
+def main_spec_deep_backend(backend, components=None, archs=None) -> str | None:
+    """The backend name for mtp_engine_args(main_deep=...) when the main route's MTP depth follows the context (MAIN_SPEC_DEEP and an engine that declares strata_spec_long_ctx), else None.
+    hip: "hip-wmma" (--spec 4) when every HIP card (``archs``, else the ones this PC shows) is a gfx11 / gfx12 part, else "hip" (--spec 3)."""
     be = str(backend or "cuda").strip().lower()
     if be not in MAIN_SPEC_DEEP:
         return None
-    if MAIN_SPEC_DEEP[be][1] is None:              # no context cutoff (hip): plain --spec 3, which every main engine takes
+    if be == "hip":
+        found = _hip_archs_detected(archs)
+        return "hip-wmma" if found and all(HIP_WMMA_ARCH.match(a) for a in found) else "hip"
+    if MAIN_SPEC_DEEP[be][1] is None:              # no context cutoff: plain --spec K, which every main engine takes
         return be
     return be if engine_declares_for(ENGINE_CAPABILITY_FLAGS["spec_long_ctx"], components, be) else None
 
@@ -2815,7 +2826,7 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements).
     On the main `strata` engine (`main`, a `.strata` tier on CUDA/HIP/SYCL): `--mtp <rt> --spec <K>` (default K=2); with `main_deep` (a backend of MAIN_SPEC_DEEP whose engine
-    declares strata_spec_long_ctx) and no K of its own: `--mtp <rt> --spec 3 --spec-long-ctx N`; hip (no cutoff): `--mtp <rt> --spec 3`."""
+    declares strata_spec_long_ctx) and no K of its own: `--mtp <rt> --spec 3 --spec-long-ctx N`; hip (no cutoff): `--mtp <rt> --spec 4` on gfx11 / gfx12, `--spec 3` elsewhere."""
     if not mtp or str(mode or "auto").lower() == "off":
         return []
     if mac_gguf:                                           # a UD build on a Mac (Q4-METAL2, M5 Max): `--mtp <rt> --spec 3`, no --spec-min-p

@@ -998,11 +998,20 @@ def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
     return sm is not None and sm >= 75
 
 
+#: AMD-ONE (0.2.33): Qwen4 DFlash2 on AMD only where its answer is the MTP's: RDNA4 (gfx1200 / gfx1201).  R9700 Ultra on the main `strata` engine, greedy ids the same as the MTP
+#: in 60 of 60 (round, context) pairs, windows 4 to 8.  RDNA3 / 3.5 (RX 7900 XT, Strix Halo) are left out: a verify window of 6 or more rows there gives other greedy ids (7900: --spec 6
+#: 5 of 12, --spec 8 7 of 12 pairs differ; Strix Halo 3 of 8 and 10 of 10), and where it is exact (window 4) it is no faster than the MTP.  Every HIP card of the PC must be one.
+QWEN4_HIP_DF2_ARCHS = ("gfx1200", "gfx1201")
+
+
 def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
-    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+ or Intel Arc SYCL (gated by binary capability probe)."""
+    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+, Intel Arc SYCL, or AMD RDNA4 (QWEN4_HIP_DF2_ARCHS; gated by binary capability probe)."""
     be = str(backend or "").strip().lower()
     if be == "sycl":
         return True
+    if be == "hip":
+        found = [str(a).strip().lower().split(":", 1)[0] for a in ([archs] if isinstance(archs, str) else list(archs or [])) if str(a).strip()]
+        return bool(found) and all(a in QWEN4_HIP_DF2_ARCHS for a in found)
     return qwen4_cuda_arch_ok(be, archs)
 
 
@@ -1075,7 +1084,7 @@ def installed_qwen4_engine_exe(model_name: str | None = None, backend: str | Non
 
 #: Per-SM support level for Qwen4 DFlash2 on NVIDIA (measured 5-pair interleaved A/Bs against MTP default across
 #: sm_120 RTX PRO 6000 / RTX 5090 / RTX 5080, sm_89 RTX 4090, and sm_86 RTX 3060 12 GB).
-QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86"}
+QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86", "gfx1201"}      # gfx1201: R9700 Ultra, AMD-ONE (slower than the MTP --spec 4 below 8K, faster from 8K)
 QWEN4_SLOWER_ARCHS: set[str] = set()
 QWEN4_GGUF_WINDOW = 6
 QWEN4_GGUF_CONF = 0.35
