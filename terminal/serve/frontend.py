@@ -71,9 +71,11 @@ class ChatTemplate:
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self.writes_strings_as_is = self._probe_strings_as_is()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
+        messages = self._as_written(messages)
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
         messages = [m for i, m in enumerate(messages)
@@ -92,6 +94,47 @@ class ChatTemplate:
             kwargs = ling32_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+
+    _PROBE = "\u0001strata-probe\u0001"
+
+    def _probe_strings_as_is(self) -> bool:
+        """Does this template write a string argument exactly as it is, inside `<parameter=K>\\n...\\n</parameter>`?
+        Only then can a call's written text (WrittenCalls) be given to it as a string.  JSON-form templates quote it."""
+        call = {"function": {"name": "strata_probe", "arguments": {"a": self._PROBE}}}
+        tool = {"name": "strata_probe", "description": "", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}
+        try:
+            out = self.template.render(messages=[{"role": "user", "content": "x"},
+                                                 {"role": "assistant", "content": "", "tool_calls": [call]},
+                                                 {"role": "tool", "content": "y"}, {"role": "user", "content": "z"}],
+                                       tools=[tool], add_generation_prompt=True)
+        except Exception:                       # noqa: BLE001 - a probe: a template that refuses it is "no"
+            return False
+        return f"<parameter=a>\n{self._PROBE}\n</parameter>" in out
+
+    def _as_written(self, messages):
+        """Messages with each history call's `_written` text in place of its parsed values (WrittenCalls), or without
+        the field when the template cannot take it.  The input is not changed."""
+        if not any(isinstance(m, dict) and any(isinstance(c, dict) and "_written" in c for c in m.get("tool_calls") or [])
+                   for m in messages or []):
+            return messages
+        out = []
+        for m in messages:
+            if not (isinstance(m, dict) and m.get("tool_calls")):
+                out.append(m)
+                continue
+            calls = []
+            for c in m["tool_calls"]:
+                if not (isinstance(c, dict) and "_written" in c):
+                    calls.append(c)
+                    continue
+                c = {k: v for k, v in c.items() if k != "_written"}
+                fn = c.get("function")
+                written = m["tool_calls"][len(calls)]["_written"]
+                if self.writes_strings_as_is and isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):
+                    c["function"] = {**fn, "arguments": {k: written.get(k, v) for k, v in fn["arguments"].items()}}
+                calls.append(c)
+            out.append({**m, "tool_calls": calls})
+        return out
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -736,7 +779,10 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
     for message in messages:
         message.pop("_call_id", None)
         for call in message.get("tool_calls") or []:
-            call.pop("_call_id", None)
+            fn = call.get("function") or {}
+            written = WRITTEN_CALLS.lookup(call.pop("_call_id", None), fn.get("name"), fn.get("arguments"))
+            if written:
+                call["_written"] = written       # ChatTemplate.render uses it (an XML-form template only)
 
 
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
@@ -1012,6 +1058,64 @@ class ToolCall:
     name: str
     arguments: dict
     id: str = field(default_factory=lambda: "call_" + uuid.uuid4().hex[:24])
+    # A parameter whose value the model spelled otherwise than the template writes it back (`True` for true, `1.50`,
+    # `{"a":1}`, ...): its text as written.  See WrittenCalls.
+    written: dict = field(default_factory=dict, repr=False, compare=False)
+
+
+class WrittenCalls:
+    """The text a model wrote for its tool calls' non-string values, kept by call id, so a call that comes back in the
+    history is rendered as the model wrote it.
+
+    The parser reads `<parameter=pin>\nTrue\n</parameter>` as the boolean true (#5979) and the client sends back
+    `"pin": true`; the template renders `arg_value | tojson`, which is `true`.  The prompt then differs from what the
+    slot holds at that token, and a hybrid model (Qwen4: its linear-attention state cannot be rolled back to a
+    position) reads the whole conversation again.  The same happens to every non-string value json.dumps spells
+    otherwise (`1.50`, `+4`, `{"a":1}`, a pretty-printed object, `None`, ...).  A client cannot help: the response
+    carries only the parsed value.  So the server keeps the written text of such values, keyed by the id it gave the
+    call, and when a call comes back with that id, the same name and the same arguments, the template gets the written
+    text (a string, which an XML-form template writes as it is).  Anything else - another id, changed arguments, a
+    client that already sends strings - renders as before.  Bounded (oldest dropped); STRATA_TOOL_ARGS_AS_WRITTEN=0
+    turns it off."""
+
+    MAX = 4096
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self._calls: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(name, arguments) -> str | None:
+        try:
+            return json.dumps([name, arguments], sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return None
+
+    def remember(self, call: "ToolCall") -> None:
+        if not self.enabled or not call.written or not call.id:
+            return
+        key = self._key(call.name, call.arguments)
+        if key is None:
+            return
+        with self._lock:
+            self._calls[call.id] = (key, dict(call.written))
+            self._calls.move_to_end(call.id)
+            while len(self._calls) > self.MAX:
+                self._calls.popitem(last=False)
+
+    def lookup(self, call_id, name, arguments) -> dict | None:
+        """The written text of a history call's values, or None when this server did not write that exact call."""
+        if not self.enabled or not isinstance(call_id, str) or not isinstance(arguments, dict):
+            return None
+        with self._lock:
+            got = self._calls.get(call_id)
+        if got is None or got[0] != self._key(name, arguments):
+            return None
+        return got[1]
+
+
+WRITTEN_CALLS = WrittenCalls(os.environ.get("STRATA_TOOL_ARGS_AS_WRITTEN", "1") != "0")
 
 
 @dataclass
@@ -1767,6 +1871,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
     rest = body[body.index(">") + 1:]
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
     args = {}
+    written = {}
     if recover and rest.lstrip().startswith(ARGS_START):     # #6032 R3: the arguments as one JSON object
         got = json_args(rest.lstrip(), props, notes)
         if got is None:
@@ -1817,13 +1922,27 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
         v = coerce_value(value, declared, notes) if pname else _SKIP
         if v is not _SKIP:
             args[pname] = v
+            # the template writes a string as it is and anything else as json.dumps: keep the model's own text when
+            # that differs (WrittenCalls); a value written again later replaces it, as in args
+            if inline is None and not isinstance(v, str) and value != _template_json(v):
+                written[pname] = value
+            else:
+                written.pop(pname, None)
     if recover and openers and dropped == openers and not args:
         # #6032 R5: every parameter the model began was unreadable (an opener cut before its `>`, a stub): the call is
         # not run with no arguments at all - it goes back as the text it is
         raise ValueError("malformed tool call: no readable parameter: " + body[:80])
     if recover and unwrap_arguments(args, props):
-        args = args["arguments"]
-    return ToolCall(name=name, arguments=args)
+        args, written = args["arguments"], {}
+    return ToolCall(name=name, arguments=args, written={k: t for k, t in written.items() if k in args})
+
+
+def _template_json(value) -> str | None:
+    """How the chat templates write a non-string argument: transformers' tojson (ChatTemplate's own filter)."""
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
 
 
 def unwrap_arguments(args: dict, props: dict) -> bool:
