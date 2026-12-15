@@ -170,13 +170,14 @@ class Offering(unittest.TestCase):
                     self.assertIn(version, why)
 
     def test_mac_never_offers_them_and_intel_arc_offers_them_from_0_1_76(self):
+        # one engine (owner 2026-12-14, 0.2.32): Intel Arc also lists the .strata tiers (they run on `strata`), after the GGUF builds
         with engine("0.1.74"):
-            self.assertEqual(F.offered_builds("sycl"), UD)
+            self.assertEqual(F.offered_builds("sycl"), UD + F.BUILDS)
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))
         with engine("0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + UD)
         with engine(None):
-            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS)
+            self.assertEqual(F.offered_builds("sycl"), UD + GSQ + ABL + UKIS + F.BUILDS)
             self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))
             self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))
 
