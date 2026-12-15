@@ -442,6 +442,14 @@ MODEL_PREFIX = "qwen3.8-flash-next-"
 #: gfx1201 (RX 9070 / R9700 class): the open DFlash2 PROMPT STALL, 11 of 50 engines on 0.2.11 never got past the prompt, until PE-RDNA4's fix lands. Only Auto is affected: DFlash2 chosen
 #: by name (the Drafting step, the app's dropdown, `--drafting dflash2`, a saved "drafting": "dflash2") still starts DFlash2, and every other card and platform is unchanged.
 AUTO_MTP = {("hip", "gfx1201"): "the DFlash2 prompt stall (11 of 50 engines on 0.2.11); PE-RDNA4's fix is pending"}
+#: Cards where Auto starts the MTP because it MEASURED faster than DFlash2 there (not a fault: DFlash2 named by the person still runs, and it may still stand in for a missing
+#: MTP layer). Keyed like AUTO_MTP; a card-class entry (CLASS_DEFAULTS, e.g. the 12 GB streaming class's measured DFlash2 for UD-IQ4_XS-v31) still wins over this.
+#: sm_86 (RTX 30 / A-series), MEASURED 2026-12-15 on boston's RTX A6000 sized to 24 GB (--vram-reserve-mib 24576, ~8.7K slots, conf 0.5 as the Control writes it), engine 0.1.81 (X'' fb649f5f43),
+#: Flash-Next GSQ-RCO IQ3_S, 256 tokens, 3 interleaved rounds: decode at a 4K prompt MTP 86.9 / DFlash2 80.0 tok/s (x0.92; at conf 0.35 87.1 / 73.1), at 1K equal (no drafts there);
+#: greedy ids identical with pinned flags. The support table's "slower" for sm_86 (_SLOWER) said the same; Auto did not follow it until now.
+#: Keyed (engine family, first architecture, set): only the set that was measured; and only on a card whose memory is known and that is NOT of the streaming class (the measurement was a
+#: resident card: ~8.7K slots); a card with no memory signal keeps the general rule.
+AUTO_MTP_FASTER = {("cuda", "sm_86", "iq3_s"): "the MTP decoded faster than DFlash2 on an RTX A6000 at 24 GB (4K prompt: 86.9 against 80.0 tok/s)"}
 
 
 def set_of(model_name: str | None) -> str:
@@ -499,6 +507,14 @@ def class_entry(backend: str | None, model_name: str | None, archs: Any = None, 
 def auto_mtp_only(backend: str | None, archs: Any = None) -> bool:
     """Is this card one where Auto starts the MTP (AUTO_MTP)? Auto only: a DFlash2 asked for by name is not looked at here."""
     return (str(backend or "").strip().lower(), first_arch(archs)) in AUTO_MTP
+
+
+def auto_mtp_faster(backend: str | None, archs: Any = None, model_name: str | None = None, *, args: list[Any] | None = None, vram_mib: float | None = None) -> bool:
+    """Does Auto start the MTP for this set on this card because it measured faster there (AUTO_MTP_FASTER)? Only with a known card memory and outside the streaming class. Auto only."""
+    if (str(backend or "").strip().lower(), first_arch(archs), set_of(model_name)) not in AUTO_MTP_FASTER:
+        return False
+    slots = slots_of(list(args or []), vram_mib)
+    return slots is not None and not streaming_class(backend, archs, args=args, vram_mib=vram_mib)
 
 
 def tuned_applies(backend: str | None, model_name: str | None, archs: Any = None, *, args: list[Any] | None = None, vram_mib: float | None = None) -> bool:
@@ -2128,6 +2144,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     klass = class_entry(backend, model_name, archs, args=args, vram_mib=vram_mib)
     if asked == "auto" and klass is not None and klass.drafter == "mtp":
         return "mtp"                                          # this set on this class of card (CLASS_DEFAULTS)
+    if asked == "auto" and klass is None and auto_mtp_faster(backend, archs, model_name, args=args, vram_mib=vram_mib):
+        return "mtp"                                          # a card where the MTP measured faster than DFlash2 (AUTO_MTP_FASTER, sm_86); a class entry still wins
     return "dflash2" if can_run_dflash2(model_name, family, backend, archs, named=asked == "dflash2", pack=pack) else "mtp"
 
 
