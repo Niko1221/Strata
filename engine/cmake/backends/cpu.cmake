@@ -53,6 +53,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(rtx30_switch_test src/core/rtx30_switch_test.cpp)   # STRATA_RTX30_Q4: off by default, =1 fast, _EXACT=1 exact, guarded strictly on discrete NVIDIA sm_86
   target_include_directories(rtx30_switch_test PRIVATE include)
   add_test(NAME rtx30_switch_test COMMAND rtx30_switch_test)
+  add_executable(rtx30_firstuse_test src/core/rtx30_firstuse_test.cpp)   # PR 2: sm_86 lazy module loading + headroom + sync GEMM warmup guard
+  target_include_directories(rtx30_firstuse_test PRIVATE include)
+  add_test(NAME rtx30_firstuse_test COMMAND rtx30_firstuse_test)
   add_executable(gfx11_extra_test src/core/gfx11_extra_test.cpp src/core/arch_defaults.cpp)   # discrete RDNA3 (gfx1100/1101/1102) defaults and off switches
   target_include_directories(gfx11_extra_test PRIVATE include)
   add_test(NAME gfx11_extra_test COMMAND gfx11_extra_test)
