@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.4
+﻿# Hakua / Strata 0.12.5
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,7 +8,19 @@
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.4) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.5) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+
+## 0.12.5 の変更点
+
+- **全エンジン同梱リリース（`Strata-All-Engines-v0.12.5-windows-x64-cuda135.zip`）**
+  - ゼロ ggml CUDA 13.5 `strata-dsv41.exe`・`strata.exe`（Qwen4 / Q4-Lite）・デンスエンジン（`strata_dense` / `strata-q38.exe`）・`strata-hy4.exe`・`strata-inkling.exe`・`strata-inkling2.exe`・`strata-q36.exe` の全エンジンと Host/UI・SafeConstellations を一括配布。
+- **`strata-dsv41.exe` 物理レベル高速化（`27bdea234`）**
+  - **L2 永続キャッシュ＋最高優先度ストリーム (`ds4_model.cu`)**: `cudaLimitPersistingL2CacheSize`（RTX 5060 Ti 32 MiB L2 で最大 16 MiB 予約）と `cudaStreamCreateWithPriority` により WDDM 遅延を低減。
+  - **Roofline 帯域重み付け 2-GPU 層分割 (`win_pseudo_p2p_si.hpp`, `--p2p-si-info`)**: 実効 VRAM 帯域と L2 容量を自動検出し、高速帯域 GPU へより多くの MoE 層を配分（実機検証：**RTX 5060 Ti 448 GB/s 19層 + RTX 3080 760 GB/s 21層 = 40層**）。
+  - **初回読み込み限定ナップサック配置キャッシュ＋Engram Direct I/O (`ds4_main.cpp`)**: 初回起動時に `hakua_knapsack_profile.bin` を自動生成・保存し、2 回目以降は読み取り専用で即時再利用（再計算は `STRATA_KNAPSACK_REFRESH=1`）。併せて `DS4_EG_DIRECT=1`・`DS4_ENGRAM_CACHE_MB=1024`・`DS4_ENGRAM_THREADS=6`・Win32 `ABOVE_NORMAL_PRIORITY_CLASS` を自動適用。
+- **隠しローカル Multimodal Camera & Mic ドロワー実装（`371b96a28`, `HakuaAvDrawer.tsx`）**
+  - 通常 UI には表示せず **`Ctrl+Shift+M`**（または `?hakua_av=1`）で解放。明示的 Start/Stop・OS 標準許可・`LIVE CAM`/`LIVE MIC` 表示、`Capture -> Chat`（Vision `mmproj` 添付）、リアルタイム音量メーター、`Voice -> Draft`、ローカル録音に対応。
+- **検証結果**: 実機 `strata-dsv41.exe --version` / `--p2p-si-info` PASS、`ruff check` PASS、`pnpm run typecheck` エラー 0、`pnpm run build` (608 modules) PASS、`tools/test_hakua_assets.py` 11/11 OK。
 
 ## 0.12.4 の変更点
 

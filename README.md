@@ -1,12 +1,25 @@
-﻿# Hakua / Strata 0.12.4
+﻿# Hakua / Strata 0.12.5
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.4) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.5) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Hakua 0.12.4** ships the **zero-ggml, CUDA 13.5 (`V13.5.37`) `strata-dsv41.exe`** engine for **DeepSeek-V4.1-Flash (`GSQ-RCO IQ2_XXS`)** built directly on Strata's original `strata_quant` + `strata_kernels_cpu` CPU engine (`STRATA_OWN_CPU_QUANT=ON`, zero `ggml-base` / `ggml-cpu` linkage), with **Windows-native Pseudo-P2P / Pseudo-SI (SLI)** unified multi-GPU fabric (`win_pseudo_p2p_si.hpp`, `--p2p-si-info`), **`sm_86`/`sm_120a` L1-bypass PCIe streaming (`__ldcg`/`__stcs` + adaptive backoff)**, **Hakua mHC 4-stream guard + Light-Cone v2.3**, and **evolutionary hardware auto-tuning** for heterogeneous dual-GPU + DDR4-2400 consumer rigs — while preserving **100% of Hakua's custom Qwen4/Dense/SafeConstellations/UI/Terminal features**.
+**Hakua 0.12.5** ships an **all-engines release bundle** (Zero-ggml CUDA 13.5 `strata-dsv41.exe`, `strata.exe` Q4-Lite/Qwen4, `strata-dense` / `strata-q38.exe`, `strata-hy4.exe`, `strata-inkling.exe`, `strata-inkling2.exe`, `strata-q36.exe`), adds **L2 persisting cache (`cudaLimitPersistingL2CacheSize`, up to 16 MiB on RTX 5060 Ti 32 MiB L2) + highest-priority decode streams**, **Roofline bandwidth-weighted dual-GPU layer splitting** (`plan_roofline_layer_split`), **Direct Engram I/O (`DS4_EG_DIRECT=1`) + 1 GiB Engram cache**, **first-load-only automatic knapsack expert placement cache (`hakua_knapsack_profile.bin`)**, and a **shortcut-gated hidden local Camera & Mic multimodal drawer (`Ctrl+Shift+M`)** for Vision (`mmproj`) and dictation workflows.
+
+## What changed in 0.12.5
+
+- **All-engines release bundle (`Strata-All-Engines-v0.12.5-windows-x64-cuda135.zip`).**
+  - Bundles every Strata engine together alongside dedicated packages: `strata-dsv41.exe` (zero-ggml CUDA 13.5), `strata.exe` (Qwen4 / Q4-Lite), `strata-dense` + `strata-q38.exe` (Dense), `strata-hy4.exe`, `strata-inkling.exe`, `strata-inkling2.exe`, `strata-q36.exe`, plus `Strata-Host-UI` and `Strata-SafeConstellations`.
+- **`strata-dsv41.exe` physical-level performance optimizations (`27bdea234`).**
+  - **L2 Persisting Cache & High-Priority Decode Streams (`ds4_model.cu`)**: reserves up to 50% of `persistingL2CacheMaxSize` (up to 16 MiB on RTX 5060 Ti `sm_120a` 32 MiB L2) and creates highest-priority non-blocking CUDA streams to reduce WDDM scheduling jitter.
+  - **Roofline Bandwidth-Weighted 2-GPU Split (`win_pseudo_p2p_si.hpp`, `--p2p-si-info`)**: probes live VRAM bandwidth & L2 cache size and computes `plan_roofline_layer_split(40)` (verified live: **GPU 0 RTX 5060 Ti 448 GB/s 19 layers + GPU 1 RTX 3080 760 GB/s 21 layers = 40 layers**).
+  - **First-Load-Only Knapsack Expert Cache & Direct Engram I/O (`ds4_main.cpp`)**: auto-profiles and saves `hakua_knapsack_profile.bin` on first load, then loads read-only on subsequent runs (`STRATA_KNAPSACK_REFRESH=1` to recompute), paired with `DS4_EG_DIRECT=1`, `DS4_ENGRAM_CACHE_MB=1024`, `DS4_ENGRAM_THREADS=6`, and Win32 `ABOVE_NORMAL_PRIORITY_CLASS`.
+- **Hidden shortcut-gated local Camera & Mic multimodal drawer (`371b96a28`, `HakuaAvDrawer.tsx`).**
+  - Unlocked via **`Ctrl+Shift+M`** (or `?hakua_av=1`), invisible in default UI, with explicit Start/Stop controls, OS permission & hardware LED, live `LIVE CAM` / `LIVE MIC` badges, `Capture -> Chat` Vision PNG attachment (`strata:drop-files`), real-time mic RMS meter, `Voice -> Draft` dictation, and local audio clip recording.
+- **Verification.**
+  - Live `strata-dsv41.exe --version` & `--p2p-si-info` PASS on RTX 5060 Ti + RTX 3080 (`CUDA 13.5.37`, zero ggml), `ruff check` PASS, `pnpm run typecheck` (0 errors), `pnpm run build` (608 modules) PASS, `tools/test_hakua_assets.py` (11/11 OK).
 
 ## What changed in 0.12.4
 

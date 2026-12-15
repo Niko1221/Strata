@@ -1,4 +1,4 @@
-﻿# Hakua / Strata 0.12.4
+﻿# Hakua / Strata 0.12.5
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,15 +8,15 @@
 
 El fork de Strata para Windows enfocado en chat local, análisis de archivos y tareas de agente.
 
-## Novedades en 0.12.4
+## Novedades en 0.12.5
 
-- **Motor CPU original sin ggml + CUDA 13.5 (`V13.5.37`) `strata-dsv41.exe`**: elimina por completo `ggml-base` / `ggml-cpu` y enlaza directamente `strata_quant` (AVX2/FMA/F16C) y `strata_kernels_cpu` para DeepSeek-V4.1-Flash (`GSQ-RCO IQ2_XXS`, `sm_86;120a`).
-- **Fabric Multi-GPU Windows Pseudo-P2P / Pseudo-SI (SLI) (`ds4_main.cpp`)**: integra `win_pseudo_p2p_si.hpp` y `--p2p-si-info`, unificando GPUs heterogéneas automáticamente (verificado: RTX 5060 Ti 16GB 24 capas + RTX 3080 10GB 16 capas = 40 capas, 21.29 GiB VRAM útil).
-- **Optimizaciones evolutivas Hakua (`ds4_pcie.cuh`, `ds4_main.cpp`)**: streaming PCIe sin contaminación L1 (`__ldcg`/`__stcs`) + backoff adaptativo (`64ns → 500ns`), guardia mHC 4-stream + Light-Cone v2.3, reserva WDDM 1536 MiB, núcleos físicos CPU, caché `lfulru` y `--mmap-experts on`.
-- **Rendimiento real Qwen4 2-GPU 131K**: **~3,200 tok/s Prefill** · **~150 tok/s Decode** (cero NaN), junto con SafeConstellations, Hakua-memory 0.5.1, speech.cpp 0.18.1 y RustXNG 0.40.1.
+- **Paquete Todos los Motores (`Strata-All-Engines-v0.12.5-windows-x64-cuda135.zip`)**: incluye todos los motores Strata — `strata-dsv41.exe` (sin ggml CUDA 13.5), `strata.exe` (Qwen4 / Q4-Lite), Dense (`strata_dense` / `strata-q38.exe`), `strata-hy4.exe`, `strata-inkling.exe`, `strata-inkling2.exe`, `strata-q36.exe`, junto con Host/UI y SafeConstellations.
+- **Optimizaciones físicas en `strata-dsv41.exe` (`27bdea234`)**: caché L2 persistente (hasta 16 MiB en RTX 5060 Ti 32 MiB L2) + streams CUDA de alta prioridad, reparto Roofline ponderado por ancho de banda (RTX 5060 Ti 448 GB/s 19 capas + RTX 3080 760 GB/s 21 capas), Engram Direct I/O (`DS4_EG_DIRECT=1` + caché 1 GiB) y **caché Knapsack solo en la primera carga (`hakua_knapsack_profile.bin`)**.
+- **Panel local oculto de Cámara y Micrófono (`Ctrl+Shift+M`)**: oculto por defecto, Start/Stop explícito con permiso del SO, `Capture -> Chat` (Vision `mmproj`), medidor de nivel en vivo, `Voice -> Draft` y grabación local.
+- **Zero-ggml + Pseudo-P2P/SI (SLI) + Guardias Hakua**: conserva mHC 4-stream, Light-Cone v2.3 y Qwen4 2-GPU 131K (~3,200 tok/s Prefill / ~150 tok/s Decode).
 
 ## Instalación y actualización
 
 Finaliza las solicitudes en curso, cierra Strata desde la bandeja del sistema y verifica la suma SHA-256.
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.4) - [English](README.md) - [日本語](README.ja.md) - [Guía de instalación](docs/HAKUA_INSTALL.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.5) - [English](README.md) - [日本語](README.ja.md) - [Guía de instalación](docs/HAKUA_INSTALL.md)
