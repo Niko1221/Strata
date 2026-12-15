@@ -199,7 +199,9 @@ bool Window::df2_open(const std::string& path, std::string& err) {
     if (geti("hidden", 0) != N || d->NH < 4 || (d->NH % 4) != 0 || d->NKV < 1 || ((d->NH / 4) % d->NKV) != 0 ||
         geti("head_dim", 0) != 128 || d->rank != 256 || d->L > 8 || d->window + 16 > DF2_RING ||
         d->I <= 0 || (d->I % 512) != 0 || d->group <= 0 || (N % d->group) != 0 || d->taps.empty()) {
-        err = "dflash2: the pack's shape is not compatible with this Metal engine";
+        // The wording carries the capability marker the Control looks for in an engine binary (terminal/strata_control/drafting.py _MARK_QWEN4_GEOM): this
+        // engine reads the Qwen4 DF2P geometry (16 heads / 2 KV heads, hidden 2048) with 512-wide GEMM tiles.
+        err = "dflash2: unsupported DF2P geometry for this Metal engine (check attention heads, 512-wide GEMM tiles, convolution, block, window and selector)";
         return false;
     }
     df2_ = d.release();

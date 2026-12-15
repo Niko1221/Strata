@@ -999,9 +999,10 @@ def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
 
 
 def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
-    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+ or Intel Arc SYCL (gated by binary capability probe)."""
+    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+, Intel Arc SYCL or Apple silicon (Metal), the last two gated by the binary capability probe
+    (engine_reads_qwen4_dflash2: a Mac engine from before MAC-DF2 has no Qwen4 geometry marker and is not offered it)."""
     be = str(backend or "").strip().lower()
-    if be == "sycl":
+    if be in ("sycl", "metal"):
         return True
     return qwen4_cuda_arch_ok(be, archs)
 

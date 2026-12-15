@@ -110,8 +110,20 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-compact", engine=q4_old, strata_tier=True).can_run, arch)
                 self.assertFalse(drafting.qwen4_hardware_support("sycl", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_old, strata_tier=False).can_run, arch)
 
-            # Pre-Turing NVIDIA (V100 sm_70) and AMD/Metal backends are never offered
-            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("hip", "gfx1151"), ("metal", "apple")):
+            # Apple silicon (Metal, MAC-DF2): offered for both Mac routes (the .strata tiers and the GGUF builds both run `strata`, strata_tier False) when the installed engine
+            # carries the Qwen4 geometry and --draft-tap markers; an engine from before that (0.1.81) is not offered it; "untested" until a card class is measured
+            for strata_tier in (False,):
+                for name in ("qwen4-35b-a3b-compact", "qwen4-35b-a3b-ud-q4_k_xl", "qwen4-35b-a3b-gsq-rco-q4_k_s"):
+                    sup_m = drafting.qwen4_hardware_support("metal", [], name, engine=gguf_new, strata_tier=strata_tier)
+                    self.assertTrue(sup_m.can_run, name)
+                    self.assertEqual(sup_m.level, "untested", name)
+                    self.assertFalse(drafting.qwen4_hardware_support("metal", [], name, engine=gguf_old, strata_tier=strata_tier).can_run, name)
+            empty = root / "no_components"
+            for build in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "GSQ-RCO-Q4_K_S"):
+                self.assertTrue(qwen4_family.dflash2_ready(build, "metal", [], empty), build)
+
+            # Pre-Turing NVIDIA (V100 sm_70) and AMD backends are never offered
+            for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("hip", "gfx1151")):
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-compact", engine=q4_new, strata_tier=True).can_run, (be, arch))
                 self.assertFalse(drafting.qwen4_hardware_support(be, [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False).can_run, (be, arch))
                 self.assertFalse(qwen4_family.dflash2_ready("Compact", be, [arch]), (be, arch))
@@ -355,6 +367,68 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertIn("--mtp", argv_s_miss)
             self.assertNotIn("--draft", argv_g_miss)
             self.assertIn("--mtp", argv_g_miss)
+
+
+class Qwen4MetalDflash2Tests(unittest.TestCase):
+    """MAC-DF2: a Mac (Metal) start of a Qwen4 build with Drafting DFlash2 named.  Both Mac routes (the .strata tier converted to a qwen4exp GGUF, and the GGUF build) run `strata`."""
+
+    def _seed(self, root: Path):
+        data_dir = root / "data"
+        pack_df2 = _seed_qwen4_selq4_pack(data_dir)
+        m_dir = data_dir / "models" / "qwen4-35b-a3b"
+        m_dir.mkdir(parents=True, exist_ok=True)
+        mtp_rt = m_dir / "mtp" / "rt"      # a Mac: the runtime folder and the converted GGUF beside it (qwen4_family.mtp_files_missing metal)
+        mtp_rt.mkdir(parents=True, exist_ok=True)
+        (mtp_rt / "dense.bin").write_bytes(b"stub")
+        (mtp_rt.parent / qwen4_family.METAL_MTP_GGUF).write_bytes(b"stub")
+        trunk = m_dir / "trunk40.gguf"
+        shard2 = m_dir / "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+        prof = m_dir / "expert-profile-40x256.bin"
+        pack_dir = data_dir / "packs" / "qwen4-35b-a3b-gsq-rco-q4_k_s"
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        for f in (trunk, shard2, prof):
+            f.write_bytes(b"stub")
+        return data_dir, pack_df2, mtp_rt, trunk, shard2, prof, pack_dir
+
+    def _argv(self, cfg: dict, exe: Path) -> list[str]:
+        with (
+            mock.patch.object(drafting, "hardware_for", return_value=("metal", [])),
+            mock.patch.object(server, "drafting_vram_mib", return_value=None),
+        ):
+            return server.engine_args(cfg, str(exe), announce=False)
+
+    def test_named_dflash2_on_a_mac_starts_the_drafter_on_both_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir, pack_df2, mtp_rt, trunk, shard2, prof, pack_dir = self._seed(root)
+            exe_new = _write_fake_gguf_exe(root / "new", with_qwen4_df2=True)
+            exe_old = _write_fake_gguf_exe(root / "old", with_qwen4_df2=False)
+            for name, build in (("qwen4-35b-a3b-gsq-rco-q4_k_s", "GSQ-RCO-Q4_K_S"), ("qwen4-35b-a3b-compact", "Compact")):
+                cfg = {
+                    "exe": str(exe_new),
+                    "arch": qwen4_family.ARCH,
+                    "model_name": name,
+                    "backend": "metal",
+                    "args": qwen4_family.gguf_engine_args(trunk, shard2, pack=pack_dir, profile=prof, ctx=32768, kv="int8", backend="metal"),
+                    "qwen4_mtp": str(mtp_rt),
+                    "qwen4_mtp_mode": "auto",
+                    "drafting": "dflash2",
+                }
+                argv = self._argv(cfg, exe_new)
+                self.assertNotIn("--mtp", argv, build)
+                self.assertEqual(argv[argv.index("--draft") + 1], "dflash2", build)
+                self.assertEqual(argv[argv.index("--draft-model") + 1], str(pack_df2), build)
+                self.assertEqual(argv[argv.index("--draft-tap") + 1], "block-input", build)
+                self.assertEqual(argv[argv.index("--draft-fallback") + 1], "none", build)
+                self.assertIn("--mtp-draft-vocab", argv, build)
+                # an engine from before MAC-DF2 (no Qwen4 geometry marker) keeps the MTP, said once, and sends no DFlash2 flag
+                old = self._argv({**cfg, "exe": str(exe_old)}, exe_old)
+                self.assertNotIn("--draft", old, build)
+                self.assertIn("--mtp", old, build)
+                # Auto stays the MTP on a Mac (not changed by MAC-DF2)
+                auto = self._argv({**cfg, "drafting": "auto"}, exe_new)
+                self.assertNotIn("--draft", auto, build)
+                self.assertIn("--mtp", auto, build)
 
 
 if __name__ == "__main__":
