@@ -125,6 +125,15 @@ export function qwen4OnMainPatch(on: boolean, prevEnv?: Record<string, string> |
  *  the disk), never below 0.  withWordTable moves the total by the same figure, so the option and the total always agree. */
 export const wordTableExtraGb = (o: { gb?: number; download_extra_gb?: number }): number => Math.max(0, Number(o.download_extra_gb ?? o.gb) || 0);
 
+/** The extra the option SHOWS: the difference of the two totals as the card shows them (lib/format.ts sizeGb: whole GB from 1 GB up), so the figures a person sees add up (the coordinator,
+ *  12-15: 39 -> 59 GB beside "+19" read wrong; 58.5 rounds up, 19.2 down).  Without a total: the extra itself, rounded the same way.  Never below 0. */
+export function wordTableShownExtra(baseGb: number | null | undefined, o: { id?: string; gb?: number; download_extra_gb?: number }): number {
+  const shown = (n: number) => (n < 1 ? Math.round(n * 10) / 10 : Math.round(n));
+  if (typeof baseGb !== 'number' || !Number.isFinite(baseGb)) return shown(wordTableExtraGb(o));
+  const after = withWordTable({ downloadGb: baseGb }, [{ id: 'bf16', download_extra_gb: Number(o.download_extra_gb ?? o.gb) || 0 }], 'bf16').downloadGb as number;
+  return Math.max(0, Math.round((shown(after) - shown(baseGb)) * 10) / 10);
+}
+
 /** The Models card with the chosen word table (PLE) of a kquants build or GSQ-RCO-IQ3_S: the download total changes by what setup really fetches (the chosen table INSTEAD of the build's own:
  *  Control's ple_options[].download_extra_gb, which can be negative), and the memory line adds the RAM it takes where this PC holds it in RAM (ram_extra_gb: the same plan as setup and the TUI).
  *  The build's own table, or no choice: the figures as they are. */

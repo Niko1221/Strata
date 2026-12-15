@@ -597,6 +597,14 @@ def _qwen4_download_left_gb(model_path: str, files: list[str]) -> float:
         return 0.0
 
 
+def _qwen4_standard_download_bytes(build) -> int:
+    """The download of `build` with its own word table, as setup counts it (shard 1, the table, the picture reader, the drafter's tensors): the total the full-precision extra is shown against."""
+    from strata_control import qwen4_family
+    from strata_control import qwen4_fit
+    files = qwen4_family.gguf_files(build)
+    return int(files["shard1"][1] or 0) + int(files["shard2"][1] or 0) + int(files["mmproj"][1] or 0) + int(qwen4_fit.gguf_mtp_fetch_bytes(build))
+
+
 def _qwen4_model_dirs(s: LaunchSettings) -> list:
     """Where this launch's Qwen4 GGUF files are or go: the person's own folder, --data-dir's and the default data folder's models/qwen4-35b-a3b (for ple_have_in)."""
     from strata_control import qwen4_family
@@ -648,7 +656,8 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
             have = qwen4_family.ple_have_in(build, _qwen4_model_dirs(s))
             extra = qwen4_family.ple_download_extra_bytes(build, "bf16", have)          # THE figure (the app's option and total, setup's question use the same function)
             note = qwen4_fit.ple_stream_note(build, "bf16", None if unified else vram_gb, ram_gb, unified=bool(unified), mac=v == "apple", ctx=s.context, kv=kv)
-            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}. {qwen4_family.PLE_BF16_LINE} {qwen4_family.ple_extra_words(extra)}.", note or ""))
+            total = _qwen4_standard_download_bytes(build)
+            out.append(Notice("warn", f"{qwen4_family.PLE_CHOICE_LABELS['bf16']}. {qwen4_family.PLE_BF16_LINE} {qwen4_family.ple_extra_words(extra, total)}.", note or ""))
     elif s.ple in ("default", "bf16"):
         out.append(Notice("warn", f"--ple {s.ple} is not offered for {title}: it runs with its own PLE table.", ""))
     elif s.ple:
