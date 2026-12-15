@@ -60,6 +60,22 @@ bool dense_i8_tc_q8_multi_mmvq(
     const void* w2, float* y2, int n_out2,
     void* stream);
 
+/// R9700 (gfx1201) 0-ULP exact-tree INT8 WMMA GEMV (IQ4_XS, Q8_0): bit-identical IEEE-754 output to T=1 native_mmvq!
+bool dense_i8_tc_mmvq_exact_r97(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                                int n_in, int n_out, int T, void* stream);
+bool dense_i8_tc_mmvq_pair_exact_r97(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
+                                     float* y1, float* y2, int n_in, int n_out, int T, void* stream);
+
+/// R9700 (gfx1201) horizontal multi-segment INT8 WMMA fusion (2 or 3 matrices sharing x_q8_1, T=4..32 single-pass!).
+struct DenseI8SegR97 {
+    int ggml_type = 0;
+    const void* weights = nullptr;
+    float* out = nullptr;
+    int n_out = 0;
+};
+bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const void* x_q8_1,
+                                int n_in, int T, void* stream);
+
 /// Required scratch bytes for `dense_i8_tc_prefill` (holds quantized `block_q8_1` rows for `T` tokens of width `K`).
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 

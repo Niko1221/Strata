@@ -10,6 +10,9 @@
 # Run inside an ubuntu:22.04 container (GLIBC <= 2.35) with Intel oneAPI DPC++ 2026.x mounted at $ONEAPI (default /opt/intel/oneapi) and `patchelf` on PATH.
 # Nothing is uploaded or signed.
 set -eu
+# RETIRED (owner decision 2026-12-14, one engine, release 0.2.32): a SYCL package holds `strata` alone, every Qwen4 .strata tier runs on it (SHAPE=q4_lite tools/packaging/build_sycl_linux.sh).  This script builds the
+# strata-q4-lite port, which package_engine.py now refuses in a sycl package (Q4LITE_PACKAGE_BACKENDS), so it stops here unless Q4LITE_SYCL_PORT_LAB=1 (a lab build that is never packaged).
+[ "${Q4LITE_SYCL_PORT_LAB:-0}" = 1 ] || { echo "build_sycl_port_linux.sh: retired: SYCL packages carry no strata-q4-lite; use SHAPE=q4_lite tools/packaging/build_sycl_linux.sh" >&2; exit 2; }
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 aot=${AOT:-}
 variant=${VARIANT:-port}
@@ -65,6 +68,15 @@ cmake -S engine/src/q4lite/sycl/port -B "$b_port" -G Ninja -DCMAKE_BUILD_TYPE=Re
     "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--build-id=sha1" $sym_cmake
 cmake --build "$b_port" --target strata-q4-lite -j "$jobs"
 
+# the CPU picture reader (tools/packaging/vision_cpu.py: Strata's own reader, portable, no GPU runtime): with it the main `strata` route of a Qwen4 tier reads pictures on Intel Arc, and
+# package_engine.py declares the capability word `strata_vision`.  READER=0 builds the package of 0.1.79 / 0.1.80 (no reader, no word).
+reader=""
+if [ "${READER:-1}" != 0 ]; then
+  "$py" tools/packaging/vision_cpu.py --build-dir "$build/b-vision" --jobs "$jobs" ${sym_cmake:+--symbols}
+  reader="$build/b-vision/bin/strata-vision"
+  [ -x "$reader" ] || { echo "build_sycl_port_linux.sh: the picture reader was not built ($reader)" >&2; exit 1; }
+fi
+
 ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)
 commit=${COMMIT:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}
 
@@ -83,10 +95,12 @@ stage=$(mktemp -d "${TMPDIR:-/tmp}/strata-sycl-port-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cp "$b_strata/strata" "$stage/"
 cp "$b_port/strata-q4-lite" "$stage/"
+vision_json=""
+if [ -n "$reader" ]; then cp "$reader" "$stage/"; vision_json=", \"vision\": \"cpu\", \"vision_cpu\": \"strata-vision\""; fi
 code=${aot:+AOT $aot}; code=${code:-JIT from SPIR-V}
 serves_json=false
 [ "$serves" = "1" ] && serves_json=true
-echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_port_linux.sh\", \"backend\": \"sycl\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false, \"port\": true, \"serves\": $serves_json}" > "$stage/BUILD.json"
+echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_port_linux.sh\", \"backend\": \"sycl\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false, \"port\": true, \"serves\": $serves_json$vision_json}" > "$stage/BUILD.json"
 
 "$py" tools/packaging/collect_libs.py --binary "$b_strata/strata" \
     --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib" --search "$oneapi/tbb/latest/lib" \
@@ -96,12 +110,12 @@ echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_port_linu
     --bundle-system 'libz.so.1' --out "$stage"
 
 pkg_sym="strata-q4-lite-$ver-linux-x86_64-sycl${variant:+-$variant}"
-symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" "$stage/strata-q4-lite"
+symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" "$stage/strata-q4-lite" ${reader:+"$stage/strata-vision"}
 
-for f in "$stage/strata" "$stage/strata-q4-lite" "$stage"/*.so "$stage"/*.so.*; do
+for f in "$stage/strata" "$stage/strata-q4-lite" "$stage/strata-vision" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"
 done
-for f in "$stage/strata" "$stage/strata-q4-lite" "$stage"/*.so "$stage"/*.so.*; do
+for f in "$stage/strata" "$stage/strata-q4-lite" "$stage/strata-vision" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && { readelf -d "$f" | grep -q 'RUNPATH.*\[\$ORIGIN\]' || { echo "build_sycl_port_linux.sh: $(basename "$f") has no RUNPATH \$ORIGIN" >&2; exit 1; }; }
 done
 if [ -n "${SYMBOLS_DIR:-}" ] && [ -f "$SYMBOLS_DIR/$pkg_sym/symbols.json" ]; then
@@ -141,4 +155,5 @@ fi
 "$py" tools/packaging/binary_deps.py "$folder"
 env -i "$folder/strata" --version > /dev/null || { echo "build_sycl_port_linux.sh: env -i $folder/strata --version does not run" >&2; exit 1; }
 env -i "$folder/strata-q4-lite" --version > /dev/null || { echo "build_sycl_port_linux.sh: env -i $folder/strata-q4-lite --version does not run" >&2; exit 1; }
+[ -z "$reader" ] || env -i "$folder/strata-vision" --version > /dev/null || { echo "build_sycl_port_linux.sh: env -i $folder/strata-vision --version does not run" >&2; exit 1; }
 echo "built: $folder"

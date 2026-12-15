@@ -259,8 +259,8 @@ class EngineFlags(unittest.TestCase):
     def test_the_loop_coda_rule(self):
         self.assertEqual([F.loop_coda(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", None)], ["compact", "universal", "universal", "universal", "universal"])
         self.assertEqual(F.loop_engine_args(None), [])
-        self.assertEqual(F.loop_engine_args("/m/L", "Ultra"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])                 # the standalone strata-q4-lite engine: no coda (it picks compact for the Compact tier itself)
-        self.assertEqual(F.loop_engine_args("/m/L", "Compact"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])
+        self.assertEqual(F.loop_engine_args("/m/L", "Ultra", "hip"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])                 # the standalone strata-q4-lite engine: no coda (it picks compact for the Compact tier itself)
+        self.assertEqual(F.loop_engine_args("/m/L", "Compact", "hip"), ["--loop-adapter", "/m/L", "--loop-passes", "2"])
         self.assertEqual(F.loop_engine_args("/m/L", "UD-Q4_K_XL"), ["--loop-adapter", "/m/L", "--loop-passes", "2", "--loop-coda", "universal"])     # the qwen4exp engine; never --loop-direct-t1: no engine takes it (the server's own option)
         self.assertEqual(F.ENGINE_LOOP_FLAGS, ("--loop-adapter", "--loop-passes", "--loop-coda", "--loop-direct-t1"))
         g = F.gguf_engine_args("/t/trunk", "/t/s2", loop="/m/L")
@@ -275,6 +275,22 @@ class EngineFlags(unittest.TestCase):
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True), ["--mtp", "/m/rt", "--spec", "3", "--spec-min-p", "0.5"])          # K defaults to 3
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", gguf=True, spec_k=4), ["--mtp", "/m/rt", "--spec", "4", "--spec-min-p", "0.5"])
 
+    def test_the_main_route_drafts_deeper_at_a_short_context_when_the_engine_takes_it(self):
+        # ONE-ENG: --spec 3 below a 3072-token prompt, one draft from there (the engine's --spec-long-ctx); same verified tokens as --spec 2
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True), ["--mtp", "/m/rt", "--spec", "2"])
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="cuda"), ["--mtp", "/m/rt", "--spec", "3", "--spec-long-ctx", "3072"])
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="cuda", spec_k=4), ["--mtp", "/m/rt", "--spec", "4"])     # a K of the config's own wins
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="hip"), ["--mtp", "/m/rt", "--spec", "2"])                 # AMD: unchanged
+        word = F.ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]
+        with mock.patch.object(F, "engine_declares_for", side_effect=lambda w, c=None, b=None: w == word):
+            self.assertEqual(F.main_spec_deep_backend("cuda"), "cuda")
+            self.assertIsNone(F.main_spec_deep_backend("hip"))
+            self.assertIsNone(F.main_spec_deep_backend("sycl"))
+        with mock.patch.object(F, "engine_declares_for", return_value=False):                                                               # an engine without --spec-long-ctx (0.1.79)
+            self.assertIsNone(F.main_spec_deep_backend("cuda"))
+        from strata_control import drafting, draft_layer
+        self.assertTrue(drafting.MTP_ONLY_FLAGS["--spec-long-ctx"] and draft_layer.MTP_FLAGS["--spec-long-ctx"])                           # it goes with the draft layer
+
 
 class StrataFlagTable(unittest.TestCase):
     """The standalone strata-q4-lite engine's command line (CORE-API.md section 0): --model, --ple-gguf, --max-ctx, --device; an optional flag only when the table says the engine takes it."""
@@ -283,7 +299,7 @@ class StrataFlagTable(unittest.TestCase):
         self.assertEqual(F.STRATA_BUILD_FLAGS["model"], "--model")
         self.assertEqual(F.STRATA_BUILD_FLAGS["ctx"], "--max-ctx")
         self.assertEqual({k: v for k, v in F.STRATA_BUILD_FLAG_READY.items() if k in ("mtp", "vision", "loop")}, {"mtp": True, "vision": False, "loop": True})   # mtp: Q4-CORE's MTP work (#53/#56): `--mtp <MTP.strata> --spec 2`; loop: Q4-LOOP's engine takes it (INT #45); LOOP_READY decides whether it is offered
-        args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0)
+        args = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/P.gguf", mtp="/m/M.strata", vision="/m/V.strata", loop="/m/L.safetensors", ctx=8192, device=0, backend="hip")      # AMD: the only backend with the standalone host (owner 2026-12-14, one engine)
         self.assertEqual(args, ["--model", "/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "/m/P.gguf", "--max-ctx", "8192", "--device", "0", "--kv", "int8",
                                 "--loop-adapter", "/m/L.safetensors", "--loop-passes", "2", "--mtp", "/m/M.strata", "--spec", "2"])      # nothing the engine would reject with exit 2; --kv int8 because its own default is fp16; Loop is Q4-LOOP's (the engine picks the coda); the draft layer K = 2
         for flag in ("--native", "--ctx", "--vision", "--embed-host"):
@@ -302,10 +318,10 @@ class StrataFlagTable(unittest.TestCase):
 
     def test_the_readiness_helpers(self):
         self.assertEqual([F.mtp_ready(b) for b in ("Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "Nope")], [True, True, True, True, False])
-        self.assertEqual([F.vision_ready(b) for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [False, False, True])
+        self.assertEqual([F.vision_ready(b, "hip") for b in ("Compact", "Ultra", "UD-Q4_K_XL")], [False, False, True])          # AMD: the standalone host (cuda / sycl / metal run the tiers on strata: one engine, owner 2026-12-14)
         with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": True}):
-            self.assertTrue(F.vision_ready("Ultra") and not F.mtp_ready("Compact"))
-            self.assertIn("draft layer", F.coming_note("Compact", "cuda"))
+            self.assertTrue(F.vision_ready("Ultra", "hip") and not F.mtp_ready("Compact", "hip"))
+            self.assertIn("draft layer", F.coming_note("Compact", "hip"))
         self.assertTrue(F.strata_serve_ready())                                          # the engine's --serve is there (SHIP, GATE-Q4-SERVE)
         self.assertIn("oming with the engine", F.STRATA_COMING_NOTE)
 
@@ -547,7 +563,7 @@ class StrataFloors(unittest.TestCase):
         self.assertIn("drive", QF.MODE_WORDS)
 
     def test_a_small_card_is_a_hint_not_a_block(self):
-        a = QF.advise(5.0, 64.0, build="Compact")
+        a = QF.advise(5.0, 64.0, build="Compact", backend="hip")          # the floor hint is the q4-lite numbers: AMD (cuda and sycl follow the main route, one engine, owner 2026-12-14)
         self.assertNotEqual(a["mode"], "short")
         self.assertTrue(any("holds only a small part of Compact" in w for w in a["warnings"]), a["warnings"])
         h = QF.advise(12.0, 64.0, build="Compact", backend="hip")                                    # AMD keeps its hint numbers

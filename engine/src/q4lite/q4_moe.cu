@@ -3,6 +3,7 @@
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
 #include "q4_halo.hpp"
+#include "q4_r9700_pf.hpp"
 #include "q4_prefill.hpp"
 #include "q4_bw.hpp"
 #include "q4_prefill_bw.hpp"
@@ -1221,6 +1222,7 @@ __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W,
 #if defined(STRATA_USE_HIP)
 #include "q4_moe_i8_direct.inc"   // HIP: the register-direct int8 WMMA kernels (trunk projections and routed experts)
 #include "q4_moe_halo.inc"        // STRATA_HALO_Q4: zero-scratch wire-direct dense + low-VGPR routed WMMA for gfx1151
+#include "q4_moe_r9700.inc"       // STRATA_R9700_Q4: gfx1201 zero-scratch wire-direct dense + compacted per-code routed WMMA
 #endif
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
 template <bool FWHT>
@@ -2125,6 +2127,9 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
     if (g_pf_i8_dense <= 0) return false;
     const int halo_m = halo_q4_mode(dev);
+    const int r9700_m = r9700_pf_mode(dev);
+    static const bool r9700_reuse = r9700_pf_env_sub("STRATA_R9700_Q4_PF_REUSE", true);
+    const bool r9700_reuse_ok = r9700_m != 0 && r9700_reuse;
     if (rows <= 8) {
         if (W && split_mode == 0 && halo_m == 2 && code == 8 && N >= 16) {
             const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
@@ -2142,17 +2147,46 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     }
     if (code != 4 && code != 5 && code != 6 && code != 8) return false;
     if (!tc8_available(dev)) return false;
-    if (split_mode >= 2 && halo_m == 0) return false;
+    if (split_mode >= 2 && halo_m == 0 && !r9700_reuse_ok) return false;
     static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
-    const int i8 = (halo_m == 2 && (halo_ns == 1 || halo_ns == 2)) ? halo_ns : tc8_ns(g_pf_i8_dense);
+    static const int r9700_ns = r9700_pf_env_sub_int("STRATA_R9700_Q4_PF_I8_NS", 2);
+    const int i8 = (halo_m == 2 && (halo_ns == 1 || halo_ns == 2)) ? halo_ns
+                 : (r9700_m == 2 && (r9700_ns == 1 || r9700_ns == 2)) ? r9700_ns
+                 : tc8_ns(g_pf_i8_dense);
     DenseWsH* ws;
     {
         std::lock_guard<std::mutex> lk(g_dw_mu);
         ws = &dense_map()[s];
     }
+    static const bool r9700_f16 = r9700_pf_env_sub("STRATA_R9700_Q4_PF_F16_WMMA", true);
+    if (W && r9700_m == 2 && r9700_f16 && N >= 32) {
+        if (r9700_f16_prep_mode(ws->g, x_in, static_cast<size_t>(N), K, split_mode, s)) {
+            const int nsb16 = K >> 8;
+            const int nq16 = (N >= 128) ? 4 : ((N >= 64) ? 2 : 1);
+            const int bn16 = 2 * nq16 * 16;
+            const int blk16 = ((rows + 127) / 128) * ((N + bn16 - 1) / bn16);
+            int z16 = 1;
+            while (blk16 * z16 < 128 && z16 < 8 && nsb16 % (z16 * 2) == 0 && nsb16 / (z16 * 2) >= 2) z16 *= 2;
+            float* dst16 = out;
+            int str16 = out_stride;
+            size_t zs16 = 0;
+            if (z16 > 1) {
+                const size_t need16 = static_cast<size_t>(z16) * N * rows;
+                if (need16 > ws->part_cap) {
+                    cudaFree(ws->part); ws->part = nullptr; ws->part_cap = 0;
+                    if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need16 * 4) != cudaSuccess) { ws->part = nullptr; z16 = 1; }
+                    else ws->part_cap = need16;
+                }
+                if (z16 > 1) { dst16 = ws->part; str16 = rows; zs16 = static_cast<size_t>(N) * rows; }
+            }
+            r9700_f16_dir_wire_code(code, nq16, W, rows, K, N, ws->g, dst16, str16, zs16, z16, s);
+            if (z16 > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z16, zs16, N, rows, out, out_stride);
+            return true;
+        }
+    }
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(K);
     if (split_mode == 1) {
-        if (halo_m == 0 || elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs) {
+        if ((halo_m == 0 && !r9700_reuse_ok) || elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs) {
             if (!tc8_split(ws->g, static_cast<const float*>(x_in), static_cast<size_t>(N), K, i8, s)) return false;
         }
     } else if (split_mode == 2 || split_mode == 3) {
@@ -2208,6 +2242,13 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             dst_d = ws->part;
             stride_d = rows;
             zstride_d = static_cast<size_t>(N) * rows;
+        }
+        static const bool r9700_wire = r9700_pf_env_sub("STRATA_R9700_Q4_PF_WIRE", true);
+        if (W && r9700_m != 0 && r9700_wire) {
+            if (i8 >= 2) r9700_dir_wire_code<2>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else r9700_dir_wire_code<1>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
+            return true;
         }
         static const bool halo_wire = halo_q4_env_sub("STRATA_HALO_Q4_DIR_WIRE", true);
         if (W && halo_m != 0 && halo_wire) {
@@ -2346,7 +2387,10 @@ void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
 void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s) {
     static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
     const int avg = P / std::max(1, w.n_exp);
-    w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+    static const bool r9700_f16_tn = r9700_pf_env_sub("STRATA_R9700_Q4_PF_F16_WMMA", true);
+    const bool allow_128 = r9700_pf_fast() && r9700_f16_tn;
+    w.tn = (force == 16 || force == 32 || force == 64 || (force == 128 && allow_128)) ? force
+         : (allow_128 && avg >= 80) ? 128 : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
     if (w.n_exp > 256 || !desc) {
         grouped_tc_route(w, idx, P, s);
         return;

@@ -138,5 +138,12 @@
  "q479": "Un fichier plus récent (v3) de ce modèle est disponible. Votre fichier actuel continue de fonctionner. La mise à jour télécharge {0} et ne le remplace que lorsque le nouveau fichier est complet et vérifié.",
  "q480": "Plus tard",
  "q481": "La v3 peut être plus lente sur ce PC.",
- "q482": "La mise à jour installe d'abord le moteur Qwen4 plus récent, puis télécharge le nouveau fichier. Si le moteur ne peut pas être installé, rien d'autre ne change."
+ "q482": "La mise à jour installe d'abord le moteur Qwen4 plus récent, puis télécharge le nouveau fichier. Si le moteur ne peut pas être installé, rien d'autre ne change.",
+ "q483": "Table des mots",
+ "q484": "{0} · +{1} Go à télécharger",
+ "q485": "{0} · +{1} Go à télécharger · lue depuis le disque ici",
+ "q486": "Table des mots standard",
+ "q487": "Table des mots en pleine précision",
+ "q488": "Un peu plus proche du modèle d'origine sur les versions les plus grandes (jusqu'à quelques pour cent sur Q4_K_S), aucun changement sur la plus petite.",
+ "q489": "Sur ce PC, elle est lue depuis le disque : les réponses commencent un peu plus tard."
 }

@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.80 LANGUAGES CXX)
+project(strata VERSION 0.1.82 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -135,7 +135,22 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
     if(STRATA_BW_Q4_BUILD)
       set(_strata_window_max_t 64)
     elseif(STRATA_ENABLE_HIP)
-      set(_strata_window_max_t 16)
+      # gfx12-only builds (the rx9070 package: gfx1200;gfx1201, the R9700's): 64 rows (Tree32, C4..C64). A build that
+      # also holds other cards' code objects (an all-arch source / Windows build) keeps 16, as before.
+      set(_strata_hip_all_gfx12 FALSE)
+      if(";${CMAKE_HIP_ARCHITECTURES};" MATCHES ";gfx1201;")
+        set(_strata_hip_all_gfx12 TRUE)
+        foreach(_a IN LISTS CMAKE_HIP_ARCHITECTURES)
+          if(NOT _a MATCHES "^gfx120[01]$")
+            set(_strata_hip_all_gfx12 FALSE)
+          endif()
+        endforeach()
+      endif()
+      if(_strata_hip_all_gfx12)
+        set(_strata_window_max_t 64)
+      else()
+        set(_strata_window_max_t 16)
+      endif()
     else()
       set(_strata_window_max_t 8)
     endif()

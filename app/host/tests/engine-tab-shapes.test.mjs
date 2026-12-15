@@ -21,6 +21,17 @@ test('the group heading: Control\'s title for Qwen, the model\'s catalog title f
     assert.doesNotMatch(engineGroupTitle(g, catalog), /shape:/);
 });
 
+test('one engine (owner 2026-12-14): without a catalog title the q4_lite engine group is named after its model on NVIDIA, Intel and Mac, never q4_lite; AMD keeps the shape name', () => {
+  const eng = backend => ({ version: '0.1.80', backend, platform: 'x', folder: 'f', active: true, bytes: 1 });
+  for (const backend of ['cuda', 'sycl', 'metal']) {
+    const title = engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [eng(backend)] }, null);
+    assert.equal(title, 'Qwen4-35B-A3B', backend);
+    assert.doesNotMatch(title, /q4[-_]lite/i, backend);
+  }
+  assert.equal(engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [] }, null), 'Qwen4-35B-A3B', 'no engine listed: the model name');
+  assert.equal(engineGroupTitle({ family: 'shape:q4_lite', shape: 'q4_lite', title: null, engines: [eng('hip')] }, null), 'q4_lite', 'AMD keeps the shape name');
+});
+
 test('switch and delete take a shape family and pass it to Control; anything else is still refused', async () => {
   const calls = [];
   const control = { useEngine: async a => { calls.push(['use', a]); return { status: 'switched' }; }, removeEngine: async a => { calls.push(['remove', a]); return { status: 'deleted' }; } };
