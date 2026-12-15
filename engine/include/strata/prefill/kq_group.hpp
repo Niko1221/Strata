@@ -8,6 +8,7 @@
 // accumulation order differs.  Every other layer, and every other model, keeps its path: Unsloth's UD builds, ISTA's IQ GSQ-RCO builds,
 // UkisAI's and SC117's, the Qwen4 tiers and every Flash-Next build have no Q2_K / Q3_K expert matrix, and Flash-Next's Q2_0 gate/up is
 // 2560 wide (its own path, untouched).  STRATA_PF_KQ_GROUP=0 turns the rule off; STRATA_PF_XMX, when set, decides alone as before.
+// On by default only in a build without oneMKL (gate(): the Windows build, the one measured); a oneMKL build needs STRATA_PF_KQ_GROUP=1.
 #pragma once
 #include <cstdint>
 
@@ -31,10 +32,27 @@ bool any_layer_in_scope(const Fmts& fmt) {
     return false;
 }
 
+/// STRATA_PF_KQ_GROUP as the gate reads it: -1 unset (or any other value: the build's default), 0 off ("0..."), 1 on ("1...").
+constexpr int env_value(const char* v) noexcept {
+    return v == nullptr ? -1 : v[0] == '0' ? 0 : v[0] == '1' ? 1 : -1;
+}
+
 /// The run-time gate, pure: a Battlemage device, the sub-group 16 XMX kernels in this binary, STRATA_PF_XMX unset (mode 0), and
-/// STRATA_PF_KQ_GROUP not "0".
-constexpr bool gate(bool battlemage, bool xmx_sg16_built, int xmx_mode, bool env_off) noexcept {
-    return battlemage && xmx_sg16_built && xmx_mode == 0 && !env_off;
+/// STRATA_PF_KQ_GROUP: 1 = on, 0 = off, unset = the build's default.  The default is on only where the per-expert FP16 GEMM it replaces
+/// (Gemm::f16) is the engine's own XMX dense kernel (`gemm_own_xmx`: a build without oneMKL, STRATA_SYCL_NO_ONEMKL - every Windows build):
+/// that is the build measured on the B70 (bitwise-equal products, identical greedy ids and golden).  A oneMKL build (Linux by default) has
+/// a different per-expert GEMM, not measured against the grouped one: it keeps its path unless STRATA_PF_KQ_GROUP=1.
+constexpr bool gate(bool battlemage, bool xmx_sg16_built, int xmx_mode, int kq_env, bool gemm_own_xmx) noexcept {
+    return battlemage && xmx_sg16_built && xmx_mode == 0 && (kq_env == 1 || (kq_env < 0 && gemm_own_xmx));
+}
+
+/// This build's per-expert FP16 GEMM is the engine's own XMX kernel (compiled without oneMKL).
+constexpr bool gemm_own_xmx_build() noexcept {
+#if defined(STRATA_SYCL_NO_ONEMKL)
+    return true;
+#else
+    return false;
+#endif
 }
 
 /// The whole decision for one layer: the grouped XMX product (true) or the path the layer had before (false).

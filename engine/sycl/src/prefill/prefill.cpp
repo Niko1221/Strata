@@ -382,8 +382,9 @@ inline bool kq_group_gate() {
         const char* e = std::getenv("STRATA_PF_KQ_GROUP");
         const bool battlemage =
             strata::intel_gpu_gen(strata::q_of(nullptr)->get_device()) == strata::IntelGpuGen::Battlemage;
+        // on by default only where Gemm::f16 is the engine's own XMX kernel (no oneMKL: the Windows build); STRATA_PF_KQ_GROUP=1 / 0 decide
         return strata::prefill::kq_group::gate(battlemage, strata::prefill::xmx::sg16_built(), strata::prefill::xmx::mode(),
-                                               e != nullptr && e[0] == '0');
+                                               strata::prefill::kq_group::env_value(e), strata::prefill::kq_group::gemm_own_xmx_build());
     }();
     return v;
 }

@@ -34,13 +34,38 @@ int main() {
     // ggml types
     constexpr int Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18,
                   IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, Q2_0 = 42;
-    const bool gate_on = kg::gate(true, true, 0, false);
-    expect(gate_on, true, "gate: Battlemage, SG16 built, STRATA_PF_XMX unset, switch unset");
-    expect(kg::gate(false, true, 0, false), false, "gate: not Battlemage (Alchemist and other GPUs keep their path)");
-    expect(kg::gate(true, false, 0, false), false, "gate: no SG16 kernels in the binary");
-    expect(kg::gate(true, true, 1, false), false, "gate: STRATA_PF_XMX=1 decides alone");
-    expect(kg::gate(true, true, 2, false), false, "gate: STRATA_PF_XMX=2 decides alone");
-    expect(kg::gate(true, true, 0, true), false, "gate: STRATA_PF_KQ_GROUP=0");
+    // STRATA_PF_KQ_GROUP as read: unset / other = -1 (the build's default), "0" = 0, "1" = 1
+    expect(kg::env_value(nullptr) == -1, true, "env: unset");
+    expect(kg::env_value("") == -1, true, "env: empty");
+    expect(kg::env_value("0") == 0, true, "env: 0");
+    expect(kg::env_value("1") == 1, true, "env: 1");
+    expect(kg::env_value("x") == -1, true, "env: other");
+    // the default build of the measurement: Windows, no oneMKL (Gemm::f16 = the engine's own XMX kernel)
+    const bool gate_on = kg::gate(true, true, 0, -1, true);
+    expect(gate_on, true, "gate: Battlemage, SG16 built, STRATA_PF_XMX unset, switch unset, own XMX GEMM (no oneMKL)");
+    expect(kg::gate(true, true, 0, 1, true), true, "gate: STRATA_PF_KQ_GROUP=1, own XMX GEMM");
+    expect(kg::gate(false, true, 0, -1, true), false, "gate: not Battlemage (Alchemist and other GPUs keep their path)");
+    expect(kg::gate(true, false, 0, -1, true), false, "gate: no SG16 kernels in the binary");
+    expect(kg::gate(true, true, 1, -1, true), false, "gate: STRATA_PF_XMX=1 decides alone");
+    expect(kg::gate(true, true, 2, -1, true), false, "gate: STRATA_PF_XMX=2 decides alone");
+    expect(kg::gate(true, true, 0, 0, true), false, "gate: STRATA_PF_KQ_GROUP=0");
+    // a oneMKL build (Linux by default): not measured, so off unless STRATA_PF_KQ_GROUP=1
+    expect(kg::gate(true, true, 0, -1, false), false, "gate: oneMKL build, switch unset: base path");
+    expect(kg::gate(true, true, 0, 0, false), false, "gate: oneMKL build, STRATA_PF_KQ_GROUP=0");
+    expect(kg::gate(true, true, 0, 1, false), true, "gate: oneMKL build, STRATA_PF_KQ_GROUP=1 (opt-in)");
+    expect(kg::gate(true, true, 1, 1, false), false, "gate: oneMKL build, STRATA_PF_XMX=1 decides alone");
+    expect(kg::gate(false, true, 0, 1, false), false, "gate: oneMKL build, not Battlemage");
+    // the macro: this test is compiled the way the build defines STRATA_SYCL_NO_ONEMKL (CTest under -DSTRATA_SYCL_NO_ONEMKL=1 or not)
+#if defined(STRATA_SYCL_NO_ONEMKL)
+    expect(kg::gemm_own_xmx_build(), true, "build: STRATA_SYCL_NO_ONEMKL -> own XMX GEMM");
+#else
+    expect(kg::gemm_own_xmx_build(), false, "build: oneMKL -> not the own XMX GEMM");
+#endif
+    {   // a oneMKL build's kquants pack: 2 slots and no grouped layer by default
+        const bool off = kg::gate(true, true, 0, -1, false);
+        expect(kg::slots(0, off, off, 16, 2) == 2, true, "oneMKL build: slots 2");
+        expect(kg::grouped(off, 10, 10, 2048), false, "oneMKL build: Q2_K/Q2_K not grouped");
+    }
 
     // Flash-Next (2560 wide): ISTA IQ3_S / Swift / Coder IQ1_M, ISTA Q2_0, Unsloth UD-IQ4_XS / UD-Q2_K_XL / UD-Q4_K_XL / Q8_0, Gyro-S: base path
     const std::vector<std::vector<Fmt>> flash_next = {
