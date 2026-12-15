@@ -4824,7 +4824,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
         }
-        if (head_ != nullptr && head_->loaded()) {
+        if (head_ != nullptr && head_->loaded() && !std::getenv("STRATA_HEAD_SKIP")) {
             try {
                 if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);
                 if (!single_pass_head) {

@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <vector>
 
+static std::vector<void*> g_head_q8_raw;
 namespace strata::core {
 
 namespace {
@@ -334,7 +335,19 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             int dcur = -1; cudaGetDevice(&dcur);
             std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: converting on device %d (q8 %.1f MiB)\n", dcur, (double) q8_blocks * 34 / 1048576.0);
             fflush(stderr);
-            if (cudaMalloc(&q8, (size_t) q8_blocks * 34) == cudaSuccess) {
+            // +1 page: the Q8_0 size is EXACTLY page-aligned for this geometry (64 x 34 x 248320 =
+            // 131,920 pages), so any over-read past the buffer's end lands in the unmapped next page
+            // and faults. The Q6_K head's size was not page-aligned, which is why the Q6_K head never
+            // faulted. The pad keeps every over-read inside the allocation.
+            // the Q8_0 size is page-exact for this geometry, and the buffer sits at the top of the
+            // device VA: any over-read past its end lands in the UNMAPPED next chunk and faults the
+            // context. Allocate 2 MB extra and hand the kernel a 2 MB-aligned pointer: every
+            // over-read lands inside this allocation's own tail. (gfx803 port)
+            void* q8raw = nullptr;
+            const size_t q8_bytes = (size_t) q8_blocks * 34;
+            if (cudaMalloc(&q8raw, q8_bytes + (2ull << 20)) == cudaSuccess) {
+                q8 = (void*) (((uintptr_t) q8raw + (2ull << 20) - 1) & ~((uintptr_t) (2ull << 20) - 1));
+                g_head_q8_raw.push_back(q8raw);
                 std::fprintf(stderr, "strata generate: STRATA_HEAD_Q8_0=1: q8 allocated at %p, launching the conversion\n", q8);
                 fflush(stderr);
                 strata::kernels::native_q6_k_to_q8_0(weights, q8, (int) n_in, (int) n_out, nullptr);

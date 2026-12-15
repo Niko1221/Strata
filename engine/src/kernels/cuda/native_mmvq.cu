@@ -5037,10 +5037,11 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 // instead of Q6_K's ~5, weights-bound and flat across the verify window's columns.
 __global__ void native_q6_k_to_q8_0_kernel(const Q6KBlock* __restrict__ w, Q80Block* __restrict__ out,
                                            long long total_blocks) {
-    const long long blk = (long long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int warps_per_block = (int) blockDim.y;               // dim3(32, 8): the warp = threadIdx.y
+    const long long blk = (long long) blockIdx.x * warps_per_block + (int) threadIdx.y;
     if (blk >= total_blocks) return;
     const Q6KBlock* wb = w + blk;
-    const int lane = threadIdx.x & 31;
+    const int lane = (int) threadIdx.x;                          // dim3(32, 8): threadIdx.x = the lane
     __shared__ float smv[256];
     const int vl = load_int_b2(wb->ql, lane);
     const int vh = load_int_b2(wb->qh, 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
