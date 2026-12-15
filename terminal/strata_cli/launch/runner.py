@@ -3887,7 +3887,7 @@ class Runner:
                 return base_path
         except Exception:                                    # noqa: BLE001 - a question asked early is never a reason to stop a launch
             return base_path
-        self.emit("model", qwen4_mtp_repair.LOAD_LINE.format(gb=qwen4_mtp_repair.mtp_gb()), None)
+        self.emit("model", qwen4_mtp_repair.repair_line(cfg), None)
         self._qwen4_mtp_repair = True
         try:
             got = self.ensure_model()

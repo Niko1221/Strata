@@ -131,7 +131,7 @@ class DraftingPlan(unittest.TestCase):
         src = (HERE.parent / "strata_cli" / "drafting_cmd.py").read_text(encoding="utf-8")
         self.assertIn("mtp_needed = q4_repair if is_q4 else (", src)
         self.assertIn('"mtp_repair": q4_repair', src)
-        self.assertIn("(_qwen4_mtp_gb() if q4_repair else MTP_FETCH_GB) if mtp_needed else 0.0", src)
+        self.assertIn("(_qwen4_mtp_gb(a) if q4_repair else MTP_FETCH_GB) if mtp_needed else 0.0", src)      # 0 GB when the file is already here (test_qwen4_mtp_key_repair.py)
 
 
 class TerminalStart(unittest.TestCase):

@@ -19,9 +19,9 @@ test('the Load repairs a missing draft layer when Control says mtp_repair, whate
   assert.ok(loadBlock.length > 0 && repairFn.length > 0);
   assert.match(loadBlock, /if\(packaged&&drafts\?\.mtp_repair===true&&drafts\?\.mtp_needed===true&&isQwen4\(config\)&&qwen4MtpChoice\(config\)==='auto'/);
   assert.doesNotMatch(loadBlock.split('mtp_repair===true')[1].split('{')[0], /downloadDrafter/, 'the repair is not limited to the Models screen\'s own Load');
-  const repairAt = loadBlock.indexOf('await repairMtpLayer(job,args,config)'), mtpAt = loadBlock.indexOf('if(args.downloadDrafter===true&&drafts?.mtp_needed===true');
+  const repairAt = loadBlock.indexOf('await repairMtpLayer(job,args,config,drafts?.mtp_gb===0)'), mtpAt = loadBlock.indexOf('if(args.downloadDrafter===true&&drafts?.mtp_needed===true');
   assert.ok(repairAt > 0 && mtpAt > repairAt, 'the repair runs before the existing drafter steps, which then see the repaired plan');
-  assert.match(loadBlock, /await repairMtpLayer\(job,args,config\);if\(job\.state!=='running'\)return;await refresh\(true\);config=checkedSettingsConfig\(readFileSync\(recordFile\(args\.model\)\.path,'utf8'\)\);drafts=await draftPlan\(args,configFile\);/);
+  assert.match(loadBlock, /await repairMtpLayer\(job,args,config,drafts\?\.mtp_gb===0\);if\(job\.state!=='running'\)return;await refresh\(true\);config=checkedSettingsConfig\(readFileSync\(recordFile\(args\.model\)\.path,'utf8'\)\);drafts=await draftPlan\(args,configFile\);/);
 });
 
 test('a Load that names another drafter choice is left alone', () => {
@@ -36,6 +36,11 @@ test('the installer keeps Drafting Auto and fetches only the layer', () => {
   assert.match(repairFn, /await install\(job,\{family:fam\.family,model:size\.model,vision:[^}]*drafterOnly:true\}\)/);
   assert.doesNotMatch(repairFn, /drafter:'mtp'|mtp:'on'/, 'no --mtp word: the saved choice stays Auto (setup repairs under Auto: qwen4_main_repairs_drafter)');
   assert.match(src, /const MTP_REPAIR_SUMMARY='The draft layer \(MTP\) is missing; downloading it once so replies use it again…';/);
+});
+
+test('a layer file already on the disk (Control: mtp_gb 0) is turned back on without a download', () => {
+  assert.match(src, /const MTP_REPAIR_ON='Turning the draft layer \(MTP\) back on: its file is already on this computer, nothing is downloaded…';/);
+  assert.match(repairFn, /job\.summary=onDisk\?MTP_REPAIR_ON:MTP_REPAIR_SUMMARY;/);
 });
 
 test('a failed download never stops the Load and says one plain line', () => {

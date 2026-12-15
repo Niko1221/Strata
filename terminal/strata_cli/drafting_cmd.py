@@ -271,9 +271,14 @@ def _qwen4_mtp_repair(a, sig: dict) -> bool:
         return False
 
 
-def _qwen4_mtp_gb() -> float:
+def _qwen4_mtp_gb(a=None) -> float:
+    """What the repair downloads: 0 when the pinned file is already on the disk (only the run config's keys are written), else the pinned file's size."""
     from strata_control import qwen4_mtp_repair
-    return round(qwen4_mtp_repair.mtp_gb(), 2)
+    try:
+        cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a is not None and a.config else None
+    except Exception:                                        # noqa: BLE001
+        cfg = None
+    return round(qwen4_mtp_repair.download_gb(cfg) if cfg is not None else qwen4_mtp_repair.mtp_gb(), 2)
 
 
 HY4_DRAFTING_LINE ="Tencent Hy4-Flash has its DFly2 drafter built into the model file; no separate drafter download is needed."
@@ -438,7 +443,7 @@ def run(a) -> int:
             support = drafting.hardware_support(want["backend"], want["archs"], want["model_name"])
             plan_exe = drafting.installed_engine_exe(want["backend"])
         # serves: this computer's engine can run DFlash2 (the build has the code and the card is one it is made for); the app offers the choice only then
-        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": (_qwen4_mtp_gb() if q4_repair else MTP_FETCH_GB) if mtp_needed else 0.0, "mtp_repair": q4_repair,
+        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": (_qwen4_mtp_gb(a) if q4_repair else MTP_FETCH_GB) if mtp_needed else 0.0, "mtp_repair": q4_repair,
                   "serves": drafting.ENGINE_SERVES_DFLASH2 and support.can_run, "drafter": decision.drafter,
                   "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), **sig),
                   "split": bool(getattr(a, "_split", False)), "note": decision.note, "line": drafting.summary_line(decision), "support": support.level, "support_line": support.line}
