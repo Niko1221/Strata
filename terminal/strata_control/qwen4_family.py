@@ -350,6 +350,8 @@ def offered_builds(backend=None, components=None, ram_gb=None, *, env: dict | No
         ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
     tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend, env=env, components=components), backend, components))
     if str(backend or "").lower() == "sycl":
+        if intel_tier_hidden(backend):
+            tiers = ()                                         # an Intel card the tiers were never run on (Arc A-series): the UD builds only (intel_tier_hidden says why)
         return ggufs + tiers                                   # Intel Arc: the UD builds come first (recommended), the tiers follow as options
     return tiers + ggufs
 
@@ -1162,6 +1164,36 @@ METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool
 #: the word `strata_vision`).  Only a saved config that still names the retired SYCL strata-q4-lite port reads this table in Python.
 STRATA_SYCL_READY = {"mtp": True, "vision": True, "loop": False}
 INTEL_TIER_NOTE = "Slower prompt reading on Intel for now."
+
+#: Which Intel Arc cards get the .strata tiers (0.2.32).  A tier on Intel runs on the main `strata`'s Q4S path. That path was built and checked on Battlemage only: the
+#: Arc Pro B70 (bmg-g31) runs it, and the Windows SYCL package holds GPU code for bmg-g31 alone (no SPIR-V fallback).  The Linux package is JIT from SPIR-V, so it can start on an
+#: Arc A-series (Alchemist, acm-g10 / acm-g11), but nobody has run a tier there. Those cards have no FP64 units: ocloc cannot even build the engine's double kernels for them
+#: ahead of time. 0.2.31 offered the tiers only where the SYCL port was built for the card (bmg-g31).  So a PC whose Intel cards are known
+#: and none is a Battlemage one is not offered the tiers; it keeps the UD GGUF builds (UD-Q4_K_XL is the recommendation on Intel anyway).  A card list that cannot be read
+#: keeps the offer (the install then decides, as before).
+INTEL_TIER_ARCH_PREFIX = "bmg-"
+INTEL_TIER_CARD_NOTE = ("The Compact, Balanced and Ultra builds need an Intel Arc B-series card; this PC's {card} runs the UD builds "
+                        "(UD-Q4_K_XL is the one to choose).")
+
+
+def intel_card_archs() -> list:
+    """The architecture tokens of this PC's Intel cards (intel_app: Windows from the display adapters, Linux from /sys/class/drm), [] when none can be read.  Tests patch this."""
+    try:
+        from strata_control import intel_app
+        return intel_app.windows_intel_archs() if sys.platform.startswith("win") else intel_app.linux_intel_archs()
+    except Exception:                                          # noqa: BLE001
+        return []
+
+
+def intel_tier_hidden(backend=None, archs=None) -> str | None:
+    """Why the .strata tiers are not offered on this PC's Intel Arc card, one plain sentence, or None (offered; also for every other backend and when the card list cannot be read)."""
+    if str(backend or "").lower() != "sycl":
+        return None
+    found = list(intel_card_archs() if archs is None else archs)
+    if not found or any(str(a).startswith(INTEL_TIER_ARCH_PREFIX) for a in found):
+        return None
+    card = "Intel Arc A-series card" if any(str(a).startswith("acm-") for a in found) else "Intel graphics"
+    return INTEL_TIER_CARD_NOTE.format(card=card)
 
 
 #: The flags the Intel Arc .strata port does not take (L32-SYCL, B70: no --serve, no --parallel / --kv / --ram-reserve-mib / --vram-reserve; an unknown option ends the start): never passed for a tier on sycl, whoever wrote them.

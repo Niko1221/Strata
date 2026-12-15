@@ -504,7 +504,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   await refresh(true);if(job.state!=='running')return;
   const row=(snapshot.installed?.models??[]).find(m=>m.model===id);
   if(!row?.configPath||!row.move)throw new Error('This model needs no move to the faster engine.');
-  if(!row.move.ok)throw new Error(row.move.note||'The model cannot be prepared for the faster engine now. It keeps running as it is.');
+  if(!row.move.ok)throw new Error(row.move.note||'The model cannot be prepared for the faster engine now. Nothing was changed.');
   const words=`Preparing the model for the faster engine (one time, about ${row.move.minutes} min)`;
   job.summary=words;job.details=undefined;job.result={install:{running:true,label:words}};emit();
   const abort=new AbortController();job.abort=abort;
@@ -513,7 +513,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   finally{job.abort=undefined;}
   await refresh(true);
   if(job.state!=='running')return;
-  if(got?.moved!==true)throw new Error(got?.note||'The model could not be prepared for the faster engine. It keeps running as it is, and the next Load tries again.');
+  if(got?.moved!==true)throw new Error(got?.note||'The model could not be prepared for the faster engine. Nothing was changed, and the next Load tries again.');
   job.details=undefined;
   if(args.loadAfter)return loadAfterInstall(job,args,id);
   return {summary:'The model is ready on the faster engine. Load it from Models.'};}
@@ -550,7 +550,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   finally{job.abort=undefined;}
   await refresh(true);
   if(job.state!=='running')return;
-  if(got?.updated!==true)throw new Error(got?.note||'The update did not finish. Your model keeps running as before.');
+  if(got?.updated!==true)throw new Error(got?.note||'The update did not finish. Nothing was changed.');
   return {summary:'Updated to the v3 file. Load the model from Models.'};}
  async function removeModel(job,args){if(!safeId(args.model))throw new Error('Choose an installed model.');
   if(externalRunning().length)throw new Error('Stop the native server running outside this UI before deleting a model.');

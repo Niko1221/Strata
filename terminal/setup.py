@@ -12603,7 +12603,7 @@ def qwen4_update_tier(cfg_path: Path, *, fetch=None, free_bytes=None, running=No
             folder, build, fetch=fetch_v3, rebuild=rebuild, rebuild_bytes=qwen4_family.main_disk_need_bytes(build) + qwen4_family.MAIN_DISK_HEADROOM_BYTES,
             rebuild_wanted=route_to_main, prepare=prepare if plan is not None else None, free_bytes=free_bytes, running=running, read_mark=read_mark, write_mark=write_mark, say=lambda t: say("  " + t))
     except acquisition.AcquisitionRefused as e:
-        res = {"needed": True, "updated": False, "rebuilt": False, "failed": True, "note": f"The new file could not be downloaded now ({e}). The model keeps running as it is."}
+        res = {"needed": True, "updated": False, "rebuilt": False, "failed": True, "note": f"The new file could not be downloaded now ({e}). Nothing was changed."}
     res["route_changed"] = False
     if res.get("updated") and result_cfg and not was_main:                  # q4-lite -> main: the config now names the converted model (written whole, then moved over the old one)
         try:
@@ -12696,7 +12696,7 @@ def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None
     be = str(cfg.get("backend") or "cuda").strip().lower()
     tok = tok if tok is not None else qwen4_move_tokenizer(cfg, strata)
     if tok is None:
-        note = "The tokenizer files are not beside the model, so the faster engine cannot be prepared. The model keeps running as it is."
+        note = "The tokenizer files are not beside the model, so the faster engine cannot be prepared. Nothing was changed."
         warn(note)
         return {**res, "failed": True, "reason": "tokenizer", "note": note}
     rd = reader if reader is not None else (qwen4_move.reader_path(be, components) if info["pictures"] else None)
@@ -12707,16 +12707,16 @@ def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None
         with qwen4_move_no_network():
             out = qwen4_main_prepare_if_needed(cfg, models_folder=folder, tok=tok, reader=rd, free_bytes=free_bytes, env=env, components=components, vram_gib=vram_gib)
     except (SystemExit, subprocess.SubprocessError, OSError, ValueError, acquisition.AcquisitionRefused) as e:
-        note = f"The model could not be prepared for the faster engine ({e}). It keeps running as it is, and the next Load tries again."
+        note = f"The model could not be prepared for the faster engine ({e}). Nothing was changed, and the next Load tries again."
         warn(note)
         return {**res, "failed": True, "reason": "convert", "note": note, "seconds": round(time.monotonic() - t0, 1)}
     res["seconds"] = round(time.monotonic() - t0, 1)
     if out is cfg or not qwen4_family.is_main_converted_config(out):
-        note = "The model could not be prepared for the faster engine. It keeps running as it is, and the next Load tries again."
+        note = "The model could not be prepared for the faster engine. Nothing was changed, and the next Load tries again."
         warn(note)
         return {**res, "failed": True, "reason": "convert", "note": note}
     if info["pictures"] and not isinstance(out.get("vision"), dict):                # pictures were on and the reader's files did not come out: not a move that drops them
-        note = "The picture reader could not be prepared for the faster engine. The model keeps running as it is, and the next Load tries again."
+        note = "The picture reader could not be prepared for the faster engine. Nothing was changed, and the next Load tries again."
         warn(note)
         return {**res, "failed": True, "reason": "pictures", "note": note}
     mine = user_args.capture(cfg)                                                    # the person's own options, taken from the old args before they change
@@ -12724,7 +12724,7 @@ def qwen4_route_move(cfg_path: Path, *, free_bytes=None, env: dict | None = None
     try:
         qwen4_move.write_config(cfg_path, out)
     except OSError as e:
-        note = f"The run config could not be written ({e}). The model keeps running as it is, and the next Load tries again."
+        note = f"The run config could not be written ({e}). Nothing was changed, and the next Load tries again."
         warn(note)
         return {**res, "failed": True, "reason": "write", "note": note}
     ok(f"{build} now runs on the faster engine (took {res['seconds']:.0f} s)")
@@ -13985,6 +13985,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         say(f"  {model}: not published yet; using the files in {a.gguf_dir} (checked by size and SHA-256).")
     elif model in qwen4_family.GSQ_BUILDS and qwen4_family.gsq_hidden(model, backend):
         fail(qwen4_family.gsq_hidden(model, backend), "choose another build" + (", or give the files you have with --gguf-dir" if model in qwen4_family.KQ_BUILDS else ""))
+    elif model in qwen4_family.BUILDS and qwen4_family.intel_tier_hidden(backend):
+        fail(qwen4_family.intel_tier_hidden(backend), "choose UD-Q4_K_XL")
     if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes
         if a.yes or getattr(a, "gguf_dir", None):
             model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or qwen4_family.build_of_gguf_file(a.gguf_dir) or rec["build"])

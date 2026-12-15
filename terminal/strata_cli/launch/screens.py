@@ -640,7 +640,7 @@ class ModelScreen(Base):
         self.app.push_screen(ConfirmScreen(f"Update {r.title} to the v3 file?",
                                            (f"The Qwen4 engine is updated first. " if engine else "")
                                            + f"About {self.update_words(r, engine)} are downloaded next to the file you have, checked, and put in place; the old file is deleted last. "
-                                           "If anything fails the model keeps running as it is. Stop the model first if it is running." + (f" {r.update_hint}" if r.update_hint else ""),
+                                           "If anything fails, nothing is changed. Stop the model first if it is running." + (f" {r.update_hint}" if r.update_hint else ""),
                                            [("go", "Update now"), ("no", "Later")]), done)
 
     def start_update(self, r, cfg: Path) -> None:
@@ -661,13 +661,13 @@ class ModelScreen(Base):
                         say(str(ev["text"])[:200])
                 res = tier_update_cmd.run_update(cfg, on_event)
             except Exception as e:                           # noqa: BLE001 - the model keeps running as before
-                res = {"updated": False, "note": f"The update could not run ({e}). The model keeps running as it is."}
+                res = {"updated": False, "note": f"The update could not run ({e}). Nothing was changed."}
             finally:
                 self._updating = False
             if res.get("updated"):
                 app.call_from_thread(self.after_update, r, True, "")
             else:
-                app.call_from_thread(self.after_update, r, False, str(res.get("note") or "The update did not finish. The model keeps running as before."))
+                app.call_from_thread(self.after_update, r, False, str(res.get("note") or "The update did not finish. Nothing was changed."))
 
         threading.Thread(target=work, daemon=True).start()
         self.say(f"Updating {r.title} to the v3 file ... (Esc leaves it running; the old file stays until the new one is checked)")
