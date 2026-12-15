@@ -23,6 +23,20 @@ test('a normal run config has no issues', () => {
   assert.deepEqual(checkRunConfig('\uFEFF{}'), { ok: true, issues: [] }, 'Notepad’s byte-order mark is fine');
 });
 
+test('Qwen4 word-table choices are recognized in the run config', () => {
+  for (const qwen4_ple of ['default', 'bf16']) {
+    const config = { exe: 'e', args: ['--native', 'm'], qwen4_ple };
+    assert.deepEqual(checkAndParseRunConfig(JSON.stringify(config)), { ok: true, issues: [], config });
+  }
+  const config = { exe: 'e', args: ['--native', 'm'], qwen4_pel: 'bf16' };
+  const typo = checkAndParseRunConfig(JSON.stringify(config));
+  assert.equal(typo.ok, true);
+  assert.deepEqual(typo.config, config);
+  assert.deepEqual(typo.issues.map(({ level, code, key, params }) => [level, code, key, params.near]), [
+    ['warning', 'unknown-key-near', 'qwen4_pel', 'qwen4_ple'],
+  ]);
+});
+
 test('the checked configuration is parsed from the same captured text', () => {
   const text = '\uFEFF{"parallel":2,"args":["--ple-io","mmap"]}';
   const checked = checkAndParseRunConfig(text);
