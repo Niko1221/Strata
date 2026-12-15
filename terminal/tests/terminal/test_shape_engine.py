@@ -109,7 +109,7 @@ class GsqVersionGate(unittest.TestCase):
                 if offered:
                     self.assertIsNone(reason)
                 else:
-                    self.assertIn(f"this PC has {selected}", reason)
+                    self.assertEqual(reason, qwen4_family.ENGINE_TOO_OLD.format(need=qwen4_family.gsq_engine_need(build_name, "cuda")))
 
             old = install("0.1.75.1", ("sm_86",))
             check("0.1.75.1", False)
@@ -140,6 +140,7 @@ class Base(unittest.TestCase):
         self.comp = self.root / "c"
         for p in (mock.patch.dict(os.environ, {"STRATA_UPDATE_TRUSTED_KEYS": str(trust), "STRATA_COMPONENTS_DIR": str(self.comp)}),
                   mock.patch.object(signing, "BUILTIN_KEYS", self.root / "none.json"),
+                  mock.patch.object(shape_engine, "_pc_backend", return_value="hip"),          # these cases pin the geometry name in the lines (today's text, which AMD keeps); the plain model name every other PC reads is pinned in test_qwen4_display_names.py
                   mock.patch.object(ec, "cuda_archs_present", return_value=["sm_86"]),
                   mock.patch.object(ec, "nvidia_driver_version", return_value="610.47"),
                   mock.patch.object(ec, "detect_backend", return_value=("cuda", "test"))):

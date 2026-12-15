@@ -132,6 +132,10 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
         std::fprintf(stderr, "rope_neox_apply: n_rot %d must be even and <= head_dim %d\n", n_rot, head_dim);
         std::exit(1);
     }
+    if (cos_tab == nullptr || sin_tab == nullptr) {
+        std::fprintf(stderr, "rope_neox_apply: RoPE cos/sin table is null (check STRATA_ROPE_TABLE_SKIP)\n");
+        std::exit(1);
+    }
     const int threads = 128;
     const unsigned grid = (unsigned) ((rows + threads - 1) / threads);
     {
