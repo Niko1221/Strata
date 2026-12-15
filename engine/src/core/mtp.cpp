@@ -35,6 +35,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/halo_q4.hpp"
+#include "strata/core/r9700_q4.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"

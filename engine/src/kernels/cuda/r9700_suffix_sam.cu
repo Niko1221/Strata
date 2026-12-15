@@ -8,7 +8,9 @@
 namespace strata::kernels {
 namespace {
 
-static constexpr int kOrders[R9700GpuSuffixSam::kNumOrders] = {16, 12, 8, 5, 3, 2};
+// (a function, not an array: nvcc does not let device code index a host constexpr array)
+__host__ __device__ constexpr int sam_order(int o) { return o == 0 ? 16 : o == 1 ? 12 : o == 2 ? 8 : o == 3 ? 5 : o == 4 ? 3 : 2; }
+static_assert(R9700GpuSuffixSam::kNumOrders == 6, "sam_order holds 6 orders");
 
 __device__ __forceinline__ uint32_t sam_fmix32(uint32_t h) {
     h ^= h >> 16;
@@ -68,7 +70,7 @@ __global__ void k_r9700_sam_ingest_wave(const int32_t* __restrict__ ring, int ri
 
 #pragma unroll
     for (int o = 0; o < R9700GpuSuffixSam::kNumOrders; ++o) {
-        const int ord = kOrders[o];
+        const int ord = sam_order(o);
         const bool active = valid_pos && (pos >= ord - 1);
         const uint32_t h = active ? hash_ngram_ring(ring, pos, ord) : 0xFFFFFFFFu;
         s_hash[tid] = h;
@@ -134,7 +136,7 @@ __global__ void k_r9700_sam_ingest_keep(int32_t* __restrict__ ring, int ring_cap
         const int pi = idx / R9700GpuSuffixSam::kNumOrders;
         const int o  = idx - pi * R9700GpuSuffixSam::kNumOrders;
         const int pos = base_p + pi;
-        const int ord = kOrders[o];
+        const int ord = sam_order(o);
         s_hashes[idx] = (pos >= ord - 1) ? hash_ngram_ring(ring, pos, ord) : 0xFFFFFFFFu;
     }
     __syncthreads();
@@ -223,15 +225,15 @@ __global__ void k_r9700_sam_query_batch(const int32_t* __restrict__ ring, int ri
 
     // Precompute all 6 order hashes in parallel across lanes 0..5!
     if (tid < R9700GpuSuffixSam::kNumOrders) {
-        const int ord = kOrders[tid];
+        const int ord = sam_order(tid);
         s_ord_h[tid] = (ql >= ord) ? hash_ngram_buf(s_q, q_end, ord) : 0u;
     }
     __syncthreads();
 
     for (int o = 0; o < R9700GpuSuffixSam::kNumOrders; ++o) {
         if (s_found != 0) break;
-        const int ord = kOrders[o];
-        if (ord < min_match && o > 0 && kOrders[o - 1] < min_match) break;
+        const int ord = sam_order(o);
+        if (ord < min_match && o > 0 && sam_order(o - 1) < min_match) break;
         if (ql < ord) continue;
 
         if (tid == 0) {

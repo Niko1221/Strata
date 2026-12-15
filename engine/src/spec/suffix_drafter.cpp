@@ -2319,18 +2319,42 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
         }
         int best_src = 0;
         ShadowSam::Match best_m{};
+        const ShadowSam* best_sam = nullptr;
+        auto consider = [&](const ShadowSam& sam, int src) {   // HEAD's chunked shadow index (reply + 32K chunks)
+            if (sam.empty()) return;
+            const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
+            if (m.len > best_m.len) { best_m = m; best_src = src; best_sam = &sam; }
+        };
+        const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
+        const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
         if (want_json && !shadow_->json_silence.check_and_tick()) {
-            shadow_->ensure_json_built(hist_);
-            const ShadowSam::Match m = shadow_->json_sam.match(hist_, min_match_, max_match_);
-            if (m.len > best_m.len) { best_m = m; best_src = 3; }
+            if (v3_) {
+                shadow_->ensure_reply_json_built(hist_);
+                consider(shadow_->reply_json_sam, 3);
+            }
+            for (size_t c = 0; c < n_chunks; ++c) {
+                if (!shadow_->chunks[c].json_built) {
+                    if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
+                    shadow_->ensure_json_chunk_built(hist_, c, v3_);
+                }
+                consider(shadow_->chunks[c].json_sam, 3);
+            }
         }
         if (want_diff && !shadow_->diff_silence.check_and_tick()) {
-            shadow_->ensure_diff_built(hist_);
-            const ShadowSam::Match m = shadow_->diff_sam.match(hist_, min_match_, max_match_);
-            if (m.len > best_m.len) { best_m = m; best_src = 4; }
+            if (v3_) {
+                shadow_->ensure_reply_diff_built(hist_);
+                consider(shadow_->reply_diff_sam, 4);
+            }
+            for (size_t c = 0; c < n_chunks; ++c) {
+                if (!shadow_->chunks[c].diff_built) {
+                    if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
+                    shadow_->ensure_diff_chunk_built(hist_, c, v3_);
+                }
+                consider(shadow_->chunks[c].diff_sam, 4);
+            }
         }
-        if (best_src != 0 && (!ok || best_m.len > out.match_len)) {
-            const ShadowSam& sam = (best_src == 3) ? shadow_->json_sam : shadow_->diff_sam;
+        if (best_sam != nullptr && (!ok || best_m.len > out.match_len)) {
+            const ShadowSam& sam = *best_sam;
             int32_t sbuf_sh[SamBranch::kMaxCont];
             const int sk = sam.emit(best_m.cont_pos, k_cap, sbuf_sh);
             if (sk > 0) {
