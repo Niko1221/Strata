@@ -4615,7 +4615,7 @@ prompt_attn_wmma_q2_r9700_kernel(const float* __restrict__ q, QsaAttnPools p,
                                  float* __restrict__ attn, int cap,
                                  const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16) {
 #if STRATA_PA_WMMA && !STRATA_PA_GFX11
-    static_assert(G == 8, "prompt_attn_wmma_q2_r9700_kernel requires G == 8");
+    if constexpr (G != 8) { return; }   // Qwen4 (G == 8) only: the dispatch checks G == 8, so other geometries compile it but never launch it
     __shared__ SmemWQ2 S;
     const int qi0 = 2 * (int) blockIdx.x;
     const int qi1 = qi0 + 1;
@@ -5007,7 +5007,7 @@ prompt_attn_wmma_iu8_r9700_kernel(const float* __restrict__ q, QsaAttnPools p,
                                   float* __restrict__ attn, int cap,
                                   const float* __restrict__ qf, uint16_t* __restrict__ o16, int64_t ld16) {
 #if STRATA_PA_WMMA && !STRATA_PA_GFX11
-    static_assert(G == 8, "prompt_attn_wmma_iu8_r9700_kernel requires G == 8");
+    if constexpr (G != 8) { return; }   // Qwen4 (G == 8) only: the dispatch checks G == 8, so other geometries compile it but never launch it
     __shared__ SmemWI8 S;
     const int qi = (int) blockIdx.x, kvh = (int) blockIdx.y;
     const int n_head = n_kv_heads * G;
