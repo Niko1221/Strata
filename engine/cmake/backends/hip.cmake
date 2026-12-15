@@ -20,6 +20,12 @@ macro(strata_hip_gfx906_toolchain)
   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   add_compile_definitions(STRATA_HIP_GFX906=1)
+  # graft: newer .cu files lean on nvcc's implicit CUDA runtime prelude (strata kernel headers use uint8_t and
+  # __forceinline__ before any cuda_runtime.h include); clang++ as HIP gives no prelude, so force-include the compat
+  # header into every HIP TU - the same shim hip_backend.cmake force-includes on the unified HIP path (the gfx906
+  # community images patch the same gap the same way).
+  file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat/cuda_runtime.h" _strata_gfx906_force)
+  add_compile_options("$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_strata_gfx906_force}>")
   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
   set(_strata_gpu_runtime_target CUDA::cudart)
   set(_strata_gpu_blas_target CUDA::cublas)

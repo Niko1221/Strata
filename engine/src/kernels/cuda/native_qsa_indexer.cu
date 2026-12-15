@@ -129,7 +129,7 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
     append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)   // graft: gfx906 compiles the CUDA-shaped group kernels as HIP
 template <bool TAB>
 __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stride, const float* gamma, float epsilon,
                               QsaIndexerAppendGroups groups, float theta_scale, float freq_scale, float corr_low,
@@ -310,7 +310,7 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)   // graft: see the append_groups kernel guard above
 void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride,
                                       const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,
                                       const QsaShapes& s, const RopeScaling& scaling, void* stream) {
