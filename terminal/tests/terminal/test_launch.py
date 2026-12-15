@@ -146,7 +146,7 @@ class CatalogRules(unittest.TestCase):
             cat = catalog(hw)
             rows = {r.model: r for r in cat.rows()}
             from strata_control import qwen4_family
-            kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
+            kq = {b for b in qwen4_family.KQ_BUILDS if "metal" in qwen4_family.GGUF_QUANTS[b]["backends"]} if qwen4_family.KQ_PUBLIC else set()          # the kquants a Mac runs (live-checked on an M5 Max), once their repo is public
             self.assertEqual(set(rows) - kq, {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
                                 "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
                                 "SQ-64", "SQ-96", "SQ-128",
