@@ -21,6 +21,19 @@ namespace strata::kernels {
 /// Groups (a launch of up to 16 experts) averaging fewer entries than this keep today's path.
 inline constexpr int64_t kI8MinGroupEntries = 256;
 
+/// STRATA_EXPERT_I8_KQUANTS is a separate opt-in, even when int8 is the build default.
+/// Only the literal "1" enables Q3_K. Other values are reserved.
+inline bool i8_q3k_enabled(const char* text, int64_t n_embd, int64_t n_ff) {
+    return text && text[0] == '1' && text[1] == '\0' && n_embd == 2048 && n_ff == 512;
+}
+
+/// RDNA23 can also use tile 8 for Q4_K, Q5_K, Q6_K and Q5_1. Its separate
+/// weight loader has no Q3_K decoder on any device.
+inline bool i8_tile8_allowed(int gu, int down, bool rdna23) {
+    const auto regular = [](int t) { return t != 12 && t != 13 && t != 14 && t != 7; };
+    return gu != 11 && down != 11 && (rdna23 || (regular(gu) && regular(down)));
+}
+
 /// The RDNA2 parts that take the int8 kernels by default.  `gcn` is hipDeviceProp_t::gcnArchName (a CUDA card has none: nullptr or "").
 inline bool gfx_arch_is_gfx103x_i8(const char* gcn) {
     return gfx_arch_is(gcn, "gfx1030") || gfx_arch_is(gcn, "gfx1031") || gfx_arch_is(gcn, "gfx1032");

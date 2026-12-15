@@ -11029,6 +11029,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_I8_KQUANTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8338,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1372"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "Only 1 enables Q3_K gate/up and down for tiled int8 prompt experts in CUDA and HIP q4_lite builds at 2048 x 512. Off by default. Tiles 2 to 4 only. May change answers. The usual routing, exact modes and Q4_K down restrictions still apply.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EXPERT_NIBBLE",
    "backends": [
     "cuda-hip"
