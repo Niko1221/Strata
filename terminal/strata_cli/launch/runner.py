@@ -2525,6 +2525,9 @@ class Runner:
                 return
             raise LaunchError(f"These model files cannot be used: {e}.", "Pick the folder with every shard of one model, or a .gguf file of it.", 5) from None
         if plan.get("issues") == ["unrecognized_or_unsupported_model_variant"] and s.family in (None, "qwen4-35b-a3b"):
+            files = plan.get("files", [])
+            if path.is_dir() and len(files) == 2:
+                path = Path(files[0]["path"])
             renamed = renamed_qwen4_shards(path, s.model)
             if renamed is not None:
                 s.family = "qwen4-35b-a3b"
