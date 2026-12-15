@@ -1488,7 +1488,8 @@ struct PeerPrefill {
     cudaStream_t x_stream = nullptr;      // primary: the host route's copies beside its compute stream
     cudaEvent_t ev_x = nullptr;
     bool return_groups() const { return cache && !sums && x_stream; }
-    bool f16 = false;                     // the sums mode's transfers in FP16 (STRATA_PF_PEER_F16=0: FP32)
+    bool f16 = false;  // weighted sum return only
+    bool input_f16() const { return !cache && f16; }
     // the sums in one launch per group (STRATA_PF_PEER_GATHER=0: per expert): per group [tokens | starts | rows] at
     // adds_at[g], built on the host from the rows' pairs, uploaded once per layer
     bool gather = false;
@@ -3782,14 +3783,14 @@ bool Prefill::set_peer_impl(core::PeerExperts* peer, int64_t cap_rows, int dev, 
     if (!pp->p2p && pp->compact) {
         const char* v = std::getenv("STRATA_PF_PEER_SUMS");
         // Returning the individual FP32 rows preserves the original routing order. The
-        // opt-in weighted sums trade a different rounding order for less host traffic.
+        // weighted sums trade a different rounding order for less host traffic.
         const char* det = std::getenv("STRATA_DETERMINISTIC");
         const bool deterministic = det && det[0] != '\0' && det[0] != '0';
-        pp->sums = cache ? (!deterministic && v && std::atoi(v) != 0) : (!v || std::atoi(v) != 0);
+        pp->sums = (!cache || !deterministic) && (!v || std::atoi(v) != 0);
     }
     if (pp->sums) {
         const char* v = std::getenv("STRATA_PF_PEER_F16");
-        pp->f16 = !cache && (v == nullptr || std::atoi(v) != 0) && N % 8 == 0;
+        pp->f16 = (v == nullptr || std::atoi(v) != 0) && N % 8 == 0;
         if (pp->f16) pp->sum16 = (uint16_t*) take((size_t) m.T_max * N * 2);
         const char* gv = std::getenv("STRATA_PF_PEER_GATHER");
         pp->gather = gv == nullptr || std::atoi(gv) != 0;
@@ -3828,7 +3829,7 @@ bool Prefill::set_peer_impl(core::PeerExperts* peer, int64_t cap_rows, int dev, 
         };
         size_t bounds_cap = 0, w_cap = 0, sum_cap = 0, pair_cap = 0;
         size_t x16_cap = 0, sum16_cap = 0;
-        if (pp->f16) host(pp->host_x16, x16_cap, (size_t) m.T_max * N);
+        if (pp->input_f16()) host(pp->host_x16, x16_cap, (size_t) m.T_max * N);
         else host(pp->host_x, pp->host_x_cap, (size_t) m.T_max * N);
         if (ok && pp->sums) {
             host(pp->host_w, w_cap, (size_t) m.T_max * K);
@@ -3855,7 +3856,8 @@ bool Prefill::set_peer_impl(core::PeerExperts* peer, int64_t cap_rows, int dev, 
     if (!ok) { err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or lower --peer-prefill-rows)"; return false; }
     std::fprintf(stderr, "strata prefill: peer GPU %d computes its experts' rows of each prompt chunk (up to %lld rows per "
                          "layer%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
-                 pp->p2p ? "" : (pp->sums ? (pp->f16 ? ", no P2P: through mapped host memory in FP16, one weighted sum per token back"
+                 pp->p2p ? "" : (pp->sums ? (pp->f16 ? (cache ? ", no P2P: one FP16 weighted sum per token back"
+                                                               : ", no P2P: through mapped host memory in FP16, one weighted sum per token back")
                                                      : ", no P2P: through mapped host memory, one weighted sum per token back")
                                           : ", no P2P: through mapped host memory"),
                  pp->compact ? (pp->ps_frac > 0.0 ? (", compact group buffers, streams " + std::to_string((int) (pp->ps_frac * 100 + 0.5)) +
@@ -7519,12 +7521,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // The same 36-byte quantized blocks feed both devices. Transfer that existing
                             // image once instead of copying FP32 activations and quantizing again.
                             const size_t packed_bytes = (size_t) T * (N / 32) * 36;
-                            if (P.cache && peer_i8) {
+                            if (!P.p2p && P.cache && peer_i8) {
                                 if (cudaMemcpyAsync(P.host_x, m.fr_xq, packed_bytes, cudaMemcpyDeviceToHost, xs) != cudaSuccess) {
                                     err = "prefill peer: staging packed activations";
                                     return false;
                                 }
-                            } else if (!P.p2p && P.f16) cudaMemcpyAsync(P.host_x16, m.mixed_h, (size_t) T * N * 2, cudaMemcpyDeviceToHost, xs);
+                            } else if (!P.p2p && P.input_f16()) cudaMemcpyAsync(P.host_x16, m.mixed_h, (size_t) T * N * 2, cudaMemcpyDeviceToHost, xs);
                             else if (!P.p2p) cudaMemcpyAsync(P.host_x, m.mixed, (size_t) T * N * 4, cudaMemcpyDeviceToHost, xs);
                             if (P.sums) {   // the routing weights, and each peer row's routed pair (t * K + k)
                                 cudaMemcpyAsync(P.host_w, m.w, (size_t) T * K * 4, cudaMemcpyDeviceToHost, xs);
@@ -7549,13 +7551,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         return false;
                                     }
                                 } else {
-                                    if (P.f16) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
+                                    if (P.input_f16()) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
                                     else copy_f32_wide(P.mixed, P.host_x, T * N, ps);
                                     if (i8_few) strata::kernels::quantize_q8_1_rows(P.mixed, T, N, P.fr_xq, ps);
                                     else strata::kernels::native_expert_i8_quantize(P.mixed, T, N, P.fr_xq, ps);
                                 }
                             } else if (P.p2p) cudaMemcpyPeerAsync(P.mixed, P.dev, wmma_l ? (const void*) m.mixed_h : (const void*) m.mixed, prevd, (size_t) T * N * (wmma_l ? 2 : 4), ps);
-                            else if (P.f16) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
+                            else if (P.input_f16()) f16_to_f32_wide(P.mixed, P.host_x16, T * N, ps);
                             else copy_f32_wide(P.mixed, P.host_x, T * N, ps);
                             P.back_at = peer_at;
                             P.back_rows = rows_peer;
@@ -7910,13 +7912,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             pe.mark(kPeMoeOut, ps);
                             if (P.sums) {   // the sums go back: T x N
-                                if (P.f16) {
-                                    sums_to_f16(P.sum, P.sum16, T * N, ps);
-                                    cudaMemcpyAsync(P.host_sum16, P.sum16, (size_t) T * N * 2, cudaMemcpyDeviceToHost, ps);
-                                } else {
-                                    cudaMemcpyAsync(P.host_sum, P.sum, (size_t) T * N * 4, cudaMemcpyDeviceToHost, ps);
+                                if (P.f16) sums_to_f16(P.sum, P.sum16, T * N, ps);
+                                const auto copied = P.f16
+                                    ? cudaMemcpyAsync(P.host_sum16, P.sum16, (size_t) T * N * 2, cudaMemcpyDeviceToHost, ps)
+                                    : cudaMemcpyAsync(P.host_sum, P.sum, (size_t) T * N * 4, cudaMemcpyDeviceToHost, ps);
+                                if (copied != cudaSuccess || cudaEventRecord(P.ev_done, ps) != cudaSuccess) {
+                                    cudaSetDevice(prevd);
+                                    err = "prefill peer: returning weighted sums";
+                                    return false;
                                 }
-                                cudaEventRecord(P.ev_done, ps);
                                 P.out_pending = true;
                             } else if (P.out_pipe) {
                                 cudaEventRecord(P.ev_done, P.s_out);

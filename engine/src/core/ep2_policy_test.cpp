@@ -1,3 +1,5 @@
+#include "strata/core/split_kv_ops.hpp"
+#include "strata/core/tp_transport.hpp"
 #include "strata/core/ep2_policy.hpp"
 #include "split_plane.hpp"
 
@@ -41,6 +43,30 @@ void check(bool cond, const char* msg) {
 }  // namespace
 
 int main() {
+    {
+        auto g = make_q4_lite();
+        const auto p = tp_partition(g, 2);
+        check(p.valid && p.local.n_head == 8 && p.local.n_head_kv == 1 && p.routed_aligned(256), "q4 shards");
+        check(!tp_partition(g, 4).valid && !tp_partition(g, 0).valid, "invalid shard count");
+        g.n_head = 24;
+        g.n_head_kv = 4;
+        g.n_layers = 48;
+        g.n_expert = 512;
+        const auto q = tp_partition(g, 4);
+        check(q.valid && q.local.n_head == 6 && q.local.n_ff_shexp == 128 && !q.routed_aligned(256), "four shards");
+        check(index_owner(7, 4) == 3 && index_owner(0, 0) == -1, "index ownership");
+        check(tp_gdn_ranges(12, 36, 4, 2, false).value(2).begin == 30, "tiled ranges");
+        check(tp_gdn_ranges(12, 36, 4, 2, true).value(0).count == 9, "grouped ranges");
+        QsaState st{};
+        check(split_kv_format_supported(st) && split_kv_planes(st).k == KvPlane::F16, "fp16");
+        st.kv_int8 = true;
+        check(split_kv_planes(st, true).k == KvPlane::F8 && split_kv_planes(st, false).v == KvPlane::I8, "byte planes");
+        st.kv_int8 = false;
+        st.kv_q4 = st.kv_rot = true;
+        check(split_kv_planes(st).k == KvPlane::Q4 && split_kv_planes(st).rotate_k, "q4");
+        st.kv_hybrid = true;
+        check(!split_kv_planes(st).rotate_k && split_kv_planes(st).rotate_v, "hybrid rotation");
+    }
     check(!verify_window_can_shrink(true, 6, 1), "solo tensor serve must propagate the original error");
     check(!verify_window_can_shrink(true, 6, 2), "tensor CLI must not replay after a failure");
     check(verify_window_can_shrink(false, 2, 1) && !verify_window_can_shrink(false, 1, 1), "serve can shrink to one row");

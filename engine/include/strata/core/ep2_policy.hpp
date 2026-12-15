@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strata/core/geometry.hpp"
+#include "strata/core/tp_partition.hpp"
 #include "strata/core/weights.hpp"
 
 #include <algorithm>
@@ -780,58 +780,22 @@ inline Ep2PolicyDecision ep2_check(const Ep2PolicyInput& in) {
     return {true, {}};
 }
 
+// The EP2 backend still routes whole experts and specializes GDN for a 2:1 ratio.
 inline ModelGeometry ep2_half_geometry(const ModelGeometry& g) {
-    ModelGeometry h = g;
-    h.n_head = g.n_head / 2;
-    h.n_head_kv = g.n_head_kv / 2;
-    h.ssm_k_heads = g.ssm_k_heads / 2;
-    h.ssm_v_heads = g.ssm_v_heads / 2;
-    h.ssm_conv_channels = 2 * h.ssm_state_size * h.ssm_k_heads + h.ssm_state_size * h.ssm_v_heads;
-    h.ssm_value_dim = h.ssm_state_size * h.ssm_v_heads;
-    h.n_ff_shexp = g.n_ff_shexp / 2;
-    return h;
+    auto local = tp_partition(g, 2).local;
+    local.n_ff = g.n_ff;
+    return local;
 }
 
-struct Ep2HeadRange {
-    int64_t begin = 0;
-    int64_t count = 0;
-};
-
+using Ep2HeadRange = TpHeadRange;
 struct Ep2GdnSlices {
-    Ep2HeadRange q{};
-    Ep2HeadRange k{};
-    Ep2HeadRange v[2]{};
+    Ep2HeadRange q{}, k{}, v[2]{};
     int n_v_ranges = 0;
 };
 
-// Default GGUF GDN pairing is tiled (qh = hv % 16); STRATA_GDN_PAIR_GROUPED uses hv / 2.
-// Each V-head span is a multiple of 8 heads (1024 cols), divisible by 256-elem quant super-blocks.
-inline Ep2GdnSlices ep2_gdn_slices(int rank, bool grouped) {
-    Ep2GdnSlices s{};
-    if (rank == 0) {
-        s.q = {0, 8};
-        s.k = {0, 8};
-        if (grouped) {
-            s.v[0] = {0, 16};
-            s.n_v_ranges = 1;
-        } else {
-            s.v[0] = {0, 8};
-            s.v[1] = {16, 8};
-            s.n_v_ranges = 2;
-        }
-    } else {
-        s.q = {8, 8};
-        s.k = {8, 8};
-        if (grouped) {
-            s.v[0] = {16, 16};
-            s.n_v_ranges = 1;
-        } else {
-            s.v[0] = {8, 8};
-            s.v[1] = {24, 8};
-            s.n_v_ranges = 2;
-        }
-    }
-    return s;
+inline Ep2GdnSlices ep2_gdn_slices(int rank, bool grouped, int64_t keys = 16, int64_t values = 32) {
+    const auto plan = tp_gdn_ranges(keys, values, 2, rank, grouped);
+    return {plan.k, plan.k, {plan.value(0), plan.value(1)}, plan.count};
 }
 
 inline void ep2_partition_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked,

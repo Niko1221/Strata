@@ -3,40 +3,55 @@
 // The split KV pools and their page maps stay on the cards that decode them.
 // Only the new rows and the primary indexer's selections cross the host bridge.
 #include <cstdio>
+#include <cstdlib>
 #include "strata/core/layer.hpp"
-#include "strata/core/layout.hpp"
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "strata/core/split_kv_ops.hpp"
 #include "strata/core/ep2_policy.hpp"
 #include "strata/core/on_device.hpp"
-#include "strata/kernels/kv_q4.hpp"
-#include "strata/kernels/kv_q8.hpp"
-#include "strata/kernels/kv_fp8.hpp"
-#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#endif
 
 namespace strata::prefill {
 
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+cudaError_t split_copy_rows(void*, int, const void*, int, int, int, bool, bool, cudaStream_t);
+cudaError_t split_identity(int32_t*, int, const int32_t*, int, cudaStream_t);
+#endif
+
 class SplitPromptAttention {
 public:
-#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     static bool enabled(const core::QsaState& st) {
         const auto* kv = st.ep2_kv;
-        return core::kCompiledGeometry.n_head == 16 && core::kCompiledGeometry.n_head_kv == 2 &&
-               st.kv_external && st.kv_int8 && !kernels::kv_fp8_enabled() && kv && !kv->p2p &&
-               kv->rank[0] && kv->rank[1] && kv->rank[0]->kv_mode == kv->rank[1]->kv_mode &&
-               (kv->rank[0]->kv_mode == 0 || kv->rank[0]->kv_mode == 1);
+        return st.kv_external && kv && !kv->p2p && kv->rank[0] && kv->rank[1] &&
+               core::tp_partition(core::kCompiledGeometry, 2).valid &&
+               core::split_kv_format_supported(st) && core::split_kv_format_supported(*kv->rank[0]) &&
+               core::split_kv_format_supported(*kv->rank[1]) &&
+               kv->rank[0]->kv_mode == kv->rank[1]->kv_mode;
     }
 
     SplitPromptAttention() = default;
     SplitPromptAttention(const SplitPromptAttention&) = delete;
     SplitPromptAttention& operator=(const SplitPromptAttention&) = delete;
     ~SplitPromptAttention() {
-        if (sent_) cudaEventDestroy(sent_);
-        core::OnDevice on(device_);
-        if (remote_) cudaStreamSynchronize(remote_);
-        if (received_) cudaEventDestroy(received_);
-        if (remote_) cudaStreamDestroy(remote_);
-        if (buf_) cudaFree(buf_);
-        if (pinned_) cudaFreeHost(pinned_);
+        if (device_ < 0) return;
+        {
+            core::OnDevice on(device_);
+            if (remote_) cudaStreamSynchronize(remote_);
+            for (auto& slot : slots_) {
+                if (slot.received) cudaEventDestroy(slot.received);
+                if (slot.buf) cudaFree(slot.buf);
+            }
+            if (scratch_) cudaFree(scratch_);
+            if (remote_) cudaStreamDestroy(remote_);
+        }
+        core::OnDevice on(primary_);
+        for (auto& slot : slots_) {
+            if (slot.sent) cudaEventDestroy(slot.sent);
+            if (slot.local) cudaFree(slot.local);
+            if (slot.host) cudaFreeHost(slot.host);
+        }
     }
 
     template<class Buffers>
@@ -46,38 +61,35 @@ public:
         const auto sh = core::qsa_shapes(core::ep2_half_geometry(g));
         const int w = (int) (sh.n_head_kv * sh.head_dim);
         if (!prepare(kv, sh, m.cap, err)) return false;
-        if (st.kv_rot) {
-            fwht256_inplace_cuda(m.Kc, rows * g.n_head_kv, m.cs);
-            fwht256_inplace_cuda(m.Vc, rows * g.n_head_kv, m.cs);
-        }
         for (int64_t t = 0; t < rows; t += batch) {
+            auto& slot = slots_[(t / batch) % 2];
             const int n = (int) std::min(batch, rows - t);
             auto* steps = m.steps_dev + t * kStepCount;
             auto* k = m.Kc + t * 2 * w;
             auto* v = m.Vc + t * 2 * w;
-            auto add = [&](const core::QsaState& rank, const int32_t* pos, const float* keys, const float* values,
-                           int stride, cudaStream_t stream) {
-                kv_append_q8_steps(rank.k_q, rank.v_q, rank.k_scale, rank.v_scale, rank.page_table, pos,
-                                   kStepCount, keys, values, stride, n, sh, stream, rank.host.present() ? &rank.host : nullptr);
+            const size_t bytes = 2 * n * w * sizeof(float);
+            const size_t positions = n * qsa_step_bytes();
+            auto pack = [&](int offset) {
+                return check(split_copy_rows(slot.local, w, k + offset, 2*w, w, int(n), false, false, m.cs), err) &&
+                       check(split_copy_rows(slot.local + n*w, w, v + offset, 2*w, w, int(n), false, false, m.cs), err);
             };
-            add(*kv.rank[0], steps, k, v, 2 * w, m.cs);
-            // The second head of each row and its position form one contiguous upload.
-            auto* host = pinned_ ? pinned_ : kv.stage_bounce;
-            const size_t pitch = w * sizeof(float), plane = n * pitch, positions = n * qsa_step_bytes();
-            if (!check(cudaMemcpy2DAsync(host, pitch, k + w, 2 * pitch, pitch, n, cudaMemcpyDeviceToHost, m.cs), err) ||
-                !check(cudaMemcpy2DAsync(host + plane, pitch, v + w, 2 * pitch, pitch, n, cudaMemcpyDeviceToHost, m.cs), err) ||
-                !check(cudaMemcpyAsync(host + 2 * plane, steps, positions, cudaMemcpyDeviceToHost, m.cs), err) ||
-                !check(cudaEventRecord(sent_, m.cs), err)) return false;
+            if (t >= 2 * batch && !check(cudaStreamWaitEvent(m.cs, slot.received, 0), err)) return false;
+            if (!pack(w) ||
+                !check(cudaMemcpyAsync(slot.host, slot.local, bytes, cudaMemcpyDeviceToHost, m.cs), err) ||
+                !check(cudaMemcpyAsync(slot.host + bytes, steps, positions, cudaMemcpyDeviceToHost, m.cs), err) ||
+                !check(cudaEventRecord(slot.sent, m.cs), err)) return false;
             {
                 core::OnDevice on(device_);
-                if (!upload(host, 2 * plane + positions, err)) return false;
-                add(*kv.rank[1], reinterpret_cast<int32_t*>(buf_ + 2 * n * w), buf_, buf_ + n * w, w, remote_);
-                if (!check(cudaEventRecord(received_, remote_), err)) return false;
+                if (!upload(slot, bytes + positions, err)) return false;
+                core::qsa_kv_append_steps(*kv.rank[1], reinterpret_cast<int32_t*>(slot.buf + 2*n*w),
+                                          slot.buf, slot.buf + n*w, n, sh, remote_);
+                if (!check(cudaEventRecord(slot.received, remote_), err)) return false;
             }
-            // Also covers KVA state-only visits, which never reach attention.
-            if (!check(cudaStreamWaitEvent(m.cs, received_, 0), err)) return false;
+            if (!pack(0)) return false;
+            core::qsa_kv_append_steps(*kv.rank[0], steps, slot.local, slot.local + n*w, n, sh, m.cs);
         }
-        return true;
+        // The last event also covers earlier appends on the same remote stream.
+        return !rows || check(cudaStreamWaitEvent(m.cs, slots_[((rows-1)/batch)%2].received, 0), err);
     }
 
     template<class Buffers>
@@ -87,8 +99,8 @@ public:
         const auto& kv = *st.ep2_kv;
         const auto gh = core::ep2_half_geometry(g);
         const auto sh = core::qsa_shapes(gh);
-        const int64_t w = sh.n_head * sh.head_dim;
-        const size_t pitch = w * sizeof(float);
+        const int w = int(sh.n_head * sh.head_dim);
+        const size_t pitch = w * (half_ ? sizeof(uint16_t) : sizeof(float));
         // A selection consists of whole indexer blocks and possibly a partial tail.
         const int64_t pages = (m.cap + sh.page_size - 1) / sh.page_size + 1;
         const int64_t slots = std::min(kv.rank[0]->n_slots, kv.rank[1]->n_slots);
@@ -104,16 +116,20 @@ public:
             auto* ids = m.sel_ids + t * m.cap;
             auto* q = m.q + t * 2 * w;
             auto* out = m.attn + t * 2 * w;
-            auto* host = pinned_ ? pinned_ : kv.stage_bounce;
-            const size_t plane = n * pitch, selection = n * m.cap * sizeof(int32_t);
-            // The pending fp16 gate output has room for one fp32 half. Once the
-            // queries are packed the source is free for rank 0's compact result.
+            auto& slot = slots_[(t / batch) % 2];
+            if (!finish(slot, w, m.cs, err)) return false;
+            const bool identity = start + t + n <= m.cap &&
+                                  qsa_selection_width(start + t + n, sh) == start + t + n;
+            const size_t plane = n * pitch, selection = identity ? 0 : n * m.cap * sizeof(int32_t);
+            // The pending fp16 gate has room for one compact fp32 half.
             auto* left = reinterpret_cast<float*>(m.attn_h);
-            if (!check(cudaMemcpy2DAsync(left, pitch, q, 2 * pitch, pitch, n, cudaMemcpyDeviceToDevice, m.cs), err) ||
-                !check(cudaMemcpy2DAsync(host, pitch, q + w, 2 * pitch, pitch, n, cudaMemcpyDeviceToHost, m.cs), err) ||
-                !check(cudaMemcpyAsync(host + plane, ids, selection, cudaMemcpyDeviceToHost, m.cs), err) ||
-                !check(cudaMemcpyAsync(host + plane + selection, steps, n * qsa_step_bytes(), cudaMemcpyDeviceToHost, m.cs), err) ||
-                !check(cudaEventRecord(sent_, m.cs), err)) return false;
+            if (!check(split_copy_rows(slot.local, w, q+w, 2*w, w, int(n), half_, false, m.cs), err) ||
+                !check(cudaMemcpyAsync(slot.host, slot.local, plane, cudaMemcpyDeviceToHost, m.cs), err) ||
+                !check(cudaMemcpyAsync(slot.host + plane, steps, n * qsa_step_bytes(), cudaMemcpyDeviceToHost, m.cs), err) ||
+                (selection && !check(cudaMemcpyAsync(slot.host + plane + n * qsa_step_bytes(), ids, selection,
+                                                      cudaMemcpyDeviceToHost, m.cs), err)) ||
+                !check(cudaEventRecord(slot.sent, m.cs), err) ||
+                !check(split_copy_rows(left, w, q, 2*w, w, int(n), false, false, m.cs), err)) return false;
             auto attention = [&](const core::QsaState& rank, const float* query, const int32_t* sel, const int32_t* pos,
                                  float* scratch, float* result, cudaStream_t stream) {
                 const auto pools = core::qsa_attn_pools(rank);
@@ -136,63 +152,94 @@ public:
             {
                 core::OnDevice on(device_);
                 const size_t bytes = plane + selection + n * qsa_step_bytes();
-                if (!upload(host, bytes, err)) return false;
-                auto* pick = reinterpret_cast<int32_t*>(buf_ + n * w);
-                auto* result = scratch_ - batch * w;   // aligned even for odd row counts
-                attention(*kv.rank[1], buf_, pick, pick + n * m.cap, scratch_, result, remote_);
-                if (!check(cudaMemcpyAsync(host, result, plane, cudaMemcpyDeviceToHost, remote_), err) ||
-                    !check(cudaEventRecord(received_, remote_), err)) return false;
+                if (!upload(slot, bytes, err)) return false;
+                auto* pos = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(slot.buf) + plane);
+                auto* pick = pos + n * kStepCount;
+                auto* result = slot.buf + data_words_;
+                auto* query = half_ ? result + batch*w : slot.buf;
+                if (identity && !check(split_identity(pick, int(m.cap), pos, int(n), remote_), err)) return false;
+                if (half_ && !check(split_copy_rows(query, w, slot.buf, w, w, int(n), false, true, remote_), err)) return false;
+                attention(*kv.rank[1], query, pick, pos, scratch_, result, remote_);
+                if (half_ && !check(split_copy_rows(slot.buf, w, result, w, w, int(n), true, false, remote_), err)) return false;
+                if (!check(cudaMemcpyAsync(slot.host, half_ ? slot.buf : result, plane, cudaMemcpyDeviceToHost, remote_), err) ||
+                    !check(cudaEventRecord(slot.received, remote_), err)) return false;
             }
+            slot.out = out + w;
+            slot.rows = int(n);
             attention(*kv.rank[0], left, ids, steps, m.attn_scratch, q, m.cs);
-            if (!check(cudaMemcpy2DAsync(out, 2 * pitch, q, pitch, pitch, n, cudaMemcpyDeviceToDevice, m.cs), err) ||
-                !check(cudaStreamWaitEvent(m.cs, received_, 0), err) ||
-                !check(cudaMemcpy2DAsync(out + w, 2 * pitch, host, pitch, pitch, n, cudaMemcpyHostToDevice, m.cs), err))
-                return false;
+            if (!check(split_copy_rows(out, 2*w, q, w, w, int(n), false, false, m.cs), err)) return false;
         }
+        for (auto& slot : slots_) if (!finish(slot, w, m.cs, err)) return false;
         return true;
     }
 
 private:
     static constexpr int64_t batch = 256, scratch_rows = 16;
-    int device_ = -1;
+    struct Slot {
+        cudaEvent_t sent = nullptr, received = nullptr;
+        float *local = nullptr, *buf = nullptr, *out = nullptr;
+        uint8_t* host = nullptr;
+        int rows = 0;
+    } slots_[2];
+    int device_ = -1, primary_ = -1;
     cudaStream_t remote_ = nullptr;
-    cudaEvent_t sent_ = nullptr, received_ = nullptr;
-    float *buf_ = nullptr, *scratch_ = nullptr;
-    uint8_t* pinned_ = nullptr;
+    float* scratch_ = nullptr;
+    bool half_ = false;
+    size_t data_words_ = 0;
+
+    // Delay the return wait until reuse, allowing another batch in flight.
+    bool finish(Slot& slot, int w, cudaStream_t cs, std::string& err) {
+        if (!slot.rows) return true;
+        const size_t bytes = slot.rows * w * (half_ ? sizeof(uint16_t) : sizeof(float));
+        if (!check(cudaStreamWaitEvent(cs, slot.received, 0), err) ||
+            !check(cudaMemcpyAsync(slot.local, slot.host, bytes, cudaMemcpyHostToDevice, cs), err) ||
+            !check(split_copy_rows(slot.out, 2*w, slot.local, w, w, slot.rows, false, half_, cs), err)) return false;
+        slot.rows = 0;
+        return true;
+    }
 
     static bool check(cudaError_t status, std::string& err) {
         if (status == cudaSuccess) return true;
         err = std::string("prefill: split KV attention: ") + cudaGetErrorString(status);
         return false;
     }
-    bool upload(const void* host, size_t bytes, std::string& err) {
-        return check(cudaStreamWaitEvent(remote_, sent_, 0), err) &&
-               check(cudaMemcpyAsync(buf_, host, bytes, cudaMemcpyHostToDevice, remote_), err);
+    bool upload(Slot& slot, size_t bytes, std::string& err) {
+        return check(cudaStreamWaitEvent(remote_, slot.sent, 0), err) &&
+               check(cudaMemcpyAsync(slot.buf, slot.host, bytes, cudaMemcpyHostToDevice, remote_), err);
     }
     bool prepare(const core::Ep2KvSplit& kv, const kernels::QsaShapes& sh, int64_t cap, std::string& err) {
         if (scratch_) return true;
-        const int64_t width = sh.n_head * sh.head_dim;
-        const size_t words = batch * (width + cap + kernels::kStepCount);
-        if ((kv.stage_bounce && kv.stage_bounce_bytes < words * sizeof(float)) || sh.page_size != sh.idx_block ||
-            width < 2 * sh.n_head_kv * sh.head_dim) {
-            err = "prefill: split KV staging buffer or geometry mismatch";
+        if (sh.page_size != sh.idx_block) {
+            err = "prefill: split KV page and index block sizes differ";
             return false;
         }
-        // Streamed caches already provide portable pinned storage. Resident
-        // caches need only a single transfer batch, independent of context.
-        if (!kv.stage_bounce &&
-            !check(cudaHostAlloc((void**) &pinned_, words * sizeof(float), cudaHostAllocPortable), err)) return false;
-        if (!check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming), err)) return false;
+        auto flag = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v && *v && *v != '0';
+        };
+        half_ = !flag("STRATA_DETERMINISTIC") && !flag("STRATA_SPLIT_ATTN_FP32");
+        primary_ = kv.dev[0];
         device_ = kv.dev[1];
+        const int64_t width = sh.n_head * sh.head_dim;
+        const int64_t local = std::max(width, 2 * sh.n_head_kv * sh.head_dim);
+        data_words_ = batch * (std::max(local, width + cap) + kernels::kStepCount);
+        for (auto& slot : slots_) {
+            if (!check(cudaHostAlloc((void**)&slot.host, data_words_ * sizeof(float), cudaHostAllocPortable), err) ||
+                !check(cudaEventCreateWithFlags(&slot.sent, cudaEventDisableTiming), err) ||
+                !check(cudaMalloc((void**)&slot.local, batch * local * sizeof(float)), err)) return false;
+        }
         core::OnDevice on(device_);
-        const size_t data = words + batch * width;
+        if (!check(cudaStreamCreateWithFlags(&remote_, cudaStreamNonBlocking), err)) return false;
+        const size_t words = data_words_ + batch * width * (half_ ? 2 : 1);
+        for (auto& slot : slots_) {
+            if (!check(cudaEventCreateWithFlags(&slot.received, cudaEventDisableTiming), err) ||
+                !check(cudaMalloc((void**)&slot.buf, words * sizeof(float)), err)) return false;
+        }
         const size_t work = scratch_rows * kernels::qsa_decode_attn_scratch_floats(cap, sh);
-        if (!check(cudaStreamCreateWithFlags(&remote_, cudaStreamNonBlocking), err) ||
-            !check(cudaEventCreateWithFlags(&received_, cudaEventDisableTiming), err) ||
-            !check(cudaMalloc((void**) &buf_, (data + work) * sizeof(float)), err)) return false;
-        scratch_ = buf_ + data;
-        std::fprintf(stderr, "strata prefill: rank-local split INT8 attention (%lld slots, %s)\n",
-                     (long long) kv.rank[0]->n_slots, kv.rank[0]->kv_mode == 1 ? "streamed" : "resident");
+        if (!check(cudaMalloc((void**)&scratch_, work * sizeof(float)), err)) return false;
+        std::fprintf(stderr, "strata prefill: rank-local split attention (%lld slots, %s, %s bridge)\n",
+                     (long long) kv.rank[0]->n_slots, kv.rank[0]->kv_mode == 1 ? "streamed" : "resident",
+                     half_ ? "FP16" : "FP32");
         return true;
     }
 #else
