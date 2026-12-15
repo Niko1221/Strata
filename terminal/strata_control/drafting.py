@@ -1354,6 +1354,7 @@ NOT_THIS_CARD = "DFlash2 isn't available on this graphics card"
 NO_MTP = "the MTP drafter isn't downloaded yet"
 NONE_HERE = "no drafter is downloaded yet"
 QWEN4_PLAIN = "Auto: this model's experts don't all fit the card, and plain decoding is faster there; Drafting MTP turns it on"
+QWEN4_PLAIN_HIP = "Auto: this model's experts don't all fit the card, and on AMD the draft layer brings no speed there; Drafting MTP turns it on"      # (qwen4_fit.HIP_SPILL_PLAIN_WHY)
 QWEN4_PLAIN_SYCL = "On Intel Arc, plain decoding with lookup is as fast as the draft layer for this build; Drafting MTP turns it on"      # (INT-0178: what Auto means on Intel, qwen4_fit.mtp_auto_off_build)
 QWEN4_PLAIN_SYCL_UNKNOWN = "On Intel Arc, Auto starts this build with plain decoding with lookup; Drafting MTP turns the draft layer on"      # (the card's memory is not known)
 
@@ -1361,6 +1362,8 @@ QWEN4_PLAIN_SYCL_UNKNOWN = "On Intel Arc, Auto starts this build with plain deco
 def qwen4_plain_note(backend: str | None, model_name: str | None = None, vram_mib: float | None = None) -> str:
     """The words of an Auto that starts plain.  CUDA: the experts do not all fit the card (QWEN4_PLAIN).  Intel Arc: the true reason of that build and card: the build does not fit the card with the draft layer
     (QWEN4_SYCL_NOFIT, a named MTP is not started either), or it fits and plain decoding with lookup is as fast as the draft layer (every Unsloth build, Ultra: QWEN4_PLAIN_SYCL), or the card is not known."""
+    if str(backend or "").strip().lower() == "hip":
+        return QWEN4_PLAIN_HIP
     if str(backend or "").strip().lower() != "sycl":
         return QWEN4_PLAIN
     if not vram_mib:
@@ -2082,7 +2085,8 @@ def _host_platform() -> str:
 def qwen4_auto_plain(backend: str | None, model_name: str | None, vram_mib: float | None) -> bool:
     """Does Auto mean no drafter for this Qwen4 build on this card: the build is in qwen4_fit.MTP_AUTO_OFF_BUILDS (Ultra), the engine is CUDA and the card (the ONE card of the start, MiB; None = not known,
     several cards or a shared-memory chip: not known to be short) holds less than the Control's own fit number for the whole build.  Only Auto: Drafting MTP by name always starts the drafter.
-    Intel Arc (sycl) has its own rule (qwen4_fit.mtp_auto_off_build): plain unless the build is a GSQ-RCO build or Compact / Balanced AND the card holds it; a card not known counts as not holding it."""
+    Intel Arc (sycl) has its own rule (qwen4_fit.mtp_auto_off_build): plain unless the build is a GSQ-RCO build or Compact / Balanced AND the card holds it; a card not known counts as not holding it.
+    AMD (hip) too: a .strata tier whose experts spill out of the card is plain (qwen4_fit.HIP_SPILL_PLAIN_WHY)."""
     if str(backend or "").strip().lower() == "sycl":
         try:
             from strata_control import qwen4_family, qwen4_fit

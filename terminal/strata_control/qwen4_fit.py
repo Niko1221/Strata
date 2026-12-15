@@ -739,6 +739,11 @@ def sycl_auto_mtp_need_gib(build) -> float | None:
 #: gguf_plan (GGUF builds), both at the default context with an int8 K/V cache.  An unknown card (no video memory read) keeps what it did before.
 QWEN4_DFLASH2_BYTES = 1_610_612_736       # the DFlash2 drafter on the card: its pack (0.4 GB, drafting.QWEN4_PACK_BYTES) + the tap and window buffers of the verify (1.1 GB, an ESTIMATE kept on the safe side: UD-Q6_K_XL on a 32 GB card must come out as "does not fit")
 SYCL_NOFIT_NOTE = "The draft layer is off for this build on this card: it does not fit in video memory, and on Intel Arc that changes the answers."
+#: AMD (hip): a .strata tier runs on strata-q4-lite (main_by_default), and where its experts spill out of the card's video memory (the card holds less than vram_need_gib at 128K, int8 K/V, with the draft
+#: layer) Auto starts it plain (MEASURED 2026-12-15, AMD-ONE, boxia RX 6700 XT 12 GB, Compact v3, the Control's own argv, 3 interleaved pairs, 200 tokens: no MTP 26.41 / MTP --spec 2 26.98 tok/s at a 127-token
+#: chat (x1.02), 25.71 / 24.94 at a 4K prompt (x0.97, 0 of 3 rounds faster), and the greedy ids at 4K differed from plain in 2 of 3 rounds).  Drafting MTP by name (or --mtp on) still starts it; a card that
+#: holds the whole tier, a unified pool (Strix Halo) and a card whose memory could not be read keep Auto on.
+HIP_SPILL_PLAIN_WHY = "its experts do not all fit this card, and on AMD the draft layer brought no speed there and can change the answer on long prompts"
 
 
 def sycl_drafter_need_gib(build, drafter: str = "mtp") -> float | None:
@@ -761,11 +766,16 @@ def sycl_drafter_unfit(build, vram_gib, drafter: str = "mtp") -> bool:
 
 def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
     """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None.
-    On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build)."""
+    On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build).
+    On AMD (hip, where a .strata tier runs on strata-q4-lite: main_by_default): see HIP_SPILL_PLAIN_WHY (a card that cannot be read keeps the draft layer, as before)."""
     if str(backend or "").lower() == "sycl":
         need = sycl_auto_mtp_need_gib(build)
         if need is None or not vram_gib or float(vram_gib) < need:
             return SYCL_AUTO_PLAIN_WHY
+        return None
+    if str(backend or "").lower() == "hip":
+        if build in BUILD_BYTES and not main_by_default("hip") and vram_gib and float(vram_gib) < vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8"):
+            return HIP_SPILL_PLAIN_WHY
         return None
     why = MTP_AUTO_OFF_BUILDS.get(build or "")
     if not why or str(backend or "").lower() != "cuda" or not vram_gib:

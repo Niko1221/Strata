@@ -23,7 +23,7 @@ class AutoRule(unittest.TestCase):
             for vram in (None, 0, 0.0):
                 self.assertTrue(qwen4_fit.mtp_auto_on(vram, False, "Compact", None, be), (be, vram))
             self.assertFalse(qwen4_fit.mtp_auto_on(4.0, False, "Compact", None, be), be)          # a card known to be small: off, as before
-            self.assertTrue(qwen4_fit.mtp_auto_on(12.0, False, "Compact", None, be), be)
+            self.assertTrue(qwen4_fit.mtp_auto_on(24.0, False, "Compact", None, be), be)               # (12 GB on hip: Compact spills, plain under Auto: test_qwen4_hip_spill_plain.py)
 
     def test_the_other_rules_are_unchanged(self):
         self.assertFalse(qwen4_fit.mtp_auto_on(None))                                      # no backend named: as before

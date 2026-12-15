@@ -373,24 +373,24 @@ class Install(unittest.TestCase):
     def test_a_tier_that_is_on_the_disk_never_fetches_the_draft_layer_with_drafting_auto(self):
         seed = (qwen4_family.build_file("Balanced"), qwen4_family.ple_file("Q4"))
         with mock.patch.object(setup, "qwen4_main_repairs_drafter", return_value=False):            # where Auto does not mean the MTP: the 0.2.28 rule as it was
-            rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed)
+            rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", vram_gb=32.0, seed=seed)
         self.assertEqual(rc, 0)
         self.assertNotIn(qwen4_family.MTP_FILE, fetched)
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
         with mock.patch.object(setup, "qwen4_main_repairs_drafter", return_value=True):             # the owner's repair (0.2.32): Auto means the MTP here and the file is missing: fetched once
-            rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed)
+            rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", vram_gb=32.0, seed=seed)
         self.assertEqual(rc, 0)
         self.assertIn(qwen4_family.MTP_FILE, fetched)
         self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any("The draft layer (MTP) is missing; downloading it once" in s for s in says), says)
-        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed, mtp="on")          # named: fetched
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", vram_gb=32.0, seed=seed, mtp="on")          # named: fetched
         self.assertIn(qwen4_family.MTP_FILE, fetched)
         self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
-        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", seed=seed + (qwen4_family.MTP_FILE,))   # already here: used, not fetched
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", vram_gb=32.0, seed=seed + (qwen4_family.MTP_FILE,))   # already here: used, not fetched
         self.assertNotIn(qwen4_family.MTP_FILE, fetched)
         self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
-        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4")                                  # a fresh download: fetched
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", vram_gb=32.0)                                  # a fresh download: fetched
         self.assertIn(qwen4_family.MTP_FILE, fetched)
 
     def test_a_gsq_rco_install_from_the_0_2_28_app_is_refused_in_plain_words(self):
@@ -404,7 +404,7 @@ class Install(unittest.TestCase):
 
     @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_config_is_what_serve_and_the_launcher_read(self):
-        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4")
+        rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4", vram_gb=32.0)
         self.assertEqual(rc, 0)
         cfg = w["cfg"]
         self.assertEqual((cfg["arch"], cfg["exe"], cfg["model_name"], cfg["drafting"]), (qwen4_family.ARCH, "component:strata-q4-lite", "qwen4-35b-a3b-balanced", "off"))
@@ -1242,7 +1242,7 @@ class StrataFlagsComing(unittest.TestCase):
     """A .strata build while the engine takes no --mtp, --vision or --loop: no flag, no key, no file, one plain sentence."""
 
     def test_the_install_leaves_out_what_the_engine_does_not_take(self):
-        rc, w, says, fetched, _ = Install.run_install(Install())
+        rc, w, says, fetched, _ = Install.run_install(Install(), model="Compact")          # (Compact holds the default 24 GB card: Auto keeps the draft layer on AMD, qwen4_fit.HIP_SPILL_PLAIN_WHY)
         cfg = w["cfg"]
         for flag in ("--native", "--ctx", "--vision", "--mtp", "--spec", "--loop", "--loop-file"):
             self.assertNotIn(flag, cfg["args"], flag)                           # the sidecar is a config key, never a flag in "args"
@@ -1257,10 +1257,17 @@ class StrataFlagsComing(unittest.TestCase):
 
     def test_the_draft_layer_follows_the_card_and_the_word(self):
         """MTP Auto is on for a card of 6 GB or more (the owner's rule), off below; `--mtp off` always wins; no --embed-host anywhere (Q4-CORE #56)."""
-        _, w, _, fetched, _ = Install.run_install(Install(), vram_gb=8.0)
+        _, w, _, fetched, _ = Install.run_install(Install(), model="Compact", vram_gb=24.0)          # (a card that holds the tier: on AMD a spilled tier is plain under Auto, qwen4_fit.HIP_SPILL_PLAIN_WHY)
         self.assertIn(qwen4_family.MTP_FILE, fetched)
         self.assertEqual(w["cfg"][qwen4_family.MTP_MODE_KEY], "auto")
         self.assertNotIn("--embed-host", w["cfg"]["args"])
+        _, w, says, fetched, _ = Install.run_install(Install(), model="Compact", vram_gb=8.0)          # AMD, Compact spills an 8 GB card: Auto is off, said once (qwen4_fit.HIP_SPILL_PLAIN_WHY)
+        self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any(qwen4_fit.HIP_SPILL_PLAIN_WHY in s for s in says), says)
+        _, w, says, fetched, _ = Install.run_install(Install(), model="Balanced")                       # Balanced on the default 24 GB AMD card: spills, Auto is off
+        self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         _, w, says, fetched, _ = Install.run_install(Install(), vram_gb=4.0)                 # under 6 GB: Auto is off
         self.assertNotIn(qwen4_family.MTP_FILE, fetched)
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
