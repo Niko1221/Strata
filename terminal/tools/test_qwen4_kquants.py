@@ -23,8 +23,8 @@ from strata_control import model_scan, qwen4_family as F, qwen4_fit  # noqa: E40
 
 KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")
 #: the makers' files (first read 2026-12-14): the API's sizes and LFS SHA-256; the repo and revision are qwen4_family.KQ_REPO / KQ_REVISION
-PINS = {"GSQ-RCO-Q3_K_XXS": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, "a14506ffd049926cfa7e3b15992c7c190759c1e1170f728fd7d33055f3e731bd"),
-        "GSQ-RCO-Q3_K": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16_614_736_160, "a1c3c47b3c37f4163e7618c92d5b2acab8d0d41300593e84bfaf1ad80bb7d06b"),
+PINS = {"GSQ-RCO-Q3_K_XXS": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, "34b840dd43e0fe8a261718571c7e0d114a201cdf2369e2bdbe492ee292d1a6fe"),
+        "GSQ-RCO-Q3_K": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16_614_736_160, "9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5"),
         "GSQ-RCO-Q3_K_XL": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf", 18_772_705_568, "4e2eb154f46317735a9d6ab93e6dc20526b648d2e3840ce6e8e543e8dbd735ad"),
         "GSQ-RCO-Q4_K_S": ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 20_924_383_520, "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374")}
 BF16 = ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49")

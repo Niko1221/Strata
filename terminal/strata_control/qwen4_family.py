@@ -1398,8 +1398,8 @@ UKIS_BUILDS = ("UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO
 #: pinned by size and SHA-256, so the same files under another repo need only these two lines changed.  KQ_PUBLIC: the repo is private until the makers publish it; while False the four builds are never offered
 #: (gsq_hidden says why) and setup takes them only from files already on the disk (--gguf-dir): the released app never downloads from a private repo, and no token is ever used or stored by Strata.
 KQ_BUILDS = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")
-KQ_REPO = "helcig/qwen4-35B-kquants"
-KQ_REVISION = "76f53b1eebc5985e32b8d67c066b68b62d817a08"     # 2026-12-14 (lastModified 17:08:55Z): the four shard-1 files and the picture reader
+KQ_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+KQ_REVISION = "fb2076cf859b596140ca665b2f51b4d5ed91568d"     # ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (public; lastModified 2026-12-15T17:29:42.000Z): the four shard-1 files
 KQ_PUBLIC = True
 KQ_NOT_PUBLIC = "this build is not published yet; it is offered once its makers publish the files"
 #: The kquants' own picture reader (mmproj-Qwen4-35B-A3B-BF16.gguf in KQ_REPO): tensor-identical to the pinned Unsloth mmproj-BF16.gguf (same 334 tensors, types, offsets and data bytes; only general.name, the tags and
@@ -1526,12 +1526,12 @@ GGUF_QUANTS = {
     "GSQ-RCO-Q3_K_XXS": {"title": "GSQ-RCO-Q3_K_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 3.0 bits per weight: small, for 16 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 16.5,
                          "trunk_view": 13_973_740_864, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.00, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                          "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
-                         "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, "a14506ffd049926cfa7e3b15992c7c190759c1e1170f728fd7d33055f3e731bd"),
+                         "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, "34b840dd43e0fe8a261718571c7e0d114a201cdf2369e2bdbe492ee292d1a6fe"),
                          "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf"},
     "GSQ-RCO-Q3_K": {"title": "GSQ-RCO-Q3_K (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 3.5 bits per weight: a balance of size and quality for 16 to 24 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
                      "trunk_view": 16_127_950_144, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                      "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
-                     "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16_614_736_160, "a1c3c47b3c37f4163e7618c92d5b2acab8d0d41300593e84bfaf1ad80bb7d06b"),
+                     "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16_614_736_160, "9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5"),
                      "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf"},
     "GSQ-RCO-Q3_K_XL": {"title": "GSQ-RCO-Q3_K_XL (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 4.0 bits per weight: higher quality, for 24 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 20.0, "extra_gb": 21.5,
                         "trunk_view": 18_285_919_552, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 4.00, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
