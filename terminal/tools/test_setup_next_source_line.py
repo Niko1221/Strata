@@ -136,7 +136,7 @@ class TheFallbackPath(unittest.TestCase):
         self.assertIsNone(got)
         text = "\n".join(lines)
         self.assertEqual(text.count("[X]  cannot reach"), 2)
-        self.assertIn("could not be fetched: pictures is off", text)
+        self.assertIn("could not be fetched: going on without pictures", text)
         self.assertNotIn(STOP, text)
         self.assertNotIn("error", events)
 

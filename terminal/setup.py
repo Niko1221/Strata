@@ -13183,13 +13183,13 @@ def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, ex
     if found is not None and (own or qwen4_have(a, found)):
         return found
     if own:
-        warn(f"{name} is not beside your file: {what or name} is off (put it in {folder} to use it)")
+        warn(f"{name} is not beside your file: going on without {what or name} (put it in {folder} to use it)")
         return None
     try:
         with fail_carries_on():
             return qwen4_fetch(a, name, folder, False)
     except SystemExit:
-        warn(f"{name} could not be fetched: {what or name} is off (run this again when a source has it, or put the file in {folder})")
+        warn(f"{name} could not be fetched: going on without {what or name} (run this again when a source has it, or put the file in {folder})")
         return None
 
 
