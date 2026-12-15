@@ -357,5 +357,44 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertIn("--mtp", argv_g_miss)
 
 
+class Qwen4Dflash2ReasonTests(unittest.TestCase):
+    """0.2.33 (owner: everyone can select DFlash2): the menu never hides DFlash2; where it cannot run, Control gives one line why."""
+
+    def test_no_reason_where_it_can_run(self) -> None:
+        with mock.patch.object(qwen4_family, "dflash2_ready", return_value=True):
+            for be, arch in (("cuda", "sm_120"), ("hip", "gfx1201"), ("metal", None), ("sycl", None), ("cuda", "sm_61")):
+                self.assertIsNone(qwen4_family.dflash2_reason("GSQ-RCO-Q4_K_S", be, [arch] if arch else None), (be, arch))
+
+    def test_reason_follows_the_gate_per_backend(self) -> None:
+        with mock.patch.object(qwen4_family, "dflash2_ready", return_value=False):
+            cases = {("cuda", "sm_61"): qwen4_family.DF2_REASON_OLD_NVIDIA, ("cuda", "sm_70"): qwen4_family.DF2_REASON_OLD_NVIDIA,
+                     ("cuda", "sm_120"): qwen4_family.DF2_REASON_ENGINE, ("cuda", None): qwen4_family.DF2_REASON_ENGINE,
+                     ("hip", "gfx1030"): qwen4_family.DF2_REASON_AMD, ("hip", "gfx1100"): qwen4_family.DF2_REASON_AMD,
+                     ("metal", None): qwen4_family.DF2_REASON_MAC, ("sycl", None): qwen4_family.DF2_REASON_ENGINE}
+            for (be, arch), want in cases.items():
+                for build in ("GSQ-RCO-Q4_K_S", "UD-Q4_K_XL", "Compact"):
+                    self.assertEqual(qwen4_family.dflash2_reason(build, be, [arch] if arch else None), want, (build, be, arch))
+
+    def test_every_reason_is_one_short_line_and_unknown_builds_have_none(self) -> None:
+        for line in (qwen4_family.DF2_REASON_AMD, qwen4_family.DF2_REASON_MAC, qwen4_family.DF2_REASON_OLD_NVIDIA,
+                     qwen4_family.DF2_REASON_ENGINE, qwen4_family.DF2_REASON_OTHER):
+            self.assertTrue(line.endswith(".") and "\n" not in line and len(line) <= 80, line)
+            self.assertIn("DFlash2", line)
+        self.assertIsNone(qwen4_family.dflash2_reason("not-a-build", "hip", ["gfx1100"]))
+
+    def test_the_catalog_passes_the_card_class_to_the_gate_and_carries_the_note(self) -> None:
+        """tools/strata_mcp.py: sm_NN on NVIDIA, the gfx name on AMD (AMD-ONE's per-class gate reads it), and the note next to dflash2_ready."""
+        here = Path(__file__).resolve()
+        root = next(p for p in here.parents if (p / "tools" / "strata_mcp.py").is_file())
+        text = (root / "tools" / "strata_mcp.py").read_text(encoding="utf-8")
+        self.assertIn('"dflash2_note": qwen4_family.dflash2_reason(build, backend, self._qwen4_df2_archs(backend, arch)),', text)
+        self.assertIn('"dflash2_ready": qwen4_family.dflash2_ready(build, backend, self._qwen4_df2_archs(backend, arch)),', text)
+        self.assertIn('return [str(arch).split(":")[0].lower()]', text)
+
+    def test_the_real_gate_on_a_closed_card_gives_a_reason(self) -> None:
+        """Without mocks: an NVIDIA card below sm_75 is closed today (drafting.qwen4_cuda_arch_ok), so it gets the older-card line."""
+        self.assertEqual(qwen4_family.dflash2_reason("GSQ-RCO-Q4_K_S", "cuda", ["sm_61"]), qwen4_family.DF2_REASON_OLD_NVIDIA)
+
+
 if __name__ == "__main__":
     unittest.main()
