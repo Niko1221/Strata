@@ -1243,7 +1243,7 @@ class Strata:
                 continue
             no_vis = files_here(S, family, model, base, vision=False)
             if no_vis and no_vis.get("complete"):
-                with_vis = files_here(S, family, model, base, vision=True)
+                with_vis = files_here(S, family, model, base, vision=True, backend=getattr(self, "_q4_row_backend", None))
                 return True, (with_vis.get("left_gb") if with_vis else 0.0)
         return False, None
 
@@ -2498,9 +2498,11 @@ def shard_gaps(ggufs) -> list:
     return gaps
 
 
-def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, names=None, ple=None) -> list:
+def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, names=None, ple=None, backend=None) -> list:
     """The files setup fetches for one install, with the sizes it can know before the download starts:
     [{path, bytes|None, role}] where role is "model" (the shards or the pack's files) or "vision" (the picture reader).
+    `backend`: the engine backend of this PC's card (Qwen4Strata.qwen4_backend); a Qwen4 .strata tier lists its Vision shard only where that backend's engine reads pictures for it
+    (qwen4_family.vision_ready: an AMD tier on strata-q4-lite only with an engine that has it).  None = this machine's default (Metal on a Mac, else as on NVIDIA).
     Empty when the setup module cannot say (the caller then falls back to the folder scan)."""
     out = []
     try:
@@ -2533,7 +2535,8 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, n
                     out.append({"path": str(folder / name), "bytes": qwen4_family.size_in(folder, name), "role": "vision" if name == qwen4_family.VISION_FILE else "model"})
                 return out
             ple = "Q8" if (folder / qwen4_family.PLE_FILES["Q8"]).is_file() and not (folder / qwen4_family.PLE_FILES["Q4"]).is_file() else qwen4_family.DEFAULT_PLE
-            for name in qwen4_family.files_of(model, vision=bool(vision) and qwen4_family.vision_ready(model, "metal" if sys.platform == "darwin" else None), mtp=False, ple=ple):      # the MTP sidecar is optional (`--mtp off` leaves it out): not checked here
+            be = backend or ("metal" if sys.platform == "darwin" else None)
+            for name in qwen4_family.files_of(model, vision=bool(vision) and qwen4_family.vision_ready(model, be), mtp=False, ple=ple):      # the MTP sidecar is optional (`--mtp off` leaves it out): not checked here
                 role = "vision" if name == qwen4_family.VISION_FILE else ("ple" if name == qwen4_family.PLE_FILES[ple] else "model")
                 out.append({"path": str(folder / name), "bytes": qwen4_family.size_in(folder, name), "role": role})
             return out
@@ -2568,11 +2571,11 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, n
     return out
 
 
-def files_here(S, family: str, model: str, models_dir: Path, vision: bool) -> dict | None:
+def files_here(S, family: str, model: str, models_dir: Path, vision: bool, backend=None) -> dict | None:
     """What of an install's files is already on this computer, from the pinned sizes setup checks them against (setup.fam_pin; the picture reader's pin):
     {"complete": every file is there whole (no .part, the pinned size), "left_gb": what is still to download, "total_gb"}.  "complete" is the cheap size check;
     setup still hashes the files before it counts them (the check the app calls "checking files").  None when the files or their sizes cannot be named."""
-    files = expected_files(S, family, model, models_dir, vision)
+    files = expected_files(S, family, model, models_dir, vision, backend=backend)
     if not files:
         return None
     fam = getattr(S, "FAMILIES", {}).get(family) or {}
@@ -3652,11 +3655,12 @@ class Tools:
         here = None                                   # the page's "already on this computer": the files whole, by the pinned sizes (a local folder: not asked)
         if not gguf_dir and not arc and s.setup_module() is not None:
             try:
-                here = files_here(s.setup_module(), family, model, target / "models", vision in ("yes", "gpu", "cpu"))
+                here = files_here(s.setup_module(), family, model, target / "models", vision in ("yes", "gpu", "cpu"), backend=s.qwen4_backend(s.engine_gpus(hw)) if md.get("qwen4") else None)
             except Exception:                           # noqa: BLE001 - a hint for the page: never break the plan
                 here = None
         plan = {"title": f"{families[family]['title']} {model}", "family": family, "model": model,
                 "context": context, "images": vision or "no", "download_gb": md["download_gb"], "install_names": md.get("qwen4_names"), "ple": ple,
+                "qwen4_backend": s.qwen4_backend(s.engine_gpus(hw)) if md.get("qwen4") else None,
                 "partly_downloaded": partly, "files_complete": here["complete"] if here else None,
                 "download_left_gb": here["left_gb"] if here else None, "ram": fit, "data_folder": str(target), "model_folder": str(have_dir),
                 "disk_free_gb": free,
@@ -3712,7 +3716,7 @@ class Tools:
         files = []
         if s.setup_module() is not None and folder:     # every file of this install, for a progress that counts all the parts
             files = expected_files(s.setup_module(), plan["family"], plan["model"], Path(folder).parent,
-                                   plan.get("images") in ("yes", "gpu", "cpu"), names=plan.get("install_names"), ple=plan.get("ple"))
+                                   plan.get("images") in ("yes", "gpu", "cpu"), names=plan.get("install_names"), ple=plan.get("ple"), backend=plan.get("qwen4_backend"))
         s.save_state("install", {"job": job_id, "pid": p.pid, "ident": ident, "log": str(log_path),
                                  "model": plan["model"], "family": plan["family"], "folder": folder, "files": files,
                                  "total_gb": plan.get("download_gb"), "run_id": plan.get("run_id"),
