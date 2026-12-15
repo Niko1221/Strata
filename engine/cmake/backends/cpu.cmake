@@ -277,6 +277,11 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_test(NAME tap_plan_test COMMAND tap_plan_test)
 endif()
 
+option(STRATA_BUILD_Q2_FIXED40 "Compile the experimental S2 fixed rows (runtime STRATA_Q2_FIXED40=1)" OFF)
+if(STRATA_CPU_X86 AND STRATA_BUILD_Q2_FIXED40)
+  set_property(SOURCE src/kernels/cpu/expert.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_BUILD_Q2_FIXED40=1)
+endif()
+
 if(STRATA_CPU_X86)
   add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
               src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/hadamard.cpp)
@@ -638,6 +643,11 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(expert_multi_test PRIVATE strata_kernels_cpu)
   add_test(NAME expert_multi_test COMMAND expert_multi_test)
   set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)   # no AVX-512: skipped
+  if(STRATA_CPU_X86 AND STRATA_BUILD_Q2_FIXED40)
+    set_tests_properties(expert_multi_test PROPERTIES ENVIRONMENT "STRATA_Q2_FIXED40=0")
+    add_test(NAME expert_multi_fixed40 COMMAND expert_multi_test)
+    set_tests_properties(expert_multi_fixed40 PROPERTIES ENVIRONMENT "STRATA_Q2_FIXED40=1" SKIP_RETURN_CODE 77)
+  endif()
 
   # PR #706: the opt-in AVX-2 Q2_0 bit-plane kernel (STRATA_Q2_BITPLANE=1) against the legacy one, bitwise alone/window
   if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|x64|X86")
