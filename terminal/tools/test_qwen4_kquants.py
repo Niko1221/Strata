@@ -22,8 +22,6 @@ import setup  # noqa: E402
 from strata_control import model_scan, qwen4_family as F, qwen4_fit  # noqa: E402
 
 KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")
-#: the kquants offered on a Mac: the two that loaded and answered on the M5 Max (2026-12-15, QUANTS-RESULTS "Final Mac live check"); Q3_K and Q3_K_XL wait for their own check
-METAL_KQ = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q4_K_S")
 #: the makers' files (first read 2026-12-14): the API's sizes and LFS SHA-256; the repo and revision are qwen4_family.KQ_REPO / KQ_REVISION
 PINS = {"GSQ-RCO-Q3_K_XXS": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, "a14506ffd049926cfa7e3b15992c7c190759c1e1170f728fd7d33055f3e731bd"),
         "GSQ-RCO-Q3_K": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16_614_736_160, "a1c3c47b3c37f4163e7618c92d5b2acab8d0d41300593e84bfaf1ad80bb7d06b"),
@@ -94,20 +92,19 @@ class Offer(unittest.TestCase):
     def test_once_public_they_run_on_nvidia_amd_intel_and_a_mac_with_the_new_engine(self):
         with mock.patch.object(F, "KQ_PUBLIC", True), engine(None):
             for be in ("cuda", "hip", "sycl", "metal"):                                          # no engine installed: offered (the install brings the current one)
-                these = METAL_KQ if be == "metal" else KQ
-                self.assertEqual([b for b in these if F.gsq_hidden(b, be)], [], be)
-                self.assertTrue(set(these) <= set(F.offered_builds(be)), be)
-            self.assertEqual([b for b in KQ if "metal" in F.GGUF_QUANTS[b]["backends"]], list(METAL_KQ))
-            self.assertFalse({"GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL"} & set(F.offered_builds("metal")))       # not yet checked on a Mac: not offered there
+                self.assertEqual([b for b in KQ if F.gsq_hidden(b, be)], [], be)
+                self.assertTrue(set(KQ) <= set(F.offered_builds(be)), be)
+            for b in KQ:
+                self.assertIn("metal", F.GGUF_QUANTS[b]["backends"], b)
             self.assertIs(F.ENGINE_FEATURE_MIN["metal_kquants"], F.METAL_KQ_ENGINE)            # THE one constant: the 0.2.32 Metal engine's version
         old = ".".join(F.METAL_KQ_ENGINE.split(".")[:-1] + [str(int(F.METAL_KQ_ENGINE.split(".")[-1]) - 1)])
         with mock.patch.object(F, "KQ_PUBLIC", True):
             with engine(old):                                                                     # an older Mac engine refuses their Q2_K / IQ4_XS experts at load
-                for b in METAL_KQ:
+                for b in KQ:
                     self.assertEqual(F.gsq_hidden(b, "metal"), f"This build needs engine {F.METAL_KQ_ENGINE} or newer; update Strata first", b)
                 self.assertFalse(set(KQ) & set(F.offered_builds("metal")))
             with engine(F.METAL_KQ_ENGINE):
-                self.assertEqual([b for b in METAL_KQ if F.gsq_hidden(b, "metal")], [])
+                self.assertEqual([b for b in KQ if F.gsq_hidden(b, "metal")], [])
             with mock.patch.dict(F.ENGINE_FEATURE_MIN, {"metal_kquants": None}), engine(None):     # None: never on a Mac
                 self.assertTrue(all(F.gsq_hidden(b, "metal") for b in KQ))
             with mock.patch.dict(F.ENGINE_FEATURE_MIN, {"metal_kquants": "9.9.9"}), engine("1.0.0"):  # the Mac takes its own minimum, not the CUDA one
