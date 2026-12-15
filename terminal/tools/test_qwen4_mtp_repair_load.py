@@ -79,7 +79,8 @@ class Needed(unittest.TestCase):
             for why, c in cases.items():
                 self.assertFalse(Q.needed(c, vram_gib=BIG), why)
             self.assertFalse(Q.needed(cfg, vram_gib=4.0), "a card under 6 GB: Auto means no MTP")
-            self.assertFalse(Q.needed(cfg, vram_gib=None), "several cards or an unknown card: nothing is asked")
+            self.assertTrue(Q.needed(cfg, vram_gib=None), "an unknown card on CUDA / HIP: Auto keeps the MTP (qwen4_fit.mtp_auto_on), so it is repaired too")
+            self.assertFalse(Q.needed({**cfg, "backend": "sycl"}, vram_gib=None), "Intel Arc's own rule: unknown memory stays plain")
             self.assertFalse(Q.needed(main_config(root, "Ultra"), vram_gib=BIG), "Ultra on a 24 GB card: Auto is plain there")
             self.assertTrue(Q.needed(main_config(root, "Ultra"), vram_gib=48.0))
             self.assertFalse(Q.needed({**cfg, "backend": "sycl"}, vram_gib=16.0), "Intel Arc: Compact needs a card that holds it with the drafter")

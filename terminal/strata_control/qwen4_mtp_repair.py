@@ -120,8 +120,8 @@ def needed(cfg: dict | None, *, vram_gib: float | None, unified: bool = False, c
         build = F.build_of_config(cfg)
         backend = str(cfg.get("backend") or ("metal" if route == "metal" else "cuda")).strip().lower()
         unified = unified or route == "metal"
-        if not unified and not vram_gib:
+        if not unified and not vram_gib and backend not in ("cuda", "hip"):
             return False
-        return bool(qwen4_fit.mtp_auto_on(None if unified else float(vram_gib), unified, build, card_name, backend))
+        return bool(qwen4_fit.mtp_auto_on(None if unified or not vram_gib else float(vram_gib), unified, build, card_name, backend))      # unknown memory on a CUDA / HIP card: Auto keeps the MTP (mtp_auto_on)
     except Exception:                                          # noqa: BLE001 - a question asked before a start is never a reason to stop it
         return False

@@ -828,7 +828,13 @@ def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None
         return True
     if mtp_auto_off_card(card_name) is not None or mtp_auto_off_build(build, vram_gib, backend) is not None:
         return False
+    if not vram_gib and str(backend or "").lower() in ("cuda", "hip"):         # a discrete card whose memory could not be read: on (never a silent off; setup says VRAM_UNKNOWN_MTP_LINE)
+        return True
     return bool(vram_gib) and float(vram_gib) >= MTP_AUTO_MIN_VRAM_GIB
+
+
+#: The line setup says when the card's memory could not be read and Drafting Auto keeps the draft layer on (mtp_auto_on).
+VRAM_UNKNOWN_MTP_LINE = "Graphics memory could not be read; the draft layer (MTP) stays on (Drafting Auto). Choose Drafting Off if this card has under 6 GB."
 
 
 def mtp_mode_resolved(word: str | None, vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None, backend: str | None = None) -> str:

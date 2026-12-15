@@ -14034,6 +14034,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if mtp_mode == "auto" and sidecar_path is None and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name"), backend):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*); an explicit sidecar keeps MTP enabled unless --mtp off
         mtp_mode = "off"
         say("  " + qwen4_fit.mtp_auto_note(vram_gib, (gpu or {}).get("name"), model, backend))
+    elif mtp_mode == "auto" and sidecar_path is None and not unified and not vram_gib and str(backend or "").lower() in ("cuda", "hip"):
+        say("  " + qwen4_fit.VRAM_UNKNOWN_MTP_LINE)                                    # the card's memory could not be read: Auto keeps the draft layer (qwen4_fit.mtp_auto_on), said once
     elif mtp_mode == "on" and backend == "sycl" and not unified and qwen4_fit.sycl_drafter_unfit(model, vram_gib, "mtp"):          # Intel Arc: a draft layer asked for by name that does not fit the card changes the answers: off
         mtp_mode = "off"
         say("  " + qwen4_fit.SYCL_NOFIT_NOTE)
