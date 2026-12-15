@@ -22,7 +22,7 @@ const until = async (cond, what) => { for (let i = 0; i < 600; i++) { if (cond()
 
 const WORDS = n => `Preparing the model for the faster engine (one time, about ${n} min)`;
 const OK_MOVE = { build: 'Compact', minutes: 3, pictures: true, need_gb: 9.4, free_gb: 70, ok: true, reason: null, note: null, converted: false };
-const SHORT_MOVE = { ...OK_MOVE, ok: false, reason: 'disk', free_gb: 4, note: 'The faster engine needs 9 GB of free disk space once, and 4 GB is free on C:. The model keeps running as it is; free some space, then press Load again.' };
+const SHORT_MOVE = { ...OK_MOVE, ok: false, reason: 'disk', free_gb: 4, note: 'The faster engine needs 9 GB of free disk space once, and 4 GB is free on C:. Nothing was changed; free some space, then press Load again.' };
 
 /** A 0.2.31-shaped install: a v2 Compact with pictures on strata-q4-lite. `move` is what Control's installed row says; `moveToMain` what Control does for the move (undefined: the default success that rewrites the config to the main route). */
 function fixture({ move = OK_MOVE, moveToMain = undefined } = {}) {
@@ -195,7 +195,7 @@ test('a short disk: the move does not start, no conversion is asked of Control, 
 });
 
 test('a move that did not happen (Control says moved false) ends the job with its sentence, the model is not started on a half state and the run config is as it was', async () => {
-  const f = fixture({ moveToMain: async () => ({ ok: true, event: 'result', moved: false, needed: true, failed: true, reason: 'convert', note: 'The model could not be prepared for the faster engine (disk full). It keeps running as it is, and the next Load tries again.' }) });
+  const f = fixture({ moveToMain: async () => ({ ok: true, event: 'result', moved: false, needed: true, failed: true, reason: 'convert', note: 'The model could not be prepared for the faster engine (disk full). Nothing was changed, and the next Load tries again.' }) });
   try {
     await f.native.refresh(true);
     const before = readFileSync(f.configPath, 'utf8');
@@ -286,8 +286,8 @@ test('the words the page shows (the minutes sentence and Control\'s short-disk a
   assert.ok(py.includes('PREPARING = "Preparing the model for the faster engine (one time, about {n} min)"'));
   const en = JSON.parse(rf(join(root0, 'src/locales/upd-en.json'), 'utf8'));
   const sentences = ['Preparing the model for the faster engine (one time, about {0} min)',
-    'The faster engine needs {0} GB of free disk space once, and {1} GB is free on {2}. The model keeps running as it is; free some space, then press Load again.',
-    'The faster engine needs the picture reader and the picture file, and one of them is not here. The model keeps running as it is; update the engine in Settings, then press Load again.'];
+    'The faster engine needs {0} GB of free disk space once, and {1} GB is free on {2}. Nothing was changed; free some space, then press Load again.',
+    'The faster engine needs the picture reader and the picture file, and one of them is not here. Nothing was changed; update the engine in Settings, then press Load again.'];
   for (const text of sentences) {
     const key = Object.keys(en).find(k => en[k] === text);
     assert.ok(key, `"${text}" has a key`);
@@ -299,6 +299,6 @@ test('the words the page shows (the minutes sentence and Control\'s short-disk a
   }
   // Control's own text (python) is the English sentence with its numbers in the slots
   assert.ok(py.includes('The faster engine needs {need / 1e9:.0f} GB of free disk space once, and {(free_bytes or 0) / 1e9:.0f} GB is free on {_drive(folder)}. '));
-  assert.ok(py.includes('"The model keeps running as it is; free some space, then press Load again."'));
-  assert.ok(py.includes('The faster engine needs the picture reader and the picture file, and one of them is not here. The model keeps running as it is; update the engine in Settings, then press Load again.'));
+  assert.ok(py.includes('"Nothing was changed; free some space, then press Load again."'));
+  assert.ok(py.includes('The faster engine needs the picture reader and the picture file, and one of them is not here. Nothing was changed; update the engine in Settings, then press Load again.'));
 });

@@ -116,7 +116,7 @@ class V3UpdateOnTheModelScreen(Base):
 
         def run_update(path, on_event=None, proc_holder=None):
             calls.append(path)
-            return {"updated": False, "note": "Not enough free disk space for the update: it needs about 18.3 GB and 4.0 GB are free. The model keeps running as it is."}
+            return {"updated": False, "note": "Not enough free disk space for the update: it needs about 18.3 GB and 4.0 GB are free. Nothing was changed."}
 
         async def case(app, pilot, ctx):
             await on_compact(app, pilot)

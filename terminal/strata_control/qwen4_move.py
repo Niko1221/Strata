@@ -142,9 +142,9 @@ def of_config(cfg, *, env: dict | None = None, components=None, vram_gib=None, r
         note = None
         if reason == "disk":
             note = (f"The faster engine needs {need / 1e9:.0f} GB of free disk space once, and {(free_bytes or 0) / 1e9:.0f} GB is free on {_drive(folder)}. "
-                    "The model keeps running as it is; free some space, then press Load again.")
+                    "Nothing was changed; free some space, then press Load again.")
         elif reason == "reader":
-            note = "The faster engine needs the picture reader and the picture file, and one of them is not here. The model keeps running as it is; update the engine in Settings, then press Load again."
+            note = "The faster engine needs the picture reader and the picture file, and one of them is not here. Nothing was changed; update the engine in Settings, then press Load again."
         return {"needed": True, "build": build, "minutes": minutes(build), "pictures": bool(pictures), "need_gb": round(need / 1e9, 1),
                 "free_gb": None if free_bytes is None else round(int(free_bytes) / 1e9, 1), "disk_ok": bool(disk_ok), "reader_ok": bool(reader_ok),
                 "ok": reason is None, "reason": reason, "note": note, "converted": bool(done), "pictures_dropped": bool(wants_pictures and not pictures)}
