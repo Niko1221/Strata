@@ -5436,12 +5436,9 @@ work-group size if needed.
             st->memcpy(tok, hpin, 4);
             st->memcpy(pos0, hpin + 1, 4);
             chunk_pictures(p0, 1);
-            static const bool split_graph = std::getenv("STRATA_Q36_NO_SPLIT_GRAPH") == nullptr;
-            if (use_graph && split_graph && !main_hybrid && !img_active && !prof_on) {
-                graph_run(gs().g1, [&] { forward(1, p0, 0, true, false); });
-            } else {
-                forward(1, p0, 0, false, false);
-            }
+            // Eager decode: the T==1 command-graph replay (gs().g1) produced incoherent serve output on a fresh
+            // --serve --split container, so it is not used here (see the async handoff above for the remaining win).
+            forward(1, p0, 0, false, false);
             st->memcpy(host_hidden, x, (size_t) N * 4).wait_and_throw();
         } else {
             int32_t pp = (int32_t) p0;
@@ -5464,12 +5461,7 @@ work-group size if needed.
             st->memcpy(pos0, hpin + 1, 4);
             st->memcpy(x, host_hidden, (size_t) N * 4);
             chunk_pictures(p0, 1);
-            static const bool split_graph = std::getenv("STRATA_Q36_NO_SPLIT_GRAPH") == nullptr;
-            if (use_graph && split_graph && !main_hybrid && !img_active && !prof_on) {
-                graph_run(gs().g1, [&] { forward(1, p0, 1, true, false); });
-            } else {
-                forward(1, p0, 1, false, false);
-            }
+            forward(1, p0, 1, false, false);
         } else {
             int32_t pp = (int32_t) p0;
             st->memcpy(pos0, &pp, 4).wait_and_throw();
