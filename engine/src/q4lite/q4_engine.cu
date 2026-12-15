@@ -28,6 +28,7 @@
 #include "q4_specmoeoff.hpp"
 #include "q4_halo.hpp"
 #include "q4_r9700_pf.hpp"
+#include "strata/core/rtx30_q4.hpp"
 #include "q4_sublayer_mega.cuh"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
@@ -427,7 +428,13 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #if !defined(STRATA_USE_HIP)
         {
             int maj = 0;
-            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, opt.device) == cudaSuccess && maj >= 8) pf_default = 1;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, opt.device) == cudaSuccess && maj >= 8) {
+                static const bool pf_exp = [] {
+                    const char* e = std::getenv("STRATA_RTX30_Q4_PF_EXP");
+                    return e != nullptr && e[0] != '\0' && e[0] != '0';
+                }();
+                pf_default = (pf_exp && strata::core::rtx30_q4_fast(opt.device)) ? 2 : 1;
+            }
         }
 #else
         {

@@ -7,6 +7,7 @@
 #include "q4_tier.hpp"
 #include "q4_halo.hpp"
 #include "strata/core/q4_arch_switch.hpp"
+#include "strata/core/rtx30_q4.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -282,7 +283,12 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     device_ = opt.device;
     LoaderImpl L(*this, f, opt, err);
     {
-        const bool pack_on = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8");
+        static const bool pf_exp = [] {
+            const char* e = std::getenv("STRATA_RTX30_Q4_PF_EXP");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        const bool pack_on = strata::core::q4_arch_flag("STRATA_Q4_PACK_S8") ||
+                             (pf_exp && strata::core::rtx30_q4_fast(device_));
         const char* np1 = std::getenv("STRATA_Q4_NO_PACKED");
         const char* np2 = std::getenv("STRATA_Q4_NO_PACK");
         const char* pf = std::getenv("STRATA_Q4_PF_I8");

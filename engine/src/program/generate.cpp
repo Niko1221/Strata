@@ -7302,8 +7302,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_Q4S)
                 if (elay.sk) {
                     experts_ram = elay.total;
-                    // Q4S (.strata): keep --ple-gguf pinned to SSD (--ple-io direct default) unless explicitly asked.
-                    if (!(auto_ram && std::string(auto_ram) == "1")) allowed = false;
+                    // Q4S (.strata): keep --ple-gguf pinned to SSD (--ple-io direct default) unless explicitly asked
+                    // or under STRATA_RTX30_Q4=1 (exact or fast: bit-identical, saves ~3s on 32K prefill when RAM fits).
+                    if (!(auto_ram && std::string(auto_ram) == "1") && !strata::core::rtx30_q4_active()) allowed = false;
                 } else {
                     for (int64_t l = 0; l < elay.n_layers; ++l)
                         experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
