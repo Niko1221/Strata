@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.78 LANGUAGES CXX)
+project(strata VERSION 0.1.80 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -691,6 +691,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(nv8211_rule_test PRIVATE include)
   add_test(NAME nv8211_rule_test COMMAND nv8211_rule_test)
 
+  # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
+  add_executable(env_flag_test tests/core/env_flag_test.cpp)
+  target_include_directories(env_flag_test PRIVATE include)
+  add_test(NAME env_flag_test COMMAND env_flag_test)
+
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
   # keeps the selection (header-only, no GPU)
   add_executable(qsa_two_pass_test tests/prefill/qsa_two_pass_test.cpp)
@@ -738,6 +743,19 @@ if(STRATA_BUILD_TESTS)
   add_executable(run_manifest_test tests/core/run_manifest_test.cpp)
   target_include_directories(run_manifest_test PRIVATE include)
   add_test(NAME run_manifest_test COMMAND run_manifest_test)
+
+  # STRATA_KV_HOST_LAZY / STRATA_KV_HOST_SHRINK: lazy KV host pinning, shrink remap, and split host ranges (header-only, no GPU)
+  if(UNIX)
+    add_executable(kv_lazy_test tests/core/kv_lazy_test.cpp)
+    target_include_directories(kv_lazy_test PRIVATE include)
+    target_link_libraries(kv_lazy_test PRIVATE Threads::Threads)
+    add_test(NAME kv_lazy_test COMMAND kv_lazy_test)
+  endif()
+
+  # STRATA_ROPE_TABLE_SKIP=1: opt-in QSA RoPE table omission decision matrix (header-only, no GPU)
+  add_executable(rope_table_skip_test tests/core/rope_table_skip_test.cpp)
+  target_include_directories(rope_table_skip_test PRIVATE include)
+  add_test(NAME rope_table_skip_test COMMAND rope_table_skip_test)
 
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)

@@ -77,6 +77,8 @@ public:
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
+    /// Redirect the prompt compute stream (and optional dequant side stream) between idle runs (#8962).
+    void set_compute_stream(void* stream, void* side_stream = nullptr);
 
     /// `host_res`: the static residency table (n_layers x n_expert, slot or -1) or null; `cache` its slots.
     /// `borrow`/`borrow_bytes`: device memory to carve every buffer from (the top slots of the expert cache,

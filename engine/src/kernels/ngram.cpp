@@ -1056,6 +1056,40 @@ bool PleTable::collect_batch_raw(std::string& err) {
     return true;
 }
 #endif
+bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    const uint8_t* data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    auto copy_range = [&](size_t lo, size_t hi) {
+        for (size_t i = lo; i < hi; ++i) {
+            uint8_t* o = out + i * PLE_ROW_BYTES_Q8_0;
+            if (rows[i] >= n_rows) {
+                // All-zero Q8_0 blocks have fp16 scale +0.0f and int8 codes 0, decoding to +0.0f (matching read_row).
+                std::memset(o, 0, PLE_ROW_BYTES_Q8_0);
+            } else {
+                std::memcpy(o, data + (size_t) rows[i] * PLE_ROW_BYTES_Q8_0, PLE_ROW_BYTES_Q8_0);
+            }
+        }
+    };
+    const unsigned max_thr = std::thread::hardware_concurrency();
+    const unsigned n_thr = (n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    if (n_thr > 1u) {
+        const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
+        std::vector<std::thread> workers;
+        workers.reserve(use_thr - 1u);
+        for (unsigned tid = 1u; tid < use_thr; ++tid) {
+            workers.emplace_back([&, tid, use_thr] { copy_range((n * tid) / use_thr, (n * (tid + 1u)) / use_thr); });
+        }
+        copy_range(0, n / use_thr);
+        for (auto& th : workers) th.join();
+    } else {
+        copy_range(0, n);
+    }
+    impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
+    return true;
+}
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 
