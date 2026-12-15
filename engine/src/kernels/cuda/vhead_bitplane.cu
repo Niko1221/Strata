@@ -22,6 +22,7 @@
 //     (lowest row index wins ties). Zero false negatives, 100.000% exact greedy argmax in EXACT=1 & FAST.
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/bw_q4.hpp"
+#include "strata/core/kqp_cuda.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/emulate.hpp"
 #if !defined(__HIPCC__)
@@ -964,6 +965,17 @@ bool vhead_bitplane_enabled() {
         vhead_bitplane_supported()) {
         const auto prof = strata::core::bw_q4_current_profile();
         return prof.vram_bytes >= 28ULL * strata::core::kBwGiB;
+    }
+    // Auto-enable under STRATA_KQP_CUDA=1 on >=22 GiB CUDA cards (RTX 3090 / 4090 / 5090 / PRO 6000) when unset.
+    if (strata::core::kqp_cuda_active() && vhead_bitplane_supported()) {
+#if !defined(__HIPCC__)
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            return static_cast<uint64_t>(p.totalGlobalMem) >= 22ULL * strata::core::kKqpCudaGiB;
+        }
+        (void) cudaGetLastError();
+#endif
     }
     return false;
 }

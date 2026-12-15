@@ -140,6 +140,7 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
     const float lo = t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ? 0.00004f : t == GGML_TYPE_Q5_1 ? 0.0006f
                    : t == GGML_TYPE_Q8_0 ? 0.0001f : t == GGML_TYPE_IQ3_S ? 0.0004f : t == GGML_TYPE_IQ4_XS ? 0.00005f
                    : t == GGML_TYPE_IQ4_NL ? 0.0002f : t == GGML_TYPE_Q2_0 ? 0.004f : t == GGML_TYPE_Q6_K ? 0.000005f
+                   : t == GGML_TYPE_Q2_K ? 0.0004f : t == GGML_TYPE_Q3_K ? 0.00015f
                    : t == GGML_TYPE_IQ1_M ? 0.002f : 0.0008f;
     std::uniform_real_distribution<float> sc(lo, 6.0f * lo);
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
@@ -157,6 +158,16 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
             std::memcpy(s16, blk + 48, 8);
             for (int k = 0; k < 4; ++k) s16[k] = (uint16_t) ((s16[k] & 0x0fff) | (((unsigned) h >> (4 * k)) & 0xf) << 12);
             std::memcpy(blk + 48, s16, 8);
+            continue;
+        }
+        if (t == GGML_TYPE_Q2_K) {   // Q2_K keeps half d at byte 80 and half dmin at byte 82
+            const ggml_fp16_t h2 = ggml_fp32_to_fp16(sc(rng) * ((rng() & 1) ? 1.0f : -1.0f));
+            std::memcpy(blk + 80, &h, 2);
+            std::memcpy(blk + 82, &h2, 2);
+            continue;
+        }
+        if (t == GGML_TYPE_Q3_K) {   // Q3_K keeps half d at byte 108 (scales[12] at 96..107 stay random)
+            std::memcpy(blk + 108, &h, 2);
             continue;
         }
         std::memcpy(blk + (t == GGML_TYPE_Q6_K ? 208 : 0), &h, 2);   // (Q6_K keeps d at its end; its 16 int8 scales stay random bytes)
@@ -590,7 +601,7 @@ struct Opts {
     std::vector<int> tokens = {2048, 4096, 8192, 20000};
     std::vector<std::string> only;
     std::vector<int> i8_tms;   // --i8-tm=2,3,4: one extra I8 column per tile-row count (STRATA_I8_TM set around each run)
-    bool dense = false, tokens_set = false, all = false, list = false, grouped = false, i8 = false, no_grp = false, no_mmq = false, no_fused = false, no_fp16 = false, no_ref = false, quick = false;
+    bool dense = false, tokens_set = false, all = false, list = false, grouped = false, i8 = false, no_grp = false, no_mmq = false, no_fused = false, no_fp16 = false, no_ref = false, quick = false, gsq_rco = false, require_fused = false;
     int repeats = 7, sample = 96, experts = 0;
     float warm_ms = 1000.0f;
     double skew = 0;
@@ -659,6 +670,16 @@ const std::vector<Pair>& all_pairs() {
         // Qwen3.6's K-quant downs (n_ff 512 is a whole number of 256-value blocks)
         {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, "Q4_K / Q5_K"},         {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K"},
         {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"},
+        // Qwen4-35B-A3B GSQ-RCO K-quant trunk pairs (all 18 unique pairs from layers.csv; Q2_0/Q2_0 is listed above)
+        {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, "IQ4_XS / IQ4_XS"}, {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, "Q2_K / Q2_K"},
+        {GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, "Q3_K / Q3_K"},         {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, "Q2_K / Q3_K"},
+        {GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, "Q3_K / IQ4_XS"},     {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+        {GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, "Q2_0 / Q2_K"},         {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, "Q3_K / Q4_K"},
+        {GGML_TYPE_Q3_K, GGML_TYPE_Q2_K, "Q3_K / Q2_K"},         {GGML_TYPE_Q2_K, GGML_TYPE_IQ4_XS, "Q2_K / IQ4_XS"},
+        {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K / Q4_K"},         {GGML_TYPE_Q2_0, GGML_TYPE_Q4_K, "Q2_0 / Q4_K"},
+        {GGML_TYPE_Q2_0, GGML_TYPE_Q3_K, "Q2_0 / Q3_K"},         {GGML_TYPE_Q3_K, GGML_TYPE_Q2_0, "Q3_K / Q2_0"},
+        {GGML_TYPE_Q5_K, GGML_TYPE_Q2_K, "Q5_K / Q2_K"},         {GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K, "IQ4_XS / Q3_K"},
+        {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, "Q4_K / IQ4_XS"},
         // NVFP4 (ModelOpt packs: Strata's GPTQ pack, NVIDIA's): NVFP4 gate/up and down, the blob's tail = the per-expert scales
         {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
     return pairs;
@@ -854,6 +875,17 @@ void run_cell(const Pair& p, const Shape& s, int T, const Opts& o, const Card& c
         const std::vector<int32_t> rop = pr.rows_of_pair();
         pr.out = read_back(dm, rows, N, rop, pick);
         if (!o.no_ref) pr.err = compare(pr.out.sample, ref, pick.size(), N);
+    }
+    if (o.require_fused) {
+        if (!fu) throw std::runtime_error(std::string("FUSED path not supported for ") + p.name);
+        for (const PathRow& pr : paths) {
+            if (std::strcmp(pr.name, "FUSED") == 0) {
+                if (pr.out.nonfinite_rows > 0)
+                    throw std::runtime_error(std::string("FUSED produced non-finite rows for ") + p.name);
+                if (!o.no_ref && pr.err.rms > 0.05)
+                    throw std::runtime_error(std::string("FUSED rms parity failed for ") + p.name + " (rms=" + std::to_string(pr.err.rms) + ")");
+            }
+        }
     }
     // 2. warm-up (~warm-ms of all paths, the clocks ramp up), then alternating rounds, the first path rotating; a very slow cell keeps fewer rounds
     const bool slow = slowest > 1500.0f;
@@ -1236,7 +1268,15 @@ int main(int argc, char** argv) {
             else if (std::string vp = arg_after(a, "--real-pack="); !vp.empty()) o.real_pack = vp;
             else if (std::string vg = arg_after(a, "--real-gguf="); !vg.empty()) o.real_gguf = vg;
             else if (std::string vl = arg_after(a, "--real-layers="); !vl.empty()) o.real_layers = parse_ints(vl);
+            else if (std::strcmp(a, "--gsq-rco") == 0) o.gsq_rco = true;
+            else if (std::strcmp(a, "--require-fused") == 0) o.require_fused = true;
             else { std::fprintf(stderr, "unknown argument %s (see the head of tests/cuda/prefill_expert_paths_bench.cpp)\n", a); return 1; }
+        }
+        if (o.gsq_rco && o.only.empty()) {
+            o.only = {
+                "IQ4_XS / IQ4_XS", "Q2_K / Q2_K", "Q3_K / Q3_K", "Q2_K / Q3_K", "Q3_K / IQ4_XS", "IQ4_XS / Q4_K",
+                "Q2_0 / Q2_K", "Q3_K / Q4_K", "Q2_0 / Q2_0", "Q3_K / Q2_K", "Q2_K / IQ4_XS", "Q4_K / Q4_K",
+                "Q2_0 / Q4_K", "Q2_0 / Q3_K", "Q3_K / Q2_0", "Q5_K / Q2_K", "IQ4_XS / Q3_K", "Q4_K / IQ4_XS"};
         }
         if (o.experts > 0) o.shape.E = std::max(o.experts, o.shape.K);
         if (o.quick) { o.tokens = {512}; o.repeats = 3; o.warm_ms = 100.0f; o.sample = 8; if (o.only.empty()) o.only.push_back("IQ3_XXS / IQ4_NL"); }
@@ -1360,6 +1400,7 @@ int main(int argc, char** argv) {
             }
             ck(cudaStreamDestroy(st), "destroy");
             std::printf("prefill_expert_paths_bench --real: %d layers run, %d skipped\n", cells, skipped);
+            if (o.require_fused && skipped > 0) return 1;
             return 0;
         }
         std::vector<Pair> sel;
