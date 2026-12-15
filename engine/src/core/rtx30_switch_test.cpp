@@ -3,6 +3,7 @@
 //
 // src/core/rtx30_switch_test.cpp - unit test for STRATA_RTX30_Q4 / STRATA_RTX30_Q4_EXACT resolution & sm_86 card guard (no GPU needed).
 #include "strata/core/rtx30_q4.hpp"
+#include "strata/core/rtx30_q4_draft.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -71,6 +72,59 @@ int main() {
     // --- in a CPU-only build (STRATA_RTX30_Q4_CUDA_RUNTIME == 0), runtime calls must stay off
     CHECK(sc::rtx30_q4_mode(0) == 0);
     CHECK(!sc::rtx30_q4_active());
+
+    // --- PR 10 Rtx30SpecSelector unit tests (resident vs spilling, tile cliff, hysteresis, TreePlan16)
+    {
+        sc::Rtx30SpecSelector res(false);
+        // Very low confidence -> T=1 (never pays +1.28ms for p1=0.10)
+        const float p_low[6] = {0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        CHECK(res.choose_linear_T(p_low, 6) == 1);
+        // Moderate confidence -> stops at T=4 before the +1.36ms T=4->5 tile cliff!
+        const float p_mid[6] = {0.75f, 0.70f, 0.65f, 0.40f, 0.40f, 0.40f};
+        const int t_mid = res.choose_linear_T(p_mid, 6);
+        CHECK(t_mid == 4);
+        // High confidence -> jumps across tile cliff to T=6!
+        const float p_hi[6] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.80f};
+        CHECK(res.choose_linear_T(p_hi, 6) == 6);
+        // Spilling card (12 GiB) picks narrower width than resident card on marginal confidence
+        sc::Rtx30SpecSelector spill(true);
+        const float p_marg[6] = {0.55f, 0.50f, 0.45f, 0.40f, 0.35f, 0.30f};
+        CHECK(spill.choose_linear_T(p_marg, 6) <= res.choose_linear_T(p_marg, 6));
+        // Online observation preserves monotonicity & rejects single outlier spikes
+        const double before = res.est_ms(4);
+        res.observe(4, 8.60, 2, false, 0.0);
+        res.observe(4, 99.0, 2, false, 0.0);   // capture spike rejected
+        CHECK(res.est_ms(4) < before + 0.5);
+        CHECK(res.est_ms(5) >= res.est_ms(4) + 0.10);
+        // Context buckets stay isolated (<3K vs 4K vs 16K)
+        res.set_context(16384);
+        const double ms16k_prior = res.est_ms(4);
+        CHECK(ms16k_prior > res.ms[0][4]);
+        res.observe(4, 14.50, 2, false, 0.0);
+        CHECK(res.ms[0][4] < 9.5);
+        res.set_context(128);
+        // Online empirical calibration shrinks overconfident drafts when actual acceptance is 0
+        sc::Rtx30SpecSelector cal(false);
+        const float p_over[6] = {0.85f, 0.85f, 0.85f, 0.85f, 0.85f, 0.85f};
+        const int t_before_cal = cal.choose_linear_T(p_over, 7);
+        for (int r = 0; r < 12; ++r) {
+            (void) cal.choose_linear_T(p_over, 7);
+            cal.observe(t_before_cal, 9.0, 0, false, 0.0);
+        }
+        CHECK(cal.choose_linear_T(p_over, 7) < t_before_cal);
+        // No sticky spilling latch when begin_request signals resident model after cold warmup
+        sc::Rtx30SpecSelector xl(false);
+        xl.observe(4, 15.0, 2, false, 0.08);
+        xl.begin_request(256, true, false);
+        CHECK(xl.spill_weight() < 0.15);
+        // TreePlan16 selection
+        strata::spec::TreePlan16 tp{};
+        tp.T = 8;
+        const float reaches[8] = {1.0f, 0.92f, 0.85f, 0.78f, 0.70f, 0.62f, 0.05f, 0.02f};
+        for (int i = 0; i < 8; ++i) tp.reach[i] = reaches[i];
+        const int t_tree = res.choose_tree16_T(tp, 8);
+        CHECK(t_tree >= 4 && t_tree <= 6);
+    }
 
     if (fails == 0) std::printf("rtx30_switch_test: all checks passed\n");
     return fails == 0 ? 0 : 1;
