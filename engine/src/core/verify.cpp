@@ -4843,7 +4843,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
                                                         (int) n_vocab_, (int) HT, cs);
                     } else {
-                        native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                        // gfx803 port: the Q8_0 multi kernel faults at the odd column counts (5+) on
+                        // this part (the 5-token window died on an RX 580); chunk at 4. The xq_ columns
+                        // are (N/32)*36 bytes apart and hl is n_vocab-strided, so the chunked calls
+                        // write the same layout as the single call would.
+                        const int hcap = (head_->type() == 8) ? 4 : HT;
+                        for (int hc = 0; hc < HT; hc += hcap) {
+                            const int hn = (hc + hcap <= HT) ? hcap : HT - hc;
+                            native_mmvq(head_->type(), head_->weights(),
+                                        xq_ + (size_t) hc * (size_t)(N / 32) * 36,
+                                        hl + (size_t) hc * (size_t) n_vocab_,
+                                        (int) N, (int) n_vocab_, hn, cs);
+                        }
                     }
                 }
             } catch (const std::exception& e) {
@@ -4859,7 +4870,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     rec_bitplane = true;
                 } else {
-                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                    // gfx803 port: the Q8_0 multi kernel faults at the odd column counts (5+) on this
+                    // part (the 5-token window's capture replay died on an RX 580); chunk at 4. The
+                    // xq_ columns are (N/32)*36 bytes apart and the logits are n_vocab-strided, so the
+                    // chunked calls write the same layout as the single call would.
+                    const int hcap = (head_->type() == 8) ? 4 : T;
+                    for (int hc = 0; hc < T; hc += hcap) {
+                        const int hn = (hc + hcap <= T) ? hcap : T - hc;
+                        native_mmvq(head_->type(), head_->weights(),
+                                    xq_ + (size_t) hc * (size_t)(N / 32) * 36,
+                                    head_logits_ + (size_t) hc * (size_t) n_vocab_,
+                                    (int) N, (int) n_vocab_, hn, cs);
+                    }
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();

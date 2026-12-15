@@ -779,6 +779,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             item.ref->native_data = item.data_ptr;
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;
+            {   // gfx803 port: allocation trace for the page-fault address mapping
+                int dcur = -1; cudaGetDevice(&dcur);
+                std::fprintf(stderr, "native dense alloc: dev %d ptr %p bytes %llu %s\n", dcur,
+                             item.data.get(), (unsigned long long) item.bytes, item.ref->ne1 ? "" : "");
+            }
             item.ref->native_q8_1 = scratch.get();
             if (item.inplace_packed) {
                 strata::kernels::native_q8_0_packed_register(item.data_ptr, item.data_ptr, (int) item.ref->ne0,
