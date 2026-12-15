@@ -21541,16 +21541,19 @@ int main(int argc, char** argv) {
                                              evicted, evicted == 1 ? "" : "s", (unsigned long long) (need >> 20));
                             return true;
                         };
-                        if (strata::core::conversation_session_read_limits(limits, ss, g, use_mtp ? &mtp.kv_state() : nullptr,
-                                (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why))
+                        const bool limits_ok = strata::core::conversation_session_read_limits(limits, ss, g,
+                                use_mtp ? &mtp.kv_state() : nullptr, (uint64_t) o.max_context,
+                                (uint64_t) std::max(o.prompt_cache, 1), why);
+                        if (limits_ok && spill.take_serial(sp.serial, *spill_id, limits, image, why))
                             from_ssd = true;
-                        else if (why.rfind("not enough RAM", 0) != 0)
+                        else if (!limits_ok)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
-                        // #6658: a RAM-gate refusal keeps the SSD entry for the next attempt; LRU and the cap still bound it
+                        // #6658: take_serial itself keeps a persistent entry when session_file_read reports a memory
+                        // refusal (SessionError::memory) and drops it on any other read failure, so there is nothing
+                        // left to decide here; LRU and the cap still bound what stays.
                     } catch (const std::bad_alloc&) {
                         why = "not enough RAM to read it";
-                        spill.drop_serial(sp.serial);
+                        // (a memory failure is retryable like an admit refusal: the persistent entry stays for the next attempt)
                     }
                     if (from_ssd) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
