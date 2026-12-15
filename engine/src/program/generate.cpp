@@ -8704,12 +8704,17 @@ int main(int argc, char** argv) {
     const int tensor_requested_slots = tensor_slots ? o.batch : 0;
     // Give each drafting slot a proposal row. A larger DFlash2 budget at
     // four slots would spend the spare rows on deeper, less useful drafts.
-    const int tensor_window = tensor_slots && batch_mtp && o.batch > 4
+    const int tensor_capacity = tensor_slots && batch_mtp && o.batch > 4
                                   ? strata::core::kEp2MaxT : strata::kernels::kVerifyNarrowT;
+    const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
+    // Reserve a proposal even at full occupancy. With fewer slots,
+    // the spare rows go back to drafting, including during drain.
+    const int tensor_window = tensor_slots && batch_df2_wanted && batch_df2_defer && o.batch == 8
+                                  ? o.batch + 1 : tensor_capacity;
     if (o.batch > 0) resolve_groups_auto();
     if (tensor_slots && (o.batch > 8 || o.batch_groups < 1 || o.batch % o.batch_groups ||
-                         o.batch / o.batch_groups > tensor_window / (batch_mtp ? 2 : 1))) {
-        std::fprintf(stderr, "strata generate: tensor slots need groups dividing --batch and fitting %d rows\n", tensor_window);
+                         o.batch / o.batch_groups > tensor_capacity / (batch_mtp ? 2 : 1))) {
+        std::fprintf(stderr, "strata generate: tensor slots need groups dividing --batch and fitting %d rows\n", tensor_capacity);
         return 2;
     }
     if (o.batch > 0 && o.batch_groups > 1 && ((stages.empty() && !tensor_slots) || o.batch % o.batch_groups != 0)) {
@@ -18633,7 +18638,6 @@ int main(int argc, char** argv) {
         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf_set ? o.draft_conf : 0.35); }();
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
-        const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                                     ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
         int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a wide batch DFlash2 graph capture runs out of VRAM
@@ -19392,6 +19396,19 @@ int main(int argc, char** argv) {
                     if (pending) { std::string ign; (void) wait(ign); }
                 }
             } batch_commit_guard{wait_batch_commit, tensor_slots || async_commit_active};
+            // A packed replay has no other group to prefetch during verify.
+            // Commit advanced each slot's PLE history. Issue the anchors now,
+            // before emission and drafting. The reader owns the tickets and
+            // gather_batch rechecks the keys after departures or admissions.
+            if (tensor_slots && A == (int) bs.size() && o.ple_io == "direct" && ss.ple.ready()) {
+                for (int a = 0; a < A; ++a) {
+                    const int b = active[a];
+                    const auto* prev = bslot_ss[0][b]->ple_prev;
+                    uint32_t keys[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(outb + first[a] + keep[b] - 1, prev, 1, ss.ple.consts, keys);
+                    ss.ple.table->prefetch_rows(keys);
+                }
+            }
             if (fixed) for (size_t k = 0; k < bslot_ss.size(); ++k)
                 for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
                     auto& p = bslot_ss[k][b]->ple_prev;
