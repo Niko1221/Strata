@@ -257,6 +257,50 @@ def sycl_drafter_cfg(cfg: dict, announce: bool = True, exe: str | None = None) -
     return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
 
 
+def _card_mib(cfg: dict) -> float | None:
+    """MiB of video memory of the ONE card a start runs on, read as `strata drafting plan` reads it (drafting.card_vram_mib): None for several cards, a shared-memory chip or a card that cannot be read."""
+    try:
+        from strata_control import drafting
+        backend, archs = drafting.hardware_for(cfg.get("backend"))
+        return drafting.card_vram_mib(cfg, backend, archs)
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def mtp_auto_asked(cfg: dict) -> bool:
+    """The run config leaves the draft layer to Auto: a sidecar key, and neither Off (`"mtp": false`, the mode word off) nor a drafter by name (`"mtp": true`, the mode word on, Drafting MTP or DFlash2).
+    `"drafting": "off"` is NOT Off here: setup writes it into every Qwen4 config and the app writes it when DFlash2 is left (app/host/server/qwen4.mjs qwen4MtpChoice reads it as Auto); the MTP is the mode word's."""
+    from strata_control import qwen4_family
+    if not cfg.get(qwen4_family.MTP_CONFIG_KEY) or draft_layer_off(cfg) or cfg.get("mtp") is True:
+        return False
+    if str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").strip().lower() != "auto":
+        return False
+    return str(cfg.get("drafting") or "").strip().lower() not in ("mtp", "dflash2")
+
+
+def auto_plain_cfg(cfg: dict, announce: bool = True) -> dict:
+    """NVIDIA and AMD (Control 0.1.82): Drafting Auto at the start is what `strata drafting plan --mode auto` says (drafting.qwen4_auto_plain, qwen4_fit.mtp_auto_off_build): a .strata tier whose experts do not
+    all fit the card starts plain with the plan's line (QWEN4_PLAIN on CUDA, QWEN4_PLAIN_HIP on AMD).  Before, only setup applied the rule (it leaves the sidecar key out), so a run config written by an
+    older setup (0.2.31 and before, the AMD spill rule is 0.2.32's) or for another card kept `--mtp` at every start.  A card whose memory cannot be read keeps what it had.  Everything else: cfg itself."""
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    if be not in ("cuda", "hip") or not is_qwen4(cfg) or not mtp_auto_asked(cfg):
+        return cfg
+    from strata_control import drafting, qwen4_family
+    name = cfg.get("model_name")
+    build = qwen4_family.build_of_model_name(name) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    if build is None:
+        return cfg
+    key = qwen4_family.model_key(build)
+    vram = _card_mib(cfg)
+    if not drafting.qwen4_auto_plain(be, key, vram):
+        return cfg
+    note = drafting.qwen4_plain_note(be, key, vram)
+    if announce:
+        drafting.remember_note(note)
+        print(f"[strata] {drafting.line('off', note)}", flush=True)
+    return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
+
+
 def _route(env: dict | None) -> dict:
     """The `env=` keyword for the route functions of qwen4_family, only when a saved config has its own route to say (qwen4_family.saved_route_env): nothing otherwise, so a caller or a test that replaces a
     function by a plain one still works."""
@@ -268,6 +312,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
     from strata_control import qwen4_family
     cfg = sycl_drafter_cfg(cfg, announce, exe)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
+    cfg = auto_plain_cfg(cfg, announce)                                           # NVIDIA / AMD: Drafting Auto is the plan's rule at every start (a tier that spills: plain)
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
     build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
@@ -634,6 +679,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     takes (qwen4_family.STRATA_SERVE_FLAGS), and the ones it accepts and ignores left out.  Any other flag would end the start with exit 2, so it is dropped with one line, never passed."""
     from strata_control import qwen4_family, user_args
     cfg = sycl_drafter_cfg(cfg, announce, exe)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
+    cfg = auto_plain_cfg(cfg, announce)                                           # NVIDIA / AMD: Drafting Auto is the plan's rule at every start (a tier that spills: plain)
     args = [str(a) for a in cfg.get("args") or []]
     mine = user_args.capture(cfg)
     if mine:
