@@ -35,7 +35,9 @@ class OnlyTheMonitor(unittest.TestCase):
     """Strictly additive: only Telemetry's readers change on Windows AMD; free_vram_mib / gpu_vram_mib / the drafter keep _Amd."""
 
     def test_reader_choice(self):
-        with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win:
+        # sysfs reads nothing on Windows; force that so the test also holds on Linux with a working amdgpu sysfs reader
+        with mock.patch.object(t.os, "name", "nt"), mock.patch.object(t, "_AmdWin") as win, \
+                mock.patch.object(t._Amd, "ok", return_value=False):
             self.assertIsInstance(t.gpu_reader(0, amd=True), t._Amd)             # the server's checks: unchanged
             win.assert_not_called()
             t.monitor_reader(1, amd=True)                                        # the Monitor: ADL2 when sysfs reads nothing
