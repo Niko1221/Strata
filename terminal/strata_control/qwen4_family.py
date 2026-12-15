@@ -1808,7 +1808,22 @@ MAIN_SUBDIR = "main"
 MAIN_TOOLS = {**METAL_TOOLS, "mtp_rt": "tools/qwen4_mtp_strata_rt.py"}
 MAIN_ENV = {"STRATA_PREFILL_CPU_SHARE": "auto"}
 MAIN_RUN_ARGS = ["--ple-io", "direct", "--expert-cache", "auto", "--kv-grow", "--prefill", "4096"]
+#: AMD-ONE item 6 (0.2.33): the hip main route starts WITHOUT --kv-grow.  With it, starts on an RX 7900 XT ended with a GPU memory fault ("hipMemMap failed: an illegal
+#: memory access"): 1 run in 33 at the default grow step, 1 to 4 runs in 15 when the K/V grows often (STRATA_KV_GROW_INIT=1024 STEP=512): the first write into a K/V chunk the
+#: engine has just mapped (hipMemMap + hipMemSetAccess both succeeded) faults, the same symptom engine/src/core/layer.cpp documents on the R9700.  Not a race (it stays with
+#: AMD_SERIALIZE_KERNEL=3 / AMD_SERIALIZE_COPY=3), not the trim, the expert cache's adapt or the SDMA engine, and no in-engine workaround tried cured it (map every pool first,
+#: set access again, device syncs): a ROCm virtual-memory issue.  Without --kv-grow: 0 faults in 27 runs.  The price (the K/V is allocated for the whole context up front, so
+#: the expert cache is smaller): R9700 Ultra decode x0.934, prompt x0.92 (10079 against 10240 expert slots); Strix Halo Ultra decode x1.011, 4K prompt x0.961; RX 7900 XT Compact equal.
+HIP_MAIN_NO_KV_GROW = True
 MAIN_SPEC_ARGS = ["--spec", "2"]
+
+
+def main_run_args(backend=None) -> list[str]:
+    """The main route's fixed run arguments for this backend: MAIN_RUN_ARGS, without --kv-grow on hip (HIP_MAIN_NO_KV_GROW)."""
+    be = str(backend or "cuda").strip().lower()
+    if be == "hip" and HIP_MAIN_NO_KV_GROW:
+        return [a for a in MAIN_RUN_ARGS if a != "--kv-grow"]
+    return list(MAIN_RUN_ARGS)
 #: ONE-ENG: the MTP depth of the main route on these backends when the engine declares ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]: --spec 3 (two drafts) below a prompt of
 #: N tokens, one draft from there (the engine's --spec-long-ctx N; the verified tokens are the same as with --spec 2, only the speed differs).  Measured (tok/s at d0 / 1K / 2K / 3K /
 #: 4K / 8K / 16K; --spec 2 against this): RTX 5070 v2 Compact 112.2 / 118.0 / 137.0 / 171.7 / 161.7 / 156.4 / 165.0 against 130.7 / 125.3 / 146.0 / 170.2 / 161.8 / 176.9 / 175.9;
@@ -1966,7 +1981,7 @@ def main_engine_args(
         "--native-dense-gguf", str(paths["gguf"]),
         "--ple-gguf", str(ple),
         "--expert-profile", str(paths["profile"]),
-        *MAIN_RUN_ARGS,
+        *main_run_args(be),
     ]
     if kv_flag_wanted(be):
         kv_word_s = str(kv or "").strip().lower()
