@@ -8098,11 +8098,15 @@ int main(int argc, char** argv) {
         // best placement that is really a different one (not the neighbour one layer over)
         std::vector<std::pair<double, std::vector<int64_t>>> priced;
         auto loop_split_ok = [&](const std::vector<int64_t>& cuts) -> bool {
+#ifdef STRATA_WITH_LOOP
             const auto& la = strata::kernels::loop_adapter();
             if (!la.loaded()) return true;
             for (int64_t k : cuts) {
                 if (k > la.core_start && k < la.core_end) return false;
             }
+#else
+            (void) cuts;
+#endif
             return true;
         };
         auto consider = [&]() {

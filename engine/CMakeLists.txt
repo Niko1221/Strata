@@ -1149,6 +1149,21 @@ if(STRATA_BUILD_DSV41 AND STRATA_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_
   add_subdirectory(dsv41)
 endif()
 
+# Apply memory-safety hardening (/GS, /guard:cf, ASLR, DEP, CET Shadow Stack) and
+# safe machine-code optimizations across all built Strata engine executables without
+# interfering with early CMake try_compile probes.
+if(MSVC)
+  foreach(_hakua_tgt IN ITEMS strata strata-hy4 strata-inkling strata-inkling2 strata-q38 strata-q36 strata-gguf strata-dequant strata-plan)
+    if(TARGET ${_hakua_tgt})
+      target_compile_options(${_hakua_tgt} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/O2;/Ob3;/Oi;/Ot;/Gw;/Gy;/GS;/guard:cf>
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3;--extra-device-vectorization;-Xptxas=-O3;-Xcompiler=/O2,/Ob3,/Oi,/Ot,/Gw,/Gy,/GS,/guard:cf>
+      )
+      target_link_options(${_hakua_tgt} PRIVATE /OPT:REF /OPT:ICF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT)
+    endif()
+  endforeach()
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")

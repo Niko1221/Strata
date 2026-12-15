@@ -1,22 +1,20 @@
-﻿# Hakua / Strata 0.12.5
+﻿# Hakua / Strata 0.12.6
 
-![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
+![Hakua / Strata v0.12.6 Showcase — Cat-Eared Hakua (はくあ)](docs/assets/strata_hakua_v0_12_6_banner.jpg)
 
-![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
+> Cette traduction est un résumé. Consultez le [README anglais](README.md) pour tous les détails.
 
-> Cette traduction est un résumé. Voir le [README anglais](README.md) pour tous les détails.
+Fork Windows de Strata pour le chat local, l'analyse de fichiers et les tâches d'agents.
 
-Le fork Windows de Strata pour le chat local, l'analyse de fichiers et les tâches d'agent.
+## Nouveautés de la version 0.12.6
 
-## Nouveautés de 0.12.5
-
-- **Pack Tous Moteurs (`Strata-All-Engines-v0.12.5-windows-x64-cuda135.zip`)** : regroupe tous les moteurs Strata — `strata-dsv41.exe` (sans ggml CUDA 13.5), `strata.exe` (Qwen4 / Q4-Lite), Dense (`strata_dense` / `strata-q38.exe`), `strata-hy4.exe`, `strata-inkling.exe`, `strata-inkling2.exe`, `strata-q36.exe`, plus Host/UI et SafeConstellations.
-- **Optimisations physiques `strata-dsv41.exe` (`27bdea234`)** : cache L2 persistant (jusqu'à 16 MiB sur RTX 5060 Ti 32 MiB L2) + flux CUDA haute priorité, répartition Roofline pondérée par bande passante (RTX 5060 Ti 448 GB/s 19 couches + RTX 3080 760 GB/s 21 couches), Engram Direct I/O (`DS4_EG_DIRECT=1` + cache 1 GiB) et **cache Knapsack exécuté uniquement au premier chargement (`hakua_knapsack_profile.bin`)**.
-- **Tiroir multimodal Caméra & Micro local caché (`Ctrl+Shift+M`)** : invisible par défaut, Start/Stop explicite avec autorisation OS, `Capture -> Chat` (Vision `mmproj`), vu-mètre micro temps réel, `Voice -> Draft` et enregistrement local.
-- **Zero-ggml + Pseudo-P2P/SI (SLI) + Gardes Hakua** : préserve mHC 4-stream, Light-Cone v2.3 et Qwen4 2-GPU 131K (~3 200 tok/s Prefill / ~150 tok/s Decode).
+- **Recompilation portable de tous les moteurs en CUDA 13.5.37 + C++20 + AVX-512 + durcissement mémoire** : 8 architectures GPU (`sm_75..sm_120` + PTX `compute_120`), `/GS /guard:cf /CETCOMPAT` et dispatch dynamique `AVX-512 ⇔ AVX2 ⇔ Scalar`.
+- **Engram `Q8_0` natif (`fmt=4`) & vérification réelle sur 2 GPU de `DeepSeek-V4.1-Flash-1214` (332,28 GiB)** : zéro NaN, zéro OOM et seulement `20,38 ms/tok` d'attente Engram sur SATA (RTX 5060 Ti 16GB + RTX 3080 10GB).
+- **SDK matériel autonome ([`zapabob/hakua-hw-bridge`](https://github.com/zapabob/hakua-hw-bridge))** : `AVX-512 ⇔ AVX2` + `PCIe 3.0 ⇔ Pseudo-PCIe 4.0` (jusqu'à `3,34×`) et anneau N-GPU.
+- **Implémentations papier Qwen4, Lean 4.37.0 (15/15 théorèmes), suite 1M NIAH / Pagoda / Pelican et archive All-in-One officielle (`SHA256SUMS`)**.
 
 ## Installation et mise à jour
 
-Terminez les requêtes en cours, quittez Strata depuis la barre système et vérifiez la somme SHA-256.
+Terminez les requêtes en cours, quittez Strata depuis la zone de notification et vérifiez `SHA256SUMS`.
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.5) - [English](README.md) - [日本語](README.ja.md) - [Guide d'installation](docs/HAKUA_INSTALL.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.6) - [English](README.md) - [日本語](README.ja.md) - [Guide d'installation](docs/HAKUA_INSTALL.md)

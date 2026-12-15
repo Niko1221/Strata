@@ -24,6 +24,7 @@ set(STRATA_DSV41_SOURCES
   "${DS4_VENDOR}/sampler.cu"
   "${DS4_SRC}/ds4_gg_cpu.cpp"
   "${DS4_SRC}/ds4_gguf_cpu.cpp"
+  "${DS4_SRC}/ds4_gguf_cpu_avx512.cpp"
   "${DS4_SRC}/ds4_iq_cpu.cpp"
   "${DS4_SRC}/ds4_tq_cpu.cpp"
   "${DS4_SRC}/ds4_packinfo.cpp"
@@ -41,14 +42,27 @@ set_source_files_properties(
   PROPERTIES COMPILE_DEFINITIONS "STRATA_DSV41_TQ_CPU=1;STRATA_OWN_CPU_QUANT=1"
 )
 
-if(MSVC)
-  # AVX2 optimization for Ryzen 5 4500 (Zen 2) CPU expert lanes (ggml-cpu itself keeps BMI2 OFF).
-  set_source_files_properties(
-    "${DS4_SRC}/ds4_gg_cpu.cpp"
-    "${DS4_SRC}/ds4_gguf_cpu.cpp"
-    "${DS4_SRC}/ds4_iq_cpu.cpp"
-    "${DS4_SRC}/ds4_tq_cpu.cpp"
-    PROPERTIES COMPILE_OPTIONS "/O2;/arch:AVX2"
+# Portable CPU SIMD dispatch: baseline TUs stay pure x86-64 (no forced /arch:AVX2),
+# while the dedicated AVX-512 TU is compiled with /arch:AVX512 (MSVC) or -mavx512* (GCC/Clang)
+# and invoked only after runtime CPUID + OSXSAVE + XCR0[7:5,2:1] verification.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|x64|i[3-6]86)$")
+  if(MSVC)
+    set_source_files_properties(
+      "${DS4_SRC}/ds4_gguf_cpu_avx512.cpp"
+      PROPERTIES COMPILE_OPTIONS "/O2;/arch:AVX512"
+    )
+  else()
+    set_source_files_properties(
+      "${DS4_SRC}/ds4_gguf_cpu_avx512.cpp"
+      PROPERTIES COMPILE_OPTIONS "-O3;-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl"
+    )
+  endif()
+endif()
+
+option(STRATA_PORTABLE_CUDA_ARCHS "Build portable CUDA 13.5 multi-arch SASS (sm_75..sm_120) + PTX (compute_120)" ON)
+if(STRATA_PORTABLE_CUDA_ARCHS AND NOT CMAKE_CUDA_ARCHITECTURES)
+  set_target_properties(strata-dsv41 PROPERTIES
+    CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;90-real;100-real;120-real;120-virtual"
   )
 endif()
 
@@ -66,7 +80,7 @@ endif()
 
 set_source_files_properties(
   "${DS4_SRC}/ds4_main.cpp"
-  PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\";STRATA_VERSION=\"0.12.5\""
+  PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\";STRATA_VERSION=\"0.12.6\""
 )
 
 target_include_directories(strata-dsv41 PRIVATE
@@ -85,9 +99,10 @@ set_target_properties(strata-dsv41 PROPERTIES
 
 if(MSVC)
   target_compile_options(strata-dsv41 PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:/O2;/wd4819;/wd4244;/wd4267>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=/wd4819>
+    $<$<COMPILE_LANGUAGE:CXX>:/O2;/Ob3;/Oi;/Ot;/Gw;/Gy;/GS;/guard:cf;/wd4819;/wd4244;/wd4267>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3;--extra-device-vectorization;-Xptxas=-O3;-Xcompiler=/O2,/Ob3,/Oi,/Ot,/Gw,/Gy,/GS,/guard:cf,/wd4819>
   )
+  target_link_options(strata-dsv41 PRIVATE /OPT:REF /OPT:ICF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT)
 endif()
 
 target_link_libraries(strata-dsv41 PRIVATE

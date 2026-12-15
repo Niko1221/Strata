@@ -39,6 +39,7 @@
 #include "strata/comm/win_pseudo_p2p_si.hpp"
 #endif
 #include "ds4_packinfo.hpp"
+#include "ds4_gguf_cpu.hpp"
 #include "ds4_slotmeta.hpp"
 
 #include <algorithm>
@@ -2509,12 +2510,17 @@ int main(int argc, char** argv) {
         set_default_env("STRATA_HP_LIGHTCONE", "1");
         set_default_env("STRATA_PSEUDO_P2P", "1");
         set_default_env("STRATA_PSEUDO_SI", "1");
-        // Prevent 103 GiB Engram shards from polluting 48 GiB DDR4-2400 OS file cache,
-        // and enlarge the hot Engram RAM cache (1 GiB) + physical-core reader threads (6).
+        // Portable host-RAM & CPU-core aware Engram tuning (never assumes 48 GiB RAM or 6 cores):
         set_default_env("DS4_EG_DIRECT", "1");
-        set_default_env("DS4_ENGRAM_CACHE_MB", "1024");
-        set_default_env("DS4_ENGRAM_THREADS", "6");
-        // Reduce WDDM/OS CPU-to-GPU kernel launch scheduling jitter on Ryzen 5 4500.
+        const auto hmem = strata::comm::win_p2p_si::query_host_memory();
+        const uint64_t avail_gib = hmem.avail_phys_bytes >> 30;
+        const char* engram_cache_mb = avail_gib >= 24 ? "1024" : (avail_gib >= 12 ? "512" : "256");
+        set_default_env("DS4_ENGRAM_CACHE_MB", engram_cache_mb);
+        const unsigned hw_thr = std::thread::hardware_concurrency();
+        const unsigned eng_thr = std::clamp<unsigned>(hw_thr > 0 ? hw_thr / 2u : 2u, 2u, 16u);
+        const std::string eng_thr_s = std::to_string(eng_thr);
+        set_default_env("DS4_ENGRAM_THREADS", eng_thr_s.c_str());
+        // Reduce WDDM/OS CPU-to-GPU kernel launch scheduling jitter on Windows hosts.
         SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
 #else
@@ -2614,16 +2620,27 @@ int main(int argc, char** argv) {
             const auto devs = strata::comm::win_p2p_si::discover_cuda_devices();
             strata::comm::win_p2p_si::PseudoSIFabric fab;
             fab.init(devs, 40, 1u << 20);
+            const auto c135 = strata::comm::win_p2p_si::query_cuda135_capabilities(devs.empty() ? 0 : devs[0].device_id);
+            std::printf("CUDA Runtime: %d.%d (Driver %d.%d) | MemPool=%s | GreenCtxAPI=%s | cuBLASLt-MXFP8=ON\n",
+                        c135.runtime_version / 1000, (c135.runtime_version % 1000) / 10,
+                        c135.driver_version / 1000, (c135.driver_version % 1000) / 10,
+                        c135.mempool_supported ? "ON" : "OFF",
+                        c135.green_ctx_runtime_api ? "ON" : "OFF");
+            std::printf("CPU Runtime ISA: %s (hw_threads=%u, portable baseline x86-64 + AVX2 + AVX-512 dispatch)\n",
+                        strata::ds4::gguf::mx_cpu_isa_name(), std::thread::hardware_concurrency());
             std::printf("Pseudo-SI (SLI) Fabric: %zu GPU(s), total_usable=%.2f GiB\n",
                         devs.size(), (double) fab.total_usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0));
             const auto split = fab.plan_layer_split(40);
             const auto rsplit = fab.plan_roofline_layer_split(40);
             for (size_t gi = 0; gi < devs.size(); ++gi) {
                 const auto& d = devs[gi];
-                std::printf("  GPU %d: %s (sm_%d%d) bw=%.0f GB/s L2=%.0f MiB total=%.2f GiB usable=%.2f GiB reserve=%llu MiB cap_layers=%d roofline_layers=%d\n",
-                            d.device_id, d.name.c_str(), d.cc_major, d.cc_minor,
+                const char* drv = d.tcc_driver ? "TCC" : (d.display_attached ? "WDDM-Display" : "WDDM/Linux");
+                std::printf("  GPU %d: %s (sm_%d%d, %s) TC=[%s] bw=%.0f GB/s L2=%.0f MiB (persist<=%.1f MiB) total=%.2f GiB usable=%.2f GiB reserve=%llu MiB cap_layers=%d roofline_layers=%d\n",
+                            d.device_id, d.name.c_str(), d.cc_major, d.cc_minor, drv,
+                            strata::comm::win_p2p_si::tensor_core_tier_name(d.cc_major, d.cc_minor),
                             d.mem_bandwidth_gbps,
                             (double) d.l2_cache_bytes / (1024.0 * 1024.0),
+                            (double) d.persisting_l2_max_bytes / (1024.0 * 1024.0),
                             (double) d.total_vram_bytes / (1024.0 * 1024.0 * 1024.0),
                             (double) d.usable_vram_bytes() / (1024.0 * 1024.0 * 1024.0),
                             (unsigned long long) (d.wddm_reserve_bytes >> 20),
@@ -2631,10 +2648,21 @@ int main(int argc, char** argv) {
                             gi < rsplit.size() ? rsplit[gi] : 0);
             }
             if (devs.size() >= 2) {
-                const auto plan_small = strata::comm::win_p2p_si::plan_transfer(devs[0].device_id, devs[1].device_id, 32768, false);
-                const auto plan_large = strata::comm::win_p2p_si::plan_transfer(devs[0].device_id, devs[1].device_id, 16u << 20, false);
-                std::printf("  Pseudo-P2P transport: <=64KiB mode=%u (SingleShotPinned), 16MiB mode=%u (PipelinedHostRing chunks=%zu depth=%zu)\n",
-                            (unsigned) plan_small.mode, (unsigned) plan_large.mode, plan_large.num_chunks, plan_large.ring_depth);
+                for (size_t i = 0; i < devs.size(); ++i) {
+                    for (size_t j = i + 1; j < devs.size(); ++j) {
+                        int can_ij = 0, can_ji = 0;
+                        (void) cudaDeviceCanAccessPeer(&can_ij, devs[i].device_id, devs[j].device_id);
+                        (void) cudaDeviceCanAccessPeer(&can_ji, devs[j].device_id, devs[i].device_id);
+                        const bool native_p2p = (can_ij != 0 && can_ji != 0);
+                        const auto plan_small = strata::comm::win_p2p_si::plan_transfer(devs[i].device_id, devs[j].device_id, 32768, native_p2p);
+                        const auto plan_large = strata::comm::win_p2p_si::plan_transfer(devs[i].device_id, devs[j].device_id, 16u << 20, native_p2p);
+                        const auto pcie4 = strata::comm::win_p2p_si::plan_pseudo_pcie4_wire(4096, strata::comm::win_p2p_si::WireCompressionMode::BF16HalfWire);
+                        std::printf("  P2P Link GPU %d <-> GPU %d: native_p2p=%s | <=64KiB mode=%u | 16MiB mode=%u (chunks=%zu depth=%zu) | Pseudo-PCIe4(BF16 wire)=%.1fx (%zu->%zu B)\n",
+                                    devs[i].device_id, devs[j].device_id, native_p2p ? "YES (NVLink/PCIe P2P)" : "NO (Pinned Pseudo-P2P)",
+                                    (unsigned) plan_small.mode, (unsigned) plan_large.mode, plan_large.num_chunks, plan_large.ring_depth,
+                                    pcie4.effective_multiplier, pcie4.logical_bytes, pcie4.wire_bytes);
+                    }
+                }
             }
             return 0;
 #else

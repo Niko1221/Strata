@@ -431,7 +431,7 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
     }
     const bool aligned16 = ((((uintptr_t) state | (uintptr_t) q | (uintptr_t) k | (uintptr_t) v |
                               (uintptr_t) z | (uintptr_t) gamma | (uintptr_t) y) & 15u) == 0u);
-    const bool strict = hp_gdn_strict_fp32_enabled();
+    const bool strict = strata::kernels::hp_gdn_strict_fp32_enabled();
     auto launch = [&](auto strict_tag) {
         constexpr bool kStrict = decltype(strict_tag)::value;
         if (aligned16) {
@@ -617,7 +617,7 @@ void fused_gdn_step_norm_silu_batch(float* state, const float* qkv_batch, int qk
     }
     const bool aligned16 = ((((uintptr_t)state | (uintptr_t)qkv_batch | (uintptr_t)z | (uintptr_t)gamma |
                               (uintptr_t)y) & 15u) == 0u) && ((qkv_stride & 3) == 0);
-    const bool strict = hp_gdn_strict_fp32_enabled();
+    const bool strict = strata::kernels::hp_gdn_strict_fp32_enabled();
     auto launch = [&](auto strict_tag) {
         constexpr bool kStrict = decltype(strict_tag)::value;
         if (aligned16) {

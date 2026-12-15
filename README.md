@@ -1,12 +1,31 @@
-﻿# Hakua / Strata 0.12.5
+﻿# Hakua / Strata 0.12.6
+
+![Hakua / Strata v0.12.6 Showcase — Cat-Eared Hakua (はくあ) Portable CUDA 13.5 All-Engines & Hardware Bridge](docs/assets/strata_hakua_v0_12_6_banner.jpg)
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
 ![Hakua / Strata v0.11.22 HC 4-Stream Residual & Light-Cone Anti-Divergence Guard](docs/images/qwen4-hc-pidgin-guard.jpg)
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.5) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.12.6) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
-**Hakua 0.12.5** ships an **all-engines release bundle** (Zero-ggml CUDA 13.5 `strata-dsv41.exe`, `strata.exe` Q4-Lite/Qwen4, `strata-dense` / `strata-q38.exe`, `strata-hy4.exe`, `strata-inkling.exe`, `strata-inkling2.exe`, `strata-q36.exe`), adds **L2 persisting cache (`cudaLimitPersistingL2CacheSize`, up to 16 MiB on RTX 5060 Ti 32 MiB L2) + highest-priority decode streams**, **Roofline bandwidth-weighted dual-GPU layer splitting** (`plan_roofline_layer_split`), **Direct Engram I/O (`DS4_EG_DIRECT=1`) + 1 GiB Engram cache**, **first-load-only automatic knapsack expert placement cache (`hakua_knapsack_profile.bin`)**, and a **shortcut-gated hidden local Camera & Mic multimodal drawer (`Ctrl+Shift+M`)** for Vision (`mmproj`) and dictation workflows.
+**Hakua 0.12.6** delivers a **portable, memory-safe hardened CUDA 13.5 + C++20 all-engines rebuild & Official-Layout All-in-One package** (`Strata-Hakua-AllInOne-v0.12.6-windows-x64-cuda135.zip`) spanning **8 GPU architectures (`sm_75..sm_120` + `compute_120` PTX forward compatibility)** and **runtime CPU ISA dispatch (AVX-512 ⇔ AVX2 ⇔ Scalar x86-64)**, **native bit-exact `Q8_0` Engram streaming (`fmt=4`)** verified live on **2 GPUs (`DeepSeek-V4.1-Flash-1214` 332.28 GiB, `20.38 ms/tok` Engram wait off SATA, zero NaN, zero OOM)**, the standalone PC-wide hardware conversion SDK **[`zapabob/hakua-hw-bridge`](https://github.com/zapabob/hakua-hw-bridge)** (`AVX-512 ⇔ AVX2` + `Pseudo-PCIe 4.0` wire compression up to `3.34×` + N-GPU ring fabric), **Qwen4 paper implementations** (`mHC` 4-stream residual + `Light-Cone v2.3` + **Lean 4.37.0 15/15 formally verified theorems** + SciPy statistical verification + **1M NIAH / 5-Tier Pagoda / Pelican-on-a-Bicycle SVG** benchmark suite), and latest upstream **`zapabob/RustXNG` (`c5df6e6a6`)** integration metadata.
+
+## What changed in 0.12.6
+
+- **Portable All-Engines CUDA 13.5.37 + C++20 + AVX-512 + Memory-Safe Hardening (`engine/CMakeLists.txt`, `engine/dsv41/CMakeLists.txt`).**
+  - Rebuilt **all Strata engines** (`strata.exe`, `strata-dsv41.exe`, `strata-q36.exe`, `strata-q36ref.exe`, `strata-inkling.exe`, `strata-hy4.exe`, plus all bench/utility binaries) with **8-architecture SASS + PTX (`75-real;80-real;86-real;89-real;90-real;100-real;120-real;120-virtual`)**, **MSVC binary hardening** (`/GS /guard:cf /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT`), and **machine-code optimizations** (`--extra-device-vectorization`, `-Xptxas=-O3`, `/O2 /Ob3 /Oi /Ot /Gw /Gy /OPT:REF /OPT:ICF`).
+  - Separated `/arch:AVX512` into an isolated translation unit (`engine/dsv41/src/ds4_gguf_cpu_avx512.cpp`, 2×-unrolled dual-ZMM accumulators + L1 prefetch + bounds-checked chunked buffers) with runtime `CPUID` + `OSXSAVE` + `XCR0[7:5,2:1]` dispatch (`AVX-512 → AVX2 → Scalar`), eliminating `SIGILL` on non-AVX-512 hosts.
+  - Added CUDA 13.5 capability wiring (`cudaMemPool_t`, CC >= 8.0 + MIG/MPS-safe `cudaLimitPersistingL2CacheSize`, Green Context API detection, cuBLASLt-MXFP8, `tensor_core_tier_name()`, and `PseudoPCIe4WireCodec` BF16 2.0× / Q8 3.76×) in `engine/include/strata/comm/win_pseudo_p2p_si.hpp` and `engine/dsv41/src/ds4_model.cu`.
+- **Native bit-exact `Q8_0` Engram streaming (`fmt=4`) & Live 2-GPU `DeepSeek-V4.1-Flash-1214` (332.28 GiB) verification.**
+  - Implemented native `Q8_0` Engram reading (`fmt=4`, `hd/16` scale stride, Direct & Buffered I/O) in `ds4_engram_io.hpp`, `ds4_kernels.cu`, and `ds4_model.cu`.
+  - Verified live on **RTX 5060 Ti 16GB (`sm_120`) + RTX 3080 10GB (`sm_86`)** with **9/9 SHA-256-verified shards (`332.28 GiB`, including `194.56 GiB` `Q8_0` Engram on SATA)**: **`exit=0`, zero NaN, zero OOM, `0 failed reads`**, GPU layers **`101.70 ms/tok`**, and **`Q8_0` Engram wait only `20.38 ms/tok`** (`59.69 ms` overlapped, 6 unbuffered I/O threads, `1024 MiB` cache).
+- **Standalone PC-Wide Hardware Conversion Kernel SDK ([`zapabob/hakua-hw-bridge`](https://github.com/zapabob/hakua-hw-bridge)).**
+  - Synced hardened `hakua_simd_bridge.hpp` and `hakua_pcie34_kernel.cuh` into `engine/include/strata/compat/` (`/W4 /sdl /GS /guard:cf /CETCOMPAT`, 0 warnings, `std::unique_ptr` RAII zero-leak, adversarial null/overflow/unaligned/NaN tests PASS, 2-GPU Ring `max_abs_err=0.0020 PASS`, BF16 `3.02 GB/s` 1.87× / Q8_0 `5.39 GB/s` 3.34× effective PCIe bandwidth).
+- **Qwen4 Paper Implementations, Lean 4.37.0 Formal Proofs & 1M / Pagoda / Pelican Benchmark Suite.**
+  - Verified all **15/15 formal theorems** (`HeteroRoofline.lean` 10 + `StatsBounds.lean` 5, 0 `sorry`) under **Lean 4.37.0** (`RC=0`), preserved native `dsv41` mHC 4-stream guard + Light-Cone v2.3 (`ds4_hp_lightcone_mhc.cuh`), and added `tools/hakua/hakua_1m_pagoda_bench.py` (1M 5-depth NIAH + 5-Tier Pagoda + Pelican-on-a-Bicycle SVG + SciPy repeated-trial stats) and `tools/hakua/cuda135_portable_probe.py`.
+- **Official-Layout All-in-One Package & `RustXNG` (`c5df6e6a6`).**
+  - Ships `Strata-Hakua-AllInOne-v0.12.6-windows-x64-cuda135.zip` matching the official `Programs\Strata` directory layout (`strata-desktop.exe`, `host/`, `control/`, `harness/rustxng/`, all newly built hardened CUDA 13.5 `components/` engines + CUDA 13.5 DLLs, `hakua-hw-bridge` headers, `docs/papers/`, `BUILD.json`), alongside dedicated `Strata-All-Engines-v0.12.6` and `Strata-DSV41-ZeroGGML-Q8Engram-v0.12.6` archives with `SHA256SUMS`.
+  - *(Build note: Rust `cargo`/`rustc` was not installed on the build host, so `strata-desktop.exe` and `rustxng.exe` are bundled from the verified prebuilt installs alongside the latest `zapabob/RustXNG` `c5df6e6a6` source reference.)*
 
 ## What changed in 0.12.5
 

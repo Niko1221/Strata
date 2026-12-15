@@ -100,6 +100,7 @@ struct EgRead {
     uint8_t* dst = nullptr;
     uint8_t* scales = nullptr;
     bool mx8 = false;
+    bool q8_0 = false;
     int file2 = -1;
     uint64_t off2 = 0;
     uint32_t n2 = 0;
@@ -206,7 +207,7 @@ private:
     }
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
               std::vector<uint8_t>& buf) {
-        if ((r.mx8 || r.n2 == 0) && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
+        if ((r.mx8 || r.q8_0 || r.n2 == 0) && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
             os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
             os::fd_t& u = ufds[(size_t) r.file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
@@ -220,6 +221,14 @@ private:
                     const bool ok = f2 != os::kBadFd && os::pread_full(f2, ref.data(), r.n, r.off);
                     if (!ok || std::memcmp(ref.data(), src, r.n) != 0) ++check_bad_;
                     ++check_n_;
+                }
+                if (r.q8_0) {   // ggml Q8_0: [fp16 d (2B), 32 int8 codes] -> codes | fp16 scales
+                    for (uint32_t k = 0; k < r.n / 34; ++k) {
+                        r.scales[(size_t) k * 2] = src[(size_t) k * 34];
+                        r.scales[(size_t) k * 2 + 1] = src[(size_t) k * 34 + 1];
+                        std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 34 + 2, 32);
+                    }
+                    return true;
                 }
                 if (!r.mx8) {   // (a GGUF's Q6_K / IQ4_NL row: its bytes as they are, the scales inside)
                     std::memcpy(r.dst, src, r.n);
@@ -239,6 +248,16 @@ private:
         };
         const os::fd_t f = fd(r.file);
         if (f == os::kBadFd) return false;
+        if (r.q8_0) {
+            buf.resize(r.n);
+            if (!os::pread_full(f, buf.data(), r.n, r.off)) return false;
+            for (uint32_t k = 0; k < r.n / 34; ++k) {
+                r.scales[(size_t) k * 2] = buf[(size_t) k * 34];
+                r.scales[(size_t) k * 2 + 1] = buf[(size_t) k * 34 + 1];
+                std::memcpy(r.dst + (size_t) k * 32, buf.data() + (size_t) k * 34 + 2, 32);
+            }
+            return true;
+        }
         if (!r.mx8) {
             if (!os::pread_full(f, r.dst, r.n, r.off)) return false;
             if (r.n2 == 0) return true;

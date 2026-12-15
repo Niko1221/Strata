@@ -115,6 +115,14 @@ inline uint64_t hp_gather_workspace(const void* k, const void* v, uint64_t bytes
 }
 #undef STRATA_HP_HD
 
+inline bool hp_gdn_strict_fp32_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_GDN_STRICT_FP32");
+        return !v || !*v || v[0] != '0';
+    }();
+    return enabled;
+}
+
 // Read once, before CUDA graph capture. Opting in changes the inference map.
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #define STRATA_HP_Q4_CUDA 1
@@ -147,13 +155,6 @@ inline int hp_residual_mix_num() {
         return parsed < 1 ? 1 : (parsed > 256 ? 256 : parsed);
     }();
     return val;
-}
-inline bool hp_gdn_strict_fp32_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_GDN_STRICT_FP32");
-        return !v || !*v || v[0] != '0';
-    }();
-    return enabled;
 }
 struct QsaAttnPools;
 struct KvHostPools;

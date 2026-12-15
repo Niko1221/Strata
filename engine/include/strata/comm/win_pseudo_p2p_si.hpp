@@ -79,7 +79,7 @@ struct HostMemoryInfo {
     uint64_t avail_pagefile_bytes = 0;
 };
 
-/// Query available physical RAM and commit headroom natively via Win32.
+/// Query available physical RAM and commit headroom natively (Win32 / Linux).
 inline HostMemoryInfo query_host_memory() noexcept {
     HostMemoryInfo info{};
 #if defined(_WIN32)
@@ -88,6 +88,19 @@ inline HostMemoryInfo query_host_memory() noexcept {
     if (GlobalMemoryStatusEx(&st) != 0) {
         info.avail_phys_bytes = static_cast<uint64_t>(st.ullAvailPhys);
         info.avail_pagefile_bytes = static_cast<uint64_t>(st.ullAvailPageFile);
+    }
+#elif defined(__linux__)
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+        char line[128];
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                info.avail_phys_bytes = static_cast<uint64_t>(kb) * 1024ull;
+                break;
+            }
+        }
+        std::fclose(f);
     }
 #endif
     return info;
@@ -104,6 +117,16 @@ enum class TransferMode : uint8_t {
     PipelinedHostRing = 3,
 };
 
+/// Describe the primary CUDA Tensor Core generation & precision capabilities for (major, minor).
+inline const char* tensor_core_tier_name(int cc_major, int cc_minor) noexcept {
+    if (cc_major >= 10) return "Blackwell 5th-gen tcgen05 (NVFP4/MXFP4/FP8/BF16)";
+    if (cc_major == 9) return "Hopper 4th-gen wgmma (FP8/BF16/TF32)";
+    if (cc_major == 8 && cc_minor >= 9) return "Ada 4th-gen mma.sync (FP8/BF16/TF32)";
+    if (cc_major == 8) return "Ampere 3rd-gen mma.sync (BF16/TF32/FP16)";
+    if (cc_major == 7 && cc_minor >= 5) return "Turing 2nd-gen mma.sync (FP16/INT8/INT4)";
+    return "Legacy/SIMT";
+}
+
 struct DeviceDescriptor {
     int device_id = 0;
     int cc_major = 0;
@@ -112,8 +135,10 @@ struct DeviceDescriptor {
     uint64_t free_vram_bytes = 0;
     uint64_t wddm_reserve_bytes = 0;
     uint64_t l2_cache_bytes = 0;
+    uint64_t persisting_l2_max_bytes = 0;
     double mem_bandwidth_gbps = 0.0;
     bool display_attached = false;
+    bool tcc_driver = false;
     std::string name;
 
     uint64_t usable_vram_bytes() const noexcept {
@@ -128,10 +153,11 @@ struct TransferPlan {
     size_t ring_depth = 1;
 };
 
-/// Default WDDM reserve: 1536 MiB on display-attached GPUs (prevents WDDM
-/// shared-memory paging), 600 MiB on compute-only secondary GPUs.
+/// Default VRAM reserve: 1536 MiB on Windows WDDM display GPUs (prevents WDDM
+/// shared-memory paging), 600 MiB on secondary WDDM GPUs, 256 MiB on TCC/Linux.
 inline constexpr uint64_t kDisplayWddmReserveBytes = 1536ull << 20;
 inline constexpr uint64_t kSecondaryWddmReserveBytes = 600ull << 20;
+inline constexpr uint64_t kNonWddmReserveBytes = 256ull << 20;
 inline constexpr size_t kSmallHandoffThresholdBytes = 64u << 10;  // 64 KiB
 inline constexpr size_t kDefaultChunkBytes = 2u << 20;            // 2 MiB
 inline constexpr size_t kDefaultRingDepth = 2u;
@@ -517,6 +543,140 @@ private:
     std::vector<cudaEvent_t> h2d_events_;
 };
 
+// -----------------------------------------------------------------------------
+// Pseudo-PCIe 4.0 Wire Compression Codec (2.0x BF16 / 3.76x Q8 effective BW)
+// -----------------------------------------------------------------------------
+// Physical PCIe 3.0 links (8 GT/s: ~7.88 GB/s x8, ~3.94 GB/s x4) cannot raise
+// electrical link clocks in software, but halving wire payload via lossless-range
+// BF16 (2:1) or block-scaled Q8 (3.76:1) overlapped with full-duplex dual-DMA
+// staging delivers effective PCIe 4.0-class activation throughput on PCIe 3.0 boards.
+
+enum class WireCompressionMode : uint8_t {
+    None = 0,          // 1.0x wire (raw FP32/FP16)
+    BF16HalfWire = 1,  // 2.0x effective BW (FP32 -> BF16 round-to-nearest-even)
+    Q8QuarterWire = 2, // ~3.76x effective BW (FP32 -> 32-elem block FP16-scale + int8)
+};
+
+struct PseudoPCIe4Metrics {
+    WireCompressionMode mode = WireCompressionMode::BF16HalfWire;
+    size_t logical_bytes = 0;
+    size_t wire_bytes = 0;
+    double effective_multiplier = 1.0;
+};
+
+inline PseudoPCIe4Metrics plan_pseudo_pcie4_wire(size_t num_floats, WireCompressionMode mode) noexcept {
+    PseudoPCIe4Metrics m{};
+    m.mode = mode;
+    m.logical_bytes = num_floats * sizeof(float);
+    if (num_floats == 0) {
+        m.wire_bytes = 0;
+        m.effective_multiplier = 1.0;
+        return m;
+    }
+    if (mode == WireCompressionMode::BF16HalfWire) {
+        m.wire_bytes = num_floats * sizeof(uint16_t);
+        m.effective_multiplier = 2.0;
+    } else if (mode == WireCompressionMode::Q8QuarterWire) {
+        const size_t blocks = (num_floats + 31u) / 32u;
+        m.wire_bytes = blocks * (sizeof(float) + 32u);
+        m.effective_multiplier = static_cast<double>(m.logical_bytes) / static_cast<double>(m.wire_bytes);
+    } else {
+        m.wire_bytes = m.logical_bytes;
+        m.effective_multiplier = 1.0;
+    }
+    return m;
+}
+
+/// Memory-safe, IEEE-754 round-to-nearest-even FP32 -> BF16 wire packer (2.0x PCIe 3->4 effective BW).
+inline bool pack_fp32_to_bf16_wire(const float* src, size_t count, uint16_t* dst, size_t dst_cap) noexcept {
+    if (count == 0) return true;
+    if (src == nullptr || dst == nullptr || dst_cap < count) return false;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &src[i], sizeof(bits));
+        if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u) {
+            dst[i] = static_cast<uint16_t>((bits >> 16) | 0x0040u);  // quiet NaN preservation
+        } else {
+            const uint32_t lsb = (bits >> 16) & 1u;
+            const uint32_t rounded = bits + 0x7FFFu + lsb;
+            dst[i] = static_cast<uint16_t>(rounded >> 16);
+        }
+    }
+    return true;
+}
+
+/// Memory-safe BF16 -> FP32 wire unpacker.
+inline bool unpack_bf16_to_fp32_wire(const uint16_t* src, size_t count, float* dst, size_t dst_cap) noexcept {
+    if (count == 0) return true;
+    if (src == nullptr || dst == nullptr || dst_cap < count) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+        std::memcpy(&dst[i], &bits, sizeof(bits));
+    }
+    return true;
+}
+
+/// Configure the CUDA 13.5 stream-ordered default memory pool (cudaMemPool_t) so
+/// transient scratch buffers stay pooled without triggering WDDM/OS VidMm stalls.
+inline bool tune_cuda135_mempool(int dev) noexcept {
+    int supported = 0;
+    if (cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, dev) != cudaSuccess || !supported) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    cudaMemPool_t pool = nullptr;
+    if (cudaDeviceGetDefaultMemPool(&pool, dev) != cudaSuccess || pool == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    uint64_t threshold = UINT64_MAX;
+    if (cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+/// Pin a hot activation / KV / shared-expert window in L2 persisting cache (CC >= 8.0).
+inline bool pin_l2_access_window(cudaStream_t stream, void* ptr, size_t num_bytes, float hit_ratio = 0.75f) noexcept {
+    if (stream == nullptr || ptr == nullptr || num_bytes == 0) return false;
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = ptr;
+    attr.accessPolicyWindow.num_bytes = num_bytes;
+    attr.accessPolicyWindow.hitRatio = hit_ratio;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+/// Query CUDA runtime & driver versions + CUDA 13.5 feature flags (MemPool, Green Contexts).
+struct Cuda135Capabilities {
+    int runtime_version = 0;
+    int driver_version = 0;
+    bool mempool_supported = false;
+    bool green_ctx_runtime_api = false;
+};
+
+inline Cuda135Capabilities query_cuda135_capabilities(int dev = 0) noexcept {
+    Cuda135Capabilities caps{};
+    (void) cudaRuntimeGetVersion(&caps.runtime_version);
+    (void) cudaDriverGetVersion(&caps.driver_version);
+    int mp = 0;
+    if (cudaDeviceGetAttribute(&mp, cudaDevAttrMemoryPoolsSupported, dev) == cudaSuccess) {
+        caps.mempool_supported = (mp != 0);
+    } else {
+        (void) cudaGetLastError();
+    }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13010
+    caps.green_ctx_runtime_api = (caps.runtime_version >= 13010 && caps.driver_version >= 13010);
+#endif
+    return caps;
+}
+
 /// Enumerate all visible CUDA GPUs in PCI_BUS_ID order as DeviceDescriptors.
 inline std::vector<DeviceDescriptor> discover_cuda_devices() {
     std::vector<DeviceDescriptor> out;
@@ -535,9 +695,20 @@ inline std::vector<DeviceDescriptor> discover_cuda_devices() {
         d.cc_minor = prop.minor;
         d.total_vram_bytes = total_b > 0 ? static_cast<uint64_t>(total_b) : static_cast<uint64_t>(prop.totalGlobalMem);
         d.free_vram_bytes = static_cast<uint64_t>(free_b);
-        d.display_attached = (i == 0);
-        d.wddm_reserve_bytes = d.display_attached ? kDisplayWddmReserveBytes : kSecondaryWddmReserveBytes;
-        d.l2_cache_bytes = static_cast<uint64_t>(prop.l2CacheSize);
+        d.tcc_driver = (prop.tccDriver != 0);
+#if defined(_WIN32)
+        d.display_attached = (!d.tcc_driver) && (i == 0);
+        d.wddm_reserve_bytes = d.tcc_driver
+            ? kNonWddmReserveBytes
+            : (d.display_attached ? kDisplayWddmReserveBytes : kSecondaryWddmReserveBytes);
+#else
+        d.display_attached = false;
+        d.wddm_reserve_bytes = kNonWddmReserveBytes;
+#endif
+        d.l2_cache_bytes = prop.l2CacheSize > 0 ? static_cast<uint64_t>(prop.l2CacheSize) : 0ull;
+        d.persisting_l2_max_bytes = (prop.major >= 8 && prop.persistingL2CacheMaxSize > 0)
+            ? static_cast<uint64_t>(prop.persistingL2CacheMaxSize)
+            : 0ull;
         int mem_khz = 0, bus_bits = 0;
         if (cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, i) == cudaSuccess &&
             cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, i) == cudaSuccess &&

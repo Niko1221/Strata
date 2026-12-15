@@ -1,4 +1,6 @@
-﻿# Hakua / Strata 0.12.5
+﻿# Hakua / Strata 0.12.6
+
+![Hakua / Strata v0.12.6 紹介バナー — 猫耳はくあ (Hakua) CUDA 13.5 全エンジン & ハードウェア変換カーネル](docs/assets/strata_hakua_v0_12_6_banner.jpg)
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
 
@@ -8,7 +10,23 @@
 
 Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデル ライブラリを共有します。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.5) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.12.6) ・ [English](README.md) ・ [简体中文](README.zh-CN.md) ・ [Deutsch](README.de.md) ・ [Français](README.fr.md) ・ [Español](README.es.md) ・ [Português](README.pt-BR.md) ・ [Polski](README.pl.md)
+
+## 0.12.6 の変更点
+
+- **全エンジン CUDA 13.5.37 + C++20 + ポータブル AVX-512 + メモリ安全ハードニング再ビルド (`engine/CMakeLists.txt`, `engine/dsv41/CMakeLists.txt`)**
+  - 全 Strata エンジン（`strata.exe`・`strata-dsv41.exe`・`strata-q36.exe`・`strata-q36ref.exe`・`strata-inkling.exe`・`strata-hy4.exe` 等）を **8 アーキテクチャ SASS + PTX (`75-real..120-real;120-virtual`)**、**MSVC バイナリ防御 (`/GS /guard:cf /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT`)**、**機械語最適化 (`--extra-device-vectorization -Xptxas=-O3 /O2 /Ob3 /Oi /Ot /Gw /Gy /OPT:REF /OPT:ICF`)** で一括ビルド。
+  - `/arch:AVX512` を専用翻訳単位 (`ds4_gguf_cpu_avx512.cpp`) へ完全分離し、実行時 `CPUID` + `OSXSAVE` + `XCR0` 判定による **AVX-512 ⇔ AVX2 ⇔ Scalar 自動ディスパッチ**を実装（非 AVX-512 環境での `SIGILL` ゼロ）。
+  - CUDA 13.5 機能（`cudaMemPool_t`・CC 8.0+ / MIG / MPS 安全な L2 永続キャッシュ・Green Context API 検出・cuBLASLt-MXFP8・Tensor Core 世代自動判別・疑似 PCIe 4.0 ワイヤ圧縮 BF16 2.0× / Q8 3.76×）を全結線。
+- **ネイティブ `Q8_0` Engram (`fmt=4`) 実装＆実機 2-GPU `DeepSeek-V4.1-Flash-1214` (332.28 GiB) 推論検証 PASS**
+  - `ds4_engram_io.hpp` / `ds4_kernels.cu` / `ds4_model.cu` にネイティブビット完全一致 `Q8_0` Engram リーダー (`fmt=4`) を実装。
+  - **RTX 5060 Ti 16GB (`sm_120`) + RTX 3080 10GB (`sm_86`)** 実機にて、SHA-256 検証済み全 9 ファイル (`332.28 GiB`・SATA 上の **`194.56 GiB` `Q8_0` Engram** 含む) で **`exit=0`・NaN ゼロ・OOM ゼロ・読み込み失敗 0 件**、GPU 層 **`101.70 ms/tok`**、SATA からの **`Q8_0` Engram 待ちわずか `20.38 ms/tok`** を実測確認。
+- **PC 全体ハードウェア変換カーネル SDK ([`zapabob/hakua-hw-bridge`](https://github.com/zapabob/hakua-hw-bridge)) 公開＆同梱**
+  - `/W4 /sdl /GS /guard:cf /CETCOMPAT` 警告 0・`std::unique_ptr` リーク 0・敵対的境界テスト全 PASS の `AVX-512 ⇔ AVX2` + `PCIe 3.0 ⇔ 疑似 PCIe 4.0`（実機 BF16 `3.02 GB/s` 1.87× / Q8_0 `5.39 GB/s` 3.34×・2-GPU Ring `err=0.0020 PASS`）カーネルを `engine/include/strata/compat/` へ統合。
+- **Qwen4 論文実装・Lean 4.37.0 形式検証（15/15 定理）・1M NIAH / Pagoda / Pelican ベンチマーク一式**
+  - `dsv41` ネイティブ mHC 4 ストリームガード＋光円錐 v2.3 (`ds4_hp_lightcone_mhc.cuh`) を維持し、**Lean 4.37.0 全 15 定理 (`sorry` 0, `RC=0`)**＋SciPy 統計検定＋`tools/hakua/hakua_1m_pagoda_bench.py`（1M 藁の中の針・5 段パゴダ・ペリカン自転車 SVG）を同梱。
+- **公式準拠オールインワンパッケージ (`Strata-Hakua-AllInOne-v0.12.6-windows-x64-cuda135.zip`) & `RustXNG` (`c5df6e6a6`)**
+  - 公式 `Programs\Strata` 構成に準拠したオールインワン ZIP・全エンジン ZIP・`dsv41` 専用 ZIP と `SHA256SUMS` を一括配布。（※ビルド機に `cargo`/`rustc` 未導入のため、`strata-desktop.exe` および `rustxng.exe` は検証済み既存バイナリを同梱し、`zapabob/RustXNG` 最新 `c5df6e6a6` メタデータを収録しています。）
 
 ## 0.12.5 の変更点
 

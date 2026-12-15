@@ -1556,9 +1556,19 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const ui
             out[(size_t) r * hd + e] = iq4nl_value(rows + (size_t) r * hd + (size_t) (e / 32) * 18, e % 32);
         return;
     }
+    if (fmt == 4) {   // (ggml Q8_0: int8 codes in rows, fp16 block scales in scales with stride hd/16)
+        for (int e = threadIdx.x; e < hd; e += blockDim.x) {
+            const uint8_t* sp = scales + (size_t) r * (hd / 16) + (size_t) (e / 32) * 2;
+            const uint16_t hb = (uint16_t) sp[0] | ((uint16_t) sp[1] << 8);
+            const float d = __half2float(__ushort_as_half(hb));
+            const int8_t q = (int8_t) rows[(size_t) r * hd + e];
+            out[(size_t) r * hd + e] = d * (float) q;
+        }
+        return;
+    }
     for (int e = threadIdx.x; e < hd; e += blockDim.x) {
         const float hv = e4m3_value(rows[(size_t) r * hd + e]);
-        const uint8_t sb = scales[(size_t) r * (hd / 32) + e / 32];
+        const uint8_t sb = scales[(size_t) r * (hd / 16) + e / 32];
         const float s = sb == 0xffu ? __int_as_float(0x7fc00000) : (sb == 0 ? 5.877471754111438e-39f
                                                                             : __uint_as_float((uint32_t) sb << 23));
         out[(size_t) r * hd + e] = hv * s;
@@ -1980,7 +1990,7 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
                                           float* __restrict__ out, int fmt) {
     const int r = blockIdx.x, t = r / cols, c = r - t * cols;
     const uint8_t* rows = src + (size_t) t * per + (size_t) c * hd;
-    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 32);
+    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 16);
     if (fmt == 1) {   // (ggml Q6_K superblocks at the row's start)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = q6k_value(rows + (size_t) (e / 256) * kQ6kBytes, e % 256);
@@ -1989,6 +1999,16 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     if (fmt == 2) {   // (ggml IQ4_NL blocks at the row's start, their scales inside)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = iq4nl_value(rows + (size_t) (e / 32) * 18, e % 32);
+        return;
+    }
+    if (fmt == 4) {   // (ggml Q8_0: int8 codes in rows, fp16 block scales in scales)
+        for (int e = threadIdx.x; e < hd; e += blockDim.x) {
+            const uint8_t* sp = scales + (size_t) (e / 32) * 2;
+            const uint16_t hb = (uint16_t) sp[0] | ((uint16_t) sp[1] << 8);
+            const float d = __half2float(__ushort_as_half(hb));
+            const int8_t q = (int8_t) rows[e];
+            out[(size_t) r * hd + e] = d * (float) q;
+        }
         return;
     }
     for (int e = threadIdx.x; e < hd; e += blockDim.x) {
