@@ -15101,8 +15101,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             warn(f"--kv {kv_asked} is not supported for {fam['title']} on {ink_backend}; using --kv fp8 instead")
             kv_asked = "fp8"
         args += ["--kv", kv_asked]
-    if drafting_mode == "off":
-        args += ["--draft", "off"]
+    if not want_drafter:                         # only the person's Off is written into the run config; a missing dflash2.safetensors is decided at each start
+        args += ["--draft", "off"]               # (serve/inkling_kind.engine_args: no file = `--draft off` and a note), so the drafter comes back once the file is there (0.2.32)
     if vision and vision_path is not None:
         args += ["--vision", str(vision_path)]
         reader = inkling_picture_reader(a.vision, gpu, ink_backend, ink_gpus)        # the Qwen rule for the reader; the engine takes --vision-reader (strata-inkling --info: vision_reader=1)
@@ -15124,7 +15124,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         "log": str(home() / f"strata-{tag.lower()}.log"),
         "lib_dirs": lib_dirs,
         "port": port,
-        "drafting": drafting_mode,
+        "drafting": drafting_mode if (not want_drafter or sidecar is not None) else (
+            inkling_family.DEFAULT_DRAFTER if drafter_asked in ("dflash2", "dspark") else inkling_family.default_drafting(ink_backend)),    # the choice, not today's missing file
         "parallel": par if par > 1 else inkling_family.DEFAULT_PARALLEL,
     }
     if use_ink_ls:

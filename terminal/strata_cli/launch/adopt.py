@@ -232,7 +232,9 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if sidecar is None and not draft_off and notes is not None:
             notes.append(f"No {inkling_family.DFLASH2_FILE} beside the model: it runs without a drafter. `strata launch` downloads it for a model Strata installed; for your own files put it next to the model.")
         asked = str(drafting or "").strip().lower()
-        mode = "off" if (draft_off or sidecar is None) else (
+        # 0.2.32: only the person's Off is written as `--draft off`; a missing dflash2.safetensors is decided at each start (serve/inkling_kind.engine_args), so the drafter
+        # comes back once the file is there (a later setup, update or the app's Load fetch), instead of a run config that stays off for good
+        mode = "off" if draft_off else (
             "auto" if asked == "auto" else inkling_family.DEFAULT_DRAFTER if asked in ("dflash2", "dspark", "on") else inkling_family.default_drafting(backend))
         if mode == "off":
             args += ["--draft", "off"]

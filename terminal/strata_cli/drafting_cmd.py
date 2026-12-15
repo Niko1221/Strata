@@ -302,6 +302,52 @@ def _is_inkling_drafting(a) -> bool:
     return False
 
 
+def _inkling_missing_drafter(a) -> tuple[Path, int] | None:
+    """0.2.32: (the model's folder, the file's size) when the run config (--config) is Strata's own Inkling-2-Mini install whose DFlash 2 file (dflash2.safetensors) is not beside
+    the model and drafting was not turned off; None otherwise.  The person's own folder (a model outside Strata's models/inkling-2-mini folder) is never written to."""
+    from serve import inkling_kind
+    from strata_control import inkling_family
+    if not getattr(a, "config", None):
+        return None
+    try:
+        cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not inkling_kind.is_inkling(cfg):
+        return None
+    raw = cfg.get("drafting")
+    if raw is False or str(raw or "").strip().lower() in ("off", "none", "false", "0") or str(getattr(a, "mode", None) or "").lower() == "off":
+        return None
+    model = inkling_kind.model_of(cfg)
+    if not model or inkling_family.dflash2_sidecar(model) is not None:
+        return None
+    folder = Path(model).parent                                                                # where dflash2_sidecar looks: beside the model
+    strata_own = any(p.name == inkling_family.FAMILY and p.parent.name == "models" for p in (folder, *folder.parents))
+    if not strata_own:
+        return None
+    return folder, int(inkling_family.size_of(inkling_family.DFLASH2_FILE))
+
+
+def _inkling_fetch_drafter(a, missing: tuple[Path, int], machine: bool) -> int:
+    """Fetch the DFlash 2 file beside Strata's own Inkling install (setup's own fetch: pinned size and SHA-256; a failed fetch leaves nothing behind and is not an error)."""
+    import argparse
+    from strata_cli.launch.catalog import Catalog
+    folder, size = missing
+    S = Catalog().strata.setup_module()
+    try:
+        got = S.inkling_fetch_dflash2(argparse.Namespace(gguf_dir=None), folder, False)
+    except SystemExit:
+        got = None
+    ok = got is not None
+    msg = (f"Downloaded the DFlash 2 drafter ({size / 1e9:.2f} GB) beside the model: the next start uses it." if ok
+           else "The DFlash 2 drafter could not be downloaded; the model runs without a drafter. The next Load tries again.")
+    if machine:
+        print(json.dumps({"schema_version": 1, "ok": ok, "event": "result", "pack": str(got) if ok else None, "skipped": False, "message": msg}, ensure_ascii=False))
+    else:
+        print(msg)
+    return 0 if ok else 1
+
+
 def _is_hy4_drafting(a) -> bool:
     from serve import hy4_kind
     fam = str(getattr(a, "family", "") or "").strip().lower()
@@ -345,10 +391,14 @@ def run(a) -> int:
         is_ink = _is_inkling_drafting(a)
         line = INKLING_DRAFTING_LINE if is_ink else HY4_DRAFTING_LINE
         drafter_id = "dflash2" if is_ink else "dfly2"
+        ink_missing = _inkling_missing_drafter(a) if is_ink else None        # (folder, bytes): Strata's own Inkling install whose dflash2.safetensors is not there
+        if is_ink and ink_missing is not None and a.drafting_command != "plan":
+            return _inkling_fetch_drafter(a, ink_missing, machine)
         if a.drafting_command == "plan":
             if machine:
-                print(json.dumps({"schema_version": 1, "ok": True, "needed": False, "tuned_needed": False, "mtp_here": False,
-                                  "mtp_needed": False, "mtp_gb": 0.0, "serves": False, "ready": True, "gb": 0.0,
+                ink_gb = round(ink_missing[1] / 1e9, 2) if ink_missing is not None else 0.0
+                print(json.dumps({"schema_version": 1, "ok": True, "needed": ink_missing is not None, "tuned_needed": False, "mtp_here": False,
+                                  "mtp_needed": False, "mtp_gb": 0.0, "serves": False, "ready": ink_missing is None, "gb": ink_gb,
                                   "drafter": drafter_id, "choice": "off" if getattr(a, "mode", None) == "off" else "auto",
                                   "split": False, "note": "", "line": line, "text": line,
                                   "support": "none", "support_line": line}, ensure_ascii=False))
