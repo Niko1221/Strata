@@ -97,9 +97,9 @@ test('13: Load model has no pop-up: the size and the warnings are in the page, a
   assert.ok(!/Download and prepare|Apply settings and load|Apply & load/.test(models), 'none of its words are left');
   // The press is the yes: the plan is read (Control checks the free disk), a short disk is said inline and nothing starts, otherwise the install starts at once.
   const load = models.slice(models.indexOf('async function load()'), models.indexOf('/* Unload / Use in chat'));
-  assert.match(load, /api\.post<Record<string, any>>\('\/api\/native\/plan', downloadValues\)/);
+  assert.match(load, /api\.post<Record<string, any>>\('\/api\/native\/plan', prepareValues\)/);
   assert.match(load, /if \(planned\?\.plan\?\.disk_short\) \{\s*setPlan\(planned\);\s*return;\s*\}/, 'safety: not enough disk, nothing starts');
-  assert.match(load, /kind: 'install', args: downloadValues/, 'otherwise it starts at once');
+  assert.match(load, /kind: 'install', args: prepareValues/, 'otherwise it starts at once');
   assert.match(models, /\{tr\(plan\?\.plan\?\.disk_short \? <ErrorNotice message=\{plan\.plan\.disk_short\}\/> : null\)\}/, 'the disk message is in the page');
   assert.match(models, /active && drafterGb \? <p className="small muted native-spill-note"><Icon name="info" size=\{16\}\/>\{tr\(nowDrafter === 'mtp'(?: && !\(isQ4Selected && lingMtp === 'dflash2'\))? \? \(splitCards && drafting === 'auto' \? "Auto uses the all-cards split engine with the MTP draft layer: about \{0\} GB to download, once\." : "Choosing MTP downloads its drafter: about \{0\} GB, once\."\) : "Choosing DFlash2 downloads its drafter/, 'the extra download is said in the page while it runs');
   assert.match(models, /className="native-download-size small muted">\{tr\("\{0\} download", \[sizeGb\(selectedSize\.download_gb\)\]\)\}/, 'the download size sits beside the button');

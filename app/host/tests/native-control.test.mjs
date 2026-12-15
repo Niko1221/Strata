@@ -43,3 +43,64 @@ test('a model the person pointed at their own GGUF folder keeps that folder for 
  const call=f.rpcCalls.filter(c=>c.name==='strata_install').pop();assert.equal(call.arguments.gguf_dir,own);assert.equal(call.arguments.data_dir,undefined,'the person\'s folder is not the data folder');
  await f.control.plan({family:'qwen',model:'IQ3_S',context:131072});const other=f.rpcCalls.filter(c=>c.name==='strata_install').pop();assert.equal(other.arguments.gguf_dir,undefined,'a model Strata downloaded itself keeps its normal folders');
 }finally{await f.cleanup();}});
+
+function addCustomQwen(f,model,source,options={}){
+ const label='Qwen4 Custom Compact',family='qwen4-35b-a3b',baseModel='Compact';
+ const config=`strata-${model}.json`,path=join(f.repo,config);
+ f.installed.models.push({model,config,model_name:label,context:32768,images:'off',ready:true,kv:'int8',
+  custom:true,base_family:family,base_model:baseModel,display_name:label});
+ writeFileSync(path,JSON.stringify({model,model_name:label,custom:true,display_name:label,
+  base_family:family,base_model:baseModel,custom_source:source,args:['--max-context','32768'],...options}));
+ return path;
+}
+
+test('re-preparing a custom model keeps the selected file and run id when labels match',async()=>{
+ const f=nativeFixture();try{
+  const firstDir=join(f.directory,'first model'),selectedDir=join(f.directory,'second model');
+  mkdirSync(firstDir,{recursive:true});mkdirSync(selectedDir,{recursive:true});
+  const source=join(selectedDir,'qwen4-compact.gguf'),mtp=join(selectedDir,'custom-draft.gguf');
+  writeFileSync(join(firstDir,'qwen4-compact.gguf'),'fixture');
+  writeFileSync(source,'fixture');writeFileSync(mtp,'fixture');
+  const first='qwen4-35b-a3b-custom-qwen4-custom-compact',selected=first+'-2';
+  const dataDir=join(f.directory,'Strata-data'),files={mtp};
+  const firstConfig=addCustomQwen(f,first,firstDir);
+  const selectedConfig=addCustomQwen(f,selected,source,{own_gguf_files:files,
+   args:['--max-context','32768','--pack',join(dataDir,'packs',selected)]});
+  const args={family:'qwen4-35b-a3b',model:'Compact',customModelId:selected,context:524288,contextChosen:true};
+  await f.control.plan(args);
+  const preview=f.rpcCalls.find(c=>c.name==='strata_install').arguments;
+  assert.equal(preview.gguf_dir,source);
+  const job=await finishJob(f.control,f.control.operation('install',args).id);
+  assert.equal(job.state,'done',job.error);
+  const confirmed=f.rpcCalls.find(c=>c.name==='strata_install'&&c.arguments?.confirm===true).arguments;
+  for(const [request,confirm] of [[preview,false],[confirmed,true]]){
+   assert.equal(request.confirm,confirm);
+   assert.equal(request.gguf_dir,source);
+   assert.equal(request.custom_label,'Qwen4 Custom Compact');
+   assert.equal(request.context,524288);
+   assert.deepEqual(request.gguf_files,files);
+   assert.equal(request.data_dir,dataDir);
+   assert.equal(request.customModelId,undefined);
+  }
+  assert.equal(JSON.parse(readFileSync(selectedConfig,'utf8')).ui_context_chosen,true);
+  assert.equal(JSON.parse(readFileSync(firstConfig,'utf8')).ui_context_chosen,undefined);
+ }finally{await f.cleanup();}
+});
+
+test('re-preparing a missing custom model leaves the active instance running',async()=>{
+ const f=nativeFixture();try{
+  const selected='qwen4-35b-a3b-custom-qwen4-custom-compact';
+  addCustomQwen(f,selected,join(f.directory,'missing.gguf'));
+  await f.control.refresh(true);
+  const active=await finishJob(f.control,f.control.operation('load',{model:'iq2_xs',gpus:[0]}).id);
+  assert.equal(active.state,'done',active.error);
+  const args={family:'qwen4-35b-a3b',model:'Compact',customModelId:selected,context:524288};
+  await assert.rejects(f.control.plan(args),/original model files.*unavailable/);
+  const failed=await finishJob(f.control,f.control.operation('install',args).id);
+  assert.equal(failed.state,'error');
+  assert.match(failed.error,/original model files.*unavailable/);
+  assert.deepEqual(f.control.state().instances.map(i=>i.id),[active.result.instanceId]);
+  await assert.rejects(f.control.plan({...args,customModelId:'iq2_xs'}),/Choose an installed custom model/);
+  assert.equal(f.rpcCalls.some(c=>c.name==='strata_install'),false);
+ }finally{await f.cleanup();}
+});
