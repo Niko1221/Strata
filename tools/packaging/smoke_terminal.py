@@ -13,6 +13,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     strata scan not-a-model.gguf  bin/strata-gguf must answer for the Python code ("not a GGUF file")
     machine.cpu(), nvidia(), amd() bin/strata-machine must name the processor and list the graphics cards (none here) for setup
     fetch.sha256(setup.py)        bin/strata-fetch must hash a file for the Python code (setup checks its downloads there)
+    fetch.single(...)             bin/strata-fetch must download a file from this computer (setup's and the updater's downloads)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -191,6 +192,19 @@ def main() -> int:
         r = run([str(python), "-c", "from strata_control import fetch; print(fetch.sha256('setup.py')[0])"], env, root)
         expected = hashlib.sha256((root / "setup.py").read_bytes()).hexdigest()
         check("bin/strata-fetch hashes a file", r["rc"] == 0 and r["stdout"].strip() == expected,
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+
+        fetch_one = ("import functools, hashlib, http.server, pathlib, threading, setup\n"
+                     "from strata_control import fetch\n"
+                     "handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory='.')\n"
+                     "server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)\n"
+                     "threading.Thread(target=server.serve_forever, daemon=True).start()\n"
+                     "part = pathlib.Path(%r)\n"
+                     "url = f'http://127.0.0.1:{server.server_address[1]}/setup.py'\n"
+                     "ended = fetch.single(url, part, pathlib.Path('setup.py').stat().st_size, setup._dl_tuning())\n"
+                     "print(ended['outcome'], hashlib.sha256(part.read_bytes()).hexdigest())\n" % str(sandbox / "setup.py.part"))
+        r = run([str(python), "-c", fetch_one], env, root)
+        check("bin/strata-fetch downloads a file", r["rc"] == 0 and r["stdout"].split() == ["done", expected],
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

@@ -407,7 +407,8 @@ class PinOnBothSources(unittest.TestCase):
                 setup.download(a.url, dst, "the model", mirrors=mirrors, expect=good, switch_below=10 * MB)
             self.assertLess(cm.exception.pace, MB)
             self.assertTrue(dst.with_name(dst.name + ".part").exists())                          # what came is kept
-            had = len(setup._load_pieces(dst.with_name(dst.name + ".part"), len(base.DATA)))
+            listed = json.loads(dst.with_name(dst.name + ".part.chunks").read_text(encoding="utf-8"))["done"]
+            had = sum(b - a for a, b in listed)
             code, out2 = self.pinned_run(b, d, good, mirrors=mirrors)
             self.assertIsNone(code, out2)
             self.assertEqual(dst.read_bytes(), base.DATA)                                       # byte-identical, SHA-256 checked

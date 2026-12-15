@@ -1171,12 +1171,11 @@ dependencies = [
  "fs4",
  "if-addrs",
  "nix 0.29.0",
- "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
  "strata-helper",
+ "strata-net",
  "tempfile",
  "ureq",
 ]
@@ -1196,10 +1195,14 @@ dependencies = [
 name = "strata-fetch"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "serde",
  "serde_json",
  "sha2",
  "strata-helper",
+ "strata-net",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -1258,6 +1261,15 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "strata-net"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "rustls-native-certs",
+ "ureq",
 ]
 
 [[package]]
@@ -1406,6 +1418,7 @@ dependencies = [
  "ureq-proto",
  "utf8-zero",
  "webpki-roots",
+ "winreg",
 ]
 
 [[package]]
@@ -1819,6 +1832,16 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winreg"
+version = "0.56.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "zeroize"

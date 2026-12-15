@@ -3,8 +3,8 @@
 A user's 39.8 GB shard arrived with the wrong SHA-256 on 0.2.1 (16 connections, several pieces per request).  These tests run
 setup.download() against a local HTTP server that misbehaves in each way a server, a CDN or a disk can: a 200 for a ranged
 request, a 206 for another range or another total, a body that ends early, another version of the file part-way, a changed
-ETag, a .part written from another mirror, no piece list, a full disk, a raw write that takes fewer bytes than given, and
-bytes that are wrong in the first download (the repair reads the file again and writes only the pieces that differ).
+ETag, a .part written from another mirror, no piece list, and bytes that are wrong in the first download (the repair reads the
+file again and writes only the pieces that differ).
 Pieces are 64 KiB here instead of 32 MiB, so a few MiB stand for the 40 GB."""
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         o = beh.plan(n, start, end) or {}
-        if o.get("status") == 404 or o.get("status") == 503:
+        if o.get("status") in (403, 404, 503):
             self.send_response(o["status"])
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -115,7 +115,8 @@ class DownloadCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         patches = [mock.patch.object(setup, "DL_CHUNK", PIECE), mock.patch.object(setup, "DL_MIN_PARALLEL", PIECE * 4),
                    mock.patch.object(setup, "DL_BACKOFF", 0.0), mock.patch.object(setup, "DL_SAVE_EVERY", 0.0),
-                   mock.patch.object(setup, "DL_ROUNDS", 3), mock.patch.object(setup.time, "sleep", lambda s: None),
+                   mock.patch.object(setup, "DL_ROUNDS", 3), mock.patch.object(setup, "DL_ROUND_WAIT", 0.0),
+                   mock.patch.object(setup.time, "sleep", lambda s: None),
                    mock.patch.object(setup, "file_pin", lambda url: (SIZE, SHA)),
                    mock.patch.dict("os.environ", {"STRATA_DL_CONNECTIONS": "4", "STRATA_SOURCE": "huggingface"})]
         for p in patches:
@@ -199,28 +200,12 @@ class Misbehaving(DownloadCase):
         self.assertFalse(self.dst.exists())
 
     def test_the_file_changing_between_resolves_is_noticed(self):
-        src = setup._Source("http://x/y", SIZE)
-        src.etag = "aaa"
-
-        class R:
-            status = 206
-            headers = {"Content-Range": f"bytes 0-0/{SIZE}", "ETag": '"bbb"'}
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def read(self, n):
-                return b"x"
-
-            def geturl(self):
-                return "http://x/y"
-
-        with mock.patch.object(setup, "_urlopen", lambda *a, **k: R()):
-            with self.assertRaises(setup._Changed):
-                src.resolve()
+        # the 5th request is refused as if its signed address ran out; the address asked for again names another version
+        url = self.serve(Behavior(lambda n, s, e: {"status": 403} if n == 5 else {"etag": '"v2"'} if n > 5 else {}))
+        out = self.run_download(url, expect_exit=True)
+        self.assertIn("changed on the server while it was downloading", out)
+        self.assertFalse(self.part.exists())
+        self.assertFalse(self.tmp.joinpath("model.gguf.part.chunks").exists())
 
     def test_server_error_part_way_keeps_pieces_and_a_second_run_finishes(self):
         url = self.serve(Behavior(lambda n, s, e: {"status": 503} if n > 12 else {}))
@@ -267,57 +252,27 @@ class Misbehaving(DownloadCase):
 
     def test_without_a_writable_piece_list_the_file_is_not_written_in_parts(self):
         url = self.serve(Behavior())
-        with mock.patch.object(setup, "_save_pieces", return_value=False):
-            self.run_download(url)
+        self.tmp.joinpath("model.gguf.part.chunks.tmp").mkdir()            # the list cannot be written: one stream instead
+        self.run_download(url)
         self.assertGood()
+        self.assertEqual(self.beh.served[-1], (0, SIZE - 1))
 
     def test_a_stale_piece_list_never_names_bytes_the_part_lacks(self):
-        self.part.write_bytes(b"\x00" * (PIECE * 3))
+        self.part.write_bytes(DATA[:PIECE * 3])
         self.tmp.joinpath("model.gguf.part.chunks").write_text(
             json.dumps({"v": 1, "total": SIZE, "chunk": PIECE, "done": [[0, 30]]}), encoding="utf-8")
-        self.assertEqual(setup._load_pieces(self.part, SIZE), {0, 1, 2})
-
-    def test_full_disk_stops_with_a_plain_message_and_keeps_the_part(self):
         url = self.serve(Behavior())
+        self.run_download(url)
+        self.assertGood()
+        self.assertEqual({i for s, e in self.beh.served if e > s for i in range(s // PIECE, e // PIECE + 1)}, set(range(3, 41)))
 
-        def full(f, pos, data):
-            raise OSError(28, "No space left on device")
-
-        with mock.patch.object(setup, "_write_all", full):
-            out = self.run_download(url, expect_exit=True)
+    def test_a_part_that_cannot_be_written_stops_with_a_plain_message(self):
+        url = self.serve(Behavior())
+        self.part.mkdir()
+        out = self.run_download(url, expect_exit=True)
         self.assertIn("cannot write", out)
         self.assertIn("free some disk space", out)
         self.assertFalse(self.dst.exists())
-
-    def test_a_raw_write_that_takes_fewer_bytes_is_finished(self):
-        class Slow:
-            def __init__(self):
-                self.buf = bytearray(100)
-                self.pos = 0
-
-            def seek(self, p):
-                self.pos = p
-
-            def write(self, v):
-                n = min(7, len(v))
-                self.buf[self.pos:self.pos + n] = bytes(v[:n])
-                self.pos += n
-                return n
-
-        f = Slow()
-        setup._write_all(f, 10, bytes(range(60)))
-        self.assertEqual(bytes(f.buf[10:70]), bytes(range(60)))
-
-    def test_a_raw_write_that_takes_nothing_is_an_error(self):
-        class Zero:
-            def seek(self, p):
-                pass
-
-            def write(self, v):
-                return 0
-
-        with self.assertRaises(OSError):
-            setup._write_all(Zero(), 0, b"abc")
 
     def test_single_stream_resume_ignores_a_206_from_the_wrong_offset(self):
         url = self.serve(Behavior(lambda n, s, e: {"cr": f"bytes {s + 5}-{e}/{SIZE}", "body": (s + 5, e)} if s > 0 else {}))

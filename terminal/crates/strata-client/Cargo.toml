@@ -17,14 +17,13 @@ serde = "1.0"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "0.10"
 strata-helper = { path = "../strata-helper" }
+strata-net = { path = "../strata-net" }
 tempfile = "3.27"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", default-features = false, features = ["fs", "user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

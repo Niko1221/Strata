@@ -44,7 +44,6 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
-import calendar
 import ctypes
 import glob
 import hashlib
@@ -63,7 +62,6 @@ import textwrap
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -1182,8 +1180,9 @@ def ask(question, choices, default, yes, shown=None):
 
 
 def _urlopen(req, timeout=None):
-    """Every network request of this file goes through here: starting and serving never reach the network
-    (strata_control/acquisition.py), only an explicit setup, update or install does."""
+    """Every network request this file makes itself goes through here: starting and serving never reach the network
+    (strata_control/acquisition.py), only an explicit setup, update or install does.  The downloads are strata-fetch's:
+    `_dl_tuning` checks the same line for them."""
     acquisition.require("a download")
     try:
         from strata_control import transfer as _tr
@@ -2623,7 +2622,7 @@ def drop_archive(z: Path) -> None:
 # ranged file of known length (no Range support, no length, a small file) is one stream, as before.
 DL_CONNECTIONS = 16             # STRATA_DL_CONNECTIONS=1 restores one stream (for testers)
 DL_CHUNK = 32 << 20             # bytes per piece: what the piece list records and what a failed request loses at most
-DL_RUN = 32                     # pieces one request asks for (32 x 32 MiB = 1 GiB; the tail asks for fewer, _take_run).  Every request costs seconds before
+DL_RUN = 32                     # pieces one request asks for (32 x 32 MiB = 1 GiB; the tail asks for fewer).  Every request costs seconds before
                                 # its first byte and starts slow: TCP slow start (measured: 8 connections 66 MB/s with a request per piece, 73 with 128 MiB),
                                 # and, on Hugging Face's Xet CDN, a cold range is rebuilt by the server per request.  DL-SPEED 2026-12-04, three rented hosts
                                 # (NL, RO, US), cold files: 128 MiB requests (the old 4) 15-24 MB/s from the EU, 256 MiB 58, 1 GiB 45-129 (median 102),
@@ -2633,6 +2632,8 @@ DL_CHUNK_TRIES = 5              # tries per request (1, 2, 4, 8 s apart) before 
 DL_ROUNDS = 30                  # rounds in a row without a new byte (10 s apart) before the download is given up; and 5 minutes without one (netpolicy)
 DL_BACKOFF = 1.0                # seconds before the second try of a request, doubled each time (tests set 0)
 DL_SAVE_EVERY = 5.0             # seconds between writes of the progress file
+DL_ROUND_WAIT = 10.0            # seconds after a failed round, or a broken stream, before the next try
+DL_IDLE_TRIES = 30              # tries of one stream in a row without a new byte before it is given up
 HEDGE_MIN_WAIT_S = 3.0          # end game: a piece whose connection would still need longer than this (and than twice a healthy connection's time) is read by a second one too
 HEDGE_MAX_EXTRA = 2             # end game: at most this many more connections read the same piece (a new one every HEDGE_MIN_WAIT_S)
 HEDGE_POLL_S = 0.25             # end game: how often an idle connection looks again for a piece worth helping with
@@ -2651,333 +2652,24 @@ def dl_connections() -> int:
     return max(1, min(n, 32))
 
 
-class _NoRange(Exception):
-    """The server does not answer a byte range with that range (no 206, or another range): one stream instead."""
+SWITCH_AFTER_S = 45.0           # a download is judged for a source switch only after this long ...
+SWITCH_WINDOW_S = 30.0          # ... over its last this-many seconds
+SWITCH_MIN_LEFT = 256 << 20     # ... and only while this much is still to come (a switch costs a new connection set)
+DL_PROBE_WAITS = (1.0, 3.0)                     # seconds before the 2nd and the 3rd range probe
 
 
-class _DiskError(Exception):
-    """The .part file cannot be written (disk full, no permission): retrying would not help."""
-
-
-class _PieceFailed(Exception):
-    """A piece failed DL_CHUNK_TRIES times."""
-
-
-class _Changed(Exception):
-    """The server's file is not the one the first pieces came from (another ETag): what was written cannot be trusted."""
-
-
-_CONTENT_RANGE = re.compile(r"\s*bytes (\d+)-(\d+)/(\d+)\s*$")
-
-
-def _etag(headers) -> str | None:
-    """The object identity a response names: ETag without the weak mark and quotes; None when it sends none."""
-    raw = (headers.get("ETag") or "").strip()
-    if raw[:2] in ("W/", "w/"):
-        raw = raw[2:]
-    return raw.strip('"') or None
-
-
-def _check_ranged(r, pos: int, end: int, total: int, etag: str | None):
-    """A ranged answer is trusted only when it is exactly the bytes asked for: status 206, Content-Range `pos-end/total`
-    (a 200 with the whole file, another range or another total is the server not honouring the request), a Content-Length
-    that fits, and the same object (ETag) as the first answer.  _NoRange: this server cannot be used with ranges;
-    OSError: a bad answer worth asking again (another edge)."""
-    if r.status != 206:
-        raise _NoRange(f"HTTP {r.status}")
-    m = _CONTENT_RANGE.match(r.headers.get("Content-Range") or "")
-    if not m or (int(m.group(1)), int(m.group(2)), int(m.group(3))) != (pos, end, total):
-        raise _NoRange(f"Content-Range {(r.headers.get('Content-Range') or '')!r} for bytes {pos}-{end}/{total}")
-    cl = (r.headers.get("Content-Length") or "").strip()
-    if cl and cl.isdigit() and int(cl) != end - pos + 1:
-        raise OSError(f"Content-Length {cl} for {end - pos + 1} bytes asked")
-    got = _etag(r.headers)
-    if etag and got and got != etag:
-        raise OSError("the server answered with another version of the file")
-
-
-class _PartFile:
-    """The .part as a connection's thread writes it: opened for each write and closed again, never held between two.  A thread that sits in a slow read
-    (a crawling connection can take minutes for a megabyte) would otherwise keep the file open, and on Windows an open file cannot be renamed: the
-    finished download waited for it.  Has the seek/write of a raw file, so _write_all takes it."""
-
-    def __init__(self, path: Path):
-        self.path, self.at = path, 0
-
-    def seek(self, pos: int):
-        self.at = pos
-
-    def write(self, view) -> int:
-        with open(self.path, "r+b", buffering=0) as f:
-            f.seek(self.at)
-            n = f.write(view)
-        self.at += n or 0
-        return n
-
-
-def _write_all(f, pos: int, data):
-    """Write `data` at `pos`; a raw unbuffered file may take fewer bytes than it was given, so go on until all are down."""
-    view = memoryview(data)
-    f.seek(pos)
-    done_n = 0
-    while done_n < len(view):
-        n = f.write(view[done_n:])
-        if not n:
-            raise OSError("the disk took no more bytes")
-        done_n += n
-
-
-def _read_exact(f, pos: int, n: int) -> bytes:
-    f.seek(pos)
-    parts = []
-    while n > 0:
-        b = f.read(n)
-        if not b:
-            break
-        parts.append(b)
-        n -= len(b)
-    return b"".join(parts)
-
-
-def _url_ttl(url: str):
-    """Seconds a signed URL (the CDN's, after the redirect) is still valid by its own query, else None."""
-    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-    try:
-        if "Expires" in q:
-            ttl = float(q["Expires"][0]) - time.time()
-        elif "X-Amz-Expires" in q and "X-Amz-Date" in q:
-            t0 = calendar.timegm(time.strptime(q["X-Amz-Date"][0], "%Y%m%dT%H%M%SZ"))
-            ttl = t0 + float(q["X-Amz-Expires"][0]) - time.time()
-        else:
-            return None
-    except (ValueError, OverflowError):
-        return None
-    return ttl if 0 < ttl < 30 * 86400 else None       # a PC clock that is far off says nothing: a 403 re-resolves
-
-
-class _Source:
-    """The URL the pieces are read from: the redirect (Hugging Face answers with a signed, time-limited CDN address) is
-    resolved once and reused; it is resolved again a little before it expires and after a 401/403/410."""
-
-    def __init__(self, url: str, total: int):
-        self.url, self.total = url, total
-        self.final, self.deadline = None, None
-        self.etag = None                                 # the object the first answer named; every later answer must match
-        self.lock = threading.Lock()
-
-    def resolve(self, stale=None) -> str:
-        with self.lock:
-            if stale is not None and self.final is not None and self.final != stale:
-                return self.final                        # another connection already got a fresh address
-            req = urllib.request.Request(self.url, headers={"User-Agent": "strata-setup", "Range": "bytes=0-0"})
-            with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
-                cr = (r.headers.get("Content-Range") or "").strip()
-                if r.status != 206 or cr != f"bytes 0-0/{self.total}":
-                    raise _NoRange(f"HTTP {r.status}, Content-Range {cr!r}")
-                tag = _etag(r.headers)
-                if self.etag and tag and tag != self.etag:
-                    raise _Changed(f"the file on the server changed while it was downloaded ({self.etag[:12]} -> {tag[:12]})")
-                self.etag = self.etag or tag
-                r.read(1)
-                final = r.geturl() or self.url
-            ttl = _url_ttl(final)
-            self.final = final
-            self.deadline = time.monotonic() + max(ttl - 120, 0) if ttl else None
-            return final
-
-    def get(self) -> str:
-        with self.lock:
-            cur, expired = self.final, self.deadline is not None and time.monotonic() >= self.deadline
-        return self.resolve(stale=cur) if cur is None or expired else cur
-
-
-class _Pieces:
-    """The shared state of one parallel download: finished pieces, bytes of the pieces in flight, the stop flags."""
-
-    def __init__(self, total: int, done: set, conns: int = 1, clock=time.monotonic):
-        self.total, self.n, self.conns = total, -(-total // DL_CHUNK), conns
-        self.done, self.flight = set(done), {}
-        self.lock = threading.Lock()
-        self.stop = threading.Event()                    # the whole download stops (Ctrl-C, a fatal error)
-        self.abort_round = threading.Event()             # a piece failed for good: end this round, run the next
-        self.fatal, self.errors = None, []
-        # the end game (see hedge_pick): who reads what, how fast requests go, which pieces a second connection already races
-        self.clock = clock
-        self.readers = []                                # _Reader of every request in flight
-        self.speeds = []                                 # bytes/s of the last requests that ended whole (the healthy pace)
-        self.raced = {}                                  # piece -> connections that read it in addition to the first
-        self.tail = False                                # nothing is left to hand out: connections read in small steps (to see a piece finished by another)
-        self.rates = {}                                  # connection (thread) -> (bytes/s over its last window, when): what a crawling one is compared with
-
-    def size(self, i: int) -> int:
-        return min((i + 1) * DL_CHUNK, self.total) - i * DL_CHUNK
-
-    def add(self, i: int, n: int):
-        with self.lock:
-            self.flight[i] = self.flight.get(i, 0) + n
-
-    def reach(self, i: int, n: int):
-        """A reader of piece `i` has its first `n` bytes down.  Two connections may read the same piece (the end game): what counts is the
-        furthest one, not the sum, so the progress figure never runs ahead of the file."""
-        with self.lock:
-            if i not in self.done and n > self.flight.get(i, 0):
-                self.flight[i] = n
-
-    def finish(self, i: int):
-        with self.lock:
-            self.flight.pop(i, None)
-            self.done.add(i)
-
-    def finished(self, i: int) -> bool:
-        with self.lock:
-            return i in self.done
-
-    # ---- the end game ---------------------------------------------------------------------------------------------------------------------
-    # A download of tens of GB used to end on its slowest connection: the last pieces sit in flight on 16 connections, one of them on a
-    # throttled or stalled route (Hugging Face's CDN serves a cold range at 0.03-3 MB/s while a warm one comes at 100+), and the other 15
-    # idle until it ends - minutes for the last ~100 MB.  When nothing is left to hand out, a connection that has nothing to do reads the
-    # piece that would take longest on its current connection too; whichever finishes first wins, the other stops at its next read.
-    def attach(self, pieces: list, hedge: bool = False) -> "_Reader":
-        rd = _Reader(list(pieces), self.clock(), hedge)
-        with self.lock:
-            self.readers.append(rd)
-        return rd
-
-    def detach(self, rd: "_Reader", whole: bool = False):
-        with self.lock:
-            if rd in self.readers:
-                self.readers.remove(rd)
-            if whole and rd.got > 0 and not rd.hedge:
-                self.speeds.append(rd.speed(self.clock()))
-                del self.speeds[:-64]
-
-    def healthy_speed(self) -> float:
-        """The pace of requests that ended whole (median of the last ones), 0.0 when none has."""
-        with self.lock:
-            s = sorted(self.speeds)
-        return s[len(s) // 2] if s else 0.0
-
-    def hedge_pick(self, min_wait: float | None = None):
-        """The piece an idle connection should read as well, or None.  The reader that would end last (bytes still to read in its request
-        divided by the speed it has shown) is the slow one; its LAST unfinished piece is taken (it would reach it latest), or its only one.
-        Only when the wait it still has is worth a second connection: longer than `min_wait` seconds and than twice the time a healthy
-        connection needs for a piece.  A piece is raced by at most HEDGE_MAX_EXTRA more connections, a new one every `min_wait` seconds."""
-        min_wait = HEDGE_MIN_WAIT_S if min_wait is None else min_wait
-        now = self.clock()
-        healthy = self.healthy_speed()
-        with self.lock:
-            worst, worst_eta = None, 0.0
-            for rd in self.readers:
-                left = [i for i in rd.pieces if i not in self.done]
-                if not left or rd.hedge:
-                    continue
-                age = now - rd.t0
-                if age < min_wait:
-                    continue                             # a young request: its pace is not known yet
-                rest = sum(self.size(i) - (self.flight.get(i, 0) if i == left[0] else 0) for i in left)
-                eta = rest / max(rd.speed(now), 1.0)
-                if eta > worst_eta:
-                    worst, worst_eta = rd, eta
-            if worst is None:
-                return None
-            if worst_eta < max(min_wait, 2.0 * DL_CHUNK / healthy if healthy else 0.0):
-                return None
-            for i in reversed([i for i in worst.pieces if i not in self.done]):
-                tried = self.raced.get(i, [])
-                if len(tried) < HEDGE_MAX_EXTRA and (not tried or now - tried[-1] >= min_wait):
-                    self.raced.setdefault(i, []).append(now)
-                    return i
-            return None
-
-    def in_flight(self) -> bool:
-        with self.lock:
-            return any(i not in self.done for rd in self.readers for i in rd.pieces)
-
-    def crawling(self, rd: "_Reader") -> bool:
-        """Is this connection crawling while the others are not?  One connection of 16 can sit on a route that gives 10 KB/s for twenty minutes
-        (measured on Hugging Face's Xet CDN: 12 MB in 1229 s) while the rest run at megabytes; it keeps sending bytes, so the 60 s stall rule never
-        fires.  Judged on the last CRAWL_WINDOW_S seconds against the median of the other connections' pace, and only when at least three others
-        have one and they are not slow themselves (a thin line or a throttled host slows every connection alike: then nobody is cut)."""
-        now = self.clock()
-        with self.lock:
-            # the pace each other CONNECTION last showed (kept beyond one request: a connection that has just begun its next run has no window yet, and near
-            # the end of a file the runs are short and begin all the time)
-            others = sorted(rate for worker, (rate, t) in self.rates.items() if worker != rd.worker and rate > 0 and now - t < 3 * CRAWL_WINDOW_S)
-        if len(others) < 3:
-            return False
-        median = others[len(others) // 2]
-        return median >= CRAWL_MIN_MEDIAN_BPS and rd.rate < CRAWL_FRACTION * median
-
-    def have(self) -> int:
-        with self.lock:
-            return sum(self.size(i) for i in self.done) + sum(self.flight.values())
-
-    def snapshot(self) -> set:
-        with self.lock:
-            return set(self.done)
-
-
-def _ranges(done) -> list:
-    out = []
-    for i in sorted(done):
-        if out and out[-1][1] == i:
-            out[-1][1] = i + 1
-        else:
-            out.append([i, i + 1])
-    return out
-
-
-def _prefix_bytes(done: set, total: int) -> int:
-    """Bytes of the unbroken run of finished pieces from the start of the file."""
-    i = 0
-    while i in done:
-        i += 1
-    return min(i * DL_CHUNK, total)
-
-
-def _load_pieces(part: Path, total: int) -> set:
-    """The finished pieces of an earlier run.  <name>.part.chunks lists them; a .part without it comes from one stream
-    (an older setup, or STRATA_DL_CONNECTIONS=1): its bytes are a run from the start, so those pieces are finished."""
-    side = part.with_name(part.name + ".chunks")
-    n = -(-total // DL_CHUNK)
-    try:
-        size = part.stat().st_size if part.is_file() else None
-    except OSError:
-        size = None
-    if side.is_file():
-        try:
-            data = json.loads(side.read_text(encoding="utf-8"))
-            if data.get("v") == 1 and data.get("total") == total and data.get("chunk") == DL_CHUNK and size is not None:
-                done = {i for a, b in data["done"] for i in range(int(a), min(int(b), n))}
-                return {i for i in done if min((i + 1) * DL_CHUNK, total) <= size}
-        except (OSError, ValueError, TypeError, KeyError):
-            pass
-        side.unlink(missing_ok=True)                    # not this file's list: start the file over
-        part.unlink(missing_ok=True)
-        return set()
-    if size is None:
-        return set()
-    if size > total:
-        part.unlink(missing_ok=True)
-        return set()
-    return set(range(n)) if size >= total else set(range(size // DL_CHUNK))
-
-
-def _save_pieces(part: Path, total: int, done: set) -> bool:
-    """Flush the data first, then record the pieces: a list never names bytes the disk does not have.  False when the
-    list could not be written (an older list stays, which only costs re-downloading a few pieces after a stop)."""
-    try:
-        with open(part, "r+b") as g:
-            os.fsync(g.fileno())
-        side = part.with_name(part.name + ".chunks")
-        tmp = side.with_name(side.name + ".tmp")
-        tmp.write_text(json.dumps({"v": 1, "total": total, "chunk": DL_CHUNK, "done": _ranges(done)}), encoding="utf-8")
-        with open(tmp, "r+b") as g:
-            os.fsync(g.fileno())
-        atomic.replace(tmp, side)
-        return True
-    except OSError:
-        return False
+def _dl_tuning() -> dict:
+    """How strata-fetch downloads: the constants above and the network rule, read on every call (a test that scales them down drives
+    the real engine).  Every download asks for it first, so the acquisition line is checked here too: starting and serving never
+    download (strata_control/acquisition.py)."""
+    acquisition.require("a download")
+    return {"chunk": DL_CHUNK, "run": DL_RUN, "tries": DL_CHUNK_TRIES, "backoff": DL_BACKOFF, "rounds": DL_ROUNDS,
+            "round_wait": DL_ROUND_WAIT, "save_every": DL_SAVE_EVERY, "hedge_min_wait": HEDGE_MIN_WAIT_S,
+            "hedge_max_extra": HEDGE_MAX_EXTRA, "hedge_poll": HEDGE_POLL_S, "crawl_window": CRAWL_WINDOW_S,
+            "crawl_fraction": CRAWL_FRACTION, "crawl_min_median": CRAWL_MIN_MEDIAN_BPS, "switch_after": SWITCH_AFTER_S,
+            "switch_window": SWITCH_WINDOW_S, "switch_min_left": SWITCH_MIN_LEFT, "probe_waits": list(DL_PROBE_WAITS),
+            "connect": netpolicy.RETRY_CONNECT_S, "stall": netpolicy.STALL_S, "give_up": netpolicy.GIVE_UP_S,
+            "idle_tries": DL_IDLE_TRIES}
 
 
 class SourceTooSlow(Exception):
@@ -2987,248 +2679,6 @@ class SourceTooSlow(Exception):
     def __init__(self, pace: float):
         super().__init__(f"{pace / 1e6:.2f} MB/s")
         self.pace = pace
-
-
-SWITCH_AFTER_S = 45.0           # a download is judged for a source switch only after this long ...
-SWITCH_WINDOW_S = 30.0          # ... over its last this-many seconds
-SWITCH_MIN_LEFT = 256 << 20     # ... and only while this much is still to come (a switch costs a new connection set)
-
-
-def _claim_part(part: Path, url: str, etag: str | None = None, mirrors: tuple = ()):
-    """Record where a .part's bytes come from (<name>.part.src: the address asked, and the file's ETag when the server
-    names one).  A .part written from another address (the other mirror, another revision) or from another version of
-    the file is dropped with its piece list: two sources are not mixed inside one file, even when they should hold the
-    same bytes.  A .part from an older setup has no record and is kept as before.
-    `mirrors`: addresses the caller knows to hold the SAME bytes (the Qwen4 files on Hugging Face and on ModelScope: identical by their pinned
-    SHA-256, which is checked on the finished file whichever way it came): a .part from one of them is continued from another (a download that
-    switched source keeps what it had), and the record is rewritten for the new address."""
-    src = part.with_name(part.name + ".src")
-    try:
-        old = json.loads(src.read_text(encoding="utf-8")) if src.is_file() else None
-    except (OSError, ValueError):
-        old = {}
-    if old is not None:
-        old_url = old.get("url") if isinstance(old, dict) else None
-        if old_url == url:
-            same = not (old.get("etag") and etag and old.get("etag") != etag)
-        else:
-            same = bool(old_url) and old_url in mirrors and url in mirrors      # another address of the same pinned file: its own ETag means nothing here
-            if same:
-                old = dict(old, url=url, etag=None)
-                try:
-                    src.write_text(json.dumps({"url": url, "etag": etag}), encoding="utf-8")
-                except OSError:
-                    pass
-        if not same:
-            part.unlink(missing_ok=True)
-            part.with_name(part.name + ".chunks").unlink(missing_ok=True)
-            src.unlink(missing_ok=True)
-            old = None
-    if old is None or (etag and not old.get("etag")):
-        try:
-            src.write_text(json.dumps({"url": url, "etag": etag}), encoding="utf-8")
-        except OSError:
-            pass
-
-
-def _single_ready(part: Path):
-    """Before one stream continues a .part: keep only the unbroken run from the start of the file (what a parallel
-    download left may have gaps behind it) and drop the list."""
-    side = part.with_name(part.name + ".chunks")
-    if not side.is_file():
-        return
-    try:
-        data = json.loads(side.read_text(encoding="utf-8"))
-        keep = _prefix_bytes({i for a, b in data["done"] for i in range(int(a), int(b))}, int(data["total"]))
-        if data.get("chunk") != DL_CHUNK:
-            keep = 0
-    except (OSError, ValueError, TypeError, KeyError):
-        keep = 0
-    try:
-        if part.is_file():
-            with open(part, "r+b") as g:
-                g.truncate(min(keep, part.stat().st_size))
-    except OSError:
-        part.unlink(missing_ok=True)
-    side.unlink(missing_ok=True)
-
-
-def _take_run(st: _Pieces, todo: list) -> list:
-    """The next request's pieces: up to DL_RUN neighbours from the front of `todo`; fewer near the end, so the last pieces
-    are spread over every connection and no single slow one holds the finish."""
-    with st.lock:
-        if not todo:
-            return []
-        # Full runs while every connection can still get one; then each takes its equal share of what is left (shrinking as it goes), so the
-        # connections finish together.  (It used to be todo // (2 * conns): the requests shrank all the way from the first to the last piece, and
-        # the last third of a big file came in 128 MiB requests at a tenth of the speed - measured on a 29 GB file: 90 MB/s falling to 3.)
-        n = max(1, min(DL_RUN, len(todo) // st.conns))
-        run = [todo.pop(0)]
-        while len(run) < n and todo and todo[0] == run[-1] + 1:
-            run.append(todo.pop(0))
-        if not todo:
-            st.tail = True                                 # the last pieces are handed out: the end game begins (see _Pieces.hedge_pick)
-        return run
-
-
-class _Reader:
-    """One request in flight: the pieces it was asked for, when it began and how many bytes it has brought (the end game reads its pace)."""
-
-    def __init__(self, pieces: list, t0: float, hedge: bool = False):
-        self.pieces, self.t0, self.hedge, self.got, self.complete = pieces, t0, hedge, 0, False
-        self.win_t, self.win_got, self.rate = t0, 0, 0.0      # the pace over the last CRAWL_WINDOW_S seconds (bytes/s), 0.0 until one window has passed
-        self.worker = threading.get_ident()                   # the connection this request runs on: its pace is kept beyond one request (_Pieces.rates)
-
-    def speed(self, now: float) -> float:
-        return self.got / max(now - self.t0, 0.05)
-
-
-class _Resume(Exception):
-    """A piece this request was about to read was finished by another connection: end this request, ask for what is still missing."""
-
-
-def _fetch_run(src: _Source, st: _Pieces, f, run: list, hedge: bool = False):
-    """One ranged request for the neighbouring pieces in `run`, written at their offsets; each piece counts as finished
-    when its last byte is down.  Every answer is checked to be exactly the range asked for (status, Content-Range, length,
-    ETag); a connection that breaks continues from the byte it reached.  `hedge`: the end game, a second connection reading a
-    piece another one has not finished (identical bytes at the same offsets: the first to reach the piece's end counts it done,
-    the other goes on to the next piece or stops)."""
-    start = run[0] * DL_CHUNK
-    end = min((run[-1] + 1) * DL_CHUNK, st.total) - 1
-    pos, tries = start, 0
-    if not hedge:
-        with st.lock:
-            for i in run:
-                st.flight[i] = 0
-    rd = st.attach(run, hedge)
-    try:
-        _fetch_run_body(src, st, f, run, hedge, rd, pos, end, tries)
-    finally:
-        st.detach(rd, whole=rd.complete)
-
-
-def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _Reader, pos: int, end: int, tries: int):
-    while True:
-        if st.stop.is_set():
-            return
-        while pos <= end and st.finished(pos // DL_CHUNK):                    # finished by another connection meanwhile: not read twice
-            pos = min((pos // DL_CHUNK + 1) * DL_CHUNK, st.total)
-        if pos > end:
-            rd.complete = not hedge
-            return
-        req_end = end
-        while req_end > pos and st.finished(req_end // DL_CHUNK):             # nor the pieces at the far end that others took
-            req_end = (req_end // DL_CHUNK) * DL_CHUNK - 1
-        url, err, wait, ra = None, None, None, 0.0
-        attempt_pos = pos
-        try:
-            url = src.get()
-            req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={pos}-{req_end}"})
-            with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
-                _check_ranged(r, pos, req_end, st.total, src.etag)
-                while pos <= req_end:
-                    if st.stop.is_set():
-                        return
-                    cur = pos // DL_CHUNK
-                    cur_end = min((cur + 1) * DL_CHUNK, st.total)             # one past the piece's last byte
-                    if st.finished(cur):
-                        raise _Resume()
-                    # Without an end game a read of 1 MiB waits until all of it is there: a connection at 30 KB/s holds the call for
-                    # half a minute.  While the tail is read, read1 gives what has arrived, so a finished piece is seen at once.
-                    read = getattr(r, "read1", r.read) if st.tail else r.read
-                    b = read(min(1 << 20, cur_end - pos))
-                    if not b:
-                        raise IOError("the connection closed early")
-                    if st.stop.is_set():                                           # the download ended while this read waited: its bytes are no longer wanted
-                        return
-                    try:
-                        _write_all(f, pos, b)
-                    except OSError as e:
-                        raise _DiskError(str(e)) from e
-                    pos += len(b)
-                    rd.got += len(b)
-                    st.reach(cur, pos - cur * DL_CHUNK)
-                    if pos == cur_end:
-                        st.finish(cur)
-                        if pos <= req_end and st.abort_round.is_set():        # a piece failed for good: stop at a piece edge
-                            if not hedge:
-                                with st.lock:
-                                    for i in run:
-                                        if i not in st.done and st.flight.get(i) == 0:
-                                            st.flight.pop(i, None)
-                            return
-                    now = st.clock()
-                    if now - rd.win_t >= CRAWL_WINDOW_S:                          # a window has passed: this connection's pace, and is it crawling?
-                        rd.rate, rd.win_t, rd.win_got = (rd.got - rd.win_got) / (now - rd.win_t), now, rd.got
-                        with st.lock:
-                            st.rates[rd.worker] = (rd.rate, now)
-                        if pos <= req_end and st.crawling(rd):
-                            rd.rate = 0.0                                          # the new connection is judged on its own window
-                            with st.lock:
-                                st.rates.pop(rd.worker, None)                      # (and its slow pace is no yardstick for the others)
-                            raise _Resume()                                        # drop it and ask again from this byte (another route, often a faster one)
-            rd.complete = pos > end
-            if pos > end:
-                return
-            continue                                                          # the far pieces were taken by others: nothing more to ask for
-        except _Resume:
-            continue
-        except (_NoRange, _DiskError, _Changed):
-            raise
-        except urllib.error.HTTPError as e:
-            err = e
-            if e.code in (401, 403, 410) and url is not None:       # the signed address ran out: ask for a new one
-                try:
-                    src.resolve(stale=url)
-                    wait = 0
-                except (_NoRange, _Changed):
-                    raise
-                except (OSError, http.client.HTTPException):
-                    pass
-            elif e.code in (429, 503):
-                try:
-                    ra = min(float(e.headers.get("Retry-After") or 0), 60)
-                except (TypeError, ValueError):
-                    pass
-        except (OSError, http.client.HTTPException) as e:
-            err = e
-        # A try that moved forward is not a failed one.  The request goes on from the byte it reached: what came before the
-        # break is exactly the range that was asked for (the answer's status, Content-Range, length and ETag were checked and
-        # every byte was written in full), and writing a piece again from its start would make a route that resets more often
-        # than every DL_CHUNK bytes unable to finish any piece.  The whole-file SHA-256 and the repair are the net behind it.
-        tries = 1 if pos > attempt_pos else tries + 1
-        if tries >= DL_CHUNK_TRIES:
-            raise _PieceFailed(str(err))
-        st.stop.wait(max(DL_BACKOFF * 2 ** (tries - 1), ra) if wait is None else wait)
-
-
-def _piece_worker(src: _Source, st: _Pieces, todo: list, part: Path):
-    try:
-        open(part, "r+b", buffering=0).close()           # the .part must be there to be written (a failure here is the disk's, said once)
-        f = _PartFile(part)
-        while not (st.stop.is_set() or st.abort_round.is_set()):
-            run = _take_run(st, todo)
-            if run:
-                _fetch_run(src, st, f, run)
-                continue
-            # nothing left to hand out: the end game.  Help with the piece that would end last, or wait for one to become worth it;
-            # leave when every piece is finished (or none is in flight any more: a failed round ends them).
-            piece = st.hedge_pick()
-            if piece is not None:
-                _fetch_run(src, st, f, [piece], hedge=True)
-            elif not st.in_flight():
-                return
-            else:
-                st.stop.wait(HEDGE_POLL_S)
-    except _PieceFailed as e:
-        st.errors.append(e)
-        st.abort_round.set()
-    except (_NoRange, _DiskError, _Changed) as e:
-        st.fatal = st.fatal or e
-        st.stop.set()
-    except OSError as e:                                # the .part itself could not be opened
-        st.fatal = st.fatal or _DiskError(str(e))
-        st.stop.set()
 
 
 class StallNote:
@@ -3252,43 +2702,6 @@ class StallNote:
                 "and run the same command again: the download continues where it stopped")
 
 
-DL_PROBE_WAITS = (1.0, 3.0)                     # seconds before the 2nd and the 3rd range probe
-
-
-def _probe_retryable(exc: BaseException) -> bool:
-    """Is a failed range probe worth one more try?  A hiccup is (a timeout, a reset or dropped connection, a busy server: 429/5xx); no internet
-    is not (no DNS answer, no route, refused): that fails at once, with no wait and no message (offline users, owner 11-01)."""
-    import errno
-    import socket
-    if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in (429, 500, 502, 503, 504)
-    if isinstance(exc, urllib.error.URLError):
-        if not isinstance(exc.reason, BaseException):
-            return False
-        exc = exc.reason
-    if isinstance(exc, (socket.gaierror, ConnectionRefusedError)):
-        return False
-    if isinstance(exc, OSError) and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN):
-        return False
-    return isinstance(exc, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.HTTPException))
-
-
-def _probe_ranges(src: "_Source", waits=DL_PROBE_WAITS, sleep=time.sleep) -> bool:
-    """The first range request of a parallel download, tried up to len(waits)+1 times when it fails by a hiccup: one failed probe used to make a
-    50-100 GB download a single stream.  False: the server does not do ranges, or the probe failed (the caller then reads one stream)."""
-    for attempt in range(len(waits) + 1):
-        try:
-            src.resolve()
-            return True
-        except _NoRange:
-            return False
-        except (OSError, http.client.HTTPException) as exc:
-            if attempt >= len(waits) or not _probe_retryable(exc):
-                return False
-            sleep(waits[attempt])
-    return False
-
-
 class DownloadCancelled(Exception):
     """parallel_download(cancel=...) was told to stop: the finished pieces are kept (the piece list is saved), the next call continues."""
 
@@ -3297,12 +2710,17 @@ class DownloadFailed(Exception):
     """parallel_download(quiet=True): what `fail` would have said, raised instead of printed and exited (a caller that is not setup's console: the Control's updater, strata_control/transfer.py)."""
 
 
+def _retry_words(why: str) -> str:
+    return f"download interrupted ({why}); retrying in {DL_ROUND_WAIT:g} s ..."
+
+
 def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None,
                       progress=None, cancel=None, quiet: bool = False) -> bool:
-    """Fill `part` (total bytes) over `conns` ranged connections.  True when every byte is there; False when the server
-    does not do ranges (the caller reads the file in one stream).  `mirrors`: see _claim_part.  `switch_below` (bytes/s): when the pace over the
-    last SWITCH_WINDOW_S seconds stays under it (after SWITCH_AFTER_S, with SWITCH_MIN_LEFT still to come), SourceTooSlow is raised at a piece edge:
-    the caller knows another source that is faster than this.
+    """Fill `part` (total bytes) over `conns` ranged connections (strata-fetch's engine: pieces of DL_CHUNK in <name>.part.chunks, so a
+    stopped download continues; the end game; a crawling connection asked again).  True when every byte is there; False when the server
+    does not do ranges (the caller reads the file in one stream).  `mirrors`: other addresses of the same bytes, from which a .part is
+    continued.  `switch_below` (bytes/s): when the pace over the last SWITCH_WINDOW_S seconds stays under it (after SWITCH_AFTER_S, with
+    SWITCH_MIN_LEFT still to come), SourceTooSlow is raised at a piece edge: the caller knows another source that is faster than this.
     For a caller that is not setup's console (W1-16, strata_control/transfer.py: the engine and Control packages of the updater): `progress(have, total)` is called every quarter second, `cancel` (an Event) stops
     it with DownloadCancelled (the finished pieces are kept), and `quiet` prints nothing and raises DownloadFailed where `fail` would have stopped setup."""
     def echo(*args, **kwargs):
@@ -3317,28 +2735,17 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
         if quiet:
             raise DownloadFailed(message + (f" {hint}" if hint else ""))
         fail(message, hint)
-    src = _Source(url, total)
-    if not _probe_ranges(src):
-        return False                                    # the one-stream path has its own retries and messages
-    part.parent.mkdir(parents=True, exist_ok=True)
-    _claim_part(part, url, src.etag, mirrors)           # a .part from another address or version is dropped here
-    done = _load_pieces(part, total)
-    st = _Pieces(total, done, conns)
-    if not part.exists():
-        part.touch()
-    if not part.with_name(part.name + ".chunks").is_file() and not _save_pieces(part, total, done):
-        return False                                    # no piece list can be kept here: the pieces would not be told from holes
-    last_print = last_save = 0.0
+    last_print, told = 0.0, False
     stall = StallNote(time.time())
 
-    def report(force=False):
-        nonlocal last_print, last_save
-        now = time.time()
+    def report(have, force=False):
+        nonlocal last_print, told
+        told = True
         if progress is not None:
-            progress(st.have(), total)
+            progress(have, total)
+        now = time.time()
         if now - last_print > 2 or force:
             last_print = now
-            have = st.have()
             echo(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
             if not quiet:
                 progress_event(label, have, total)
@@ -3346,158 +2753,34 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
             if note:
                 echo()
                 note_warn(note)
-        if now - last_save > DL_SAVE_EVERY:
-            last_save = now
-            _save_pieces(part, total, st.snapshot())
 
-    # the network rule: rounds go on while bytes keep coming (no cap on how many); DL_ROUNDS rounds in a row without a new byte, or 5 minutes
-    # without one, end it
-    clock = netpolicy.StallClock()
-    idle_rounds, before = 0, -1
+    def retrying(why):
+        echo()
+        note_warn(_retry_words(why))
     try:
-        while True:
-            todo = [i for i in range(st.n) if i not in st.done]
-            if not todo:
-                break
-            now_have = st.have()
-            clock.progress(now_have)
-            idle_rounds = 0 if now_have > before else idle_rounds + 1
-            before = now_have
-            if clock.expired() or idle_rounds >= DL_ROUNDS:
-                break
-            st.abort_round.clear()
-            st.errors.clear()
-            threads = [threading.Thread(target=_piece_worker, args=(src, st, todo, part), daemon=True)
-                       for _ in range(min(conns, len(todo)))]
-            for t in threads:
-                t.start()
-            t_round, track, slow_pace = time.monotonic(), [], None
-            while any(t.is_alive() for t in threads):
-                for t in threads:
-                    t.join(0.25)
-                report()
-                if cancel is not None and cancel.is_set():
-                    raise DownloadCancelled()                # (the except below stops the connections and saves the finished pieces)
-                if len(st.snapshot()) >= st.n:          # every piece is down: a connection still waiting on a slow read (its piece was finished by a raced
-                    st.stop.set()                       # one) is not waited for: it stops at its next byte and writes nothing, and holds no file (_PartFile)
-                    break
-                if switch_below:                      # the other source is known to be faster: is this one crawling?
-                    now, have = time.monotonic(), st.have()
-                    track.append((now, have))
-                    while len(track) > 2 and now - track[1][0] >= SWITCH_WINDOW_S:
-                        track.pop(0)
-                    if now - t_round >= SWITCH_AFTER_S and now - track[0][0] >= SWITCH_WINDOW_S * 0.9 and total - have > SWITCH_MIN_LEFT:
-                        pace = (have - track[0][1]) / (now - track[0][0])
-                        if pace < switch_below:
-                            slow_pace = pace
-                            st.stop.set()
-                            break
-            if slow_pace is not None:
-                st.tail = True                          # the connections read what has arrived (read1) and see the stop at once; none holds the .part open
-                end_wait = time.monotonic() + 0.5       # (_PartFile), so the next source's download is not held up by a thread still in a slow read
-                for t in threads:
-                    t.join(max(0.0, end_wait - time.monotonic()))
-                report(force=True)
-                echo()
-                _save_pieces(part, total, st.snapshot())
-                raise SourceTooSlow(slow_pace)
-            if st.fatal is not None:
-                break
-            if st.errors:
-                echo()
-                note_warn(f"download interrupted ({st.errors[0]}); retrying in 10 s ...")
-                _save_pieces(part, total, st.snapshot())
-                time.sleep(10)
-    except BaseException:
-        st.stop.set()                                   # Ctrl-C: let the connections stop, keep what is finished
-        _save_pieces(part, total, st.snapshot())
-        raise
-    report(force=True)
-    echo()
-    if isinstance(st.fatal, _Changed):
-        part.unlink(missing_ok=True)
-        part.with_name(part.name + ".chunks").unlink(missing_ok=True)
-        part.with_name(part.name + ".src").unlink(missing_ok=True)
+        ended = fetch.download(url, part, total, conns, _dl_tuning(), mirrors=mirrors, switch_below=switch_below, progress=report,
+                               retrying=retrying, stop=None if cancel is None else cancel.is_set)
+    except fetch.Stopped:
+        raise DownloadCancelled() from None
+    except OSError as e:
+        stop(str(e), "free some disk space (or pick another --models-dir) and run it again")
+    outcome, have = ended["outcome"], ended["have"]
+    if outcome != "no-ranges" or told:
+        report(have, force=True)
+        echo()
+    if outcome == "too-slow":
+        raise SourceTooSlow(ended["pace"])
+    if outcome == "changed":
         stop(f"{name} changed on the server while it was downloading: the part that was there was deleted",
              "run it again (the download starts over with the file that is there now)")
-    if isinstance(st.fatal, _DiskError):
-        _save_pieces(part, total, st.snapshot())
-        stop(f"cannot write {part.name}: {st.fatal}", "free some disk space (or pick another --models-dir) and run it again")
-    if isinstance(st.fatal, _NoRange):
-        _save_pieces(part, total, st.snapshot())
-        return False                                    # the server stopped doing ranges: one stream from the unbroken start
-    if len(st.done) < st.n:
-        _save_pieces(part, total, st.snapshot())
-        have = st.have()
-        if clock.expired():                             # no new byte for 5 minutes (W6)
-            stop(*clock.words(netpolicy.what_words(label), have, total))
+    if outcome == "disk":
+        stop(f"cannot write {part.name}: {ended['reason']}", "free some disk space (or pick another --models-dir) and run it again")
+    if outcome == "stalled":
+        stop(*netpolicy.StallClock().words(netpolicy.what_words(label), have, total))
+    if outcome == "incomplete":
         stop(f"could not finish downloading {name}: {have:,} of {total:,} bytes",
              "check your internet connection and run it again (the download resumes where it stopped)")
-    try:
-        with open(part, "r+b") as g:
-            g.truncate(total)
-            os.fsync(g.fileno())
-    except OSError:
-        pass
-    part.with_name(part.name + ".chunks").unlink(missing_ok=True)
-    return True
-
-
-def _repair_piece(src: _Source, st: _Pieces, f, i: int, stats: dict):
-    """Read piece `i` from the server in 1 MiB blocks and compare each with what is on the disk; a block that differs is
-    written again.  A broken connection asks again from the block it reached (every block is final once compared)."""
-    pos, end = i * DL_CHUNK, min((i + 1) * DL_CHUNK, st.total) - 1
-    tries = 0
-    while pos <= end:
-        if st.stop.is_set():
-            return
-        url, wait, ra = None, None, 0.0
-        before = pos
-        try:
-            url = src.get()
-            req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={pos}-{end}"})
-            with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
-                _check_ranged(r, pos, end, st.total, src.etag)
-                while pos <= end:
-                    if st.stop.is_set():
-                        return
-                    b = r.read(min(1 << 20, end + 1 - pos))
-                    if not b:
-                        raise IOError("the connection closed early")
-                    try:
-                        if _read_exact(f, pos, len(b)) != b:
-                            _write_all(f, pos, b)
-                            with st.lock:
-                                stats["bytes"] += len(b)
-                                stats["pieces"].add(i)
-                    except OSError as e:
-                        raise _DiskError(str(e)) from e
-                    pos += len(b)
-                    st.add(i, len(b))
-            return
-        except (_NoRange, _DiskError, _Changed):
-            raise
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403, 410) and url is not None:
-                try:
-                    src.resolve(stale=url)
-                    wait = 0
-                except (_NoRange, _Changed):
-                    raise
-                except (OSError, http.client.HTTPException):
-                    pass
-            elif e.code in (429, 503):
-                try:
-                    ra = min(float(e.headers.get("Retry-After") or 0), 60)
-                except (TypeError, ValueError):
-                    pass
-            err = e
-        except (OSError, http.client.HTTPException) as e:
-            err = e
-        tries = 1 if pos > before else tries + 1
-        if tries >= DL_CHUNK_TRIES:
-            raise _PieceFailed(str(err))
-        st.stop.wait(max(DL_BACKOFF * 2 ** (tries - 1), ra) if wait is None else wait)
+    return outcome == "done"
 
 
 def repair_download(url: str, path: Path, total: int, label: str, conns: int):
@@ -3506,132 +2789,64 @@ def repair_download(url: str, path: Path, total: int, label: str, conns: int):
     server cannot do it (no ranges, or the file there is another one); the caller checks the SHA-256 again."""
     if not total or path.stat().st_size != total:
         return None
-    src = _Source(url, total)
-    try:
-        src.resolve()
-    except (_NoRange, _Changed, OSError, http.client.HTTPException):
-        return None
-    st = _Pieces(total, set(), conns)
-    stats = {"bytes": 0, "pieces": set()}
-    todo = list(range(st.n))
-    errors = []
-
-    def worker():
-        try:
-            with open(path, "r+b", buffering=0) as f:
-                while not st.stop.is_set():
-                    with st.lock:
-                        if not todo:
-                            return
-                        i = todo.pop(0)
-                    _repair_piece(src, st, f, i, stats)
-                    st.finish(i)
-        except (_PieceFailed, _NoRange, _DiskError, _Changed, OSError) as e:
-            errors.append(e)
-            st.stop.set()
-
-    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(conns, st.n))]
-    for t in threads:
-        t.start()
     last = 0.0
+
+    def report(have):
+        nonlocal last
+        if time.time() - last > 2:
+            last = time.time()
+            print(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
+            progress_event(label, have, total)
     try:
-        while any(t.is_alive() for t in threads):
-            for t in threads:
-                t.join(0.25)
-            if time.time() - last > 2:
-                last = time.time()
-                have = st.have()
-                print(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
-                progress_event(label, have, total)
-    except BaseException:
-        st.stop.set()
-        raise
-    print()
-    if errors:
-        warn(f"could not compare {path.name} with the server again ({errors[0]})")
+        found = fetch.repair(url, path, total, conns, _dl_tuning(), progress=report)
+    except OSError as e:
+        found = {"outcome": "failed", "reason": str(e)}
+    if found["outcome"] == "unavailable":
         return None
-    try:
-        with open(path, "r+b") as g:
-            os.fsync(g.fileno())
-    except OSError:
-        pass
-    return len(stats["pieces"]), st.n
+    print()
+    if found["outcome"] == "failed":
+        warn(f"could not compare {path.name} with the server again ({found['reason']})")
+        return None
+    return found["damaged"], found["pieces"]
 
 
-def download_single(url: str, part: Path, total: int, label: str):
-    """One stream with a Range resume from the size of `part` (the way every download worked before parallel pieces).
-    A resumed answer is used only when it is a 206 that starts at the byte asked for; anything else starts the file over."""
-    _single_ready(part)
-    # the network rule: tried again while bytes keep coming (no cap on how often); 30 tries in a row without a new byte, or 5 minutes without one, end it
-    clock = netpolicy.StallClock()
-    idle, before = 0, -1
-    while True:
-        have = part.stat().st_size if part.exists() else 0
-        clock.progress(have)
-        idle, before = (0 if have > before else idle + 1), have
-        if clock.expired():
-            fail(*clock.words(netpolicy.what_words(label), have, total))
-        if idle >= 30:
-            break
-        if total and have >= total:                    # stopped after the last byte, before the rename: nothing to
-            break                                      # ask for (a range past the end is a 416, retried 30 times)
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={have}-"})
-            with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
-                if have:
-                    m = _CONTENT_RANGE.match(r.headers.get("Content-Range") or "")
-                    if r.status != 206 or not m or int(m.group(1)) != have or (total and int(m.group(3)) != total):
-                        if r.status != 200:              # another range: its bytes are not the file's; ask again from the start
-                            part.unlink(missing_ok=True)
-                            raise OSError(f"the server answered another range than bytes {have}- (HTTP {r.status})")
-                        have = 0                         # the server ignored the range and sent the whole file: start over
-                elif r.status not in (200, 206):
-                    raise OSError(f"HTTP {r.status}")
-                with open(part, "ab" if have else "wb") as f:
-                    last = 0.0
-                    while True:
-                        b = r.read(8 << 20)
-                        if not b:
-                            break
-                        if total and have + len(b) > total:
-                            raise OSError("the server sent more bytes than the file has")
-                        f.write(b)
-                        have += len(b)
-                        if time.time() - last > 2:
-                            last = time.time()
-                            size = progress_figures(have, total) if total else f"{have / 1e6:7.1f} MB"
-                            print(f"\r  {label}: {size}   ", end="", flush=True)
-                            if total:
-                                progress_event(label, have, total)
-                    f.flush()
-                    os.fsync(f.fileno())
-            print()
-            if not total or have >= total:
-                break
-        except (OSError, http.client.HTTPException) as e:
-            print()
-            if part.exists() and total and part.stat().st_size > total:
-                part.unlink(missing_ok=True)             # more than the file has can only be wrong bytes
-            warn(f"download interrupted ({e}); retrying in 10 s ...")
-            time.sleep(10)
+def download_single(url: str, part: Path, total: int, label: str, mirrors: tuple = ()):
+    """One stream with a Range resume from the size of `part` (the way every download worked before parallel pieces), by strata-fetch.
+    A resumed answer is used only when it is a 206 that starts at the byte asked for; anything else starts the file over.  A .part
+    left by a parallel download keeps its unbroken start; one from another address (not one of `mirrors`) starts over."""
+    last = 0.0
+
+    def report(have):
+        nonlocal last
+        if time.time() - last > 2:
+            last = time.time()
+            size = progress_figures(have, total) if total else f"{have / 1e6:7.1f} MB"
+            print(f"\r  {label}: {size}   ", end="", flush=True)
+            if total:
+                progress_event(label, have, total)
+
+    def retrying(why):
+        print()
+        warn(_retry_words(why))
+    ended = fetch.single(url, part, total, _dl_tuning(), mirrors=mirrors, progress=report, retrying=retrying)
+    print()
+    if ended["outcome"] == "stalled":
+        fail(*netpolicy.StallClock().words(netpolicy.what_words(label), ended["have"], total))
+    if ended["outcome"] == "incomplete" and not total:
+        fail(f"could not finish downloading {label}: the server stopped sending it",
+             "check your internet connection and run it again (the download resumes where it stopped)")
 
 
 def range_total(url: str) -> int:
     """The file's length from a one-byte ranged GET (Content-Range: bytes 0-0/N), for a server whose HEAD gives none
     (ModelScope's: #1915); 0 when it does not say.  With the length known the file comes over several connections."""
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": "bytes=0-0"})
-        with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
-            m = re.match(r"\s*bytes 0-0/(\d+)\s*$", r.headers.get("Content-Range") or "")
-            return int(m.group(1)) if r.status == 206 and m else 0
-    except (OSError, http.client.HTTPException):
-        return 0
+    return fetch.range_total(url, _dl_tuning())
 
 
 def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, min_parallel: int | None = None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.
-    `mirrors`: other addresses of the same bytes (a .part is continued from one of them, see _claim_part).  `expect` (size, SHA-256): the pin of a file whose
+    `mirrors`: other addresses of the same bytes (a .part is continued from one of them).  `expect` (size, SHA-256): the pin of a file whose
     address is not in REPO_PINS (the Qwen4 GGUFs): the size is checked before the download and the SHA-256 after it, whichever source served it.
     `switch_below` (bytes/s): see parallel_download (SourceTooSlow).  `min_parallel`: the size from which the file comes over several connections (default DL_MIN_PARALLEL; a Hugging Face "cold" file read in one
     stream gave 1.7 MB/s where 5 pieces side by side gave 16: the Qwen4 repo files ask for REPO_MIN_PARALLEL)."""
@@ -3734,8 +2949,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         ok(f"{what or dst.name} already downloaded")
         return
     if not (total >= min_par and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below)):
-        _claim_part(part, url, None, mirrors)
-        download_single(url, part, total, label)
+        download_single(url, part, total, label, mirrors)
     if total and part.stat().st_size != total:
         fail(f"could not finish downloading {dst.name}: {part.stat().st_size:,} bytes on disk, the server says {total:,}",
              "check your internet connection and run it again (the download resumes where it stopped)")

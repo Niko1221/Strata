@@ -19,6 +19,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -35,7 +37,8 @@ NAME = "t.gguf"
 
 
 class Server:
-    """A threaded HTTP server for one file.  `faults(path, start, end, nth)` may answer a request with an error."""
+    """A threaded HTTP server for one file.  `faults(path, start, end, nth)` may answer a request with an error ("status", code), cut it
+    ("cut", bytes), throttle it ("slow", seconds per 16 KiB) or answer it with the whole file, its range ignored ("plain",)."""
 
     def __init__(self, data=DATA, ranges=True, length=True, redirect=False, delay=0.002, faults=None, hold_from=None):
         self.data, self.ranges, self.length, self.redirect, self.delay = data, ranges, length, redirect, delay
@@ -120,8 +123,9 @@ class Server:
                 h.send_header("Content-Length", "0")
                 h.end_headers()
                 return
-            body = self.data[start:end + 1]
-            if rng and self.ranges:
+            ranged = rng and self.ranges and not (fault and fault[0] == "plain")
+            body = self.data[start:end + 1] if ranged else self.data
+            if ranged:
                 h.send_response(206)
                 h.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             else:
@@ -132,16 +136,16 @@ class Server:
             slow = fault[1] if fault and fault[0] == "slow" else None     # ("slow", seconds per 16 KiB): a throttled connection (a real wait: the tests patch time.sleep out)
             try:
                 for i in range(0, len(body), 16384):
+                    if i and slow:                         # (between two blocks: after the last one the client has every byte, and a handler
+                        threading.Event().wait(slow)       # still waiting would count as a connection it no longer has open)
+                    elif i and self.delay:
+                        time.sleep(self.delay)
                     if self.hold_from is not None and start + i >= self.hold_from:
                         self.release.wait(120)
                     if cut is not None and i >= cut:
                         h.connection.shutdown(2)           # the connection drops in the middle of the body
                         return
                     h.wfile.write(body[i:i + 16384])
-                    if slow:
-                        threading.Event().wait(slow)
-                    elif self.delay:
-                        time.sleep(self.delay)
             except OSError:
                 pass
         finally:
@@ -151,6 +155,54 @@ class Server:
                     self.streams -= 1
 
 
+class FakeHost:
+    """A local server that answers each request with what a test's stand-in for netpolicy.urlopen returns for it (a response, or an HTTPError
+    it raises).  setup asks its own questions (HEAD) in Python, where the stand-in answers them directly; the downloads are strata-fetch's,
+    a program the stand-in cannot reach, so their requests come here.  `url` is its address, for HF_ENDPOINT or in place of a host."""
+
+    def __init__(self, urlopen):
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.answer(self, "GET")
+
+            def do_HEAD(self):
+                outer.answer(self, "HEAD")
+
+        self.urlopen = urlopen
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def __enter__(self):
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def answer(self, h, method):
+        req = urllib.request.Request(self.url + h.path, method=method, headers=dict(h.headers.items()))
+        try:
+            r = self.urlopen(req)
+            status, headers, body = getattr(r, "status", 200), dict(getattr(r, "headers", None) or {}), r.read()
+        except urllib.error.HTTPError as e:
+            status, headers, body = e.code, {}, b""
+        if method == "GET" or "Content-Length" not in headers:
+            headers["Content-Length"] = str(len(body))
+        h.send_response(status)
+        for key, value in headers.items():
+            h.send_header(key, value)
+        h.end_headers()
+        if method == "GET":
+            h.wfile.write(body)
+
+
 def pin_of(data):
     return len(data), hashlib.sha256(data).hexdigest()
 
@@ -158,7 +210,7 @@ def pin_of(data):
 @contextlib.contextmanager
 def small_pieces(**extra):
     """Setup's piece size, size floor and waits scaled down to the test file."""
-    consts = dict(DL_CHUNK=CHUNK, DL_RUN=1, DL_MIN_PARALLEL=0, DL_BACKOFF=0.0, DL_SAVE_EVERY=0.05, DL_CONNECTIONS=4)
+    consts = dict(DL_CHUNK=CHUNK, DL_RUN=1, DL_MIN_PARALLEL=0, DL_BACKOFF=0.0, DL_SAVE_EVERY=0.05, DL_CONNECTIONS=4, DL_ROUND_WAIT=0.0)
     consts.update(extra)
     with contextlib.ExitStack() as st:
         for k, v in consts.items():
@@ -267,24 +319,21 @@ class NoRangeSupport(unittest.TestCase):
             self.assertEqual(files(d), [NAME, NAME + ".done"])
 
     def test_range_stopping_in_the_middle_falls_back_to_the_unbroken_start(self):
+        pieces = []
+
         def faults(path, start, end, nth):
+            if (start, end) != (0, 0):
+                pieces.append(start)
+                if len(pieces) == 6:
+                    return ("plain",)                                        # the sixth piece comes back as the whole file
             return None
 
         with small_pieces(), Server(faults=faults) as srv, tempfile.TemporaryDirectory() as d:
-            real = setup._fetch_run
-            calls = []
-
-            def fetch(src, st, f, run):
-                calls.append(run)
-                if len(calls) == 6:
-                    raise setup._NoRange("HTTP 200")
-                return real(src, st, f, run)
-
-            with mock.patch.object(setup, "_fetch_run", fetch):
-                code, out = run(srv, d)
+            code, out = run(srv, d)
             self.assertIsNone(code, out)
             self.assertEqual((Path(d) / NAME).read_bytes(), DATA)           # the pin check passed: no gaps were kept
             self.assertEqual(files(d), [NAME, NAME + ".done"])
+            self.assertEqual(srv.gets[-1][1], len(DATA) - 1)                 # the rest came in one stream
 
 
 class Resume(unittest.TestCase):
@@ -326,7 +375,7 @@ class Resume(unittest.TestCase):
         data = BIG if one_stream else DATA
         HOLD = 9 << 20 if one_stream else 13 * CHUNK
         pin = (len(data), hashlib.sha256(data).hexdigest())
-        probe = "setup._probe_ranges = lambda *a, **k: False\n" if one_stream else ""
+        probe = "setup.dl_connections = lambda: 1\n" if one_stream else ""
         runner = (
             "import sys; sys.path[:0] = [%r, %r]\n"
             "import setup\n"
@@ -528,15 +577,17 @@ class Failures(unittest.TestCase):
             self.assertNotIn(NAME + ".bad", files(d))
 
     def test_a_full_disk_stops_with_a_message(self):
+        ended = {"outcome": "disk", "have": 3 * CHUNK, "reason": "No space left on device"}
+        with small_pieces(), Server() as srv, tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(setup.fetch, "download", lambda *a, **k: ended):
+            code, out = run(srv, d)
+            self.assertEqual(code, 1)
+            self.assertIn("cannot write t.gguf.part: No space left on device", out)
+
+    def test_a_part_that_cannot_be_opened_stops_with_a_message(self):
         with small_pieces(), Server() as srv, tempfile.TemporaryDirectory() as d:
-            real = setup._piece_worker
-
-            def worker(src, st, todo, part):
-                st.fatal = setup._DiskError("No space left on device")
-                st.stop.set()
-
-            with mock.patch.object(setup, "_piece_worker", worker):
-                code, out = run(srv, d)
+            (Path(d) / (NAME + ".part")).mkdir()                               # (a folder in its place: not a file anyone can write)
+            code, out = run(srv, d)
             self.assertEqual(code, 1)
             self.assertIn("cannot write", out)
 
@@ -584,17 +635,6 @@ class Progress(unittest.TestCase):
             self.assertEqual(shape(par), shape(one))
 
 
-class SignedAddress(unittest.TestCase):
-    def test_expiry_of_a_cdn_address(self):
-        now = time.time()
-        self.assertAlmostEqual(setup._url_ttl(f"https://cdn.example/f?Expires={int(now) + 600}&Signature=x"), 600, delta=3)
-        self.assertIsNone(setup._url_ttl("https://cdn.example/f"))
-        self.assertIsNone(setup._url_ttl(f"https://cdn.example/f?Expires={int(now) - 5}"))      # already out, or a wrong clock
-        self.assertIsNone(setup._url_ttl("https://cdn.example/f?Expires=soon"))
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
-        self.assertAlmostEqual(setup._url_ttl(f"https://cdn.example/f?X-Amz-Date={stamp}&X-Amz-Expires=900"), 900, delta=3)
-
-
 if __name__ == "__main__":
     unittest.main()
 
@@ -614,15 +654,6 @@ class Runs(unittest.TestCase):
             self.assertTrue(all(e - s + 1 <= 4 * CHUNK for s, e in spans), spans)
             covered = sorted(i for s, e in spans for i in range(s // CHUNK, e // CHUNK + 1))
             self.assertEqual(covered, list(range(41)))                       # every piece once, none twice
-
-    def test_the_last_pieces_are_asked_for_one_by_one(self):
-        st = setup._Pieces(CHUNK * 100, set(), conns=4)
-        todo = list(range(100))
-        with mock.patch.object(setup, "DL_RUN", 4):                                  # (setup's own default is 32 since DL-SPEED: 1 GiB requests)
-            self.assertEqual(setup._take_run(st, todo), [0, 1, 2, 3])
-            self.assertEqual(setup._take_run(st, list(range(60, 100))), [60, 61, 62, 63])
-            self.assertEqual(setup._take_run(st, list(range(93, 100))), [93])      # fewer than two rounds left
-            self.assertEqual(setup._take_run(st, [5, 9, 10]), [5])                  # only neighbours go together
 
     def test_a_broken_run_continues_from_the_byte_it_reached(self):
         cuts = []

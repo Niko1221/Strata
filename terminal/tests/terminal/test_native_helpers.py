@@ -196,6 +196,18 @@ class LongCommands(unittest.TestCase):
             self.run_it(interrupt)
         self.assertEqual(marker.read_text(), "clean")
 
+    def test_a_callers_stop_closes_its_input_after_an_event(self):
+        marker = self.dir / "ended.txt"
+        self.helper("event({'n': 1})\nsys.stdin.read()\n"
+                    f"open({str(marker)!r}, 'w').write('clean')\n"
+                    "print(json.dumps({'protocol': 1, 'ok': False, 'error': {'code': 130, 'message': 'stopped'}}))\n")
+        asked = []
+        with self.assertRaises(native_helpers.HelperError) as caught:
+            native_helpers.stream("test", "go", [], validate=lambda r: True, validate_event=lambda e: True, on_event=asked.append,
+                                  stop=lambda: True)
+        self.assertEqual((asked, caught.exception.code), ([{"n": 1}], native_helpers.STOPPED))
+        self.assertEqual(marker.read_text(), "clean")
+
     def test_the_real_strata_fetch_hashes_a_file(self):
         with mock.patch.dict(os.environ):
             if self.programs is None:

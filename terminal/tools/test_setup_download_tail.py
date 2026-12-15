@@ -121,30 +121,6 @@ class EndGame(unittest.TestCase):
         self.assertLess(fast, slow - 1.2, f"the end game took {fast:.2f}s against {slow:.2f}s without it")
         self.assertTrue(any(raced.count(i) > 1 for i in set(raced)), raced)           # the slow piece was asked for a second time
 
-    def test_requests_stay_long_until_the_end_of_a_big_file(self):
-        # a 29 GB file = 930 pieces of 32 MiB over 16 connections: 1 GiB requests, then equal shares of what is left (never 128 MiB for the last third)
-        st = setup._Pieces(setup.DL_CHUNK * 930, set(), conns=16)
-        todo = list(range(930))
-        sizes = []
-        while True:
-            run = setup._take_run(st, todo)
-            if not run:
-                break
-            sizes.append(len(run))
-        self.assertEqual(sum(sizes), 930)
-        self.assertEqual(sizes[0], 32)
-        third = sizes[len(sizes) * 2 // 3:]
-        self.assertLess(len(sizes), 100, sizes)                                          # a request per piece would be 930
-        left, i = 930, 0
-        for n in sizes:                                                                 # while 16 full runs fit, every request is a full one
-            if left >= 16 * 32:
-                self.assertEqual(n, 32)
-            left -= n
-            i += 1
-        self.assertGreaterEqual(sizes[len(sizes) // 2], 3)                               # still several pieces per request half way through the tail
-        self.assertTrue(st.tail)                                                         # the last hand-out switches the end game on
-        self.assertTrue(third)
-
     def test_a_crawling_connection_is_dropped_and_asked_again_while_the_others_run(self):
         crawler_at = 8 * CHUNK                                                           # the request that starts here crawls on its first try
 
@@ -166,68 +142,10 @@ class EndGame(unittest.TestCase):
         self.assertGreaterEqual(starts.count(crawler_at), 1)
         self.assertTrue(any(s > crawler_at and s < crawler_at + 8 * CHUNK for s in starts), starts)        # asked again from where it had got to, not from the start
 
-    def test_nobody_is_cut_when_every_connection_is_equally_slow(self):
-        st = setup._Pieces(CHUNK * 8, set(), 4)
-        rds = [st.attach([i]) for i in range(4)]
-        for n, rd in enumerate(rds):
-            rd.worker = n                                                                 # (four connections; attach ran on this one thread)
-            rd.rate = 5000.0
-            st.rates[n] = (5000.0, st.clock())                                            # a throttled host: all alike, slow
-        with mock.patch.object(setup, "CRAWL_MIN_MEDIAN_BPS", 256 << 10):
-            self.assertFalse(st.crawling(rds[0]))
-        for n in (1, 2, 3):
-            st.rates[n] = (5_000_000.0, st.clock())                                       # the others fast, this one crawls
-        rds[0].rate = 20_000.0
-        st.rates[0] = (20_000.0, st.clock())
-        with mock.patch.object(setup, "CRAWL_MIN_MEDIAN_BPS", 256 << 10):
-            self.assertTrue(st.crawling(rds[0]))
-            rds[1].rate = 5_000_000.0
-            self.assertFalse(st.crawling(rds[1]))
-        # a connection between two runs (its request ended, the next one has not passed a window) still counts as a yardstick
-        rds[2].rate = 0.0
-        with mock.patch.object(setup, "CRAWL_MIN_MEDIAN_BPS", 256 << 10):
-            self.assertTrue(st.crawling(rds[0]))
-
     def test_a_healthy_tail_is_not_read_twice(self):
         with base.Server(delay=0.0) as srv:
             self._run(srv, hedge=True)
             self.assertEqual(sorted(base.asked(srv)), list(range(41)))                # every piece once: nothing was slow enough to race
-
-    def test_progress_never_counts_a_raced_piece_twice(self):
-        with mock.patch.object(setup, "DL_CHUNK", CHUNK):
-            self._raced_progress()
-
-    def _raced_progress(self):
-        st = setup._Pieces(CHUNK * 4, set(), 2)
-        st.reach(1, CHUNK // 2)
-        st.reach(1, CHUNK // 4)                                                          # a slower reader of the same piece
-        self.assertEqual(st.have(), CHUNK // 2)
-        st.reach(1, CHUNK)
-        st.finish(1)
-        st.reach(1, CHUNK)                                                               # the loser's late report changes nothing
-        self.assertEqual(st.have(), CHUNK)
-
-    def test_hedge_pick_names_the_piece_that_ends_last_and_only_when_worth_it(self):
-        with mock.patch.object(setup, "DL_CHUNK", CHUNK):
-            self._pick()
-
-    def _pick(self):
-        now = [100.0]
-        st = setup._Pieces(CHUNK * 8, set(), 4, clock=lambda: now[0])
-        slow = st.attach([5, 6])                                                          # two pieces queued behind a connection that has brought nothing
-        fast = st.attach([7])
-        fast.got = CHUNK                                                                  # (young: both are, so nothing is raced yet)
-        self.assertIsNone(st.hedge_pick(min_wait=3.0))
-        now[0] += 5.0
-        fast.got = CHUNK * 40                                                             # the other one is quick
-        self.assertEqual(st.hedge_pick(min_wait=3.0), 6)                                  # the slow request's LAST piece: it would reach it latest
-        self.assertEqual(st.hedge_pick(min_wait=3.0), 5)                                  # a piece is raced once per wait: the next one is its neighbour
-        self.assertIsNone(st.hedge_pick(min_wait=3.0))                                    # (the same moment: nothing new to race)
-        now[0] += 3.1
-        self.assertEqual(st.hedge_pick(min_wait=3.0), 6)                                  # later, a third connection may join the worst piece
-        st.finish(6)
-        st.finish(5)
-        self.assertIsNone(st.hedge_pick(min_wait=3.0))                                    # finished pieces are never raced
 
 
 if __name__ == "__main__":

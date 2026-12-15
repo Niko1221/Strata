@@ -131,10 +131,12 @@ def call(name: str, command: str, args: list[str], *, validate: Callable[[object
 
 
 def stream(name: str, command: str, args: list[str], *, validate: Callable[[object], bool],
-           validate_event: Callable[[object], bool], on_event: Callable[[dict], None], environ=None) -> object:
+           validate_event: Callable[[object], bool], on_event: Callable[[dict], None], stop: Callable[[], bool] | None = None,
+           environ=None) -> object:
     """Run a long helper command (no time limit) and return its validated `result`; HelperError otherwise. Each event it sends first goes
     to `on_event` once `validate_event` accepts it. It runs in its own process group, so Ctrl+C reaches this process only: that closes the
-    command's input, it ends cleanly, and KeyboardInterrupt goes on (a second Ctrl+C stops it at once)."""
+    command's input, it ends cleanly, and KeyboardInterrupt goes on (a second Ctrl+C stops it at once). `stop`, asked after every event:
+    once it says so, the input is closed the same way and the command's answer is the refusal STOPPED."""
     exe = _checked(name, environ)
     argv = [str(exe), "--strata-protocol", str(PROTOCOL), command, *map(str, args)]
     own_group = {} if os.name == "nt" else {"start_new_session": True}
@@ -157,6 +159,8 @@ def stream(name: str, command: str, args: list[str], *, validate: Callable[[obje
                     if not validate_event(value["event"]):
                         raise ValueError("not one of its events")
                     on_event(value["event"])
+                    if stop is not None and not proc.stdin.closed and stop():
+                        proc.stdin.close()
                 else:
                     answer = value
             except KeyboardInterrupt:

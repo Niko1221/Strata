@@ -1,9 +1,18 @@
+mod download;
+mod engine;
+mod net;
+mod pieces;
+mod tuning;
+
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use strata_helper::{Refusal, Stop, reason};
+
+pub use download::{Ended, Event, Outcome, Repair, parallel, range_total, repair, single};
+pub use tuning::{Job, Tuning};
 
 /// The code of a refusal for a file that cannot be read or written.
 pub const IO_ERROR: u8 = 74;

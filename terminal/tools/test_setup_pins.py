@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
+import test_setup_download as base  # noqa: E402
 
 SHA = re.compile(r"/resolve/[0-9a-f]{40}/")
 
@@ -121,10 +122,13 @@ class HuggingFacePins(unittest.TestCase):
                 raise not_found(req.full_url)
             return Response(b"model bytes", status=200)
 
-        # the pinned Hugging Face path itself (setup's --source huggingface; auto may pick ModelScope)
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen),                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1"}),                 mock.patch.object(setup, "_unpinned_said", []):
+        # the pinned Hugging Face path itself (setup's --source huggingface; auto may pick ModelScope), on a local host
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), base.FakeHost(urlopen) as host, \
+                mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1"}), \
+                mock.patch.object(setup, "_unpinned_said", []):
             dst = Path(d) / "m.gguf"
-            _, out = quiet(setup.download, setup.FAMILIES["qwen"]["mmproj_hf"] + "m.gguf", dst)
+            url = setup.FAMILIES["qwen"]["mmproj_hf"].replace(setup.HF_DEFAULT, host.url) + "m.gguf"
+            _, out = quiet(setup.download, url, dst)
             self.assertEqual(dst.read_bytes(), b"model bytes")
         self.assertIn("STRATA_ALLOW_UNPINNED=1", out)
         self.assertIn("not at the pinned revision any more", out)

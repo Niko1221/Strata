@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
+import test_setup_download as base  # noqa: E402
 
 REPO = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
 HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -125,12 +126,13 @@ class DownloadChecksThePin(unittest.TestCase):
                 return Response(b"", length=length)
             return Response(body, status=200)
 
-        return seen, mock.patch.object(setup.netpolicy, "urlopen", urlopen)
+        return seen, urlopen
 
     def run_download(self, name, served, pinned, length=None):
-        seen, patch = self.serve(served, length if length is not None else len(served))
-        with tempfile.TemporaryDirectory() as d, with_pin(name, pinned), patch, \
-                mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}):
+        seen, urlopen = self.serve(served, length if length is not None else len(served))
+        with tempfile.TemporaryDirectory() as d, with_pin(name, pinned), mock.patch.object(setup.netpolicy, "urlopen", urlopen), \
+                base.FakeHost(urlopen) as host, \
+                mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "HF_ENDPOINT": host.url}):
             setup.os.environ.pop("STRATA_ALLOW_UNPINNED", None)
             dst = Path(d) / name
             try:
@@ -190,8 +192,9 @@ class NotFoundOnThePinnedCommit(unittest.TestCase):
 
     def test_the_opt_out_takes_the_current_file_and_says_so(self):
         seen = []
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", self.urlopen(seen)), \
-                mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1"}), \
+        urlopen = self.urlopen(seen)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.netpolicy, "urlopen", urlopen), base.FakeHost(urlopen) as host, \
+                mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface", "STRATA_ALLOW_UNPINNED": "1", "HF_ENDPOINT": host.url}), \
                 mock.patch.object(setup, "_unpinned_said", []):
             dst = Path(d) / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
             _, out = quiet(setup.download, pinned_url("Q2_0/" + dst.name), dst)

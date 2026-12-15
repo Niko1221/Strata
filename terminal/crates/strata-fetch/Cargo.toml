@@ -7,9 +7,21 @@ license.workspace = true
 description = "Downloads for Strata and the SHA-256 checks of what they bring."
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 strata-helper = { path = "../strata-helper" }
+strata-net = { path = "../strata-net" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "win-system-proxy"] }
+
+[target.'cfg(not(any(target_os = "linux", windows)))'.dependencies]
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
 
 [dev-dependencies]
 tempfile = "3.27"
