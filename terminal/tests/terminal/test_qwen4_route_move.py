@@ -199,7 +199,7 @@ class WhoMoves(Fixture):
         self.assertEqual((got["needed"], got["ok"], got["reason"], got["disk_ok"]), (True, False, "disk", False))
         self.assertIn("free disk space", got["note"])
         self.assertIn("press Load again", got["note"])
-        self.assertIn("keeps running as it is", got["note"])
+        self.assertIn("Nothing was changed", got["note"])
         self.assertGreater(got["need_gb"], 5.0)
 
     def test_a_conversion_that_is_made_already_needs_no_disk(self):
@@ -467,10 +467,10 @@ class TheUpdateStep(Fixture):
         ctx, _ = self.ctx()
         (name, step), = updater._move_steps(ctx, True)
         with mock.patch.object(route_move_cmd, "pending_configs", return_value=[self.cfg_path]), \
-                mock.patch.object(route_move_cmd, "run_move", return_value={"needed": True, "moved": False, "failed": True, "reason": "convert", "note": "It keeps running as it is."}):
+                mock.patch.object(route_move_cmd, "run_move", return_value={"needed": True, "moved": False, "failed": True, "reason": "convert", "note": "Nothing was changed."}):
             row = step()
         self.assertEqual((row["status"], row["changed"], row["failed"][0]["config"]), ("not-moved", False, self.cfg_path.name))
-        self.assertIn("keeps running as it is", row["note"])
+        self.assertIn("Nothing was changed", row["note"])
 
     def test_a_running_model_waits_for_the_next_update(self):
         ctx, _ = self.ctx(serving=[{"pid": 1}])

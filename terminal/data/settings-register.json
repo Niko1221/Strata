@@ -45832,7 +45832,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 15521,
+     "line": 15523,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -69737,7 +69737,7 @@
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
    "since": null,
-   "last_commit": "79479af743",
+   "last_commit": "c7326d92a6",
    "last_date": "2026-12-15",
    "status": "rollback",
    "owner": "owner-r9700",
@@ -71365,8 +71365,8 @@
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
    "since": null,
-   "last_commit": "c14c976c62",
-   "last_date": "2026-12-13",
+   "last_commit": "c7326d92a6",
+   "last_date": "2026-12-15",
    "status": "opt-in",
    "owner": "owner-r9700",
    "note": "R9700 exact mode. Main strata: the default already (STRATA_R9700_Q4 unset); with STRATA_R9700_Q4=1 it picks exact instead of fast; on its own it means exact; =0 with STRATA_R9700_Q4 unset turns the R9700 path off. strata-q4-lite: exact only when set (with or without STRATA_R9700_Q4=1). Same card guard.",

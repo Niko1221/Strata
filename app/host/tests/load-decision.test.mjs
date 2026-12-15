@@ -81,7 +81,7 @@ test('the page decides with loadsAsIs and the condition is not repeated there; C
 
 /** The move to the main engine (owner, 2026-12-14: one engine): Control's row says `move` for a Qwen4 .strata model on strata-q4-lite that the route rule now sends to the main engine; `ok` = the disk and the reader allow it now. */
 const MOVE_OK = { ok: true, minutes: 3, note: null };
-const MOVE_SHORT = { ok: false, minutes: 3, reason: 'disk', note: 'The faster engine needs 9 GB of free disk space once, and 4 GB is free on C:. The model keeps running as it is; free some space, then press Load again.' };
+const MOVE_SHORT = { ok: false, minutes: 3, reason: 'disk', note: 'The faster engine needs 9 GB of free disk space once, and 4 GB is free on C:. Nothing was changed; free some space, then press Load again.' };
 
 test('one engine: the FIRST Load of a model that moves to the main engine answers install, not load; the Load after it is a plain load again', () => {
   assert.equal(loadsAsIs(installed({ move: MOVE_OK }), choices()), false, 'the first Load: install (one job with progress, then the model runs)');

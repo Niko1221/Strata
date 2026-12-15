@@ -82,9 +82,9 @@ def run_move(cfg_path: Path, on_event=None, proc_holder: list | None = None) -> 
                 note = line.lstrip()[3:].strip()
         proc.wait()
     except OSError as e:
-        return {"needed": True, "moved": False, "failed": True, "reason": "start", "note": f"The move could not be started ({e.strerror or e}). The model keeps running as it is."}
+        return {"needed": True, "moved": False, "failed": True, "reason": "start", "note": f"The move could not be started ({e.strerror or e}). Nothing was changed."}
     if not result:
-        result = {"needed": True, "moved": False, "failed": True, "reason": "convert", "note": note or "The move did not finish. The model keeps running as it is, and the next Load tries again."}
+        result = {"needed": True, "moved": False, "failed": True, "reason": "convert", "note": note or "The move did not finish. Nothing was changed, and the next Load tries again."}
     return result
 
 
@@ -143,5 +143,5 @@ def run(a) -> int:
     res = run_move(cfg_path, on_event)
     emit({"ok": True, "event": "result", **{k: res.get(k) for k in ("moved", "needed", "failed", "reason", "note", "minutes", "seconds")}})
     if not machine:
-        print("The model now runs on the faster engine." if res.get("moved") else (res.get("note") or "The move did not finish: the model keeps running as before."))
+        print("The model now runs on the faster engine." if res.get("moved") else (res.get("note") or "The move did not finish: nothing was changed."))
     return 0
