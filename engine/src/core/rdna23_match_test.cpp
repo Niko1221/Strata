@@ -58,6 +58,12 @@ int main() {
     CHECK(rdna23_match_props(navi22("AMD Radeon", 0x0000, 18, 10)) == Rdna23Card::None);
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6700 XT", 0x73df, 18, 10)) == Rdna23Card::None);  // an XT name with the 6700's counts
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6700", 0x73df, 40, 12)) == Rdna23Card::None);     // the XT's counts, the 6700's name
+    // the three Navi 22 cards take the RX 6700 XT's defaults and paths (generate.cpp's default list, rdna23_rx6700xt()); no other value does
+    CHECK(strata::core::rdna23_is_navi22(Rdna23Card::Rx6700Xt));
+    CHECK(strata::core::rdna23_is_navi22(Rdna23Card::Rx6750Xt));
+    CHECK(strata::core::rdna23_is_navi22(Rdna23Card::Rx6700));
+    CHECK(!strata::core::rdna23_is_navi22(Rdna23Card::Rx7900Xt));
+    CHECK(!strata::core::rdna23_is_navi22(Rdna23Card::None));
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6750 XT", 0x73df, 18, 10)) == Rdna23Card::None);
     // Navi 31, PCI 0x744C: only the 7900 XT
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XT", 0x744c, 84, 20)) == Rdna23Card::Rx7900Xt);
