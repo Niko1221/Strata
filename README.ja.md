@@ -18,9 +18,14 @@ Hakua は Windows 向け [Strata](https://github.com/Niko1221/Strata) フォー�
   - 全 Strata エンジン（`strata.exe`・`strata-dsv41.exe`・`strata-q36.exe`・`strata-q36ref.exe`・`strata-inkling.exe`・`strata-hy4.exe` 等）を **8 アーキテクチャ SASS + PTX (`75-real..120-real;120-virtual`)**、**MSVC バイナリ防御 (`/GS /guard:cf /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT`)**、**機械語最適化 (`--extra-device-vectorization -Xptxas=-O3 /O2 /Ob3 /Oi /Ot /Gw /Gy /OPT:REF /OPT:ICF`)** で一括ビルド。
   - `/arch:AVX512` を専用翻訳単位 (`ds4_gguf_cpu_avx512.cpp`) へ完全分離し、実行時 `CPUID` + `OSXSAVE` + `XCR0` 判定による **AVX-512 ⇔ AVX2 ⇔ Scalar 自動ディスパッチ**を実装（非 AVX-512 環境での `SIGILL` ゼロ）。
   - CUDA 13.5 機能（`cudaMemPool_t`・CC 8.0+ / MIG / MPS 安全な L2 永続キャッシュ・Green Context API 検出・cuBLASLt-MXFP8・Tensor Core 世代自動判別・疑似 PCIe 4.0 ワイヤ圧縮 BF16 2.0× / Q8 3.76×）を全結線。
-- **ネイティブ `Q8_0` Engram (`fmt=4`) 実装＆実機 2-GPU `DeepSeek-V4.1-Flash-1214` (332.28 GiB) 推論検証 PASS**
-  - `ds4_engram_io.hpp` / `ds4_kernels.cu` / `ds4_model.cu` にネイティブビット完全一致 `Q8_0` Engram リーダー (`fmt=4`) を実装。
-  - **RTX 5060 Ti 16GB (`sm_120`) + RTX 3080 10GB (`sm_86`)** 実機にて、SHA-256 検証済み全 9 ファイル (`332.28 GiB`・SATA 上の **`194.56 GiB` `Q8_0` Engram** 含む) で **`exit=0`・NaN ゼロ・OOM ゼロ・読み込み失敗 0 件**、GPU 層 **`101.70 ms/tok`**、SATA からの **`Q8_0` Engram 待ちわずか `20.38 ms/tok`** を実測確認。
+- **ネイティブ `Q8_0` Engram (`fmt=4`) ＆ 実機 2-GPU `DeepSeek-V4.1-Flash-1214` (332.28 GiB・1M FP4 KV) ベンチマーク (`docs/benchmarks/dsv41_1214_bench_report.json`)**
+  - `ds4_engram_io.hpp` / `ds4_kernels.cu` / `ds4_model.cu` にネイティブビット完全一致 `Q8_0` Engram リーダー (`fmt=4`) を実装し、CLI 表記を `strata-dsv41 --pack <model>/hakua-ds4` / `hakua ds4 serve:` へ統一。
+  - **RTX 5060 Ti 16GB (`sm_120`) + RTX 3080 10GB (`sm_86`)** 実機（SHA-256 検証済み全 9 ファイル `332.28 GiB`・SATA 上 `194.56 GiB` `Q8_0` Engram・**1M ネイティブ FP4 KV 常駐 `kv_resident=1048576`**）で実測:
+    - **ロード時間**: **`169.95 s`**・**NaN ゼロ / OOM ゼロ / 読み込み失敗 0 件**・SATA からの **`Q8_0` Engram 待ちわずか `20.38 ms/tok`**。
+    - **SciPy 反復統計検定 (`N=5/5`)**: Decode 平均 **`0.3769 tok/s`**・中央値 **`0.3870 tok/s`**・最高 **`0.443 tok/s`**・95% t-CI **`[0.3130, 0.4409]`**・Shapiro-Wilk **`p = 0.9031`**・CV **`13.67%`**（LFU-LRU 昇温で CPU エキスパート率 `79.2% → 69.1%` へ改善）。
+    - **Pagoda コンテキストスケーリング**: `4,583` tok Prefill **`10.31 tok/s`**（CPU 率 `2.6%`, Decode `0.278 tok/s`）→ `18,243` tok Prefill **`15.30 tok/s`**（CPU 率 `0.6%`, Decode **`0.281 tok/s` で劣化ゼロ**）。
+- **データセンター〜Vera Rubin (`sm_107`) 向け CUDA 13.5 実行ファブリック (`engine/include/strata/comm/hakua_datacenter_rubin.hpp`)**
+  - `engine/dsv41/CMakeLists.txt` へ `103-real`（Blackwell Ultra）および **`107-real;107-virtual`（Vera Rubin `sm_107` SASS+PTX）**を追加。CUDA 13.5 Green Contexts Decode/Prefill SM 分割スケジューラと NVLink 6 / NVLink-C2C 自動ファブリック選択を実装し、実機テスト **`HAKUA_DATACENTER_RUBIN_SM107_TEST: ALL PASS`** を確認。
 - **PC 全体ハードウェア変換カーネル SDK ([`zapabob/hakua-hw-bridge`](https://github.com/zapabob/hakua-hw-bridge)) 公開＆同梱**
   - `/W4 /sdl /GS /guard:cf /CETCOMPAT` 警告 0・`std::unique_ptr` リーク 0・敵対的境界テスト全 PASS の `AVX-512 ⇔ AVX2` + `PCIe 3.0 ⇔ 疑似 PCIe 4.0`（実機 BF16 `3.02 GB/s` 1.87× / Q8_0 `5.39 GB/s` 3.34×・2-GPU Ring `err=0.0020 PASS`）カーネルを `engine/include/strata/compat/` へ統合。
 - **Qwen4 論文実装・Lean 4.37.0 形式検証（15/15 定理）・1M NIAH / Pagoda / Pelican ベンチマーク一式**

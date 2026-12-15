@@ -59,10 +59,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|x64|i[3-6]86)$")
   endif()
 endif()
 
-option(STRATA_PORTABLE_CUDA_ARCHS "Build portable CUDA 13.5 multi-arch SASS (sm_75..sm_120) + PTX (compute_120)" ON)
+option(STRATA_PORTABLE_CUDA_ARCHS "Build portable CUDA 13.5 multi-arch SASS (sm_75..sm_107 Vera Rubin..sm_120) + PTX" ON)
 if(STRATA_PORTABLE_CUDA_ARCHS AND NOT CMAKE_CUDA_ARCHITECTURES)
   set_target_properties(strata-dsv41 PROPERTIES
-    CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;90-real;100-real;120-real;120-virtual"
+    CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;90-real;100-real;103-real;107-real;107-virtual;120-real;120-virtual"
   )
 endif()
 
