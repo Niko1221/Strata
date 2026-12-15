@@ -476,6 +476,33 @@ static bool q4s_layout() {
 #endif
 }
 
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+// AMD-ONE: the R9700 EXACT default (STRATA_R9700_Q4 unset, r9700_q4.hpp) gives the stock path's greedy ids and was measured
+// slower on the Q4S route (a .strata tier's experts: the pack's native_experts.txt has 'sk' lines): Ultra on the R9700, decode
+// x0.955 / 0.851 / 0.903 at 0 / 4K / 16K tokens of context, prompt even.  On that route the unset default is the stock path
+// (the same answers); a switch the user set (STRATA_R9700_Q4 or STRATA_R9700_Q4_EXACT) is kept.  Called before any engine
+// code reads the switch (r9700_q4_request caches it).
+static void r9700_exact_default_off_on_q4s(const std::string& pack) {
+    if (pack.empty()) return;
+    const char* q = std::getenv("STRATA_R9700_Q4");
+    const char* ex = std::getenv("STRATA_R9700_Q4_EXACT");
+    if ((q != nullptr && q[0] != '\0') || (ex != nullptr && ex[0] != '\0')) return;
+    std::ifstream in(std::filesystem::path(pack) / "native_experts.txt");
+    if (!in) return;
+    std::string line;
+    bool sk = false;
+    while (std::getline(in, line)) {
+        if (line.size() >= 3 && line[0] == 's' && line[1] == 'k' && (line[2] == ' ' || line[2] == '\t')) { sk = true; break; }
+    }
+    if (!sk) return;
+#if defined(_WIN32)
+    _putenv_s("STRATA_R9700_Q4", "0");
+#else
+    setenv("STRATA_R9700_Q4", "0", 0);
+#endif
+}
+#endif
+
 // May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
 static bool spill_discrete_gpu() {
 #if defined(STRATA_GPU_METAL)
@@ -4854,6 +4881,9 @@ int main(int argc, char** argv) {
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+    r9700_exact_default_off_on_q4s(o.pack);   // AMD-ONE: before the first read of STRATA_R9700_Q4 (the next line)
+#endif
     strata::spec::SuffixDrafter::set_v2_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX", true));   // REVIEW-NV M3: the released suffix index unless R9700 or the main card takes the #8211 defaults (below)
     strata::spec::SuffixDrafter::set_v3_default(false);
     strata::spec::SuffixDrafter::set_sam_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM", true));     // R9700 Addition 3: 128K Incremental SAM (off unless STRATA_R9700_Q4=1)
