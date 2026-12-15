@@ -129,7 +129,7 @@ class V3UpdateOnTheModelScreen(Base):
             self.assertEqual(len(calls), 1)
             t = flat(app)
             self.assertIn("Not enough free disk space", t)
-            self.assertIn("keeps running", t)
+            self.assertIn("nothing was changed", t.lower())
         with mock.patch.object(tier_update_cmd, "run_update", run_update):
             self.run_app(case, ctx=ctx)
 
