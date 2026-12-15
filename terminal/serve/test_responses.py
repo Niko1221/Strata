@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import frontend, responses  # noqa: E402
 from serve.frontend import ChatTemplate, Event, ToolCall  # noqa: E402
 from serve.responses import (Assembler, ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
-                             prompt_tools, request_tools, client_found_tools, template_kwargs, text_format,
+                             prompt_tools, request_tools, client_found_tools, found_tool_list, template_kwargs, text_format,
                              thread_title_events)
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
@@ -181,6 +181,20 @@ class Parsing(unittest.TestCase):
                                                                                                   "function")}))
         empty = input_messages({"input": [{**FOUND, "tools": []}]})
         self.assertEqual(empty[0]["content"], "No tools matched this search.")
+
+    def test_found_tools_join_the_tool_list_for_a_model_that_calls_only_listed_tools(self):
+        """Qwen4 wrote `exec_command` instead of a function it had only read in a tool result: its finds go in the
+        tool list (after the request's own tools) and the search's result only names them."""
+        call = {"type": "tool_search_call", "call_id": "s1", "execution": "client", "arguments": {"query": "files"}}
+        req = {"tools": [*TOOLS, SEARCH_TOOL], "input": [{"role": "user", "content": "go"}, call, FOUND]}
+        tools, names, _ = request_tools(req)
+        listed, found_names = found_tool_list(tools, req)
+        self.assertEqual([t["name"] for t in listed], ["exec_command", "tool_search", "mcp__fs.read"])
+        self.assertEqual(found_names, {"mcp__fs.read": ("mcp__fs", "read", "function")})
+        self.assertEqual(input_messages(req, found_listed=True)[-1]["content"],
+                         "These functions can be called from now on: mcp__fs.read")
+        self.assertEqual(found_tool_list(tools, {"input": "hi"}), (tools, {}))
+        self.assertEqual(found_tool_list(None, req), (None, {}))
 
     def test_a_namespace_is_described_once_and_a_tool_found_again_is_only_named(self):
         """Two searches of one turn find the same namespace: its description is said once, before its tools, and the

@@ -195,8 +195,9 @@ def _agent_message(item, param) -> str:
     return f"Message from {author} to {recipient}:\n{body}"
 
 
-def input_messages(req: dict) -> list[dict]:
-    """`instructions` + `input` -> the chat template's messages."""
+def input_messages(req: dict, found_listed: bool = False) -> list[dict]:
+    """`instructions` + `input` -> the chat template's messages.  `found_listed`: the tools a search found are in the
+    template's tool list (found_tool_list), so the search's result only names them."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -334,7 +335,7 @@ def input_messages(req: dict) -> list[dict]:
     for m in messages:
         found = m.pop("_found", None)
         if found is not None:
-            m["content"] = _found_declarations(*found, searched)
+            m["content"] = _found_declarations(*found, searched, found_listed)
     # leading system/developer messages (Codex: instructions, then its developer message) become one system message
     # at the start; later ones become user messages in place, as on the chat path
     lead = 0
@@ -478,7 +479,7 @@ def _found_tools(item, param):
     return tools, names, ns_descriptions
 
 
-def _found_declarations(item, param, searched: set) -> str:
+def _found_declarations(item, param, searched: set, listed: bool = False) -> str:
     """A tool search's result as the model reads it, at the place the search answered: the tools no earlier search
     declared, as the template declares tools (one JSON object per line in <tools>), each namespace's description said
     once in the conversation, before its first tools.  A tool found again is only named.  `searched` holds what
@@ -486,6 +487,8 @@ def _found_declarations(item, param, searched: set) -> str:
     tools, _, ns_descriptions = _found_tools(item, param)
     if not tools:
         return "No tools matched this search."
+    if listed:
+        return "These functions can be called from now on: " + ", ".join(t["name"] for t in tools)
     new = [t for t in tools if t["name"] not in searched]
     again = [t["name"] for t in tools if t["name"] in searched]
     searched.update(t["name"] for t in new)
@@ -519,6 +522,16 @@ def client_found_tools(req: dict):
             tools += [t for t in found if t["name"] not in names]   # a tool found twice is declared once
             names = {**found_names, **names}
     return tools, names
+
+
+def found_tool_list(tools, req: dict):
+    """A model that calls only the functions in its template's tool list (Qwen4 does not call one that appears in a
+    tool result: it writes `exec_command` instead) gets what the client's searches found there too, after the
+    request's own tools, in the order they were found -> (tools, {template name: (namespace, name, kind)})."""
+    found, found_names = client_found_tools(req)
+    if tools is None or not found:
+        return tools, {}
+    return tools + [t for t in found if t["name"] not in {x["name"] for x in tools}], found_names
 
 
 def _turn_body(req: dict):

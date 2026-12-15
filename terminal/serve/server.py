@@ -13229,8 +13229,12 @@ def make_handler(svc: Service):
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
-            messages = responses_api.input_messages(req)
+            q4 = svc.family == "qwen4"                       # Qwen4 calls only the tools of its tool list: finds go there
+            messages = responses_api.input_messages(req, found_listed=q4)
             tools, names, skipped = responses_api.request_tools(req)
+            if q4:
+                tools, found_names = responses_api.found_tool_list(tools, req)
+                names = {**found_names, **names}
             # #8649 / #7546: tool_choice "none" keeps the tools in the prompt (request_tools does not hide them anymore);
             # no call is read (parse_tools=False) and the engine bans the dialect's opener.
             no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
