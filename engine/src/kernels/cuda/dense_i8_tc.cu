@@ -5809,33 +5809,53 @@ bool dense_i8_tc_q8_multi_mmvq(
 }
 
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K) {
+    if (T <= 0 || K <= 0 || (K & 31) != 0) return 0;
     return (size_t) T * (size_t) (K / 32) * sizeof(Q81Block);
 }
 
-bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blocks, float* Y,
-                         int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
-                         void* scratch, size_t scratch_bytes, void* stream) {
+DenseI8PrefillStatus dense_i8_tc_prefill_quantize_x(const uint16_t* X_f16, int64_t T, int64_t K,
+                                                    void* xq_out, size_t xq_bytes, void* stream) {
 #if defined(__HIPCC__)
-    (void) X_f16; (void) ggml_type; (void) W_blocks; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) scratch; (void) scratch_bytes; (void) stream;
-    return false;
+    (void) X_f16; (void) T; (void) K; (void) xq_out; (void) xq_bytes; (void) stream;
+    return DenseI8PrefillStatus::Unsupported;
 #else
-    if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
-    if (X_f16 == nullptr || W_blocks == nullptr || Y == nullptr || scratch == nullptr) return false;
-    if (T <= 0 || N <= 0 || K <= 0) return false;
-    const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
-    if ((K % align_k) != 0) return false;
-    if (ldy <= 0) ldy = N;
-
+    if (!dense_i8_tc_supported()) return DenseI8PrefillStatus::Unsupported;
+    if (X_f16 == nullptr || xq_out == nullptr) return DenseI8PrefillStatus::Unsupported;
+    if (T <= 0 || K <= 0 || (K & 31) != 0) return DenseI8PrefillStatus::Unsupported;
+    if (((uintptr_t) xq_out & 3u) != 0) return DenseI8PrefillStatus::Unsupported;
     const size_t need = dense_i8_tc_prefill_scratch_bytes(T, K);
-    if (scratch_bytes < need) return false;
+    if (need == 0 || xq_bytes < need) return DenseI8PrefillStatus::Unsupported;
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    auto* xq = reinterpret_cast<Q81Block*>(scratch);
+    auto* xq = reinterpret_cast<Q81Block*>(xq_out);
     const int64_t total_blocks = T * (K / 32);
     const unsigned q_grid = (unsigned) std::min<int64_t>((total_blocks + 7) / 8, 0x7fffffffLL);
     quantize_f16_to_q8_1_kernel<<<q_grid, 256, 0, s>>>(X_f16, xq, total_blocks);
+    return (cudaGetLastError() == cudaSuccess) ? DenseI8PrefillStatus::Submitted : DenseI8PrefillStatus::CudaError;
+#endif
+}
 
-    const unsigned gx = (unsigned) ((T + 63) / 64);
+DenseI8PrefillStatus dense_i8_tc_prefill_from_q8(const void* xq_in, int ggml_type, const void* W_blocks, float* Y,
+                                                 int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+                                                 void* stream) {
+#if defined(__HIPCC__)
+    (void) xq_in; (void) ggml_type; (void) W_blocks; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
+    return DenseI8PrefillStatus::Unsupported;
+#else
+    if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return DenseI8PrefillStatus::Unsupported;
+    if (xq_in == nullptr || W_blocks == nullptr || Y == nullptr) return DenseI8PrefillStatus::Unsupported;
+    if (T <= 0 || N <= 0 || K <= 0) return DenseI8PrefillStatus::Unsupported;
+    const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
+    if ((K % align_k) != 0) return DenseI8PrefillStatus::Unsupported;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return DenseI8PrefillStatus::Unsupported;
+    if (((uintptr_t) xq_in & 3u) != 0) return DenseI8PrefillStatus::Unsupported;
+    const int64_t gx64 = (T + 63) / 64;
+    if (gx64 <= 0 || gx64 > 0x7fffffffLL) return DenseI8PrefillStatus::Unsupported;
+
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const auto* xq = reinterpret_cast<const Q81Block*>(xq_in);
+    const unsigned gx = (unsigned) gx64;
     const unsigned gy = (unsigned) std::min<int64_t>((N + 63) / 64, 65535LL);
     const dim3 grid(gx, gy);
     const auto* w = reinterpret_cast<const uint8_t*>(W_blocks);
@@ -5859,10 +5879,42 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
         case kTypeIQ4_NL: dense_i8_tc_prefill_kernel<kTypeIQ4_NL><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeIQ3_S: dense_i8_tc_prefill_kernel<kTypeIQ3_S><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeIQ4_XS: dense_i8_tc_prefill_kernel<kTypeIQ4_XS><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
-        default: return false;
+        default: return DenseI8PrefillStatus::Unsupported;
     }
-    return cudaGetLastError() == cudaSuccess;
+    return (cudaGetLastError() == cudaSuccess) ? DenseI8PrefillStatus::Submitted : DenseI8PrefillStatus::CudaError;
 #endif
+}
+
+DenseI8PrefillStatus dense_i8_tc_prefill_ex(const uint16_t* X_f16, int ggml_type, const void* W_blocks, float* Y,
+                                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+                                            void* scratch, size_t scratch_bytes, void* stream) {
+#if defined(__HIPCC__)
+    (void) X_f16; (void) ggml_type; (void) W_blocks; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) scratch; (void) scratch_bytes; (void) stream;
+    return DenseI8PrefillStatus::Unsupported;
+#else
+    if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return DenseI8PrefillStatus::Unsupported;
+    if (X_f16 == nullptr || W_blocks == nullptr || Y == nullptr || scratch == nullptr) return DenseI8PrefillStatus::Unsupported;
+    if (T <= 0 || N <= 0 || K <= 0) return DenseI8PrefillStatus::Unsupported;
+    const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
+    if ((K % align_k) != 0) return DenseI8PrefillStatus::Unsupported;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return DenseI8PrefillStatus::Unsupported;
+    const size_t need = dense_i8_tc_prefill_scratch_bytes(T, K);
+    if (need == 0 || scratch_bytes < need) return DenseI8PrefillStatus::Unsupported;
+    const int64_t gx64 = (T + 63) / 64;
+    if (gx64 <= 0 || gx64 > 0x7fffffffLL) return DenseI8PrefillStatus::Unsupported;
+
+    const DenseI8PrefillStatus qst = dense_i8_tc_prefill_quantize_x(X_f16, T, K, scratch, scratch_bytes, stream);
+    if (qst != DenseI8PrefillStatus::Submitted) return qst;
+    return dense_i8_tc_prefill_from_q8(scratch, ggml_type, W_blocks, Y, T, N, K, ldy, beta, stream);
+#endif
+}
+
+bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blocks, float* Y,
+                         int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+                         void* scratch, size_t scratch_bytes, void* stream) {
+    return dense_i8_tc_prefill_ex(X_f16, ggml_type, W_blocks, Y, T, N, K, ldy, beta, scratch, scratch_bytes, stream)
+           == DenseI8PrefillStatus::Submitted;
 }
 
 bool dense_i8_tc_q8_multi_mmvq(const void* x_q8_1, int n_in, int T, const DenseI8TcQ8Out* outs, int n_outs,
