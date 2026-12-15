@@ -14901,9 +14901,59 @@ int main(int argc, char** argv) {
                 const char* le = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
                 // STRATA_PF_FUSED "set by the user": a build without MMQ puts STRATA_PF_FUSED=1 into the environment itself before main (prefill.cpp, own_only_switches.hpp),
                 // which is not a choice of the user's and must not switch the rule off; a value that was in the environment before that stays theirs
+                const bool fe_user = strata::prefill::own_only_user_named("STRATA_PF_FUSED", fe);
+                const bool le_user = le != nullptr && le[0] != '\0';
+                const bool rtx30_fast_pf = !pf_small_hip && strata::core::rtx30_q4_fast() &&
+                                           strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_LM", true);
+                // PR 8 (STRATA_RTX30_Q4=1 on sm_86): Blackwell's kSmallCardChunkBelow=8192 rule hurts 8 GB Ampere cards
+                // (3060 Ti / 3070 / 3070 Ti: chunk 5376..6912 drops 16K PPTS by -23%..-38%) because Ampere chunk-major
+                // fused + 512-slot ring already hides PCIe streaming behind compute (wait_copy <= 0.2%) at chunk >= 4096.
+                // On sm_86, keep chunk-major fused for chunk >= 4096 and enable our fixed borrow-tail R-in-VRAM layer-major
+                // ONLY below kRtx30SmallCardChunkBelow (default 4096, e.g., 6 GB RTX 3050 / heavy spill).
+                const int64_t rtx30_lm_below = std::max<int64_t>(512, strata::core::rtx30_q4_env_int("STRATA_RTX30_Q4_LM_BELOW", 4096));
+                const bool rtx30_keep_fused = rtx30_fast_pf && !strata::qwen_defaults_026() &&
+                                              strata::kernels::cpu::expert_layout().native && !fe_user && !le_user &&
+                                              chunk >= rtx30_lm_below && chunk < strata::kSmallCardChunkBelow;
+                const bool rtx30_spilling_lm = rtx30_fast_pf && !strata::qwen_defaults_026() &&
+                                               strata::kernels::cpu::expert_layout().native && !fe_user && !le_user &&
+                                               chunk < rtx30_lm_below;
+                if (rtx30_keep_fused) {
+                    // On 8 GB cards (e.g. 3070 XL), chunk==4096 splits a 4K+template prompt (~4102 tok) into
+                    // 2x2051 chunks (2x expert PCIe streaming). Relaxing the ring from 512 to 256 frees ~500 MiB
+                    // so 4608 tokens fit in 1 single chunk while keeping 100% PCIe overlap.
+                    if (chunk == 4096 && strata::prefill::Prefill::ring_bytes_enabled() &&
+                        !(std::getenv("STRATA_PREFILL_RING") && std::getenv("STRATA_PREFILL_RING")[0] != '\0')) {
+                        const int64_t r256_room = ring_room(4608, nullptr, 256);
+                        if (r256_room >= 256) {
+                            strata::prefill::Prefill::set_ring_budget((int) r256_room, 0);
+                            if (fits(4608, true, nullptr)) chunk = 4608;
+                            else strata::prefill::Prefill::set_ring_budget(0, 0);
+                        }
+                    }
+                    std::fprintf(stderr, "strata serve: rtx30_q4 prefill: chunk %lld >= %lld on sm_86 -> keeping chunk-major fused layout + ring "
+                                         "(skipping Blackwell <8192 small-card layer-major cliff)\n",
+                                 (long long) chunk, (long long) rtx30_lm_below);
+                } else if (rtx30_spilling_lm) {
+                    const int64_t chunk_default = chunk;
+                    strata::prefill::pf_fused_override().store(strata::prefill::kPfFusedKernelsOnly);
+                    strata::prefill::Prefill::set_rtx30_lm_auto(true);
+                    chunk = scan(nullptr);
+#if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
+                    pf_small_taken = chunk > 0;
+#endif
+                    if (chunk <= 0) {
+                        strata::prefill::pf_fused_override().store(-1);
+                        strata::prefill::Prefill::set_rtx30_lm_auto(false);
+                        chunk = scan(nullptr);
+                    } else {
+                        std::fprintf(stderr, "strata serve: rtx30_q4 ultra-small prefill: default chunk %lld < %lld -> "
+                                             "kPfFusedKernelsOnly + auto layer-major (chunk %lld tokens, super-chunk R in borrow tail)\n",
+                                     (long long) chunk_default, (long long) rtx30_lm_below, (long long) chunk);
+                    }
+                } else {
                 const strata::SmallCardPromptPath pp = strata::small_card_prompt_path(
                     chunk, pf_small_hip, 1, strata::kernels::cpu::expert_layout().native, strata::qwen_defaults_026(),
-                    strata::prefill::own_only_user_named("STRATA_PF_FUSED", fe), le != nullptr && le[0] != '\0');
+                    fe_user, le_user);
                 if (pp.any()) {
                     const int64_t chunk_default = chunk;
                     // MMQ's buffer layout (so the layer-major walk runs); the native fused kernels still run in the walk's groups and the streamed chunks
@@ -14938,6 +14988,7 @@ int main(int argc, char** argv) {
                                          "STRATA_PF_FUSED / STRATA_PREFILL_LAYER_MAJOR set by hand win\n",
                                  (long long) chunk_default, (long long) strata::kSmallCardChunkBelow,
                                  pp.layer_major ? " and, from two chunks, the layer-major walk" : "", (long long) chunk);
+                }
                 }
             }
             // #448: a small card in a layer split caps every stage's chunk (an RTX 3080's 512-slot cache held a
@@ -25176,8 +25227,11 @@ int main(int argc, char** argv) {
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        const bool rtx30_need_relend = Prefill::rtx30_lm_auto() && p.cache == &xcache &&
+                                                       (tokens > p.lent_chunk || tokens >= 8192) &&
+                                                       !p.sp->lm_borrow_fits(std::min<int64_t>(32768, ((tokens + p.lent_chunk - 1) / std::max<int64_t>(p.lent_chunk, 1)) * p.lent_chunk), p.lent_chunk);
+                        if (!rtx30_need_relend && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                                                : want <= p.lent_chunk)) continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert
@@ -25207,6 +25261,26 @@ int main(int argc, char** argv) {
                         const int64_t lendable = kvg.slot_borrow && p.cache == &xcache
                                                      ? (int64_t) p.cache->slots() - kvg.top
                                                      : (int64_t) p.cache->slots() - (int64_t) g_lend_keep;
+                        // PR 8 (STRATA_RTX30_Q4=1): on spilling sm_86 cards, for multi-chunk prompts (tokens > want_p or >= 8192),
+                        // use a compact sub-chunk T (2048 -> 1024) and reserve the layer-major super-chunk S (with R in VRAM)
+                        // directly inside the lent expert-cache arena so expert streaming drops to 1 pass and R_host traffic = 0.
+                        if (Prefill::rtx30_lm_auto() && p.cache == &xcache && pf_parts.size() == 1 && (tokens > want_p || tokens >= 8192)) {
+                            const int lm_t_env = strata::core::rtx30_q4_env_int("STRATA_RTX30_Q4_LM_T", 2048);
+                            const int64_t lm_t_cap = std::min<int64_t>(std::max<int64_t>(512, lm_t_env), p.sp->chunk_max());
+                            for (int64_t try_t : {lm_t_cap, (int64_t) 2048, (int64_t) 1024}) {
+                                if (try_t <= 0 || try_t > p.sp->chunk_max() || tokens < 2 * try_t) continue;
+                                const int64_t try_s = std::min<int64_t>(32768, ((tokens + try_t - 1) / try_t) * try_t);
+                                const uint64_t base_b = Prefill::bytes_needed(g, *p.ses, try_t, srcp != nullptr, -1);
+                                const uint64_t lm_b = Prefill::lm_device_bytes(try_s, try_t, /*r_dev=*/true, /*fused_act=*/true);
+                                const int64_t need_lm = cache_slots_for(*p.cache, base_b + lm_b);
+                                if (need_lm > 0 && need_lm <= lendable) {
+                                    want_p = try_t;
+                                    tail_p = -1;
+                                    need_p = need_lm;
+                                    break;
+                                }
+                            }
+                        }
                         int64_t want_cut = want;   // the chunk this request asked for (the equal one when keep_equal took it)
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                         if (pf_declined_eq > 0 && want == want_full) {

@@ -38,6 +38,7 @@
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
+#include "strata/core/rtx30_q4.hpp"
 #endif
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
@@ -1678,6 +1679,8 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
+    uint8_t* borrow_base = nullptr;
+    uint64_t borrow_cap = 0, borrow_used = 0;
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
@@ -1877,6 +1880,7 @@ struct Prefill::Impl {
     struct LmBufs {
         int64_t S = 0;                       // tokens of a super-chunk (0: not allocated)
         bool r_dev = false;                  // its residual rows in VRAM (else R_host, copied per sub-chunk)
+        bool dev_borrowed = false;           // true when `dev` is carved from the lent expert-cache tail (do not cudaFree)
         void* dev = nullptr;                 // the one device allocation the pointers below are carved from
         float *mixed = nullptr, *acc = nullptr, *inj = nullptr, *R = nullptr, *w = nullptr;
         uint16_t* mixed_h = nullptr;         // the FFN half's FP16 rows (the FP16 path's inputs, port 2026-10-24)
@@ -2054,7 +2058,7 @@ void Prefill::release() {
     }
     if (impl_->ex_start) (void) cudaEventDestroy(impl_->ex_start);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
-    if (impl_->lm.dev) cudaFree(impl_->lm.dev);
+    if (impl_->lm.dev && !impl_->lm.dev_borrowed) cudaFree(impl_->lm.dev);
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
     if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
     if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
@@ -2499,7 +2503,8 @@ bool pf_hc_region() {
         int dev = 0, ma = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            strata::cc_major_of(ma) >= 8 && strata::nv8211_device(dev)) {   // REVIEW-NV: a #8211 part, opt-in (strata/core/nv8211.hpp)
+            strata::cc_major_of(ma) >= 8 &&
+            (strata::nv8211_device(dev) || strata::core::rtx30_q4_active(dev))) {   // REVIEW-NV: #8211 or STRATA_RTX30_Q4 (bit-exact)
             return true;
         }
         (void) cudaGetLastError();
@@ -3083,6 +3088,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    m.borrow_base = m.borrowed ? (uint8_t*) borrow : nullptr;
+    m.borrow_cap = m.borrowed ? borrow_bytes : 0;
+    m.borrow_used = m.borrowed ? o.used : 0;
     pf_mark("init: carve (all buffers of the chunk)", tr_last, o.tr_asked);
     if (pf_alloc_trace())
         std::fprintf(stderr, "prefill alloc trace: Alloc takes: %llu cudaMallocs, asked %lld MiB, free fell %lld MiB over them (bytes_needed counts %lld MiB for this chunk's own buffers; o.used %lld MiB)\n",
@@ -3339,10 +3347,14 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    m.borrow_base = (uint8_t*) borrow;
+    m.borrow_cap = borrow_bytes;
+    m.borrow_used = o.used;
     return true;
 }
 
 int64_t Prefill::chunk() const { return impl_->T; }
+int64_t Prefill::chunk_max() const { return impl_->T_max; }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
 int64_t Prefill::tail_room() const {
     const Impl& m = *impl_;
@@ -10030,6 +10042,12 @@ constexpr int64_t kLmDefaultOnTokens = 32768;
 // u_rows (rows) | u_w (rows), E = the most entries a layer can split into
 int64_t lm_entries_max(int64_t rows, int64_t G) { return NE + rows / std::max<int64_t>(G, 1) + 2; }
 int64_t lm_table_ints(int64_t rows, int64_t G) { return 5 * rows + 3 * lm_entries_max(rows, G); }
+uint64_t lm_dev_bytes_calc(int64_t s, int64_t T, int64_t G, bool r_dev, bool fz) {
+    const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
+    return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
+           (r_dev ? 0 : (uint64_t) T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
+}
+std::atomic<bool> g_rtx30_lm_auto{false};
 // The walk's groups of layer l on the fused int8 kernels (P4-SMALL): one launch pair per gathered group (fused::group_bounds from the group's
 // bounds, experts_native on the experts where they are, the rows' tokens from row_tok) in place of MMQ's quantize, gate/up, SwiGLU,
 // quantize and down.  A native layer MMQ takes in the walk, whose formats the kernels cover on this device (native_supported: the card
@@ -10055,14 +10073,31 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
 }
 }  // namespace
 
+void Prefill::set_rtx30_lm_auto(bool on) { g_rtx30_lm_auto.store(on, std::memory_order_relaxed); }
+bool Prefill::rtx30_lm_auto() { return g_rtx30_lm_auto.load(std::memory_order_relaxed); }
+uint64_t Prefill::lm_device_bytes(int64_t S, int64_t T, bool r_dev, bool fused_act) {
+    if (S <= 0 || T <= 0) return 0;
+    return lm_dev_bytes_calc(S, T, T * K, r_dev, fused_act) + (4ULL << 20);
+}
+bool Prefill::lm_borrow_fits(int64_t S, int64_t T) const {
+    const Impl& m = *impl_;
+    if (!m.borrowed || !m.borrow_base || S <= 0 || T <= 0) return false;
+    const uint64_t off = (m.borrow_used + 255u) & ~uint64_t(255u);
+    if (m.borrow_cap <= off) return false;
+    const uint64_t tail = m.borrow_cap - off;
+    const int64_t G = m.group_cap > 0 ? std::min(T * K, m.group_cap) : T * K;
+    return tail >= lm_dev_bytes_calc(S, T, G, /*r_dev=*/true, /*fz=*/true);
+}
+
 void Prefill::lm_release() {
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
     if (m.lm.dev) {
         cudaStreamSynchronize(m.cs);
-        cudaFree(m.lm.dev);
+        if (!m.lm.dev_borrowed) cudaFree(m.lm.dev);
     }
     m.lm.dev = nullptr;
+    m.lm.dev_borrowed = false;
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R2 = nullptr;
     m.lm.mixed_h = nullptr;
     m.lm.xa = nullptr;
@@ -10145,7 +10180,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)
     if (n < min_s) { why = "a short prompt"; return 0; }
-    const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : (lm_by_default_ ? kLmDefaultOnTokens : kLmDefaultTokens);
+    const bool rtx30_lm =
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        rtx30_lm_auto() && strata::core::rtx30_q4_fast(m.device);
+#else
+        false;
+#endif
+    const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : ((lm_by_default_ || rtx30_lm) ? kLmDefaultOnTokens : kLmDefaultTokens);
     int64_t S = std::max<int64_t>(min_s, want / m.T * m.T);
     S = std::min<int64_t>(S, (n + m.T - 1) / m.T * m.T);
     if (cap > 0) {
@@ -10158,13 +10199,12 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
     if (fz && !m.H) { why = "the fused expert scratch is missing"; return 0; }
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
-        const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
-        return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
-               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
+        return lm_dev_bytes_calc(s, m.T, G, r_dev, fz);
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
+    const int64_t margin_use = lm_margin_bytes(lm_by_default_ && !rtx30_lm);
+    const int64_t room = (int64_t) free_b - margin_use;
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
         int64_t s = S;
@@ -10174,19 +10214,34 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // a stage after the first: its rows arrive in R_host (the previous stage writes them there), so they stay there
     const int mode = stage_lb_ > 0 ? 2 : lm_r_env();
     bool r_dev = false;
+    bool use_borrow_tail = false;
+    uint64_t borrow_off = 0;
     int64_t s_use = 0;
-    if (mode == 1) { s_use = fit(true); r_dev = true; }
-    else if (mode == 2) { s_use = fit(false); }
-    else {   // auto: VRAM when the whole target fits there, else pinned host (the bigger super-chunk wins)
-        const int64_t sv = fit(true);
-        if (sv == S) { s_use = sv; r_dev = true; } else s_use = fit(false);
+    if (rtx30_lm && mode != 2 && m.borrowed && m.borrow_base != nullptr) {
+        borrow_off = (m.borrow_used + 255u) & ~uint64_t(255u);
+        const uint64_t btail = m.borrow_cap > borrow_off ? (m.borrow_cap - borrow_off) : 0;
+        int64_t sb = S;
+        while (sb >= min_s && dev_bytes(sb, true) > btail) sb -= m.T;
+        if (sb >= min_s && (sb == S || (int64_t) dev_bytes(S, true) > room)) {
+            s_use = sb;
+            r_dev = true;
+            use_borrow_tail = true;
+        }
+    }
+    if (s_use <= 0) {
+        if (mode == 1) { s_use = fit(true); r_dev = true; }
+        else if (mode == 2) { s_use = fit(false); }
+        else {   // auto: VRAM when the whole target fits there, else pinned host (the bigger super-chunk wins)
+            const int64_t sv = fit(true);
+            if (sv == S || (rtx30_lm && sv >= min_s)) { s_use = sv; r_dev = true; } else s_use = fit(false);
+        }
     }
     if (s_use <= 0) {
         // the need side too, so a user can see how far off it is and free that much (--vram-reserve-mib,
         // --vram-reserve-later-mib, a smaller --max-context): the smallest super-chunk fit() tried, in the cheaper of
         // the row placements this mode allows, plus the margin kept free
         const int64_t s_min = S - (S - min_s) / m.T * m.T;
-        const int64_t margin = lm_margin_bytes(lm_by_default_);
+        const int64_t margin = margin_use;
         const int64_t need_mib = ((int64_t) dev_bytes(s_min, mode == 1) + margin + (1 << 20) - 1) >> 20;
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = -1; }
@@ -10217,12 +10272,15 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = nullptr;
-    if (cudaMalloc(&d, bytes) != cudaSuccess) {
+    if (use_borrow_tail) {
+        d = (void*) (m.borrow_base + borrow_off);
+    } else if (cudaMalloc(&d, bytes) != cudaSuccess) {
         cudaGetLastError();
         why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
         return 0;
     }
     lb.dev = d;
+    lb.dev_borrowed = use_borrow_tail;
     uint8_t* q = (uint8_t*) d;
     auto carve_b = [&](size_t b) { uint8_t* p = q; q += (b + 255) & ~(size_t) 255; return p; };
     lb.mixed = (float*) carve_b((size_t) s_use * N * 4);
@@ -11778,7 +11836,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #else
     if (hand_in_ == nullptr && impl_ &&
 #endif
-        strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
+        (strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026()) ||
+         (!lm_hip && !lm_env_explicit() && rtx30_lm_auto()))) {
         const bool by_default = !lm_env_explicit();
         for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_by_default_ = by_default;
         std::string why;
