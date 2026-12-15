@@ -1,0 +1,19 @@
+Qwen4-35B-A3B tokenizer and chat-protocol reference files (Apache License 2.0)
+=============================================================================
+
+Strata keeps copies of a few small files of `Qwen/Qwen4-35B-A3B` (https://huggingface.co/Qwen/Qwen4-35B-A3B, revision 849378c8db0d4537b7c6731738147378729d8920)
+as test data in `terminal/tests/data/qwen4/`:
+
+  chat_template.jinja        from tokenizer-compat/chat_template.jinja (the Jinja chat template)
+  tokenizer_config.json      tokenizer_config.json (special-token table)
+  generation_config.json     generation_config.json (stop ids, sampling defaults)
+  encoding_qwen4.py          the reference chat encoder (Qwen4ChatEncoder)
+  qwen4_detector.py          the reference SGLang tool-call parser (reference only: Strata does not import it)
+  LICENSE-Apache-2.0.txt     the repository's LICENSE, unchanged
+  golden.json                strings and token ids produced by encoding_qwen4.py for the cases of tools/qwen4_tok_intake.py
+
+Copyright belongs to the Qwen team, Alibaba Cloud. The files are unchanged copies under the Apache License, Version 2.0 (full text:
+terminal/tests/data/qwen4/LICENSE-Apache-2.0.txt, http://www.apache.org/licenses/LICENSE-2.0). golden.json is derived output of encoding_qwen4.py.
+
+The Qwen4 model weights themselves are not part of this repository. The Strata-format files (Qwen4-35B-A3B-*.strata) are derived from them and carry the
+same licence; see the model repository strata-engine/Qwen4-35B-A3B-Strata on Hugging Face.
