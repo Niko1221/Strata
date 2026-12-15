@@ -125,6 +125,25 @@ int main() {
         // Tiny card that cannot hold trunk + DFlash2 drops DFlash2 cleanly
         const Q4Dflash2Plan tiny = q4_dflash2_plan(2500, kCompact, 256, false, 640, 213);
         CHECK(tiny.drop_df2);
+        // Chunks above 256 budget the lazy gdn_chunk prefill workspace (A + P + gcum for ceil(chunk / 64) chunks: +12 MiB at chunk 1024, +60 MiB at chunk 4096)
+        CHECK(q4_dflash2_reserve_mib(1024, 1, 213) - q4_dflash2_reserve_mib(256, 1, 213) >= 95);
+        CHECK(q4_dflash2_reserve_mib(4096, 1, 213) - q4_dflash2_reserve_mib(256, 1, 213) >= 480);
+    }
+    {   // Engine B Q8_G64 MTP reserve (q4_mtp_reserve_mib_bw) and Q4Mtp::load predicate parity + gdn_chunk workspace growth above chunk 256
+        CHECK(q4_mtp_reserve_mib_bw(512, 131072, 1, false) == q4_mtp_reserve_mib(512, 131072, 1));
+        CHECK(q4_mtp_reserve_mib_bw(512, 131072, 1, true) + 90 <= q4_mtp_reserve_mib(512, 131072, 1));
+        CHECK(q4_mtp_reserve_mib_bw(1024, 131072, 1, true) - q4_mtp_reserve_mib_bw(256, 131072, 1, true) >= 395);
+#ifdef Q4_MTP_HAS_Q8_TRUNK_PRED
+        CHECK(q4_mtp_use_q8_trunk(0, true));
+        CHECK(!q4_mtp_use_q8_trunk(0, false));
+        CHECK(!q4_mtp_use_q8_trunk(1, true));
+        CHECK(!q4_mtp_use_q8_trunk(2, true));
+        CHECK(q4_gdn_chunk_ws_extra_mib(256) == 0);
+        CHECK(q4_gdn_chunk_ws_extra_mib(512) >= 4);
+        CHECK(q4_gdn_chunk_ws_extra_mib(1024) >= 12);
+#else
+        CHECK(false && "Q4_MTP_HAS_Q8_TRUNK_PRED missing: Q4Mtp::load does not share q8_trunk predicate with reserve planner");
+#endif
     }
     if (g_bad == 0) std::printf("q4_mtp_reserve_test: ok (1024/128K %llu MiB, 512/128K %llu, 256/128K %llu, 256/8K %llu)\n", static_cast<unsigned long long>(q4_mtp_reserve_mib(1024, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(512, 131072)), static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 131072)),
