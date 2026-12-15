@@ -1452,6 +1452,17 @@ when two entries are the hardware threads of one core, when an entry is the host
 processor the process may use (it is left out). The option moves threads only and never changes a result. The Qwen3.6 engine
 (`strata-q36`) keeps its own `--pool-workers` and default placement.
 
+On Windows, a Ryzen X3D part whose one chiplet has the larger L3 (V-Cache) keeps the default pool on that chiplet's cores:
+
+```
+strata cpu pool: 7 of 15 worker cores share the larger (V-Cache) L3: the pool stays on that CCD (STRATA_POOL_ONE_L3=0 spans every core)
+```
+
+The experts a worker streams then stay in one L3 instead of crossing between chiplets, which made the CPU part of a decode window
+steadier and shorter on a 9950X3D. Parts whose chiplets have equal L3 keep every core, and so does a host thread on the other
+chiplet (`--host-core last`). `--pool-cores` and `--pool-workers` turn it off, `STRATA_POOL_ONE_L3=0` spans every core as before,
+and `STRATA_POOL_ONE_L3=1` applies it to a `--pool-workers` count as well (a count above the chiplet's cores is cut to them).
+
 ### Other threads (`--aux-cpus`, Linux, off by default)
 
 A thread the engine starts after the host thread is pinned inherits the host's one CPU: the adaptive tier's job thread, prefill
