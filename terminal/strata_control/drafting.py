@@ -1425,6 +1425,7 @@ FORM_DIR = "mtp-dir"             # --mtp DIR, for DIR/draft_vocab.bin; the MTP l
 FORM_NONE = "unsupported"        # no --draft-fallback in the engine: it cannot run DFlash2 without the MTP layer at all
 #: Text the engine program carries, read from the file (it is never started for this): the start message of --draft dflash2 names what it needs.
 _MARK_FILE = b"--mtp-draft-vocab FILE (or --mtp DIR"
+_MARK_SYCL_FILE = b"--mtp-draft-vocab FILE  opt-in:"
 _MARK_DIR = b"--spec 2 or more and --mtp DIR (for DIR/draft_vocab.bin)"
 _MARK_FALLBACK = b"--draft-fallback"
 _forms: dict[tuple[str, int, int], str | None] = {}
@@ -1470,7 +1471,7 @@ def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
 def _read_form(path: Path) -> str | None:
     try:
         with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            if data.find(_MARK_FILE) >= 0:
+            if data.find(_MARK_FILE) >= 0 or data.find(_MARK_SYCL_FILE) >= 0:
                 return FORM_FILE
             if data.find(_MARK_DIR) >= 0:
                 return FORM_DIR
@@ -2420,6 +2421,28 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = q4_mode == "mtp"
             return Decision(q4_mode, q4_mode)
         form = engine_form(engine)
+        if backend == "sycl" and form == FORM_FILE:
+            from . import qwen4_family
+
+            cards = [archs] if isinstance(archs, str) else archs or ()
+            if ({str(card).strip().lower() for card in cards} == {"arc_b"}
+                    and qwen4_family.is_main_converted_config(cfg, args)
+                    and engine_reads_qwen4_dflash2(engine)
+                    and not blocked_by(args, split=split, slots=slots, named=True, backend=backend)):
+                pack = _flag_value(args, "--draft-model")
+                vocab = _flag_value(args, "--mtp-draft-vocab") or vocab_path(args, data_dir)
+                if pack and vocab:
+                    tap = custom_tap(cfg) or _flag_value(args, "--draft-tap") or QWEN4_TAP
+                    flags = list(engine_flags(pack, vocab, form, tap=tap, engine=engine))
+                    flags[flags.index("--spec") + 1] = str(QWEN4_GGUF_WINDOW)
+                    flags[flags.index("--draft-conf") + 1] = f"{QWEN4_GGUF_CONF:g}"
+                    base = _without_flag(strip_mtp_flags(args), "--draft")
+                    if _flag_value(mine, "--spec") is None:
+                        base = _without_flag(base, "--spec")
+                    if _flag_value(mine, "--draft-conf") is None:
+                        base = _without_flag(base, "--draft-conf")
+                    cfg["args"] = user_args.merge(flags, base)
+                    return Decision("dflash2", "dflash2", flags=tuple(flags))
         if backend != "cuda" or form == FORM_NONE:
             cfg["args"] = strip_draft_flags(args)
             return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)

@@ -425,6 +425,24 @@ else()
 endif()
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
+# The native Qwen4 kernels use the Xe2 DPAS layout. Keep their images out of portable
+# and mixed-architecture builds.
+set(_q4s_gdn_c16 OFF)
+if(STRATA_HAVE_Q4S_BUILD AND NOT _sycl_with_spir64 AND
+   _sycl_aot_devs MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$")
+  set(_q4s_gdn_c16 ON)
+  set_property(SOURCE src/kernels/cuda/q4s_expert.dp.cpp src/program/generate.cpp src/core/native_dense.cpp
+    src/core/verify.cpp src/kernels/cuda/native_mmvq.dp.cpp src/kernels/cuda/shared_expert.dp.cpp
+    src/kernels/cuda/qsa_select.dp.cpp src/kernels/cuda/qsa_decode_attn.dp.cpp
+    src/kernels/cuda/fused_gr.dp.cpp src/kernels/sycl_q4s_parity.cpp
+    src/kernels/cuda/dflash2.dp.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS STRATA_Q4S_BMG_AOT=1)
+  target_sources(strata_prefill PRIVATE src/prefill/qwen4_gdn_mixer.dp.cpp src/prefill/qwen4_hc_down.dp.cpp
+    src/prefill/qwen4_qsa_prompt.dp.cpp
+    src/prefill/qwen4_qsa_prepare.cpp src/prefill/qwen4_qsa_scores.dp.cpp)
+  target_compile_definitions(strata_prefill PRIVATE STRATA_HAS_QWEN4_GDN_C16=1 STRATA_HAS_QWEN4_QSA_PACKED=1)
+endif()
+
 # AUTO checks the build target and the local headers on every configure.
 # STRATA_SYCL_TLA_DIR overrides the local sycl-tla directory when present.
 # At run time, TLA prompt attention remains strictly opt-in behind STRATA_SYCL_TLA_ATTN=1.
@@ -648,6 +666,24 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   endforeach()
   target_link_libraries(gdn_parity PRIVATE strata_prefill)  # prefill recurrence variant tests
   add_test(NAME prefill_gdn_parity COMMAND gdn_parity --selftest --prefill-only)
+  if(_q4s_gdn_c16)
+    add_executable(qwen4_prompt_projections_test src/prefill/qwen4_prompt_projections_test.cpp)
+    target_compile_definitions(qwen4_prompt_projections_test PRIVATE STRATA_HAS_QWEN4_GDN_C16=1)
+    target_link_libraries(qwen4_prompt_projections_test PRIVATE strata_prefill)
+    add_test(NAME qwen4_prompt_projections_parity COMMAND qwen4_prompt_projections_test)
+    set_tests_properties(qwen4_prompt_projections_parity PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(qwen4_qsa_prompt_test src/prefill/qwen4_qsa_prompt_test.cpp)
+    target_compile_definitions(qwen4_qsa_prompt_test PRIVATE STRATA_HAS_QWEN4_QSA_PACKED=1)
+    target_link_libraries(qwen4_qsa_prompt_test PRIVATE strata_prefill)
+    add_test(NAME qwen4_qsa_prompt_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_PROMPT_ATTN_ESIMD=2 $<TARGET_FILE:qwen4_qsa_prompt_test>)
+    add_test(NAME qwen4_qsa_rollback COMMAND ${CMAKE_COMMAND} -E env STRATA_TOPK_OLD=1 $<TARGET_FILE:qwen4_qsa_prompt_test> --rollback)
+    set_tests_properties(qwen4_qsa_prompt_parity qwen4_qsa_rollback PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(qwen4_gdn_mixer_test src/prefill/qwen4_gdn_mixer_test.cpp)
+    target_compile_definitions(qwen4_gdn_mixer_test PRIVATE STRATA_HAS_QWEN4_GDN_C16=1)
+    target_link_libraries(qwen4_gdn_mixer_test PRIVATE strata_prefill)
+    add_test(NAME qwen4_gdn_mixer_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_SYCL_QWEN4_GDN_C16=1 $<TARGET_FILE:qwen4_gdn_mixer_test>)
+    set_tests_properties(qwen4_gdn_mixer_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   # #1795: iq_parity and ple_parity are registered as the top-level CMakeLists.txt does, not by the loop above
   # (iq_parity takes a fixture directory, not --selftest; ple_parity reads real artifacts from the engine root).
   foreach(p IN ITEMS iq ple)
@@ -940,6 +976,11 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
       target_link_libraries(sycl_q4s_parity PRIVATE strata_kernels strata_kernels_cpu)
       add_test(NAME sycl_q4s_parity COMMAND sycl_q4s_parity)
       set_tests_properties(sycl_q4s_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      if(_q4s_gdn_c16)
+        add_test(NAME sycl_q4s_resident_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_Q4S_XMX_1PASS=1
+                 $<TARGET_FILE:sycl_q4s_parity> --resident)
+        set_tests_properties(sycl_q4s_resident_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      endif()
     endif()
     # MODEL-UPDATE: the CPU pool's expert rows per format against the RAM bandwidth (as the top-level build's)
     add_executable(kq_cpu_bench ${STRATA_ROOT}/src/kernels/cpu/kq_cpu_bench.cpp)

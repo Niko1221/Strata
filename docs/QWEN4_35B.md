@@ -325,7 +325,12 @@ when DFlash2 is not selected):
   both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
   plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
 
-AMD (`hip`), Mac (`metal`), Intel (`sycl`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
+On a 32 GB Intel Arc Pro B70, Control uses `strata-q4-lite` by default for Compact, Balanced and Ultra. For new setups on Intel Arc, Control selects the main SYCL engine automatically only if the tier exceeds VRAM, **Read pictures** is off, there is enough system RAM and the package supports `strata_on_main`.
+
+To use the main SYCL engine on the B70, turn off **Read pictures**, set **Concurrent requests** to 1 and set `STRATA_QWEN4_ON_MAIN=1` before starting Control.
+On Battlemage, select DFlash2 with an explicit pack and draft vocabulary in the run config. Leave the width unset to use six positions and confidence 0.35.
+
+AMD (`hip`), Mac (`metal`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
 UI and fall back cleanly to MTP if a config requests it.
 
 **Custom config-chosen packs.**  The server also takes a run config's own drafter (`strata_control/drafting.py`):

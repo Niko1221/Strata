@@ -17,6 +17,10 @@
 #include "strata/workload_trace.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "strata/kernels/q4s_expert_sycl.hpp"
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
+#endif
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/fused_gr_q8.hpp"
@@ -3835,6 +3839,292 @@ static float* down_partials(sycl::queue* q) {
     bufs[q] = p;
     return p;
 }
+
+#ifdef STRATA_Q4S_BMG_AOT
+namespace q4s_hc {
+inline sycl::uint4 qwen4_hc_unpack_words(sycl::uint2 sig, uint32_t exponents, unsigned bias) {
+    uint32_t words[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t pair = (i < 2 ? sig.x() : sig.y()) >> (16 * (i % 2));
+        const uint32_t bits = exponents >> (8 * i);
+        const unsigned e0 = bits & 15u, e1 = (bits >> 4) & 15u;
+        const uint32_t exponent0 = e0 == 15 ? 0 : bias + e0;
+        const uint32_t exponent1 = e1 == 15 ? 0 : bias + e1;
+        words[i] = (pair & 0x7fu) | ((pair & 0x80u) << 8) | (exponent0 << 7) |
+                   ((pair & 0x7f00u) << 8) | ((pair & 0x8000u) << 16) | (exponent1 << 23);
+    }
+    return sycl::uint4(words[0], words[1], words[2], words[3]);
+}
+
+template<size_t Elements, bool Mixed>
+inline void qwen4_hc_down_weights(const uint8_t* packed, const uint16_t* raw, int row, int slice,
+                                 sycl::sub_group sg, sycl::uint4 (&weights)[4]) {
+    using namespace sycl::ext::oneapi::experimental;
+    constexpr auto props = properties{data_placement_striped, contiguous_memory, full_group};
+    const size_t stripe = (size_t(row) * D + (slice / 4) * (GRS_COLS * 4)) / 8;
+    const auto* low_words = reinterpret_cast<const uint32_t*>(packed);
+    const auto* exponent_words = reinterpret_cast<const uint32_t*>(packed + Elements);
+    const auto* metadata = reinterpret_cast<const uint32_t*>(packed + Elements + Elements / 2);
+    using Space = sycl::access::address_space;
+    constexpr auto decorated = sycl::access::decorated::yes;
+    sycl::uint8 low_bytes;
+    sycl::uint4 exponents;
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(low_words + stripe * 2),
+               low_bytes, props);
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(exponent_words + stripe),
+               exponents, props);
+    constexpr size_t Group = hc_down_exponent_group;
+    const unsigned biases = metadata[(size_t(row) * D + slice * GRS_COLS) / (4 * Group)];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned bias = (biases >> (8 * j)) & 255u;
+        if (Mixed && bias == 255u) {
+            const int lane = int(sg.get_local_linear_id()) % 4;
+            const size_t start = size_t(row) * D + slice * GRS_COLS + j * Group;
+            weights[j] = reinterpret_cast<const sycl::uint4*>(raw + start)[lane];
+            continue;
+        }
+        const uint32_t exponent = exponents[j];
+        // The mantissa and low exponent bit are already in the low byte.
+        auto expand = [bias](uint32_t delta) {
+            const uint32_t zeros = ((delta + 0x01010101u) & 0x08080808u) >> 3;
+            return (delta + bias * 0x01010101u) & ~(zeros * 0xffu);
+        };
+        const uint32_t lo = expand(exponent & 0x07070707u) | ((exponent << 4) & 0x80808080u);
+        const uint32_t hi = expand((exponent >> 4) & 0x07070707u) | (exponent & 0x80808080u);
+        uint32_t result[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t pair = low_bytes[2 * j + i / 2] >> (16 * (i % 2));
+            const uint32_t first = (lo >> (8 * i)) & 255u, second = (hi >> (8 * i)) & 255u;
+            result[i] = (pair & 255u) | (first << 8) | ((pair & 0xff00u) << 8) | (second << 24);
+        }
+        weights[j] = sycl::uint4(result[0], result[1], result[2], result[3]);
+    }
+}
+template<bool Mixed>
+inline void qwen4_hc_up_weights(const uint8_t* packed, const sycl::uint4* raw, size_t row_base, int lane,
+                               sycl::sub_group sg, sycl::uint4& first, sycl::uint4& second) {
+    using namespace sycl::ext::oneapi::experimental;
+    constexpr auto props = properties{data_placement_striped, contiguous_memory, full_group};
+    constexpr size_t Elements = hc_up_elements;
+    using Space = sycl::access::address_space;
+    constexpr auto decorated = sycl::access::decorated::yes;
+    const auto* sig = reinterpret_cast<const uint32_t*>(packed);
+    const auto* exp = reinterpret_cast<const uint32_t*>(packed + Elements);
+    const auto* metadata = reinterpret_cast<const uint32_t*>(packed + Elements + Elements / 2);
+    sycl::uint4 low;
+    sycl::uint2 high;
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(sig + row_base * 2), low, props);
+    group_load(sg, sycl::address_space_cast<Space::global_space, decorated>(exp + row_base), high, props);
+    const unsigned bias = metadata[row_base / 32] >> (8 * (lane / 8));
+    first = Mixed && (bias & 255u) == 255u ? raw[row_base + lane]
+        : qwen4_hc_unpack_words({low[0], low[1]}, high[0], bias & 255u);
+    second = Mixed && ((bias >> 16) & 255u) == 255u ? raw[row_base + 16 + lane]
+        : qwen4_hc_unpack_words({low[2], low[3]}, high[1], (bias >> 16) & 255u);
+}
+
+// The Q4S verifier supplies consecutive token planes. Read only one row
+// descriptor per kernel, keeping the residual update in the norm stage.
+void norm(sycl::queue* q, const FusedGrArgs& a, int rows, float* xn) {
+    strata::kprof::kp(q, __FILE__, "q4s_hc_norm", __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sums(WARPS, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(rows) * HC * THREADS, THREADS},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const int g = it.get_group_linear_id(), t = g / HC, stream = g % HC;
+                const int tid = it.get_local_linear_id(), lane = tid % 32;
+                const float gate = a.apply ? 2.f * sigmoidf_(a.inj_prev[g] / float(HC)) : 0.f;
+                const auto* r = reinterpret_cast<const sycl::float4*>(a.R + g * N);
+                const auto* w = reinterpret_cast<const sycl::float4*>(a.w_norm + stream * N);
+                sycl::float4 x[N / (THREADS * 4)];
+                float sum = 0.f;
+#pragma unroll
+                for (int i = 0; i < N / (THREADS * 4); ++i) {
+                    const int idx = tid + i * THREADS;
+                    auto v = r[idx];
+                    if (a.apply) {
+                        auto bo = reinterpret_cast<const sycl::float4*>(a.bo_prev + t * N)[idx];
+                        v = sycl::fma(bo, sycl::float4(gate), v);
+                        reinterpret_cast<sycl::float4*>(a.R_out + g * N)[idx] = v;
+                    }
+                    sum += v.x() * v.x() + v.y() * v.y() + v.z() * v.z() + v.w() * v.w();
+                    x[i] = v * w[idx];
+                }
+#pragma unroll
+                for (int offset = 16; offset; offset /= 2)
+                    sum += sycl::permute_group_by_xor(it.get_sub_group(), sum, offset);
+                if (!lane) sums[tid / 32] = sum;
+                it.barrier(sycl::access::fence_space::local_space);
+                float rs = 0.f;
+#pragma unroll
+                for (int i = 0; i < WARPS; ++i) rs += sums[i];
+                rs = sycl::rsqrt(rs / float(N) + a.eps);
+                if (!tid) a.rs[g] = rs;
+#pragma unroll
+                for (int i = 0; i < N / (THREADS * 4); ++i)
+                    reinterpret_cast<sycl::float4*>(xn + g * N)[tid + i * THREADS] = x[i] * rs;
+            });
+    });
+}
+
+// Four consecutive lanes own each 128-value slice. Preserve both the
+// original four chains of dot8 and the ordered accumulation of 64 slices.
+template<int T, bool Packed, bool Mixed = false>
+void down(sycl::queue* q, const FusedGrArgs& a, const float* xn, float* part, const uint8_t* packed) {
+    constexpr int lanes = 4, threads = lanes * GRS_SLICES;
+    const auto *wd = a.w_down, *wi = a.w_inject;
+    auto* inject = a.inject_out;
+    strata::kprof::kp(q, __FILE__, "q4s_hc_down", __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partial(T * GRS_SLICES, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(GRS_ROWS) * threads, threads},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int row = it.get_group_linear_id(), id = it.get_local_linear_id();
+                const int lane = id % lanes, slice = id / lanes, column = slice * GRS_COLS;
+                sycl::uint4 wv[4];
+                if constexpr (Packed) {
+                    if (row < LR)
+                        qwen4_hc_down_weights<hc_up_elements, Mixed>(packed, wd, row, slice, it.get_sub_group(), wv);
+                    else
+                        qwen4_hc_down_weights<hc_inject_elements, Mixed>(packed + hc_down_packed_bytes, wi, row - LR, slice,
+                                                                 it.get_sub_group(), wv);
+                } else {
+                    const auto* raw = row < LR ? wd + size_t(row) * D : wi + size_t(row - LR) * D;
+                    const auto* w = reinterpret_cast<const sycl::uint4*>(raw + column);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) wv[j] = w[lane + lanes * j];
+                }
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const auto* x = xn + k * D + column;
+                    float sum = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) sum += dot8(wv[j], x + 8 * (lane + lanes * j));
+                    sum += sycl::permute_group_by_xor(it.get_sub_group(), sum, 1);
+                    sum += sycl::permute_group_by_xor(it.get_sub_group(), sum, 2);
+                    if (!lane) partial[k * GRS_SLICES + slice] = sum;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (id < T) {
+                    float sum = 0.f;
+#pragma unroll
+                    for (int s = 0; s < GRS_SLICES; ++s) sum += partial[id * GRS_SLICES + s];
+                    if (row < LR) part[id * LR + row] = sum;
+                    else inject[id * HC + row - LR] = sum;
+                }
+            });
+    });
+}
+
+// One work-group owns one 32-element Q8_1 block across T tokens. Pair the
+// two halves of the BF16 dot and the quantizer before their SIMD16 XOR trees.
+template<int T, bool Packed, bool Mixed = false>
+void up(sycl::queue* q, const FusedGrArgs& a, const float* xn, const float* part, const uint8_t* packed) {
+    constexpr int width = 16, threads = 512, columns = 32;
+    const auto* weights = reinterpret_cast<const sycl::uint4*>(a.w_up);
+    auto *mixed = a.mixed, *out = a.lo;
+    auto* quant = reinterpret_cast<Q81Block*>(a.q8_mixed);
+    strata::kprof::kp(q, __FILE__, "q4s_hc_up", __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> lo(T * LR, h), weighted(T * HC * columns, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(N / columns) * threads, threads},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int tid = it.get_local_linear_id(), lane = tid % width;
+                const int column = it.get_group_linear_id() * columns;
+                for (int i = tid; i < T * LR; i += threads) {
+                    const float x = (0.f + part[i]) / float(HC);
+                    const float y = x / (1.f + sycl::native::exp(-x));
+                    lo[i] = y;
+                    if (!column) out[i] = y;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                auto sg = it.get_sub_group();
+                for (int r = tid / width; r < HC * columns; r += threads / width) {
+                    const int index = r / columns * N + column + r % columns;
+                    const size_t base = size_t(index) * (LR / 8);
+                    sycl::uint4 wa, wb;
+                    if constexpr (Packed)
+                        qwen4_hc_up_weights<Mixed>(packed + hc_down_inject_packed_bytes, weights, base, lane, sg, wa, wb);
+                    else {
+                        wa = weights[base + lane];
+                        wb = weights[base + lane + width];
+                    }
+                    float mine = 0.f;
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        const auto* x = lo.get_multi_ptr<sycl::access::decorated::no>().get() + k * LR;
+                        float sum = dot8(wa, x + lane * 8);
+                        sum += dot8(wb, x + (lane + width) * 8);
+#pragma unroll
+                        for (int off = width / 2; off; off /= 2) sum += sycl::permute_group_by_xor(sg, sum, off);
+                        if (lane == k) mine = sum;
+                    }
+                    if (lane < T) weighted[lane * HC * columns + r] = xn[lane * D + index] * sigmoidf_(mine);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const int t = tid / width;
+                if (t >= T) return;
+                auto mix = [&](int d) {
+                    float sum = 0.f;
+                    for (int c = 0; c < HC; ++c) sum += weighted[(t * HC + c) * columns + d];
+                    return sum / float(HC);
+                };
+                const float low = mix(lane), high = mix(lane + width);
+                mixed[t * N + column + lane] = low;
+                mixed[t * N + column + lane + width] = high;
+                float sum = low + high;
+                float peak = sycl::fmax(sycl::fabs(low), sycl::fabs(high));
+#pragma unroll
+                for (int off = width / 2; off; off /= 2) {
+                    sum += sycl::permute_group_by_xor(sg, sum, off);
+                    peak = sycl::fmax(peak, sycl::permute_group_by_xor(sg, peak, off));
+                }
+                const float scale = q8_1_finite(peak / 127.f);
+                auto& block = quant[(t * N + column) / columns];
+                block.qs[lane] = q8_1_quant(low, scale, peak);
+                block.qs[lane + width] = q8_1_quant(high, scale, peak);
+                if (!lane) block.ds = q8_1_ds(scale, sum);
+            });
+    });
+}
+
+bool read(const FusedGrArgs& a, int rows, float* xn, sycl::queue* q, const uint8_t* packed, bool has_raw_groups) {
+    if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
+    if (rows < 1 || rows > 8 || !xn || !a.w_down || !a.w_up || !a.w_inject || !a.w_norm ||
+        !a.q8_mixed || a.s_down || a.s_up || a.q8_down || a.q8_up || !q->is_in_order()) return false;
+    auto* part = down_partials(q);
+    if (!part) return false;
+    norm(q, a, rows, xn);
+    auto project = [&]<int T>() {
+        // Mixed blocks require an extra read from BF16. At wider verification
+        // widths the up projection and then the down projection are faster
+        // directly from BF16. Keep the branch-free all-packed specialization.
+        if (packed && has_raw_groups) {
+            if constexpr (T >= 2 && T <= 6) down<T, true, true>(q, a, xn, part, packed);
+            else down<T, false>(q, a, xn, part, nullptr);
+            if constexpr (T <= 3) up<T, true, true>(q, a, xn, part, packed);
+            else up<T, false>(q, a, xn, part, nullptr);
+        } else if (packed) {
+            down<T, true>(q, a, xn, part, packed);
+            up<T, true>(q, a, xn, part, packed);
+        } else {
+            down<T, false>(q, a, xn, part, nullptr);
+            up<T, false>(q, a, xn, part, nullptr);
+        }
+    };
+    switch (rows) {
+        case 1: project.template operator()<1>(); break;
+        case 2: project.template operator()<2>(); break;
+        case 3: project.template operator()<3>(); break;
+        case 4: project.template operator()<4>(); break;
+        case 5: project.template operator()<5>(); break;
+        case 6: project.template operator()<6>(); break;
+        case 7: project.template operator()<7>(); break;
+        case 8: project.template operator()<8>(); break;
+    }
+    return true;
+}
+} // namespace q4s_hc
+#endif
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {

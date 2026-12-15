@@ -2720,6 +2720,24 @@ static void launch_qsa_chunk_down(int mode,const float* q,const QsaAttnPools& po
         [=](sycl::nd_item<3>){attn_merge_kernel(scratch,part_m,part_l,chunks,attn,stride);});
 }
 
+#if defined(STRATA_Q4S_BMG_AOT)
+bool q4s_attention_int8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                        int64_t cap, const QsaShapes& s, float* scratch, float* out, int64_t nq, void* stream) {
+    static const bool enabled = [] {
+        const char* chunk = std::getenv("STRATA_SYCL_QSA_CHUNK_DOWN");
+        const char* vector = std::getenv("STRATA_SYCL_QSA_VALUE8_K8_VEC");
+        return (!chunk || *chunk == '1') && (!vector || *vector == '1');
+    }();
+    if (!enabled || !q || !ids || !steps || !out || G != 8 || cap != 2051 ||
+        s.head_dim != HD || s.n_head != 16 || s.n_head_kv != 2 ||
+        s.page_size != 4 || nq < 1 || nq > 8 || !pools.k_q || !pools.v_q || pools.k_q4 || pools.v_q4 ||
+        !pools.k_scale || !pools.v_scale || !pools.page_table || !scratch || b60_layout_requested()) return false;
+    strata::workload_trace::Scope trace("decode.qsa_attention", stream, nq, s.n_head, s.head_dim, cap, s.n_head_kv, 1);
+    launch_normal_qsa_vector(1, q, pools, ids, steps, cap, s, scratch, out, nq, stream);
+    return true;
+}
+#endif
+
 bool qsa_decode_attn_batch_try_two_stage(const float* q, const QsaAttnPools& pools,
     const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s,
     float* scratch, float* attn, int64_t n_q, float* secondary,
