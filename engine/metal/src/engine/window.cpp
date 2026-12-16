@@ -1883,6 +1883,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         }
         tp_rg_ = now_ms() - r0;
         last_n_disp_ = (int) c.ds.size();
+        if (xtap_on_) xtap_.publish(xtap_ids_.as<int32_t>(), Tn, pos0);   // both kinds of window; batch slots: pos0 is the rows' highest position
         return rows_ ? finish_rows(Tn, tokens, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
     }
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
@@ -1968,6 +1969,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     last_gpu_ms_ = 1000.0 * run_ds(cw);
     tp_rg_ = now_ms() - r0;
     last_n_disp_ = (int) ds.size();
+    if (xtap_on_) xtap_.publish(xtap_ids_.as<int32_t>(), Tn, pos0);   // both kinds of window; batch slots: pos0 is the rows' highest position
     return rows_ ? finish_rows(Tn, tokens, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
 }
 
@@ -2450,7 +2452,6 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
                              nwin, nbad_win, nbad_val, (double) maxabs);
         }
     }
-    if (xtap_on_) xtap_.publish(xtap_ids_.as<int32_t>(), Tn, pos0);
     logpos(Tn, tokens, pos0, head);
     if (Tn == 1) hp_ = 1 - hp_;   // the window committed its first row in the step
     last_head_ = head;
