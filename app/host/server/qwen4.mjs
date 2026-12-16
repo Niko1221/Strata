@@ -8,10 +8,10 @@
  *  - no Expert skip, and no tiers: the Models page shows the build, the PLE table and where the model lives;
  *  - thinking has four effort levels (Off, Low, High, X-High: QWEN4_EFFORTS), off unless asked for; the run config's key is `effort`, a request's `reasoning_effort` carries the level word.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseSaved as parseRoles } from './gpu-roles.mjs';
-import { capture as captureUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs, groups, flagOf } from './native-user-args.mjs';
+import { capture as captureUserArgs, setFlag as setUserFlag, stamped as stampedUserArgs, groups, flagOf, merge } from './native-user-args.mjs';
 export const QWEN4_ARCH = 'qwen4exp_q4_lite';
 export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 export const QWEN4_COMPONENT = 'strata-q4-lite';
@@ -85,18 +85,21 @@ export function qwen4KvarnOptions(caps) {
     kv,
     routes: routes.filter(row => Array.isArray(row?.formats) && row.formats.includes(kv)).map(row => ({
       streaming: row.streaming === true, batch: row.batch === true, split: row.split === true,
-      mtp: row.mtp === true, pipeline_windows: row.pipeline_windows === true,
+      mtp: row.mtp === true, loop: row.loop === true, pipeline_windows: row.pipeline_windows === true,
     })),
   }));
 }
 
 /** Apply an explicit Expert choice only to the launch copy, after user flags, GPU placement and drafting. */
-export function qwen4KvarnLaunch(cfg, choice, options) {
+export function qwen4KvarnLaunch(cfg, choice, options, baseDir = '.') {
   if (cfg.exe !== 'component:' + QWEN4_COMPONENT || cfg.arch !== QWEN4_ARCH || (cfg.backend ?? 'cuda') !== 'cuda'
       || !isQwen4GgufBuild(qwen4BuildOfConfig(cfg)) || !/\.gguf$/i.test(qwen4ModelArg(cfg))) {
     throw new Error('KVarN needs a Qwen4 GGUF model with the installed CUDA engine.');
   }
-  if (qwen4LoopChoice(cfg) === 'on' || qwen4HasLoopFlags(cfg)) throw new Error('Turn off Loop to use KVarN.');
+  const loop = qwen4LoopChoice(cfg) === 'on';
+  if (choice?.loop !== undefined && choice.loop !== loop) throw new Error('The prepared Loop setting differs from the chosen setting.');
+  const adapter = loop && resolve(baseDir, cfg[QWEN4_LOOP_KEY]);
+  if (loop && (!qwen4LoopReadyFor(cfg) || !statSync(adapter, { throwIfNoEntry: false })?.isFile())) throw new Error(QWEN4_LOOP_MISSING);
   const { kv, context, resident, parallel } = choice ?? {};
   const option = options.find(item => item.kv === kv);
   if (!option) throw new Error('The installed engine does not offer this KVarN format.');
@@ -104,8 +107,9 @@ export function qwen4KvarnLaunch(cfg, choice, options) {
       || !Number.isInteger(parallel) || parallel < 1 || parallel > QWEN4_PARALLEL_MAX) {
     throw new Error('Choose a valid resident window and number of concurrent requests.');
   }
-  const flags = groups(cfg.args);
+  const flags = groups(merge(cfg.args, cfg.user_args));
   const flag = g => flagOf(g).split('=')[0];
+  if (!loop && flags.some(g => QWEN4_ALL_LOOP_FLAGS.includes(flag(g)))) throw new Error(QWEN4_LOOP_MISSING);
   const has = key => flags.some(g => flag(g) === key);
   const ctx = flags.filter(g => ['--max-context', '--max-ctx'].includes(flag(g))).at(-1);
   if (Number(ctx?.[1] ?? ctx?.[0].split('=')[1]) !== context) throw new Error('The prepared model context differs from the selected context. Apply the new context first.');
@@ -116,17 +120,24 @@ export function qwen4KvarnLaunch(cfg, choice, options) {
   }
   if (parallel > 1) required.push('batch');
   if (flags.some(g => flag(g) === '--pipeline-windows' && !['0', 'off', 'false', 'no', 'none'].includes(g[1] ?? g[0].split('=')[1]))) required.push('pipeline_windows');
+  if (loop) {
+    if (parallel !== 1 || required.includes('pipeline_windows')) throw new Error('Loop requires one request at a time without pipelined windows.');
+    required.push('loop');
+  }
   if (required.length) {
     // Mirror server_parts.engines.gpu_list. A nonempty GPU list wins over saved roles.
     const cards = (Array.isArray(cfg.gpu) ? cfg.gpu : String(cfg.gpu ?? '').split(',')).filter(g => String(g).trim());
     const count = cards.length || Object.values(parseRoles(cfg.gpu_roles) ?? {}).filter(role => role !== 'off').length;
     if (has('--layer-split') || (count > 1 && !has('--peer-device'))) required.push('split');
-    if (cfg[QWEN4_MTP_KEY] || has('--mtp') || has('--batch-mtp')) required.push('mtp');
+    if (!loop && (cfg[QWEN4_MTP_KEY] || has('--mtp') || has('--batch-mtp'))) required.push('mtp');
     if (!option.routes.some(row => required.every(key => row[key] === true))) throw new Error('The engine does not support this KVarN combination (' + required.join(', ') + ').');
   }
   const replace = new Set(['--kv', '--kv-resident', '--kv-tail', '--kv-tail-tokens', '--kv-kvarn-iters', '--batch', '--parallel', '--slots', '--k', '--v']);
+  // Serve supplies the adapter and plain speculation from the Loop key. Keep saved draft settings intact.
+  if (loop) for (const key of [...QWEN4_ALL_LOOP_FLAGS, '--mtp', '--batch-mtp', '--spec', '--spec-min-p']) replace.add(key);
   const strip = args => groups(args).filter(g => !replace.has(flag(g))).flat();
   const next = { ...cfg, parallel, args: [...strip(cfg.args), '--kv', kv, '--kv-resident', String(resident)] };
+  if (loop) Object.assign(next, { [QWEN4_LOOP_KEY]: adapter, [QWEN4_MTP_KEY]: undefined, [QWEN4_MTP_MODE_KEY]: undefined, mtp: false, drafting: 'off' });
   if (cfg.user_args) next.user_args = strip(cfg.user_args);
   if (cfg.args_written) next.args_written = [...next.args];
   return next;

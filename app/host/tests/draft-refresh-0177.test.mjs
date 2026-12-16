@@ -73,6 +73,10 @@ function fixture({ config = {}, needed = true, refresh = undefined, neededThrows
       if (message.method === 'initialize') result = { protocolVersion: '2024-11-05' };
       else if (message.method === 'tools/list') result = { tools: ['strata_models', 'strata_status', 'strata_install', 'strata_remove'].map(name => ({ name })) };
       else if (message.params.name === 'strata_models') result = { structuredContent: catalog };
+      else if (message.params.name === 'strata_install' && !message.params.arguments.confirm) {
+        calls.push(['plan', message.params.arguments.loop, message.params.arguments.mtp]);
+        result = { structuredContent: { summary: 'Plan', plan: {} } };
+      }
       else if (message.params.name === 'strata_status') result = { structuredContent: { hardware, recommendation: catalog.recommendation, install: null, running: [], summary: 'x' } };
       else result = { structuredContent: { summary: 'Install finished', install: { running: false, exit_code: 0 } } };
       queueMicrotask(() => child.stdout.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + String.fromCharCode(10))));
@@ -86,6 +90,39 @@ function fixture({ config = {}, needed = true, refresh = undefined, neededThrows
 }
 // the Models screen's own Load: no downloadDrafter (the page never sends it), Auto
 const load = (f, args = {}) => f.native.operation('load', { model: 'qwen4-35b-a3b-ud-q4_k_xl', ...args });
+
+test('KVarN with Loop checks setup and load independently, without refreshing the draft layer', async () => {
+  const f = fixture();
+  try {
+    const formats = ['kvarn4'];
+    const caps = { version: 1, formats, routes: [] };
+    f.control.kvCapabilities = async () => caps;
+    await f.native.refresh(true);
+    const kvarn = { kv: 'kvarn4', context: 131072, resident: 8192, parallel: 1, loop: true };
+    const setup = { family: 'qwen4-35b-a3b', model: 'UD-Q4_K_XL', context: 32768, loop: 'on', mtp: 'on', kvarn: { ...kvarn, context: 32768 } };
+    await assert.rejects(f.native.plan(setup), /Loop file/);
+    const adapter = join(f.mtp, '..', 'Qwen4-35B-A3B-Loop.safetensors');
+    writeFileSync(adapter, 'adapter');
+    await assert.rejects(f.native.plan(setup), /combination/);
+    const rejected = await finish(f.native, f.native.operation('install', setup).id);
+    assert.match(rejected.error, /combination/);
+    assert.equal(f.names().includes('plan'), false);
+    caps.routes.push({ formats, streaming: true, loop: true });
+    await f.native.plan(setup);
+    assert.deepEqual(f.calls.find(c => c[0] === 'plan'), ['plan', 'on', 'off']);
+    const args = { kvarn, values: { q4_loop: 'on' } };
+    caps.routes[0].loop = false;
+    assert.match((await finish(f.native, load(f, args).id)).error, /combination/);
+    assert.equal(f.names().includes('start'), false);
+    caps.routes[0].loop = true;
+    const loaded = await finish(f.native, load(f, args).id);
+    assert.equal(loaded.state, 'done', loaded.error);
+    assert.equal(f.saved.at(-1).qwen4_loop, adapter);
+    assert.equal(f.saved.at(-1).qwen4_mtp, undefined);
+    assert.equal(f.names().includes('needed'), false);
+    assert.equal(JSON.parse(readFileSync(f.configPath, 'utf8')).qwen4_mtp, f.mtp);
+  } finally { await f.native.close(); f.cleanup(); }
+});
 
 test('refresh due: a plain Load updates the draft layer first (progress line with x of y GB), then starts the model with the new layer', async () => {
   const f = fixture();

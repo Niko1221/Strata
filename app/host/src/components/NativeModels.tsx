@@ -158,8 +158,9 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const selectedCache = canProbe && cache.model === selectedSize?.id ? kvarnOptions?.find(o => o.kv === cache.kv) : undefined;
     const resident = cache.resident === '' ? NaN : Number(cache.resident);
     const streamed = resident > 0 && resident < context;
-    const controls = selectedCache && kvarnControls(selectedCache, cardsGpus.length > 1, draftLayerValue === 'on' || (draftLayerValue === 'auto' && !!installed?.draftLayer), streamed, cache.parallel);
-    const cacheArgs = selectedCache ? { kvarn: { kv: selectedCache.kv, resident, parallel: cache.parallel, context } } : {};
+    const cacheLoop = q4LoopReady && q4Loop === 'on';
+    const controls = selectedCache && kvarnControls(selectedCache, cardsGpus.length > 1, draftLayerValue === 'on' || (draftLayerValue === 'auto' && !!installed?.draftLayer), streamed, cache.parallel, cacheLoop);
+    const cacheArgs = selectedCache ? { kvarn: { kv: selectedCache.kv, resident, parallel: cache.parallel, context, loop: cacheLoop } } : {};
     const fitHardware = { ram_gb: pcRam ? Math.max(0, pcRam - keptRam) : pcRam, vram_gb: Math.max(0, (roleCards.length > 1 ? vramOn(effectiveRoles, roleCards) : pcVram) - keptVramOn(chosenCards)) };
     // The fit label's own figures (strata_control/fit_label.py): a unified-memory chip counts only its carve-out beside the RAM (lib/native-fit.ts cardRoomGb).
     const labelHardware = { ram_gb: fitHardware.ram_gb, vram_gb: roleCards.length > 1 ? fitHardware.vram_gb : Math.max(0, cardRoomGb(pcGpu ? [pcGpu] : []) - keptVramOn(chosenCards)) };
@@ -256,9 +257,11 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const picturesByLoad = fetchesPictures(selectedSize, native?.packaged);
     async function load() { if (!selectedSize)
         return; setPlan(null); setDrafterGb(null); await perform(async () => {
-        if (selectedCache && (q4Loop === 'on' || !Number.isInteger(resident) || resident < 0 || resident > context || (streamed && !controls?.streaming) || (cache.parallel > 1 && !controls?.batch)))
-            throw new Error(tr("Turn off Loop and choose a supported KVarN window and request count."));
-        if (installed?.ready && !installed.settings_epoch?.refresh && context === installed.context && (!selectedSize?.images || vision === 'no' || picturesByLoad || installed.images && installed.images !== 'off') && (!installed.kv || kv === installed.kv || kv === tunedNow?.fields.kv) && (lowRam === (installed.lowRamMode ?? 'auto') || lowRam === tunedNow?.fields.lowRam) && !((isLingSelected || isQ4Selected) && lingMtp === 'on' && installed.draftLayer === false) && !(q4Own && q4Loop === 'on' && installed.q4Loop !== 'on')) {
+        if (selectedCache && ((cacheLoop && !controls?.loop) || !Number.isInteger(resident) || resident < 0 || resident > context || (streamed && !controls?.streaming) || (cache.parallel > 1 && !controls?.batch)))
+            throw new Error(tr("This engine does not support the selected KVarN settings."));
+        const needsDraftLayer = (isLingSelected || isQ4Selected) && lingMtp === 'on' && installed?.draftLayer === false && !(selectedCache && cacheLoop);
+        const needsLoopSetup = !selectedCache && q4Own && q4Loop === 'on' && installed?.q4Loop !== 'on';
+        if (installed?.ready && !installed.settings_epoch?.refresh && context === installed.context && (!selectedSize?.images || vision === 'no' || picturesByLoad || installed.images && installed.images !== 'off') && (!installed.kv || kv === installed.kv || kv === tunedNow?.fields.kv) && (lowRam === (installed.lowRamMode ?? 'auto') || lowRam === tunedNow?.fields.lowRam) && !needsDraftLayer && !needsLoopSetup) {
         const result = await nativeAction<NativeJob>('operations', { kind: 'load', args: { model: selectedSize.id, ...cacheArgs, resourceProfile, vision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked && !installed.contextChosen ? { contextChosen: true } : {}), multiple: expert && multiple, ...(draftingChoices ? { values: { drafting } } : isLingSelected && (lingMtp !== (installed?.lingMtp ?? 'auto') || lingSkip !== (installed?.lingSkip ?? 'off')) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { ling_mtp: lingMtp } : {}), ...(lingSkip !== (installed?.lingSkip ?? 'off') ? { ling_skip: lingSkip } : {}) } } : isQ4Selected && (lingMtp !== (installed?.lingMtp ?? 'auto') || (q4Own && q4Loop !== (installed?.q4Loop ?? 'off'))) ? { values: { ...(lingMtp !== (installed?.lingMtp ?? 'auto') ? { q4_mtp: lingMtp } : {}), ...(q4LoopReady && q4Loop !== (installed?.q4Loop ?? 'off') ? { q4_loop: q4Loop } : {}) } } : {}), ...(roleCards.length > 1 ? (roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : cardsGpus.length ? { gpus: cardsGpus, gpusFromRecommendation: true, ...(!isHy4Selected ? { layerSplit: expert && cardsGpus.length > 1 ? split : 'auto' } : {}) } : {}) : {}) } });
         setJobId(result.id);
     }
@@ -333,7 +336,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
             <Select ariaLabel="KVarN" disabled={!!active} value={selectedCache?.kv ?? ''}
               options={[{ value: '', label: tr("Default") }, ...kvarnOptions.map(o => ({ value: o.kv, label: 'KVarN ' + o.kv.slice(-1) }))]}
               onChange={kv => setCache({ model: selectedSize.id, kv, resident: '0', parallel: 1 })}/>
-            <small className="muted">{tr("For this load only. Turn off Loop to use KVarN.")}</small>
+            <small className="muted">{tr("For this load only. Loop needs an installed adapter and runs one request at a time.")}</small>
           </label>
           {selectedCache && (controls?.streaming || resident !== 0) &&
             <label className="input-field"><span>{tr("Resident tokens")}</span>

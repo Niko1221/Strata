@@ -47,6 +47,37 @@ test('host and screen require one route covering the whole combination', async (
     assert.deepEqual(kvarnControls(caps[1], true, true, true, 4), { streaming: false, batch: false });
   }
   assert.deepEqual(kvarnControls(options(combined)[1], true, true, true, 4), { streaming: true, batch: true });
+  const loop = options({ ...combined, mtp: false, loop: true })[1];
+  assert.deepEqual(kvarnControls(loop, true, true, true, 1, true), { loop: true, streaming: true, batch: false });
+  assert.deepEqual(kvarnControls(options(combined)[1], true, true, false, 1, true), { loop: false, streaming: false, batch: false });
+});
+
+test('Loop requires an installed adapter and a single route even when resident, and pauses drafting', () => {
+  const stale = ['--mtp', 'old', '--batch-mtp=1', '--batch', '1', '--spec', '3', '--spec-min-p', '0.5', '--loop-file', 'old', '--loop-adapter=old'];
+  const saved = { ...cfg, qwen4_loop: import.meta.filename, args: [...cfg.args, ...stale], user_args: stale, drafting: 'dflash2' };
+  const single = { ...choice, parallel: 1, loop: true };
+  const row = { formats: ['kvarn4'], streaming: true, split: true, loop: true };
+  for (const resident of [0, choice.context, choice.resident]) {
+    const request = { ...single, resident };
+    for (const caps of [options(), options({ ...row, loop: 1 }), options({ ...row, split: false }, combined)]) {
+      assert.throws(() => qwen4KvarnLaunch(saved, request, caps), /combination/);
+    }
+    const launch = qwen4KvarnLaunch(saved, request, options(row));
+    assert.equal(launch.qwen4_loop, import.meta.filename);
+    assert.equal(launch.qwen4_mtp, undefined);
+    assert.equal(launch.mtp, false);
+    assert.equal(launch.drafting, 'off');
+    assert.deepEqual(launch.args, [...cfg.args.slice(0, 4), '--kv', 'kvarn4', '--kv-resident', String(resident)]);
+    assert.deepEqual(launch.user_args, []);
+    assert.equal(saved.qwen4_mtp, 'mtp-rt');
+  }
+  for (const qwen4_loop of [undefined, import.meta.dirname, import.meta.filename + '.missing']) {
+    assert.throws(() => qwen4KvarnLaunch({ ...saved, qwen4_loop }, single, options(row)), /Loop/);
+  }
+  const broad = options({ ...combined, loop: true, pipeline_windows: true });
+  assert.throws(() => qwen4KvarnLaunch(saved, choice, broad), /one request/);
+  assert.throws(() => qwen4KvarnLaunch({ ...saved, user_args: ['--pipeline-windows=1'] }, single, broad), /pipelined/);
+  assert.throws(() => qwen4KvarnLaunch(saved, single, options({ ...row, streaming: false }, combined)), /combination/);
 });
 
 test('only launch arguments change, stale user flags cannot override a selection', () => {

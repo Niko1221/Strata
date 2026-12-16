@@ -136,8 +136,8 @@
  "q477": "Optionnel\u00a0: convertit une fois la partie dense de Compact/Balanced/Ultra et exécute les experts routés sur place dans le moteur strata principal avec déchargement sur le pool CPU (définit STRATA_QWEN4_ON_MAIN=1).",
  "q478": "Vérifier la prise en charge de KVarN",
  "q479": "Ce moteur ne propose pas KVarN.",
- "q480": "Pour ce chargement uniquement. Désactivez Loop pour utiliser KVarN.",
+ "q480": "Pour ce chargement uniquement. Loop nécessite un adaptateur installé et traite une seule requête à la fois.",
  "q481": "Jetons en mémoire graphique",
  "q482": "Avec zéro, le cache reste entièrement sur le GPU.",
- "q483": "Désactivez Loop et choisissez une fenêtre KVarN et un nombre de requêtes pris en charge."
+ "q483": "Ce moteur ne prend pas en charge les réglages KVarN choisis."
 }

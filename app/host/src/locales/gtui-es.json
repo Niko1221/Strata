@@ -136,8 +136,8 @@
  "q477": "Opcional: convierte una vez la parte densa de Compact/Balanced/Ultra y ejecuta los expertos enrutados en el lugar en el motor strata principal con descarga al grupo de CPU (establece STRATA_QWEN4_ON_MAIN=1).",
  "q478": "Comprobar compatibilidad con KVarN",
  "q479": "Este motor no ofrece KVarN.",
- "q480": "Solo para esta carga. Desactiva Loop para usar KVarN.",
+ "q480": "Solo para esta carga. Loop requiere un adaptador instalado y procesa una solicitud a la vez.",
  "q481": "Tokens residentes",
  "q482": "Con cero, toda la caché se queda en la GPU.",
- "q483": "Desactiva Loop y elige una ventana de KVarN y un número de solicitudes compatibles."
+ "q483": "Este motor no admite los ajustes de KVarN seleccionados."
 }

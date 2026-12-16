@@ -41,13 +41,14 @@ export const qwen4KvPick = (build?: string | null, backend?: string | null, kv?:
 // Extra choices from the installed engine, separate from the ordinary setup table.
 export interface KvarnOption {
   kv: string;
-  routes: { streaming: boolean; batch: boolean; split: boolean; mtp: boolean; pipeline_windows: boolean }[];
+  routes: { streaming: boolean; batch: boolean; split: boolean; mtp: boolean; loop: boolean; pipeline_windows: boolean }[];
 }
-export function kvarnControls(option: KvarnOption, split: boolean, mtp: boolean, streamed: boolean, parallel: number) {
-  const routes = option.routes.filter(row => (!split || row.split) && (!mtp || row.mtp));
+export function kvarnControls(option: KvarnOption, split: boolean, mtp: boolean, streamed: boolean, parallel: number, loop = false) {
+  const routes = option.routes.filter(row => (!split || row.split) && (loop ? row.loop === true : !mtp || row.mtp));
   return {
-    streaming: routes.some(row => row.streaming && (parallel === 1 || row.batch)),
-    batch: routes.some(row => row.batch && (!streamed || row.streaming)),
+    ...(loop ? { loop: routes.length > 0 } : {}),
+    streaming: routes.some(row => row.streaming && (parallel === 1 || (!loop && row.batch))),
+    batch: !loop && routes.some(row => row.batch && (!streamed || row.streaming)),
   };
 }
 export const QWEN4_KV_LABELS: Readonly<Record<string, string>> = Object.freeze({ int8: 'INT8', fp16: 'FP16', k8v4: 'K8 / V4', q4_0: 'Q4', fp8: 'FP8' });
