@@ -143,15 +143,41 @@ def kv_cache_bytes(ctx: int, kv: str | None = None, tail: int | None = None, *, 
     return body + (1 << (rows - 1).bit_length()) * KV_BYTES_PER_TOKEN["fp16"]
 
 
+def _kvarn_batch_bytes(batch, max_t, groups, piped_group_rows, ple):
+    """Verifier::init_slots and init_deferred_commit, per stage (core/verify.cpp)."""
+    if not batch:
+        return 0, 0, 0, 0
+    commit = 4 * batch * (max_t + 2)
+    mapped = commit + 16
+    # The snapshot stride uses the model's full QSA count on every stage.
+    slots = _align(commit, 256) + batch * 10 * 3 * 128 * 4
+    history = 9 * 4 * 2048  # NG_HIST * NG_HC_DIM floats for q4_lite
+    shadow = batch * history * 4 if ple else 0
+    deferred = 0
+    if groups > 1:
+        rows = max(8, piped_group_rows * groups if piped_group_rows else batch)
+        # The deferred arena reserves all six arrays even off the PLE stage.
+        deferred = (_align(commit, 256) + 2 * _align(4 * 30 * rows * 8192, 256)
+                    + 2 * _align(4 * 30 * rows * 32, 256) + _align(4 * 10 * rows * 128, 256)
+                    + _align(4 * rows * history, 256))
+        mapped += commit + 16
+    return slots, shadow, deferred, mapped
+
+
 def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: int = 0,
                        layer_lo: int = 0, layer_hi: int = 40, batch: int = 0,
+                       batch_groups: int = 1, batch_max_t: int | None = None, piped_group_rows: int = 0,
+                       ple_ready: bool = True,
                        draft_rows: tuple[int, ...] = (), mtp_window: int = 32768, verify_max_t: int = 8,
                        prefill_rows: int = 4096, env: dict | None = None) -> dict[str, int]:
     """Estimate q4_lite cache allocations on one CUDA stage, excluding VMM and Loop.
 
     Use the engine's [layer_lo, layer_hi) cut and --batch (0 for solo). On the
     draft owner, pass the allocation width of each drafter, including the solo
-    one. Use the actual allocated prefill rows (GGUF default 4096) and pass
+    one. Pass effective split batch groups and the runtime batch_max_t (defaults
+    to the compiled verify_max_t). For pipelined MTP pass pm_group_rows() on
+    every stage, including stages with no drafter. Use the actual allocated
+    prefill rows (GGUF default 4096) and pass
     effective environment overrides explicitly. Staging can overlap borrowed
     expert memory unless STRATA_KV_STAGE_OWN is set. The device total includes
     staging once either way. Account for weights, other session workspaces,
@@ -159,6 +185,12 @@ def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: i
     """
     if not 0 <= layer_lo < layer_hi <= 40 or batch < 0 or verify_max_t not in (8, 12, 16, 32, 64):
         raise ValueError("Invalid Qwen4 stage, batch or verification width.")
+    if batch_max_t is None:
+        batch_max_t = verify_max_t
+    if batch_groups < 1 or (batch_groups > 1 and (not batch or batch % batch_groups or layer_hi - layer_lo == 40)):
+        raise ValueError("Pipelined batch groups require a layer split and equally sized groups of slots.")
+    if batch_max_t < 1 or piped_group_rows < 0 or (piped_group_rows and batch_groups == 1):
+        raise ValueError("Invalid batch verifier or pipelined group width.")
     if len(draft_rows) > 1 + batch or any(t <= 0 for t in draft_rows):
         raise ValueError("Specify one positive width per allocated drafter.")
     if type(prefill_rows) is not int or prefill_rows < 0:
@@ -212,12 +244,15 @@ def kvarn_stage_bytes(ctx: int, kv: str, tail: int | None = None, *, resident: i
         identity = pages * 4
     # host_step and host_pos are pinned even for fully resident states.
     control = (sessions * max(1, owners) + len(draft_rows)) * (16 + 4 + 16 * 4)
+    slots, shadow, deferred, mapped = _kvarn_batch_bytes(
+        batch, batch_max_t, batch_groups, piped_group_rows, ple_ready and layer_lo <= 1 < layer_hi)
     return dict(resident=cells, qsa_layers=owners, sessions=sessions,
                 qsa=qsa * sessions, recurrent=recurrent * sessions, draft=draft,
                 staging=stage, staging_owned=stage if "STRATA_KV_STAGE_OWN" in env else 0,
                 identity=identity, backing=host * sessions,
-                draft_backing=draft_host, pinned=host * sessions + draft_host + control,
-                device=(qsa + recurrent) * sessions + draft + stage + identity)
+                slot_buffers=slots, ple_shadow=shadow, deferred=deferred, batch_mapped=mapped,
+                draft_backing=draft_host, pinned=host * sessions + draft_host + control + mapped,
+                device=(qsa + recurrent) * sessions + draft + stage + identity + slots + shadow + deferred)
 
 
 GDN_STATE_BYTES = 30 * 32 * 128 * 128 * 4

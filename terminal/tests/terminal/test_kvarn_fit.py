@@ -32,7 +32,8 @@ class KvarnFitTest(unittest.TestCase):
         self.assertEqual(window(8193, 0), 0)
 
     def test_session_sizing_and_stage_split(self):
-        args = dict(ctx=524288, kv="kvarn4", resident=196608, batch=4, prefill_rows=256)
+        args = dict(ctx=524288, kv="kvarn4", resident=196608, batch=4, prefill_rows=256,
+                    batch_groups=2, batch_max_t=4, piped_group_rows=4)
         first = fit.kvarn_stage_bytes(**args, layer_hi=22)
         last = fit.kvarn_stage_bytes(**args, layer_lo=22, draft_rows=(4,) * 5)
         self.assertEqual(first["sessions"], 5)
@@ -45,11 +46,43 @@ class KvarnFitTest(unittest.TestCase):
         self.assertEqual(first["staging"], 2 * 71680 + 8192 * 2052 + 512)
         self.assertEqual(first["draft"], 0)
         self.assertEqual(last["draft_backing"], 5 * (524288 * 576 + 1024))
-        self.assertEqual(last["pinned"], last["backing"] + last["draft_backing"] + 30 * 84)
-        self.assertEqual(last["device"], sum(last[k] for k in ("qsa", "recurrent", "draft", "staging", "identity")))
+        self.assertEqual(first["ple_shadow"], 4 * 294912)
+        self.assertEqual(last["ple_shadow"], 0)
+        for stage in (first, last):
+            self.assertEqual(stage["slot_buffers"], 61696)
+            self.assertEqual(stage["deferred"], 18190592)
+            self.assertEqual(stage["batch_mapped"], 224)
+            self.assertEqual(stage["device"], sum(stage[k] for k in (
+                "qsa", "recurrent", "draft", "staging", "identity", "slot_buffers", "ple_shadow", "deferred")))
+        self.assertEqual(last["pinned"], last["backing"] + last["draft_backing"] + 30 * 84 + 224)
         solo = fit.kvarn_stage_bytes(524288, "kvarn4", resident=196608, layer_hi=22, prefill_rows=256)
         self.assertEqual(first["qsa"], 5 * solo["qsa"])
         self.assertEqual(first["staging"], solo["staging"])
+        for name in ("slot_buffers", "ple_shadow", "deferred", "batch_mapped"):
+            self.assertEqual(solo[name], 0)
+
+    def test_batch_history_follows_layer_one(self):
+        args = dict(ctx=16384, kv="kvarn4", batch=4, batch_max_t=4)
+        first = fit.kvarn_stage_bytes(**args, layer_hi=1)
+        second = fit.kvarn_stage_bytes(**args, layer_lo=1)
+        without_ple = fit.kvarn_stage_bytes(**args, layer_lo=1, ple_ready=False)
+        self.assertEqual(first["ple_shadow"], 0)
+        self.assertEqual(first["deferred"], 0)
+        self.assertEqual(first["batch_mapped"], 112)
+        self.assertEqual(second["device"] - without_ple["device"], 4 * 294912)
+        self.assertEqual(second["pinned"], without_ple["pinned"])
+
+    def test_split_deferred_commit_rows(self):
+        args = dict(ctx=16384, kv="kvarn4", layer_lo=22, batch=12, batch_max_t=8)
+        serial = fit.kvarn_stage_bytes(**args)
+        piped = fit.kvarn_stage_bytes(**args, batch_groups=2)
+        self.assertEqual(piped["slot_buffers"], 512 + 12 * 15360)
+        self.assertEqual(piped["device"] - serial["device"], 27286016)
+        self.assertEqual(piped["pinned"] - serial["pinned"], 496)
+        # Four slots still need at least eight saved rows without MTP.
+        small = dict(ctx=16384, kv="kvarn4", layer_lo=22, batch=4, batch_groups=2)
+        self.assertEqual(fit.kvarn_stage_bytes(**small)["deferred"], 18190592)
+        self.assertEqual(fit.kvarn_stage_bytes(**small, piped_group_rows=8)["deferred"], 36380928)
 
     def test_prompt_tile_rounding_and_ownership(self):
         def estimate(rows, **env):
@@ -93,7 +126,9 @@ class KvarnFitTest(unittest.TestCase):
         self.assertEqual(stage["backing"], 10 * 256)
         self.assertEqual(stage["staging"], 32 * 71680 + 8192 * 2052 + 512)
         for kw in (dict(tail=129), dict(tail=8320), dict(resident=-1), dict(layer_lo=40),
-                   dict(batch=-1), dict(draft_rows=(4, 4)), dict(verify_max_t=3), dict(prefill_rows=-1)):
+                   dict(batch=-1), dict(draft_rows=(4, 4)), dict(verify_max_t=3), dict(prefill_rows=-1),
+                   dict(batch=4, batch_groups=2), dict(layer_hi=22, batch=3, batch_groups=2),
+                   dict(batch_max_t=0), dict(piped_group_rows=4)):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 fit.kvarn_stage_bytes(8192, "kvarn4", **kw)
         with self.assertRaises(ValueError):
