@@ -20760,10 +20760,12 @@ int main(int argc, char** argv) {
             // to plain graphed batching when rolling acceptance falls below the break-even threshold.
             static double kqp_spec_acc_ema = 0.70;
             static int kqp_spec_obs = 0;
+            static int kqp_spec_backoff_wins = 0;
             static bool kqp_spec_was_active = false;
             if (nact_all > 0 && !kqp_spec_was_active) {
                 kqp_spec_acc_ema = 0.70;
                 kqp_spec_obs = 0;
+                kqp_spec_backoff_wins = 0;
             }
             kqp_spec_was_active = (nact_all > 0);
             auto kqp_snap_extra = [&](int nact) -> int {
@@ -20771,8 +20773,11 @@ int main(int argc, char** argv) {
                     return 0;
                 const int raw = win_cap / nact;
                 int e = (raw >= 4) ? 3 : (raw >= 2 ? 1 : 0);
-                if (!strata::core::kqp_parallel_spec_batch_force() && kqp_spec_obs >= 3) {
-                    if (e == 1 && kqp_spec_acc_ema < 0.42) e = 0;
+                if (!strata::core::kqp_parallel_spec_batch_force() && kqp_spec_obs >= 5) {
+                    const bool probe_wake = (kqp_spec_backoff_wins >= 32);
+                    if (probe_wake) return e;
+                    const double min_e1 = (nact > 32) ? (strata::core::kqp_parallel_fast() ? 0.65 : 0.80) : 0.42;
+                    if (e == 1 && kqp_spec_acc_ema < min_e1) e = 0;
                     else if (e == 3) {
                         if (kqp_spec_acc_ema < 0.12) e = 0;
                         else if (kqp_spec_acc_ema < 0.25) e = 1;
@@ -20960,7 +20965,7 @@ int main(int argc, char** argv) {
             // capping CUDA graph captures to <= 5 across a full 64 -> 1 ramp-down.
             bool bucket_padded = false;
             std::vector<int> bucket_pads;
-            bool uniform_rows = A >= 2;
+            bool uniform_rows = A >= 1;
             const int uniform_nrow = A > 0 ? nrow[0] : 1;
             for (int a = 1; uniform_rows && a < A; ++a)
                 if (nrow[a] != uniform_nrow) uniform_rows = false;
@@ -21290,6 +21295,9 @@ int main(int argc, char** argv) {
                 const double r_acc = (double) step_acc / (double) step_off;
                 kqp_spec_acc_ema = (kqp_spec_obs == 0) ? r_acc : (0.75 * kqp_spec_acc_ema + 0.25 * r_acc);
                 ++kqp_spec_obs;
+                kqp_spec_backoff_wins = 0;
+            } else if (kqp_ring_batch_mtp && kqp_spec_obs >= 5) {
+                ++kqp_spec_backoff_wins;
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
             // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
@@ -21485,45 +21493,84 @@ int main(int argc, char** argv) {
                             bs[(size_t) pm.b].draft_ready = false;
                         }
                     } else {
-                        const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                        std::vector<strata::core::MtpDrafter::BatchSlotDraft> items(pending_mtp.size());
-                        for (size_t i = 0; i < pending_mtp.size(); ++i) {
-                            const PendingSlotMtp& pm = pending_mtp[i];
-                            BSlot& sl = bs[(size_t) pm.b];
-                            items[i].slot = slot_mtp[(size_t) pm.b].get();
-                            items[i].R_rows = ver.final_R_all() + (size_t) pm.first * stride;
-                            items[i].tokens = outb + pm.first;
-                            items[i].pos0 = pos[pm.first];
-                            items[i].keep = pm.keep;
-                            items[i].out_drafts = sl.draft.data();
-                            items[i].out_prob = sl.dprob.data();
+                        // Suffix-First Fast-Skip (~0.05 ms vs ~1.5 ms graphed MTP):
+                        // Skip MTP entirely when all slots match (or when remaining slots stay on a power-of-two
+                        // graphed MTP bucket {16, 32, 64}); otherwise keep the power-of-two MTP CUDA Graph active
+                        // and overlay high-confidence suffix drafts on matched slots so we never fall off the graph.
+                        struct SfxHit {
+                            int b = -1;
+                            std::array<int32_t, 8> tok{};
+                        };
+                        std::vector<SfxHit> sfx_hits;
+                        std::vector<PendingSlotMtp> need_mtp;
+                        sfx_hits.reserve(pending_mtp.size());
+                        need_mtp.reserve(pending_mtp.size());
+                        for (const PendingSlotMtp& pm : pending_mtp) {
+                            if (kqp_ring_batch_mtp && kqp_batch_sfx_on) {
+                                const BatchSfxProbe& pr = probe_batch_sfx(pm.b, next_extra);
+                                if (pr.match >= 4 && pr.k >= next_extra) {
+                                    SfxHit h;
+                                    h.b = pm.b;
+                                    for (int j = 0; j < next_extra && j < 8; ++j) h.tok[(size_t) j] = pr.tok[j];
+                                    sfx_hits.push_back(h);
+                                    continue;
+                                }
+                            }
+                            need_mtp.push_back(pm);
                         }
-                        if ((kqp_ring_batch_mtp ? items.size() >= 1 : items.size() >= 2) &&
-                            mtp.can_draft_slots(items.data(), (int) items.size(), next_extra)) {
-                            if (!mtp.draft_slots(items.data(), (int) items.size(), err, next_extra)) {
-                                std::printf("ERR batch MTP fused: %s\n", err.c_str());
-                                return false;
-                            }
-                            for (const PendingSlotMtp& pm : pending_mtp) {
-                                bs[(size_t) pm.b].n_drafts = next_extra;
-                                bs[(size_t) pm.b].draft_ready = true;
-                            }
-                        } else {
-                            for (const PendingSlotMtp& pm : pending_mtp) {
+                        auto is_mtp_graph_pow2 = [](size_t n) { return n == 16 || n == 32 || n == 64; };
+                        const bool run_full_for_graph = !need_mtp.empty() && !sfx_hits.empty() &&
+                                                        is_mtp_graph_pow2(pending_mtp.size()) &&
+                                                        !is_mtp_graph_pow2(need_mtp.size());
+                        const std::vector<PendingSlotMtp>& mtp_targets = run_full_for_graph ? pending_mtp : need_mtp;
+                        if (!mtp_targets.empty()) {
+                            const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                            std::vector<strata::core::MtpDrafter::BatchSlotDraft> items(mtp_targets.size());
+                            for (size_t i = 0; i < mtp_targets.size(); ++i) {
+                                const PendingSlotMtp& pm = mtp_targets[i];
                                 BSlot& sl = bs[(size_t) pm.b];
-                                const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
-                                if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
-                                                    ver.final_R_all() + (size_t) pm.first * stride,
-                                                    pm.nrow * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                                    slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
-                                    !slot_mtp[(size_t) pm.b]->draft(pm.nrow, outb + pm.first, pos[pm.first], pm.keep - 1,
-                                                                    sl.draft.data(), err)) {
-                                    std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
+                                items[i].slot = slot_mtp[(size_t) pm.b].get();
+                                items[i].R_rows = ver.final_R_all() + (size_t) pm.first * stride;
+                                items[i].tokens = outb + pm.first;
+                                items[i].pos0 = pos[pm.first];
+                                items[i].keep = pm.keep;
+                                items[i].out_drafts = sl.draft.data();
+                                items[i].out_prob = sl.dprob.data();
+                            }
+                            if ((kqp_ring_batch_mtp ? items.size() >= 1 : items.size() >= 2) &&
+                                mtp.can_draft_slots(items.data(), (int) items.size(), next_extra)) {
+                                if (!mtp.draft_slots(items.data(), (int) items.size(), err, next_extra)) {
+                                    std::printf("ERR batch MTP fused: %s\n", err.c_str());
                                     return false;
                                 }
-                                sl.n_drafts = 1;
-                                sl.draft_ready = true;
+                                for (const PendingSlotMtp& pm : mtp_targets) {
+                                    bs[(size_t) pm.b].n_drafts = next_extra;
+                                    bs[(size_t) pm.b].draft_ready = true;
+                                }
+                            } else {
+                                for (const PendingSlotMtp& pm : mtp_targets) {
+                                    BSlot& sl = bs[(size_t) pm.b];
+                                    const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) pm.b]->device());
+                                    if (cudaMemcpyAsync(slot_mtp_rows[(size_t) pm.b].get(),
+                                                        ver.final_R_all() + (size_t) pm.first * stride,
+                                                        pm.nrow * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                                        slot_mtp[(size_t) pm.b]->stream()) != cudaSuccess ||
+                                        !slot_mtp[(size_t) pm.b]->draft(pm.nrow, outb + pm.first, pos[pm.first], pm.keep - 1,
+                                                                        sl.draft.data(), err)) {
+                                        std::printf("ERR batch MTP slot %d: %s\n", pm.b, err.c_str());
+                                        return false;
+                                    }
+                                    sl.n_drafts = 1;
+                                    sl.draft_ready = true;
+                                }
                             }
+                        }
+                        for (const SfxHit& h : sfx_hits) {
+                            BSlot& sl = bs[(size_t) h.b];
+                            for (int j = 0; j < next_extra && j < 8; ++j) sl.draft[(size_t) j] = h.tok[(size_t) j];
+                            sl.n_drafts = next_extra;
+                            sl.draft_ready = true;
+                            if (!run_full_for_graph && slot_mtp[(size_t) h.b]) slot_mtp[(size_t) h.b]->set_cell_floor(sl.p);
                         }
                     }
                 }

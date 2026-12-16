@@ -3964,7 +3964,8 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 const char* v = std::getenv("STRATA_BATCH_MTP_NOGRAPH");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
-            const bool use_multi_graph = !multi_nograph && !strata::core::r9700_q4_active();
+            const bool chunk_pow2 = (chunk == 16 || chunk == 32 || chunk == 64 || chunk == bm_max_t_);
+            const bool use_multi_graph = !multi_nograph && !strata::core::r9700_q4_active() && chunk_pow2;
             if (use_multi_graph) {
                 std::vector<uintptr_t> gkey;
                 gkey.reserve((size_t) (5 + chunk));
