@@ -45,6 +45,7 @@
 #include "strata/core/watchdog_limits.hpp"
 #include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/low_vram_rules.hpp"
+#include "strata/core/kqp_switches.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -7695,11 +7696,47 @@ int main(int argc, char** argv) {
     }();
 
     std::vector<std::pair<int32_t, int32_t>> profile;
+    bool kqp_spill_on = false;
+    bool kqp_spill_calibrated_strp = false;
+    {
+        uint64_t kqp_vram_b = 0;
+#if !defined(STRATA_GPU_METAL)
+        cudaDeviceProp kqp_dp{};
+        if (cudaGetDeviceProperties(&kqp_dp, primary_device) == cudaSuccess)
+            kqp_vram_b = (uint64_t) kqp_dp.totalGlobalMem;
+#endif
+        if (strata::core::kqp_spill_enabled()) {
+            if (strata::core::kqp_spill_device_ok(spill_discrete_gpu(), kqp_vram_b)) {
+                kqp_spill_on = true;
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_KQP_SPILL=1 refused on non-discrete/0-VRAM device (keeping stock path)\n");
+            }
+        }
+    }
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
         if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (kqp_spill_on && !strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert)) {
+            kqp_spill_calibrated_strp = true;
+        }
+        if (kqp_spill_on && strata::core::kqp_profile_is_uniform(profile, g.n_layers, g.n_expert) &&
+            g.n_layers == 40 && g.n_expert == 256) {
+            const std::string strp_path = strata::core::kqp_find_strp_profile(o.expert_profile, o.pack, argc > 0 && argv[0] ? argv[0] : "");
+            if (!strp_path.empty()) {
+                std::vector<std::pair<int32_t, int32_t>> cal;
+                int64_t cslots = 0;
+                std::string cerr;
+                if (strata::core::read_expert_profile(strp_path, g.n_layers, g.n_expert, cal, cslots, cerr) && !cal.empty()) {
+                    profile.swap(cal);
+                    pslots = cslots;
+                    kqp_spill_calibrated_strp = true;
+                    std::fprintf(stderr, "strata generate: STRATA_KQP_SPILL=1: upgraded uniform expert profile -> calibrated STRP (%s)\n",
+                                 strp_path.c_str());
+                }
+            }
         }
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
@@ -9048,6 +9085,9 @@ int main(int argc, char** argv) {
     const int batch_win_cap = [] {
 #if defined(STRATA_USE_HIP)
         if ((int) strata::kernels::kVerifyMaxT > 16 && !strata::core::r9700_q4_active()) return 16;
+#endif
+#if defined(STRATA_GPU_METAL)
+        if ((int) strata::kernels::kVerifyMaxT > 8 && !strata::core::kqp_metal_enabled()) return 8;
 #endif
         return (int) strata::kernels::kVerifyMaxT;
     }();
@@ -17449,16 +17489,19 @@ int main(int argc, char** argv) {
         for (const auto& stp : stages) live_gpu_slots += stp->cache.slots();
         {
             const double cov = total_expert_pairs > 0 ? (double) live_gpu_slots / (double) total_expert_pairs : 0.0;
+            const bool kqp_fast_adapt = kqp_spill_on && strata::core::kqp_spill_fast_adapt_applies(cov) &&
+                                        std::getenv("STRATA_ADAPT_MID") == nullptr;
             if (!all_experts_resident && live_gpu_slots > 0 && o.adapt_every > 0 && o.adapt_swaps > 0 &&
-                strata::core::adapt_mid_coverage_applies(cov, std::getenv("STRATA_ADAPT_MID"), strata::core::adapt_mid_default_on())) {
+                (kqp_fast_adapt || strata::core::adapt_mid_coverage_applies(cov, std::getenv("STRATA_ADAPT_MID"), strata::core::adapt_mid_default_on()))) {
                 const int prev_ev = o.adapt_every, prev_sw = o.adapt_swaps;
                 const float prev_dc = o.adapt_decay;
                 if (!o.adapt_every_given) o.adapt_every = 2;
                 if (!o.adapt_swaps_given) o.adapt_swaps = 192;
                 if (!o.adapt_decay_given) o.adapt_decay = 0.92f;
                 if (o.adapt_every != prev_ev || o.adapt_swaps != prev_sw || o.adapt_decay != prev_dc)
-                    std::fprintf(stderr, "strata serve: #4870 mid-coverage expert cache (%lld of %lld slots, %.1f%%): "
+                    std::fprintf(stderr, "strata serve: %s (%lld of %lld slots, %.1f%%): "
                                          "adaptive defaults every %d -> %d, swaps %d -> %d, decay %.2f -> %.2f\n",
+                                 kqp_fast_adapt ? "STRATA_KQP_SPILL=1 spill adapt" : "#4870 mid-coverage expert cache",
                                  (long long) live_gpu_slots, (long long) total_expert_pairs, 100.0 * cov,
                                  prev_ev, o.adapt_every, prev_sw, o.adapt_swaps, prev_dc, o.adapt_decay);
             } else if (cov < 0.15 && strata::core::tiny_cache_rules_enabled(std::getenv("STRATA_TINY_CACHE"))) {   // opt-in since 0.2.21 (#6782 / #6799)
@@ -17471,12 +17514,34 @@ int main(int argc, char** argv) {
                     o.adapt_swaps = damp;
                 }
             }
+            if (kqp_spill_on && !all_experts_resident && !pcie_given && o.peer_device < 0 && n_stages == 1) {
+                const bool kqp_exact = strata::core::kqp_spill_exact();
+                const bool all_gpu = strata::core::kqp_spill_want_all_gpu(kqp_exact, o.batch, cov, o.pcie_probe_gbps);
+                if (all_gpu) {
+                    o.pcie_frac = 1.0;
+                    o.pcie_frac_auto = false;
+                    drive.d.pcie_num = 256;
+                    std::fprintf(stderr, "strata serve: STRATA_KQP_SPILL=1 (%s, cov=%.1f%%, link=%.1f GB/s, batch=%d): "
+                                         "all-GPU PCIe streaming (pcie_frac=1.00, 0%% CPU rounding)\n",
+                                 kqp_exact ? "exact" : "high-cov fast-link", 100.0 * cov, o.pcie_probe_gbps, o.batch);
+                } else {
+                    std::fprintf(stderr, "strata serve: STRATA_KQP_SPILL=1 (hybrid CPU+PCIe, cov=%.1f%%, link=%.1f GB/s, batch=%d): "
+                                         "PcieAuto enabled alongside calibrated STRP hot-set\n",
+                                 100.0 * cov, o.pcie_probe_gbps, o.batch);
+                }
+            }
         }
         std::vector<uint8_t> pinned_pair;
         if (!profile.empty() && !host_res.empty() && live_gpu_slots > 0 && !all_experts_resident) {
             const char* pin_env = std::getenv("STRATA_CACHE_PIN_FRAC");
-            const int64_t pin_n = (strata::core::tiny_cache_rules_enabled(std::getenv("STRATA_TINY_CACHE")) || (pin_env != nullptr && pin_env[0] != '\0'))
-                                      ? strata::core::low_vram_pin_slots(live_gpu_slots, total_expert_pairs, pin_env) : 0;   // pinning: opt-in since 0.2.21
+            const double cov_pin = total_expert_pairs > 0 ? (double) live_gpu_slots / (double) total_expert_pairs : 0.0;
+            int64_t pin_n = 0;
+            if (strata::core::tiny_cache_rules_enabled(std::getenv("STRATA_TINY_CACHE")) || (pin_env != nullptr && pin_env[0] != '\0')) {
+                pin_n = strata::core::low_vram_pin_slots(live_gpu_slots, total_expert_pairs, pin_env);
+            } else if (kqp_spill_on) {
+                const double pf = strata::core::kqp_spill_pin_frac(cov_pin, kqp_spill_calibrated_strp);
+                pin_n = pf > 0.0 ? (int64_t) ((double) live_gpu_slots * pf) : 0;
+            }
             if (pin_n > 0) {
                 pinned_pair.assign((size_t) total_expert_pairs, 0);
                 int64_t pinned_ct = 0;
@@ -17489,8 +17554,9 @@ int main(int argc, char** argv) {
                 }
                 if (pinned_ct > 0) {
                     drive.d.fetch_pin = pinned_pair.data();
-                    std::fprintf(stderr, "strata serve: tiny expert cache: pinned top %lld of %lld profile experts against eviction "
+                    std::fprintf(stderr, "strata serve: %s: pinned top %lld of %lld profile experts against eviction "
                                          "(STRATA_CACHE_PIN_FRAC=0 turns it off)\n",
+                                 kqp_spill_on ? "STRATA_KQP_SPILL=1 hot-set" : "tiny expert cache",
                                  (long long) pinned_ct, (long long) live_gpu_slots);
                 } else {
                     pinned_pair.clear();
@@ -17502,7 +17568,7 @@ int main(int argc, char** argv) {
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && (!all_experts_resident || grow_tier) && live_gpu_slots > 0)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         PcieAuto pcie_auto;
-        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+        if (o.pcie_frac_auto && !all_experts_resident && (o.batch == 0 || kqp_spill_on) && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
 #if defined(STRATA_HAVE_Q4S)
             double avg_blob = 0.0;
@@ -20395,9 +20461,12 @@ int main(int argc, char** argv) {
             // Ordinary MTP usually uses two rows per slot; a pressure retry packs just the token.
             int A = 0;
             // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16 or 32 rows across active slots!)
-            const int win_cap = batch_df2
-                                    ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
-                                    : batch_mtp ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
+            int win_cap = batch_df2
+                              ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
+                              : batch_mtp ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
+#if defined(STRATA_GPU_METAL)
+            if (!strata::core::kqp_metal_enabled() && win_cap > 8) win_cap = 8;
+#endif
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             int df2_extra[64] = {};
             bool used_sfx[64] = {};
@@ -20512,8 +20581,36 @@ int main(int argc, char** argv) {
             const size_t saved_next_slot = next_slot;
             const size_t start_slot = strata::program::batch_groups::df2_canonical_slot_order(
                 batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap) ? 0 : next_slot;
-            for (size_t offset = 0; offset < bs.size(); ++offset) {
-                const int b = (int) ((start_slot + offset) % bs.size());
+            // STRATA_KQP_SPILL=1 ready-cohort grouping: when spilling experts with more active slots than win_cap,
+            // group slots by position/phase bucket (bounded fairness slack = 2 rounds) to increase per-window expert
+            // overlap without altering router outputs (100% bit-exact).
+            static std::vector<int> kqp_wait;
+            std::vector<int> slot_order;
+            if (kqp_spill_on && !all_experts_resident && !batch_mtp && !batch_df2 && bs.size() > (size_t) win_cap) {
+                if (kqp_wait.size() < bs.size()) kqp_wait.assign(bs.size(), 0);
+                std::vector<int> act;
+                act.reserve(bs.size());
+                for (size_t offset = 0; offset < bs.size(); ++offset) {
+                    const int b = (int) ((start_slot + offset) % bs.size());
+                    if (bs[(size_t) b].active) act.push_back(b);
+                    else kqp_wait[(size_t) b] = 0;
+                }
+                if ((int) act.size() > win_cap) {
+                    const int64_t anchor_bucket = bs[(size_t) act[0]].p >> 7;
+                    std::stable_sort(act.begin(), act.end(), [&](int a, int b) {
+                        const bool a_due = kqp_wait[(size_t) a] >= 2;
+                        const bool b_due = kqp_wait[(size_t) b] >= 2;
+                        if (a_due != b_due) return a_due;
+                        const int64_t da = std::llabs((bs[(size_t) a].p >> 7) - anchor_bucket);
+                        const int64_t db = std::llabs((bs[(size_t) b].p >> 7) - anchor_bucket);
+                        return da < db;
+                    });
+                    slot_order = std::move(act);
+                }
+            }
+            const size_t n_iter = slot_order.empty() ? bs.size() : slot_order.size();
+            for (size_t offset = 0; offset < n_iter; ++offset) {
+                const int b = slot_order.empty() ? (int) ((start_slot + offset) % bs.size()) : slot_order[offset];
                 if (!bs[(size_t) b].active) continue;
                 const int extra = skv_no_drafts ? 0
                     : batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
@@ -20537,6 +20634,10 @@ int main(int argc, char** argv) {
                     pos[S] = q.p + 1 + j;
                     ++S;
                 }
+            }
+            if (!slot_order.empty()) {
+                for (int b : slot_order) ++kqp_wait[(size_t) b];
+                for (int a = 0; a < A; ++a) kqp_wait[(size_t) active[a]] = 0;
             }
             if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;

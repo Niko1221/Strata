@@ -291,3 +291,137 @@ template [[host_name("gr_downp_q8_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0
 template [[host_name("gr_downp_q8f_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_F32, 1>) gr_down_f<8, 8, T_Q8_0, T_F32, 1>;
 template [[host_name("gr_downp_bf16f_8_8")]] kernel decltype(gr_down_f<8, 8, T_BF16, T_F32, 1>) gr_down_f<8, 8, T_BF16, T_F32, 1>;
 template [[host_name("gr_upp_q8")]] kernel decltype(gr_up_f<T_Q8_0, 1>) gr_up_f<T_Q8_0, 1>;
+
+#ifdef STRATA_KQP_METAL_ON
+// Wide-window (>8 tokens) HC read kernels for STRATA_KQP_METAL=1 parallel batching (ntok = 9..16).
+// Process tokens in chunks of 8 using the exact same [8] accumulators and threadgroup memory as stock gr_down_f / gr_up_f
+// (zero register spill, zero extra threadgroup memory, bitwise identical per token).
+template <int F>
+static inline void grd_acc_w(device const uchar* w, int nin, int ks, int KS, ushort lane, device const float* xn,
+                             int nt, thread float* acc, threadgroup const uint* notab) {
+    constexpr int UNIT = fmt<F>::UNIT;
+    const int U = nin / UNIT, u0 = ks * U / KS, u1 = (ks + 1) * U / KS;
+    for (int u = u0 + lane; u < u1; u += 32) {
+        float q[UNIT];
+        float4 sc;
+        Dec<F>::run(w, u, q, sc, notab);
+        for (int t = 0; t < nt; ++t) {
+            float xs[UNIT], xsum[2] = {0.0f, 0.0f};
+            for (int k = 0; k < UNIT; k += 16) load16(xn + t * nin + UNIT * u + k, xs + k);
+            acc[t] += unit_combine<UNIT>(q, sc, xs, xsum);
+        }
+    }
+}
+
+template <int SG, int KS, int F, int FI>
+kernel void gr_downw_f(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
+                       device const float* xn [[buffer(2)]], device float* lo [[buffer(3)]],
+                       device float* inject [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                       uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int RS = SG / KS;
+    threadgroup float red[KS * RS * 16];
+    threadgroup uint notab[1];
+    const int ks = sg / RS, rs = sg % RS;
+    const int row = int(tg.x) * RS + rs;
+    const int nrows = int(a.hc_lr + a.hc);
+    const int rr = min(row, nrows - 1);
+    const int nin = int(a.hc * a.n_embd);
+    const uint rb = uint(nin / fmt<F>::QK * fmt<F>::BB), rbi = uint(nin / fmt<FI>::QK * fmt<FI>::BB);
+    for (int t0 = 0; t0 < GR_NTOK; t0 += 16) {
+        const int nt = min(16, GR_NTOK - t0);
+        float acc[16];
+        for (int t = 0; t < 16; ++t) acc[t] = 0.0f;
+        device const float* x0 = xn + ulong(t0) * nin;
+        if (rr < int(a.hc_lr)) grd_acc_w<F>(w_down + ulong(rr) * rb, nin, ks, KS, lane, x0, nt, acc, notab);
+        else grd_acc_w<FI>(w_inject + ulong(rr - int(a.hc_lr)) * rbi, nin, ks, KS, lane, x0, nt, acc, notab);
+        for (int t = 0; t < nt; ++t) {
+            const float v = simd_sum(acc[t]);
+            if (lane == 0) red[(ks * RS + rs) * 16 + t] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 0 && lane < nt && row < nrows) {
+            const int t = lane;
+            float v = 0.0f;
+            for (int k = 0; k < KS; ++k) v += red[(k * RS + rs) * 16 + t];
+            if (row < int(a.hc_lr)) {
+                const float z = v / float(a.hc);
+                lo[(t0 + t) * int(a.hc_lr) + row] = z / (1.0f + exp(-z));
+            } else {
+                inject[(t0 + t) * int(a.hc) + row - int(a.hc_lr)] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template <int F>
+kernel void gr_upw_f(device const uchar* w_up [[buffer(0)]], device const float* lo [[buffer(1)]],
+                     device const float* xn [[buffer(2)]], device float* xp [[buffer(3)]],
+                     constant GrArgs& a [[buffer(4)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float gate[16][4][16];
+    threadgroup float msum[16][16];
+    threadgroup uint notab[1];
+    const int n = int(a.n_embd), c = sg >> 1, dl = 8 * (sg & 1) + lane / 4, li = lane & 3;
+    const int d = int(tg.x) * 16 + dl;
+    constexpr int UNIT = fmt<F>::UNIT;
+    device const uchar* w = w_up + ulong(c * n + d) * (a.hc_lr / fmt<F>::QK * fmt<F>::BB);
+    const int U = int(a.hc_lr) / UNIT;
+    for (int t0 = 0; t0 < GR_NTOK; t0 += 16) {
+        const int nt = min(16, GR_NTOK - t0);
+        float acc[16];
+        for (int t = 0; t < 16; ++t) acc[t] = 0.0f;
+        for (int u = li; u < U; u += 4) {
+            float q[UNIT];
+            float4 sc;
+            Dec<F>::run(w, u, q, sc, notab);
+            for (int t = 0; t < nt; ++t) {
+                float xs[UNIT], xsum[2] = {0.0f, 0.0f};
+                for (int k = 0; k < UNIT; k += 16) load16(lo + (t0 + t) * int(a.hc_lr) + UNIT * u + k, xs + k);
+                acc[t] += unit_combine<UNIT>(q, sc, xs, xsum);
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            const float v = lane_sum<4>(acc[t]);
+            if (li == 0) gate[t][c][dl] = 1.0f / (1.0f + exp(-v));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int t = tid / 16, j = tid & 15;
+        if (t < nt) {
+            const int ta = t0 + t;
+            const int dd = int(tg.x) * 16 + j;
+            const int hc = int(a.hc);
+            float m = 0.0f;
+            for (int cc = 0; cc < hc; ++cc) m = fma(xn[(ta * hc + cc) * n + dd], gate[t][cc][j], m);
+            m = m / float(hc);
+            const uint plane = a.n_tok * uint(n);
+            device float* raw = xp + ta * n + dd;
+            const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f,
+                                  0.00006103515625f};
+            const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+            raw[0] = m;
+            raw[plane] = m * q2s[j & 7];
+            raw[2 * plane] = m * p4s[j & 3];
+            raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
+            if (xh16) put_x16(xp, plane, ta * n + dd, j, m);
+            msum[t][j] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < nt && j == 0) {
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
+            xp[4 * a.n_tok * uint(n) + (t0 + t) * (n / 16) + tg.x] = s0 + s1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template [[host_name("gr_downw_8_8")]] kernel decltype(gr_downw_f<8, 8, T_BF16, T_BF16>) gr_downw_f<8, 8, T_BF16, T_BF16>;
+template [[host_name("gr_downw_bf16f_8_8")]] kernel decltype(gr_downw_f<8, 8, T_BF16, T_F32>) gr_downw_f<8, 8, T_BF16, T_F32>;
+template [[host_name("gr_downw_q8_8_8")]] kernel decltype(gr_downw_f<8, 8, T_Q8_0, T_Q8_0>) gr_downw_f<8, 8, T_Q8_0, T_Q8_0>;
+template [[host_name("gr_downw_q8f_8_8")]] kernel decltype(gr_downw_f<8, 8, T_Q8_0, T_F32>) gr_downw_f<8, 8, T_Q8_0, T_F32>;
+template [[host_name("gr_upw")]] kernel decltype(gr_upw_f<T_BF16>) gr_upw_f<T_BF16>;
+template [[host_name("gr_upw_q8")]] kernel decltype(gr_upw_f<T_Q8_0>) gr_upw_f<T_Q8_0>;
+#endif

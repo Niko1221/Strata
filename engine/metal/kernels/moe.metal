@@ -14,7 +14,11 @@
 #define P_NG 0
 #define P_IGU 4
 #define P_IDN 8
+#ifdef STRATA_KQP_METAL_ON
+#define P_MAXE 256
+#else
 #define P_MAXE 128
+#endif
 #define P_GEXP 16
 #define P_GSTART (P_GEXP + P_MAXE)
 #define P_ETOK (P_GSTART + P_MAXE + 4)
@@ -605,3 +609,34 @@ DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position
 GU_SET(T_TQP5) GU_SET(T_TQP6) GU_SET(T_TQP7)
 DN_SET(T_TQP5) DN_SET(T_TQP6) DN_SET(T_TQP7)
+
+#ifdef STRATA_KQP_METAL_ON
+// ---- STRATA_KQP_METAL=1: bit-exact (0-ULP) K-quant down activation prep (zero extra register pressure) ------------
+// moe_hprep: prepares raw SwiGLU activations h[n_ent][n_ff] into pre-scaled hp[n_ent][n_ff] and sequential 16-element
+// sums hs16[n_ent][n_ff/16] matching xd16() bit-for-bit, once per entry instead of 1024x redundantly in moe_down_k.
+// kind = 4 for Q4_K/Q5_K (XK_P4 scaling), kind = 2 for Q2_K/Q3_K/Q6_K (XK_P2 scaling).
+kernel void moe_hprep(device const float* h [[buffer(0)]], device float* hp [[buffer(1)]],
+                      device float* hs16 [[buffer(2)]], constant uint& n_ff [[buffer(3)]],
+                      constant uint& n_ent [[buffer(4)]], constant uint& kind [[buffer(5)]],
+                      uint gid [[thread_position_in_grid]]) {
+    const uint per = n_ff >> 4;
+    if (gid >= per * n_ent) return;
+    const uint e = gid / per, i = gid % per;
+    device const float* p = h + e * n_ff + (i << 4);
+    device float* dst = hp + e * n_ff + (i << 4);
+    float s = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        const float v = p[j];
+        s += v;
+        dst[j] = kind == 4
+                     ? v * (j & 3 ? (j & 3) == 1 ? 0.00390625f : (j & 3) == 2 ? 1.52587890625e-05f : 5.9604644775390625e-08f : 1.0f)
+                     : ((j & 1) ? v * 0.00390625f : v);
+    }
+    hs16[e * per + i] = s;
+}
+
+// Prepared K-quant down: uses stock moe_down (NE=1..4, zero register spill!) reading pre-prepared (hp, hs16) via X<F>::load.
+#define DNP(F, L, R, S) template [[host_name("moe_down_p_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down<F, L, R, S>) moe_down<F, L, R, S>;
+#define DNP_SET(F) DNP(F, 8, 1, 4) DNP(F, 8, 2, 4) DNP(F, 8, 4, 4) DNP(F, 4, 1, 4) DNP(F, 4, 2, 4) DNP(F, 4, 4, 4)
+DNP_SET(T_Q2_K) DNP_SET(T_Q3_K) DNP_SET(T_Q4_K) DNP_SET(T_Q5_K) DNP_SET(T_Q6_K)
+#endif   // STRATA_KQP_METAL_ON
