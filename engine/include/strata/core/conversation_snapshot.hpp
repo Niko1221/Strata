@@ -154,6 +154,13 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 /// thread has one for the card or a finished thread left one in the pool. A restore writes into buffers that exist
 /// already; a new stream is the one thing it can allocate (see program/conv_cache.hpp restore_fits).
 bool conversation_copy_stream_ready(int device);
+/// #2409 follow-up: create this thread's copy stream on `device` now instead of at the first restore. A card that is
+/// full by the time a request arrives (this model leaves 0 MiB free with the expert cache written) cannot allocate one
+/// then, so its very first prompt re-reads in full even though every later one restores; doing it here - before the
+/// session and the caches are allocated - costs <2 MiB where conversation_copy_streams_test measured a stream+event,
+/// and leaves the handle for restore_fits to find. False when creation failed (a genuinely full card): nothing is lost,
+/// the first prompt behaves as it did before.
+bool conversation_copy_stream_prewarm(int device);
 // Prepared only for an exclusive, host-authoritative whole-session take.
 // The incoming image remains untouched until all ranges and allocations pass.
 struct ConversationKvSwapLayer {

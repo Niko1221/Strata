@@ -19282,6 +19282,20 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+        // #2409/#3350: create this thread's conversation copy stream now, while the card still has room for one. A restore
+        // writes into session buffers that exist already; the only thing it can allocate is that private stream (plus the two
+        // residency kernels' code), and restore_fits refuses a restore when the sampling thread has no handle for the device
+        // and free VRAM is under kRestoreFirstUseMib. On a card that is full once the expert cache is written - which an 8 GiB
+        // one always is with Qwen4-35B-A3B's native experts, logging "0 MiB of VRAM free" at startup - no handle exists yet on
+        // the first request either, so a conversation that was adopted and read back from the SSD tier is refused a moment
+        // later and its whole prompt is re-read; every later request resumes normally once some copy has left a stream in the
+        // pool. Doing it here costs well under 2 MiB (conversation_copy_streams_test measures a stream + event) and leaves the
+        // handle on THIS thread, which is what restore_fits samples: copy_stream_ready looks at its own handles first.
+        if (!o.serve || stages.empty()) {
+            int rdev = 0;
+            if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
+                std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
+        }
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;

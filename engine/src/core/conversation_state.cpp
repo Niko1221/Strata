@@ -815,6 +815,29 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
 
+// #2409 follow-up: allocate this thread's stream now rather than at the first restore. A zero-byte copy through
+// private_stream() is exactly what a real one does - it takes a pooled handle if a finished thread left one, else creates
+// a new stream on `device` (cudaStreamCreateWithFlags) and keeps it in this thread's handles for every later copy.
+// Nothing about the session is touched: no K/V, no image, so there is nothing to validate or synchronize around. The
+// handle stays with THIS thread, which is what restore_fits samples on the request path; a thread that ends hands it back
+// to the process-wide pool (conversation_copy.hpp) for whoever runs next.
+bool conversation_copy_stream_prewarm(int device) {
+    int cur = -1;
+    const cudaError_t q = cudaGetDevice(&cur);
+    if (q != cudaSuccess || device < 0 || cur != device) return false;   // no context on that card yet: nothing to do
+    cudaStream_t s = nullptr;
+    const cudaError_t e = conversation_detail::private_stream(s);
+    // A card that cannot allocate a stream here is full and stays full: report it, lose nothing (the first prompt reads
+    // as it always did), and let the log say why instead of failing silently inside the restore.
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "strata: conversation copy stream prewarm on device %d failed (%s); the first restore will"
+                             " allocate its own or re-read the prompt\n", device, cudaGetErrorString(e));
+        return false;
+    }
+    (void) s;   // kept by thread_copy_handles(); nothing to do with it here
+    return true;
+}
+
 bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                         const ConversationView& active, const SessionState& ss,
                                         const ModelGeometry& g, const QsaState* draft, size_t block_bytes,
