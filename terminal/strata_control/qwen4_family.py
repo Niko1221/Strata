@@ -1276,6 +1276,53 @@ def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
         return True
 
 
+#: 0.2.33 (owner: "make sure everyone can select DFlash2 if they want"): the Drafting menu lists DFlash2 for every Qwen4 build on every backend.
+#: Where this PC cannot run it (dflash2_ready False), the entry is shown disabled with ONE of these lines (dflash2_reason), never hidden.
+#: The lines follow the gates only (drafting.qwen4_arch_ok and the engine's capability): when a gate opens for a card class (AMD per gfx class,
+#: the Mac, older NVIDIA), dflash2_ready turns True there and the line is gone without an edit here.
+DF2_REASON_AMD = "DFlash2 isn't on this AMD card yet."
+DF2_REASON_MAC = "DFlash2 isn't on Mac yet."
+DF2_REASON_OLD_NVIDIA = "DFlash2 isn't tested on cards older than the RTX 20 series yet."
+DF2_REASON_ENGINE = "This engine can't run DFlash2 yet; update the engine."
+DF2_REASON_OTHER = "DFlash2 isn't available on this card yet."
+
+
+def dflash2_reason(build, backend=None, archs=None, components=None) -> str | None:
+    """Why DFlash2 cannot be chosen for this Qwen4 build on this PC, in one plain line; None where it can (dflash2_ready) or for a name that is not a Qwen4 build."""
+    if build not in ALL_BUILDS:
+        return None
+    if dflash2_ready(build, backend, archs, components):
+        return None
+    from strata_control import drafting
+    be = str(backend or "cuda").strip().lower()
+    if be == "metal":
+        return DF2_REASON_MAC
+    if be == "hip":
+        return DF2_REASON_AMD
+    if be == "cuda":
+        sm = drafting.qwen4_sm_number(archs)
+        if sm is not None and sm < 75:
+            return DF2_REASON_OLD_NVIDIA
+        return DF2_REASON_ENGINE                         # the card passes the gate: only the installed engine lacks the capability
+    if be == "sycl":
+        return DF2_REASON_ENGINE
+    return DF2_REASON_OTHER
+
+
+#: Where DFlash2 can be chosen but was measured slower than the MTP on this kind of card (drafting.QWEN4_SLOWER_ARCHS: Pascal, 0.2.33 KQV P40 -16% / -24% at 16K): the menu says so.
+DF2_HINT_SLOWER = "DFlash2 is usually slower than MTP on this card."
+
+
+def dflash2_hint(build, backend=None, archs=None, components=None) -> str | None:
+    """One line beside a DFlash2 entry that CAN be chosen here but was measured slower than the MTP on this class of card; None elsewhere (and where it cannot run: dflash2_reason says why)."""
+    if build not in ALL_BUILDS or str(backend or "cuda").strip().lower() != "cuda":
+        return None
+    from strata_control import drafting
+    if drafting.first_arch(archs) not in drafting.QWEN4_SLOWER_ARCHS:
+        return None
+    return DF2_HINT_SLOWER if dflash2_ready(build, backend, archs, components) else None
+
+
 def vision_ready(build, backend=None, *, env: dict | None = None, components=None) -> bool:
     """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac or main `strata`: yes (Vision.strata converted to the mmproj);
     a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""

@@ -784,7 +784,15 @@ test('qwen4 opt-in DFlash2 choice is gated on dflash2_ready and round-trips clea
   assert.throws(() => validateNativeSettings({ q4_mtp: 'unknown' }));
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4Dflash2Ready = !!q4 && q4\.dflash2_ready === true/);
-  assert.match(models, /draftLayerChoices = q4Dflash2Ready \? \['auto', 'on', 'dflash2', 'off'\] : \['auto', 'on', 'off'\]/);
+  // 0.2.33 (owner: everyone can select DFlash2): every Qwen4 build lists it; where it cannot run here it is disabled with Control's line, never hidden
+  assert.match(models, /draftLayerChoices = q4 \? \['auto', 'on', 'dflash2', 'off'\] : \['auto', 'on', 'off'\]/);
+  assert.match(models, /q4Dflash2Note = !!q4 && !q4Dflash2Ready \? \(q4\.dflash2_note \|\| "DFlash2 isn't available on this card yet\."\) : null/);
+  assert.match(models, /\.\.\.\(v === 'dflash2' && q4Dflash2Note \? \{ disabled: true, title: q4Dflash2Note \} : v === 'dflash2' && q4Dflash2Hint \? \{ title: q4Dflash2Hint \} : \{\}\)/);
+  assert.match(models, /\{tr\(q4Dflash2Note \? <span className="small muted native-drafting-note">\{tr\(q4Dflash2Note\)\}<\/span> : q4Dflash2Hint && draftLayerValue === 'dflash2' \? <span className="small muted native-drafting-note">\{tr\(q4Dflash2Hint\)\}<\/span> : null\)\}/);
+  // Pascal (0.2.33 KQV): DFlash2 can be chosen there but is slower than the MTP: Control's line beside the entry, and under the menu while it is the choice
+  assert.match(models, /const q4Dflash2Hint = q4Dflash2Ready && q4\?\.dflash2_hint \? q4\.dflash2_hint : null;/);
+  assert.match(src('src/lib/native.ts'), /dflash2_note\?:string\|null;/);
+  assert.match(src('src/lib/native.ts'), /dflash2_hint\?:string\|null;/);
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /dflash2Ready=\{q4Size\?\.qwen4\?\.dflash2_ready === true\}/);
   assert.match(src('src/lib/native.ts'), /dflash2_ready\?:boolean;/);
