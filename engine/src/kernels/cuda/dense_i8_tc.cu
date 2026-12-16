@@ -5595,6 +5595,236 @@ __global__ void __launch_bounds__(RW * TW * 32, (RW * TW <= 8 && RPW * NT <= 16)
 #endif
 }
 
+// High-throughput 0.000000-ULP exact Q6_K K=2048 kernel for T=33..128 (e.g. LM head 248,320 x 2,048):
+//   - 512 threads = 16 warps (RW=4 row-pairs x TW=4 token-quarters of 16 tokens) -> 8 rows/CTA, BN=64 in 1 weight pass!
+//   - acc[2][16] = 32 floats with compile-time #pragma unroll NT=16 -> 0 bytes local stack spill!
+//   - Stages 2 super-blocks (kb0=w, kb1=w+4) of 8 rows (3.5 KiB) via cp.async.cg overlapped with 64-tok xq staging
+//     into 0-bank-conflict SMEM sx_q[64][16][8] + sx_d[64][16] (34.8 KiB -> 38.4 KiB total < 48 KiB static SMEM).
+//   - Exact same per-lane s0/s1/sw_v/__fadd_rn/xor-reduction arithmetic as native_q6_k_mmvq (0.000000 ULP!).
+__global__ void __launch_bounds__(512, 1) dense_i8_tc_q6k_exact_k2048_wide_kernel(
+    const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
+    float* __restrict__ y, int n_out, int T) {
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int kThreads = 512;
+    constexpr int ROWS = 8;
+    constexpr int RPW = 2;
+    constexpr int NT = 16;
+    constexpr int BN = 64;
+    constexpr size_t kRowBytes = 8u * 210u;
+
+    const int blk_t0 = (int) blockIdx.y * BN;
+    if (blk_t0 >= T) return;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;   // 0..15
+    const int iqs = tid & 31;    // 0..31
+    const int rw = warp >> 2;    // 0..3 (each handles 2 rows -> 8 rows/CTA)
+    const int tw = warp & 3;     // 0..3 (each handles 16 tokens -> 64 tokens/CTA)
+    const int m0 = (int) blockIdx.x * ROWS;
+    const int tok_base = blk_t0 + tw * NT;
+
+    // Static SMEM = 3,584 + 32,768 + 2,048 = 38,400 B (37.5 KiB < 48 KiB).
+    __shared__ alignas(16) uint8_t sw[ROWS][2][224];
+    __shared__ alignas(16) int sx_q[BN][16][8];
+    __shared__ alignas(16) __half sx_d[BN][16];
+
+    const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
+    const uintptr_t w_hi = w_lo + (size_t) n_out * kRowBytes;
+    const uintptr_t safe16 = (w_lo + 15u) & ~uintptr_t(15);
+
+    const int wr_base = rw * RPW;
+    bool row_ok[RPW];
+    int row_gr[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        row_gr[r] = m0 + wr_base + r;
+        row_ok[r] = row_gr[r] < n_out;
+    }
+
+    const int n = iqs >> 4;
+    const int rem = iqs & 15;
+    const int qhalf = rem >> 3;
+    const int w8 = iqs & 7;
+    // Swizzled slot = (b & 1) | (((b >> 2) & 1) << 1) | (((b >> 1) & 1) << 2) | (b & 8):
+    // maps b0={0,1,4,5} -> slots {0,1,2,3} and b1={2,3,6,7} -> slots {4,5,6,7} -> 0-way SMEM bank conflicts!
+    const int s0a = 2 * n + qhalf;       // 0..3 (for kb0 b0)
+    const int s1a = s0a + 4;             // 4..7 (for kb0 b1)
+    const int s0b = s0a + 8;             // 8..11 (for kb1 b0)
+    const int s1b = s1a + 8;             // 12..15 (for kb1 b1)
+    const int scale_off = 8 * n + (rem >> 2);
+    const int vh_shift = 2 * qhalf;
+    const int qh_word = 8 * n + w8;
+
+    float acc[RPW][NT];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+        for (int lt = 0; lt < NT; ++lt) acc[r][lt] = 0.0f;
+    }
+
+#pragma unroll 1
+    for (int w = 0; w < 4; ++w) {
+        const int kb0 = w;
+        const int kb1 = w + 4;
+
+        // 1. Async-stage kb0 and kb1 for all 8 rows (8 * 2 * 14 = 224 16B segments < 512 threads -> 1 seg/thread!).
+        if (tid < ROWS * 2 * 14) {
+            const int sr = tid / 28;
+            const int rem28 = tid - sr * 28;
+            const int which = rem28 / 14;
+            const int seg = rem28 - which * 14;
+            const int gr = m0 + sr;
+            const bool ok = gr < n_out;
+            const int kb = which == 0 ? kb0 : kb1;
+            const uintptr_t raw = w_lo + (size_t) (ok ? gr : 0) * kRowBytes + (size_t) kb * 210u;
+            const uintptr_t base16 = raw & ~uintptr_t(15);
+            const uintptr_t addr = base16 + (size_t) seg * 16u;
+            const bool full16 = ok && (addr >= w_lo) && (addr + 16u <= w_hi);
+            const uintptr_t src = full16 ? addr : safe16;
+            const unsigned sm = (unsigned) __cvta_generic_to_shared(&sw[sr][which][seg * 16]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(sm), "l"(src), "r"(full16 ? 16 : 0) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+
+        // 2. Stage 64 tokens x 16 Q8_1 blocks (1,024 blocks = 2 blocks/thread) overlapped with sw cp.async.cg!
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int idx = pass * kThreads + tid;
+            const int lt = idx >> 4;     // 0..63
+            const int b = idx & 15;      // 0..15 (0..7 -> kb0, 8..15 -> kb1)
+            const int slot = (b & 1) | (((b >> 2) & 1) << 1) | (((b >> 1) & 1) << 2) | (b & 8);
+            const int t_glob = blk_t0 + lt;
+            if (t_glob < T) {
+                const int xb = ((b < 8) ? (kb0 * 8 + b) : (kb1 * 8 + (b - 8)));
+                const Q81Block& blk = xq[(size_t) t_glob * 64u + (size_t) xb];
+                sx_d[lt][slot] = __low2half(blk.ds);
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+                *reinterpret_cast<uint4*>(&sx_q[lt][slot][0]) = make_uint4(s32[0], s32[1], s32[2], s32[3]);
+                *reinterpret_cast<uint4*>(&sx_q[lt][slot][4]) = make_uint4(s32[4], s32[5], s32[6], s32[7]);
+            } else {
+                sx_d[lt][slot] = __ushort_as_half(0u);
+                *reinterpret_cast<uint4*>(&sx_q[lt][slot][0]) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&sx_q[lt][slot][4]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        // Rare unaligned head/tail edge repair (first or last row of tensor only).
+        if (__builtin_expect((m0 == 0 && (w_lo & 15u) != 0u) || (m0 + ROWS >= n_out && (w_hi & 15u) != 0u), 0)) {
+            if (tid < ROWS * 2 * 14) {
+                const int sr = tid / 28;
+                const int rem28 = tid - sr * 28;
+                const int which = rem28 / 14;
+                const int seg = rem28 - which * 14;
+                const int gr = m0 + sr;
+                if (gr < n_out) {
+                    const int kb = which == 0 ? kb0 : kb1;
+                    const uintptr_t raw = w_lo + (size_t) gr * kRowBytes + (size_t) kb * 210u;
+                    const uintptr_t base16 = raw & ~uintptr_t(15);
+                    const uintptr_t addr = base16 + (size_t) seg * 16u;
+                    if ((addr < w_lo) || (addr + 16u > w_hi)) {
+                        const uintptr_t lo = addr > raw ? addr : raw;
+                        const uintptr_t hi = (addr + 16u) < (raw + 210u) ? (addr + 16u) : (raw + 210u);
+                        for (uintptr_t p = lo; p < hi; ++p) {
+                            sw[sr][which][(int) (p - base16)] = *reinterpret_cast<const uint8_t*>(p);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tok_base < T) {
+            int w0a[RPW], w1a[RPW], w0b[RPW], w1b[RPW];
+            float d0[RPW], d1[RPW];
+            int sc0a[RPW], sc1a[RPW], sc0b[RPW], sc1b[RPW];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                if (row_ok[r]) {
+                    const int sr = wr_base + r;
+                    const int off0 = (int) ((w_lo + (size_t) row_gr[r] * kRowBytes + (size_t) kb0 * 210u) & 15u);
+                    const int off1 = (int) ((w_lo + (size_t) row_gr[r] * kRowBytes + (size_t) kb1 * 210u) & 15u);
+                    const uint8_t* blk0 = &sw[sr][0][off0];
+                    const uint8_t* blk1 = &sw[sr][1][off1];
+                    d0[r] = smem_ld_fp16_b2(blk0 + 208);
+                    d1[r] = smem_ld_fp16_b2(blk1 + 208);
+                    const int8_t* sc0_p = reinterpret_cast<const int8_t*>(blk0 + 192 + scale_off);
+                    const int8_t* sc1_p = reinterpret_cast<const int8_t*>(blk1 + 192 + scale_off);
+                    sc0a[r] = (int) sc0_p[0];
+                    sc1a[r] = (int) sc0_p[4];
+                    sc0b[r] = (int) sc1_p[0];
+                    sc1b[r] = (int) sc1_p[4];
+                    const uint32_t vl0 = smem_ld32_b2(blk0 + 4 * iqs);
+                    const uint32_t vh0 = smem_ld32_b2(blk0 + 128 + 4 * qh_word) >> vh_shift;
+                    w0a[r] = q6k_sub32_bytes((int) ((vl0 & 0x0F0F0F0Fu) | ((vh0 << 4) & 0x30303030u)));
+                    w1a[r] = q6k_sub32_bytes((int) (((vl0 >> 4) & 0x0F0F0F0Fu) | (vh0 & 0x30303030u)));
+                    const uint32_t vl1 = smem_ld32_b2(blk1 + 4 * iqs);
+                    const uint32_t vh1 = smem_ld32_b2(blk1 + 128 + 4 * qh_word) >> vh_shift;
+                    w0b[r] = q6k_sub32_bytes((int) ((vl1 & 0x0F0F0F0Fu) | ((vh1 << 4) & 0x30303030u)));
+                    w1b[r] = q6k_sub32_bytes((int) (((vl1 >> 4) & 0x0F0F0F0Fu) | (vh1 & 0x30303030u)));
+                } else {
+                    d0[r] = 0.0f; d1[r] = 0.0f;
+                    sc0a[r] = 0; sc1a[r] = 0; sc0b[r] = 0; sc1b[r] = 0;
+                    w0a[r] = 0; w1a[r] = 0; w0b[r] = 0; w1b[r] = 0;
+                }
+            }
+
+            const int lt_off = tw * NT;
+#pragma unroll
+            for (int lt = 0; lt < NT; ++lt) {
+                const int s_lt = lt_off + lt;
+                const int x0a = sx_q[s_lt][s0a][w8];
+                const int x1a = sx_q[s_lt][s1a][w8];
+                const float dx0a = __half2float(sx_d[s_lt][s0a]);
+                const float dx1a = __half2float(sx_d[s_lt][s1a]);
+                const int x0b = sx_q[s_lt][s0b][w8];
+                const int x1b = sx_q[s_lt][s1b][w8];
+                const float dx0b = __half2float(sx_d[s_lt][s0b]);
+                const float dx1b = __half2float(sx_d[s_lt][s1b]);
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    float s0 = 0.0f;
+                    s0 += dx0a * q6k_i2f_small(__dp4a(w0a[r], x0a, 0) * sc0a[r]);
+                    s0 += dx1a * q6k_i2f_small(__dp4a(w1a[r], x1a, 0) * sc1a[r]);
+                    float s1 = 0.0f;
+                    s1 += dx0b * q6k_i2f_small(__dp4a(w0b[r], x0b, 0) * sc0b[r]);
+                    s1 += dx1b * q6k_i2f_small(__dp4a(w1b[r], x1b, 0) * sc1b[r]);
+                    float sw_v = 0.0f;
+                    sw_v += d0[r] * s0;
+                    sw_v += d1[r] * s1;
+                    acc[r][lt] = (w == 0) ? sw_v : __fadd_rn(acc[r][lt], sw_v);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tok_base < T) {
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (row_ok[r]) {
+                const int gr = row_gr[r];
+#pragma unroll
+                for (int lt = 0; lt < NT; ++lt) {
+                    const int t = tok_base + lt;
+                    if (t < T) {
+                        float v = acc[r][lt];
+                        v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+                        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+                        v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+                        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+                        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+                        if (iqs == 0) y[(size_t) t * (size_t) n_out + (size_t) gr] = v;
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void) weights; (void) xq; (void) y; (void) n_out; (void) T;
+#endif
+}
+
 // ---- CUDA sm_80+ 0.000000-ULP High-Bandwidth Swizzled INT8 TC Q8_0 Dense Kernel (n_in % 256 == 0, T=1..128) ----
 // Matches SmallTraits<Q80Block, 8> (native_q8_0_mmvq) bit-for-bit at full HBM bandwidth:
 //   - TW token warp groups x 8 b8 warps (256t for TW=1 BN<=32, 512t for TW=2 BN=64 -> 1 weight pass @ T=64!).
@@ -5960,9 +6190,9 @@ static bool dense_i8_tc_exact_cuda_hw_ok() {
         cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
         const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
         cudaFuncAttributes fa0{}, fa1{}, fa2{}, fa3{};
-        const bool ok = cudaFuncGetAttributes(&fa0, dense_i8_tc_q6k_exact_k2048_kernel<1, 8, 4, 8>) == cudaSuccess &&
+        const bool ok = cudaFuncGetAttributes(&fa0, dense_i8_tc_q6k_exact_k2048_wide_kernel) == cudaSuccess &&
                         fa0.binaryVersion >= 80 && fa0.ptxVersion >= 80 &&
-                        cudaFuncGetAttributes(&fa1, dense_i8_tc_q8_exact_swiz_kernel<1, 4, 2>) == cudaSuccess &&
+                        cudaFuncGetAttributes(&fa1, dense_i8_tc_q8_exact_swiz_kernel<2, 4, 2>) == cudaSuccess &&
                         fa1.binaryVersion >= 80 && fa1.ptxVersion >= 80 &&
                         cudaFuncGetAttributes(&fa2, dense_i8_tc_q8_exact_swiz_kernel<2, 4, 1>) == cudaSuccess &&
                         fa2.binaryVersion >= 80 && fa2.ptxVersion >= 80 &&
@@ -5995,9 +6225,9 @@ bool dense_i8_tc_mmvq_exact_cuda(int ggml_type, const void* weights, const void*
         } else if (T <= 32) {
             dense_i8_tc_q6k_exact_k2048_kernel<2, 4, 4, 8><<<dim3((unsigned) ((n_out + 7) / 8), 1u), 256, 0, s>>>(w, xq, y, n_out, T);
         } else {
-            const unsigned grid_m = (unsigned) ((n_out + 3) / 4);
+            const unsigned grid_m = (unsigned) ((n_out + 7) / 8);
             const unsigned grid_t = (unsigned) ((T + 63) / 64);
-            dense_i8_tc_q6k_exact_k2048_kernel<1, 8, 4, 8><<<dim3(grid_m, grid_t), 256, 0, s>>>(w, xq, y, n_out, T);
+            dense_i8_tc_q6k_exact_k2048_wide_kernel<<<dim3(grid_m, grid_t), 512, 0, s>>>(w, xq, y, n_out, T);
         }
         return cudaGetLastError() == cudaSuccess;
     }
@@ -6008,10 +6238,13 @@ bool dense_i8_tc_mmvq_exact_cuda(int ggml_type, const void* weights, const void*
             if (T <= 8)       dense_i8_tc_q8_exact_swiz_kernel<1, 1, 1><<<dim3(grid_m, 1u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
             else if (T <= 16) dense_i8_tc_q8_exact_swiz_kernel<1, 2, 1><<<dim3(grid_m, 1u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
             else if (T <= 32) dense_i8_tc_q8_exact_swiz_kernel<1, 4, 1><<<dim3(grid_m, 1u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
-            else              dense_i8_tc_q8_exact_swiz_kernel<2, 4, 1><<<dim3(grid_m, (unsigned) ((T + 63) / 64)), 512, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else if (n_out >= 2048) dense_i8_tc_q8_exact_swiz_kernel<2, 4, 1><<<dim3(grid_m, (unsigned) ((T + 63) / 64)), 512, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else              dense_i8_tc_q8_exact_swiz_kernel<1, 4, 1><<<dim3(grid_m, (unsigned) ((T + 31) / 32)), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else if (chunks == 8) {
             if (T <= 8)       dense_i8_tc_q8_exact_swiz_kernel<1, 1, 2><<<dim3(grid_m, 1u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
             else if (T <= 16) dense_i8_tc_q8_exact_swiz_kernel<1, 2, 2><<<dim3(grid_m, 1u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else if (T <= 32) dense_i8_tc_q8_exact_swiz_kernel<1, 4, 2><<<dim3(grid_m, 1u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else if (n_out >= 2048) dense_i8_tc_q8_exact_swiz_kernel<2, 4, 2><<<dim3(grid_m, (unsigned) ((T + 63) / 64)), 512, 0, s>>>(w, xq, y, n_in, n_out, T);
             else              dense_i8_tc_q8_exact_swiz_kernel<1, 4, 2><<<dim3(grid_m, (unsigned) ((T + 31) / 32)), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else {
             if (T <= 8)       dense_i8_tc_q8_exact_swiz_kernel<1, 1, 0><<<dim3(grid_m, 1u), 256, 0, s>>>(w, xq, y, n_in, n_out, T);
