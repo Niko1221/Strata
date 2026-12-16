@@ -91,6 +91,7 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/echoroute.hpp"
 #include "strata/kernels/route_prior.hpp"
 #include "strata/kernels/cvec.hpp"
 #ifdef STRATA_WITH_LOOP
@@ -910,6 +911,8 @@ Verifier::~Verifier() {
     if (h_commitd_) cudaFreeHost(h_commitd_);
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
+    if (echo_state_) cudaFree(echo_state_);
+    if (echo_hist_) cudaFree(echo_hist_);
     if (tap_file_) std::fclose(tap_file_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
     if (tap_dev_) cudaFree(tap_dev_);
@@ -1309,6 +1312,27 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
+    echo_cfg_ = strata::kernels::echoroute_from_env();
+    echo_last_end_ = -1;
+    if (echo_cfg_.enabled && (g.n_expert == 256 || g.n_expert == 512) && g.n_expert_used > 0 && g.n_expert_used <= 16) {
+        const size_t n_stage_layers = (size_t) (le_ - lb_);
+        const size_t state_bytes = n_stage_layers * (size_t) g.n_expert * sizeof(float);
+        const size_t hist_bytes = n_stage_layers * (size_t) max_t_ * (size_t) g.n_expert * sizeof(float);
+        if (cudaMalloc((void**) &echo_state_, state_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &echo_hist_, hist_bytes) != cudaSuccess ||
+            cudaMemset(echo_state_, 0, state_bytes) != cudaSuccess ||
+            cudaMemset(echo_hist_, 0, hist_bytes) != cudaSuccess) {
+            if (echo_state_) { cudaFree(echo_state_); echo_state_ = nullptr; }
+            if (echo_hist_) { cudaFree(echo_hist_); echo_hist_ = nullptr; }
+            echo_cfg_ = strata::kernels::EchoRouteConfig{};
+            err = "verify: STRATA_ECHOROUTE buffer allocation failed";
+            return false;
+        }
+        std::fprintf(stderr,
+                     "strata verify: STRATA_ECHOROUTE is ON (gamma=%g g_res=%g k_core=%d alpha=%g w_cap=%d res_gate=%d; changes routing)\n",
+                     (double) echo_cfg_.gamma, (double) echo_cfg_.g_res, echo_cfg_.k_core,
+                     (double) echo_cfg_.alpha, echo_cfg_.w_cap, echo_cfg_.res_gate ? 1 : 0);
+    }
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
     if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
@@ -3873,6 +3897,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool rsh_coop_done = false;
         moe_ac_done_[grp] = false;
 #ifdef STRATA_Q4_OPT
+        const bool echo_on = echo_cfg_.enabled && echo_state_ != nullptr && echo_hist_ != nullptr &&
+                             !batch_rec_ && !tree_rec_ && (NE == 256 || NE == 512) && K > 0 && K <= 16;
         bool plan_fused = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         if (ar_on() && dec_batch && !sh_fork && !rs_on_ && NE == 256 && K == 8 && N == 2048 && g.n_ff == 512 &&
@@ -4009,7 +4035,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return v == nullptr || v[0] == '\0' || v[0] != '0';
                     }();
                     const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
-                    if (ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+                    if (ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && !echo_on && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
                                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
@@ -4056,6 +4082,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       route_resident_cfg().margin, route_resident_cfg().lo, route_resident_cfg().hi,
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
+        }
+        // STRATA_ECHOROUTE (opt-in, changes routing): core-protected causal working-set and residency-aware selection.
+        if (echo_cfg_.enabled && echo_state_ != nullptr && echo_hist_ != nullptr && !batch_rec_ && !tree_rec_ &&
+            (NE == 256 || NE == 512) && K > 0 && K <= 16) {
+            const int64_t li = l - lb_;
+            echoroute_window(logits_ + tb * NE, hits_.d_res != nullptr ? hits_.d_res + l * g.n_expert : nullptr,
+                             echo_state_ + li * NE, echo_hist_ + (li * max_t_ + tb) * NE,
+                             ids_ + tb * K, w_ + tb * K, n, (int) NE, (int) K, echo_cfg_, cs);
         }
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
@@ -5247,6 +5281,9 @@ bool Verifier::capture_commit(std::string& err) {
             }
         }
         if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ok && echo_cfg_.enabled && echo_state_ != nullptr && echo_hist_ != nullptr) {
+            echoroute_commit_layers(echo_state_, echo_hist_, (int) (le_ - lb_), (int) g.n_expert, (int) MT, commit_, cs_);
+        }
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
@@ -5619,6 +5656,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!capture_commit_tree(err)) return false;
     } else {
         if (!capture_commit(err)) return false;
+    }
+    if (echo_cfg_.enabled && echo_state_ != nullptr && active_tree_ == nullptr &&
+        (pos0 == 0 || pos0 != echo_last_end_)) {
+        echoroute_reset(echo_state_, (int) (le_ - lb_), (int) g.n_expert, cs_);
     }
     const bool chain = chain_overlap();
     if (chain) {   // capture the next stage's window here, on this thread, so the helper only stages and launches
@@ -6801,6 +6842,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
             last_tokens_, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
     }
 #endif
+    if (echo_cfg_.enabled) echo_last_end_ = last_pos0_ + n_keep;
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
 }

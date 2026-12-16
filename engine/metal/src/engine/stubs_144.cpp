@@ -9,6 +9,7 @@
 
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
+#include "strata/kernels/echoroute.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -67,5 +68,15 @@ void resident_hits_plan(const int32_t*, int, int, const int32_t*, int, const uin
 }
 void route_tail_renorm(const int32_t*, float*, const int32_t*, int, int, int, int, void*) {
     strata::metal_engine::missing("strata::kernels::route_tail_renorm");
+}
+void echoroute_window(const float*, const int32_t*, float*, float*, int32_t*, float*, int, int, int,
+                      const EchoRouteConfig&, void*) {
+    strata::metal_engine::missing("strata::kernels::echoroute_window");
+}
+void echoroute_reset(float*, int, int, void*) {
+    strata::metal_engine::missing("strata::kernels::echoroute_reset");
+}
+void echoroute_commit_layers(float*, const float*, int, int, int, const int32_t*, void*) {
+    strata::metal_engine::missing("strata::kernels::echoroute_commit_layers");
 }
 }  // namespace strata::kernels
