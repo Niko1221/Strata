@@ -8,6 +8,9 @@ Two waves compare every token against an isolated GEN on the same topology.
 The staggered wave rotates clients, cancels one and immediately reuses its
 slot with a different prompt, only after BDONE. Suffix drafting is disabled
 and --spec-min-p is zero to exercise MTP even on low-confidence prompts.
+With two GPUs and KVarN, --inject rollback or --inject before-queue rejects
+one window on stage 1. Both the native rollback message and its ordered
+stdout acknowledgement must match before the replay can count as a pass.
 Any divergence needs investigation.
 """
 import argparse
@@ -18,6 +21,47 @@ from copy import copy
 from pathlib import Path
 
 import kv_parity as kv
+
+
+class RejectionProbe(kv.Engine):
+    """Use stdout for ordering. The two pipe readers can run in either order."""
+
+    def __init__(self, case, argv, env):
+        self.route = "piped" if case.groups > 1 else "serial"
+        self.before = case.inject == "before-queue"
+        self.rows = None
+        self.markers = []
+        switches = dict(env, STRATA_KV_BENCH="1", STRATA_KV_FAIL_STAGE="1")
+        if self.before:
+            switches["STRATA_KV_FAIL_BEFORE_QUEUE"] = "1"
+        super().__init__(case.exe, argv, switches, case.timeout)
+
+    def drain(self, pipe):
+        def capture():
+            for line in pipe:
+                if line.startswith("strata verify: injected stage "):
+                    self.markers.append(line.rstrip("\r\n"))
+                yield line
+        super().drain(capture() if pipe is self.p.stderr else pipe)
+
+    def read(self):
+        while True:
+            stamp, words = super().read()
+            if words[0] != "KV_REJECT":
+                if words[0] in ("BT", "BDONE"):
+                    kv.require(self.rows is not None, "slot output before injected rollback")
+                return stamp, words
+            kv.require(self.rows is None and len(words) == 3 and words[1] == self.route
+                       and re.fullmatch(r"[1-9][0-9]*", words[2]), "unexpected rejection marker")
+            self.rows = int(words[2])
+
+    def verify(self):
+        suffix = " (before queue)" if self.before else ""
+        expected = (f"strata verify: injected stage 1 rejection; rolled back {self.rows} "
+                    f"{self.route} rows on 2 stages{suffix}")
+        kv.require(self.rows is not None and self.markers == [expected],
+                   "missing or inconsistent injected rollback")
+        return dict(stage=1, route=self.route, rows=self.rows, before_queue=self.before)
 
 
 def workload(case):
@@ -138,7 +182,8 @@ def exercise(case, profile, jobs, answers=None):
     else:
         argv.extend(["--spec", "2"])  # Required by the Qwen4 native pack even without MTP.
     argv.extend(["--greedy", "--suffix-draft", "0", "--lookup-max-t", "0"])
-    engine = kv.Engine(case.exe, argv, env, case.timeout)
+    inject = answers is not None and case.inject
+    engine = RejectionProbe(case, argv, env) if inject else kv.Engine(case.exe, argv, env, case.timeout)
     ok = False
     try:
         info = engine.ready()
@@ -156,6 +201,8 @@ def exercise(case, profile, jobs, answers=None):
         ok = True
     finally:
         engine.close(ok)
+    if inject:
+        result[0]["rejection"] = engine.verify()
     kv.check_info(case, case.kv, info, "".join(engine.logs))
     return result
 
@@ -175,9 +222,12 @@ def main():
     parser.add_argument("--decode", type=int, default=128)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--no-mtp", dest="mtp", action="store_false")
+    parser.add_argument("--inject", choices=("rollback", "before-queue"))
     case = parser.parse_args()
     case.split = "" if case.split == "none" else case.split
     cuts = [int(x) for x in case.split.split(",")] if case.split else []
+    if case.inject and (not case.kv.startswith("kvarn") or len(cuts) != 1):
+        parser.error("injection needs KVarN on two stages")
     if (not re.fullmatch(r"int8|kvarn[2-8](/kvarn[2-8])?", case.kv) or
             len(case.gpus) != len(set(case.gpus)) or min(case.gpus) < 0 or
             len(case.gpus) != len(cuts) + 1 or sorted({0, *cuts, 40}) != [0, *cuts, 40] or

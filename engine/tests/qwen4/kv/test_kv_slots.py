@@ -92,3 +92,64 @@ def test_slot_contract(old, new, match):
     engine = Transcript(CANCEL.replace(old, new, 1).splitlines())
     with pytest.raises(slots.kv.Invalid, match=match):
         slots.wave(engine, JOBS, ANSWERS, True, True)
+
+
+def rejection(monkeypatch, lines, errors, route="piped", before=False):
+    from queue import Queue
+
+    def init(self, exe, argv, env, timeout):
+        self.lines = Queue()
+        self.timeout = timeout
+        self.begin()
+        self.logs = []
+        self.p = SimpleNamespace(stdout=lines, stderr=errors)
+        self.switches = env
+        self.drain(self.p.stdout)
+        self.drain(self.p.stderr)
+
+    monkeypatch.setattr(slots.kv.Engine, "__init__", init)
+    case = SimpleNamespace(groups=2 if route == "piped" else 1,
+                           inject="before-queue" if before else "rollback", exe=None, timeout=5)
+    return slots.RejectionProbe(case, [], {})
+
+
+@pytest.mark.parametrize("route", ["serial", "piped"])
+@pytest.mark.parametrize("before", [False, True])
+def test_injected_rollback(monkeypatch, route, before):
+    marker = f"strata verify: injected stage 1 rejection; rolled back 2 {route} rows on 2 stages"
+    if before:
+        marker += " (before queue)"
+    output = CANCEL.replace("BT 0 21", f"KV_REJECT {route} 2\nBT 0 21")
+    engine = rejection(monkeypatch, output.splitlines(), [marker + "\n"], route, before)
+    assert engine.switches["STRATA_KV_BENCH"] == engine.switches["STRATA_KV_FAIL_STAGE"] == "1"
+    assert engine.switches.get("STRATA_KV_FAIL_BEFORE_QUEUE") == ("1" if before else None)
+    engine.send = lambda cmd: None
+    slots.wave(engine, JOBS, ANSWERS, True, True)
+    assert engine.verify() == dict(stage=1, route=route, rows=2, before_queue=before)
+
+
+@pytest.mark.parametrize("lines", [
+    ["BT 0 21", "KV_REJECT piped 2"],
+    ["BT 0 21"],
+    ["KV_REJECT serial 2", "BT 0 21"],
+    ["KV_REJECT piped 0", "BT 0 21"],
+    ["KV_REJECT piped 2", "KV_REJECT piped 2", "BT 0 21"],
+])
+def test_reject_early_or_invalid_ack(monkeypatch, lines):
+    with pytest.raises(slots.kv.Invalid, match="before injected rollback|unexpected rejection"):
+        rejection(monkeypatch, lines, []).read()
+
+
+ROLLBACK = "strata verify: injected stage 1 rejection; rolled back 2 piped rows on 2 stages"
+
+
+@pytest.mark.parametrize("errors", [
+    [], [ROLLBACK, ROLLBACK], [ROLLBACK.replace("stage 1", "stage 0")],
+    [ROLLBACK + " (before queue)"], [ROLLBACK.replace("2 piped", "3 piped")],
+    [ROLLBACK.replace("piped", "serial")], [ROLLBACK.replace("2 stages", "1 stages")],
+])
+def test_reject_missing_or_inconsistent_stderr(monkeypatch, errors):
+    engine = rejection(monkeypatch, ["KV_REJECT piped 2", "BT 0 21"], errors)
+    engine.read()
+    with pytest.raises(slots.kv.Invalid, match="missing or inconsistent"):
+        engine.verify()
