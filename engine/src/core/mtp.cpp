@@ -2550,7 +2550,7 @@ bool MtpDrafter::prepare_chain(std::string& err) {
 }
 
 bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force,
-                              int n_out, int n_early, std::string& err) {
+                              int n_out, int n_early, std::string& err, double* private_ms, bool inject_failure) {
     const OnDevice on_device(device_);
     if (!decode_ready(err)) return false;   // the chain's step graphs read the 512 experts
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
@@ -2583,9 +2583,14 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     h_row_[0] = a;
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (private_ms && src_R_ && src_R_ != window_R_) {
+        err = "mtp: private draft requires a slot-local residual";
+        return false;
+    }
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
     bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
+    if (ok && private_ms && inject_failure) { err = "private draft injected failure"; return false; }
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {
         ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
@@ -2599,9 +2604,21 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
-    ms_draft += ms_since(t0);
-    ++rounds;
+    if (private_ms) *private_ms = ms_since(t0);
+    else {
+        ms_draft += ms_since(t0);
+        ++rounds;
+    }
     return true;
+}
+
+bool MtpDrafter::drain_failed_chain() {
+    const OnDevice on_device(device_);
+    // Failed launches can leave a partial graph without a recorded event.
+    const bool ok = cudaStreamSynchronize(cs_) == cudaSuccess;
+    chain_live_ = false;
+    chain_n_ = steps_seen_ = chain_early_ = 0;
+    return ok;
 }
 
 bool MtpDrafter::chain_extend(int n_out, std::string& err) {

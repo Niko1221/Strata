@@ -365,7 +365,7 @@ public:
     /// stage has prepared its rows. A nonnegative test stage rejects the window.
     bool commit_extended_slots(const int* rows, int count, int base, const int* keep, const int32_t* tokens,
                                const int64_t* pos, bool deferred, int fail_stage, std::string& err, bool before_queue = false,
-                               bool async = false);
+                               bool async = false, const std::function<bool()>& private_work = {});
     /// Queue the commit of that window's accepted prefixes on this stage's stream (no host wait): `keep` per slot ID,
     /// 1..the slot's rows.  `rows`, `S`, `hbase`, `tokens` and `pos` are the window's, as batch_launch_rows got them.
     /// Extended prompt rows are known before launch. Only after batch_poll reports
@@ -559,7 +559,7 @@ private:
     std::vector<KvGraphKey> slot_kv_keys_;
     bool check_slot_status(std::string& err) const;
     bool finish_extended_slots(const int* rows, int count, const int32_t* tokens, bool deferred,
-                               cudaError_t status, bool valid, bool reject, std::string& err);
+                               cudaError_t status, bool valid, bool reject, std::string& err, bool private_ok = true);
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]

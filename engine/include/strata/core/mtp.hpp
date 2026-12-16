@@ -209,8 +209,11 @@ public:
     /// The catch-up over T cells from `p` (as draft()), then `n_out` outputs from row `a`: output j is the chain's
     /// own pick, and step j (1 <= j <= n_force) takes force[j - 1] as its input token instead of output j - 1.
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
+    /// A private launch defers timing and round publication until the target commit succeeds.
+    /// inject_failure tests a partial submission before the completion event exists.
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
-                      int n_early, std::string& err);
+                      int n_early, std::string& err, double* private_ms = nullptr, bool inject_failure = false);
+    bool drain_failed_chain();
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
     /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
     /// may still be running or have ended; nothing else may have run on the drafter since.  Needs the chain launched

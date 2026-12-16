@@ -7011,7 +7011,8 @@ static bool slot_prefixes_valid(const int* rows, int count, const int* keep) {
 // The caller cannot advance, cache, or emit a slot until the final status check.
 bool Verifier::commit_extended_slots(const int* rows, int count, int base, const int* keep,
                                      const int32_t* tokens, const int64_t* pos, bool deferred,
-                                     int fail_stage, std::string& err, bool before_queue, bool async) {
+                                     int fail_stage, std::string& err, bool before_queue, bool async,
+                                     const std::function<bool()>& private_work) {
     struct Participant {
         Verifier* v;
         cudaGraphExec_t graph;
@@ -7091,11 +7092,18 @@ bool Verifier::commit_extended_slots(const int* rows, int count, int base, const
             return true;
         }
     }
-    return finish_extended_slots(rows, count, tokens, deferred, status, valid, reject, err);
+    // Only the post-release interval may host private work. Drain all
+    // participating streams even when the extra submission partially failed.
+    bool private_ok = true;
+    if (deferred && valid && !reject && fail_stage < 0 && private_work) {
+        try { private_ok = private_work(); }
+        catch (...) { private_ok = false; }
+    }
+    return finish_extended_slots(rows, count, tokens, deferred, status, valid, reject, err, private_ok);
 }
 
 bool Verifier::finish_extended_slots(const int* rows, int count, const int32_t* tokens, bool deferred,
-                                     cudaError_t status, bool valid, bool reject, std::string& err) {
+                                     cudaError_t status, bool valid, bool reject, std::string& err, bool private_ok) {
     for (Verifier* v = this; v; v = v->next_) {
         const OnDevice on(v->device_);
         const auto done = cudaStreamSynchronize(deferred ? v->slot_commit_stream_ : v->cs_);
@@ -7118,6 +7126,10 @@ bool Verifier::finish_extended_slots(const int* rows, int count, const int32_t* 
             if ((!t || rows[t] != rows[t - 1]) &&
                 !session_extended_kv_ok(*v->slots_[(size_t) rows[t]], err)) return invalidate();
     if (!valid) { err = "verify: accepted prefix is outside its slot group"; return false; }
+    if (!private_ok) {
+        if (err.empty()) err = "verify: private draft failed";
+        return invalidate();
+    }
     if (reject) return true;   // injected rejection, replay the window with the original PLE history
     for (Verifier* v = this; v; v = v->next_) if (v->ple_stage()) {
         const auto* verdict = deferred ? v->h_commitd_ : v->h_commitb_;

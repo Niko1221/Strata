@@ -4776,6 +4776,7 @@ int main(int argc, char** argv) {
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
+    bool homogeneous_sm86 = false;
     strata::spec::SuffixDrafter::set_v2_default(false);   // REVIEW-NV M3: the released suffix index unless the main card takes the #8211 defaults (below)
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
@@ -4794,6 +4795,9 @@ int main(int argc, char** argv) {
                        cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && m == m0 && n == n0;
             }
             if (same) {
+#if !defined(STRATA_USE_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__)
+                homogeneous_sm86 = nd >= 2 && m0 == 8 && n0 == 6;
+#endif
                 // STRATA_ADAPT_FETCH=2 for a card of 16 GiB or less: only a one-card run uses the switch (it is read once per process), so the engine's main card
                 // (STRATA_PRIMARY_DEVICE, as read below) decides; a card's memory is read without making a context on it
                 uint64_t main_vram = 0;
@@ -19860,6 +19864,15 @@ int main(int argc, char** argv) {
         // STRATA_PIPED_MTP: the last stage has picked for group gi's window (its slot's token and G.S - 1 proposals).
         // Judge the proposals, queue every stage's commit of the kept rows (each stage runs it before that group's next
         // window there: the same stream), emit them, and start drafting the next proposals.
+        // Only ordinary decode may draft privately while the released commits drain.
+        // Explicit switches cannot widen the measured device/format/shape gate.
+        const bool private_draft = strata::program::batch_groups::overlap_draft(
+            homogeneous_sm86 && multi_gpu, extended_slots && kv_policy.format == strata::kernels::KvExtFormat::Kvarn4,
+            pmtp, plk, n_pipe, o.batch, o.batch_groups, pm_drafts, std::getenv("STRATA_KV_OVERLAP_DRAFT"),
+            std::getenv("STRATA_SM86_PERF"));
+        const bool fail_private = private_draft && strata::kernels::kv_bench_enabled() &&
+            strata::program::batch_groups::switch_on(std::getenv("STRATA_KV_OVERLAP_FAIL"));
+        bool reported_overlap = false;
         auto pmtp_verdict = [&](PGroup& G, strata::core::Verifier& vk, const int32_t* outb) -> bool {
             auto is_eos = [&](int32_t y) {
                 return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -19867,9 +19880,19 @@ int main(int argc, char** argv) {
             // each slot of the group owns a contiguous block of the window's rows: its token, then its own proposals
             // (rd: prompt rows of a slot reading its turn; ended: the slot's request ended with this window; nx: the
             // token after a read block's last row)
-            struct Blk { int b = 0, f = 0, n = 0, keep = 1; bool rd = false, ended = false; int32_t nx = 0; };
+            struct Blk { int b = 0, f = 0, n = 0, keep = 1; bool rd = false, ended = false; int32_t nx = 0; double ms = 0; };
             std::vector<Blk> blks;
             std::vector<int> keep(bs.size(), 1);
+            bool overlap = private_draft && fail_stage < 0 && !G.forced && !G.fixed;
+            auto publish = [&](const Blk& blk) {
+                BSlot& sl = bs[(size_t)blk.b];
+                if (!blk.rd) {
+                    bt_accepted += blk.keep - 1;
+                    bt_tokens += blk.n - 1;   // (proposals checked)
+                    sl.drafts_off += blk.n - 1;   // #5890: the slot's own counters, for its BDONE
+                    sl.drafts_acc += blk.keep - 1;
+                }
+            };
             for (int t = 0; t < G.S;) {
                 const int b = G.rows[t];
                 const int f = t;
@@ -19888,12 +19911,7 @@ int main(int argc, char** argv) {
                        !is_eos(outb[f + blk.keep - 1]))
                     ++blk.keep;
                 keep[(size_t) b] = blk.keep;
-                if (!blk.rd) {
-                    bt_accepted += blk.keep - 1;
-                    bt_tokens += blk.n - 1;   // (proposals checked)
-                    sl.drafts_off += blk.n - 1;   // #5890: the slot's own counters, for its BDONE
-                    sl.drafts_acc += blk.keep - 1;
-                }
+                if (!private_draft) publish(blk);
                 if (plk && !blk.rd) {
                     // The policy's sample: the window's size and what it kept, in the slot's time since its last verdict
                     // (what a window of that size costs the conversation, the other group's turn included).  Not timed:
@@ -19910,6 +19928,14 @@ int main(int argc, char** argv) {
                     sl.t_round = now;
                     sl.caps = caps;
                     if (sl.w_lk) { ++bt_lk_windows; bt_lk_drafts += blk.n - 1; bt_lk_ok += blk.keep - 1; }
+                }
+                if (overlap) {
+                    if (blk.rd || !sl.active || sl.stop || sl.fly || pm_drafting[(size_t)b] ||
+                        sl.produced + blk.keep >= strata::core::slot_cap(sl.max_new, sl.hold) ||
+                        sl.p + blk.n + pm_drafts >= o.max_context || G.pos[f] != sl.p) overlap = false;
+                    for (int j = 0; j < blk.n; ++j)
+                        if (vk.nonfinite_in(f+j) || outb[f+j] < 0 || outb[f+j] >= n_vocab ||
+                            is_eos(outb[f+j]) || G.pos[f+j] != sl.p+j) overlap = false;
                 }
                 blks.push_back(blk);
             }
@@ -19932,9 +19958,33 @@ int main(int argc, char** argv) {
             }
             // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
             if (extended_slots && !G.forced) {
-                if (!ver.commit_extended_slots(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, true, -1, err)) {
+                std::function<bool()> submit;
+                if (overlap) submit = [&]() {
+                    for (Blk& blk : blks) {
+                        auto& draft = *slot_mtp[(size_t)blk.b];
+                        const strata::core::OnDevice on(draft.device());
+                        if (cudaStreamWaitEvent(draft.stream(), pm_copied[(size_t)blk.b], 0) != cudaSuccess ||
+                            !draft.chain_launch(blk.n, outb + blk.f, G.pos[blk.f], blk.keep - 1, nullptr, 0,
+                                                pm_drafts, 0, err, &blk.ms, fail_private)) return false;
+                    }
+                    return true;
+                };
+                if (!ver.commit_extended_slots(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, true, -1, err,
+                                               false, false, submit)) {
+                    if (overlap) for (const Blk& blk : blks) {
+                        const auto b = (size_t)blk.b;
+                        if (!slot_mtp[b]->drain_failed_chain()) err += " (draft drain failed)";
+                        bs[b].cached = bs[b].draft_ready = false;
+                        bs[b].tainted = true;
+                        pm_drafting[b] = 0;
+                    }
                     std::printf("ERR %s\n", err.c_str());
                     return false;
+                }
+                if (private_draft) for (const auto& blk : blks) publish(blk);
+                if (overlap && !reported_overlap && strata::kernels::kv_bench_enabled()) {
+                    std::fprintf(stderr, "strata: private draft overlap active\n");
+                    reported_overlap = true;
                 }
             } else for (int k = 0; k < n_pipe && !G.forced; ++k)
                 if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
@@ -20055,6 +20105,13 @@ int main(int argc, char** argv) {
                 if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)) continue;
                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
                 sl.draft_ready = false;
+                if (overlap) {
+                    auto& draft = *slot_mtp[(size_t)blk.b];
+                    draft.ms_draft += blk.ms;
+                    ++draft.rounds;
+                    pm_drafting[(size_t)blk.b] = 1;
+                    continue;
+                }
                 // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
                 int32_t nxt[strata::kernels::kVerifyMaxT] = {};
                 const int32_t* toks = outb + blk.f;

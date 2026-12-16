@@ -32,6 +32,22 @@ bg::Input in(int batch, int stages) {
 }  // namespace
 
 int main() {
+    check(bg::overlap_draft(true, true, true, false, 2, 4, 2, 1, nullptr, nullptr),
+          "SM86 KVarN4: overlap ordinary piped drafts by default");
+    check(!bg::overlap_draft(true, true, true, false, 2, 4, 2, 1, "0", nullptr) &&
+          !bg::overlap_draft(true, true, true, false, 2, 4, 2, 1, nullptr, "0"),
+          "either overlap or SM86 performance disable keeps serial draft submission");
+    check(!bg::overlap_draft(false, true, true, false, 2, 4, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, false, true, false, 2, 4, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, false, false, 2, 4, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, true, true, 2, 4, 2, 1, "1", nullptr),
+          "overlap cannot force other hardware, formats, draft-off or lookup");
+    check(!bg::overlap_draft(true, true, true, false, 3, 4, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, true, false, 2, 2, 2, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, true, false, 2, 4, 1, 1, "1", nullptr) &&
+          !bg::overlap_draft(true, true, true, false, 2, 4, 2, 2, "1", nullptr),
+          "overlap cannot force an unmeasured pipeline shape");
+
     std::printf("batch_groups_test\n");
     check(bg::disable_default_self_commit("1", nullptr) && !bg::disable_default_self_commit("1", "1") &&
           !bg::disable_default_self_commit("1", "0") && !bg::disable_default_self_commit("0", nullptr),
