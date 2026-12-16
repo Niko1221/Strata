@@ -1,13 +1,15 @@
-// metal/tests/expert_tap_test.cpp - the expert tap's file (src/engine/expert_tap.h): its layout, what one window publishes, the
+// src/core/expert_tap_test.cpp - the expert tap's file (strata/core/expert_tap.hpp): its layout, what one window publishes, the
 // running counts, and what is ignored.  No GPU and no model: the ids a window would log are made up here.  Exit 0 = every check passed.
-#include "../src/engine/expert_tap.h"
+#include "strata/core/expert_tap.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
-using namespace strata::metal_engine;
+using namespace strata::core;
 
 static int failures = 0;
 static void check(bool ok, const char* what) {

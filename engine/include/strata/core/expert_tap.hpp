@@ -1,7 +1,15 @@
-// metal/src/engine/expert_tap.h - the expert tap's file (STRATA_EXPERT_TAP=<file>, off by default): which experts every layer of
-// the last decode window routed, and a running count per (layer, expert).  Host code only, no Metal, so it is tested without a
-// device (metal/tests/expert_tap_test.cpp).  The window copies each layer's routed ids into a log buffer on the GPU (expert_tap.metal)
-// and hands that buffer to publish() after the window; nothing the window computes with is touched.
+// strata/core/expert_tap.hpp - the expert tap's file (STRATA_EXPERT_TAP=<file>, off by default): which experts every layer of
+// the last decode window routed, and a running count per (layer, expert).  Host code only, no GPU, so it is tested without a
+// device (src/core/expert_tap_test.cpp).
+//
+// Who does what.  The file and its counts belong to the shared host code: Verifier (src/core/verify.cpp) opens the file at init and
+// publishes after every decode window, one slot or batch slots, on whichever backend it runs.  A backend's part is the window's
+// log (ExpertLog below): every layer's routed ids of the last window, kept where the host can read them, because a window's layers
+// share one ids buffer and each layer's router overwrites it.
+//   Metal            the window copies each layer's ids into the log on the GPU (metal/kernels/expert_tap.metal)
+//   CUDA, HIP        no log yet: the setting is reported as not recorded and nothing else happens
+//   SYCL             has its own window code and does not read the setting
+// Windows: the file is mapped with POSIX calls, so open() fails there until it has a mapping of its own.
 //
 // The file (little-endian, every field naturally aligned), mapped MAP_SHARED so a reader sees it without a call into the engine:
 //   0   char[8]  "STXTAP1\0"
@@ -20,13 +28,16 @@
 // rejected afterwards, so the counts are "experts computed", a little more than "experts behind the final text".
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
-namespace strata::metal_engine {
+namespace strata::core {
 
 struct ExpertTapHead {
     char magic[8];
@@ -35,6 +46,13 @@ struct ExpertTapHead {
     int64_t last_pos;
 };
 static_assert(sizeof(ExpertTapHead) == 64, "the expert tap's header is 64 bytes");
+
+// A backend's log of the last decode window: ids[(l * max_rows + r) * topk + k] is the k-th expert layer l routed for row r, in
+// memory the host can read once the window has run.  ids == nullptr: the backend keeps no log.
+struct ExpertLog {
+    const int32_t* ids = nullptr;
+    int n_layers = 0, n_experts = 0, topk = 0, max_rows = 0;
+};
 
 class ExpertTap {
 public:
@@ -52,6 +70,9 @@ public:
     bool open(const char* path, int n_layers, int n_experts, int topk, int max_rows) {
         close();
         if (path == nullptr || path[0] == 0 || n_layers < 1 || n_experts < 1 || topk < 1 || max_rows < 1) return false;
+#if defined(_WIN32)
+        return false;
+#else
         const size_t len = file_bytes(n_layers, n_experts, topk, max_rows);
         const int fd = ::open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) return false;
@@ -69,10 +90,13 @@ public:
         std::memcpy(map_, &h, sizeof h);
         std::memset(map_ + sizeof h, 0xff, (size_t) 4 * n_ids());   // -1: no id yet
         return true;
+#endif
     }
 
     void close() {
+#if !defined(_WIN32)
         if (map_ != nullptr) ::munmap(map_, len_);
+#endif
         map_ = nullptr; len_ = 0;
     }
 
@@ -84,6 +108,9 @@ public:
     // above; only the first rows * topk values of each layer are read.  An id outside [0, n_experts) is published as it is and not
     // counted.  A window with no rows, or more than max_rows, is ignored.
     void publish(const int32_t* ids, int rows, int64_t pos0) {
+#if defined(_WIN32)
+        (void) ids; (void) rows; (void) pos0;   // never mapped on Windows (open() fails): nothing to write
+#else
         if (map_ == nullptr || ids == nullptr || rows < 1 || rows > rows_) return;
         ExpertTapHead* h = (ExpertTapHead*) map_;
         int32_t* last = (int32_t*) (map_ + sizeof(ExpertTapHead));
@@ -104,6 +131,7 @@ public:
         ++h->windows;
         h->rows += (uint64_t) rows;
         __atomic_store_n(&h->seq, h->seq + 1, __ATOMIC_RELEASE);   // even: consistent
+#endif
     }
 
 private:
@@ -112,4 +140,4 @@ private:
     int nl_ = 0, ne_ = 0, topk_ = 0, rows_ = 0;
 };
 
-}   // namespace strata::metal_engine
+}   // namespace strata::core
