@@ -40,6 +40,20 @@ test('nextPinnedScrollTop only advances downward while streaming (#9893)', () =>
   assert.equal(f.nextPinnedScrollTop({ scrollHeight: 2000, scrollTop: 1400, clientHeight: 800 }, false), 1200);
 });
 
+test('explicit return to bottom followed by an immediate update stays pinned and reaches the new bottom (#9893)', async () => {
+  // 1) Reader scrolled up while streaming -> unpinned
+  assert.equal(f.followAfterScroll(120, true, 20, true), false);
+  // 2) Reader wheels back down to the actual bottom within INPUT_WINDOW_MS -> pinned again
+  const pinnedAfterReturn = f.followAfterScroll(0, false, 20, true);
+  assert.equal(pinnedAfterReturn, true);
+  // 3) One immediate update arrives inside INPUT_WINDOW_MS (old bottom 3818 -> new bottom 5719)
+  assert.equal(f.nextPinnedScrollTop({ scrollHeight: 6519, scrollTop: 3818, clientHeight: 800 }, true), 5719);
+  // 4) In Chat.tsx, ResizeObserver retains INPUT_WINDOW_MS while the already-pinned content effect does not skip it
+  const chat = await readFile(new URL('../src/screens/Chat.tsx', import.meta.url), 'utf8');
+  assert.match(chat, /if \(pinned\.current && Date\.now\(\) - readerInput\.current > INPUT_WINDOW_MS\) \{\s*const next = nextPinnedScrollTop\(el, streamingRef\.current\);/);
+  assert.match(chat, /if \(pinned\.current \|\| sent\) \{\s*if \(sent\) \{\s*scrollToLatest\(\);\s*\}\s*else \{\s*(?:\/\/[^\n]*\n\s*)*const next = nextPinnedScrollTop\(el, streamingRef\.current\);\s*if \(next !== null\)\s*el\.scrollTop = next;\s*\}\s*\}/);
+});
+
 test('the page growing under a following reader does not make the chat let go', () => {
   // no input from the reader for a while, a few lines of the answer arrived: keep following
   assert.equal(f.followAfterScroll(80, true, 5_000), true);
