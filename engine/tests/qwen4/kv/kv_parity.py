@@ -10,6 +10,13 @@ and near the context limit. --corpus accepts a JSON array of public Qwen4 token
 IDs, cycled after a distinct per-client marker. Default synthetic IDs measure
 load only. Keep build, hardware, memory and quality evidence alongside results.
 
+For exact natural inputs use --mode warm --prompt-set FILE.json instead of
+--corpus. Supply {"timed":[...],"warmup":[...],"warmup_decode":128} with one
+public token-ID array per slot in each list, including chat template tokens.
+Each list must have uniform prompt lengths. Timed lengths must match --prompt.
+Repeat this fixed workload unchanged in isolated processes. Use --arrival
+staggered --stagger 0.1 to stagger both phases. Inputs are never printed.
+
 Each round rotates the launch order. Warm runs prime with a different prompt.
 Reuse pins the desired prefix before a different two-token suffix. --arrival serial runs the slots one at a
 time, without making a concurrency claim. ITL uses native token line arrivals.
@@ -73,11 +80,14 @@ def fields(words):
     return dict(word.split("=", 1) for word in words if "=" in word)
 
 
+MODEL_PATHS = {"--native", "--pack", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--mtp"}
+
+
 def command(profile, case, kv):
     """Allow only benchmark inputs from the preset. Never launch its wrapper."""
     flags = {"--vision", "--no-prefill-borrow", "--mmap-experts", "--batch-mtp"}
-    paths = {"--pack", "--native-dense-gguf", "--ple-gguf", "--expert-profile"}
-    values = paths | {"--native", "--expert-cache", "--prefill", "--vram-reserve-mib", "--kv", "--spec",
+    paths = MODEL_PATHS - {"--mtp"}
+    values = paths | {"--expert-cache", "--prefill", "--vram-reserve-mib", "--kv", "--spec",
                       "--max-context", "--rope-scaling", "--rope-scale", "--yarn-orig-ctx",
                       "--ple-io", "--kv-resident", "--conversation-cache-mib", "--batch-groups"}
     options = {}
@@ -88,7 +98,8 @@ def command(profile, case, kv):
         require(key in flags or (isinstance(value, str) and not value.startswith("--")),
                 "invalid profile value")
         options[key] = value
-    require(paths <= options.keys() and options["--kv"] == "int8", "expected INT8 GGUF preset")
+    require(paths - {"--native"} <= options.keys() and options.get("--kv") == "int8",
+            "expected INT8 GGUF preset")
     require(profile.get("user_args", []) in ([], ["--kv-resident", options["--kv-resident"]]),
             "unexpected preset overrides")
     for key in ("--spec", "--batch-groups", "--batch-mtp"):
@@ -113,17 +124,21 @@ def command(profile, case, kv):
             options["--batch-mtp"] = None
     options["--conversation-cache-min-tokens"] = "1024"
     if case.mtp:
-        options.update({"--mtp": profile["qwen4_mtp"], "--spec": "2", "--spec-min-p": "0.5"})
+        options.update({"--mtp": profile.get("qwen4_mtp"), "--spec": "2", "--spec-min-p": "0.5"})
     env = {"CUDA_VISIBLE_DEVICES": ",".join(map(str, case.gpus)),
            "STRATA_BATCH_MTP": "0", "STRATA_PIPED_MTP": str(int(case.mtp and case.groups > 1)),
            "STRATA_FILE_RELEASE": "1", "STRATA_KV_BENCH": str(int(not case.legacy))}
     argv = ["--serve"]
     public = {}
     for key, value in options.items():
+        if key in MODEL_PATHS:
+            require(isinstance(value, str) and value.strip() and not value.startswith("--")
+                    and not any(c in value for c in "\r\n\0") and Path(value).name not in ("", ".."),
+                    f"invalid {key} path")
         argv.append(key)
         if value is not None:
             argv.append(value)
-        public[key] = Path(value).name if key in paths | {"--mtp"} else value
+        public[key] = Path(value).name if key in MODEL_PATHS else value
     return argv, env, public
 
 
@@ -419,6 +434,32 @@ def solo_drafts(row, logs, warmed):
             0 <= row["mtp_accepted"] <= row["mtp_proposed"], "unverified MTP drafting")
 
 
+def load_prompt_set(case):
+    data = json.loads(case.prompt_set.read_text(encoding="utf-8-sig"))
+    require(isinstance(data, dict) and set(data) == {"timed", "warmup", "warmup_decode"},
+            "expected timed, warmup and warmup_decode")
+    cap = data["warmup_decode"]
+    require(type(cap) is int and cap >= 2, "invalid warmup decode cap")
+    encoded = []
+    for name in ("timed", "warmup"):
+        rows = data[name]
+        require(isinstance(rows, list) and len(rows) == case.slots, "expected one prompt per slot")
+        require(all(isinstance(row, list) and len(row) >= 2 and
+                    all(type(t) is int and 0 <= t < 2**31 for t in row) for row in rows),
+                "invalid public token IDs")
+        size = len(rows[0])
+        require(all(len(row) == size for row in rows), "unequal prompt lengths")
+        if name == "timed":
+            require(size == case.prompt, "timed prompt length mismatch")
+        else:
+            require(size + cap + 2 <= case.context, "warmup exceeds context")
+            case.warmup_prompt = size
+            case.warmup_decode = cap
+        encoded.append([",".join(map(str, row)) for row in rows])
+    require(len(set(encoded[0] + encoded[1])) == 2 * case.slots, "duplicate exact prompts")
+    return encoded
+
+
 def prompts(case, corpus, index, warm=False):
     size = case.prompt
     if warm and case.mode == "reuse":
@@ -452,7 +493,7 @@ def run(case, profile, record, timed, prime):
         if prime:
             record["warmup"] = []
             pin = case.prompt - case.suffix if case.mode == "reuse" else 0
-            requests(engine, case, prime, case.decode, record["warmup"], pin=pin)
+            requests(engine, case, prime, case.warmup_decode, record["warmup"], pin=pin)
         before = {} if case.legacy else engine.stats()
         requests(engine, case, timed, case.decode, record["rows"])
         if not case.legacy:
@@ -558,7 +599,9 @@ def parse_args(argv=None):
     parser.add_argument("--exclude", action="append", choices=["q4_0", "k8v4", "fp8", "fp16"],
                         default=[], help="excluding a quantized control leaves the run unqualified")
     parser.add_argument("--legacy", action="store_true")
-    parser.add_argument("--corpus", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--corpus", type=Path)
+    source.add_argument("--prompt-set", type=Path, help="fixed natural warmup and measured token arrays")
     parser.add_argument("--timeout", type=int, default=3600,
                         help="deadline in seconds per startup, request round (including writes), or stats call")
     parser.add_argument("--rounds", type=int, required=True, help="under 40 gives smoke data only")
@@ -578,6 +621,9 @@ def parse_args(argv=None):
     parser.add_argument("--resident", type=int, default=196608)
     parser.add_argument("--no-mtp", dest="mtp", action="store_false")
     c = parser.parse_args(argv)
+    if c.prompt_set and c.mode != "warm":
+        parser.error("--prompt-set requires --mode warm")
+    c.warmup_decode = c.decode
     if c.split == "none":
         c.split = ""
     if not re.fullmatch(r"kvarn[2-8](/kvarn[2-8])?", c.candidate):
@@ -609,17 +655,43 @@ def digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def native_shards(path):
+    """Match gguf_split_paths before resolving symlinks, starting from any shard."""
+    split = re.search(r"-([0-9]{5})-of-([0-9]{5})\.gguf\Z", path.name)
+    if not split or not 1 <= int(split[1]) <= int(split[2]):
+        yield path
+        return
+    for number in range(1, int(split[2]) + 1):
+        name = path.name[:split.start(1)] + f"{number:05d}" + path.name[split.end(1):]
+        shard = path.with_name(name)
+        try:
+            with shard.open("rb"):
+                pass
+        except OSError:
+            raise Invalid(f"missing or unreadable --native shard {number} of {split[2]}") from None
+        yield shard
+
+
 def identity(case, profile):
     """Only the opaque comparison value is saved. Do not persist private paths or GPU IDs."""
     args, switches, _ = command(profile, case, case.candidate)
     inputs = [case.exe, case.profile, Path(__file__)]
-    if case.corpus:
-        inputs.append(case.corpus)
-    for option in ("--pack", "--ple-gguf", "--native-dense-gguf", "--expert-profile", "--mtp"):
+    if case.corpus or case.prompt_set:
+        inputs.append(case.corpus or case.prompt_set)
+    for option in sorted(MODEL_PATHS):
         if option in args:
-            inputs.append(case.exe.parent / args[args.index(option) + 1])
+            path = case.exe.parent / args[args.index(option) + 1]
+            require(path.is_file() or (option in ("--pack", "--mtp") and path.is_dir()),
+                    f"missing or invalid {option} input")
+            if option == "--native":
+                inputs.extend(native_shards(path))
+            else:
+                inputs.append(path)
     metadata = []
     for path in inputs:
+        if path.is_dir():
+            require(any(path.iterdir()), "empty model directory")
+            metadata.append(str(path.resolve()))
         for item in sorted(path.rglob("*")) if path.is_dir() else [path]:
             if item.is_dir():
                 continue
@@ -638,8 +710,8 @@ def identity(case, profile):
 def campaign(case, profile):
     # File contents for executable and small inputs. Model files are immutable by contract.
     files = [case.exe, Path(__file__)]
-    if case.corpus:
-        files.append(case.corpus)
+    if case.corpus or case.prompt_set:
+        files.append(case.corpus or case.prompt_set)
     contents = []
     for path in files:
         checksum = hashlib.sha256()
@@ -678,6 +750,10 @@ def validate_arm(case, profile, row, kv, index, day, previous):
     _, switches, args = command(profile, case, kv)
     require(row["args"] == args and row["switches"] == switches, "changed engine settings")
     validate_rows(case, row["rows"])
+    if case.prompt_set:
+        warm = argparse.Namespace(**vars(case))
+        warm.prompt, warm.decode = case.warmup_prompt, case.warmup_decode
+        validate_rows(warm, row["warmup"])
     for slot, r in enumerate(row["rows"]):
         times = [r["dispatch"], *r["tokens"], r["end"]]
         require(r["slot"] == slot and r["finish"] == "length" and all(math.isfinite(t) for t in times)
@@ -727,6 +803,7 @@ def main():
     require(isinstance(ids, list) and ids and all(type(x) is int and x >= 0 for x in ids),
             "expected a JSON array of public token IDs")
     corpus = list(map(str, ids))
+    exact = load_prompt_set(case) if case.prompt_set else None
     formats = formats_for(case)
     records = {kv: [] for kv in formats}
     header = campaign(case, profile)
@@ -762,8 +839,11 @@ def main():
                 duration = previous - first
                 budget = max(budget, math.ceil(duration.total_seconds() * 1.2))
         for index in range(len(saved) // len(formats), case.rounds):
-            timed = prompts(case, corpus, index)
-            prime = prompts(case, corpus, index, True) if case.mode != "cold" else None
+            if exact:
+                timed, prime = exact
+            else:
+                timed = prompts(case, corpus, index)
+                prime = prompts(case, corpus, index, True) if case.mode != "cold" else None
             start = utc()
             if not can_start(start, budget):
                 emit(dict(status="incomplete", reason="day_boundary"))

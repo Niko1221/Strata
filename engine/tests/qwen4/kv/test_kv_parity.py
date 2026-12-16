@@ -17,7 +17,7 @@ def case(*args):
 
 
 def profile():
-    return dict(args=["--pack", "demo/pack", "--native", "demo", "--native-dense-gguf", "demo/trunk",
+    return dict(args=["--pack", "demo/pack", "--native", "demo/native", "--native-dense-gguf", "demo/trunk",
                       "--ple-gguf", "demo/ple", "--expert-profile", "demo/experts", "--kv", "int8",
                       "--spec", "2", "--kv-resident", "196608", "--batch-mtp", "--batch-groups", "2",
                       "--prefill", "256", "--max-context", "524288", "--vision"],
@@ -30,6 +30,7 @@ def test_profile_and_pair():
     assert cmd.count("--kv-resident") == cmd.count("--spec") == 1
     assert public["--layer-split"] == "22" and public["--batch"] == "4"
     assert public["--pack"] == "pack" and public["--mtp"] == "mtp"
+    assert public["--native"] == "native" and "demo/" not in str(public)
     assert env["STRATA_PIPED_MTP"] == "1" and env["STRATA_BATCH_MTP"] == "0"
     single = case("--gpus", "1", "--split", "none", "--groups", "1", "--slots", "1",
                   "--no-mtp", "--resident", "0", "--tail", "0")
@@ -342,7 +343,7 @@ def campaign(tmp_path, monkeypatch):
     c = case("--rounds", "2")
     c.exe = tmp_path / "engine"
     c.exe.write_bytes(b"build")
-    for path in ("pack", "trunk", "ple", "experts", "mtp"):
+    for path in ("pack", "native", "trunk", "ple", "experts", "mtp"):
         (tmp_path / "demo").mkdir(exist_ok=True)
         (tmp_path / "demo" / path).write_bytes(b"fixture")
     c.output = tmp_path / "original.jsonl"
@@ -400,7 +401,7 @@ def test_restart_partial_round(campaign):
         bench.main()
 
 
-@pytest.mark.parametrize("change", ["rounds", "build", "gpu", "profile", "settings", "control",
+@pytest.mark.parametrize("change", ["rounds", "build", "gpu", "profile", "settings", "control", "native",
                                    "removed", "duplicate", "timing", "other", "completed"])
 def test_resume_rejects_mismatches(campaign, change, monkeypatch):
     c, runs, _ = campaign
@@ -416,6 +417,8 @@ def test_resume_rejects_mismatches(campaign, change, monkeypatch):
         monkeypatch.setattr(bench.subprocess, "check_output", lambda *a, **kw: "other")
     if change == "profile":
         c.profile.write_text(c.profile.read_text() + "\n")
+    if change == "native":
+        (c.exe.parent / "demo" / "native").write_bytes(b"changed model")
     if change == "settings":
         c.stagger = .2
     if change == "control":
@@ -482,3 +485,110 @@ def test_reject_crossing_midnight_and_failed_prefix(campaign):
     checkpoint(c, lines[:-1])
     with pytest.raises(bench.Invalid, match="failed"):
         bench.main()
+
+
+@pytest.mark.parametrize("key", sorted(bench.MODEL_PATHS))
+def test_model_path_validation(campaign, key):
+    c, _, _ = campaign
+    p = profile()
+
+    def set_path(value):
+        if key == "--mtp":
+            p["qwen4_mtp"] = value
+        else:
+            p["args"][p["args"].index(key) + 1] = value
+
+    for value in (None, "", "--flag", "bad\npath"):
+        set_path(value)
+        with pytest.raises(bench.Invalid):
+            bench.command(p, c, "int8")
+    set_path("missing")
+    with pytest.raises(bench.Invalid, match="missing or invalid"):
+        bench.identity(c, p)
+
+
+def exact_set(c):
+    c.mode = "warm"
+    c.prompt_set = c.exe.parent / "workshop.json"
+    data = dict(timed=[[i, *([190007] * (c.prompt - 1))] for i in range(c.slots)],
+                warmup=[[i, 5, 6, 7] for i in range(c.slots)], warmup_decode=2)
+    c.prompt_set.write_text(json.dumps(data), encoding="utf8")
+    return data
+
+
+def test_exact_prompts_round_trip(campaign, monkeypatch):
+    c, _, _ = campaign
+    data = exact_set(c)
+    c.arrival = "staggered"
+    simulated = bench.run
+
+    def verify(c, p, record, timed, prime):
+        for role, prompts in (("timed", timed), ("warmup", prime)):
+            assert [list(map(int, s.split(","))) for s in prompts] == data[role]
+        assert c.warmup_decode == 2 and c.warmup_prompt == 4
+        simulated(c, p, record, timed, prime)
+        record["warmup"] = [dict(r, tokens=[.5, 1], prompt=4, fresh=4) for r in record["rows"]]
+
+    monkeypatch.setattr(bench, "run", verify)
+    assert bench.main() == 0
+    result = read(c.output)
+    assert result[-1]["status"] == "smoke"
+    assert result[0]["case"]["warmup_decode"] == 2
+    assert "190007" not in str(result[0]["case"])
+    checkpoint(c, result[:-1])
+    data["timed"][0][1] += 1
+    c.prompt_set.write_text(json.dumps(data), encoding="utf8")
+    with pytest.raises(bench.Invalid, match="changed campaign"):
+        bench.main()
+
+
+def test_reject_invalid_prompt_sets(campaign):
+    c, _, _ = campaign
+    for edit in ("duplicates", "unequal", "length", "wrong_slots", "not_id", "overflow"):
+        data = exact_set(c)
+        if edit == "duplicates":
+            data["timed"][0] = data["timed"][1]
+        elif edit == "unequal":
+            data["warmup"][1].append(42)
+        elif edit == "length":
+            data["timed"] = [row[:-1] for row in data["timed"]]
+        elif edit == "wrong_slots":
+            data["warmup"].pop()
+        elif edit == "not_id":
+            data["timed"][0][1] = False
+        else:
+            data["warmup_decode"] = c.context
+        c.prompt_set.write_text(json.dumps(data), encoding="utf8")
+        with pytest.raises(bench.Invalid):
+            bench.load_prompt_set(c)
+
+
+def test_exact_prompt_cli():
+    with pytest.raises(SystemExit):
+        case("--prompt-set", "x")
+    with pytest.raises(SystemExit):
+        case("--mode", "warm", "--prompt-set", "x", "--corpus", "x")
+
+
+@pytest.mark.parametrize("chosen", [0, 1])
+def test_native_shard_identity(campaign, chosen):
+    c, _, _ = campaign
+    paths = [c.exe.parent / "demo" / f"model-{i:05d}-of-00002.gguf" for i in (1, 2)]
+    p = profile()
+    p["args"][p["args"].index("--native") + 1] = str(paths[chosen])
+    paths[chosen].write_bytes(b"x")
+    with pytest.raises(bench.Invalid, match="missing or unreadable --native shard"):
+        bench.identity(c, p)
+    sibling = paths[1 - chosen]
+    sibling.write_bytes(b"x")
+    assert list(bench.native_shards(paths[chosen])) == paths
+    original = bench.identity(c, p)
+    sibling.write_bytes(b"xy")
+    assert bench.identity(c, p) != original
+
+
+@pytest.mark.parametrize("name", ["model-1-of-2.gguf", "model-00000-of-00001.gguf",
+                                  "model-00003-of-00002.gguf", "model-00001-of-00002.GGUF"])
+def test_native_single_file_suffix(tmp_path, name):
+    path = tmp_path / name
+    assert list(bench.native_shards(path)) == [path]
