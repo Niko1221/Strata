@@ -390,7 +390,10 @@ int main() {
         const SessionFileIdentity corrected{id.model, session_config_fingerprint(serial)};
         check(corrected.config != before_fix.config, "same-version MTP terminal repair changes the identity");
         c.mtp_window = serial.mtp_window = -1;
-        check(session_config_fingerprint(c) == session_config_fingerprint(serial), "the M0 fingerprint is preserved");
+        // The unpatched engine's digest for the M0 fixture above.
+        check(session_config_fingerprint(c) == 0xe4b4626c4cf7fa9dull, "the M0 fingerprint is preserved");
+        check(session_config_fingerprint(serial) != session_config_fingerprint(c),
+              "an explicitly negative MTP window still takes the repair marker");
         const fs::path legacy = dir / "legacy-mtp.bin", current = dir / "current-mtp.bin";
         check(session_file_write(legacy.string(), original, before_fix, written, error), "write a same-version legacy session");
         check(rejects(legacy, corrected, "config"), "the corrected identity refuses a legacy session");
