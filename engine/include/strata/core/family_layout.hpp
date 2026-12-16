@@ -86,11 +86,17 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         num("leading_dense_block_count", dense);
         g.n_dense_layers = dense;
         num("feed_forward_length", g.n_ff_dense);
+        num("expert_shared_count", g.n_expert_shared);
+        num("expert_gating_func", g.expert_gating_func);
+        if (const strata::MetaValue* v = meta.get(p + "expert_weights_norm"))
+            if (v->is_num()) g.expert_weights_norm = v->num() != 0.0;
+        if (const strata::MetaValue* v = meta.get(p + "expert_weights_scale"))
+            if (v->is_num()) g.expert_weights_scale = v->num();
         g.qsa_interval = 1;                 // every layer is full attention (n_gdn_layers() becomes 0)
         g.hc = g.hc_lr = 0;
         g.idx_q_heads = g.idx_key_dim = 0;
         g.n_mtp_layers = 0;
-        g.n_ff_shexp = g.n_ff;              // official files: the shared expert has the routed width
+        g.n_ff_shexp = g.n_ff * g.n_expert_shared;   // llama.cpp: n_ff_exp * n_expert_shared
         g.ssm_state_size = g.ssm_k_heads = g.ssm_v_heads = g.ssm_d_conv = g.ssm_value_dim = g.ssm_conv_channels = 0;
         g.n_layers = block_count;
     } else {
@@ -113,7 +119,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     };
     if (g.family == strata::ModelFamily::MiniCPM5Moe) {
         if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
-            top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.n_ff_shexp <= 0 || g.n_ff_dense <= 0 ||
+            top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.n_expert_shared <= 0 || g.n_ff_shexp <= 0 ||
+            g.n_ff_dense <= 0 ||
             g.n_rot <= 0 || g.n_rot > g.head_dim ||
             g.n_dense_layers < 0 || g.n_dense_layers > g.n_layers || g.qsa_interval != 1)
             return bad("a geometry key is zero or out of range");

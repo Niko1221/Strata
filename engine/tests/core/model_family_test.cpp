@@ -106,7 +106,9 @@ std::vector<Kv> minicpm5_metadata(uint64_t vocab) {
                           fixture::u32(p + "feed_forward_length", 8192),
                           fixture::u32(p + "leading_dense_block_count", 1),
                           fixture::u32(p + "expert_shared_count", 1),
-                          fixture::u32(p + "expert_gating_func", 2)};
+                          fixture::u32(p + "expert_gating_func", 2),
+                          fixture::u32(p + "expert_weights_norm", 1),
+                          fixture::f32(p + "expert_weights_scale", 3.66f)};
     std::vector<std::string> tokens;
     for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
     kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
@@ -130,7 +132,9 @@ std::vector<Kv> minicpm5_tiny_metadata(uint64_t vocab) {
                           fixture::u32(p + "feed_forward_length", 16),
                           fixture::u32(p + "leading_dense_block_count", 1),
                           fixture::u32(p + "expert_shared_count", 1),
-                          fixture::u32(p + "expert_gating_func", 2)};
+                          fixture::u32(p + "expert_gating_func", 2),
+                          fixture::u32(p + "expert_weights_norm", 1),
+                          fixture::f32(p + "expert_weights_scale", 3.66f)};
     std::vector<std::string> tokens;
     for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
     kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
@@ -315,8 +319,10 @@ int main(int argc, char** argv) {
         const bool ok = geometry_of(mc, g, k, err);
         check(ok && g.family == strata::ModelFamily::MiniCPM5Moe && g.n_layers == 28 && g.n_embd == 2048 &&
                   g.n_head == 32 && g.n_head_kv == 2 && g.head_dim == 128 && g.n_rot == 128 && g.n_expert == 160 &&
-                  k == 16 && g.n_ff == 512 && g.n_ff_shexp == 512 && g.n_ff_dense == 8192 && g.n_dense_layers == 1 &&
-                  g.qsa_interval == 1 && g.n_gdn_layers() == 0 && !g.has_hyper_connections(),
+                  k == 16 && g.n_ff == 512 && g.n_expert_shared == 1 && g.n_ff_shexp == 512 &&
+                  g.n_ff_dense == 8192 && g.n_dense_layers == 1 && g.qsa_interval == 1 && g.n_gdn_layers() == 0 &&
+                  g.expert_gating_func == 2 && g.expert_weights_norm &&
+                  std::abs(g.expert_weights_scale - 3.66) < 1e-6 && !g.has_hyper_connections(),
               "MiniCPM5 geometry reads: all attention, leading dense FFN, 160 experts top-16" + (ok ? std::string() : ": " + err));
         std::vector<Kv> missing = minicpm5_metadata(8);
         for (auto it = missing.begin(); it != missing.end(); ++it)
@@ -344,7 +350,9 @@ int main(int argc, char** argv) {
         std::string err;
         const bool ok = geometry_of(tiny, g, k, err);
         check(ok && g.family == strata::ModelFamily::MiniCPM5Moe && g.n_layers == 2 && g.n_dense_layers == 1 &&
-                  g.n_ff == 8 && g.n_ff_dense == 16,
+                  g.n_ff == 8 && g.n_expert_shared == 1 && g.n_ff_shexp == 8 && g.n_ff_dense == 16 &&
+                  g.expert_gating_func == 2 && g.expert_weights_norm &&
+                  std::abs(g.expert_weights_scale - 3.66) < 1e-6,
               "MiniCPM5 tiny geometry: one dense FFN, MoE FF 8, dense FF 16" + (ok ? std::string() : ": " + err));
         std::vector<Tensor> ts = tensors_of(g);
         const fs::path model = d.path / "minicpm5-tiny-layout.gguf";

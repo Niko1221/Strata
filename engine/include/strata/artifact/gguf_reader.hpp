@@ -788,6 +788,7 @@ inline std::string check_architecture_minicpm5(const GgufFile& g) {
         "minicpm5_moe.feed_forward_length",
         "minicpm5_moe.leading_dense_block_count", "minicpm5_moe.expert_shared_count",
         "minicpm5_moe.expert_gating_func",
+        "minicpm5_moe.expert_weights_norm", "minicpm5_moe.expert_weights_scale",
     };
     for (const char* k : nums) {
         const MetaValue* v = g.get(k);
