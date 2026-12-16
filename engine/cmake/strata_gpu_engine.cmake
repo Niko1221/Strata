@@ -1062,6 +1062,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+      add_executable(fused_gr_pair_test src/kernels/fused_gr_pair_test.cpp)
+      target_include_directories(fused_gr_pair_test PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(fused_gr_pair_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME fused_gr_pair_test COMMAND fused_gr_pair_test)
+      set_tests_properties(fused_gr_pair_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
     # #6714 / #6713: the Q8_0 hyper-connection Tensor Core reads (sm_80+) on a real card; a trapping kernel or a wrong read fails the test
     # (it also runs clean under compute-sanitizer --tool memcheck). 1 iteration, T = 1..8.
     foreach(_mode "1;0" "2;0" "0;1" "0;2")

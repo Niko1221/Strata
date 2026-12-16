@@ -2368,6 +2368,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
             if (batch_rec_ && qsa_kv_extended() && qcnt_ && n > 1) {
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+                const int mid = run_end(tb, te, true);
+                if (mid < te && run_end(mid, te, true) == te &&
+                    fused_gr_read_pair(fa, mid - tb, te - mid, xn_ + (size_t) tb * HC * N, cs)) return true;
+#endif
                 // Retain the isolated read width for every slot. Coalescing
                 // other sequences into this fused Q8 read changes rounding.
                 bool q8 = true;
