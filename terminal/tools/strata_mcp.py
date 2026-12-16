@@ -969,7 +969,13 @@ class Strata:
                 "expert_slots": qwen4_fit.gguf_expert_slots(None if unified else vram_gib) if qwen4_family.is_gguf_build(build) else None, "expert_slots_total": qwen4_fit.GGUF_EXPERT_SLOTS_TOTAL if qwen4_family.is_gguf_build(build) else None, "quant_hint": qwen4_family.gguf_hint(build, backend) if qwen4_family.is_gguf_build(build) else None,
                 "strata_floor_gib": qwen4_fit.strata_floor(build, backend), "update_hint": qwen4_family.tier_update_hint(build, backend, None if unified else vram_gib, ctx), "kv": kv_eff, "kv_stepped": kv_stepped, "kv_note": qwen4_fit.kv_step_note(build, kv_want, kv_eff, ctx) if kv_stepped else None, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_word(None, build, backend)[0], "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
                 "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name"), backend), "mtp_available": qwen4_family.mtp_ready(build, backend),
-                "dflash2_ready": qwen4_family.dflash2_ready(build, backend, [f"sm_{arch}"] if backend == "cuda" and arch else None),
+                "dflash2_ready": qwen4_family.dflash2_ready(build, backend, self._qwen4_df2_archs(backend, arch)),
+                # 0.2.33: the one line the Drafting menu shows beside a disabled DFlash2 entry (None where it can be chosen)
+                "dflash2_note": qwen4_family.dflash2_reason(build, backend, self._qwen4_df2_archs(backend, arch)),
+                # where it can be chosen but was measured slower than the MTP on this class of card (Pascal): one line beside the entry
+                "dflash2_hint": qwen4_family.dflash2_hint(build, backend, self._qwen4_df2_archs(backend, arch)),
+                # the tier runs on the main `strata` here (one request; AMD by the gated card classes, QWEN4_HIP_MAIN_CLASSES): the app turns the Read pictures box on for an AMD tier only then
+                "main_route": bool(qwen4_family.uses_main_converter(build, backend)) if build in qwen4_family.BUILDS else False,
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
                 # the word table choice (the kquants builds, GSQ-RCO-IQ3_S; [] elsewhere): each table's size and, for the full-precision one, the ONE line when this PC streams it from the drive
@@ -983,6 +989,17 @@ class Strata:
                 "parallel_ready": qwen4_family.parallel_offered(build, backend), "parallel_choices": list(qwen4_family.PARALLEL_CHOICES), "parallel_max": qwen4_family.PARALLEL_MAX,
                 "parallel_default": qwen4_family.parallel_for(build, None if unified else vram_gib, ctx, loop, backend=backend),
                 "notes": [*self._qwen4_notes(cards, backend, pick), *([qwen4_family.INTEL_TIER_NOTE] if qwen4_family.sycl_tier(build, backend) else [])]}
+
+    @staticmethod
+    def _qwen4_df2_archs(backend, arch) -> list | None:
+        """The card architecture the DFlash2 gate reads (drafting.qwen4_arch_ok): sm_NN on NVIDIA, the gfx name on AMD (its per-class gate, 0.2.33), None elsewhere or unknown."""
+        if not arch:
+            return None
+        if backend == "cuda":
+            return [f"sm_{arch}"]
+        if backend == "hip":
+            return [str(arch).split(":")[0].lower()]
+        return None
 
     @staticmethod
     def _qwen4_notes(cards, backend, pick) -> list:

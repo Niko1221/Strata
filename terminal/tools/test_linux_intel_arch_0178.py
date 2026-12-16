@@ -178,6 +178,8 @@ class TheToolingWritesMinRuntime(unittest.TestCase):
         import json
         import feed_tool
         from tests.terminal import update_fixture as fx
+        if sys.platform == "darwin":
+            fx.cuda_pc(self)             # this package is a Linux PC's: on a Mac the fixture's stand-in library is the Metal one, which has no licence notice rule (the packager refuses it)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             key = fx.make_key()

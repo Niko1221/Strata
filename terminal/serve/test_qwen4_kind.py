@@ -537,12 +537,95 @@ class WddmReserve(unittest.TestCase):
         self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
 
 
+class AutoIsThePlanAtTheStart(unittest.TestCase):
+    """Control 0.1.82 (QA, boxia RX 6700 XT 12 GB, 2026-12-15): a 0.2.31-era Compact config on AMD (`"drafting": "off"`, the sidecar key, mode word auto, no --mtp in "args") started strata-q4-lite WITH
+    `--mtp <MTP.strata> --spec 2` from `strata serve` and from `strata launch --mtp auto`, while `strata drafting plan --mode auto` said off (QWEN4_PLAIN_HIP).  Auto at the start is now the plan's rule."""
+    CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "backend": "hip", "drafting": "off",
+           "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768"]}
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.mtp = Path(d.name) / F.MTP_FILE
+        self.mtp.write_bytes(b"m")
+        self.cfg = {**self.CFG, F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto"}
+        for p in (mock.patch.object(F, "wddm_card", return_value=False), mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def start(self, cfg, card_mib, announce=False):
+        with mock.patch.object(K, "_card_mib", return_value=card_mib), mock.patch("builtins.print") as pr:
+            args = K.strata_engine_args(cfg, None, announce=announce)
+        return args, " ".join(str(c) for c in pr.call_args_list)
+
+    def test_amd_a_compact_that_spills_starts_plain_with_the_plans_line(self):
+        from strata_control import drafting
+        self.assertTrue(drafting.qwen4_auto_plain("hip", "qwen4-35b-a3b-compact", 12 * 1024))         # the plan's answer for the 6700 XT
+        args, said = self.start(self.cfg, 12 * 1024, announce=True)
+        for flag in ("--mtp", "--spec", "--spec-min-p"):
+            self.assertNotIn(flag, args, flag)
+        self.assertIn(drafting.QWEN4_PLAIN_HIP, said)
+        self.assertIn(str(self.mtp), self.cfg[F.MTP_CONFIG_KEY])                                       # the caller's config is not changed (the next start on a bigger card decides again)
+
+    def test_a_card_that_holds_the_build_and_a_card_not_read_keep_the_draft_layer(self):
+        for mib in (24 * 1024, None):
+            args, _ = self.start(self.cfg, mib)
+            self.assertEqual(args[args.index("--mtp") + 1], str(self.mtp), mib)
+            self.assertEqual(args[args.index("--spec") + 1], "2", mib)
+
+    def test_a_drafter_by_name_still_starts_on_the_small_card_and_off_stays_off(self):
+        for named in ({F.MTP_MODE_KEY: "on"}, {"mtp": True, F.MTP_MODE_KEY: "on"}, {"drafting": "mtp"}):     # the app's On (qwen4MtpPatch), `strata launch --mtp on` / --drafting mtp
+            args, _ = self.start({**self.cfg, **named}, 12 * 1024)
+            self.assertIn("--mtp", args, named)
+        for off in ({"mtp": False}, {F.MTP_MODE_KEY: "off"}):
+            args, _ = self.start({**self.cfg, **off}, 24 * 1024)
+            self.assertNotIn("--mtp", args, off)
+
+    def test_strata_serve_and_strata_launch_mtp_auto_take_the_same_road(self):
+        from strata_cli.launch import runner as R
+        from strata_cli.launch import settings as S
+        from strata_control import tune_knobs
+        with mock.patch.object(K, "_card_mib", return_value=12 * 1024), mock.patch("builtins.print"):
+            served = server.engine_args(self.cfg, None, announce=False)                               # `strata serve --config <cfg>`
+            launched_cfg = R.derive_config(self.cfg, S.LaunchSettings(family="qwen4-35b-a3b", port=8123, mtp="auto"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            self.assertEqual(launched_cfg[F.MTP_MODE_KEY], "auto")                                    # launch keeps the word: the start decides
+            launched = server.engine_args(launched_cfg, None, announce=False)                         # `strata launch ... --mtp auto`
+            on_cfg = R.derive_config(self.cfg, S.LaunchSettings(family="qwen4-35b-a3b", port=8123, mtp="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+            on = server.engine_args(on_cfg, None, announce=False)
+        self.assertNotIn("--mtp", served)
+        self.assertNotIn("--mtp", launched)
+        self.assertIn("--mtp", on)                                                                     # `--mtp on` by name: the drafter
+
+    def test_drafting_off_alone_is_not_the_draft_layers_off(self):
+        # setup writes "drafting": "off" into every Qwen4 config, the app writes it when DFlash2 is left, and the app shows such a config as Auto (qwen4.mjs qwen4MtpChoice): the mode word decides
+        self.assertTrue(K.mtp_auto_asked(self.cfg))
+        args, _ = self.start(self.cfg, 24 * 1024)
+        self.assertIn("--mtp", args)
+
+    def test_nvidia_ultra_that_spills_is_plain_and_other_backends_are_untouched(self):
+        from strata_control import drafting
+        ultra = {**self.cfg, "backend": "cuda", "model_name": "qwen4-35b-a3b-ultra"}
+        with mock.patch.object(K, "_card_mib", return_value=12 * 1024), mock.patch("builtins.print"):
+            plain = K.auto_plain_cfg(ultra)
+            self.assertIs(plain["mtp"], False)
+            self.assertEqual(plain[F.MTP_MODE_KEY], "off")
+            compact = {**ultra, "model_name": "qwen4-35b-a3b-compact"}
+            self.assertIs(K.auto_plain_cfg(compact), compact)                                      # CUDA: only Ultra has the rule (qwen4_fit.MTP_AUTO_OFF_BUILDS)
+            for be in ("metal", "sycl"):
+                other = {**ultra, "backend": be}
+                self.assertIs(K.auto_plain_cfg(other), other)                                      # a Mac: unified; Intel Arc: sycl_drafter_cfg (its own rule)
+        self.assertTrue(drafting.qwen4_auto_plain("cuda", "qwen4-35b-a3b-ultra", 12 * 1024))
+        self.assertFalse(drafting.qwen4_auto_plain("cuda", "qwen4-35b-a3b-compact", 12 * 1024))
+
+
 _PATCHES = []
 
 
 def setUpModule():
     # the fixtures name files that are not on this disk (C:/m/...): the optional parts and the prepared files count as whole here; test_qwen4_missing_files.py covers the missing case
-    for p in (mock.patch.object(F, "mtp_files_missing", return_value=None), mock.patch.object(K, "mmproj_gone", return_value=False), mock.patch.object(F, "required_files_missing", return_value=[])):
+    # the card of this computer is not read (Auto at the start, auto_plain_cfg): a card not read keeps what the config says; AutoIsThePlanAtTheStart names its card
+    for p in (mock.patch.object(F, "mtp_files_missing", return_value=None), mock.patch.object(K, "mmproj_gone", return_value=False), mock.patch.object(F, "required_files_missing", return_value=[]),
+              mock.patch.object(K, "_card_mib", return_value=None)):
         p.start()
         _PATCHES.append(p)
 

@@ -207,6 +207,46 @@ def split_config(cfg: dict) -> dict:
     return inner
 
 
+def engine_card_archs(cfg: dict, *, kfd: dict | None = None, vram_mib: dict | None = None, environ: dict | None = None, platform: str | None = None) -> list[str] | None:
+    """AMD, Linux: the architecture of each card this start's engine runs on, for the main route's MTP depth (qwen4_family.main_spec_deep_backend).  The card is the one
+    the start itself uses (serve.server.child_env): the config's cards ("gpu" / "hip_ordinal": server.hip_visible), else the person's own HIP_VISIBLE_DEVICES, else the
+    card an Automatic start runs on (server_parts.engines.pick_hip_devices: integrated chips are skipped while a card with memory of its own is there); the args' --device N
+    then picks among them.  The KFD topology numbers the cards as HIP does (server.hip_gpu_archs).  None (the depth rule's own probe) on Windows / macOS and when the
+    topology cannot be read.  kfd ({ordinal: "gfx1100"}), vram_mib ({ordinal: MiB}), environ, platform: tests."""
+    if not (platform or sys.platform).startswith("linux"):
+        return None
+    try:
+        from serve import server
+        from serve.server_parts import engines
+        ar = kfd if kfd is not None else server.hip_gpu_archs()
+        if not ar:
+            return None
+        env = os.environ if environ is None else environ
+        cards = list(server.hip_visible(cfg))
+        if not cards:
+            mine = [x.strip() for x in str(env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES") or "").split(",") if x.strip()]
+            if mine and all(x.isdigit() for x in mine):
+                cards = [int(x) for x in mine]
+        if not cards:
+            order = sorted(ar)
+            mib = vram_mib if vram_mib is not None else (server.gpu_vram_mib(order, hip=True) or {})
+            devices = [{"index": i, "name": "", "arch": ar[i], "vram_gb": mib.get(i, 0) / 1024.0, "integrated": ar[i] in engines.HIP_IGPU_ARCHS, "cannot_run": None}
+                       for i in order]
+            visible, _problem = engines.pick_hip_devices(devices)
+            cards = list(visible) if visible else order
+        args = [str(a) for a in (cfg.get("args") or [])]
+        if "--device" in args[:-1]:
+            k = args[args.index("--device") + 1]
+            if k.isdigit() and int(k) < len(cards):
+                cards = [cards[int(k)]]
+        elif len(cards) > 1 and not server.gpu_list(cfg):
+            cards = cards[:1]                                        # one card, no split named: the engine runs on its device 0
+        out = [ar[i] for i in cards if i in ar]
+        return out or None
+    except Exception:                                               # noqa: BLE001 - cannot say: the depth rule's own probe
+        return None
+
+
 def _sycl_card_mib(cfg: dict) -> float | None:
     """MiB of video memory of the Intel Arc card a start runs on (serve.server.drafting_vram_mib: None for several cards, a shared-memory iGPU or a card that cannot be read)."""
     try:
@@ -257,6 +297,50 @@ def sycl_drafter_cfg(cfg: dict, announce: bool = True, exe: str | None = None) -
     return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
 
 
+def _card_mib(cfg: dict) -> float | None:
+    """MiB of video memory of the ONE card a start runs on, read as `strata drafting plan` reads it (drafting.card_vram_mib): None for several cards, a shared-memory chip or a card that cannot be read."""
+    try:
+        from strata_control import drafting
+        backend, archs = drafting.hardware_for(cfg.get("backend"))
+        return drafting.card_vram_mib(cfg, backend, archs)
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def mtp_auto_asked(cfg: dict) -> bool:
+    """The run config leaves the draft layer to Auto: a sidecar key, and neither Off (`"mtp": false`, the mode word off) nor a drafter by name (`"mtp": true`, the mode word on, Drafting MTP or DFlash2).
+    `"drafting": "off"` is NOT Off here: setup writes it into every Qwen4 config and the app writes it when DFlash2 is left (app/host/server/qwen4.mjs qwen4MtpChoice reads it as Auto); the MTP is the mode word's."""
+    from strata_control import qwen4_family
+    if not cfg.get(qwen4_family.MTP_CONFIG_KEY) or draft_layer_off(cfg) or cfg.get("mtp") is True:
+        return False
+    if str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").strip().lower() != "auto":
+        return False
+    return str(cfg.get("drafting") or "").strip().lower() not in ("mtp", "dflash2")
+
+
+def auto_plain_cfg(cfg: dict, announce: bool = True) -> dict:
+    """NVIDIA and AMD (Control 0.1.82): Drafting Auto at the start is what `strata drafting plan --mode auto` says (drafting.qwen4_auto_plain, qwen4_fit.mtp_auto_off_build): a .strata tier whose experts do not
+    all fit the card starts plain with the plan's line (QWEN4_PLAIN on CUDA, QWEN4_PLAIN_HIP on AMD).  Before, only setup applied the rule (it leaves the sidecar key out), so a run config written by an
+    older setup (0.2.31 and before, the AMD spill rule is 0.2.32's) or for another card kept `--mtp` at every start.  A card whose memory cannot be read keeps what it had.  Everything else: cfg itself."""
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    if be not in ("cuda", "hip") or not is_qwen4(cfg) or not mtp_auto_asked(cfg):
+        return cfg
+    from strata_control import drafting, qwen4_family
+    name = cfg.get("model_name")
+    build = qwen4_family.build_of_model_name(name) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    if build is None:
+        return cfg
+    key = qwen4_family.model_key(build)
+    vram = _card_mib(cfg)
+    if not drafting.qwen4_auto_plain(be, key, vram):
+        return cfg
+    note = drafting.qwen4_plain_note(be, key, vram)
+    if announce:
+        drafting.remember_note(note)
+        print(f"[strata] {drafting.line('off', note)}", flush=True)
+    return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
+
+
 def _route(env: dict | None) -> dict:
     """The `env=` keyword for the route functions of qwen4_family, only when a saved config has its own route to say (qwen4_family.saved_route_env): nothing otherwise, so a caller or a test that replaces a
     function by a plain one still works."""
@@ -268,6 +352,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
     from strata_control import qwen4_family
     cfg = sycl_drafter_cfg(cfg, announce, exe)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
+    cfg = auto_plain_cfg(cfg, announce)                                           # NVIDIA / AMD: Drafting Auto is the plan's rule at every start (a tier that spills: plain)
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
     build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
@@ -276,6 +361,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     # a config that is not converted is on the route its setup chose (the default rule judges a fresh install against the card; it is never applied to a saved start): only the switch STRATA_QWEN4_ON_MAIN=1 says main here
     renv = qwen4_family.saved_route_env(cfg, args)                         # the route this saved config is ON (never the fresh-install default rule: a q4-lite config on a card where that rule says main still reads pictures with `--vision <file>`)
     main_conv = qwen4_family.is_main_converted_config(cfg, args) or (qwen4_family.qwen4_on_main_forced() is True and qwen4_family.uses_main_converter(build, be))
+    if main_conv and "--kv-grow" not in qwen4_family.main_run_args(be):
+        args = _without(args, ("--kv-grow",))                           # AMD-ONE item 6: a config written before 0.2.33 still names --kv-grow on the hip main route (HIP_MAIN_NO_KV_GROW)
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
     if on_strata and "--vision" in args:
         args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"
@@ -343,7 +430,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 spec_k = None                                                       # setup writes 2 into every main-route config (the old default): the main route's own depth rule decides (MAIN_SPEC_DEEP)
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
-                                                 main_deep=qwen4_family.main_spec_deep_backend(be) if main_conv else None)
+                                                 main_deep=qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None) if main_conv else None)
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
@@ -513,6 +600,25 @@ def with_exact_default_env(cfg: dict, env: dict, *, archs=None, announce: bool =
     return env
 
 
+RTX30_EXACT_NOTE = "this RTX 30 card ({name}, {gb:.0f} GB) runs the engine's bit-exact kernels by default (STRATA_RTX30_Q4_EXACT=1); set STRATA_RTX30_Q4_EXACT=0 in the config's env (or the environment) to turn it off"
+
+
+def with_rtx30_exact_env(cfg: dict, args: list, env: dict, *, cards=None, components=None, announce: bool = True) -> dict:
+    """env for a Qwen4 start on one discrete RTX 30 card (compute capability 8.6) with 20 GiB or more: STRATA_RTX30_Q4_EXACT=1 (qwen4_family.rtx30_exact_default_env), the engine's bit-exact kernels; never the fast switch
+    STRATA_RTX30_Q4 or PF_EXP.  Called after the config's own env went into env: STRATA_RTX30_Q4 or STRATA_RTX30_Q4_EXACT there (the shell or the config, =0 too) is the person's and leaves it alone.
+    Only the main `strata` engine reads it (every NVIDIA tier since 0.2.32): nothing for a .strata tier still on strata-q4-lite, another backend, another card, several cards, or an engine older than 0.1.83."""
+    from strata_control import qwen4_family
+    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or (is_strata_build(cfg) and not qwen4_family.is_main_converted_config(cfg, args)):
+        return env
+    add = qwen4_family.rtx30_exact_default_env(cfg, env=env, components=components, cards=cards)
+    if add:
+        if announce:
+            card = qwen4_family.rtx30_exact_card(cfg, cards=cards) or {}
+            print(f"[strata] Qwen4-35B-A3B: {RTX30_EXACT_NOTE.format(name=card.get('name') or 'sm_86', gb=float(card.get('mib') or 0) / 1024.0)}", flush=True)
+        env.update(add)
+    return env
+
+
 SLOT_KV_ENV = "STRATA_SLOT_KV_ELASTIC"
 SLOT_KV_ENV_NAMES = (SLOT_KV_ENV, "STRATA_SHARED_KV_POOL")
 
@@ -634,6 +740,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     takes (qwen4_family.STRATA_SERVE_FLAGS), and the ones it accepts and ignores left out.  Any other flag would end the start with exit 2, so it is dropped with one line, never passed."""
     from strata_control import qwen4_family, user_args
     cfg = sycl_drafter_cfg(cfg, announce, exe)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
+    cfg = auto_plain_cfg(cfg, announce)                                           # NVIDIA / AMD: Drafting Auto is the plan's rule at every start (a tier that spills: plain)
     args = [str(a) for a in cfg.get("args") or []]
     mine = user_args.capture(cfg)
     if mine:

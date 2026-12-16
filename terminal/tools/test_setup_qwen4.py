@@ -197,7 +197,7 @@ class Fetch(unittest.TestCase):
         with qwen4_switch(False), tempfile.TemporaryDirectory() as d:
             with mock.patch.object(setup, "fail", side_effect=SystemExit(1)), mock.patch.object(setup, "warn") as warn:
                 self.assertIsNone(setup.qwen4_optional(ns(), qwen4_family.MTP_FILE, Path(d), False, Path(d) / "m.strata", (), "MTP"))
-            self.assertIn("MTP is off", warn.call_args[0][0])
+            self.assertIn("going on without MTP", warn.call_args[0][0])
             with mock.patch.object(setup, "warn") as warn:
                 self.assertIsNone(setup.qwen4_optional(ns(), qwen4_family.VISION_FILE, Path(d), True, Path(d) / "Mine.strata", (), "pictures"))     # the person's own files: nothing is downloaded
             self.assertIn("not beside your file", warn.call_args[0][0])

@@ -1135,11 +1135,37 @@ def warn(msg):
     event("warning", message=str(msg))
 
 
+#: True while a download source is tried and another source follows it (next_source_follows): a fail() then ends only that source - the caller's
+#: loop says "trying the next one" - so neither "Setup stopped" nor an error event is given for it (QA 0.2.32: ModelScope's SSL EOF, then Hugging Face worked).
+_NEXT_SOURCE = [False]
+
+
+@contextlib.contextmanager
+def next_source_follows(follows: bool):
+    """Around one source attempt of a download loop: `follows` = another source is tried if this one fails."""
+    before = _NEXT_SOURCE[0]
+    _NEXT_SOURCE[0] = bool(follows) or before          # inside a step setup goes on without (fail_carries_on), the last host's failure does not stop setup either
+    try:
+        yield
+    finally:
+        _NEXT_SOURCE[0] = before
+
+
+def fail_carries_on():
+    """Around an optional step whose fail() setup catches and goes on without (the picture reader, a draft layer, a tokenizer file): the [X] line is said,
+    the event is a warning, no "Setup stopped" (the caller says what it goes on without)."""
+    return next_source_follows(True)
+
+
 def fail(msg, hint=None, **detail):
-    """Stop setup with exit code 1. ``detail``: machine fields of the --output jsonl error event (kind="no_space" with free_bytes / needed_bytes)."""
+    """Stop setup with exit code 1. ``detail``: machine fields of the --output jsonl error event (kind="no_space" with free_bytes / needed_bytes).
+    Inside next_source_follows(True) only that source ends: the [X] line is printed, the event is a warning, and the caller tries the next source."""
     say(f"\n  [X]  {msg}")
     if hint:
         say(f"       {hint}")
+    if _NEXT_SOURCE[0]:
+        event("warning", message=str(msg), hint=hint, **detail)
+        sys.exit(1)
     say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
     event("error", message=str(msg), hint=hint, exit_code=1, **detail)
     sys.exit(1)
@@ -10779,11 +10805,12 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             vision = "none"
         else:
             try:
-                if have(mmproj):
-                    ok(f"{mmproj.name} already downloaded")
-                else:
-                    download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
-                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=mmproj_own)
+                with fail_carries_on():
+                    if have(mmproj):
+                        ok(f"{mmproj.name} already downloaded")
+                    else:
+                        download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
+                    verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=mmproj_own)
                 ok(f"vision encoder: {mmproj}")
             except SystemExit:                          # a picture reader that cannot be fetched or checked never stops the model's install
                 warn(f"the picture reader ({mmproj.name}) could not be fetched or checked: pictures are off (run this again when it can, or put the file in {folder})")
@@ -11026,18 +11053,19 @@ def hy4_fetch(a, name: str, folder: Path, own: bool) -> Path:
         if not urls:
             continue
         try:
-            if len(urls) == 1:
-                download(urls[0], dst, name)
-            else:
-                parts = []
-                for j, u in enumerate(urls, 1):
-                    p = folder / f"{name}.part-{j:02d}"
-                    download(u, p, f"{name} (part {j} of {len(urls)})")
-                    parts.append(p)
-                say(f"  joining {len(parts)} parts of {name} ...")
-                hy4_family.join_parts(parts, dst)
-                mark(dst)
-            hy4_verify(dst, name, own)
+            with next_source_follows(i + 1 < len(srcs)):
+                if len(urls) == 1:
+                    download(urls[0], dst, name)
+                else:
+                    parts = []
+                    for j, u in enumerate(urls, 1):
+                        p = folder / f"{name}.part-{j:02d}"
+                        download(u, p, f"{name} (part {j} of {len(urls)})")
+                        parts.append(p)
+                    say(f"  joining {len(parts)} parts of {name} ...")
+                    hy4_family.join_parts(parts, dst)
+                    mark(dst)
+                hy4_verify(dst, name, own)
             return dst
         except SystemExit as e:                        # fail() ended this source: the next one gets its turn
             last = e
@@ -11259,11 +11287,12 @@ def ling32_fetch(a, name: str, folder: Path, own: bool) -> Path:
         if not urls:
             continue
         try:
-            if len(urls) == 1:
-                download(urls[0], dst, name)
-            else:                                      # a file hosted in parts (kind "http-parts"): one part at a time, each joined as it arrives and then removed
-                ling32_fetch_parts(urls, name, folder, dst)
-            ling32_verify(dst, name, own)
+            with next_source_follows(i + 1 < len(srcs)):
+                if len(urls) == 1:
+                    download(urls[0], dst, name)
+                else:                                      # a file hosted in parts (kind "http-parts"): one part at a time, each joined as it arrives and then removed
+                    ling32_fetch_parts(urls, name, folder, dst)
+                ling32_verify(dst, name, own)
             return dst
         except SystemExit as e:                        # fail() ended this source: the next one gets its turn
             last = e
@@ -11335,7 +11364,8 @@ def ling32_fetch_vision(a, folder: Path, own: bool, extra_dirs=()) -> Path | Non
         warn(f"{name} is not beside your file: pictures are off (put it in {folder} to read pictures)")
         return None
     try:
-        return ling32_fetch(a, name, folder, False)
+        with fail_carries_on():
+            return ling32_fetch(a, name, folder, False)
     except SystemExit:
         warn(f"{name} could not be fetched: pictures are off (run this again when a source has it)")
         return None
@@ -11363,7 +11393,8 @@ def ling32_fetch_mtp(a, folder: Path, own: bool, model: Path | None = None, extr
         warn(f"{name} is not beside your file: MTP is off (put it in {folder} to use it)")
         return None
     try:
-        return ling32_fetch(a, name, folder, False)
+        with fail_carries_on():
+            return ling32_fetch(a, name, folder, False)
     except SystemExit:
         warn(f"{name} could not be fetched: MTP is off (run this again when a source has it, or put the file in {folder})")
         return None
@@ -11976,9 +12007,10 @@ def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str
     last = None
     for i, url in enumerate(urls):
         try:
-            download(url, dst, label, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, min_parallel=REPO_MIN_PARALLEL)
-            if verify is not None:
-                verify(dst)
+            with next_source_follows(i + 1 < len(urls)):          # a host that fails while another follows says its [X] line, not "Setup stopped"
+                download(url, dst, label, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, min_parallel=REPO_MIN_PARALLEL)
+                if verify is not None:
+                    verify(dst)
             return dst
         except SourceTooSlow as e:                     # another host was measured faster: the same file goes on there, what came is kept
             warn(f"{label}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {urls[i + 1].split('/')[2]} (the same file, checked against the same SHA-256)")
@@ -12102,7 +12134,8 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         for i, url in enumerate(urls):
             try:
                 dl_kw = {"also": earlier, "also_note": also_note} if earlier else {}
-                download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, **dl_kw)
+                with next_source_follows(i + 1 < len(urls)):
+                    download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, **dl_kw)
                 last = None
                 break
             except SourceTooSlow as e:                 # the other source was measured faster: the same file continues there, what came is kept
@@ -12441,7 +12474,8 @@ def qwen4_refresh_sidecar(a, path: Path) -> Path:
             bad.unlink()
         say(f"  Updating the draft layer to Qwen's new version ({size / 1e6:.0f} MB, one time) ...")
         try:
-            qwen4_download(name, new, name, size=size, sha=sha, verify=lambda p: verify_sha256(p, size, sha))      # resumes a .part an earlier try left; a host that fails hands over (a wrong file is kept as .bad, removed above)
+            with fail_carries_on():
+                qwen4_download(name, new, name, size=size, sha=sha, verify=lambda p: verify_sha256(p, size, sha))      # resumes a .part an earlier try left; a host that fails hands over (a wrong file is kept as .bad, removed above)
         except SystemExit:
             pass
         if not new.is_file():
@@ -12965,7 +12999,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             say(f"  The other word table ({other.name}, {other.stat().st_size / 1e9:.1f} GB) stays in {folder}; Strata does not delete it (other builds may use it). Delete it yourself if you want the space back.")
     mmproj = None
     try:                                                                  # always downloaded with the model (owner): the Read pictures box only decides USE
-        mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
+        with fail_carries_on():
+            mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
     except SystemExit:
         warn("the picture reader could not be fetched: pictures are off (run this again when it can, or put the file in " + str(folder) + ")")
     if not vision:
@@ -13012,9 +13047,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
     ok("pictures: " + (f"on ({mmproj.name})" if mmproj is not None else "off"))
-    profile = (folder if (folder / qwen4_family.GGUF_PROFILE_FILE).is_file() else prep) / qwen4_family.GGUF_PROFILE_FILE     # the uniform expert profile the engine wants beside the pack (81,944 B)
-    if not profile.is_file():
-        qwen4_family.write_uniform_profile(profile)
+    folder_profile = folder / qwen4_family.GGUF_PROFILE_FILE
+    if folder_profile.is_file() and (prep != folder and (str(backend or "cuda").strip().lower() != "cuda" or not qwen4_family.is_uniform_profile_file(folder_profile))):
+        profile = folder_profile
+    else:
+        profile = (folder if prep == folder else prep) / qwen4_family.GGUF_PROFILE_FILE
+        qwen4_family.ensure_gguf_profile(profile, backend=backend)
     reader = Path(eng) / VEXE
     if mmproj is not None and not reader.is_file():
         warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
@@ -13148,12 +13186,13 @@ def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, ex
     if found is not None and (own or qwen4_have(a, found)):
         return found
     if own:
-        warn(f"{name} is not beside your file: {what or name} is off (put it in {folder} to use it)")
+        warn(f"{name} is not beside your file: going on without {what or name} (put it in {folder} to use it)")
         return None
     try:
-        return qwen4_fetch(a, name, folder, False)
+        with fail_carries_on():
+            return qwen4_fetch(a, name, folder, False)
     except SystemExit:
-        warn(f"{name} could not be fetched: {what or name} is off (run this again when a source has it, or put the file in {folder})")
+        warn(f"{name} could not be fetched: going on without {what or name} (run this again when a source has it, or put the file in {folder})")
         return None
 
 
@@ -13231,7 +13270,8 @@ def qwen4_tokenizer_raw(model: Path | None, out: Path, folder: Path | None = Non
             size, sha = qwen4_family.TOKENIZER_FILES[name]
             try:
                 raw.mkdir(parents=True, exist_ok=True)
-                qwen4_download(name, raw / name, name, subdir=qwen4_family.TOKENIZER_DIR, size=size, sha=sha, verify=lambda q, size=size, sha=sha: verify_sha256(q, size, sha))
+                with fail_carries_on():
+                    qwen4_download(name, raw / name, name, subdir=qwen4_family.TOKENIZER_DIR, size=size, sha=sha, verify=lambda q, size=size, sha=sha: verify_sha256(q, size, sha))
                 p = raw / name
             except SystemExit:
                 warn(f"{name}: no source had it")
@@ -14345,10 +14385,11 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     data0, _ = data_folder_for(a)
     for n in files:
         try:
-            if local_native is not None:
-                paths[n] = local_native if n == local_native.name else hy4_companion(a, n, folder, data0)
-            else:
-                paths[n] = hy4_fetch(a, n, folder, own)
+            with (fail_carries_on() if n == hy4_family.VISION_FILE else contextlib.nullcontext()):         # only the picture reader is optional
+                if local_native is not None:
+                    paths[n] = local_native if n == local_native.name else hy4_companion(a, n, folder, data0)
+                else:
+                    paths[n] = hy4_fetch(a, n, folder, own)
         except SystemExit:
             if n != hy4_family.VISION_FILE:
                 raise
@@ -14792,8 +14833,9 @@ def inkling_fetch(a, name: str, folder: Path, own: bool) -> Path:
         if not urls:
             continue
         try:
-            download(urls[0], dst, name)
-            inkling_verify(dst, name, own)
+            with next_source_follows(i + 1 < len(srcs)):
+                download(urls[0], dst, name)
+                inkling_verify(dst, name, own)
             return dst
         except SystemExit as e:
             last = e
@@ -14813,7 +14855,8 @@ def inkling_fetch_dflash2(a, folder: Path, own: bool) -> Path | None:
     dst = folder / name
     if inkling_have(a, dst):
         try:
-            inkling_verify(dst, name, own)
+            with fail_carries_on():
+                inkling_verify(dst, name, own)
         except SystemExit:
             warn(f"{name} does not check out; the model runs without a drafter")
             return None
@@ -15067,7 +15110,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         paths = {}
         for n in files:
             try:
-                paths[n] = inkling_fetch(a, n, folder, own)
+                with (fail_carries_on() if n == inkling_family.VISION_FILE else contextlib.nullcontext()):        # only the picture reader is optional
+                    paths[n] = inkling_fetch(a, n, folder, own)
             except SystemExit:
                 if n != inkling_family.VISION_FILE:
                     raise

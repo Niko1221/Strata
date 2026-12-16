@@ -8,6 +8,10 @@
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#include "strata/prefill/rtx30_pf_exp.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -6169,7 +6173,12 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
         }
         if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
             pools.k_q4 == nullptr && pools.v_q4 == nullptr && !qsa_pools_fp8(pools)) {
+#ifdef STRATA_RTX30_CUDA
+            static const int p2_env = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_P2"); return (v && v[0]) ? std::atoi(v) : -1; }();
+            const int p2_mode = p2_env >= 0 ? p2_env : (strata::prefill::rtx30_q4_pf_exp() ? 3 : 0);
+#else  // not STRATA_RTX30_CUDA: the base text
             static const int p2_mode = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_P2"); return v ? std::atoi(v) : 0; }();
+#endif  // STRATA_RTX30_CUDA
             if (p2_mode >= 3 && pa_device_cc_v3() >= 80)
                 return launch_i8_v4<true>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
         }
@@ -6303,7 +6312,12 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             g_pa_imma = v == nullptr ? 2 : (v[0] == '1' ? 1 : 0);   // 2: the default (on where the kernel can run)
         }
         if (!turing && (g_pa_imma == 1 || (g_pa_imma == 2 && strata::prompt_attn_imma_default(false, 80, strata::qwen_defaults_026())))) {
+#ifdef STRATA_RTX30_CUDA
+            static const int p2_env = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_P2"); return (v && v[0]) ? std::atoi(v) : -1; }();
+            const int p2_mode = p2_env >= 0 ? p2_env : (strata::prefill::rtx30_q4_pf_exp() ? 3 : 0);
+#else  // not STRATA_RTX30_CUDA: the base text
             static const int p2_mode = [] { const char* v = std::getenv("STRATA_PROMPT_ATTN_P2"); return v ? std::atoi(v) : 0; }();
+#endif  // STRATA_RTX30_CUDA
 #if !defined(__HIPCC__)
             if constexpr (G == 8) {
                 if (p2_mode >= 3 && launch_i8_v4<false>(q, pools, ids, steps, cap, s, attn, n_q, st)) return true;

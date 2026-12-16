@@ -23,6 +23,9 @@
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/core/bw_q4.hpp"
 #include "strata/core/r9700_q4.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "strata/core/emulate.hpp"
 #if !defined(__HIPCC__)
 #include "strata/cuda/blackwell_sm120_common.cuh"
@@ -965,6 +968,16 @@ bool vhead_bitplane_enabled() {
         const auto prof = strata::core::bw_q4_current_profile();
         return prof.vram_bytes >= 28ULL * strata::core::kBwGiB;
     }
+#ifdef STRATA_RTX30_CUDA
+    // Auto-enable at head load under STRATA_RTX30_Q4=1 / _EXACT=1 on >=28 GiB sm_86 cards (RTX A6000 48 GB);
+    // 24 GiB sm_86 cards (RTX 3090 / 3090 Ti) lazily enable via NativeHead::ensure_bitplane() only when 100% resident.
+    if (strata::core::rtx30_q4_active() &&
+        strata::core::rtx30_q4_card_info().vram_bytes >= 28ULL * strata::core::kRtx30GiB &&
+        strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_VHEAD", true) &&
+        vhead_bitplane_supported()) {
+        return true;
+    }
+#endif  // STRATA_RTX30_CUDA
     return false;
 }
 

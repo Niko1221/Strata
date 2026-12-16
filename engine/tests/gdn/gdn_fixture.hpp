@@ -21,9 +21,19 @@
 #include <thread>
 #include <vector>
 
+#if __has_include("strata/core/geometry.hpp")
+#include "strata/core/geometry.hpp"
+namespace gdnfx {
+
+constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size;
+constexpr int HK = (int) strata::core::kCompiledGeometry.ssm_k_heads;
+constexpr int HV = (int) strata::core::kCompiledGeometry.ssm_v_heads;
+constexpr int VPK = HV / HK, C = 2 * HK * S + HV * S;
+#else
 namespace gdnfx {
 
 constexpr int S = 128, HK = 16, HV = 48, VPK = HV / HK, C = 2 * HK * S + HV * S;   // C = 10240
+#endif
 constexpr float EPS = 1e-6f;                                                      // the engine's L2 / RMS epsilon
 
 struct Rng {   // splitmix64: identical on every platform and compiler

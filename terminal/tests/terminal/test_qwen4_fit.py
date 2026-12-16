@@ -280,14 +280,16 @@ class EngineFlags(unittest.TestCase):
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True), ["--mtp", "/m/rt", "--spec", "2"])
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="cuda"), ["--mtp", "/m/rt", "--spec", "3", "--spec-long-ctx", "3072"])
         self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="cuda", spec_k=4), ["--mtp", "/m/rt", "--spec", "4"])     # a K of the config's own wins
-        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="hip"), ["--mtp", "/m/rt", "--spec", "2"])                 # AMD: unchanged
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="hip"), ["--mtp", "/m/rt", "--spec", "3"])                 # AMD-ONE: --spec 3 at every context
+        self.assertEqual(F.mtp_engine_args("/m/rt", "auto", main=True, main_deep="hip", spec_k=2), ["--mtp", "/m/rt", "--spec", "2"])       # a K of the config's own wins
         word = F.ENGINE_CAPABILITY_FLAGS["spec_long_ctx"]
         with mock.patch.object(F, "engine_declares_for", side_effect=lambda w, c=None, b=None: w == word):
             self.assertEqual(F.main_spec_deep_backend("cuda"), "cuda")
-            self.assertIsNone(F.main_spec_deep_backend("hip"))
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")
             self.assertIsNone(F.main_spec_deep_backend("sycl"))
         with mock.patch.object(F, "engine_declares_for", return_value=False):                                                               # an engine without --spec-long-ctx (0.1.79)
             self.assertIsNone(F.main_spec_deep_backend("cuda"))
+            self.assertEqual(F.main_spec_deep_backend("hip", archs=[]), "hip")                                                           # hip needs no word: no --spec-long-ctx
         from strata_control import drafting, draft_layer
         self.assertTrue(drafting.MTP_ONLY_FLAGS["--spec-long-ctx"] and draft_layer.MTP_FLAGS["--spec-long-ctx"])                           # it goes with the draft layer
 

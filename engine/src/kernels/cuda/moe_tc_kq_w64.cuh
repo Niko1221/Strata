@@ -868,9 +868,21 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
     sm_cnt_out = sm_cache[dev].load(std::memory_order_relaxed);
     if (sm_cnt_out <= 0) sm_cnt_out = 1;
     if (want > 0) return want;
+#ifdef STRATA_RTX30_CUDA
+    // Default mode 1 on desktop sm_120 (#8211 opt-in) or sm_86 under STRATA_RTX30_Q4=1 fast mode
+    // (measured -17.1% at T=64 on RTX 3090 vs base, rel_rms <= 1e-4; never enabled in _EXACT=1):
+    // 1-launch All-TC (cp.async.cg + swizzled SMEM + persistent grid).
+    if (c == 2) return 1;
+    if (c == 1 && strata::core::rtx30_q4_fast(dev) &&
+        strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_MOE_W64_TC", true)) {
+        return 1;
+    }
+    return 0;
+#else  // not STRATA_RTX30_CUDA: the base text
     // Default mode 1 on desktop sm_120 (#8211 opt-in): 1-launch All-TC (cp.async.cg + swizzled SMEM + persistent grid),
     // eliminating all cold DP4A launches and 8,192-16,384 mostly-empty cold CTAs at T>=32!
     return c == 2 ? 1 : 0;
+#endif  // STRATA_RTX30_CUDA
 }
 
 // Returns:
