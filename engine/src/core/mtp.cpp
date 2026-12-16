@@ -1223,6 +1223,10 @@ bool MtpDrafter::dual_stream_active() const {
 #endif
 }
 
+bool MtpDrafter::retained_serial_catchup() const {
+    return !mtp_catchup_all() && !dual_stream_active();
+}
+
 namespace {
 // #474: what to change when the draft head's token subset does not fit the VRAM left - a smaller subset that setup
 // ships (data/draft_vocab_*.bin; their token counts below), and how to pick it.  The start used to stop at "the draft

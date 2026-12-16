@@ -41,4 +41,12 @@ inline Plan plan(bool use_mtp, bool multi_gpu, bool split_env, bool has_native_e
     return p;
 }
 
+// A terminal serial window has no next proposal, but a reused prefix still needs the target-derived cells.
+// The final cell is exempt. Merged prompt windows have already filled the earlier cells from the prompt IDs.
+template <typename Prefill>
+bool finish_serial_window(bool reusable, bool merged, int kept, Prefill prefill) {
+    if (!reusable || merged || kept < 2) return true;
+    return prefill(kept);
+}
+
 }  // namespace strata::program::draft_kv
