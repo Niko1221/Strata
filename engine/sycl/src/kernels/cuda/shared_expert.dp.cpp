@@ -25,6 +25,9 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/kernels/shared_expert.hpp"
+#ifdef STRATA_WITH_LOOP
+#include "strata/kernels/loop_adapter.hpp"
+#endif
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -317,12 +320,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #ifdef STRATA_WITH_LOOP
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse, int loop_pass,
                          int64_t loop_layer) {
-    (void) loop_pass;
-    (void) loop_layer;
 #else
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
 #endif
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
+#ifdef STRATA_WITH_LOOP
+    const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
+#endif
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     dpct::queue_ptr cs = strata::q_of(stream);
@@ -338,8 +342,20 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
+#ifdef STRATA_WITH_LOOP
+    if (has_sh_lora) {
+        loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
+        loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
+    }
+    const bool has_down_lora =
+        has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
+#endif
     const int n = (int) (n_ff * n_tok);
+#ifdef STRATA_WITH_LOOP
+    if (fused_swiglu_q81_enabled() && !has_down_lora) {
+#else
     if (fused_swiglu_q81_enabled()) {
+#endif
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         {
@@ -359,6 +375,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+#ifdef STRATA_WITH_LOOP
+    if (has_down_lora) {
+        loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
+    }
+#endif
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         /*
         DPCT1010: SYCL uses exceptions to report errors and does not use the
