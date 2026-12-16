@@ -142,8 +142,7 @@ def generate(engine, ids, limit, pin):
 def measure(case, profile, fmt, tok, job, dump):
     ids, expected, answer = job
     args, env, _ = kv.command(profile, case, fmt)
-    args.extend(["--spec", "2", "--greedy", "--suffix-draft", "0", "--lookup-max-t", "0",
-                 "--eos-ids", str(answer[-1])])
+    args.extend(["--greedy", "--eos-ids", str(answer[-1])])
     env.update(STRATA_LOGITS_DUMP=str(dump), STRATA_WINDOW_WARM="0")
     engine = kv.Engine(case.exe, args, env, case.timeout)
     ok = False

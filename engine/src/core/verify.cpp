@@ -7011,7 +7011,7 @@ static bool slot_prefixes_valid(const int* rows, int count, const int* keep) {
 // The caller cannot advance, cache, or emit a slot until the final status check.
 bool Verifier::commit_extended_slots(const int* rows, int count, int base, const int* keep,
                                      const int32_t* tokens, const int64_t* pos, bool deferred,
-                                     int fail_stage, std::string& err, bool before_queue) {
+                                     int fail_stage, std::string& err, bool before_queue, bool async) {
     struct Participant {
         Verifier* v;
         cudaGraphExec_t graph;
@@ -7078,17 +7078,34 @@ bool Verifier::commit_extended_slots(const int* rows, int count, int base, const
         const auto rollback = cudaGraphLaunch(stage.graph, stage.stream);
         if (status == cudaSuccess) status = rollback;
     }
-    for (size_t i = 0; i < stages.size(); ++i) {
-        const auto& stage = stages[i];
-        const OnDevice on(stage.v->device_);
-        const auto done = cudaStreamSynchronize(stage.stream);
+    // Only serial windows retain their row descriptors and tokens through
+    // wait(). Rejected and failed submits must drain here, before any retry.
+    if (async && !deferred && valid && !reject) {
+        for (const auto& stage : stages) {
+            const OnDevice on(stage.v->device_);
+            const auto kick = cudaStreamQuery(stage.stream);
+            if (kick != cudaSuccess && kick != cudaErrorNotReady) status = kick;
+        }
+        if (status == cudaSuccess) {
+            batch_commit_pending_ = true;
+            return true;
+        }
+    }
+    return finish_extended_slots(rows, count, tokens, deferred, status, valid, reject, err);
+}
+
+bool Verifier::finish_extended_slots(const int* rows, int count, const int32_t* tokens, bool deferred,
+                                     cudaError_t status, bool valid, bool reject, std::string& err) {
+    for (Verifier* v = this; v; v = v->next_) {
+        const OnDevice on(v->device_);
+        const auto done = cudaStreamSynchronize(deferred ? v->slot_commit_stream_ : v->cs_);
         if (status == cudaSuccess) status = done;
     }
     auto invalidate = [&]() {
-        for (const auto& stage : stages) {
-            stage.v->released_.store(true);
+        for (Verifier* v = this; v; v = v->next_) {
+            v->released_.store(true);
             for (int t = 0; t < count; ++t)
-                stage.v->slots_[(size_t) rows[t]]->kv_commit_failed = true;
+                v->slots_[(size_t) rows[t]]->kv_commit_failed = true;
         }
         return false;
     };
@@ -7096,18 +7113,20 @@ bool Verifier::commit_extended_slots(const int* rows, int count, int base, const
         err = std::string("verify: extended batch commit failed: ") + cudaGetErrorString(status);
         return invalidate();
     }
-    for (const auto& stage : stages)
+    for (Verifier* v = this; v; v = v->next_)
         for (int t = 0; t < count; ++t)
             if ((!t || rows[t] != rows[t - 1]) &&
-                !session_extended_kv_ok(*stage.v->slots_[(size_t) rows[t]], err)) return invalidate();
+                !session_extended_kv_ok(*v->slots_[(size_t) rows[t]], err)) return invalidate();
     if (!valid) { err = "verify: accepted prefix is outside its slot group"; return false; }
     if (reject) return true;   // injected rejection, replay the window with the original PLE history
-    for (const auto& stage : stages) if (stage.v->ple_stage()) {
+    for (Verifier* v = this; v; v = v->next_) if (v->ple_stage()) {
+        const auto* verdict = deferred ? v->h_commitd_ : v->h_commitb_;
         for (int t = 0; t < count;) {
             const int first = t, b = rows[first];
             while (t < count && rows[t] == b) ++t;
-            auto& prev = stage.v->slots_[(size_t) b]->ple_prev;
-            for (int j = 0; j < keep[b]; ++j) {
+            auto& prev = v->slots_[(size_t) b]->ple_prev;
+            const int keep = verdict[(size_t) b * (2 + v->max_t_)];
+            for (int j = 0; j < keep; ++j) {
                 prev[0] = prev[1];
                 prev[1] = tokens[first + j];
             }
@@ -7705,9 +7724,9 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     const int S = last_t_;
-    if (qsa_kv_extended())
-        return commit_extended_slots(last_rows_, S, row_base_, keep, last_tokens_, last_pos_b_, false, -1, err);
     batch_commit_t0_ = Clock::now();
+    if (qsa_kv_extended())
+        return commit_extended_slots(last_rows_, S, row_base_, keep, last_tokens_, last_pos_b_, false, -1, err, false, true);
     const int64_t CB = 2 + max_t_;
     // One prefix per slot: rejected draft rows must not enter recurrent state.
     for (int t = 0; t < S;) {
@@ -7752,6 +7771,12 @@ bool Verifier::commit_slot_prefixes_wait(std::string& err) {
     return true;
 #endif
     if (batch_commit_pending_) {
+        if (qsa_kv_extended()) {
+            batch_commit_pending_ = false;
+            const bool ok = finish_extended_slots(last_rows_, last_t_, last_tokens_, false, cudaSuccess, true, false, err);
+            ms_commit += ms_since(batch_commit_t0_);
+            return ok;
+        }
         const OnDevice on_device(device_);
         const bool need_sync = batch_commit_need_sync_;
         batch_commit_pending_ = false;
@@ -7771,6 +7796,11 @@ bool Verifier::commit_slot_prefixes_wait(std::string& err) {
 }
 
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
+    if (qsa_kv_extended()) {
+        if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
+        if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+        return commit_extended_slots(last_rows_, last_t_, row_base_, keep, last_tokens_, last_pos_b_, false, -1, err);
+    }
     if (!commit_slot_prefixes_async(keep, err)) return false;
     return commit_slot_prefixes_wait(err);
 }

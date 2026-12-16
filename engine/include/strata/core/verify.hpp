@@ -326,8 +326,8 @@ public:
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
     /// KVarN slots also accept zero to cancel a speculative group.
     bool commit_slot_prefixes(const int* keep, std::string& err);
-    /// Asynchronous split of commit_slot_prefixes: launches the batch commit graph on cs_ (and updates
-    /// host PLE history) without blocking the host so per-slot drafting (DFlash2/MTP) can overlap on its own stream.
+    /// Launches the batch commit graph on cs_. Extended slots publish host PLE
+    /// history only at the split-wide wait, so overlap only independent work.
     /// Must be paired with commit_slot_prefixes_wait() before the next batch window or state read.
     bool commit_slot_prefixes_async(const int* keep, std::string& err);
     bool commit_slot_prefixes_wait(std::string& err);
@@ -364,7 +364,8 @@ public:
     /// Publish one extended batch transaction across every linked stage, after every
     /// stage has prepared its rows. A nonnegative test stage rejects the window.
     bool commit_extended_slots(const int* rows, int count, int base, const int* keep, const int32_t* tokens,
-                               const int64_t* pos, bool deferred, int fail_stage, std::string& err, bool before_queue = false);
+                               const int64_t* pos, bool deferred, int fail_stage, std::string& err, bool before_queue = false,
+                               bool async = false);
     /// Queue the commit of that window's accepted prefixes on this stage's stream (no host wait): `keep` per slot ID,
     /// 1..the slot's rows.  `rows`, `S`, `hbase`, `tokens` and `pos` are the window's, as batch_launch_rows got them.
     bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
@@ -555,6 +556,8 @@ private:
     std::vector<SessionState*> slots_;
     std::vector<KvGraphKey> slot_kv_keys_;
     bool check_slot_status(std::string& err) const;
+    bool finish_extended_slots(const int* rows, int count, const int32_t* tokens, bool deferred,
+                               cudaError_t status, bool valid, bool reject, std::string& err);
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]

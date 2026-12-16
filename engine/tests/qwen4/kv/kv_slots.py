@@ -23,7 +23,21 @@ from pathlib import Path
 import kv_parity as kv
 
 
-class RejectionProbe(kv.Engine):
+class RouteProbe(kv.Engine):
+    def __init__(self, *args):
+        self.routes = []
+        super().__init__(*args)
+
+    def drain(self, pipe):
+        def capture():
+            for line in pipe:
+                if line.startswith("strata batch: KVarN "):
+                    self.routes.append(line.strip())
+                yield line
+        super().drain(pipe if pipe is self.p.stdout else capture())
+
+
+class RejectionProbe(RouteProbe):
     """Use stdout for ordering. The two pipe readers can run in either order."""
 
     def __init__(self, case, argv, env):
@@ -179,11 +193,15 @@ def exercise(case, profile, jobs, answers=None):
     argv, env, _ = kv.command(profile, case, case.kv)
     if case.mtp:
         argv[argv.index("--spec-min-p") + 1] = "0"
-    else:
-        argv.extend(["--spec", "2"])  # Required by the Qwen4 native pack even without MTP.
-    argv.extend(["--greedy", "--suffix-draft", "0", "--lookup-max-t", "0"])
+        argv.extend(["--suffix-draft", "0", "--lookup-max-t", "0"])
+    argv.append("--greedy")
     inject = answers is not None and case.inject
-    engine = RejectionProbe(case, argv, env) if inject else kv.Engine(case.exe, argv, env, case.timeout)
+    if answers is not None:
+        if case.fixed_graph:
+            env.update(STRATA_BATCH_FIXED_GRAPH="1", STRATA_BATCH_SELF_COMMIT="1")
+        if case.async_commit:
+            env.update(STRATA_BATCH_ASYNC_COMMIT="1")
+    engine = RejectionProbe(case, argv, env) if inject else RouteProbe(case.exe, argv, env, case.timeout)
     ok = False
     try:
         info = engine.ready()
@@ -201,6 +219,16 @@ def exercise(case, profile, jobs, answers=None):
         ok = True
     finally:
         engine.close(ok)
+    if answers is not None and (case.fixed_graph or case.async_commit):
+        width = case.slots // case.groups
+        route = "piped" if case.groups > 1 else "serial"
+        if case.fixed_graph:
+            pattern = rf"fixed {route} rows={width} active=([1-9][0-9]*) idle_keep=0"
+        else:
+            pattern = rf"async serial rows=[1-9][0-9]* stages={len(case.gpus)} residual_copies=[1-9][0-9]* verdict=ok"
+        match = re.fullmatch("strata batch: KVarN " + pattern, engine.routes[0]) if engine.routes else None
+        kv.require(match and (not case.fixed_graph or int(match[1]) < width), "missing requested slot route")
+        result[0]["activation"] = engine.routes[0]
     if inject:
         result[0]["rejection"] = engine.verify()
     kv.check_info(case, case.kv, info, "".join(engine.logs))
@@ -223,7 +251,13 @@ def main():
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--no-mtp", dest="mtp", action="store_false")
     parser.add_argument("--inject", choices=("rollback", "before-queue"))
+    parser.add_argument("--fixed-graph", action="store_true", help="require a padded KVarN graph with idle rollback")
+    parser.add_argument("--async-commit", action="store_true", help="require asynchronous KVarN MTP commit")
     case = parser.parse_args()
+    if case.fixed_graph and (case.mtp or not case.kv.startswith("kvarn") or case.slots <= case.groups):
+        parser.error("fixed graph needs --no-mtp and at least two KVarN slots per group")
+    if case.async_commit and (not case.mtp or not case.kv.startswith("kvarn") or case.groups != 1):
+        parser.error("async commit needs KVarN MTP and --groups 1")
     case.split = "" if case.split == "none" else case.split
     cuts = [int(x) for x in case.split.split(",")] if case.split else []
     if case.inject and (not case.kv.startswith("kvarn") or len(cuts) != 1):

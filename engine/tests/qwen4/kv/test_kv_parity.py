@@ -35,7 +35,8 @@ def test_profile_and_pair():
     single = case("--gpus", "1", "--split", "none", "--groups", "1", "--slots", "1",
                   "--no-mtp", "--resident", "0", "--tail", "0")
     cmd, env, public = bench.command(profile(), single, "kvarn6/kvarn4")
-    assert not {"--batch", "--kv", "--layer-split", "--mtp", "--spec", "--batch-mtp"}.intersection(cmd)
+    assert not {"--batch", "--kv", "--layer-split", "--mtp", "--spec-min-p", "--batch-mtp"}.intersection(cmd)
+    assert cmd.count("--spec") == 1 and public["--spec"] == "2"
     assert (public["--k"], public["--v"], public["--kv-tail"]) == ("kvarn6", "kvarn4", "0")
     assert env["CUDA_VISIBLE_DEVICES"] == "1"
     with pytest.raises(bench.Invalid):
@@ -59,6 +60,37 @@ def test_no_downgrades():
         bench.check_info(c, "kvarn4", info, logs.replace("22", "19"))
     with pytest.raises(bench.Invalid, match="piped MTP"):
         bench.check_info(c, "kvarn4", info, logs.replace("1 MTP proposal", "2 MTP proposals"))
+
+
+@pytest.mark.parametrize("kv", ["int8", "q4_0", "k8v4", "fp8", "fp16", "kvarn4",
+                                "kvarn6/kvarn4", "kvarn4/kvarn6"])
+@pytest.mark.parametrize("topology", [(), ("--slots", "1", "--groups", "1", "--split", "none", "--gpus", "0")])
+def test_drafts_off(kv, topology):
+    c = case("--no-mtp", *topology)
+    cmd, env, public = bench.command(profile(), c, kv)
+    for key, value in (("--spec", "2"), ("--suffix-draft", "0"), ("--lookup-max-t", "0")):
+        assert cmd.count(key) == 1 and cmd[cmd.index(key) + 1] == public[key] == value
+    assert not {"--mtp", "--batch-mtp", "--spec-min-p"}.intersection(cmd)
+    assert env["STRATA_BATCH_MTP"] == env["STRATA_PIPED_MTP"] == "0"
+    info = dict(context="524288", kv=kv, kv_resident="196608", prefill_stages=str(len(c.gpus)),
+                prefill_cap="256", spec="2", mtp_max="0", lookup="0")
+    logs = ""
+    if c.slots > 1:
+        info.update(batch_slots="4", batch_groups="2")
+        logs = "CUDA1 holds its weights, session [22, 40)"
+    if kv.startswith("kvarn"):
+        info.update(kv_extended=kv, T="128")
+    bench.check_info(c, kv, info, logs)
+    for key in ("spec", "mtp_max", "lookup"):
+        with pytest.raises(bench.Invalid, match=key):
+            bench.check_info(c, kv, {**info, key: "3"}, logs)
+        with pytest.raises(bench.Invalid, match=key):
+            bench.check_info(c, kv, {k: v for k, v in info.items() if k != key}, logs)
+    with pytest.raises(bench.Invalid, match="unexpected MTP"):
+        bench.check_info(c, kv, info, logs + "strata mtp: draft layer loaded")
+    on, _, _ = bench.command(profile(), case(*topology), kv)
+    assert on.count("--spec") == on.count("--mtp") == 1
+    assert not {"--lookup-max-t", "--suffix-draft"}.intersection(on)
 
 
 @pytest.mark.parametrize("prompt", ["200000", "196608", "196607", "196605"])
@@ -156,6 +188,36 @@ DONE = "DONE 1 512 772.6 14.0 length 0 0 0 0 0 0 0 0.0 512 0 chunk=256 experts_s
 REPLY = ["T 1", DONE, "BADM 0 1", "BT 0 2", "T 8", DONE, "BADM 1 1",
          "BT 1 5", "BT 1 9", "BDONE 1 3 length 20 drafts=2:1", "BT 0 6",
          "BDONE 0 3 length 25 drafts=2:0"]
+
+
+def test_no_hidden_drafts_on_admission_or_completion():
+    c = case("--no-mtp", "--slots", "2")
+    clean = [line.split(" drafts=")[0] for line in REPLY]
+    rows = []
+    bench.requests(Stream(clean), c, ["1", "2"], 3, rows)
+    bench.validate_rows(c, rows)
+    with pytest.raises(bench.Invalid, match="batch drafts"):
+        bench.requests(Stream(REPLY), c, ["1", "2"], 3, [])
+    clean[1] = DONE.replace("length 0 0", "length 0 1")
+    with pytest.raises(bench.Invalid, match="admission drafts"):
+        bench.requests(Stream(clean), c, ["1", "2"], 3, [])
+
+
+def test_extended_info_allocation(monkeypatch):
+    c = case("--legacy", "--no-mtp", "--slots", "1", "--groups", "1", "--split", "none", "--gpus", "0")
+    info = dict(context="524288", kv="kvarn4", kv_extended="kvarn4", T="128", kv_resident="196608",
+                prefill_stages="1", prefill_cap="256", spec="2", mtp_max="0", lookup="0",
+                kv_mapped_bytes="987654", kv_reserved_bytes="1234567", ring_cap="256", other="private")
+    engine = Stream(["T 1", "T 2", "T 3", DONE.replace("DONE 1", "DONE 3")])
+    engine.ready = lambda: info
+    engine.close = lambda ok: None
+    engine.logs = []
+    monkeypatch.setattr(bench, "Engine", lambda *a: engine)
+    record = dict(kv="kvarn4")
+    bench.run(c, profile(), record, ["1,2"], None)
+    assert record["info"]["kv_mapped_bytes"] == "987654"
+    assert record["info"]["kv_reserved_bytes"] == "1234567"
+    assert "other" not in record["info"]
 
 
 @pytest.mark.parametrize("arrival", ["simultaneous", "staggered"])

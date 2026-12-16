@@ -18484,6 +18484,7 @@ int main(int argc, char** argv) {
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool pad_ready = false;         ///< idle slot's sampler has been reset to plain greedy, with no bias
+            int64_t pad_pos = 0;            ///< extended idle rows append provisionally at this slot's frontier
             bool pad_bias_free = false;     ///< verifier slot has no allocated logit bias; safe to reset on host
             bool co_pending = false;        ///< a co-read follower still waiting for its BGEN
             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
@@ -18672,7 +18673,9 @@ int main(int argc, char** argv) {
         }
         const bool fail_before_queue = fail_stage >= 0 &&
             strata::program::batch_groups::switch_on(std::getenv("STRATA_KV_FAIL_BEFORE_QUEUE"));
-        const bool fixed_graph = !extended_slots && fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
+        const bool fixed_graph = (!extended_slots || kvarn_target) && fixed_graph_min > 0 &&
+                                 self_commit_env && *self_commit_env && *self_commit_env != '0';
+        bool fixed_reported = false, async_reported = false;
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
@@ -18721,6 +18724,7 @@ int main(int argc, char** argv) {
             return true;
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+            if (extended_slots) bs[(size_t) b].pad_ready = false;
             const int64_t upto = (int64_t) ids.size();
 #if defined(STRATA_GPU_METAL)
             // the running state and the K/V of the Metal window, not the session's device buffers
@@ -18942,6 +18946,21 @@ int main(int argc, char** argv) {
         };
         // Only call while no pipeline work is in flight: clearing a previous bias may synchronize the device.
         auto prepare_pad = [&](int b) -> bool {
+            BSlot& sl = bs[(size_t) b];
+            if (extended_slots) {
+                // Retain a live conversation. Only clear discarded sessions,
+                // whose frontier may be stale after a cancelled admission.
+                sl.pad_pos = sl.cached ? (int64_t) sl.ids.size() : 0;
+                if (!sl.cached) for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    const strata::core::OnDevice on(k == 0 ? primary_device : stages[k - 1]->dev);
+                    const auto cs = stage_verifier((int) k).stream();
+                    strata::core::session_zero(*bslot_ss[k][(size_t) b], g, nullptr, cs);
+                    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                        err = "batch: cannot clear discarded padding slot";
+                        return false;
+                    }
+                }
+            }
             strata::kernels::SamplerParams greedy{};
             greedy.temperature = 0.0f;
             ver.set_slot_sampling(b, greedy);
@@ -18961,8 +18980,11 @@ int main(int argc, char** argv) {
             if (!fixed_graph || batch_mtp || sl.partial || !sl.pad_bias_free) return;
             // A short conversation may still be reused in the live slot. Fixed graph mode opts to evict it when
             // the conversation cache would not park it; cache-eligible conversations keep their normal fallback.
-            if (sl.cached && conversations.enabled() && conversations.wants((int64_t) sl.ids.size())) return;
-            sl.cached = false;
+            if (extended_slots) sl.pad_pos = (int64_t) sl.ids.size();
+            else {
+                if (sl.cached && conversations.enabled() && conversations.wants((int64_t) sl.ids.size())) return;
+                sl.cached = false;
+            }
             strata::kernels::SamplerParams greedy{};
             greedy.temperature = 0.0f;
             ver.set_slot_sampling(b, greedy);  // host-only; no bias allocation/free and no synchronization
@@ -19101,6 +19123,7 @@ int main(int argc, char** argv) {
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& sl = bs[b];
                     if (!sl.active && (co_held((int) b) || sl.partial ||
+                                       (extended_slots && (sl.pad_ready ? sl.pad_pos : (int64_t) sl.ids.size()) >= o.max_context) ||
                                        (in_prompt_read && (sl.cached || !sl.pad_ready)))) {
                         fixed = false;
                         break;
@@ -19110,14 +19133,14 @@ int main(int argc, char** argv) {
             // An idle cache is deliberately evicted just as on admission; park is best-effort there too.
             if (fixed) {
                 for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
-                    if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; }
+                    if (bs[b].cached && !extended_slots) { park_slot((int) b); bs[b].cached = false; }
                     if (!bs[b].pad_ready && !prepare_pad((int) b)) return false;
                 }
                 S = (int) bs.size();
                 for (int b = 0; b < S; ++b) {
                     rows[b] = b;
                     tok[b] = bs[(size_t) b].active ? bs[(size_t) b].x : 0;
-                    pos[b] = bs[(size_t) b].active ? bs[(size_t) b].p : 0;
+                    pos[b] = bs[(size_t) b].active ? bs[(size_t) b].p : bs[(size_t) b].pad_pos;
                 }
                 for (int a = 0; a < A; ++a) first[a] = active[a];
             }
@@ -19185,7 +19208,7 @@ int main(int argc, char** argv) {
             }
             if (fail_stage >= 0) {
                 std::vector<int> proposed(bs.size());
-                for (int t = 0; t < S; ++t) ++proposed[(size_t) rows[t]];
+                for (int t = 0; t < S; ++t) if (!fixed || bs[(size_t) rows[t]].active) ++proposed[(size_t) rows[t]];
                 if (!ver.commit_extended_slots(rows, S, 0, proposed.data(), tok, pos, false, fail_stage, err, fail_before_queue)) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
@@ -19230,17 +19253,19 @@ int main(int argc, char** argv) {
                     ++kp;
                 keep[b] = kp;
             }
-            static const bool batch_async_commit = [] {
+            static const bool batch_async_commit = [extended_slots] {
 #if defined(STRATA_GPU_METAL)
                 return false;
 #else
                 const char* v = std::getenv("STRATA_BATCH_ASYNC_COMMIT");
+                if (extended_slots) return strata::program::batch_groups::switch_on(v);
                 return v != nullptr ? v[0] != '0' : g_nv8211_main;
 #endif
             }();
-            const bool async_commit_active = !extended_slots && batch_mtp && batch_async_commit;
+            const bool async_commit_active = batch_mtp && batch_async_commit &&
+                                             (!extended_slots || (kvarn_target && !batch_df2));
             if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
-                                      : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
+                                      : (batch_mtp || (fixed && extended_slots) ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
@@ -19251,6 +19276,10 @@ int main(int argc, char** argv) {
                     if (pending) { std::string ign; (void) v.commit_slot_prefixes_wait(ign); }
                 }
             } batch_commit_guard{ver, async_commit_active};
+            if (fixed && extended_slots && S > A && !fixed_reported && strata::kernels::kv_bench_enabled()) {
+                std::fprintf(stderr, "strata batch: KVarN fixed serial rows=%d active=%d idle_keep=0\n", S, A);
+                fixed_reported = true;
+            }
             if (fixed) for (size_t k = 0; k < bslot_ss.size(); ++k)
                 for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
                     auto& p = bslot_ss[k][b]->ple_prev;
@@ -19286,6 +19315,39 @@ int main(int argc, char** argv) {
             };
             std::vector<PendingSlotMtp> pending_mtp;
             if (try_fused_mtp) pending_mtp.reserve((size_t) A);
+            const bool early_copy = extended_slots && async_commit_active && !try_fused_mtp;
+            if (extended_slots && async_commit_active) {
+                // Residuals are immutable after verification. Stage them on
+                // the drafters' streams while the target verdict is in flight.
+                // Drafting itself needs the newly committed PLE history.
+                bool copied = true;
+                const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                if (early_copy) for (int t = 0; t < A; ++t) {
+                    const size_t b = (size_t) active[t];
+                    const strata::core::OnDevice on(slot_mtp[b]->device());
+                    if (cudaMemcpyAsync(slot_mtp_rows[b].get(), ver.final_R_all() + (size_t) first[t] * stride,
+                                        2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                        slot_mtp[b]->stream()) != cudaSuccess) copied = false;
+                }
+                batch_commit_guard.pending = false;
+                const bool committed = ver.commit_slot_prefixes_wait(err);
+                // A terminal or cancelled slot may never run a draft to
+                // consume the copy. Drain it before reusing verifier storage.
+                if (early_copy) for (int t = 0; t < A; ++t) {
+                    const size_t b = (size_t) active[t];
+                    const strata::core::OnDevice on(slot_mtp[b]->device());
+                    if (cudaStreamSynchronize(slot_mtp[b]->stream()) != cudaSuccess) copied = false;
+                }
+                if (!committed || !copied) {
+                    std::printf("ERR %s\n", committed ? "batch MTP residual transfer failed" : err.c_str());
+                    return false;
+                }
+                if (!async_reported && strata::kernels::kv_bench_enabled()) {
+                    std::fprintf(stderr, "strata batch: KVarN async serial rows=%d stages=%zu residual_copies=%d verdict=ok\n",
+                                 S, bslot_ss.size(), early_copy ? A : 0);
+                    async_reported = true;
+                }
+            }
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
@@ -19392,10 +19454,10 @@ int main(int argc, char** argv) {
                         // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
                         const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                         const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                        if ((!early_copy && cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                             ver.final_R_all() + (size_t) first[t] * stride,
                                             2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
+                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess) ||
                             !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
                                                         sl.draft.data(), err)) {
                             std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
@@ -20079,7 +20141,7 @@ int main(int argc, char** argv) {
             if (fixed_graph && !batch_mtp && !batch_df2 && !pipe_inflight() && !in_prompt_read && !conc_serving) {
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& sl = bs[b];
-                    if (!sl.active && !sl.cached && !sl.partial && !sl.pad_ready)
+                    if (!sl.active && (!sl.cached || (extended_slots && !co_held((int) b))) && !sl.partial && !sl.pad_ready)
                         if (!prepare_pad((int) b)) return false;
                 }
             }
@@ -20118,7 +20180,8 @@ int main(int argc, char** argv) {
                 }
                 if (extended_slots && (!pmtp || fail_stage >= 0)) {
                     std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
-                    for (int t = 0; t < G.S; ++t) ++pm_all_kept[(size_t) G.rows[t]];
+                    for (int t = 0; t < G.S; ++t)
+                        if (!G.fixed || bs[(size_t) G.rows[t]].active) ++pm_all_kept[(size_t) G.rows[t]];
                     if (!ver.commit_extended_slots(G.rows, G.S, G.hbase, pm_all_kept.data(), G.tok, G.pos,
                                                    true, fail_stage, err, fail_before_queue)) {
                         std::printf("ERR %s\n", err.c_str());
@@ -20132,6 +20195,10 @@ int main(int argc, char** argv) {
                         fail_stage = -1;
                         G.inflight = false;
                         return true;
+                    }
+                    if (G.fixed && G.S > G.active && !fixed_reported && strata::kernels::kv_bench_enabled()) {
+                        std::fprintf(stderr, "strata batch: KVarN fixed piped rows=%d active=%d idle_keep=0\n", G.S, G.active);
+                        fixed_reported = true;
                     }
                 }
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
@@ -20369,7 +20436,8 @@ int main(int argc, char** argv) {
                             for (int t = 0; t < GS; ++t) {
                                 const int b = pick * GS + t;
                                 const BSlot& sl = bs[(size_t) b];
-                                if (!sl.active && (co_held(b) || sl.cached || sl.partial || !sl.pad_ready)) safe = false;
+                                if (!sl.active && (co_held(b) || (!extended_slots && sl.cached) || sl.partial ||
+                                                   !sl.pad_ready || sl.pad_pos >= o.max_context)) safe = false;
                             }
                             if (safe) { G.S = GS; G.fixed = true; }
                         }
@@ -20380,11 +20448,11 @@ int main(int argc, char** argv) {
                         for (int t = 0; t < G.S; ++t) {
                             const int slot = pick * GS + t;
                             BSlot& sl = bs[(size_t) slot];
-                            if (!sl.active && extended_slots) continue;
+                            if (!sl.active && extended_slots && !G.fixed) continue;
                             G.rows[count] = slot;
                             G.tok[count] = sl.active ? sl.x : 0;
-                            G.pos[count] = sl.active ? sl.p : 0;
-                            if (!sl.active) sl.cached = false;
+                            G.pos[count] = sl.active ? sl.p : sl.pad_pos;
+                            if (!sl.active && !extended_slots) sl.cached = false;
                             ++count;
                         }
                         G.S = count;

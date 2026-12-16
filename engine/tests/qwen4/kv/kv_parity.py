@@ -36,6 +36,9 @@ the copy stream. None of these measures physical PCIe traffic.
 Older KVSTATS replies retain nulls for missing fields and cannot qualify.
 FP16 is reported as a reference only. Each quantized control gates performance.
 Use --legacy for smoke tests on engines without counters (never qualifies).
+--no-mtp disables both MTP and lookup drafts. Serve still needs --spec 2.
+Extended INFO allocation bytes cover the main session across stages, not
+the batch slots, draft rings or a process-wide peak.
 
 To continue an interrupted campaign, repeat the original command with a NEW
 output file and --resume PRIOR.jsonl. Preserve every prior file. Only complete
@@ -125,6 +128,8 @@ def command(profile, case, kv):
     options["--conversation-cache-min-tokens"] = "1024"
     if case.mtp:
         options.update({"--mtp": profile.get("qwen4_mtp"), "--spec": "2", "--spec-min-p": "0.5"})
+    else:
+        options.update({"--spec": "2", "--suffix-draft": "0", "--lookup-max-t": "0"})
     env = {"CUDA_VISIBLE_DEVICES": ",".join(map(str, case.gpus)),
            "STRATA_BATCH_MTP": "0", "STRATA_PIPED_MTP": str(int(case.mtp and case.groups > 1)),
            "STRATA_FILE_RELEASE": "1", "STRATA_KV_BENCH": str(int(not case.legacy))}
@@ -161,6 +166,10 @@ def check_info(case, kv, info, logs):
         require((spec == 2 and cap in (0, 2)) or
                 (spec >= 2 and cap == 2 and int(info.get("lookup", 0)) > 0),
                 "effective MTP window mismatch")
+    else:
+        expected.update(spec=2, mtp_max=0, lookup=0)
+        require("strata mtp: draft layer loaded" not in logs and "--batch-mtp:" not in logs,
+                "unexpected MTP drafters")
     if kv.startswith("kvarn"):
         expected.update(kv_extended=kv, T=case.tail if case.tail is not None else 128)
         if case.iters is not None:
@@ -379,6 +388,8 @@ def requests(engine, case, prompts, limit, results, pin=0):
                        accepted=int(words[6]), proposed=int(words[7]), reused=int(words[8]),
                        fresh=int(words[14]), finish=words[5])
             require(words[5] == "length", "early admission stop")
+            if not case.mtp:
+                require(row["accepted"] == row["proposed"] == 0, "unexpected admission drafts")
             if batch:
                 continue
         else:
@@ -389,6 +400,8 @@ def requests(engine, case, prompts, limit, results, pin=0):
             row["decode_ms"] += float(words[4])
             row["prompt_ms"] += float(extra.get("read", 0))
             row["proposed"], row["accepted"] = map(int, extra.get("drafts", "0:0").split(":"))
+            if not case.mtp:
+                require(row["accepted"] == row["proposed"] == 0, "unexpected batch drafts")
         row["end"] = t
         require(row["finish"] == "length" and len(row["tokens"]) == limit, "truncated reply")
         finished += 1
@@ -488,6 +501,7 @@ def run(case, profile, record, timed, prime):
         info = engine.ready()
         record["info"] = {key: info[key] for key in (
             "context", "kv", "kv_extended", "T", "I", "prefill_stages", "prefill_cap",
+            "kv_mapped_bytes", "kv_reserved_bytes", "ring_cap", "R", "bits",
             "batch_slots", "batch_groups", "spec", "mtp_max", "lookup", "kv_resident", "engine", "vram_free_mib"
         ) if key in info}
         if prime:
