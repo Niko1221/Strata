@@ -334,3 +334,24 @@ class HoldKey(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PhraseGuardAcrossTheHold(HoldCase):
+    """repeat_stop_period (opt-in): a pass that goes on from the model's own text (the hold's next pass) keeps the
+    phrase guard's count, so a loop is caught at the same token with the hold as without it."""
+
+    def test_a_loop_split_by_the_hold_is_caught_at_the_same_token(self):
+        thought = "é" * 40 + " is four."                  # two bytes per e-acute: a phrase of two tokens
+        for can_hold in (True, False):
+            with self.subTest(can_hold=can_hold):
+                self.start(thought=thought, can_hold=can_hold)
+                self.svc.repeat_stop_tokens, self.svc.repeat_stop_period = 6, 2
+                body = {"model": "m", "messages": [{"role": "user", "content": "2+2?"}], "max_tokens": 400,
+                        "reasoning_budget_tokens": 5}       # the hold falls inside the third e-acute
+                req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    reply = json.loads(r.read().decode())
+                choice = reply["choices"][0]
+                self.assertEqual((choice["finish_reason"], choice.get("stop_cause")), ("length", "repetition"))
+                self.assertEqual(reply["usage"]["completion_tokens"], 6)

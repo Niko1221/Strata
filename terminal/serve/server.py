@@ -6566,7 +6566,7 @@ class Service:
         # a short phrase repeated back to back ("[unclear] " forever): for each period p in 2..repeat_stop_period, how
         # many tokens in a row equal the one p back; the run is p tokens longer than that count
         period_max = max(1, min(int(self.repeat_stop_period or 1), 64))
-        period_tail, period_run, period_hit = [], [0] * (period_max + 1), 0
+        period_tail, period_run, period_hit, period_cut = [], [0] * (period_max + 1), 0, False
         thinking_n = 0                                 # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
@@ -6761,10 +6761,12 @@ class Service:
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
-                        # the phrase guard counts within one pass: what Strata wrote between passes (a thinking wrap-up,
-                        # a retry note) is not the model's, so a run never joins the text before it to the text after it
-                        period_tail.clear()
-                        period_run = [0] * (period_max + 1)
+                        if period_cut:
+                            # Strata wrote its own tokens before this pass (a thinking wrap-up, a retry note): they are
+                            # not the model's, so a run never joins the text before them to the text after them.  A
+                            # pass that goes on from the model's own text (a hold, "recover") keeps counting.
+                            period_tail.clear()
+                            period_run, period_cut = [0] * (period_max + 1), False
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -6961,6 +6963,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                period_cut = True
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -6983,6 +6986,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                period_cut = True
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -7037,6 +7041,7 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
+                                    period_cut = True
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -7094,6 +7099,7 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                        period_cut = True
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -7197,7 +7203,8 @@ class Service:
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
-                            if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
+                            if (finish == "length" and parser.state in ("reasoning", "rcall")   # #530
+                                    and not (stop_cause and period_max > 1)):   # (not when a guard ended it: logged above)
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -10516,6 +10523,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
     rp = cfg.get("repeat_stop_period", REPEAT_STOP_PERIOD)   # a short phrase repeated: up to this many tokens long
+    if rp is None:                                      # null, as the app's settings file keeps an unset key: the default
+        rp = REPEAT_STOP_PERIOD
     if isinstance(rp, bool) or not isinstance(rp, int) or not 1 <= rp <= 64:
         raise SystemExit(f"[strata] config \"repeat_stop_period\" must be a whole number from 1 to 64 (1 = only one "
                          f"repeated token, as #606), not {rp!r}")
