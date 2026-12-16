@@ -14040,7 +14040,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         if why:
             fail(why, "choose another build")
         say(f"  {model}: not published yet; using the files in {a.gguf_dir} (checked by size and SHA-256).")
-    elif model in qwen4_family.GSQ_BUILDS and qwen4_family.gsq_hidden(model, backend):
+    elif model in qwen4_family.GSQ_BUILDS + qwen4_family.ATOMIC_BUILDS and qwen4_family.gsq_hidden(model, backend):
         fail(qwen4_family.gsq_hidden(model, backend), "choose another build" + (", or give the files you have with --gguf-dir" if model in qwen4_family.KQ_BUILDS else ""))
     elif model in qwen4_family.BUILDS and qwen4_family.intel_tier_hidden(backend):
         fail(qwen4_family.intel_tier_hidden(backend), "choose UD-Q4_K_XL")

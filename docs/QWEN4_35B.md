@@ -519,3 +519,10 @@ The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or ne
 EXACT gives the same greedy answers and golden top-1 / KL inside the band as the engine without it. Measured on the Strix Halo against the released 0.1.75.1 engine (Compact, Balanced, Ultra, 3 interleaved pairs): decode +15 to +16 %, MTP (`--spec 2`) +19 to +21 %, prompt +9 to +11 %, answers and logits byte-identical, 11 GB less RAM at the start. `--spec 4` to `8` is new with the switch and its MTP output is not guaranteed identical to plain decode. The FAST form (lossy parts: prompt x2) stays an opt-in: `STRATA_HALO_Q4=1` without `STRATA_HALO_Q4_EXACT`.
 
 Turning it off: put `STRATA_HALO_Q4=0` (Strix Halo) or `STRATA_RDNA23=0` (RX 7900) in the run config's `env` section or in the environment of the Control. A value of your own for either name of a pair, whatever it is, is kept and the Control adds nothing to that pair. The GGUF builds (Unsloth UD, GSQ-RCO) get no default.
+
+## 16. AtomicChat Uncensored v6 (CUDA, opt-in)
+
+Choose a build explicitly, for example `strata launch --family qwen4-35b-a3b --model AD-Uncensored-IQ3_S`.
+The first file comes from [AtomicChat](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/c2fc3f679f1b67e461fb304a25985f73804dfbf5).
+Strata uses its existing Unsloth word tables. IQ2_XXS, IQ2_XS and IQ3_S use IQ4_NL, IQ4_XS, Q4_K_M and Q5_K_M use Q5_1, and Q6_K and Q8_0 use Q8_0.
+The table differs from the original second file for the first five builds, so generated text can differ. The default recommendation stays the same.

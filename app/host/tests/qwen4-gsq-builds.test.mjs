@@ -16,6 +16,14 @@ test('all three GSQ-RCO builds are Qwen4 GGUF builds with a title', () => {
   }
 });
 
+test('AtomicChat trunk files resolve to their own build without a model name', () => {
+  const builds = QWEN4_GGUF_BUILDS.filter(b => b.startsWith('AD-Uncensored-'));
+  assert.equal(builds.length, 8);
+  for (const build of builds) {
+    assert.equal(qwen4BuildOfConfig({ args: ['--native', `/models/trunk40-${build}.gguf`] }), build);
+  }
+});
+
 test('a saved run config maps to its GSQ-RCO build by model name (any case) and by its trunk file', () => {
   for (const build of GSQ) {
     assert.equal(qwen4BuildOfConfig({ model_name: `qwen4-35b-a3b-${build.toLowerCase()}` }), build, `name ${build}`);
