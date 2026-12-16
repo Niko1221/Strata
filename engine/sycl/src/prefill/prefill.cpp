@@ -3361,10 +3361,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         auto& step_table = keep_steps ? piece_metadata.steps : m.steps_host;
         const bool need_steps = !keep_steps || core::is_qsa_layer(g, LB);
         if (need_steps) {
-            if (!keep_steps || piece_metadata.step_position != p0 || piece_metadata.step_rows != T) {
+            if (!keep_steps || !m.co_segs.empty() || piece_metadata.step_position != p0 || piece_metadata.step_rows != T) {
                 if (keep_steps) {
                     step_table.resize(size_t(T) * strata::kernels::kStepCount);
-                    piece_metadata.step_position = p0;
+                    piece_metadata.step_position = m.co_segs.empty() ? p0 : -1;
                     piece_metadata.step_rows = T;
                 }
                 if (!m.co_segs.empty()) {
@@ -3917,10 +3917,14 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     if (!m.co_segs.empty()) {
                         const int64_t yh_stride = ld_y ? ld_y : ZV;
+                        // Two passes required because m.y / m.y_h alias m.qkv when reuse.gdn_outputs is active!
                         for (const auto& csg : m.co_segs) {
                             float* state_s = csg.ss->gdn_state + (size_t) (gdn_index - csg.ss->gdn_ord0) * gdn_floats;
                             float* conv_s = state_s + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                             gdn_conv(conv_s, m.qkv + csg.row0 * C, (const float*) wc->data, m.hbuf + csg.row0 * C, csg.len, EPS, m.cs);
+                        }
+                        for (const auto& csg : m.co_segs) {
+                            float* state_s = csg.ss->gdn_state + (size_t) (gdn_index - csg.ss->gdn_ord0) * gdn_floats;
                             gdn_recurrence(state_s, m.hbuf + csg.row0 * C, m.gate + csg.row0 * HV, m.beta + csg.row0 * HV,
                                            m.z + csg.row0 * ZV, (const float*) wnm->data, EPS, m.y + csg.row0 * ZV,
                                            m.y_h + csg.row0 * yh_stride, csg.len, m.cs, ld_y);
@@ -6873,11 +6877,11 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
             !core::shared_kv_prepare_write(*tss, sg.pos0, sg.n, (void*) m.cs, err))
             return false;
     }
+    // Opt-in multi-prompt co-read packing (STRATA_KQP_B70_COREAD=1): 2.2x-3.1x faster burst prefill,
+    // off by default so plain STRATA_KQP_B70=1 preserves exact per-prompt GEMM M-tiling (100% SHA-256 identity).
     static const bool coread_pack = [] {
         const char* v = std::getenv("STRATA_KQP_B70_COREAD");
-        if (v != nullptr) return std::atoi(v) != 0;
-        const char* b = std::getenv("STRATA_KQP_B70");
-        return b != nullptr && b[0] == '1';
+        return v != nullptr && std::atoi(v) != 0;
     }();
     core::SessionState* orig_ss = m.ss;
     struct RestoreSs {
@@ -6920,17 +6924,18 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
         return ok;
     };
 
+    const int64_t pack_cap = std::min<int64_t>(m.T, 1024);
     for (const Seg& sg : segs) {
         if (sg.n <= 0) continue;
         core::SessionState* tss = target_of(sg);
-        const bool can_pack = tss != nullptr && sg.n <= m.T &&
+        const bool can_pack = tss != nullptr && sg.n <= pack_cap &&
                               tss->qsa_states[tss->qsa_primary()].kv_mode == 0;
         if (!can_pack) {
             if (!flush_pack()) return false;
             if (!run_solo(sg)) return false;
             continue;
         }
-        if ((int64_t) packed.size() + sg.n > m.T) {
+        if ((int64_t) packed.size() + sg.n > pack_cap) {
             if (!flush_pack()) return false;
         }
         Impl::CoPackSeg csg;

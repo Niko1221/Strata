@@ -3408,6 +3408,82 @@ void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queu
         });
 }
 
+template <int MAX_NC>
+void native_mmvq_q6k_planar_wide_kernel(const uint8_t* __restrict__ qlp, const uint8_t* __restrict__ qhp,
+                                        const uint8_t* __restrict__ scp, const sycl::half* __restrict__ dp,
+                                        const Q81Block* __restrict__ x, float* __restrict__ y,
+                                        int n_in, int n_out, int nc) {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
+    const int row = int(item.get_group(2)) * WARPS + warp;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / QK, x_stride = n_in / Q8K;
+    const int g = lane & 7, sub = lane >> 3;
+    const int vh_shift = 2 * ((g & 3) >> 1);
+    const int qh4_idx = 2 * (g >> 2) + (g & 1);
+    const int bq8_offset = 4 * (g >> 2) + ((g & 3) >> 1);
+    const int u_int4 = g & 1;
+    float acc[MAX_NC];
+#pragma unroll
+    for (int j = 0; j < MAX_NC; ++j) acc[j] = 0.0f;
+    for (int kbx = sub; kbx < blocks_per_row; kbx += WARP / 8) {
+        const int kby = kbx * (QK / Q8K);
+        const std::size_t bi = std::size_t(row) * blocks_per_row + kbx;
+        const sycl::int4 ql4 = reinterpret_cast<const sycl::int4*>(qlp + bi * 128)[g];
+        const sycl::int4 qh4 = reinterpret_cast<const sycl::int4*>(qhp + bi * 64)[qh4_idx];
+        const uint16_t s2 = reinterpret_cast<const uint16_t*>(scp + bi * 16)[g];
+        const float d = dp[bi];
+        const float dsc0 = d * (float) (int8_t) (s2 & 0xff), dsc1 = d * (float) (int8_t) (s2 >> 8);
+        const int vl[4] = {ql4.x(), ql4.y(), ql4.z(), ql4.w()};
+        const int vh[4] = {qh4.x() >> vh_shift, qh4.y() >> vh_shift, qh4.z() >> vh_shift, qh4.w() >> vh_shift};
+        int vi0[4], vi1[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            vi0[p] = q6_sub32((vl[p] & 0x0f0f0f0f) | ((vh[p] << 4) & 0x30303030));
+            vi1[p] = q6_sub32(((vl[p] >> 4) & 0x0f0f0f0f) | (((vh[p] >> 4) << 4) & 0x30303030));
+        }
+#pragma unroll
+        for (int j = 0; j < MAX_NC; ++j) {
+            if (j < nc) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kby + bq8_offset;
+                const sycl::int4 u0 = ld_i4_a4(reinterpret_cast<const int*>(xb[0].qs) + 4 * u_int4);
+                const sycl::int4 u1 = ld_i4_a4(reinterpret_cast<const int*>(xb[2].qs) + 4 * u_int4);
+                const float ds0 = xb[0].ds[0], ds1 = xb[2].ds[0];
+                int s0 = 0, s1 = 0;
+                s0 = strata::dp4a(vi0[0], u0.x(), s0); s0 = strata::dp4a(vi0[1], u0.y(), s0);
+                s0 = strata::dp4a(vi0[2], u0.z(), s0); s0 = strata::dp4a(vi0[3], u0.w(), s0);
+                s1 = strata::dp4a(vi1[0], u1.x(), s1); s1 = strata::dp4a(vi1[1], u1.y(), s1);
+                s1 = strata::dp4a(vi1[2], u1.z(), s1); s1 = strata::dp4a(vi1[3], u1.w(), s1);
+                acc[j] += ds0 * dsc0 * (float) s0 + ds1 * dsc1 * (float) s1;
+            }
+        }
+    }
+    auto sg = item.get_sub_group();
+#pragma unroll
+    for (int j = 0; j < MAX_NC; ++j) {
+        if (j < nc) {
+            float v = acc[j];
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+        }
+    }
+}
+
+template <int MAX_NC>
+void q6_planar_wide_launch(const Q6Planar& w, const Q81Block* x, float* y, int nc, dpct::queue_ptr s) {
+    const unsigned blocks = unsigned((std::size_t(w.n_out) + WARPS - 1) / WARPS);
+    const uint8_t *ql = w.ql, *qh = w.qh, *sc = w.sc;
+    const sycl::half* d = w.d;
+    const int n_in = w.n_in, n_out = w.n_out;
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_wide_grf256, dpct_kernel_scalar<MAX_NC>>>(
+        sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+            native_mmvq_q6k_planar_wide_kernel<MAX_NC>(ql, qh, sc, d, x, y, n_in, n_out, nc);
+        });
+}
+
 // every registered matrix is served here whatever the column count (more than 8: in chunks of 8), so a converted matrix is
 // never read through a GGUF-layout kernel
 bool q6_planar_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -3421,6 +3497,16 @@ bool q6_planar_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     validate_stream(stream);
     const auto s = strata::q_of(stream);
     const std::size_t x_col = std::size_t(n_in / Q8K);   // Q8_1 blocks per column
+    if (ncols > 8 && strata::kqp_b70::enabled(s->get_device())) {
+        for (int c0 = 0; c0 < ncols; c0 += 32) {
+            const int nc = std::min(32, ncols - c0);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * x_col;
+            float* yy = y + std::size_t(c0) * n_out;
+            q6_planar_wide_launch<32>(found->second, x, yy, nc, s);
+        }
+        launch_check();
+        return true;
+    }
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = std::min(8, ncols - c0);
         const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * x_col;
@@ -6618,8 +6704,16 @@ bool b70_q6k_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
         const auto found = preg.find(weights);
         if (found != preg.end()) {
             if (found->second.n_in != n_in || found->second.n_out != n_out) return false;
-            return b70_esimd_q6k_planar_mmvq(found->second.ql, found->second.qh, found->second.sc, found->second.d,
-                                             n_in, n_out, x_q8_1, y, ncols, stream);
+            const auto s = strata::q_of(stream);
+            const std::size_t x_col = std::size_t(n_in / Q8K);
+            for (int c0 = 0; c0 < ncols; c0 += 32) {
+                const int nc = std::min(32, ncols - c0);
+                const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * x_col;
+                float* yy = y + std::size_t(c0) * n_out;
+                q6_planar_wide_launch<32>(found->second, x, yy, nc, s);
+            }
+            launch_check();
+            return true;
         }
     }
     return b70_esimd_q6k_raw_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);

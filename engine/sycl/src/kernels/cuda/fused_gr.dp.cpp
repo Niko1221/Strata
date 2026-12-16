@@ -3861,7 +3861,7 @@ struct WideArgs {
 bool try_pack(const FusedGrArgs* a, int n_tok, float* xn, WideArgs& w) {
     const FusedGrArgs& a0 = a[0];
     if (!a0.R || !a0.w_norm || !a0.w_down || !a0.w_up || !a0.lo || !a0.rs || !a0.mixed ||
-        a0.q8_down != nullptr || a0.q8_up != nullptr || a0.q8_mixed != nullptr ||
+        a0.q8_down != nullptr || a0.q8_up != nullptr ||
         (a0.w_inject && !a0.inject_out) || (a0.apply && (!a0.bo_prev || !a0.inj_prev || !a0.R_out)))
         return false;
     for (int t = 1; t < n_tok; ++t) {
@@ -3870,7 +3870,7 @@ bool try_pack(const FusedGrArgs* a, int n_tok, float* xn, WideArgs& w) {
             x.apply != a0.apply || x.eps != a0.eps ||
             x.w_norm != a0.w_norm || x.w_down != a0.w_down || x.w_up != a0.w_up || x.w_inject != a0.w_inject ||
             x.lo != a0.lo + (size_t) t * LR || x.rs != a0.rs + (size_t) t * HC ||
-            x.mixed != a0.mixed + (size_t) t * N || x.q8_mixed != nullptr)
+            x.mixed != a0.mixed + (size_t) t * N)
             return false;
         if (a0.apply && (x.bo_prev != a0.bo_prev + (size_t) t * N || x.inj_prev != a0.inj_prev + (size_t) t * HC))
             return false;
@@ -3942,20 +3942,23 @@ __dpct_inline__ void norm_kernel(WideArgs w) {
     }
 }
 
-// Single-pass wide down-projection: 4 row-blocks x 80 slices = 320 WGs, ZERO SLM, reads w_down EXACTLY ONCE across all T tokens!
+// SLM-cached chunked wide down-projection: ceil(T/8) x 80 WGs (640 WGs @ T=64), 4 KB SLM per WG.
 __dpct_inline__ void down_sliced_kernel(WideArgs w) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    auto& tile = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kFusedGrMaxT * GRS_COLS]>(item.get_group());
     const int t = (int) item.get_local_id(2), lane = t & 31, warp = t >> 5;
-    const int rb = (int) item.get_group(1);
+    const int ch = (int) item.get_group(1), k0 = ch * kFusedGrMaxT;
+    const int nk = (k0 + kFusedGrMaxT <= w.T) ? kFusedGrMaxT : (w.T - k0);
     const int sl = (int) item.get_group(2), c0 = sl * GRS_COLS;
-    constexpr int RBLK = 4;
-    constexpr int ROWS_PER_BLK = ((GRS_ROWS + RBLK - 1) / RBLK + 63) / 64 * 64;
-    const int r_first = rb * ROWS_PER_BLK;
-    const int r_end = (r_first + ROWS_PER_BLK < GRS_ROWS) ? (r_first + ROWS_PER_BLK) : GRS_ROWS;
+    for (int i = t; i < nk * GRS_COLS; i += THREADS) {
+        const int k = i / GRS_COLS, c = i - k * GRS_COLS;
+        tile[i] = w.xn[(size_t) (k0 + k) * D + c0 + c];
+    }
+    item.barrier(sycl::access::fence_space::local_space);
     const int rsub = lane >> 2, q = lane & 3;
     const bool inj = w.w_inject != nullptr;
     auto sg = item.get_sub_group();
-    for (int r0 = r_first; r0 < r_end; r0 += WARPS * 8) {
+    for (int r0 = 0; r0 < GRS_ROWS; r0 += WARPS * 8) {
         const int r = r0 + warp * 8 + rsub;
         const bool ok = r < LR || (r < GRS_ROWS && inj);
         const uint16_t* wrow = r < LR ? w.w_down + (size_t) r * D : w.w_inject + (size_t) (ok ? r - LR : 0) * D;
@@ -3963,26 +3966,22 @@ __dpct_inline__ void down_sliced_kernel(WideArgs w) {
 #pragma unroll
         for (int cc = 0; cc < 4; ++cc)
             wv[cc] = ok ? reinterpret_cast<const sycl::uint4*>(wrow + c0)[q + 4 * cc] : sycl::uint4(0, 0, 0, 0);
-        for (int k0 = 0; k0 < w.T; k0 += kFusedGrMaxT) {
-            const int nk = (k0 + kFusedGrMaxT <= w.T) ? kFusedGrMaxT : (w.T - k0);
-            float acc[kFusedGrMaxT];
+        float acc[kFusedGrMaxT];
 #pragma unroll
-            for (int k = 0; k < kFusedGrMaxT; ++k) {
-                acc[k] = 0.0f;
-                if (k < nk) {
-                    const float* xnk = w.xn + (size_t) (k0 + k) * D + c0;
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            acc[k] = 0.0f;
+            if (k < nk) {
 #pragma unroll
-                    for (int cc = 0; cc < 4; ++cc) acc[k] += dot8(wv[cc], xnk + (q + 4 * cc) * 8);
-                }
+                for (int cc = 0; cc < 4; ++cc) acc[k] += dot8(wv[cc], tile + k * GRS_COLS + (q + 4 * cc) * 8);
             }
+        }
 #pragma unroll
-            for (int k = 0; k < kFusedGrMaxT; ++k) {
-                if (k >= nk) break;
-                float v = acc[k];
-                v += sycl::permute_group_by_xor(sg, v, 1);
-                v += sycl::permute_group_by_xor(sg, v, 2);
-                if (q == 0 && ok) w.part2[((size_t) sl * (size_t) w.T + (size_t) (k0 + k)) * GRS_ROWS + r] = v;
-            }
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            if (k >= nk) break;
+            float v = acc[k];
+            v += sycl::permute_group_by_xor(sg, v, 1);
+            v += sycl::permute_group_by_xor(sg, v, 2);
+            if (q == 0 && ok) w.part2[((size_t) sl * (size_t) w.T + (size_t) (k0 + k)) * GRS_ROWS + r] = v;
         }
     }
 }
@@ -4074,8 +4073,9 @@ bool launch(const FusedGrArgs* a, int n_tok, float* xn, sycl::queue* st,
                           sycl::range(1, 1, THREADS)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { norm_kernel(w); });
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, st);
+    const unsigned nch = (unsigned) ((n_tok + kFusedGrMaxT - 1) / kFusedGrMaxT);
     strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_wide_down_sliced_k>>(
-        sycl::nd_range<3>(sycl::range(1, 4u, GRS_SLICES) * sycl::range(1, 1, THREADS),
+        sycl::nd_range<3>(sycl::range(1, nch, GRS_SLICES) * sycl::range(1, 1, THREADS),
                           sycl::range(1, 1, THREADS)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { down_sliced_kernel(w); });
     const unsigned nred = (unsigned) ((n_tok * GRS_ROWS + 127) / 128);

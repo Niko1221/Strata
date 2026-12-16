@@ -4699,8 +4699,9 @@ int main(int argc, char **argv) try {
                     u->ple.emb_dev = main_k.ple.emb_dev;
                     u->ple.emb_host = main_k.ple.emb_host;
                     u->ple.scratch = main_k.ple.scratch;
-                    u->ple.token = main_k.ple.token;
+                    u->ple.token = &u->ple_token;
                     u->ple.prev = u->ple_prev;
+                    u->ple.hist = u->ple_hist;
                 }
                 bslot_ss[k].push_back(std::move(u));
             }
@@ -8576,7 +8577,11 @@ int main(int argc, char **argv) try {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
-        const bool batch_rot = batch_mtp || o.batch > batch_win_cap;
+        const bool batch_sfx_init = kqp_b70_slots && [] {
+            const char* v = std::getenv("STRATA_KQP_B70_BATCH_SFX");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const bool batch_rot = batch_mtp || batch_sfx_init || o.batch > batch_win_cap;
         if (batch_rot) ver.set_batch_graph_limit(64);   // slot rotation makes many layouts (LRU); 0.1.39 keeps all
         if (ep_cfg.device >= 0) ver.set_ep(ep_cfg);
         const int ver_max_t = batch_rot ? batch_win_cap : std::min(batch_win_cap, std::max(o.spec, o.batch));

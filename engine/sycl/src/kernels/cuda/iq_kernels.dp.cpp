@@ -2986,17 +2986,6 @@ __dpct_inline__ void row_entries(const uint8_t* wr, const block_q8_1* x, int x_s
     };
     int e = e0;
     if constexpr ((Multi<TY>::has && (TY != 16 || ReuseIQ2XXS)) || (KM && KqSplit<TY>::has)) {
-        if constexpr (KM && (TY == 23 || TY == 12 || TY == 11 || TY == 10)) {
-            for (; e + 8 <= e1; e += 8) {
-                const block_q8_1* xs[8] = {activation(e), activation(e + 1), activation(e + 2), activation(e + 3),
-                                           activation(e + 4), activation(e + 5), activation(e + 6), activation(e + 7)};
-                float o[8];
-                row_dot_multi<TY, LANES, 8>(wr, xs, nb, sub, o, grid);
-                if (sub == 0)
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) dst[output_offset(e + i)] = has_tail ? o[i] * sc : o[i];
-            }
-        }
         for (; e + 4 <= e1; e += 4) {
             const block_q8_1* xs[4] = {activation(e), activation(e + 1),
                                        activation(e + 2), activation(e + 3)};
@@ -3061,20 +3050,12 @@ __dpct_inline__ void native_gu_kernel(
     const size_t off = FixedShape ? uint32_t((is_up ? 640 : 0) + r) * uint32_t(TG == 10022 ? 820 : 660) : (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
     const int nb = FixedShape ? 10 : (int) (L.n_embd / Fmt<TG>::qk), xb = FixedShape ? 80 : (int) (L.n_embd / 32);
     const bool has_tail = !FixedShape && L.tail_off != 0;
-    const int z = (int) item_ct1.get_group(0), nz = (int) item_ct1.get_group_range(0);
     for (int g = (int) item_ct1.get_group(1); g < ng; g += (int) item_ct1.get_group_range(1)) {
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         const uint8_t* wr = blob + off;
         const float sc = has_tail ? ((const float*) (blob + L.tail_off))[is_up ? 1 : 0] : 1.0f;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if (nz == 1) {
-            row_entries<TG, LN, ReuseIQ2XXS, FixedShape, KM>(wr, xq, xb, ent_tok, e0, e1, nb, sub, (is_up ? up : gate) + r, (size_t) ff, grid, has_tail, sc);
-        } else {
-            for (int c = e0 + z * 8; c < e1; c += nz * 8) {
-                const int ce1 = c + 8 < e1 ? c + 8 : e1;
-                row_entries<TG, LN, ReuseIQ2XXS, FixedShape, KM>(wr, xq, xb, ent_tok, c, ce1, nb, sub, (is_up ? up : gate) + r, (size_t) ff, grid, has_tail, sc);
-            }
-        }
+        row_entries<TG, LN, ReuseIQ2XXS, FixedShape, KM>(wr, xq, xb, ent_tok, e0, e1, nb, sub, (is_up ? up : gate) + r, (size_t) ff, grid, has_tail, sc);
     }
 }
 
@@ -3332,54 +3313,35 @@ __dpct_inline__ void native_down_kernel(
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
     // down: entry e's activation is row e of hq (identity index), its output row is ent_dst[e]
     const bool has_tail = L.tail_off != 0;
-    const int z = (int) item_ct1.get_group(0), nz = (int) item_ct1.get_group_range(0);
     for (int g = (int) item_ct1.get_group(1); g < ng; g += (int) item_ct1.get_group_range(1)) {
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         const uint8_t* wr = blob + off;
         const float sd = has_tail ? ((const float*) (blob + L.tail_off))[2] : 1.0f;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        const int c_start = (nz == 1) ? e0 : (e0 + z * 8);
-        const int c_step = (nz == 1) ? (e1 - e0 + 1) : (nz * 8);
-        for (int c = c_start; c < e1; c += c_step) {
-            const int ce1 = (nz == 1) ? e1 : (c + 8 < e1 ? c + 8 : e1);
-            int e = c;
-            if constexpr (kEntryMulti<TD, KM> && TD != 16) { // IQ2_XXS reuse remains GU-only and opt-in
-                if constexpr (KM && (TD == 23 || TD == 12 || TD == 11 || TD == 10)) {
-                    for (; e + 8 <= ce1; e += 8) {
-                        const block_q8_1* xs[8] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb,
-                                                   hq + (size_t) (e + 2) * hb, hq + (size_t) (e + 3) * hb,
-                                                   hq + (size_t) (e + 4) * hb, hq + (size_t) (e + 5) * hb,
-                                                   hq + (size_t) (e + 6) * hb, hq + (size_t) (e + 7) * hb};
-                        float o[8];
-                        row_dot_multi<TD, LN, 8, Q2_WORD_EXPAND>(wr, xs, nb, sub, o);
-                        if (sub == 0)
+        int e = e0;
+        if constexpr (kEntryMulti<TD, KM> && TD != 16) { // IQ2_XXS reuse remains GU-only and opt-in
+            for (; e + 4 <= e1; e += 4) {
+                const block_q8_1* xs[4] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb, hq + (size_t) (e + 2) * hb, hq + (size_t) (e + 3) * hb};
+                float o[4];
+                row_dot_multi<TD, LN, 4, Q2_WORD_EXPAND>(wr, xs, nb, sub, o);
+                if (sub == 0)
 #pragma unroll
-                            for (int i = 0; i < 8; ++i) out[(size_t) ent_dst[e + i] * L.n_embd + r] = has_tail ? o[i] * sd : o[i];
-                    }
-                }
-                for (; e + 4 <= ce1; e += 4) {
-                    const block_q8_1* xs[4] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb, hq + (size_t) (e + 2) * hb, hq + (size_t) (e + 3) * hb};
-                    float o[4];
-                    row_dot_multi<TD, LN, 4, Q2_WORD_EXPAND>(wr, xs, nb, sub, o);
-                    if (sub == 0)
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) out[(size_t) ent_dst[e + i] * L.n_embd + r] = has_tail ? o[i] * sd : o[i];
-                }
-                if (e + 2 <= ce1) {
-                    const block_q8_1* xs[2] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb};
-                    float o[2];
-                    row_dot_multi<TD, LN, 2, Q2_WORD_EXPAND>(wr, xs, nb, sub, o);
-                    if (sub == 0) {
-                        out[(size_t) ent_dst[e] * L.n_embd + r] = has_tail ? o[0] * sd : o[0];
-                        out[(size_t) ent_dst[e + 1] * L.n_embd + r] = has_tail ? o[1] * sd : o[1];
-                    }
-                    e += 2;
-                }
+                    for (int i = 0; i < 4; ++i) out[(size_t) ent_dst[e + i] * L.n_embd + r] = has_tail ? o[i] * sd : o[i];
             }
-            for (; e < ce1; ++e) {
-                const float v = row_dot_lanes<TD, LN, Q2_WORD_EXPAND>(wr, hq + (size_t) e * hb, nb, sub);
-                if (sub == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = has_tail ? v * sd : v;
+            if (e + 2 <= e1) {
+                const block_q8_1* xs[2] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb};
+                float o[2];
+                row_dot_multi<TD, LN, 2, Q2_WORD_EXPAND>(wr, xs, nb, sub, o);
+                if (sub == 0) {
+                    out[(size_t) ent_dst[e] * L.n_embd + r] = has_tail ? o[0] * sd : o[0];
+                    out[(size_t) ent_dst[e + 1] * L.n_embd + r] = has_tail ? o[1] * sd : o[1];
+                }
+                e += 2;
             }
+        }
+        for (; e < e1; ++e) {
+            const float v = row_dot_lanes<TD, LN, Q2_WORD_EXPAND>(wr, hq + (size_t) e * hb, nb, sub);
+            if (sub == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = has_tail ? v * sd : v;
         }
     }
 }
@@ -6662,6 +6624,23 @@ bool launch_down_fast(unsigned groups, dpct::queue_ptr s, const unsigned long lo
     }
 }
 
+// STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
+// multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
+bool g_kq_split = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return !(v && v[0] == '0'); }();
+int g_kqp_b70_force = -1;  // -1 = follow STRATA_KQP_B70 env, 0 = force off, 1 = force on (parity test hook)
+inline bool kqp_b70_active(const sycl::device& d) {
+    if (g_kqp_b70_force >= 0) return g_kqp_b70_force != 0;
+    return strata::kqp_b70::enabled(d);
+}
+inline bool kqp_b70_sub(const sycl::device& d, const char* override_env) {
+    if (!kqp_b70_active(d)) return false;
+    if (override_env != nullptr) {
+        const char* v = std::getenv(override_env);
+        if (v != nullptr && v[0] == '0') return false;
+    }
+    return true;
+}
+
 template <int TG, int LN, bool KM = true>
 void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                     const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
@@ -6733,29 +6712,11 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
 #endif
     constexpr int ROWS = 256 / LN;
     const unsigned gx = (unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS);
-    const unsigned nz = (KM && (TG == 23 || TG == 12 || TG == 11 || TG == 10) && groups >= 16 &&
-                         kqp_b70_active(s->get_device())) ? 4u : 1u;
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_gu_port, dpct_kernel_scalar<TG>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
-        sycl::nd_range<3>(sycl::range<3>(nz, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
             native_gu_kernel<TG, LN, false, false, KM>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         });
-}
-// STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
-// multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
-bool g_kq_split = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return !(v && v[0] == '0'); }();
-int g_kqp_b70_force = -1;  // -1 = follow STRATA_KQP_B70 env, 0 = force off, 1 = force on (parity test hook)
-inline bool kqp_b70_active(const sycl::device& d) {
-    if (g_kqp_b70_force >= 0) return g_kqp_b70_force != 0;
-    return strata::kqp_b70::enabled(d);
-}
-inline bool kqp_b70_sub(const sycl::device& d, const char* override_env) {
-    if (!kqp_b70_active(d)) return false;
-    if (override_env != nullptr) {
-        const char* v = std::getenv(override_env);
-        if (v != nullptr && v[0] == '0') return false;
-    }
-    return true;
 }
 // ================================ STRATA_KQP_B70=1: 0-ULP ESIMD INT8 XMX Grouped MoE ================================
 // Implemented in pure-ESIMD TU src/kernels/cuda/b70_xmx_esimd.dp.cpp for clean Xe2 AOT SPIR-V splitting.
@@ -6846,10 +6807,8 @@ void launch_down_port(unsigned groups, dpct::queue_ptr s, const unsigned long lo
     if (launch_down_fast<TD, LN>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)) return;   // STRATA_IQ_DECODE_FAST=1
     constexpr int ROWS = 256 / LN;
     const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
-    const unsigned nz = (KM && (TD == 23 || TD == 12 || TD == 11 || TD == 10) && groups >= 16 &&
-                         kqp_b70_active(s->get_device())) ? 4u : 1u;
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_port, dpct_kernel_scalar<TD>, dpct_kernel_scalar<LN>, dpct_kernel_scalar<KM>>>(
-        sycl::nd_range<3>(sycl::range<3>(nz, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
             native_down_kernel<TD, LN, KM>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         });
