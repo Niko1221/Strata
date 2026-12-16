@@ -998,20 +998,49 @@ def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
     return sm is not None and sm >= 75
 
 
-#: AMD-ONE (0.2.33): Qwen4 DFlash2 on AMD only where its answer is the MTP's: RDNA4 (gfx1200 / gfx1201).  R9700 Ultra on the main `strata` engine, greedy ids the same as the MTP
-#: in 60 of 60 (round, context) pairs, windows 4 to 8.  RDNA3 / 3.5 (RX 7900 XT, Strix Halo) are left out: a verify window of 6 or more rows there gives other greedy ids (7900: --spec 6
-#: 5 of 12, --spec 8 7 of 12 pairs differ; Strix Halo 3 of 8 and 10 of 10), and where it is exact (window 4) it is no faster than the MTP.  Every HIP card of the PC must be one.
+#: AMD-ONE (0.2.33): RDNA4 (gfx1200 / gfx1201), where DFlash2 is exact at every window: R9700 Ultra on the main `strata` engine, greedy ids the same as the MTP in 60 of 60
+#: (round, context) pairs, windows 4 to 8.  On RDNA3 / 3.5 (RX 7900 XT, Strix Halo) a verify window of 6 or more rows gives other greedy ids (7900: --spec 6 5 of 12, --spec 8
+#: 7 of 12 pairs differ; Strix Halo 3 of 8 and 10 of 10), window 4 is exact: those classes are capped (QWEN4_HIP_DF2_CLASSES).
 QWEN4_HIP_DF2_ARCHS = ("gfx1200", "gfx1201")
+#: Owner, 0.2.33: "make sure everyone can select DFlash2 if they want".  DFlash2 by NAME on every AMD class whose answer is the plain engine's, at the widest verify window
+#: that keeps it (Auto does not change: MTP or plain, never DFlash2 on AMD).  Class -> (the archs, the widest exact DFlash2 window):
+#:   gfx12 (RDNA4, R9700): 6, as before (60 of 60 pairs the MTP's ids, windows 4 to 8);
+#:   gfx11 (RDNA3 / 3.5: RX 7900, gfx1100-1103, Strix gfx1150 / gfx1151): 5 (window 4: 7900 12 of 12, Strix 8 of 8; window 5: 7900 24 of 24, Strix 24 of 24, 3 rounds x d0 / d4k / d8k / d16k
+#:          at conf 0.35 and 0.55; windows 6 and 8 change ids there).  Speed vs MTP S3: 7900 w5 x1.02 / x1.05 / x1.03 / x0.99, Strix w5 about x1.07 at d0, x0.97 at d16k;
+#:   gfx103 (RDNA2: RX 6000, gfx1030-1032): 6 (RX 6700 XT Compact, windows 4 and 6 the MTP's ids in 48 of 48 pairs; window 8 not measured).  It loads and works but is slower than the MTP there
+#:          (w6c55 x0.99 / x0.94 / x0.92 / x0.91 vs MTP S3 at d0 / d4k / d8k / d16k), and Auto on that card is plain (the spill rule): offered by name only, as everywhere on AMD.
+QWEN4_HIP_DF2_CLASSES = {
+    "gfx12": (("gfx1200", "gfx1201"), 6),
+    "gfx11": (("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151"), 5),
+    "gfx103": (("gfx1030", "gfx1031", "gfx1032"), 6),
+}
+
+
+def _qwen4_hip_df2_archs(archs: Any) -> list[str]:
+    """The HIP archs that decide DFlash2 for Qwen4: an integrated chip (engine_component.HIP_IGPU_ARCHS) beside a card with memory of its own does not count."""
+    found = [str(a).strip().lower().split(":", 1)[0] for a in ([archs] if isinstance(archs, str) else list(archs or [])) if str(a).strip()]
+    try:
+        from strata_control.engine_component import HIP_IGPU_ARCHS as igpu
+    except Exception:                                    # noqa: BLE001
+        igpu = ()
+    return [a for a in found if a not in igpu] or found
+
+
+def qwen4_hip_df2_window(archs: Any) -> int | None:
+    """The widest DFlash2 window whose greedy ids are the plain engine's on every deciding HIP card (QWEN4_HIP_DF2_CLASSES), None where DFlash2 is not offered (an arch
+    of no class, or none that can be read)."""
+    found = _qwen4_hip_df2_archs(archs)
+    wins = [next((w for members, w in QWEN4_HIP_DF2_CLASSES.values() if a in members), None) for a in found]
+    return min(wins) if found and all(w is not None for w in wins) else None
 
 
 def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
-    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+, Intel Arc SYCL, or AMD RDNA4 (QWEN4_HIP_DF2_ARCHS; gated by binary capability probe)."""
+    """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+, Intel Arc SYCL, or an AMD class of QWEN4_HIP_DF2_CLASSES (gated by binary capability probe)."""
     be = str(backend or "").strip().lower()
     if be == "sycl":
         return True
     if be == "hip":
-        found = [str(a).strip().lower().split(":", 1)[0] for a in ([archs] if isinstance(archs, str) else list(archs or [])) if str(a).strip()]
-        return bool(found) and all(a in QWEN4_HIP_DF2_ARCHS for a in found)
+        return qwen4_hip_df2_window(archs) is not None
     return qwen4_cuda_arch_ok(be, archs)
 
 
@@ -1161,8 +1190,14 @@ def qwen4_window_for(backend: str | None, archs: Any = None, vram_mib: float | N
                      slots: int | float | None = None, *, strata_tier: bool = False) -> int:
     """Measured `--spec` window width for Qwen4-35B-A3B DFlash2 on NVIDIA (`sm_75+`):
     - `.strata` (`strata-q4-lite`): 5 (`--spec 5 --draft-conf 0.5` avoids low-acceptance tail expert fan-out, +25..35 tok/s over w=8).
-    - GGUF (`strata`): 6 (`--spec 6 --draft-conf 0.35`, 14..15/15 workload wins across sm_120, sm_89, and 12 GB sm_86)."""
-    return QWEN4_STRATA_WINDOW if strata_tier else QWEN4_GGUF_WINDOW
+    - GGUF (`strata`): 6 (`--spec 6 --draft-conf 0.35`, 14..15/15 workload wins across sm_120, sm_89, and 12 GB sm_86).
+    AMD (`hip`): never wider than the class's widest exact window (QWEN4_HIP_DF2_CLASSES: gfx12 6, gfx11 5, gfx103 6)."""
+    w = QWEN4_STRATA_WINDOW if strata_tier else QWEN4_GGUF_WINDOW
+    if str(backend or "").strip().lower() == "hip":
+        cap = qwen4_hip_df2_window(archs)
+        if cap is not None:
+            w = min(w, cap)
+    return w
 
 
 def qwen4_conf_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,

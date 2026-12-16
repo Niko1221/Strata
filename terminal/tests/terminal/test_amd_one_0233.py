@@ -29,24 +29,40 @@ class MtpDepthOnHip(unittest.TestCase):
 
 
 class Qwen4DflashTwoOnAmd(unittest.TestCase):
-    def test_only_rdna4_passes_the_gate(self):
-        self.assertTrue(drafting.qwen4_arch_ok("hip", ["gfx1201"]))
-        self.assertTrue(drafting.qwen4_arch_ok("hip", ["gfx1200", "gfx1201"]))
-        self.assertTrue(drafting.qwen4_arch_ok("hip", "gfx1201"))
-        for archs in (["gfx1100"], ["gfx1151"], ["gfx1031"], ["gfx1201", "gfx1100"], [], None):
-            self.assertFalse(drafting.qwen4_arch_ok("hip", archs), archs)                            # RDNA3 / 3.5: wide windows change the answer; unknown: no
+    def test_every_amd_class_passes_the_gate(self):
+        for archs in (["gfx1201"], ["gfx1200", "gfx1201"], "gfx1201", ["gfx1100"], ["gfx1101"], ["gfx1102"], ["gfx1103"], ["gfx1150"], ["gfx1151"],
+                      ["gfx1030"], ["gfx1031"], ["gfx1032"], ["gfx1201", "gfx1100"], ["gfx1036", "gfx1100"], ["gfx1100:xnack-"], ["gfx1031", "gfx1100"]):
+            self.assertTrue(drafting.qwen4_arch_ok("hip", archs), archs)                             # owner 0.2.33: DFlash2 by name on every AMD class
+        for archs in (["gfx906"], ["gfx90a"], ["gfx1100", "gfx906"], [], None):
+            self.assertFalse(drafting.qwen4_arch_ok("hip", archs), archs)                            # an arch of no class, or none that can be read
         self.assertTrue(drafting.qwen4_arch_ok("cuda", ["sm_86"]))                                   # unchanged elsewhere
         self.assertTrue(drafting.qwen4_arch_ok("sycl", []))
         self.assertFalse(drafting.qwen4_arch_ok("metal", []))
 
-    def test_auto_stays_the_mtp_and_dflash2_by_name_runs_only_on_rdna4(self):
+    def test_the_window_is_capped_at_the_widest_exact_one_per_class(self):
+        self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1201"]), 6)                           # RDNA4: as before (exact at 4 to 8)
+        for a in ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151"):
+            self.assertEqual(drafting.qwen4_window_for("hip", [a]), 5, a)                             # RDNA3 / 3.5: windows of 6 and more change the ids
+        self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1201", "gfx1100"]), 5)                 # several cards: the narrowest
+        for a in ("gfx1030", "gfx1031", "gfx1032"):
+            self.assertEqual(drafting.qwen4_window_for("hip", [a]), 6, a)                             # RDNA2: windows 4 and 6 exact (RX 6700 XT)
+        self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1036", "gfx1201"]), 6)                 # an iGPU beside the card does not count
+        self.assertEqual(drafting.qwen4_window_for("cuda", ["sm_86"]), drafting.QWEN4_GGUF_WINDOW)   # unchanged elsewhere
+        self.assertEqual(drafting.qwen4_window_for("cuda", ["sm_86"], strata_tier=True), drafting.QWEN4_STRATA_WINDOW)
+
+    def test_auto_stays_the_mtp_and_dflash2_by_name_runs_on_every_amd_class(self):
         name = "qwen4-35b-a3b-ultra"
         with mock.patch.object(drafting, "qwen4_auto_plain", return_value=False):
-            self.assertEqual(drafting.choice_of("auto", model_name=name, backend="hip", archs=["gfx1201"]), "mtp")     # Auto does not pick DFlash2 for Qwen4 (no default change)
+            for a in ("gfx1201", "gfx1100", "gfx1151"):
+                self.assertEqual(drafting.choice_of("auto", model_name=name, backend="hip", archs=[a]), "mtp", a)     # Auto never picks DFlash2 for Qwen4 on AMD
             with mock.patch.object(drafting, "engine_reads_qwen4_dflash2", return_value=True), mock.patch.object(drafting, "is_qwen4_strata_tier", return_value=False):
-                self.assertEqual(drafting.choice_of("dflash2", model_name=name, backend="hip", archs=["gfx1201"]), "dflash2")
-                self.assertEqual(drafting.choice_of("dflash2", model_name=name, backend="hip", archs=["gfx1100"]), "mtp")
-                self.assertEqual(drafting.choice_of("dflash2", model_name=name, backend="hip", archs=["gfx1151"]), "mtp")
+                for a in ("gfx1201", "gfx1100", "gfx1151"):
+                    self.assertEqual(drafting.choice_of("dflash2", model_name=name, backend="hip", archs=[a]), "dflash2", a)
+                self.assertEqual(drafting.choice_of("dflash2", model_name=name, backend="hip", archs=["gfx906"]), "mtp")
+                d = drafting.decide("dflash2", model_name=name, backend="hip", archs=["gfx1100"], blocked=True, mtp_here=True)
+                self.assertEqual(d.drafter, "mtp")                                                     # several requests at once: never DFlash2
+                d = drafting.decide("dflash2", model_name=name, backend="hip", archs=["gfx906"], mtp_here=True)
+                self.assertEqual((d.drafter, d.note), ("mtp", drafting.NOT_THIS_CARD))
 
     def test_the_main_engine_probe_reads_its_strings_on_the_hip_main_route(self):
         with tempfile.TemporaryDirectory() as td:
