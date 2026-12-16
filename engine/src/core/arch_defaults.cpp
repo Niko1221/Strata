@@ -144,6 +144,13 @@ bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
     // (0.0228 allowed), top-1 the same on every prompt.  Linux gfx1151 stays opt-in until it is measured there; gfx1103
     // keeps its own rule below.
     if ((windows || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
+#if defined(STRATA_HIP_GFX1150)
+    // 0.2.34 (GFX1150, builds with gfx1150 only): the Radeon 890M on Windows gets the matrix-core prompt set by default.  Measured on the
+    // 890M (EVO-X1, Qwen4-35B-A3B Compact v3 on the main strata, 3 rotated rounds): prompt 163.6 / 156.4 -> 349.2 / 341.5 tok/s at 4K / 16K
+    // (x2.13 / x2.18); golden vs BF16 top-1 0.94462 -> 0.94427, KL 0.076249 -> 0.075327 (pair KL 0.0042).  The set is the 780M's table
+    // below (igpu_default_env), not the gfx1151 one: PF_F16=2 / PF_P1A were slower on the 890M (notes-gfx1150.md).  STRATA_IGPU_PROMPT_SET=0 turns it off.
+    if (windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1150")) return true;
+#endif
     return kIgpuPromptSetDefaultOn && !windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
 }
 
