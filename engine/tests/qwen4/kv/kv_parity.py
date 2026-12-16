@@ -148,7 +148,7 @@ def selection(parser, args):
     if "STRATA_PREFILL_RING" in chosen and "STRATA_SPLIT_RING" in chosen:
         parser.error("select only one expert ring override")
     if any(key.startswith("STRATA_KV_") for key in chosen) and (
-            not effective_window(args) or args.legacy):
+            args.resident == "auto" or not effective_window(args) or args.legacy):
         parser.error("KV streaming controls require a streamed window and telemetry")
     if "STRATA_KV_MAIN_OFF" in chosen and any(
             key.startswith("STRATA_KV_") and key != "STRATA_KV_MAIN_OFF" for key in chosen):
@@ -160,6 +160,8 @@ def selection(parser, args):
 
 
 def stages(case):
+    if case.split == "auto":
+        return len(case.gpus)
     return len(case.split.split(",")) + 1 if case.split else 1
 
 
@@ -208,7 +210,8 @@ def command(profile, case, kv):
             if key not in ("--ple-io", "--expert-cache"):
                 require(options.get(key, value) == value, f"conflicting {key} profile")
             options[key] = value
-    options.update({"--max-context": str(case.context), "--kv-resident": str(case.resident)})
+    options.update({"--max-context": str(case.context),
+                    "--kv-resident": "0" if case.resident == "auto" else str(case.resident)})
     if getattr(case, "prefill", None) is not None:
         options["--prefill"] = str(case.prefill)
     if "/" in kv:
@@ -257,6 +260,45 @@ def effective_window(case):
         return 0
     cells = (max(4096, case.resident) + 3) // 4 * 4
     return cells if case.resident and cells < case.context else 0
+
+
+SESSION = re.compile(r"strata generate: layer split: CUDA(\d+) holds its weights, session \[(\d+), (\d+)\)")
+RETRY = re.compile(r"strata generate: short of GPU memory: the KV window is (\d+) cells a layer in VRAM "
+                   r"instead of (the whole context|\d+), the rest is read from RAM: the context "
+                   r"\((\d+) tokens\) is unchanged")
+RETRY_WINDOWS = (20480, 8192, 4096)
+
+
+def placement(case, info, logs):
+    sessions = [list(map(int, match)) for match in SESSION.findall(logs)]
+    retries = RETRY.findall(logs)
+    expected = [] if case.resident != "auto" else [
+        (info.get("kv_resident"), "the whole context", str(case.context))]
+    require(retries == expected, "missing or unexpected automatic window retry")
+    selected = dict(cuts=[row[1] for row in sessions], sessions=sessions,
+                    window=int(info["kv_resident"]), stages=int(info["prefill_stages"]),
+                    retry=int(retries[0][0]) if retries else None)
+    validate_placement(case, info, selected)
+    return selected
+
+
+def validate_placement(case, info, selected):
+    require(isinstance(selected, dict), "missing automatic placement")
+    cuts = selected["cuts"]
+    require(selected["stages"] == stages(case) and info.get("prefill_stages") == str(stages(case))
+            and len(cuts) == stages(case) - 1 and cuts[0] >= 2
+            and [*cuts, 40] == sorted({*cuts, 40})
+            and selected["sessions"] == [[gpu, start, stop] for gpu, (start, stop)
+                                          in enumerate(zip(cuts, [*cuts[1:], 40]), 1)],
+            "invalid automatic layer split")
+    window = selected["window"]
+    require(info.get("kv_resident") == str(window), "inconsistent automatic window")
+    if case.resident == "auto":
+        require(window in RETRY_WINDOWS and window < case.context and selected["retry"] == window
+                and case.expect_retry in (None, window), "invalid automatic window retry")
+    else:
+        require(window == effective_window(case) and selected["retry"] is None,
+                "unexpected automatic window change")
 
 
 def check_info(case, kv, info, logs):
@@ -368,7 +410,7 @@ DIAGNOSTIC = re.compile(
 
 
 def diagnostic(line):
-    match = DIAGNOSTIC.match(line) or PIPE_PLAN.match(line)
+    match = DIAGNOSTIC.match(line) or PIPE_PLAN.match(line) or RETRY.match(line)
     if match:
         return match[0]
     prompt = re.match(r"strata serve: prompt \d+ tokens = ", line)
@@ -658,12 +700,20 @@ def run(case, profile, record, timed, prime):
         before = {} if case.legacy else engine.stats()
         requests(engine, case, timed, case.decode, record["rows"])
         if not case.legacy:
-            record["kv_delta"] = check_stats(case, kv, before, engine.stats())
+            after = engine.stats()
         validate_rows(case, record["rows"])
         success = True
     finally:
         engine.close(success)
     logs = "".join(engine.logs)
+    if case.split == "auto":
+        # Wait for stderr to drain. Resolve only this arm, preserving the requested argv.
+        record["placement"] = selected = placement(case, info, logs)
+        case = argparse.Namespace(**vars(case))
+        case.split = ",".join(map(str, selected["cuts"]))
+        case.resident = selected["window"]
+    if not case.legacy:
+        record["kv_delta"] = check_stats(case, kv, before, after)
     check_info(case, kv, info, logs)
     if getattr(case, "contention", None):
         observe_contention(case, record, logs)
@@ -719,6 +769,16 @@ def qualify(case, records):
            len(group) != case.rounds or any(r["status"] == "error" for r in group)
            for group in records.values()):
         return {"status": "incomplete"}
+    if case.split == "auto":
+        first = records[case.candidate][0].get("placement")
+        for group in records.values():
+            for record in group:
+                try:
+                    validate_placement(case, record["info"], record.get("placement"))
+                except (Invalid, KeyError, TypeError, ValueError):
+                    return dict(status="incomplete", error="missing or invalid automatic placement")
+                if record["placement"] != first:
+                    return dict(status="incomplete", error="unmatched automatic placement")
     if case.legacy or case.rounds < 40:
         return {"status": "smoke"}
     if case.contention:
@@ -781,9 +841,12 @@ def parse_args(argv=None):
     parser.add_argument("--slots", type=int, default=4)
     parser.add_argument("--groups", type=int, default=2)
     parser.add_argument("--gpus", type=int, nargs="+", default=[0, 1])
-    parser.add_argument("--split", default="22", help="comma-separated layer cuts, 'none' for one GPU")
+    parser.add_argument("--split", default="22", help="comma-separated layer cuts, 'none' for one GPU or 'auto'")
     parser.add_argument("--context", type=int, default=524288)
-    parser.add_argument("--resident", type=int, default=196608)
+    parser.add_argument("--resident", type=lambda x: x if x == "auto" else int(x), default=196608,
+                        help="fixed cells or 'auto' to start fully resident and require a native spill retry")
+    parser.add_argument("--expect-retry", type=int, choices=RETRY_WINDOWS,
+                        help="require this final retry size with --split auto --resident auto")
     parser.add_argument("--no-mtp", dest="mtp", action="store_false")
     parser.add_argument("--resident-experts", action="store_true", default=None)
     parser.add_argument("--mmap-experts", action="store_true", default=None)
@@ -810,12 +873,22 @@ def parse_args(argv=None):
         parser.error("invalid rounds, timeout or slot groups")
     if not math.isfinite(c.stagger) or c.stagger <= 0:
         parser.error("stagger must be positive")
-    cuts = [int(x) for x in c.split.split(",")] if c.split else []
+    if c.resident == "auto":
+        if c.split != "auto" or c.context <= (c.expect_retry or min(RETRY_WINDOWS)):
+            parser.error("automatic spill requires --split auto and a smaller retry window")
+    elif c.expect_retry is not None:
+        parser.error("--expect-retry requires --resident auto")
+    if c.split == "auto" and (c.legacy or not 2 <= len(c.gpus) <= 8):
+        parser.error("automatic split requires 2..8 GPUs and telemetry")
+    try:
+        cuts = [int(x) for x in c.split.split(",")] if c.split and c.split != "auto" else []
+    except ValueError:
+        parser.error("invalid layer cuts")
     extra_devices = selection(parser, c)
-    if (len(c.gpus) != len(set(c.gpus)) or min(c.gpus) < 0 or len(c.gpus) != len(cuts)+1+extra_devices
-            or [0, *cuts, 40] != sorted({0, *cuts, 40}) or (not cuts and c.groups != 1)):
+    if (len(c.gpus) != len(set(c.gpus)) or min(c.gpus) < 0 or len(c.gpus) != stages(c)+extra_devices
+            or [0, *cuts, 40] != sorted({0, *cuts, 40}) or (not c.split and c.groups != 1)):
         parser.error("use distinct GPUs and valid layer cuts")
-    if not (0 <= c.resident <= c.context and c.decode >= 2 and c.prompt >= 2
+    if not ((c.resident == "auto" or 0 <= c.resident <= c.context) and c.decode >= 2 and c.prompt >= 2
             and c.decode + c.prompt + 2 <= c.context):
         parser.error("invalid window or insufficient context")
     if c.mode == "reuse" and not 0 < c.suffix < c.prompt:
@@ -927,6 +1000,8 @@ def validate_arm(case, profile, row, kv, index, day, previous):
             "mixed-day or out-of-order timestamps")
     _, switches, args = command(profile, case, kv)
     require(row["args"] == args and row["switches"] == switches, "changed engine settings")
+    if case.split == "auto":
+        validate_placement(case, row["info"], row.get("placement"))
     validate_rows(case, row["rows"])
     if case.prompt_set:
         warm = argparse.Namespace(**vars(case))
@@ -965,6 +1040,8 @@ def restore(case, profile, header, formats):
             kv = round_order(formats, index)[pos]
             day = saved[-1]["day"] if pos else row["day"]
             previous = validate_arm(case, profile, row, kv, index, day, previous)
+            if case.split == "auto" and saved:
+                require(row["placement"] == saved[0]["placement"], "changed automatic placement")
             saved.append(row)
     require(previous is None or previous <= utc(), "future campaign record")
     complete, partial = divmod(len(saved), len(formats))

@@ -821,3 +821,89 @@ def test_native_shard_identity(campaign, chosen):
 def test_native_single_file_suffix(tmp_path, name):
     path = tmp_path / name
     assert list(bench.native_shards(path)) == [path]
+
+
+def split_session(cut):
+    return f"strata generate: layer split: CUDA1 holds its weights, session [{cut}, 40)"
+
+
+def retry_signal(window):
+    return (f"strata generate: short of GPU memory: the KV window is {window} cells a layer in VRAM "
+            "instead of the whole context, the rest is read from RAM: the context (524288 tokens) is unchanged")
+
+
+@pytest.mark.parametrize("window", [20480, 8192, 4096])
+def test_auto_retry_requires_numeric_proof(window):
+    c = case("--split", "auto", "--resident", "auto", "--expect-retry", str(window))
+    _, _, args = bench.command(profile(), c, "kvarn4")
+    assert args["--layer-split"] == "auto" and args["--kv-resident"] == "0"
+    info = dict(kv_resident=str(window), prefill_stages="2")
+    signal = retry_signal(window)
+    assert bench.diagnostic(signal + " private") == signal
+    logs = signal + "\n" + split_session(23)
+    assert bench.placement(c, info, logs) == dict(cuts=[23], sessions=[[1, 23, 40]],
+                                                  stages=2, window=window, retry=window)
+    for bad in (signal, split_session(23), logs + logs, logs.replace("524288", "524289"),
+                logs.replace("whole context", "anything"), logs.replace("CUDA1", "CUDA2"),
+                logs.replace("40)", "39)"), logs.replace("23,", "0,")):
+        with pytest.raises(bench.Invalid):
+            bench.placement(c, info, bad)
+    with pytest.raises(bench.Invalid):
+        bench.placement(c, dict(info, kv_resident="0"), logs)
+    with pytest.raises(bench.Invalid):
+        bench.placement(c, dict(info, prefill_stages="1"), logs)
+    c.expect_retry = 8192 if window != 8192 else 4096
+    with pytest.raises(bench.Invalid):
+        bench.placement(c, info, logs)
+
+
+@pytest.mark.parametrize("args", [
+    ["--resident", "auto"], ["--split", "auto", "--legacy"],
+    ["--split", "auto", "--gpus", "0"], ["--split", "auto", "--expect-retry", "8192"],
+    ["--split", "auto", "--resident", "auto", "--context", "8192", "--expect-retry", "8192"],
+    ["--split", "auto", "--resident", "auto", "--switch", "STRATA_KV_MAIN_OFF=1"],
+    ["--split", "auto", "--no-mtp", "--expert-cache-device1", "auto"],
+])
+def test_auto_invalid(args):
+    with pytest.raises(SystemExit):
+        case(*args)
+
+
+def test_automatic_placement_is_fixed_across_arms():
+    c = case("--split", "auto", "--rounds", "2")
+    info = dict(kv_resident="196608", prefill_stages="2")
+    selected = bench.placement(c, info, split_session(20))
+    assert selected["retry"] is None
+    rows = {kv: [dict(info=info, placement=selected, status="measured") for _ in range(2)]
+            for kv in bench.formats_for(c)}
+    assert bench.qualify(c, rows)["status"] == "smoke"
+    rows["int8"][1]["placement"] = bench.placement(c, info, split_session(21))
+    assert bench.qualify(c, rows)["status"] == "incomplete"
+    rows["int8"][1].pop("placement")
+    assert bench.qualify(c, rows)["status"] == "incomplete"
+    with pytest.raises(bench.Invalid):
+        bench.placement(c, info, retry_signal(8192) + split_session(20))
+
+
+def test_auto_restart_checks_placement(campaign, monkeypatch):
+    c, runs, clock = campaign
+    c.split = c.resident = "auto"
+    fake = bench.run
+
+    def run(c, p, record, timed, prime):
+        fake(c, p, record, timed, prime)
+        info = dict(kv_resident="8192", prefill_stages="2")
+        logs = retry_signal(8192) + "\n" + split_session(20)
+        record.update(info=info, placement=bench.placement(c, info, logs))
+
+    monkeypatch.setattr(bench, "run", run)
+    assert bench.main() == 0
+    lines = read(c.output)[:7]
+    checkpoint(c, lines)
+    assert bench.main() == 0
+    lines[-1]["placement"].update(cuts=[19], sessions=[[1, 19, 40]])
+    lines[-1].pop("checksum")
+    lines[-1]["checksum"] = bench.digest([lines[-2]["checksum"], lines[-1]])
+    checkpoint(c, lines)
+    with pytest.raises(bench.Invalid, match="changed automatic placement"):
+        bench.main()
