@@ -127,11 +127,17 @@ class ChatTemplate:
                 if not (isinstance(c, dict) and "_written" in c):
                     calls.append(c)
                     continue
-                c = {k: v for k, v in c.items() if k != "_written"}
+                c = {k: v for k, v in c.items() if k not in ("_written", "_order")}
                 fn = c.get("function")
                 written = m["tool_calls"][len(calls)]["_written"]
-                if self.writes_strings_as_is and isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):
-                    c["function"] = {**fn, "arguments": {k: written.get(k, v) for k, v in fn["arguments"].items()}}
+                order = m["tool_calls"][len(calls)].get("_order") or []
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), dict):
+                    args = fn["arguments"]
+                    # the order the model wrote them in (a streamed call reaches the client with its strings first)
+                    keys = [k for k in order if k in args] + [k for k in args if k not in order]
+                    if not self.writes_strings_as_is:
+                        written = {}
+                    c["function"] = {**fn, "arguments": {k: written.get(k, args[k]) for k in keys}}
                 calls.append(c)
             out.append({**m, "tool_calls": calls})
         return out
@@ -780,9 +786,9 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
         message.pop("_call_id", None)
         for call in message.get("tool_calls") or []:
             fn = call.get("function") or {}
-            written = WRITTEN_CALLS.lookup(call.pop("_call_id", None), fn.get("name"), fn.get("arguments"))
-            if written:
-                call["_written"] = written       # ChatTemplate.render uses it (an XML-form template only)
+            got = WRITTEN_CALLS.lookup_call(call.pop("_call_id", None), fn.get("name"), fn.get("arguments"))
+            if got:
+                call["_written"], call["_order"] = got   # ChatTemplate.render uses them (the values: an XML-form template only)
 
 
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
@@ -1093,13 +1099,15 @@ class WrittenCalls:
             return None
 
     def remember(self, call: "ToolCall") -> None:
-        if not self.enabled or not call.written or not call.id:
+        # kept when a value is spelled otherwise, or when there are two arguments or more: their written order
+        # (the stream sends a call's strings first, so the client's JSON can have another order than the model's)
+        if not self.enabled or not call.id or not (call.written or len(call.arguments or {}) > 1):
             return
         key = self._key(call.name, call.arguments)
         if key is None:
             return
         with self._lock:
-            self._calls[call.id] = (key, dict(call.written))
+            self._calls[call.id] = (key, dict(call.written), list(call.arguments))
             self._calls.move_to_end(call.id)
             while len(self._calls) > self.MAX:
                 self._calls.popitem(last=False)
@@ -1112,7 +1120,17 @@ class WrittenCalls:
             got = self._calls.get(call_id)
         if got is None or got[0] != self._key(name, arguments):
             return None
-        return got[1]
+        return got[1] or None
+
+    def lookup_call(self, call_id, name, arguments) -> tuple | None:
+        """(written values, written order) of a history call, or None when this server did not write that exact call."""
+        if not self.enabled or not isinstance(call_id, str) or not isinstance(arguments, dict):
+            return None
+        with self._lock:
+            got = self._calls.get(call_id)
+        if got is None or got[0] != self._key(name, arguments):
+            return None
+        return dict(got[1]), list(got[2])
 
 
 WRITTEN_CALLS = WrittenCalls(os.environ.get("STRATA_TOOL_ARGS_AS_WRITTEN", "1") != "0")

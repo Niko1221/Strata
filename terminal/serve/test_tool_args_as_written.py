@@ -102,6 +102,7 @@ class AsWritten(unittest.TestCase):
             messages, tools, _ = openai_to_messages(self.openai_history(c, arguments))
             plain = dict(messages[1]["tool_calls"][0])
             plain.pop("_written", None)
+            plain.pop("_order", None)
             F.WRITTEN_CALLS = WrittenCalls(enabled=False)
             want = self.rendered_call([messages[0], {**messages[1], "tool_calls": [plain]}, messages[2]], tools)
             F.WRITTEN_CALLS = before
@@ -121,7 +122,7 @@ class AsWritten(unittest.TestCase):
         call = self.model_call()
         messages, tools, _ = openai_to_messages(self.openai_history(call, call.arguments))
         plain = [dict(m) for m in messages]
-        plain[1]["tool_calls"] = [{k: v for k, v in c.items() if k != "_written"} for c in messages[1]["tool_calls"]]
+        plain[1]["tool_calls"] = [{k: v for k, v in c.items() if k not in ("_written", "_order")} for c in messages[1]["tool_calls"]]
         self.assertEqual(inkling.render(messages, tools=tools), inkling.render(plain, tools=tools))
 
     def test_render_does_not_change_the_messages(self):
@@ -130,6 +131,35 @@ class AsWritten(unittest.TestCase):
         snapshot = json.dumps(messages, sort_keys=True)
         self.qwen4.render(messages, tools=tools)
         self.assertEqual(json.dumps(messages, sort_keys=True), snapshot)
+
+    def test_the_written_order_comes_back(self):
+        # a streamed call reaches the client with its strings first ({"html": ..., "pin": ...}); the model wrote
+        # pin first.  Rendered in the client's order, the prompt differs from the slot at the call's first parameter.
+        written = {"pin": "true", "height": "420", "html": "x", "tags": '["a"]'}
+        call = self.model_call(written)
+        self.assertEqual(list(call.arguments), list(written))
+        streamed = {"html": "x", "pin": True, "height": 420, "tags": ["a"]}
+        for arguments in (json.dumps(streamed), streamed):
+            messages, tools, _ = openai_to_messages(self.openai_history(call, arguments))
+            self.assertEqual(self.rendered_call(messages, tools), body(written))
+
+    def test_the_stream_sends_strings_first(self):
+        # why the order is kept: the arguments text a streaming client puts together
+        parser = OutputParser(thinking=False, tools=[TOOL], stream_tools=True)
+        events = parser.feed("<tool_call>\n" + body({"pin": "true", "html": "x"}) + "\n</tool_call>") + parser.finish()
+        text = "".join(e.text or "" for e in events if e.kind == "tool_args")
+        self.assertEqual(list(json.loads(text)), ["html", "pin"])
+        self.assertEqual(list([e.call for e in events if e.kind == "tool_call"][0].arguments), ["pin", "html"])
+
+    def test_a_single_argument_or_canonical_values_keep_no_order(self):
+        w = WrittenCalls()
+        one = F.ToolCall(name="t", arguments={"pin": True})
+        w.remember(one)
+        self.assertIsNone(w.lookup_call(one.id, "t", {"pin": True}))
+        two = F.ToolCall(name="t", arguments={"b": 1, "a": "x"})
+        w.remember(two)
+        self.assertEqual(w.lookup_call(two.id, "t", {"a": "x", "b": 1}), ({}, ["b", "a"]))
+        self.assertIsNone(w.lookup(two.id, "t", {"a": "x", "b": 1}), "no value spelled otherwise")
 
     def test_bounded(self):
         w = WrittenCalls()
