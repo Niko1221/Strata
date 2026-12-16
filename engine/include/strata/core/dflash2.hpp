@@ -15,6 +15,7 @@
 // block; the host stages the positions and the anchor and waits for the 7 drafts.
 #pragma once
 #include <cstdlib>
+#include <cstdio>
 
 #include "strata/core/session.hpp"
 
@@ -30,6 +31,7 @@
 #include "strata/spec/ubtree.hpp"
 
 #include <vector>
+#include <unordered_set>
 
 namespace strata::core {
 
@@ -66,6 +68,15 @@ public:
 
     /// Batch slots and layer splits.  A slot's drafter shares this one's immutable pack, embedding callback and draft head (same card) and owns only
     /// its ring, buffers, streams and graphs (about 100 MiB): `clone_alloc` after the parent's `load`, `clone_bind` after its `bind`, then `set_max_drafts` and `prepare` as for the parent.
+    // Count private allocations from the same pack index and buffer layout as load().
+    // A slot shares the pack and head. Its logits are allocated later by clone_bind().
+    struct CloneBytes {
+        uint64_t device = 0, pinned = 0, logits = 0, upload = 0, pack = 0;
+        uint64_t deferred = 0, context_device = 0, context_pinned = 0;
+        std::vector<int> taps;
+    };
+    uint64_t deferred_bytes() const { return kRing2048 * taps_.size() * (uint64_t) N_ * sizeof(float); }
+    static bool clone_bytes(const std::string& path, bool bf16, uint64_t vocab, CloneBytes& out, std::string& err);
     bool clone_alloc(const Dflash2Drafter& parent, std::string& err);   ///< after the parent's load: streams and buffers (before the expert cache is sized)
     bool clone_bind(const Dflash2Drafter& parent, std::string& err);    ///< after the parent's bind: the shared head, embedding and the draft logits
     /// Copy another drafter's context (ring, tags, token history, epoch) exactly: a request that moves between the solo session and a batch slot.  Same card.
@@ -123,6 +134,15 @@ public:
     /// A request moves between two drafters whose rings were copied on the device (solo <-> a --parallel slot): the host side goes with it. The lineage's log is
     /// shared copy-on-write, the tag shadow and the epoch are copied (the caller copies kring_/vring_/tag_ on the device).
     void copy_log_state_from(const Dflash2Drafter& src);
+    // Pageable payload, separate from the pinned staging. A snapshot
+    // passes one set through all owners, charging shared chunks once.
+    struct LineageBytes {
+        uint64_t log = 0, history = 0, stash = 0;
+        uint64_t total() const { return log + history + stash; }
+    };
+    using SeenChunks = std::unordered_set<const void*>;
+    static LineageBytes planned_lineage(uint64_t positions, uint64_t width, bool serve);
+    LineageBytes lineage_bytes(SeenChunks& seen) const;
     uint64_t ring_log_bytes() const;     ///< host bytes of the live lineage's log
     uint64_t ring_stash_bytes() const;   ///< host bytes of the parked lineages
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)
@@ -158,6 +178,7 @@ public:
     void last_tree(strata::spec::TreePlan& plan) const;
 
     uint64_t vram_bytes() const { return vram_; }
+    uint64_t pinned_bytes() const;
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
     int n_layers() const { return L_; }
@@ -183,7 +204,8 @@ private:
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
-    bool alloc(std::string& err);
+    bool read_index(std::FILE* f, const std::string& path, long& data_off, uint64_t& total, std::string& err);
+    bool alloc(std::string& err, CloneBytes* count = nullptr);
     struct Prof;
     Prof* prof_ = nullptr;
     void stamp(const char* name);
@@ -255,6 +277,9 @@ private:
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
+    friend struct Dflash2LineageTest;
+    static constexpr uint64_t kDefaultStashBytes = 256ull << 20;
+    static uint64_t stash_limit();
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)
     struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [kLogChunk][N_], scales [kLogChunk][N_ / 32], row logged
     struct Lineage {
@@ -268,7 +293,7 @@ private:
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
     bool log_on_ = false;           ///< set by init_ring_log() once the pinned staging exists
-    uint64_t stash_budget_ = 256ull << 20;
+    uint64_t stash_budget_ = kDefaultStashBytes;
     int8_t* h_logq_ = nullptr;      ///< pinned: the last update's codes [kRows][N_] ...
     float* h_logd_ = nullptr;       ///< ... and scales [kRows][N_ / 32], filled by the update's graph
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
@@ -298,7 +323,7 @@ private:
     // Lazy batched context scratch (kCtxBatch = 64 rows, ~2.2 MiB) for fast zero-sync prompt context updates
     struct CtxBatch;
     CtxBatch* ctx_batch_ = nullptr;
-    bool ensure_ctx_batch(std::string& err);
+    bool ensure_ctx_batch(std::string& err, CloneBytes* count = nullptr);
     void free_ctx_batch();
 };
 
