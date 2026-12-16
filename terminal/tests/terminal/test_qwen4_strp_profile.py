@@ -159,5 +159,85 @@ class Qwen4StrpProfileTests(unittest.TestCase):
             self.assertIn("--expert-profile", cfg4["args"])
 
 
+class Qwen4StrpOffSwitchTests(unittest.TestCase):
+    """STRATA_QWEN4_STRP_PROFILE=0 (owner, 2026-12-16: PR 1 "on by default, with an off switch") and the Windows in-place-replace guard."""
+
+    def test_the_switch_reads_the_environment_and_the_env_argument(self):
+        self.assertTrue(F.strp_profile_on({}))
+        self.assertTrue(F.strp_profile_on({"STRATA_QWEN4_STRP_PROFILE": "1"}))
+        self.assertTrue(F.strp_profile_on({"STRATA_QWEN4_STRP_PROFILE": ""}))
+        for off in ("0", "off", "OFF", "false", "No", " 0 "):
+            self.assertFalse(F.strp_profile_on({"STRATA_QWEN4_STRP_PROFILE": off}), off)
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_STRP_PROFILE": "0"}):
+            self.assertFalse(F.strp_profile_on())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_QWEN4_STRP_PROFILE", None)
+            self.assertTrue(F.strp_profile_on())
+
+    def test_off_fresh_install_writes_the_uniform_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "sub" / F.GGUF_PROFILE_FILE
+            status = F.ensure_gguf_profile(out, backend="cuda", env={"STRATA_QWEN4_STRP_PROFILE": "0"})
+            self.assertEqual(status, "uniform")
+            self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), F.UNIFORM_PROFILE_40X256_SHA256)
+            self.assertFalse(out.with_name(out.name + ".part").exists())
+
+    def test_off_does_not_migrate_a_uniform_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / F.GGUF_PROFILE_FILE
+            F.write_uniform_profile(out, backend="cuda")
+            before = out.read_bytes()
+            self.assertEqual(F.ensure_gguf_profile(out, backend="cuda", env={"STRATA_QWEN4_STRP_PROFILE": "0"}), "existing")
+            self.assertEqual(out.read_bytes(), before)
+
+    def test_off_keeps_an_already_published_calibrated_profile(self):
+        bundled = F.CALIBRATED_PROFILE_FILE.read_bytes()
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / F.GGUF_PROFILE_FILE
+            self.assertEqual(F.ensure_gguf_profile(out, backend="cuda"), "calibrated")           # on: published
+            self.assertEqual(F.ensure_gguf_profile(out, backend="cuda", env={"STRATA_QWEN4_STRP_PROFILE": "0"}), "existing")
+            self.assertEqual(out.read_bytes(), bundled)                                          # off afterwards: not reverted, not touched
+
+    def test_off_reads_the_process_environment_by_default(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STRATA_QWEN4_STRP_PROFILE": "off"}):
+            out = Path(td) / F.GGUF_PROFILE_FILE
+            self.assertEqual(F.ensure_gguf_profile(out, backend="cuda"), "uniform")
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STRATA_QWEN4_STRP_PROFILE": "1"}):
+            out = Path(td) / F.GGUF_PROFILE_FILE
+            self.assertEqual(F.ensure_gguf_profile(out, backend="cuda"), "calibrated")
+
+    def test_off_leaves_the_other_backends_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / F.GGUF_PROFILE_FILE
+            F.ensure_gguf_profile(out, backend="sycl", env={"STRATA_QWEN4_STRP_PROFILE": "0"})
+            self.assertEqual(out.read_bytes(), F.CALIBRATED_PROFILE_FILE.read_bytes())          # SYCL keeps its own calibrated profile: the switch is for the CUDA GGUF install
+
+    def test_a_locked_file_keeps_the_uniform_profile_instead_of_stopping_setup(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / F.GGUF_PROFILE_FILE
+            F.write_uniform_profile(out, backend="cuda")
+            before = out.read_bytes()
+            real_replace = os.replace
+
+            def locked(src, dst):
+                if str(dst) == str(out):
+                    raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+                return real_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=locked):
+                status = F.ensure_gguf_profile(out, backend="cuda")
+            self.assertEqual(status, "existing")
+            self.assertEqual(out.read_bytes(), before)                                           # the running engine's profile is intact
+            self.assertFalse(out.with_name(out.name + ".part").exists())                         # no half-published copy left behind
+            self.assertEqual(F.ensure_gguf_profile(out, backend="cuda"), "migrated")             # the next setup, with the file free, migrates
+
+    def test_a_failing_fresh_publish_still_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / F.GGUF_PROFILE_FILE
+            with mock.patch("os.replace", side_effect=PermissionError(13, "denied")):
+                with self.assertRaises(PermissionError):
+                    F.ensure_gguf_profile(out, backend="cuda")                                   # nothing to keep: setup reports it as before
+
+
 if __name__ == "__main__":
     unittest.main()

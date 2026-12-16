@@ -4460,6 +4460,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         qwen4_kind.with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
         qwen4_kind.with_batch_slot_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)      # a main-route tier with several requests at once: the slots' K/V grows on demand (the engine reserves the whole context per slot otherwise)
         qwen4_kind.with_dense_arena_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)     # a main-route tier on NVIDIA: the dense projections in one VRAM slab (more expert slots)
+        qwen4_kind.with_rtx30_exact_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)      # one discrete RTX 30 (sm_86) card of 20 GiB or more: the engine's bit-exact kernels (STRATA_RTX30_Q4_EXACT=1; a name of the person's, =0 too, wins)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)

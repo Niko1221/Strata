@@ -600,6 +600,25 @@ def with_exact_default_env(cfg: dict, env: dict, *, archs=None, announce: bool =
     return env
 
 
+RTX30_EXACT_NOTE = "this RTX 30 card ({name}, {gb:.0f} GB) runs the engine's bit-exact kernels by default (STRATA_RTX30_Q4_EXACT=1); set STRATA_RTX30_Q4_EXACT=0 in the config's env (or the environment) to turn it off"
+
+
+def with_rtx30_exact_env(cfg: dict, args: list, env: dict, *, cards=None, components=None, announce: bool = True) -> dict:
+    """env for a Qwen4 start on one discrete RTX 30 card (compute capability 8.6) with 20 GiB or more: STRATA_RTX30_Q4_EXACT=1 (qwen4_family.rtx30_exact_default_env), the engine's bit-exact kernels; never the fast switch
+    STRATA_RTX30_Q4 or PF_EXP.  Called after the config's own env went into env: STRATA_RTX30_Q4 or STRATA_RTX30_Q4_EXACT there (the shell or the config, =0 too) is the person's and leaves it alone.
+    Only the main `strata` engine reads it (every NVIDIA tier since 0.2.32): nothing for a .strata tier still on strata-q4-lite, another backend, another card, several cards, or an engine older than 0.1.83."""
+    from strata_control import qwen4_family
+    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or (is_strata_build(cfg) and not qwen4_family.is_main_converted_config(cfg, args)):
+        return env
+    add = qwen4_family.rtx30_exact_default_env(cfg, env=env, components=components, cards=cards)
+    if add:
+        if announce:
+            card = qwen4_family.rtx30_exact_card(cfg, cards=cards) or {}
+            print(f"[strata] Qwen4-35B-A3B: {RTX30_EXACT_NOTE.format(name=card.get('name') or 'sm_86', gb=float(card.get('mib') or 0) / 1024.0)}", flush=True)
+        env.update(add)
+    return env
+
+
 SLOT_KV_ENV = "STRATA_SLOT_KV_ELASTIC"
 SLOT_KV_ENV_NAMES = (SLOT_KV_ENV, "STRATA_SHARED_KV_POOL")
 

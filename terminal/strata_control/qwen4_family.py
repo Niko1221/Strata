@@ -597,7 +597,8 @@ PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spelli
 #: offered (the install brings the current one).  None would hide them on every Mac.
 METAL_KQ_ENGINE = "0.1.81"
 ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "vision": "0.1.75", "metal_q5_q8": "0.1.74.1", "gsq_rco": "0.1.76", "exact_defaults": "0.1.76",
-                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE}
+                      "gsq_kq": "0.1.81", "metal_kquants": METAL_KQ_ENGINE, "rtx30_exact": "0.1.83"}
+#: rtx30_exact: the engine of 0.2.33 (components 0.1.83) is the first one with the RTX 30 (sm_86) switches (STRATA_RTX30_Q4_EXACT); an older engine ignores the name, so the Control adds it only from here on.
 #: gsq_kq: the kquants (KQ_BUILDS) run on the engine of 0.2.32 (components 0.1.81) or newer: its Q2_K / Q3_K / Q2_0 expert pairs on CUDA, HIP and SYCL are the ones the kquants were tested with (an older engine is not offered them).
 #: metal_kquants: METAL_KQ_ENGINE (the kquants rows list "metal"; kq_backends drops it on a Mac whose installed engine is older).
 #: parallel / ram_reserve / context_1m / vision are the CUDA and HIP engines' (strata-q4-lite, 0.1.75 and newer; a 0.1.74.1 HIP engine is the released engine plus one fix and has none of them; `vision` = the
@@ -805,6 +806,56 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
         if all(a == RDNA3_EXACT_ARCH for a in detected):
             return {} if any(k in have for k in RDNA23_EXACT_ENV) else dict(RDNA23_EXACT_ENV)
         return {}
+    except Exception:                                        # noqa: BLE001
+        return {}
+
+
+#: EXACT BY DEFAULT on the RTX 30 cards that hold the model (owner, 2026-12-16: "on for RTX 30 cards with 20 GB+"): the Control sets STRATA_RTX30_Q4_EXACT=1 (the engine's bit-exact kernels, no lossy part: never
+#: STRATA_RTX30_Q4 / STRATA_RTX30_Q4_PF_EXP) when the ONE card of the start is a discrete Ampere GA10x (compute capability 8.6: RTX 3090 / 3090 Ti, RTX A5000 / A6000) with at least 20 GiB.  Measured on a 3090: the same kernels,
+#: the same greedy answers at an equal expert set, decode +4..+5% on the resident kquant; a 12 GB RTX 3060 loses prefill with it, so smaller cards get nothing.  A name of the pair in the environment (the person's shell
+#: or the config's env, STRATA_RTX30_Q4_EXACT=0 included) leaves it alone.  Needs an engine of ENGINE_FEATURE_MIN["rtx30_exact"] or newer.
+RTX30_EXACT_ENV = {"STRATA_RTX30_Q4_EXACT": "1"}
+RTX30_EXACT_NAMES = ("STRATA_RTX30_Q4", "STRATA_RTX30_Q4_EXACT")
+RTX30_EXACT_ARCH = "sm_86"
+RTX30_EXACT_MIN_MIB = 20 * 1024
+
+
+def rtx30_exact_card(cfg=None, *, cards=None) -> dict | None:
+    """The ONE NVIDIA card a start of this run config uses, when it is a discrete sm_86 card of at least RTX30_EXACT_MIN_MIB: {"index", "name", "mib"}; None for anything else: another architecture (sm_89 RTX 40,
+    sm_80 / sm_87 / sm_120 ...), a smaller card, several cards (a split is not measured), no card named while the PC has several (the engine's own default card is not known here), a card nvidia-smi cannot read.
+    cards: [{"arch": "sm_86", "mib": 24576, "name": "..."}] in nvidia-smi order (tests); None reads nvidia-smi.  Never raises."""
+    try:
+        from strata_control import engine_component as ec
+        present = ec.cuda_cards_present() if cards is None else list(cards)
+        if not present:
+            return None
+        named = ec.cuda_devices_of_config(cfg) if isinstance(cfg, dict) else None
+        if named:
+            if len(named) != 1 or not (0 <= named[0] < len(present)):
+                return None
+            index = named[0]
+        elif len(present) == 1:
+            index = 0
+        else:
+            return None
+        card = present[index]
+        if str(card.get("arch") or "") != RTX30_EXACT_ARCH or int(card.get("mib") or 0) < RTX30_EXACT_MIN_MIB:
+            return None
+        return {"index": index, "name": str(card.get("name") or ""), "mib": int(card["mib"])}
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def rtx30_exact_default_env(cfg=None, *, env: dict | None = None, components=None, cards=None) -> dict[str, str]:
+    """{STRATA_RTX30_Q4_EXACT: "1"} for a Qwen4 start on one discrete sm_86 card of 20 GiB or more (rtx30_exact_card) with an engine that has it (ENGINE_FEATURE_MIN["rtx30_exact"]), {} everywhere else.
+    env is the environment the start already has (the process's and the config's): STRATA_RTX30_Q4 or STRATA_RTX30_Q4_EXACT in it, whatever its value (=0 included), is the person's choice and nothing is added.  Never raises."""
+    try:
+        if str((cfg or {}).get("backend") or "cuda").strip().lower() != "cuda" or not engine_has("rtx30_exact", components):
+            return {}
+        have = os.environ if env is None else env
+        if any(k in have for k in RTX30_EXACT_NAMES):
+            return {}
+        return dict(RTX30_EXACT_ENV) if rtx30_exact_card(cfg, cards=cards) else {}
     except Exception:                                        # noqa: BLE001
         return {}
 
@@ -2546,6 +2597,19 @@ def load_calibrated_profile(n_layer: int = 40, n_expert: int = 256, *, path: Pat
 #: SHA-256 of the stock uniform 40 x 256 STRP v1 profile produced by `write_uniform_profile`.
 UNIFORM_PROFILE_40X256_SHA256 = "2d2b771dcf90d3a9d56b0ebb4180717eade94adbf4392308dfe90782040a292c"
 
+#: The off switch of the calibrated expert profile (owner, 2026-12-16: "on by default, with an off switch"): STRATA_QWEN4_STRP_PROFILE=0 (also off / false / no) in the shell setup, `strata update` or Load runs in.
+#: Off: setup does not publish the calibrated profile and does not migrate a uniform one; a profile that is already there is never touched in either direction.
+STRP_PROFILE_ENV = "STRATA_QWEN4_STRP_PROFILE"
+
+
+def strp_profile_on(env: dict | None = None) -> bool:
+    """Is the calibrated GGUF expert profile published / migrated on a CUDA install?  Yes unless STRATA_QWEN4_STRP_PROFILE is 0 / off / false / no (env: the process's when None).  Never raises."""
+    try:
+        have = os.environ if env is None else env
+        return str(have.get(STRP_PROFILE_ENV, "")).strip().lower() not in ("0", "off", "false", "no")
+    except Exception:                                        # noqa: BLE001
+        return True
+
 
 def _uniform_profile_bytes(n_layer: int = 40, n_expert: int = 256) -> bytes:
     """Build the uniform STRP v1 profile bytes in memory (same layout as `write_uniform_profile`)."""
@@ -2615,10 +2679,24 @@ def ensure_gguf_profile(
                 return "calibrated"
         return "uniform"
 
+    if not strp_profile_on(env):                              # STRATA_QWEN4_STRP_PROFILE=0: no calibrated profile is published or migrated; the 0.2.32 behaviour (uniform profile when none exists, an existing file untouched)
+        if out.is_file():
+            return "existing"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_uniform_profile(out, n_layer=n_layer, n_expert=n_expert, backend=backend, env=env, archs=archs, calibrated_path=calibrated_path)
+        return "uniform"
+
     calibrated = load_calibrated_profile(n_layer, n_expert, path=calibrated_path) if (n_layer == 40 and n_expert == 256) else None
     if out.is_file():
         if calibrated is not None and is_uniform_profile_file(out, n_layer=n_layer, n_expert=n_expert):
-            _atomic_write_bytes(out, calibrated)
+            try:
+                _atomic_write_bytes(out, calibrated)
+            except OSError:                                   # Windows: the file is open in a running engine (os.replace: PermissionError / sharing violation): the uniform profile keeps working, the next setup tries again
+                try:
+                    out.with_name(out.name + ".part").unlink()
+                except OSError:
+                    pass
+                return "existing"
             return "migrated"
         return "existing"
     if calibrated is not None:

@@ -943,6 +943,20 @@ def cuda_archs_present(environ=None) -> list[str]:
     return found
 
 
+def cuda_cards_present() -> list[dict]:
+    """[{"arch": "sm_86", "mib": 24576, "name": "NVIDIA GeForce RTX 3090"}, ...] for each NVIDIA card nvidia-smi reports, in its order (the compute capability, the total memory in MiB and the name; mib 0 when the
+    memory field is not a number, e.g. a chip that shares the system memory).  Empty when nvidia-smi cannot say or its three answers do not line up.  Windows and Linux (the same nvidia-smi)."""
+    caps, mems, names = _smi_query("compute_cap"), _smi_query("memory.total"), _smi_query("name")
+    if not caps or not (len(caps) == len(mems) == len(names)):
+        return []
+    out = []
+    for cap, mem, name in zip(caps, mems, names):
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        size = re.match(r"\s*(\d+)\s*(MiB)?\s*$", mem)
+        out.append({"arch": f"sm_{match.group(1)}{match.group(2)}" if match else "", "mib": int(size.group(1)) if size else 0, "name": name.strip()})
+    return out
+
+
 def narrow_archs(archs: list[str], devices) -> list[str]:
     """The architectures of the cards a model runs on: `archs` is every NVIDIA card in nvidia-smi order (cuda_archs_present), `devices` their numbers as nvidia-smi gives them.
     No devices named, or none of them is a card of this PC: every card (nothing is judged from a list that cannot be read)."""
