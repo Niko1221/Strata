@@ -28,6 +28,7 @@
 
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/expert_tap.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layer_ar_plan.hpp"
@@ -798,6 +799,12 @@ private:
 #if defined(STRATA_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
 #endif
+    // STRATA_EXPERT_TAP=<file> (off by default; expert_tap.hpp): the file is this class's, the log of a window's routed ids its
+    // backend's.  expert_tap_open at init, expert_tap_publish after each decode window.
+    ExpertTap xtap_;
+    ExpertLog xtap_log_;
+    void expert_tap_open(const ExpertLog& log);
+    void expert_tap_publish(int rows, int64_t pos) { if (xtap_.on()) xtap_.publish(xtap_log_.ids, rows, pos); }
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)

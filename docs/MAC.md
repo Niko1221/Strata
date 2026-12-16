@@ -323,7 +323,7 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_KEEP_HOST_WEIGHTS=1` | Streaming: keep the host code's own copies of the weights (2 to 3 GB) |
 | `STRATA_METAL_F16=1` / `=0` | Decode windows of a resident model: the GEMVs of Q2_0, Q3_K-Q6_K and IQ4_XS and the Q2_0 routed experts in fp16. On in the config setup writes for a resident IQ3_S or Q2_0 pack (M5 Max: decode +9 to +15%, top-1 96-97% and mean KL 0.009-0.016 against fp32; the 61-task quality suite passes the same tasks as with it off); `=0` in the config's `env` turns it off. Other sets: off unless set. M1 Max: a 2-token window's GPU time 56-60 -> 40-41 ms, mean KL 0.009 against fp32 |
 | `STRATA_METAL_TRACE=1`, `STRATA_METAL_PROFILE=1`, `STRATA_METAL_KPROF=T` | Per-window traces, a time breakdown, per-kernel GPU times |
-| `STRATA_EXPERT_TAP=<file>` | After each decode window, write every layer's routed expert ids and a running count per expert to a small memory-mapped file (layout in `engine/metal/src/engine/expert_tap.h`). Decode windows only, drafted rows included; same tokens |
+| `STRATA_EXPERT_TAP=<file>` | After each decode window, write every layer's routed expert ids and a running count per expert to a small memory-mapped file (layout in `engine/include/strata/core/expert_tap.hpp`). Decode windows only, drafted rows included; same tokens |
 | `STRATA_MACOS_SENSORS=1` | The Monitor's GPU temperature and power without root (see below) |
 
 ### Temperature and power in the Monitor

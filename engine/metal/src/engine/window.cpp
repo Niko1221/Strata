@@ -17,7 +17,6 @@
 #include "resource_path.h"
 #include "ref_quant.h"
 #include "arena_budget.h"
-#include "expert_tap.h"
 #include "prompt_v6_types.h"
 #include "ple_conv_kw.h"
 #include "stream.h"
@@ -32,6 +31,7 @@
 #include "strata/core/weights.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/expert_tap.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/session.hpp"
@@ -587,11 +587,25 @@ private:
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
     bool tk_split_now_ = false;   // this window's selection takes qsa_topk_part + qsa_topk_merge (run() sets it; part of the window key)
-    // ---- expert tap (STRATA_EXPERT_TAP=<file>, off by default; expert_tap.h): every layer's routed ids of the last decode window
-    // and a running count per (layer, expert), published in a small memory-mapped file after each window.
+    // ---- expert tap (STRATA_EXPERT_TAP, off by default; strata/core/expert_tap.hpp): this window's part is the log, every layer's
+    // routed ids of the last decode window.  The shared host code (verify.cpp) turns it on once the window is up (window_expert_log)
+    // and writes the file after each window.
     mtl::Buffer xtap_ids_;            // G_NL x MAXT x TOPK int32: layer l's ids_ after its router (expert_tap.metal)
-    strata::metal_engine::ExpertTap xtap_;
     bool xtap_on_ = false;
+public:
+    void xtap_log(strata::core::ExpertLog* o) {
+        *o = strata::core::ExpertLog{};
+        if (!ready()) return;
+        if (!xtap_on_) {   // as the DFlash2 taps (taps_enable): its own library and buffer, and the windows encoded so far have no log dispatches
+            lxtap_ = cx_->compile({"expert_tap.metal"}, "");
+            xtap_ids_ = cx_->alloc((size_t) 4 * G_NL * MAXT * TOPK);
+            std::memset(xtap_ids_.ptr, 0xff, (size_t) 4 * G_NL * MAXT * TOPK);   // -1: no id yet
+            wcache_.clear();
+            xtap_on_ = true;
+        }
+        o->ids = xtap_ids_.as<int32_t>(); o->n_layers = G_NL; o->n_experts = nexp_; o->topk = TOPK; o->max_rows = MAXT;
+    }
+private:
     int lxtap_ = -1;                  // expert_tap.metal, compiled only when the tap is on
     void xtap_layer(std::vector<mtl::Dispatch>& ds, int l, int ntok);
     mtl::Buffer h16_;   // STRATA_METAL_F16: the routed gate/up's h as half, for the down
@@ -1316,17 +1330,6 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); plan_miss_ = A(4 * P_INTS); smap_miss_ = A(4 * 512); h_ = A(4 * MAXT * TOPK * NFF);
-    if (const char* tap = std::getenv("STRATA_EXPERT_TAP"); tap != nullptr && tap[0] != 0) {
-        if (xtap_.open(tap, G_NL, nexp_, TOPK, MAXT)) {
-            xtap_ids_ = A((size_t) 4 * G_NL * MAXT * TOPK);
-            std::memset(xtap_ids_.ptr, 0xff, (size_t) 4 * G_NL * MAXT * TOPK);   // -1: no id yet
-            lxtap_ = cx_->compile({"expert_tap.metal"}, "");
-            xtap_on_ = true;
-            std::fprintf(stderr, "strata metal: expert tap on: %s (%d layers x %d experts, top %d, %zu bytes)\n", tap, G_NL, nexp_, TOPK, xtap_.bytes());
-        } else {
-            std::fprintf(stderr, "strata metal: expert tap off: cannot create or map %s\n", tap);
-        }
-    }
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
@@ -2196,7 +2199,7 @@ void Window::had_rows_ind(std::vector<mtl::Dispatch>& ds, int lib, const std::st
     push(ds, d);
 }
 
-// The expert tap: after a layer's router, that layer's routed ids into its slice of the log (expert_tap.h).  Both of the window's
+// The expert tap: after a layer's router, that layer's routed ids into its slice of the log (strata/core/expert_tap.hpp).  Both of the window's
 // expert paths call it: the experts of a GGUF (resident or streamed) and the Qwen4 .strata routed experts.
 void Window::xtap_layer(std::vector<mtl::Dispatch>& ds, int l, int ntok) {
     if (!xtap_on_ || l < 0 || l >= G_NL || ntok < 1 || ntok > MAXT) return;
@@ -2952,7 +2955,6 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         }
         tp_rg_ = now_ms() - r0;
         last_n_disp_ = (int) c.ds.size();
-        if (xtap_on_) xtap_.publish(xtap_ids_.as<int32_t>(), Tn, pos0);   // both kinds of window; batch slots: pos0 is the rows' highest position
         return rows_ ? finish_rows(Tn, tokens, head, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
     }
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
@@ -3067,7 +3069,6 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     last_gpu_ms_ = 1000.0 * run_ds(cw);
     tp_rg_ = now_ms() - r0;
     last_n_disp_ = (int) ds.size();
-    if (xtap_on_) xtap_.publish(xtap_ids_.as<int32_t>(), Tn, pos0);   // both kinds of window; batch slots: pos0 is the rows' highest position
     return rows_ ? finish_rows(Tn, tokens, head, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
 }
 
@@ -6281,6 +6282,8 @@ bool window_mtp_ready(void* w) {
     return w != nullptr && ((Window*) w)->mtp_ready();
 }
 bool window_copy_logits(void* w, int t, float* host) { return ((Window*) w)->copy_logits(t, host); }
+// The expert tap (STRATA_EXPERT_TAP, verify.cpp): turns the window's log on (the first call) and says where it is.
+void window_expert_log(void* w, strata::core::ExpertLog* log) { ((Window*) w)->xtap_log(log); }
 const float* window_logits(void* w, int t) { return ((Window*) w)->logits_row(t); }
 
 // the MTP hook (src/core/mtp.cpp under STRATA_GPU_METAL): the drafter lives beside the decode window it reads

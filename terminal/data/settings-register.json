@@ -13873,9 +13873,9 @@
    ],
    "reads": [
     {
-     "file": "engine/metal/src/engine/window.cpp",
-     "line": 952,
-     "backend": "metal",
+     "file": "engine/src/core/verify.cpp",
+     "line": 190,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
@@ -13896,8 +13896,8 @@
    "last_commit": null,
    "last_date": null,
    "status": "opt-in",
-   "owner": "metal/engine",
-   "note": "documented for users (docs/MAC.md:314); the value is the path of the tap file",
+   "owner": "core",
+   "note": "documented for users (docs/MAC.md:314); the value is the path of the tap file. Read by the shared verifier; only the Metal window keeps the log it needs, CUDA and HIP report it as not recorded",
    "retire_after": "",
    "retired_in": ""
   },
