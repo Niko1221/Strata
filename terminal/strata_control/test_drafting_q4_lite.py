@@ -62,3 +62,27 @@ def test_switch_away_from_pinned_drafter(mode):
     assert drafting.apply(cfg, backend="cuda").drafter == mode
     assert "--draft-model" not in cfg["args"] and "--draft" not in cfg["args"]
     assert ("--mtp" in cfg["args"]) == (mode == "mtp")
+
+
+def test_custom_pack_reaches_hip_engine_on_measured_amd_card():
+    cfg = {"arch": "qwen4exp", "model_name": "Qwen4-35B-A3B-UD-Q5_K_M", "backend": "hip", "drafting": "dflash2",
+           "mtp": False, "args": ["--draft", "dflash2", "--draft-model", "/model/q4.pack"], "env": {"STRATA_DF2_HEAD": "native"}}
+    with mock.patch.object(drafting, "hardware_for", return_value=("hip", ["gfx1201"])):
+        args = server.engine_args(cfg, announce=False)
+    assert args[args.index("--draft") + 1] == "dflash2"
+    assert args[args.index("--draft-model") + 1] == "/model/q4.pack"
+
+
+@pytest.mark.parametrize("archs", [["gfx1151"], ["gfx1200"], []])
+def test_other_amd_cards_keep_the_mtp(archs):
+    cfg = {"arch": "qwen4exp", "model_name": "Qwen4-35B-A3B-UD-Q5_K_M", "backend": "hip", "drafting": "dflash2",
+           "args": ["--draft", "dflash2", "--draft-model", "/model/q4.pack"]}
+    choice = drafting.apply(cfg, backend="hip", archs=archs)
+    assert (choice.drafter, choice.note) == ("mtp", drafting.NOT_THIS_CARD)
+    assert "--draft-model" not in cfg["args"]
+
+
+def test_strata_tier_on_amd_keeps_the_mtp():
+    cfg = {"exe": "component:strata-q4-lite", "drafting": "dflash2", "args": ["--draft-model", "q4.pack"]}
+    choice = drafting.apply(cfg, backend="hip", archs=["gfx1201"])
+    assert choice.drafter == "mtp"
