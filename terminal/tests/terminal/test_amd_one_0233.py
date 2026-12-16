@@ -167,6 +167,15 @@ class AmdOneEngineRoute(unittest.TestCase):
         self.assertFalse(F.main_route_default("UD-Q4_K_XL", "hip", archs=["gfx1201"]))               # not a tier
         self.assertTrue(F.main_route_default("Ultra", "cuda"))                                        # unchanged elsewhere
 
+    def test_the_several_requests_choice_stays_where_strata_q4_lite_serves_it(self):
+        # a tier on the main route by default still starts several requests on strata-q4-lite (Strix Halo's --parallel): the choice is still offered
+        with mock.patch.object(F, "_hip_archs_detected", return_value=["gfx1151"]), mock.patch.object(F, "strata_parallel_ready", return_value=True):
+            for b in F.BUILDS:
+                self.assertTrue(F.uses_main_converter(b, "hip", env={}), b)
+                self.assertTrue(F.parallel_offered(b, "hip"), b)
+        with mock.patch.object(F, "_hip_archs_detected", return_value=["gfx1151"]), mock.patch.object(F, "strata_parallel_ready", return_value=False):
+            self.assertFalse(F.parallel_offered("Ultra", "hip"))                                       # an engine without the flag: not offered, as before
+
 
 if __name__ == "__main__":
     unittest.main()

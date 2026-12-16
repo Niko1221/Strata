@@ -883,10 +883,12 @@ def strata_vision_ready() -> bool:
 
 
 def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
-    """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag; or a tier on the main route on NVIDIA (main_parallel_offered)."""
+    """Is the Parallel choice offered for this build on this backend?  A .strata tier whose several-requests start runs on the standalone host, once the engine takes the flag (AMD: a tier
+    on the main route by default - QWEN4_HIP_MAIN_CLASSES - still starts several requests on strata-q4-lite, uses_main_converter, so the choice stays where it was); or a tier on the main
+    route on NVIDIA (main_parallel_offered)."""
     if str(backend or "").lower() == "sycl":
         return False                                          # Intel Arc: no slots until a gate says so
-    return (uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
+    return (uses_standalone_host(build, backend, parallel=2) and strata_parallel_ready(backend=backend, env=env, archs=archs)) or main_parallel_offered(build, backend, env=env)
 
 
 def main_parallel_offered(build=None, backend=None, *, env: dict | None = None, components=None) -> bool:
