@@ -785,6 +785,7 @@ inline std::string check_architecture_minicpm5(const GgufFile& g) {
         "minicpm5_moe.attention.key_length", "minicpm5_moe.attention.value_length",
         "minicpm5_moe.rope.dimension_count", "minicpm5_moe.expert_count",
         "minicpm5_moe.expert_used_count", "minicpm5_moe.expert_feed_forward_length",
+        "minicpm5_moe.feed_forward_length",
         "minicpm5_moe.leading_dense_block_count", "minicpm5_moe.expert_shared_count",
         "minicpm5_moe.expert_gating_func",
     };

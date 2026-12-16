@@ -103,6 +103,31 @@ std::vector<Kv> minicpm5_metadata(uint64_t vocab) {
                           fixture::u32(p + "expert_count", 160),
                           fixture::u32(p + "expert_used_count", 16),
                           fixture::u32(p + "expert_feed_forward_length", 512),
+                          fixture::u32(p + "feed_forward_length", 8192),
+                          fixture::u32(p + "leading_dense_block_count", 1),
+                          fixture::u32(p + "expert_shared_count", 1),
+                          fixture::u32(p + "expert_gating_func", 2)};
+    std::vector<std::string> tokens;
+    for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
+    kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
+    return kv;
+}
+
+/// A tiny MiniCPM5 file for the layout table: two layers, one dense first FFN and one MoE layer.
+std::vector<Kv> minicpm5_tiny_metadata(uint64_t vocab) {
+    const std::string p = "minicpm5_moe.";
+    std::vector<Kv> kv = {fixture::str("general.architecture", "minicpm5_moe"),
+                          fixture::u32(p + "block_count", 2),
+                          fixture::u32(p + "embedding_length", 16),
+                          fixture::u32(p + "attention.head_count", 2),
+                          fixture::u32(p + "attention.head_count_kv", 1),
+                          fixture::u32(p + "attention.key_length", 4),
+                          fixture::u32(p + "attention.value_length", 4),
+                          fixture::u32(p + "rope.dimension_count", 4),
+                          fixture::u32(p + "expert_count", 4),
+                          fixture::u32(p + "expert_used_count", 2),
+                          fixture::u32(p + "expert_feed_forward_length", 8),
+                          fixture::u32(p + "feed_forward_length", 16),
                           fixture::u32(p + "leading_dense_block_count", 1),
                           fixture::u32(p + "expert_shared_count", 1),
                           fixture::u32(p + "expert_gating_func", 2)};
@@ -290,8 +315,8 @@ int main(int argc, char** argv) {
         const bool ok = geometry_of(mc, g, k, err);
         check(ok && g.family == strata::ModelFamily::MiniCPM5Moe && g.n_layers == 28 && g.n_embd == 2048 &&
                   g.n_head == 32 && g.n_head_kv == 2 && g.head_dim == 128 && g.n_rot == 128 && g.n_expert == 160 &&
-                  k == 16 && g.n_ff == 512 && g.n_ff_shexp == 512 && g.n_dense_layers == 1 && g.qsa_interval == 1 &&
-                  g.n_gdn_layers() == 0 && !g.has_hyper_connections(),
+                  k == 16 && g.n_ff == 512 && g.n_ff_shexp == 512 && g.n_ff_dense == 8192 && g.n_dense_layers == 1 &&
+                  g.qsa_interval == 1 && g.n_gdn_layers() == 0 && !g.has_hyper_connections(),
               "MiniCPM5 geometry reads: all attention, leading dense FFN, 160 experts top-16" + (ok ? std::string() : ": " + err));
         std::vector<Kv> missing = minicpm5_metadata(8);
         for (auto it = missing.begin(); it != missing.end(); ++it)
@@ -301,6 +326,51 @@ int main(int argc, char** argv) {
         check(strata::check_architecture(strata::GgufFile(mc_missing.string())).find("expert_feed_forward_length") !=
                   std::string::npos,
               "a MiniCPM5 file without expert_feed_forward_length is refused, naming the key");
+        std::vector<Kv> missing_dense = minicpm5_metadata(8);
+        for (auto it = missing_dense.begin(); it != missing_dense.end(); ++it)
+            if (it->key == "minicpm5_moe.feed_forward_length") { missing_dense.erase(it); break; }
+        const fs::path mc_dense_missing = d.path / "minicpm5-dense-missing.gguf";
+        fixture::write(mc_dense_missing, missing_dense, {});
+        check(strata::check_architecture(strata::GgufFile(mc_dense_missing.string())).find("feed_forward_length") !=
+                  std::string::npos,
+              "a MiniCPM5 file without feed_forward_length is refused, naming the key");
+    }
+    {
+        // MiniCPM5's layout table: the dense first layer, the MoE layers, and a complete table that refuses strays.
+        const fs::path tiny = d.path / "minicpm5-tiny.gguf";
+        fixture::write(tiny, minicpm5_tiny_metadata(8), {});
+        strata::core::ModelGeometry g;
+        int64_t k = 0;
+        std::string err;
+        const bool ok = geometry_of(tiny, g, k, err);
+        check(ok && g.family == strata::ModelFamily::MiniCPM5Moe && g.n_layers == 2 && g.n_dense_layers == 1 &&
+                  g.n_ff == 8 && g.n_ff_dense == 16,
+              "MiniCPM5 tiny geometry: one dense FFN, MoE FF 8, dense FF 16" + (ok ? std::string() : ": " + err));
+        std::vector<Tensor> ts = tensors_of(g);
+        const fs::path model = d.path / "minicpm5-tiny-layout.gguf";
+        fixture::write(model, minicpm5_tiny_metadata(8), ts);
+        const strata::GgufModel m({model.string()});
+        size_t n = 0;
+        check(strata::core::check_gguf_layout(m, g, err, &n),
+              "a complete MiniCPM5 file passes its layout" + (err.empty() ? std::string() : ": " + err));
+        std::vector<Tensor> missing = ts;
+        for (auto it = missing.begin(); it != missing.end(); ++it)
+            if (it->name == "blk.0.ffn_gate.weight") { missing.erase(it); break; }
+        const fs::path missing_path = d.path / "minicpm5-tiny-missing.gguf";
+        fixture::write(missing_path, minicpm5_tiny_metadata(8), missing);
+        std::string missing_err;
+        check(!strata::core::check_gguf_layout(strata::GgufModel({missing_path.string()}), g, missing_err) &&
+                  missing_err.find("blk.0.ffn_gate.weight") != std::string::npos,
+              "a MiniCPM5 file without its dense gate tensor is refused, naming it");
+        std::vector<Tensor> extra = ts;
+        extra.push_back({"blk.1.unknown.weight", {8}, F32, 99});
+        const fs::path extra_path = d.path / "minicpm5-tiny-extra.gguf";
+        fixture::write(extra_path, minicpm5_tiny_metadata(8), extra);
+        std::string extra_err;
+        check(!strata::core::check_gguf_layout(strata::GgufModel({extra_path.string()}), g, extra_err) &&
+                  extra_err.find("blk.1.unknown.weight") != std::string::npos &&
+                  extra_err.find("MiniCPM5") != std::string::npos,
+              "a MiniCPM5 file with an unnamed tensor is refused, naming the tensor");
     }
     {
         // the geometry of the real models, from their metadata values

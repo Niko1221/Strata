@@ -59,6 +59,7 @@ struct ModelGeometry {
     ModelFamily family = ModelFamily::Qwen4Exp;
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
     int64_t n_dense_layers = 0;     ///< leading dense FFN blocks before the MoE layers (MiniCPM5: 1)
+    int64_t n_ff_dense = 0;         ///< the dense FFN width of those leading blocks (MiniCPM5: feed_forward_length)
 
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
