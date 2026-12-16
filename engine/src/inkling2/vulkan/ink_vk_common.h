@@ -336,10 +336,14 @@ struct InkVulkanModel {
     uint64_t sec4_off = 0, sec4_bytes = 0;
     uint8_t format_minor = 0;
     bool page16k = false;                  // the 16 KiB-aligned .strata layout (SQ-20 v2 and later): the only pack DFlash 2 is validated on (strata_layout.hpp)
-    static constexpr size_t kMaxSec4Chunks = 4;
+    // Matches the shader-side `sec4[64]` array in ink_moe_common.glsl: chunk
+    // count comes from ceil(sec4 / maxStorageBufferRange) at load, so devices
+    // with a ~2 GiB buffer-range limit (Borealis) need more than 4 buffers for
+    // an ~11.4 GiB Section 4.
+    static constexpr size_t kMaxSec4Chunks = 64;
     vk::Buffer sec1_buf;                  // zero-copy wrap over Section 1 (trunk + DSpark)
     uint64_t sec1_map_off = 0;
-    vk::Buffer sec4_bufs[kMaxSec4Chunks]; // 1..4 page-aligned zero-copy Vulkan buffers over Section 4
+    vk::Buffer sec4_bufs[kMaxSec4Chunks]; // 1..64 page-aligned zero-copy Vulkan buffers over Section 4
     size_t n_sec4_chunks = 0;
     // One descriptor element per dl-wrap piece of the buffers above: an arrayed
     // binding resolves each element to a single BufferImpl, so InkExpertDev
