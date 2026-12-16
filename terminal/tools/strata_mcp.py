@@ -970,6 +970,8 @@ class Strata:
                 "strata_floor_gib": qwen4_fit.strata_floor(build, backend), "update_hint": qwen4_family.tier_update_hint(build, backend, None if unified else vram_gib, ctx), "kv": kv_eff, "kv_stepped": kv_stepped, "kv_note": qwen4_fit.kv_step_note(build, kv_want, kv_eff, ctx) if kv_stepped else None, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_word(None, build, backend)[0], "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
                 "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name"), backend), "mtp_available": qwen4_family.mtp_ready(build, backend),
                 "dflash2_ready": qwen4_family.dflash2_ready(build, backend, [f"sm_{arch}"] if backend == "cuda" and arch else None),
+                # the tier runs on the main `strata` here (one request; AMD by the gated card classes, QWEN4_HIP_MAIN_CLASSES): the app turns the Read pictures box on for an AMD tier only then
+                "main_route": bool(qwen4_family.uses_main_converter(build, backend)) if build in qwen4_family.BUILDS else False,
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
                 # the word table choice (the kquants builds, GSQ-RCO-IQ3_S; [] elsewhere): each table's size and, for the full-precision one, the ONE line when this PC streams it from the drive
