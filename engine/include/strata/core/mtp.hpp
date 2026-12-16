@@ -306,7 +306,8 @@ private:
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hint = 0);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
-                            const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
+                            const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err,
+                            const int32_t* pos_kv_d = nullptr);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
                            std::string& err, int64_t slot_window = -1, int64_t slot_cap = -1, int out_step = 0,
                            const int32_t* floor_d = nullptr);
@@ -497,16 +498,22 @@ private:
     int bm_max_t_ = 0;
     void* bm_arena_ = nullptr;
     float *bm_Rin_cu_ = nullptr, *bm_Rin_acc_ = nullptr;
-    int32_t *bm_tok_ = nullptr, *bm_step_ = nullptr, *bm_pos_ = nullptr, *bm_floor_ = nullptr;
+    int32_t *bm_tok_ = nullptr, *bm_step_ = nullptr, *bm_pos_ = nullptr, *bm_pos_kv_ = nullptr, *bm_floor_ = nullptr;
     float *bm_sh_gate_ = nullptr, *bm_sh_up_ = nullptr, *bm_sh_g_ = nullptr;
     uint16_t* bm_x_bf16_ = nullptr;
     float* bm_dummy_inj_ = nullptr;
     float* bm_attn_scratch_ = nullptr;   // optional (<= 32 MiB or STRATA_BATCH_MTP_ATTN_SLOTS=1)
     int64_t bm_attn_cap_ = 0;
     uint8_t* bm_xq_ = nullptr;           // batch-sized Q8_1 staging for M > 8 (R9700 fused batch MTP)
+    // Opt-in STRATA_KQP_PARALLEL=1: Q8_0 copies of MTP's 3 HC weight pairs (~21 MiB) so draft_slots runs
+    // single-pass fused_gr_q8_wide instead of 32 serial 8-token BF16 gr_down_v3 launches (100% lossless drafter).
+    uint8_t *bm_q8_adown_ = nullptr, *bm_q8_aup_ = nullptr, *bm_q8_ainj_ = nullptr;
+    uint8_t *bm_q8_mdown_ = nullptr, *bm_q8_mup_ = nullptr, *bm_q8_minj_ = nullptr;
+    uint8_t *bm_q8_hdown_ = nullptr, *bm_q8_hup_ = nullptr;
     int32_t *h_bm_tok_ = nullptr, *m_bm_tok_ = nullptr;
     int32_t *h_bm_step_ = nullptr, *m_bm_step_ = nullptr;
     int32_t *h_bm_pos_ = nullptr, *m_bm_pos_ = nullptr;
+    int32_t *h_bm_pos_kv_ = nullptr, *m_bm_pos_kv_ = nullptr;
     int32_t *h_bm_floor_ = nullptr, *m_bm_floor_ = nullptr;
     int32_t *h_bm_out_ = nullptr, *m_bm_out_ = nullptr;
     float *h_bm_prob_ = nullptr, *m_bm_prob_ = nullptr;
