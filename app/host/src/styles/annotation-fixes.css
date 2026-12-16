@@ -122,6 +122,7 @@ html[data-motion='reduced'] .tunnel-automatic .tunnel-stage__symbol .st-icon, ht
 .subagent-row__title strong { font-size: var(--st-fs-sm); }
 .subagent-row__status { font-size: 10px; }
 .subagent-row__metrics { font-size: var(--st-fs-xs); }
+.subagent-row__latest { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 @keyframes agent-feedback { 50% { opacity: .45; } }
 .task-editor-steps { width: fit-content; margin-bottom: 16px; }
 .task-editor-steps button:disabled { opacity: .5; cursor: default; }
