@@ -180,6 +180,8 @@ void df2_attention_bf16_sparse(const float* q, const uint16_t* kring, const uint
                                float* part, void* xq, float* xd, void* stream,
                                const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false, int n_branches = 1);
 void df2_gather_2br_rows(const float* fn, int n_prefix, int m, int N, float* out, void* stream);
+/// Gather `m` contiguous rows starting at `row0` from each of `n_slots` blocks (strided by `slot_stride` rows) into `[n_slots * m][N]`.
+void df2_gather_slot_rows(const float* fn, int n_slots, int slot_stride, int row0, int m, int N, float* out, void* stream);
 void df2_mtp_qsa_sparse_ids(int32_t* steps, int n, const int32_t* qsa_sel_row, int sel_cap,
                             int max_sparse, int local_win, int32_t* ids, int64_t ids_stride,
                             const int32_t* floor_cell, void* stream);
