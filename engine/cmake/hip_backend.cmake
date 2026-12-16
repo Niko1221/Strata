@@ -111,6 +111,10 @@ option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on 
 if(STRATA_GFX1012_PORTABLE_DOT)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
 endif()
+option(STRATA_GFX1012_SDWA_DOT "gfx1011/gfx1012: the SDWA dot4 sequence in place of v_dot4_i32_i8" OFF)
+if(STRATA_GFX1012_SDWA_DOT)
+  target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_SDWA_DOT=1)
+endif()
 # (opt-in) wave32 HIP variants of the IQ2/IQ3 expert decode kernels for RDNA (gfx11 / gfx12 / gfx103x): the sign math, the DPP
 # reductions, the LDS-only barriers and the smaller LDS staging of iq_kernels.cu (STRATA_IQ_W32 there).  OFF = the kernels of upstream.
 # The variants are written to give the same integers; they are NOT yet proven bitwise equal on every card.

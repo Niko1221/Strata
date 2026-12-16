@@ -40,7 +40,7 @@ too and cannot hold any of the model.
 | RX 5500 XT (RDNA1) | gfx1012 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1012` (HIP 5.7 or 7) |
 | RX 5700 XT (RDNA1) | gfx1010 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1010` on ROCm 7.14's `gfx101X-dgpu` wheels; needs `ROCR_VISIBLE_DEVICES=0` on a PC that also has an AMD iGPU |
 | RX 5700, 6 GB RX 5600 (RDNA1) | gfx1010 | as above; a 6 GB card leaves about 50 expert slots |
-| Radeon PRO V520 / Pro 5600M (RDNA1) | gfx1011 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1011`; builds with 0 errors, untested on hardware |
+| Radeon PRO V520 / Pro 5600M (RDNA1) | gfx1011 | built by hand: `-DCMAKE_HIP_ARCHITECTURES=gfx1011`; tested on a 5600M (Qwen4-35B-A3B UD-IQ2_XS, 2K prompt: 541-568 tok/s prompt on the int8 expert kernels, 157 on the FP16 halves); needs a gfx1011 rocBLAS library (`ROCBLAS_TENSILE_LIBPATH`), which rocBLAS does not ship |
 | Instinct MI50 / MI60, Radeon VII | gfx906 (wave64) | built by hand: `-DSTRATA_HIP_GFX906=ON` |
 
 ### Maxwell (sm_52)
@@ -307,7 +307,8 @@ Setup does not build these. Build by hand and run `terminal/serve/server.py` wit
   [AMD_HIP.md](AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source).
 - **gfx1012** (RX 5500 XT): the wave32 backend, `-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1012`. HIP 5.7 (Ubuntu's
   packages) works: older hipBLAS is used through rocBLAS, legacy HIP names and the missing `__syncwarp` are version-gated, and
-  RDNA1's missing signed dot4 uses llama.cpp's SDWA sequence (`-DSTRATA_GFX1012_PORTABLE_DOT=ON`: the portable one).
+  Navi 12/14 (gfx1011/gfx1012) have the native signed dot4, which `__dp4a` uses by default (`-DSTRATA_GFX1012_SDWA_DOT=ON`:
+  the SDWA sequence; `-DSTRATA_GFX1012_PORTABLE_DOT=ON`: the portable one).
 
 ## Reports welcome
 
