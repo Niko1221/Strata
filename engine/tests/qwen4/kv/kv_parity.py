@@ -29,17 +29,32 @@ the copy stream. None of these measures physical PCIe traffic.
 Older KVSTATS replies retain nulls for missing fields and cannot qualify.
 FP16 is reported as a reference only. Each quantized control gates performance.
 Use --legacy for smoke tests on engines without counters (never qualifies).
+
+To continue an interrupted campaign, repeat the original command with a NEW
+output file and --resume PRIOR.jsonl. Preserve every prior file. Only complete
+rounds are copied. A partial round restarts in full. Errors, damaged records,
+completed reports and independent campaigns cannot be combined. The same
+immutable inputs, host, GPUs, driver and settings are required. Check external
+conditions (load, background activity, clocks) before resuming. The identity
+check uses nvidia-smi and model file metadata, not a scan of model contents.
+Each round must start and finish on one UTC date. Set --round-seconds to a
+conservative estimate for the whole first round. Later rounds also use prior
+durations with 20% headroom. Exit 2 means resume after midnight UTC.
 """
 import argparse
+import hashlib
 import json
 import math
 import os
+import platform
 import queue
 import re
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as WriteTimeout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -113,7 +128,9 @@ def command(profile, case, kv):
 
 
 def effective_window(case):
-    return 0 if case.resident == case.context else case.resident
+    # layer.cpp kv_plan, CUDA floor with STRATA_* stripped, Qwen4 four-cell pages.
+    cells = (max(4096, case.resident) + 3) // 4 * 4
+    return cells if case.resident and cells < case.context else 0
 
 
 def check_info(case, kv, info, logs):
@@ -535,6 +552,8 @@ def parse_args(argv=None):
     parser.add_argument("exe", type=Path)
     parser.add_argument("profile", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--resume", type=Path, help="one prior JSONL to continue into a fresh output")
+    parser.add_argument("--round-seconds", type=int, default=0, help="minimum remaining UTC day budget")
     parser.add_argument("--candidate", default="kvarn4", help="e.g. kvarn4 or kvarn6/kvarn4")
     parser.add_argument("--exclude", action="append", choices=["q4_0", "k8v4", "fp8", "fp16"],
                         default=[], help="excluding a quantized control leaves the run unqualified")
@@ -563,7 +582,8 @@ def parse_args(argv=None):
         c.split = ""
     if not re.fullmatch(r"kvarn[2-8](/kvarn[2-8])?", c.candidate):
         parser.error("expected KVarN format")
-    if c.rounds < 1 or c.timeout <= 0 or c.slots < 1 or c.groups < 1 or c.slots % c.groups:
+    if (c.rounds < 1 or c.round_seconds < 0 or c.round_seconds >= 86400
+            or c.timeout <= 0 or c.slots < 1 or c.groups < 1 or c.slots % c.groups):
         parser.error("invalid rounds, timeout or slot groups")
     if not math.isfinite(c.stagger) or c.stagger <= 0:
         parser.error("stagger must be positive")
@@ -585,6 +605,120 @@ def formats_for(case):
             if kv not in case.exclude]
 
 
+def digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def identity(case, profile):
+    """Only the opaque comparison value is saved. Do not persist private paths or GPU IDs."""
+    args, switches, _ = command(profile, case, case.candidate)
+    inputs = [case.exe, case.profile, Path(__file__)]
+    if case.corpus:
+        inputs.append(case.corpus)
+    for option in ("--pack", "--ple-gguf", "--native-dense-gguf", "--expert-profile", "--mtp"):
+        if option in args:
+            inputs.append(case.exe.parent / args[args.index(option) + 1])
+    metadata = []
+    for path in inputs:
+        for item in sorted(path.rglob("*")) if path.is_dir() else [path]:
+            if item.is_dir():
+                continue
+            stat = item.stat()
+            metadata.append((str(item.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    devices = subprocess.check_output([
+        "nvidia-smi", "--query-gpu=index,uuid,pci.bus_id,driver_version,power.limit",
+        "--format=csv,noheader,nounits"], text=True, timeout=20, stderr=subprocess.DEVNULL)
+    require(devices.strip(), "missing GPU identity")
+    environment = {k: v for k, v in os.environ.items() if k.upper().startswith(
+        ("CUDA_", "NVIDIA_TF32_", "OMP_", "CUBLAS_"))}
+    return digest([metadata, args, switches, devices, platform.node(), platform.platform(),
+                   platform.python_version(), np.__version__, environment])
+
+
+def campaign(case, profile):
+    # File contents for executable and small inputs. Model files are immutable by contract.
+    files = [case.exe, Path(__file__)]
+    if case.corpus:
+        files.append(case.corpus)
+    contents = []
+    for path in files:
+        checksum = hashlib.sha256()
+        with path.open("rb") as src:
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                checksum.update(chunk)
+        contents.append(checksum.hexdigest())
+    return dict(case={k: v.name if isinstance(v, Path) else v for k, v in vars(case).items()
+                      if k not in ("resume", "output", "round_seconds")},
+                bootstrap="2000 paired rounds resamples, seed 42, central 95%, min 40 rounds",
+                inputs=digest(contents), environment=identity(case, profile))
+
+
+def utc():
+    return datetime.now(timezone.utc)
+
+
+def round_order(formats, index):
+    return formats if index % 2 == 0 else formats[::-1]
+
+
+def can_start(start, seconds):
+    return (start + timedelta(seconds=seconds)).date() == start.date()
+
+
+def validate_arm(case, profile, row, kv, index, day, previous):
+    require(row.get("kv") == kv and row.get("round") == index and index < case.rounds,
+            "changed format order or round")
+    require(row["status"] == ("legacy" if case.legacy else "measured") and "error" not in row,
+            "failed or invalid arm")
+    start, end = (datetime.fromisoformat(row[k]) for k in ("started", "ended"))
+    require(start.tzinfo == end.tzinfo == timezone.utc and start < end and
+            (previous is None or previous <= start) and
+            start.date().isoformat() == end.date().isoformat() == row["day"] == day,
+            "mixed-day or out-of-order timestamps")
+    _, switches, args = command(profile, case, kv)
+    require(row["args"] == args and row["switches"] == switches, "changed engine settings")
+    validate_rows(case, row["rows"])
+    for slot, r in enumerate(row["rows"]):
+        times = [r["dispatch"], *r["tokens"], r["end"]]
+        require(r["slot"] == slot and r["finish"] == "length" and all(math.isfinite(t) for t in times)
+                and 0 <= times[0] < times[1] and times == sorted(times), "invalid timing record")
+        if case.slots > 1:
+            require(r["dispatch"] <= r["admit"] < r["end"], "invalid admission timing")
+    if case.slots > 1 and case.arrival != "serial":
+        require(max(r["admit"] for r in row["rows"]) < min(r["end"] for r in row["rows"]),
+                "missing concurrent admissions")
+    return end
+
+
+def restore(case, profile, header, formats):
+    """Validate a single append-only sequence, never stitch independent files."""
+    saved = []
+    previous = None
+    with case.resume.open(encoding="utf-8") as src:
+        old = json.loads(next(src, ""))
+        require(all(old[k] == v for k, v in header.items()), "changed campaign inputs or host")
+        chain = digest(old)
+        for line in src:
+            row = json.loads(line)
+            if row == {"status": "incomplete", "reason": "day_boundary"}:
+                require(not src.read(1), "records after day boundary")
+                break
+            require("kv" in row, "cannot resume a completed report")
+            checksum = row.pop("checksum")
+            chain = digest([chain, row])
+            require(checksum == chain, "changed campaign evidence")
+            index, pos = divmod(len(saved), len(formats))
+            kv = round_order(formats, index)[pos]
+            day = saved[-1]["day"] if pos else row["day"]
+            previous = validate_arm(case, profile, row, kv, index, day, previous)
+            saved.append(row)
+    require(previous is None or previous <= utc(), "future campaign record")
+    complete, partial = divmod(len(saved), len(formats))
+    header.update(campaign=old["campaign"], history=[*old["history"], dict(
+        source=case.resume.name, previous=chain, copied_rounds=complete, restarted_arms=partial)])
+    return saved[:complete * len(formats)]
+
+
 def main():
     case = parse_args()
     profile = json.loads(case.profile.read_text(encoding="utf-8-sig"))
@@ -595,30 +729,67 @@ def main():
     corpus = list(map(str, ids))
     formats = formats_for(case)
     records = {kv: [] for kv in formats}
+    header = campaign(case, profile)
+    saved = []
+    if case.resume:
+        try:
+            saved = restore(case, profile, header, formats)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+            raise Invalid("malformed or incompatible resume file") from error
+    else:
+        header.update(campaign=uuid.uuid4().hex, history=[])
+    budget = case.round_seconds
     with case.output.open("x", encoding="utf-8") as out:
         def emit(row):
             print(json.dumps(row, allow_nan=False), file=out, flush=True)
 
-        emit({"case": {k: v.name if isinstance(v, Path) else v for k, v in vars(case).items()},
-              "bootstrap": "2000 paired rounds resamples, seed 42, central 95%, min 40 rounds"})
-        for index in range(case.rounds):
+        emit(header)
+        chain = digest(header)
+
+        def append(record):
+            nonlocal chain
+            chain = digest([chain, record])
+            emit(dict(record, checksum=chain))
+            records[record["kv"]].append(record)
+
+        previous = None
+        for record in saved:
+            append(record)
+            if record["kv"] == round_order(formats, record["round"])[0]:
+                first = datetime.fromisoformat(record["started"])
+            if record["kv"] == round_order(formats, record["round"])[-1]:
+                previous = datetime.fromisoformat(record["ended"])
+                duration = previous - first
+                budget = max(budget, math.ceil(duration.total_seconds() * 1.2))
+        for index in range(len(saved) // len(formats), case.rounds):
             timed = prompts(case, corpus, index)
             prime = prompts(case, corpus, index, True) if case.mode != "cold" else None
-            order = formats if index % 2 == 0 else reversed(formats)
-            for kv in order:
-                record = dict(kv=kv, round=index, status="error")
+            start = utc()
+            if not can_start(start, budget):
+                emit(dict(status="incomplete", reason="day_boundary"))
+                print("Insufficient UTC day budget. Resume from this file after midnight UTC.")
+                return 2
+            for kv in round_order(formats, index):
+                record = dict(kv=kv, round=index, status="error",
+                              started=utc().isoformat(), day=start.date().isoformat())
                 try:
+                    require(identity(case, profile) == header["environment"], "changed campaign environment")
                     run(case, profile, record, timed, prime)
+                    record["ended"] = utc().isoformat()
+                    previous = validate_arm(case, profile, record, kv, index, record["day"], previous)
                 except Invalid as error:
                     record["error"] = str(error)
-                except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired) as error:
+                except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as error:
                     # Never write raw engine output, environment or private paths.
                     record["error"] = type(error).__name__
-                emit(record)
-                records[kv].append(record)
+                if "error" in record:
+                    record.update(status="error", ended=utc().isoformat())
+                append(record)
                 print(index, kv, record.get("error", record["status"]), flush=True)
-            if any(group[-1]["status"] == "error" for group in records.values()):
-                break
+                if "error" in record:
+                    emit(dict(status="incomplete"))
+                    return 1
+            budget = max(budget, math.ceil((utc() - start).total_seconds() * 1.2))
         try:
             report = qualify(case, records)
         except Invalid as error:
@@ -629,4 +800,7 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Invalid as error:
+        raise SystemExit(str(error)) from None

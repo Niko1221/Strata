@@ -1,4 +1,5 @@
 """Offline protocol and statistics checks. No GPU or model required."""
+import json
 import sys
 import time
 from copy import deepcopy
@@ -325,3 +326,159 @@ def test_sparse_and_truncated():
         bench.validate_rows(c, [dict(prompt=524032, fresh=524032, tokens=[1, 2])])
     with pytest.raises(bench.Invalid, match="prompt size"):
         bench.validate_rows(c, [dict(prompt=524031, fresh=524031, tokens=[1, 2, 3])])
+
+
+@pytest.mark.parametrize("window,context,expected", [
+    (0, 32768, 0), (1, 32768, 4096), (4097, 32768, 4100), (4097, 4100, 0),
+    (4097, 4101, 4100), (1024, 4096, 0), (32768, 32768, 0)])
+def test_effective_pages(window, context, expected):
+    c = case("--resident", str(window), "--context", str(context))
+    assert bench.effective_window(c) == expected
+
+
+@pytest.fixture
+def campaign(tmp_path, monkeypatch):
+    """Simulate two rounds of six formats without running a driver or engine."""
+    c = case("--rounds", "2")
+    c.exe = tmp_path / "engine"
+    c.exe.write_bytes(b"build")
+    for path in ("pack", "trunk", "ple", "experts", "mtp"):
+        (tmp_path / "demo").mkdir(exist_ok=True)
+        (tmp_path / "demo" / path).write_bytes(b"fixture")
+    c.output = tmp_path / "original.jsonl"
+    c.profile = tmp_path / "profile.json"
+    c.profile.write_text(json.dumps(profile()), encoding="utf8")
+    runlist = []
+    clock = [bench.datetime(2026, 12, 15, 12, tzinfo=bench.timezone.utc)]
+
+    def fake_run(c, p, record, timed, prime):
+        kv = record["kv"]
+        runlist.append((record["round"], kv))
+        clock[0] += bench.timedelta(seconds=10)
+        _, switches, args = bench.command(p, c, kv)
+        rows = [dict(slot=i, dispatch=0, tokens=[.5, 1, 2], end=3, admit=.6, finish="length",
+                     prompt=c.prompt, fresh=c.prompt, reused=0, proposed=2, accepted=1,
+                     prompt_ms=300, decode_ms=200) for i in range(c.slots)]
+        record.update(args=args, switches=switches, rows=rows, status="measured")
+
+    monkeypatch.setattr(bench, "parse_args", lambda: c)
+    monkeypatch.setattr(bench, "run", fake_run)
+    monkeypatch.setattr(bench, "utc", lambda: clock[0])
+    monkeypatch.setattr(bench.subprocess, "check_output", lambda *a, **kw: "GPU-private")
+    return c, runlist, clock
+
+
+def read(path):
+    return [json.loads(s) for s in path.read_text(encoding="utf8").splitlines()]
+
+
+def checkpoint(c, lines):
+    c.resume = c.output.with_name("prior.jsonl")
+    c.resume.write_text("".join(json.dumps(row) + "\n" for row in lines), encoding="utf8")
+    c.output = c.output.with_name("next.jsonl")
+
+
+def test_restart_partial_round(campaign):
+    c, runs, clock = campaign
+    assert bench.main() == 0
+    lines = read(c.output)
+    assert "GPU-private" not in str(lines)
+    assert lines[-1]["status"] == "smoke"
+    checkpoint(c, lines[:9])  # full round and two arms of the next
+    prior = c.resume.read_bytes()
+    runs.clear()
+    clock[0] += bench.timedelta(days=1)
+    assert bench.main() == 0
+    resumed = read(c.output)
+    assert c.resume.read_bytes() == prior
+    assert runs == [(1, kv) for kv in reversed(bench.formats_for(c))]
+    assert resumed[0]["campaign"] == lines[0]["campaign"]
+    assert resumed[0]["history"][0]["restarted_arms"] == 2
+    assert [r["day"] for r in resumed[1:-1]] == ["2026-12-15"] * 6 + ["2026-12-16"] * 6
+    assert resumed[-1]["status"] == "smoke"
+    with pytest.raises(FileExistsError):
+        bench.main()
+
+
+@pytest.mark.parametrize("change", ["rounds", "build", "gpu", "profile", "settings", "control",
+                                   "removed", "duplicate", "timing", "other", "completed"])
+def test_resume_rejects_mismatches(campaign, change, monkeypatch):
+    c, runs, _ = campaign
+    assert bench.main() == 0
+    lines = read(c.output)
+    if change != "completed":
+        lines.pop()
+    if change == "rounds":
+        c.rounds = 40
+    if change == "build":
+        c.exe.write_bytes(b"other")
+    if change == "gpu":
+        monkeypatch.setattr(bench.subprocess, "check_output", lambda *a, **kw: "other")
+    if change == "profile":
+        c.profile.write_text(c.profile.read_text() + "\n")
+    if change == "settings":
+        c.stagger = .2
+    if change == "control":
+        c.exclude = ["fp16"]
+    if change == "removed":
+        del lines[3]
+    if change == "duplicate":
+        lines.insert(3, lines[2])
+    if change == "timing":
+        lines[2]["rows"][0]["tokens"][1] = 1.1
+    if change == "other":
+        c.output = c.output.with_name("other.jsonl")
+        assert bench.main() == 0
+        lines[-1] = read(c.output)[-2]
+    checkpoint(c, lines)
+    runs.clear()
+    with pytest.raises(bench.Invalid):
+        bench.main()
+    assert not c.output.exists() and not runs
+
+
+def test_day_boundary(campaign):
+    c, runs, clock = campaign
+    clock[0] = clock[0].replace(hour=23, minute=58)
+    assert bench.main() == 2  # 60s left, budget 72s
+    assert len(runs) == 6
+    assert read(c.output)[-1]["reason"] == "day_boundary"
+    c.resume = c.output
+    c.output = c.output.with_name("next.jsonl")
+    clock[0] += bench.timedelta(minutes=1)
+    assert bench.main() == 0
+    assert len(runs) == 12
+
+
+def test_resume_checks_round_independently_of_checksum(campaign):
+    c, runs, _ = campaign
+    assert bench.main() == 0
+    header, first, second = read(c.output)[:3]
+    second.pop("checksum")
+    second["round"] = 1
+    second["checksum"] = bench.digest([first["checksum"], second])
+    checkpoint(c, [header, first, second])
+    runs.clear()
+    with pytest.raises(bench.Invalid, match="format order or round"):
+        bench.main()
+    assert not runs
+    c.resume.write_bytes(b"{")
+    with pytest.raises(bench.Invalid, match="malformed"):
+        bench.main()
+    assert not c.output.exists()
+
+
+def test_reject_crossing_midnight_and_failed_prefix(campaign):
+    c, runs, clock = campaign
+    clock[0] = clock[0].replace(hour=23, minute=59, second=45)
+    c.round_seconds = 60
+    assert bench.main() == 2
+    assert not runs
+    c.round_seconds = 0
+    c.output = c.output.with_name("crossed.jsonl")
+    assert bench.main() == 1
+    lines = read(c.output)
+    assert lines[-2]["status"] == "error" and "mixed-day" in lines[-2]["error"]
+    checkpoint(c, lines[:-1])
+    with pytest.raises(bench.Invalid, match="failed"):
+        bench.main()
