@@ -4611,6 +4611,7 @@ class Service:
         self.inkling_cfg = {}                         # the run config (its inkling_image_max_mp and --vision-reader), for the cap that follows the engine's reader
         self.inkling_image_max_px = 0                # #7043: pictures for Inkling's CPU reader are scaled down to this many pixels (0: no cap; set at start-up from the config)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.think_eos_ban = False                    # #5839/#9245 (opt-in): ban end tokens during thinking passes
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -4808,6 +4809,24 @@ class Service:
     @has_mtp.setter
     def has_mtp(self, val: bool | None) -> None:
         self._has_mtp = val
+
+    def _think_ban_ids(self) -> tuple[int, ...]:
+        """#5839/#9245: end-token ids banned during thinking passes when think_eos_ban is on, or () if unsupported."""
+        if not self.think_eos_ban or self.hy4 or self.inkling or self.q4s:
+            return ()
+        info = getattr(self.engine, "info", None)
+        if not isinstance(info, dict) or info.get("logit_bias") != 1:
+            return ()
+        if getattr(self.engine, "split_engine", False):
+            return ()
+        te = self.tok.encode(self.think_end, parse_special=True)
+        think_end_id = te[0] if len(te) == 1 else None
+        tokens = getattr(self.tok, "tokens", None)
+        vocab = len(tokens) if isinstance(tokens, (list, tuple)) and len(tokens) else None
+        return tuple(sorted(
+            i for i in self.stop_ids
+            if isinstance(i, int) and i >= 0 and i != think_end_id and (vocab is None or i < vocab)
+        ))
 
     def admission_limit(self) -> int | None:
         if self.max_queue is None:
@@ -6700,6 +6719,7 @@ class Service:
                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
                         te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
+                    ban_ids = self._think_ban_ids()
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
@@ -6719,6 +6739,13 @@ class Service:
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
                             # (STRATA_INKLING_PROMPT_CKPT=0: no pass saves one: for an exactness A/B against an engine that has none)
                             pass_sampling = {**(pass_sampling or {}), KEEP_CKPT_KEY: True}
+                        think_ban = bool(ban_ids and thinking and parser.state in ("reasoning", "rcall")
+                                         and parser.buf != THINK_END)
+                        if think_ban:
+                            merged_bias = bias_api.normalize((pass_sampling or {}).get("logit_bias"))
+                            for tid in ban_ids:
+                                merged_bias[tid] = -100.0
+                            pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
                         pass_n += 1
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
@@ -6728,6 +6755,7 @@ class Service:
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
+                        think_done = False              # #5839/#9245: thinking ended under think_eos_ban; resume unbiased
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
                             # whole, once complete) can keep the stream silent for minutes while tokens are
@@ -6813,6 +6841,9 @@ class Service:
                                     elif parser.state == "content" and parser.clean and not detok.pending():
                                         opens = True
                                         break
+                                if think_ban and not force and parser.state not in ("reasoning", "rcall") and not detok.pending():
+                                    think_done = True
+                                    break
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -6930,6 +6961,12 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
+                        if think_done and not cancel.is_set() and not repeated and not looped and n < max_new:
+                            # #5839/#9245: thinking ended while end tokens were banned; continue the answer without the ban
+                            budget = st["thinking_budget"] = None
+                            prompt = prompt + seg
+                            finish = "length"
+                            continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
                                 and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
@@ -10306,6 +10343,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if cfg.get("think_eos_ban") is not None and not isinstance(cfg["think_eos_ban"], bool):
+        raise SystemExit(f"[strata] config \"think_eos_ban\" must be true or false, not {cfg['think_eos_ban']!r}")
+    svc.think_eos_ban = cfg.get("think_eos_ban") is True                    # #5839/#9245: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
