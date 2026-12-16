@@ -567,6 +567,106 @@ class ExtendedKv(unittest.TestCase):
         with self.assertRaisesRegex(R.LaunchError, "MTP"):  # sidecar disappeared
             R._check_kv_route(caps, s, cfg)
 
+    def test_pipeline_native_argv_from_saved_and_explicit_options(self):
+        from serve import server
+        from strata_control import arg_layers, drafting
+        s = self.settings("--kv", "kvarn4")
+        row = {"formats": ["kvarn4"], "split": True, "mtp": True, "pipeline_windows": True}
+        caps = {"formats": row["formats"], "routes": [row]}
+        base = dict(self.base, drafting="mtp", gpu=[0, 1], layer_split=22)
+
+        def forwarded(settings, saved, **changes):
+            R._check_kv_route(caps, settings)
+            cfg = R.derive_config(dict(base, user_args=saved, **changes), settings, bool_flags=tune_knobs.BOOL_FLAGS)
+            R._check_kv_route(caps, settings, cfg)
+            arg_layers.stamp(cfg)
+            return server.engine_args(cfg, announce=False)
+
+        with mock.patch.object(drafting, "hardware_for", return_value=("cuda", [89, 89])), \
+                mock.patch.object(server, "drafting_vram_mib", return_value=24576), \
+                mock.patch.object(F, "mtp_files_missing", return_value=None):
+            explicit = self.settings("--kv", "kvarn4", "--set", "pipeline-windows=2")
+            for settings, saved in ((s, ["--pipeline-windows", "2"]), (explicit, [])):
+                args = forwarded(settings, saved, qwen4_mtp="draft")
+                for flag, expected in (("--pipeline-windows", "2"), ("--layer-split", "22"), ("--spec", "3"), ("--mtp", "draft")):
+                    self.assertEqual(args.count(flag), 1)
+                    self.assertEqual(value(args, flag), expected)
+            raw = forwarded(explicit, ["--mtp", "draft", "--spec", "2"])
+            self.assertEqual(value(raw, "--spec"), "2")
+            self.assertEqual(value(raw, "--mtp"), "draft")
+            self.assertEqual(raw.count("--mtp"), 1)
+            window = forwarded(s, ["--mtp-window", "4096", "--pipeline-windows", "2"], qwen4_mtp="draft")
+            self.assertEqual(value(window, "--mtp-window"), "4096")
+            self.assertEqual(value(window, "--pipeline-windows"), "2")
+            for draft in ("mtp", "auto"):
+                args = forwarded(explicit, ["--draft", draft, "--mtp-hnorm", "stream", "--mtp-q4", "proj"], qwen4_mtp="draft")
+                self.assertEqual(value(args, "--draft"), draft)
+                self.assertEqual(value(args, "--mtp"), "draft")
+            for flag, invalid in (("--draft", "off"), ("--draft", "dflash2"), ("--draft", "MTP"),
+                                  ("--mtp-hnorm", "auto"), ("--mtp-q4", "none"), ("--draft-fallback", "off"),
+                                  ("--draft-tap", "unknown")):
+                with self.subTest(flag=flag, invalid=invalid), self.assertRaisesRegex(R.LaunchError, flag):
+                    forwarded(explicit, [flag, invalid], qwen4_mtp="draft")
+            with self.assertRaisesRegex(R.LaunchError, "--draft-fallback"):
+                forwarded(explicit, ["--draft", "auto", "--draft-fallback", "none"], qwen4_mtp="draft")
+            for flag in ("--mtp", "--mtp-window", "--mtp-hnorm", "--mtp-q4", "--mtp-draft-vocab",
+                         "--draft-tap", "--draft-fallback", "--draft-rule", "--draft-model", "--draft-conf", "--draft-cap",
+                         "--draft-mtp-spec", "--draft-mtp-min-p", "--spec-oracle", "--spec-corrupt", "--spec-follow",
+                         "--lookup-sizes", "--lookup-chain", "--lookup-chain-min",
+                         "--spec", "--spec-min-p", "--pipeline-windows", "--layer-split", "--split-device",
+                         "--peer-device", "--adapt-async", "--expert-cache-device1", "--expert-cache-device2",
+                         "--expert-cache-device3", "--draft", "--lookup-max-t", "--mtp-max-t", "--suffix-draft"):
+                with self.subTest(flag=flag), self.assertRaisesRegex(R.LaunchError, flag):
+                    forwarded(s, [flag, "--pipeline-windows", "2"], qwen4_mtp="draft")
+            for saved in (["--mtp", "stale"], ["--mtp", ""], ["--mtp", "stale", "--mtp", "draft"]):
+                with self.subTest(saved=saved), self.assertRaisesRegex(R.LaunchError, "--mtp"):
+                    forwarded(explicit, saved, qwen4_mtp="draft")
+            with self.assertRaisesRegex(R.LaunchError, "Duplicate --mtp"):
+                forwarded(explicit, ["--mtp", "stale", "--mtp", "draft", "--spec", "2"])
+            three = dict(gpu=[0, 1, 2], qwen4_mtp="draft")
+            for saved, expected in (("12, 24", "12,24"), ("AUTO", "auto"), ([12, 24], "12,24")):
+                with self.subTest(saved=saved):
+                    args = forwarded(explicit, [], layer_split=saved, **three)
+                    self.assertEqual(value(args, "--layer-split"), expected)
+            with self.assertRaisesRegex(R.LaunchError, "layer_split"):
+                forwarded(explicit, [], layer_split="12", **three)
+            for raw_cut in ("12, 24", "AUTO"):
+                with self.subTest(raw_cut=raw_cut), self.assertRaisesRegex(R.LaunchError, "--layer-split"):
+                    forwarded(explicit, ["--layer-split", raw_cut], layer_split="auto", **three)
+            args = forwarded(explicit, ["--layer-split", "12,24"], layer_split="12", **three)
+            self.assertEqual(value(args, "--layer-split"), "12,24")
+            for saved in (["--pipeline-windows=2", "--spec", "2"], ["--pipeline-windows", "2", "--spec=1e1"]):
+                with self.subTest(saved=saved), self.assertRaisesRegex(R.LaunchError, "pipeline-windows|spec"):
+                    forwarded(s, saved, qwen4_mtp="draft")
+            for spec in ("２", "2147483648", "1e1", "2" * 5000, "9"):
+                with self.subTest(spec=spec[:12]), self.assertRaisesRegex(R.LaunchError, "spec"):
+                    forwarded(s, ["--pipeline-windows", "2", "--mtp", "draft", "--spec", spec])
+            with self.assertRaisesRegex(R.LaunchError, "spec"):
+                forwarded(s, ["--pipeline-windows", "2"], qwen4_mtp="draft", qwen4_mtp_spec=2147483648)
+            for lookup in ([], ["--lookup-max-t", "12", "--suffix-draft", "3"]):
+                args = forwarded(explicit, [*lookup, "--mtp", "draft", "--spec", "8"])
+                self.assertEqual(value(args, "--spec"), "8")
+                with self.assertRaisesRegex(R.LaunchError, "spec"):
+                    forwarded(explicit, lookup, qwen4_mtp="draft", qwen4_mtp_spec=9)
+                with self.assertRaisesRegex(R.LaunchError, "spec"):
+                    forwarded(explicit, [*lookup, "--mtp", "draft", "--spec", "9"])
+            for raw_k in ("0", "1", "9", "2147483647", "2147483648", "２", "1e1"):
+                requested = self.settings("--kv", "kvarn4", "--set", "pipeline-windows=2", "--set", f"spec={raw_k}").copy(gpus=[0, 1])
+                for settings, saved in ((explicit, ["--spec", raw_k]), (requested, [])):
+                    with self.subTest(raw_k=raw_k, saved=bool(saved)):
+                        with self.assertRaisesRegex(R.LaunchError, "spec"):
+                            forwarded(settings, [*saved, "--mtp", "draft"])
+                        if raw_k in ("2147483648", "２", "1e1"):
+                            with self.assertRaisesRegex(R.LaunchError, "spec"):
+                                forwarded(settings, saved, qwen4_mtp="draft", qwen4_mtp_spec=8)
+                            continue
+                        replaced = forwarded(settings, saved, qwen4_mtp="draft", qwen4_mtp_spec=8)
+                        self.assertEqual(value(replaced, "--spec"), "8")
+                        self.assertEqual(replaced.count("--spec"), 1)
+                        self.assertEqual(value(replaced, "--mtp"), "draft")
+            with self.assertRaisesRegex(R.LaunchError, "8 stages"):
+                forwarded(explicit, [], gpu=list(range(9)), layer_split=list(range(2, 10)), qwen4_mtp="draft")
+
     def test_pipeline_mode_and_stage_count(self):
         s = self.settings("--kv", "kvarn4").copy(gpus=[0, 1, 2], mtp="on")
         row = {"formats": ["kvarn4"], "split": True, "mtp": True, "pipeline_windows": True}
@@ -576,8 +676,16 @@ class ExtendedKv(unittest.TestCase):
             R._check_kv_route(caps, s.copy(extra={"--pipeline-windows": "1"}))
         s = s.copy(extra={"--pipeline-windows": "2"})
         R._check_kv_route(caps, s)
+        for overrides in ({}, {"--layer-split": "2,3,4,5,6,7,8,9"}, {"--split-device": "1,2,3,4,5,6,7,8"}):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(R.LaunchError, "8 stages"):
+                R._check_kv_route(caps, s.copy(gpus=list(range(9)), extra={**s.extra, **overrides}))
+        R._check_kv_route(caps, s.copy(gpus=list(range(8)), extra={**s.extra, "--layer-split": "2,3,4,5,6,7,8"}))
+        R._check_kv_route(caps, s.copy(gpus=[0], extra={"--spec": "12", "--lookup-max-t": "12"}))
         for extra in ({"--adapt-async": "1"}, {"--expert-cache-device1": "auto"}, {"--peer-device": "1"},
-                      {"--split-device": "0"}, {"--split-device": "1,1"}, {"--pipeline-windows": "3"}):
+                      {"--split-device": "0"}, {"--split-device": "1,1"}, {"--pipeline-windows": "3"},
+                      {"--split-device": "１"}, {"--layer-split": "２"}, {"--layer-split": "1,3"},
+                      {"--layer-split": "22,21"}, {"--layer-split": "22,22"}, {"--layer-split": "40"},
+                      {"--layer-split": "2,2147483648"}):
             with self.subTest(extra=extra), self.assertRaisesRegex(R.LaunchError, "pipeline-windows"):
                 R._check_kv_route(caps, s.copy(extra={**s.extra, **extra}))
         with self.assertRaisesRegex(R.LaunchError, "MTP"):

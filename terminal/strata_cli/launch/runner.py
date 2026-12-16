@@ -333,6 +333,19 @@ def _extended_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
     cfg.setdefault("args", []).extend(options)
 
 
+def _pipeline_number(value, flag: str, low: int, high: int = 2147483647) -> int:
+    """Native integer flags take ASCII digits and must fit a signed int."""
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str) and value.isascii() and value.isdecimal() and len(value.lstrip("0")) <= 10:
+        number = int(value.lstrip("0") or "0")
+    else:
+        number = -1
+    if not low <= number <= high:
+        raise LaunchError(f"--pipeline-windows needs {flag} values from {low} to {high} in ASCII decimal.", code=2)
+    return number
+
+
 def _check_kv_pipeline(s: S.LaunchSettings, cfg: dict | None, options: dict) -> None:
     """Check explicit CUDA window requests. Setup can still choose cards and fetch MTP."""
     from strata_control import qwen4_family as q4
@@ -355,16 +368,30 @@ def _check_kv_pipeline(s: S.LaunchSettings, cfg: dict | None, options: dict) -> 
     if single or (cards and len(set(cards)) != len(cards)) or "--peer-device" in options:
         raise LaunchError("--pipeline-windows requires a layer split across distinct GPUs.", code=2)
     stages = None
-    cuts = options.get("--layer-split", (cfg or {}).get("layer_split"))
-    if cuts and cuts != "auto":
-        stages = 1 + (len(cuts) if isinstance(cuts, list) else len(str(cuts).split(",")))
+    cuts = options.get("--layer-split")
+    if cfg is not None and cuts is None:
+        from serve.server_parts.engines import layer_split_of, layer_split_value
+        if layer_split_of(cfg):
+            try:
+                cuts = layer_split_value(cfg)
+            except ValueError as exc:
+                raise LaunchError(str(exc), code=2) from None
+    if cuts is not None and cuts != "auto":
+        # The registered extended KV geometry has 40 layers. A cut names
+        # the first layer of the next stage, starting at layer 2.
+        layers = [_pipeline_number(v, "--layer-split", 2, 39) for v in cuts.split(",")]
+        if not layers or any(a >= b for a, b in zip(layers, layers[1:])):
+            raise LaunchError("--pipeline-windows needs strictly increasing --layer-split values.", code=2)
+        stages = 1 + len(layers)
     if "--split-device" in options:
-        devices = options["--split-device"].split(",")
-        if (any(not d.isdecimal() or int(d) == 0 or (cards and int(d) >= len(cards)) for d in devices)
-                or len(devices) != len(set(map(int, devices))) or (stages and stages != 1 + len(devices))):
+        devices = [_pipeline_number(d, "--split-device", 1) for d in options["--split-device"].split(",")]
+        if ((cards and max(devices) >= len(cards)) or len(devices) != len(set(devices))
+                or (stages and stages != 1 + len(devices))):
             raise LaunchError("--pipeline-windows requires each stage on its own GPU.", code=2)
         stages = 1 + len(devices)
     stages = stages or len(cards or [])
+    if stages > 8:  # SplitDrive::kMax includes the first device.
+        raise LaunchError("--pipeline-windows supports at most 8 stages.", code=2)
     if cards and stages > len(cards):
         raise LaunchError("--pipeline-windows requires each stage on its own GPU.", code=2)
     if mode == "1" and stages > 2:
@@ -374,21 +401,36 @@ def _check_kv_pipeline(s: S.LaunchSettings, cfg: dict | None, options: dict) -> 
     if any(options.get(f"--expert-cache-device{i}", "0") != "0" for i in (1, 2, 3)):
         raise LaunchError("--pipeline-windows does not support helper caches.", code=2)
 
+    # Native --draft auto keeps MTP available on a split. DFlash2 alone
+    # cannot draft the next window while the previous one is still running.
+    for flag, choices in (("--draft", ("mtp", "auto")), ("--draft-fallback", ("mtp", "none")),
+                          ("--draft-tap", ("output", "block-input", "block_input", "block")),
+                          ("--mtp-hnorm", ("pooled", "stream")), ("--mtp-q4", ("all", "proj", "head"))):
+        if flag in options and options[flag] not in choices:
+            raise LaunchError(f"--pipeline-windows requires {flag} to be one of {', '.join(choices)}.", code=2)
+    if options.get("--draft") == "auto" and options.get("--draft-fallback") == "none":
+        raise LaunchError("--draft auto requires MTP. Remove --draft-fallback none.", code=2)
+
     # Serve replaces the GGUF pack's plain --spec with the sidecar's K and
     # drops the draft layer entirely if its runtime files have disappeared.
+    # The split handoff always clamps to kVerifyNarrowT, even with an
+    # explicit --lookup-max-t on a build that supports wider solo windows.
+    # Check syntax immediately. Only the resolved config tells us which K reaches the engine.
+    spec = _pipeline_number(options["--spec"], "--spec", 0) if "--spec" in options else None
     if cfg is None:
         disabled = s.mtp == "off" or (s.mtp is None and s.drafting in ("off", "dflash2"))
     else:
         from serve.qwen4_kind import draft_layer_off
         sidecar = cfg.get(q4.MTP_CONFIG_KEY)
-        disabled = draft_layer_off(cfg) or options.get("--draft") == "dflash2"
+        disabled = draft_layer_off(cfg)
         if sidecar:
             k = cfg.get(q4.MTP_SPEC_CONFIG_KEY)
-            disabled = disabled or bool(q4.mtp_files_missing(sidecar, gguf=True)) or (type(k) is int and k != 0 and k < 2)
+            spec = k if type(k) is int and k != 0 else q4.GGUF_SPEC_DEFAULT_K
+            disabled = disabled or bool(q4.mtp_files_missing(sidecar, gguf=True))
         else:
-            spec = options.get("--spec", "")
-            disabled = (disabled or cfg.get("drafting") == "off" or not options.get("--mtp")
-                        or not spec.isdecimal() or int(spec) < 2)
+            disabled = disabled or cfg.get("drafting") == "off" or not options.get("--mtp") or spec is None
+        if spec is not None:
+            _pipeline_number(spec, "--spec", 2, 8)
     if disabled:
         raise LaunchError("--pipeline-windows requires the MTP drafter with --spec 2 or higher.", code=2)
 
@@ -415,13 +457,42 @@ def _check_kv_route(caps: dict, s: S.LaunchSettings, cfg: dict | None = None, *,
         loop = s.loop == "on"
     else:
         from serve.server_parts.engines import layer_split_of
-        options = _pairs(user_args.merge(cfg["args"], cfg.get(user_args.USER_KEY)))
+        argv = user_args.merge(cfg["args"], cfg.get(user_args.USER_KEY))
+        # Validate each group before _pairs collapses duplicate flags. Native
+        # next() would consume the following flag as a missing value.
+        valued = {"--mtp", "--spec", "--spec-min-p", "--pipeline-windows", "--layer-split", "--split-device",
+                  "--peer-device", "--adapt-async", "--expert-cache-device1", "--expert-cache-device2",
+                  "--expert-cache-device3", "--draft", "--lookup-max-t", "--mtp-max-t", "--suffix-draft"}
+        if kv in S.KVARN_FORMATS and "--pipeline-windows" in argv:
+            from strata_control import drafting
+            for flags in (drafting.DRAFT_FLAGS, drafting.MTP_ONLY_FLAGS):
+                valued.update(flag for flag, takes_value in flags.items() if takes_value)
+            valued.update(("--spec-oracle", "--spec-corrupt", "--spec-follow",
+                           "--lookup-sizes", "--lookup-chain", "--lookup-chain-min"))
+        seen = set()
+        for group in user_args.groups(argv):
+            flag = user_args.flag_of(group)
+            if flag in valued:
+                if len(group) != 2 or not group[1].strip():
+                    raise LaunchError(f"{flag} requires exactly one value.", code=2)
+                if flag in seen:
+                    raise LaunchError(f"Duplicate {flag} in the engine command.", code=2)
+                seen.add(flag)
+        options = _pairs(argv)
         split = layer_split_of(cfg)
         mtp = bool(cfg.get(qwen4_family.MTP_CONFIG_KEY))
+        if mtp and "--mtp" in options:
+            raise LaunchError("The Qwen4 sidecar already supplies --mtp.", "Remove --mtp from the saved engine arguments.", 2)
         loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
         if (loop or s.loop == "on") and not (loop and Path(str(loop)).is_file()):
             raise LaunchError("The Qwen4 Loop adapter is missing.", "Install the adapter or use --loop off.", 2)
-    options = {k.partition("=")[0]: k.partition("=")[2] if "=" in k else v for k, v in options.items()}
+    # Native generate consumes two argv tokens per valued option. An inline
+    # spelling in the saved config is an unknown flag, even if we can parse it.
+    for key in options:
+        if key.startswith("--") and "=" in key:
+            flag = key.partition("=")[0]
+            feature = "Loop" if loop else "Extended KV"
+            raise LaunchError(f"{feature} requires separate {flag} and value arguments in the saved engine command.", code=2)
     if options.get("--pipeline-windows", "0") not in ("0", "off", "false", "no", "none"):
         required.append("pipeline_windows")
     if loop:
