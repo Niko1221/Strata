@@ -73,7 +73,7 @@ class SyclAutoRule(unittest.TestCase):
             self.assertFalse(qwen4_fit.mtp_auto_on(4.0, False, "Compact", None, be))
             self.assertTrue(qwen4_fit.mtp_auto_on(16.0, False, "GSQ-RCO-IQ2_S", None, be))
         self.assertFalse(qwen4_fit.mtp_auto_on(16.0, False, "Ultra", None, "cuda"))
-        self.assertFalse(qwen4_fit.mtp_auto_on(16.0, False, "Ultra", None, "hip"))          # AMD: a spilled tier starts plain under Auto (qwen4_fit.HIP_SPILL_PLAIN_WHY; tests/terminal/test_qwen4_hip_spill_plain.py)
+        self.assertFalse(qwen4_fit.mtp_auto_on(16.0, False, "Ultra", None, "hip"))          # AMD: a spilled tier starts plain under Auto (qwen4_fit.HIP_SPILL_PLAIN_WHY; off for the RX 6000 class only: tests/terminal/test_qwen4_hip_spill_plain.py)
         self.assertTrue(qwen4_fit.mtp_auto_on(32.0, False, "Ultra", None, "hip"))
         for be in ("cuda", "hip", "metal"):
             for b in ("UD-Q4_K_XL", "Compact", "GSQ-RCO-IQ2_S"):
@@ -386,7 +386,8 @@ class SyclTierDflash2WithoutTheFlags(unittest.TestCase):
         with mock.patch.object(drafting, "hardware_for", return_value=(backend, archs)), mock.patch.object(server, "drafting_vram_mib", return_value=vram or self.B70), \
                 mock.patch.object(qwen4_kind, "features", return_value=dict(self.FEATURES)), mock.patch.object(drafting, "qwen4_pack_ready", return_value=True), \
                 mock.patch.object(drafting, "qwen4_pack_path", return_value=root / "pack.bin"), redirect_stdout(buf):
-            argv = server.engine_args(cfg, str(exe), announce=announce)
+            argv = (qwen4_kind.strata_engine_args(cfg, str(exe), announce=announce) if qwen4_kind.needs_move_before_start(cfg)          # a saved strata-q4-lite config: its own start options (server.engine_args refuses it since 0.2.34)
+                    else server.engine_args(cfg, str(exe), announce=announce))
         return argv, buf.getvalue()
 
     def check_engine(self, exe_for):

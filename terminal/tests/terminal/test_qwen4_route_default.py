@@ -253,14 +253,17 @@ class FitHintsFollowTheRoute(unittest.TestCase):
         rows = FIT.rows(12.0, 32.0, backend="cuda")
         self.assertEqual([r["mode"] for r in rows], [FIT.mode_of(r["build"], 12.0, 32.0, r["ple"], backend="cuda", on_main=True) for r in rows])
 
-    def test_the_amd_auto_plain_rule_keeps_its_0233_outcome(self):
-        """The RX 6700 XT 'Auto plain' rule (HIP_SPILL_PLAIN) no longer reads main_by_default: a tier that spills a 12 GB AMD card still starts plain under Auto, one that fits keeps the draft layer."""
+    def test_the_amd_auto_plain_rule_is_per_class_on_the_main_route(self):
+        """0.2.34: the AMD 'Auto plain' rule for a tier that spills (HIP_SPILL_PLAIN) is off for the RX 6000 class (measured on the main route: faster, the same answers) and stays elsewhere until measured
+        (tests/terminal/test_qwen4_hip_spill_plain.py)."""
         self.assertTrue(FIT.HIP_SPILL_PLAIN)
-        self.assertEqual(FIT.mtp_auto_off_build("Compact", 12.0, "hip"), FIT.HIP_SPILL_PLAIN_WHY)
-        self.assertIsNone(FIT.mtp_auto_off_build("Compact", 48.0, "hip"))
-        self.assertIsNone(FIT.mtp_auto_off_build("Compact", None, "hip"))
+        self.assertIsNone(FIT.mtp_auto_off_build("Compact", 12.0, "hip", archs=["gfx1031"]))
+        for archs in (["gfx1100"], ["gfx1201"], ["gfx1031", "gfx1100"], []):
+            self.assertEqual(FIT.mtp_auto_off_build("Compact", 12.0, "hip", archs=archs), FIT.HIP_SPILL_PLAIN_WHY, archs)
+        self.assertIsNone(FIT.mtp_auto_off_build("Compact", 48.0, "hip", archs=["gfx1100"]))
+        self.assertIsNone(FIT.mtp_auto_off_build("Compact", None, "hip", archs=["gfx1100"]))
         with mock.patch.object(FIT, "HIP_SPILL_PLAIN", False):
-            self.assertIsNone(FIT.mtp_auto_off_build("Compact", 12.0, "hip"))
+            self.assertIsNone(FIT.mtp_auto_off_build("Compact", 12.0, "hip", archs=["gfx1100"]))
 
 
 class EngineDeclares(unittest.TestCase):
@@ -288,7 +291,7 @@ class EngineDeclares(unittest.TestCase):
             self.assertEqual(self.build("sycl", "q4_lite", variant="port")["features"], ["strata_on_main"])
             self.assertEqual(self.build("cuda", "q4_lite", features=["x"])["features"], ["strata_on_main", "strata_q4s_tier", "strata_spec_long_ctx", "x"])
 
-    def test_only_a_hip_package_may_carry_the_program(self):
+    def test_no_package_may_carry_the_program(self):
         import package_engine
         with mock.patch.object(package_engine, "_build_machine_runpaths", return_value=[]):
             for backend in ("cuda", "sycl"):
