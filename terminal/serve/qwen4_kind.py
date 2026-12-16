@@ -448,6 +448,36 @@ def windows_discrete_card(cfg: dict | None) -> bool:
         return False
 
 
+def _linux_hip_discrete_cards(cfg: dict) -> bool:
+    """Use the launch's HIP ordinals when the KFD topology maps them unambiguously."""
+    from serve import server
+    from serve.server_parts.engines import gpu_all_off, gpu_list, visible_device_order
+    from strata_control.engine_component import HIP_IGPU_ARCHS
+
+    archs = server.hip_gpu_archs()
+    if not archs or gpu_all_off(cfg):
+        return False
+    overrides = {str(key): str(value) for key, value in (cfg.get("env") or {}).items()}
+    mask = "HIP_VISIBLE_DEVICES"
+    try:
+        if mask in overrides:
+            selected = visible_device_order(overrides, "hip")
+        else:
+            cards = gpu_list(cfg)
+            # With several cards, stage ordering cannot change which devices take part.
+            selected = cards if len(cards) > 1 else server.hip_visible(cfg)
+            if not selected:
+                selected = visible_device_order(os.environ, "hip") if mask in os.environ else list(archs)
+    except (TypeError, ValueError):
+        return False
+    if not selected or any(index not in archs for index in selected):
+        return False
+    # A lower-level visibility mask can renumber the HIP ordinals. Keep the whole-topology check then.
+    if any(overrides.get(key, os.environ.get(key)) for key in ("ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")):
+        return all(arch not in HIP_IGPU_ARCHS for arch in archs.values())
+    return all(archs[index] not in HIP_IGPU_ARCHS for index in selected)
+
+
 def _is_windows() -> bool:
     return os.name == "nt"
 
@@ -469,9 +499,14 @@ def memory_guard_on(cfg: dict | None, *, windows: bool | None = None, discrete: 
     running out, the engine's own Linux headroom (4 GiB, cgroup limits, MemAvailable) stays, and a default of 5 to 8 GiB would cost a headless server's expert copy."""
     if not isinstance(cfg, dict) or _guard_off(cfg) or not _is_gguf_program(cfg):
         return False
-    if not (_is_windows() if windows is None else windows) and not _asked_for(cfg):
+    win = _is_windows() if windows is None else windows
+    if not win and not _asked_for(cfg):
         return False
-    return windows_discrete_card(cfg) if discrete is None else bool(discrete)
+    if discrete is not None:
+        return bool(discrete)
+    if not win and sys.platform.startswith("linux") and str(cfg.get("backend") or "cuda").lower() == "hip":
+        return _linux_hip_discrete_cards(cfg)
+    return windows_discrete_card(cfg)
 
 
 def windows_card_gib(cfg: dict | None) -> float | None:
