@@ -77,13 +77,29 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         if (!per_err.empty()) { err = per_err; return false; }
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
+    } else if (family == strata::ModelFamily::MiniCPM5Moe) {
+        // MiniCPM5 has no GDN layers and no hyper-connections: all layers are gated attention, layer 0 has a dense
+        // FFN, the later layers the 160-expert MoE.  This is the geometry a future engine path reads; no engine path
+        // exists yet, and check_engine_architecture refuses the family by name.
+        num("rope.dimension_count", g.n_rot);
+        int64_t dense = 0;
+        num("leading_dense_block_count", dense);
+        g.n_dense_layers = dense;
+        g.qsa_interval = 1;                 // every layer is full attention (n_gdn_layers() becomes 0)
+        g.hc = g.hc_lr = 0;
+        g.idx_q_heads = g.idx_key_dim = 0;
+        g.n_mtp_layers = 0;
+        g.n_ff_shexp = g.n_ff;              // official files: the shared expert has the routed width
+        g.ssm_state_size = g.ssm_k_heads = g.ssm_v_heads = g.ssm_d_conv = g.ssm_value_dim = g.ssm_conv_channels = 0;
+        g.n_layers = block_count;
     } else {
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
     }
-    g.n_layers = block_count - g.n_mtp_layers;
+    if (family != strata::ModelFamily::MiniCPM5Moe)
+        g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
         if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
@@ -94,6 +110,15 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         err = buf;
         return false;
     };
+    if (g.family == strata::ModelFamily::MiniCPM5Moe) {
+        if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
+            top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.n_ff_shexp <= 0 || g.n_rot <= 0 || g.n_rot > g.head_dim ||
+            g.n_dense_layers < 0 || g.n_dense_layers > g.n_layers || g.qsa_interval != 1)
+            return bad("a geometry key is zero or out of range");
+        if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
+        if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
+        return true;
+    }
     if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
         top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 ||
         g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
