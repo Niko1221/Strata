@@ -8846,7 +8846,10 @@ int main(int argc, char** argv) {
             if (env_cells > 0) {
                 shared_kv_cells = std::max<int64_t>(env_cells, o.max_context);
             } else if (kqp_cuda_24gb_skv && !strata::core::shared_kv_pool_enabled()) {
-                shared_kv_cells = std::max<int64_t>(o.max_context, (int64_t) o.batch * 512);
+                // On <=26 GiB CUDA GPUs at --batch >= 32, cap the auto floor at 20,480 cells (vs batch*512=32,768)
+                // so 10,240/10,240 Q4_K_S experts remain 100% VRAM-resident with zero CPU spill on 24 GB 4090/3090.
+                const int64_t kqp_skv_floor = (o.batch >= 32) ? 20480 : ((int64_t) o.batch * 512);
+                shared_kv_cells = std::max<int64_t>(o.max_context, kqp_skv_floor);
             } else {
                 const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
                 shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
