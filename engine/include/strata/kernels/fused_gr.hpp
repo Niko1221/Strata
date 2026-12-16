@@ -76,9 +76,13 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
 #if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+struct KvExtPolicy;
+/// Only KVarN changes the RMS order. A standard format with an FP16 tail
+/// keeps the ordinary read, even when it shares the extended KV path.
+decltype(&fused_gr_read_multi) fused_gr_reader_for_kv(const KvExtPolicy& policy);
 /// Two adjacent slot runs with independent reductions. False leaves all buffers
 /// untouched and the caller must use its ordinary per-slot reads.
-bool fused_gr_read_pair(const FusedGrArgs* a, int left, int right, float* scratch, void* stream);
+bool fused_gr_read_pair(const KvExtPolicy& policy, const FusedGrArgs* a, int left, int right, float* scratch, void* stream);
 #endif
 
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.

@@ -1912,6 +1912,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // measurement): STRATA_BATCH_SLOT_RUNS=1; unset, row by row, as before.
     static const bool slot_runs_env = [] { const char* v = std::getenv("STRATA_BATCH_SLOT_RUNS"); return v != nullptr && std::atoi(v) != 0; }();
     const bool slot_runs = batch_rec_ && dec_batch && slot_runs_env;
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+    const auto& hc_policy = qsa_extended_policy();
+    const auto read_gr = fused_gr_reader_for_kv(hc_policy);
+#else
+    const auto read_gr = fused_gr_read_multi;
+#endif
     // the end of the run of rows of row `first`'s slot in [first, end) (one row when the runs are off)
     auto run_end = [&](int first, int end, bool on) {
         int t = first + 1;
@@ -2378,7 +2384,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
                 const int mid = run_end(tb, te, true);
                 if (mid < te && run_end(mid, te, true) == te &&
-                    fused_gr_read_pair(fa, mid - tb, te - mid, xn_ + (size_t) tb * HC * N, cs)) return true;
+                    fused_gr_read_pair(hc_policy, fa, mid - tb, te - mid, xn_ + (size_t) tb * HC * N, cs)) return true;
 #endif
                 // Retain the isolated read width for every slot. Coalescing
                 // other sequences into this fused Q8 read changes rounding.
@@ -2386,11 +2392,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 for (int t = tb; t < te;) {
                     const int first = t;
                     t = run_end(first, te, true);
-                    q8 &= fused_gr_read_multi(fa + first - tb, t - first, xn_ + (size_t) first * HC * N, cs);
+                    q8 &= read_gr(fa + first - tb, t - first, xn_ + (size_t) first * HC * N, cs, nullptr, 0);
                 }
                 return q8;
             }
-            return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
+            return read_gr(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
@@ -4345,7 +4351,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.mixed = head_mixed_ + t * N;
                 if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + xq_off + (size_t) (t - h0) * (N / 32) * 36; }
             }
-            q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
+            q8_head = read_gr(fa, HT, xn_ + (size_t) h0 * HC * N, cs, nullptr, 0);
         }
         else if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -4367,7 +4373,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     a.q8_mixed = xq_ + xq_off + (size_t) (t - h0) * (N / 32) * 36;
                 }
             }
-            q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
+            q8_head = read_gr(fa, HT, xn_ + (size_t) h0 * HC * N, cs, nullptr, 0);
         } else if (head_mix_multi_enabled() && head_ != nullptr && head_->loaded()) {
             // the final mixer, the window's tokens in one read (fused_gr_read_multi without the pending write: the
             // last layer's write was done above; its sums are gr_read's)
@@ -4384,7 +4390,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
                 if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + xq_off + (size_t) (t - h0) * (N / 32) * 36; }
             }
-            q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs);
+            q8_head = read_gr(fa, HT, xn_ + (size_t) h0 * HC * N, cs, nullptr, 0);
         } else {
             for (int t = h0; t < h0 + HT; ++t) {
                 BlockBuffers bb = ss.block;

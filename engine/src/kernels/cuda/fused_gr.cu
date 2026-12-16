@@ -11,6 +11,9 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+#include "strata/kernels/kv_ext.hpp"
+#endif
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -2549,7 +2552,7 @@ using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
-template <int T, int RPW = Q8_RPW, bool PFS = false, bool Pair = false>
+template <int T, int RPW = Q8_RPW, bool PFS = false, bool Pair = false, bool Stable = false>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     // The second slot gets its own token arguments and scratch. Keep T local to
     // one slot so the reduction tree is identical to two separate launches.
@@ -2615,6 +2618,13 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+                if constexpr (Stable) {
+                    // Preserve the single-row rounding. CUDA contracts x*x + y*y in
+                    // different orders at different speculative widths.
+                    ssp[k] += fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, __fmul_rn(r.x, r.x))));
+                } else
+#endif
                 ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
                 *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
@@ -5123,19 +5133,26 @@ static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* 
     }
 }
 
-// One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
-// memory, the by-value launch argument), whatever the window is.
 #if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
-template <int T> static void launch_gr_pair(GrMulti m, float* scratch, cudaStream_t st) {
+template <int T, bool Pair>
+static void launch_gr_kv(const GrMulti& m, float* scratch, cudaStream_t st, bool kvarn,
+                         unsigned long long* stamp = nullptr, int index = 0) {
     // Same default down shape as launch_down_fast_pfs. A run occupies T*D floats.
     constexpr int rpw = T == 1 ? 1 : 4;
-    static_assert(Q8_NKC * (PR + 1) <= D && 2 * T <= WARPS);
+    constexpr int runs = Pair ? 2 : 1;
+    static_assert(Q8_NKC * (PR + 1) <= D && runs * T <= WARPS);
     float* ssg = scratch + T * Q8_NKC * PR;
-    gr_down_q8_fast_kernel<T, rpw, true, true><<<dim3(LR / (WARPS * rpw) + 1, Q8_NKC, 2), THREADS, 0, st>>>(m, scratch, ssg);
-    gr_up_q8_tc_kernel<T, true><<<dim3(UP8_BLOCKS, 1, 2), THREADS, 0, st>>>(m, scratch, ssg);
+    if (stamp) gpu_stamp(stamp, index, st);
+    const dim3 grid(LR / (WARPS * rpw) + 1, Q8_NKC, runs);
+    if (!Pair || kvarn)
+        gr_down_q8_fast_kernel<T, rpw, true, Pair, true><<<grid, THREADS, 0, st>>>(m, scratch, ssg);
+    else
+        gr_down_q8_fast_kernel<T, rpw, true, true><<<grid, THREADS, 0, st>>>(m, scratch, ssg);
+    if (stamp) gpu_stamp(stamp, index + 1, st);
+    gr_up_q8_tc_kernel<T, Pair><<<dim3(UP8_BLOCKS, 1, runs), THREADS, 0, st>>>(m, scratch, ssg);
 }
 
-bool fused_gr_read_pair(const FusedGrArgs* a, int left, int right, float* scratch, void* stream) {
+bool fused_gr_read_pair(const KvExtPolicy& policy, const FusedGrArgs* a, int left, int right, float* scratch, void* stream) {
     if (left != right || left < 1 || left > 4 || !a || !scratch || !a->q8_cnt || !a->q8_down || !a->q8_up ||
         !a->q8_mixed || !strata::core::q4_opt_enabled() || hc_q8_tc_mode() != 1 ||
         hc_q8_fast_mode() > 0 || hc_q8_sm120_q4_opt() || std::getenv("STRATA_GR_DOWN_RPW")) return false;
@@ -5150,11 +5167,12 @@ bool fused_gr_read_pair(const FusedGrArgs* a, int left, int right, float* scratc
         m.a[i] = x;
     }
     auto st = static_cast<cudaStream_t>(stream);
+    const bool kvarn = kv_ext_is_kvarn(static_cast<uint32_t>(policy.format));
     switch (left) {
-        case 1: launch_gr_pair<1>(m, scratch, st); break;
-        case 2: launch_gr_pair<2>(m, scratch, st); break;
-        case 3: launch_gr_pair<3>(m, scratch, st); break;
-        case 4: launch_gr_pair<4>(m, scratch, st); break;
+        case 1: launch_gr_kv<1, true>(m, scratch, st, kvarn); break;
+        case 2: launch_gr_kv<2, true>(m, scratch, st, kvarn); break;
+        case 3: launch_gr_kv<3, true>(m, scratch, st, kvarn); break;
+        case 4: launch_gr_kv<4, true>(m, scratch, st, kvarn); break;
     }
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -5165,8 +5183,10 @@ bool fused_gr_read_pair(const FusedGrArgs* a, int left, int right, float* scratc
 }
 #endif
 
+// One read of at most kFusedGrMaxT tokens: the kernels below are built for that many (the instantiations, the shared
+// memory, the by-value launch argument), whatever the window is.
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
-                                      unsigned long long* stamp_buf, int stamp_i0) {
+                                      unsigned long long* stamp_buf, int stamp_i0, [[maybe_unused]] bool stable = false) {
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
@@ -5198,6 +5218,21 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+        if (stable && strata::core::q4_opt_enabled() && hc_q8_tc_mode() == 1 &&
+            hc_q8_fast_mode() <= 0 && !hc_q8_sm120_q4_opt() && !std::getenv("STRATA_GR_DOWN_RPW")) {
+            switch (m.T) {
+                case 1: launch_gr_kv<1, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 2: launch_gr_kv<2, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 3: launch_gr_kv<3, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 4: launch_gr_kv<4, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 5: launch_gr_kv<5, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 6: launch_gr_kv<6, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 7: launch_gr_kv<7, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+                case 8: launch_gr_kv<8, false>(m, xn_scratch, st, true, stamp_buf, stamp_i0); break;
+            }
+        } else
+#endif
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();
         if (eq != cudaSuccess) {
@@ -6687,6 +6722,18 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
 #endif
 }
 }  // namespace
+
+#if defined(STRATA_HAS_KV_EXT) && defined(STRATA_Q4_OPT)
+static bool fused_gr_read_kv(const FusedGrArgs* a, int n, float* scratch, void* stream,
+                      unsigned long long* stamp, int index) {
+    if (n > kFusedGrMaxT) return fused_gr_read_multi(a, n, scratch, stream, stamp, index);
+    return fused_gr_read_multi_slice(a, n, scratch, stream, stamp, index, true);
+}
+
+decltype(&fused_gr_read_multi) fused_gr_reader_for_kv(const KvExtPolicy& policy) {
+    return kv_ext_is_kvarn(static_cast<uint32_t>(policy.format)) ? fused_gr_read_kv : fused_gr_read_multi;
+}
+#endif
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {

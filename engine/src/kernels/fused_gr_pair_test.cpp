@@ -1,5 +1,6 @@
 // Compare paired KVarN reads with the same per-slot Q8_0 reads used at isolation.
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/kv_ext.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
@@ -77,6 +78,15 @@ int main() {
     weights(host.up);
     weights(host.inject);
     check(cudaMemcpy(w, &host, sizeof(host), cudaMemcpyHostToDevice));
+    KvExtPolicy policy{};
+    policy.format = KvExtFormat::Kvarn4;
+    const auto read_kv = fused_gr_reader_for_kv(policy);
+    KvExtPolicy overlay{};
+    overlay.format = KvExtFormat::Int8;
+    overlay.has_tail = true;
+    overlay.tail_tokens = 128;
+    require(fused_gr_reader_for_kv(overlay) == fused_gr_read_multi, "standard tail changed the read");
+    require(read_kv != fused_gr_read_multi, "KVarN requires stable RMS");
     static Buffers input, expected, actual;
     for (int left = 1; left <= 4; ++left) for (int right = 1; right <= 4; ++right) {
         for (int apply = 0; apply <= 1; ++apply) {
@@ -113,14 +123,32 @@ int main() {
                 check(cudaStreamSynchronize(stream));
             };
             auto isolated = [&] {
-                require(fused_gr_read_multi(a, left, scratch, stream), "first read missing q8");
-                require(fused_gr_read_multi(a + left, right, scratch + left * D, stream), "second read missing q8");
+                require(read_kv(a, left, scratch, stream, nullptr, 0), "first read missing q8");
+                require(read_kv(a + left, right, scratch + left * D, stream, nullptr, 0), "second read missing q8");
             };
             reset();
             isolated();
             read(expected);
             reset();
-            const bool paired = fused_gr_read_pair(a, left, right, scratch, stream);
+            // The same input row must reproduce its isolated T=1 RMS and output
+            // at any speculative width, even when the two runs cannot pair.
+            for (int i = 0; i < count; ++i)
+                require(read_kv(a + i, 1, scratch + i * D, stream, nullptr, 0), "single read missing q8");
+            read(actual);
+            constexpr int chunks = D / 1024;
+            constexpr int partials = chunks * (LR + HC);
+            for (int i = 0; i < count; ++i) {
+                const int start = i < left ? 0 : left;
+                const int width = i < left ? left : right;
+                const float* single = actual.scratch + (i + 1) * D;
+                const float* multi = expected.scratch + (start + 1) * D;
+                require(!std::memcmp(single, multi + (i - start) * partials, partials * sizeof(float)), "down partials changed with width");
+                require(!std::memcmp(single + partials, multi + width * partials + (i - start) * chunks,
+                                     chunks * sizeof(float)), "squares changed with width");
+                require(!std::memcmp(&actual.row[i + 1], &expected.row[i + 1], sizeof(Row)), "HC output changed with width");
+            }
+            reset();
+            const bool paired = fused_gr_read_pair(policy, a, left, right, scratch, stream);
             require(paired == (left == right), "unexpected dispatch");
             if (!paired) {
                 read(actual);
@@ -137,11 +165,20 @@ int main() {
             require(!std::memcmp(actual.scratch + (count + 1) * D, input.scratch + (count + 1) * D,
                                  (Rows + 1 - count) * D * sizeof(float)), "scratch overflow");
             if (!paired) continue;
+            // A nonzero standard tail uses the same paired math as before.
+            reset();
+            require(fused_gr_read_multi(a, left, scratch, stream), "standard first read");
+            require(fused_gr_read_multi(a + left, right, scratch + left * D, stream), "standard second read");
+            read(expected);
+            reset();
+            require(fused_gr_read_pair(overlay, a, left, right, scratch, stream), "standard pair declined");
+            read(actual);
+            compare(expected, actual, left, right);
             // Reuse the same captured nodes and counters. Each in-place update feeds the next replay.
             cudaGraph_t graph{};
             cudaGraphExec_t exec{};
             check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            require(fused_gr_read_pair(a, left, right, scratch, stream), "capture declined");
+            require(fused_gr_read_pair(policy, a, left, right, scratch, stream), "capture declined");
             check(cudaStreamEndCapture(stream, &graph));
             check(cudaGraphInstantiate(&exec, graph, 0ULL));
             reset();
