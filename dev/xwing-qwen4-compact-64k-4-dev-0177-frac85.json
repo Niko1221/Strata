@@ -1,0 +1,30 @@
+{
+  "exe": "/media/scott/data/strata-build-halo/strata-q4-lite",
+  "args": [
+    "--model",
+    "/home/scott/.local/state/xwing-strata-qwen4-20261207/Qwen4-35B-A3B-Compact.strata",
+    "--ple-gguf",
+    "/home/scott/.local/state/xwing-strata-qwen4-20261207/Qwen4-35B-A3B-PLE-Q4.gguf",
+    "--max-ctx",
+    "65536",
+    "--kv",
+    "int8",
+    "--expert-frac",
+    "0.85",
+    "--ple-io",
+    "direct",
+    "--parallel",
+    "4"
+  ],
+  "cwd": "/media/scott/data/strata-build-halo",
+  "tokenizer": "/home/scott/.local/state/xwing-strata-qwen4-20261207/tokenizer-qualification/model-tokenizer",
+  "model_name": "strata/qwen4-35b-a3b-compact",
+  "arch": "qwen4exp_q4_lite",
+  "log": "/home/scott/git/strata/dev/engine-dev-frac85.log",
+  "lib_dirs": [
+    "/home/scott/.local/state/xwing-strata-qwen4-20261207/engine-qualification"
+  ],
+  "backend": "hip",
+  "thinking": false,
+  "effort": "off"
+}
