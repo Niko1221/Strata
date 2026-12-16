@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tools/strata_mcp.py - an MCP server that lets an AI assistant install, start, check and stop Strata.
 
-    claude mcp add strata -- python /path/to/Strata/tools/strata_mcp.py
+    claude mcp add strata -- python /path/to/Strata/terminal/tools/strata_mcp.py
 
 Add it to Claude Code, Claude Desktop, Cursor, VS Code, Codex ... (docs/MCP_SERVER.md has every client's snippet) and
 ask your AI "install Strata for this PC", "start Strata", "is Strata running?".  It speaks MCP (JSON-RPC 2.0, one

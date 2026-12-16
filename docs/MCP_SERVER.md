@@ -103,11 +103,11 @@ tool_timeout_sec = 180                                # strata_stop / strata_ben
 
 ### Any other MCP client
 
-The command is `python <Strata folder>/tools/strata_mcp.py`. The transport is stdio. It speaks MCP revision
+The command is `python <Strata checkout>/terminal/tools/strata_mcp.py`. The transport is stdio. It speaks MCP revision
 2025-06-18, and also 2025-03-26 and 2024-11-05.
 
-`--root <folder>` manages a Strata folder other than the one the file is in. For example:
-`python D:\tools\strata_mcp.py --root D:\Strata`.
+To manage a different checkout, pass its `terminal` directory, which contains `setup.py` and `serve/server.py`.
+For a checkout at `D:\OtherStrata`, run `python D:\Strata\terminal\tools\strata_mcp.py --root D:\OtherStrata\terminal`.
 
 ## The tools
 
