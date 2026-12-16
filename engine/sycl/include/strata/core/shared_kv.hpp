@@ -60,6 +60,12 @@ struct SharedKvSlot {
     int32_t* device_table = nullptr;
 };
 
+// The SYCL slot owns a page table even when it borrows physical pages.
+uint64_t qsa_slot_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool shared_kv);
+uint64_t qsa_slot_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                             const QsaState* share_rope, int64_t ring_cells, SharedKvSlot* shared_kv,
+                             int64_t shared_layer);
+
 bool shared_kv_copy_session(const SessionState& from, SessionState& to, int64_t cells, std::string& error);
 
 }  // namespace strata::core

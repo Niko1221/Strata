@@ -182,7 +182,8 @@ bool upmix_impl(const uint16_t* lo16, const uint16_t* w_up, const float* residua
 } // namespace
 
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* residual, const float* rs,
-              const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+              const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16) {
+    if (r16) return false;
     return upmix_impl<false>(lo16, w_up, residual, rs, w_norm, mixed, mixed16, mixed_h, T, stream, nullptr);
 }
 
