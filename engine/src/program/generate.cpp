@@ -47,6 +47,7 @@
 #include "strata/core/low_vram_rules.hpp"
 #include "strata/core/kqp_switches.hpp"
 #include "strata/core/slot_drafter_fit.hpp"
+#include "strata/core/repeatable_mode.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -4044,12 +4045,15 @@ static bool g_deterministic = false;
 // whatever the RAM free at start-up.  --deterministic's "every miss on the GPU" only reaches the misses whose blobs sit in the pinned RAM
 // complement (the in-graph copy kernel reads them through its device alias); the complement is sized by the free RAM, so the CPU / GPU
 // split, and the tokens, still follow it.  This mode keeps every non-resident miss on the CPU instead (--pcie-frac 0 when none is given),
-// so the split depends only on the GPU cache.  The adaptive swaps stay on: they run in step with the tokens and move the same experts
-// whatever the RAM (no adaptive overlap, which is timed), so the cache, and the tokens, repeat; freezing the cache (--adapt-every 100000
-// --adapt-swaps 0) repeats too but cost 8% decode at 4K on the R9700 (hit rate 92 -> 76% where the adaptive tier reaches 98%).  The prefill's
-// CPU share is off and the window table fixed, as --deterministic.  Measured on the RTX 5070 (Qwen4 GSQ-RCO-Q4_K_S, 4K prompt, 128 ids):
-// pinned budgets 1 and 8 GiB give byte-identical logits; R9700 (Ultra): 3 of 3 starts the same, d4k 148.0 vs 149.7 tok/s default; the
-// numbers are in phaseA-tests\kqp-take.  It wins over --deterministic's --pcie-frac 1.
+// so the split depends only on the GPU cache.  The adaptive swaps stay on: for one chat their rounds fall at fixed windows of the one
+// request (no adaptive overlap, which is timed), so the cache, and the tokens, repeat.  The prefill's CPU share is off and the window
+// table fixed, as --deterministic.  What it promises: the same answer for a single chat on the same card, whatever the RAM state;
+// parallel chats can still differ, because batched arithmetic depends on how the chats overlap (a later chat's prompt chunks fall
+// between the earlier chats' decode windows by timing; RTX 3090, every expert resident, a fixed arrival order: 8K chats still differ
+// between rounds).  Freezing the adaptive tier was measured and dropped: it does not fix that, and it costs decode (R9700 8% at 4K,
+// RTX 5070 about half the short decode, --batch 4 -11..-17%).  Measured: RTX 5070 (Qwen4 GSQ-RCO-Q4_K_S, 4K prompt, 128 ids), pinned
+// budgets 1 and 8 GiB give byte-identical logits, short decode 205 vs 197 tok/s default; R9700 (Ultra) 3 of 3 starts the same, d4k
+// 148.0 vs 149.7 tok/s; the numbers are in phaseA-tests\kqp-take.  It wins over --deterministic's --pcie-frac 1.
 static bool g_repeatable = false;
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
@@ -4229,8 +4233,8 @@ int main(int argc, char** argv) {
                 set_note += std::string(set_note.empty() ? "" : ", ") + kv[0] + "=" + kv[1];
             }
             std::fprintf(stderr, "strata: repeatable mode ON (STRATA_REPEATABLE=1): every expert that is not in the GPU cache runs on the CPU "
-                                 "(--pcie-frac 0 unless you give one) and the adaptive swaps run in step with the tokens%s%s, so the tokens do not "
-                                 "follow the RAM free at the start or the timing\n",
+                                 "(--pcie-frac 0 unless you give one)%s%s: the same answer for a single chat on the same card, whatever the RAM "
+                                 "state; parallel chats can still differ, because batched arithmetic depends on how the chats overlap\n",
                          set_note.empty() ? "" : "; set ", set_note.c_str());
         }
     }
@@ -5523,8 +5527,15 @@ int main(int argc, char** argv) {
     // prompt path (each stage's prompt path has its own buffers).
     // --pcie-frac given: that one share is every stage's (the stages' own link probes are skipped), so a split over
     // a fast and a slow link cannot set the two apart from the command line (#485)
-    if (g_repeatable) {   // STRATA_REPEATABLE (see g_repeatable): every non-resident miss on the CPU unless --pcie-frac is given
-        if (o.pcie_frac < 0.0) o.pcie_frac = 0.0;
+    if (g_repeatable) {   // STRATA_REPEATABLE (see g_repeatable and repeatable_mode.hpp): every non-resident miss on the CPU unless --pcie-frac is given
+        strata::core::RepeatableOpts ro;
+        ro.pcie_frac = o.pcie_frac;
+        ro.batch = o.batch;
+        strata::core::apply_repeatable(ro);
+        o.pcie_frac = ro.pcie_frac;
+        if (o.batch > 1)
+            std::fprintf(stderr, "strata: repeatable mode: one chat gives the same answer on every run; with --batch %d parallel chats can still "
+                                 "differ, because batched arithmetic depends on how the chats overlap\n", o.batch);
     }
     if (g_deterministic && !g_repeatable) {   // --deterministic: every missed expert on the GPU, exactly as an explicit --pcie-frac 1 (so before pcie_given; a --pcie-frac you gave wins and is said)
         if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
