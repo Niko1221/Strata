@@ -392,13 +392,16 @@ def planned_package(shape: str, components: Path | None = None, hardware: dict |
 
 
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
-    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them."""
+    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them, or the shape's
+    `.updates/state.json` names them: the package a rollback or `strata components use` pinned, and the previous one a rollback returns to (#10015:
+    an update deleted the pinned package and left the pin naming nothing)."""
     from strata_control import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
     ordered = sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    kept = {keep_name, ec.pinned_folder(shape_root), ec.previous_folder(shape_root)} - {None}
     removed = []
     for item in ordered[KEEP_VERSIONS:]:
-        if item.root.name == keep_name or folder_use.in_use(item.root):
+        if item.root.name in kept or folder_use.in_use(item.root):
             continue
         shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
         removed.append(item.root.name)
