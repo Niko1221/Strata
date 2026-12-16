@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 const DEFAULT_MAX: usize = 100;
 
 #[derive(Debug)]
-enum ConnError {
+pub(crate) enum ConnError {
     Message(String, u8),
     Fallback,
 }
@@ -949,7 +949,7 @@ fn run_set(args: &[&str]) -> Result<ExitCode, ConnError> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_config(
+pub(crate) fn resolve_config(
     url: Option<&str>,
     connection: Option<&str>,
     credential_env: Option<&str>,

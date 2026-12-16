@@ -20,6 +20,7 @@ so the feature set does not shrink while the migration is in progress.
 | `strata connection list\|show\|create\|set` | Native on POSIX: reads and edits owner-only connection records with the same validation, bytes and revision as Python. |
 | `strata config show` | Native on POSIX: resolves URL, connection, credential reference, timeout and their origins as Python does. |
 | `strata topo` | Native when `--exe`, `$STRATA_TOPO_EXE` or a source checkout names `strata-topo`: same probe arguments, timeout, crash-quiet environment, output and error codes as Python. Choosing an installed engine component by hardware uses the Python resolver until that part is ported. |
+| `strata status --json` | Native for a `/v1/telemetry` server with an explicit URL/connection or `STRATA_URL`/`STRATA_CONNECTION`: same request, bearer token, 2 MiB limit, error codes and field-by-field sanitized snapshot as Python. Human status, the running-launch lookup and older servers without `/v1/telemetry` keep the Python path. |
 | `strata presets list\|show` | Native: reads the saved tuning presets, filters by model, and prints the same summaries, notices and JSON as Python. |
 | `strata presets apply\|rename\|delete\|undo\|export` | Native on POSIX: the same preset edits, history, atomic files and JSON/human messages as Python; the remaining presets subcommands keep the Python path. |
 
