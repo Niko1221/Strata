@@ -4092,7 +4092,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # has it, on one card and on a layer split over several cards. A choice that cannot be applied (no drafter file yet, several requests at once) starts the other one if it is on this computer,
     # else none, and says why in the engine's /metrics ("drafting_note"). The start never downloads.
     shaped = {**cfg, "args": args, **({"user_args": mine} if mine else {})}
-    backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's engine family, not an idle card of another vendor
+    backend, archs = drafting.hardware_of_config(cfg)   # #5109: the config's engine family, not an idle card of another vendor; and the cards it runs on
     parallel_n = cfg.get("parallel")
     binary = engine_binary(exe, cfg) if exe else None
     decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,

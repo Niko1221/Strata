@@ -859,7 +859,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 drafting.remember_note(why)
                 print(f"[strata] {drafting.line('mtp' if have_mtp else 'off', why)}", flush=True)
         else:
-            backend, archs = drafting.hardware_for(cfg.get("backend"))
+            backend, archs = drafting.hardware_of_config(cfg)
             dev_arg = out[out.index("--device") + 1] if "--device" in out[:-1] else None
             vram_gib = qwen4_family.card_vram_gib(dev_arg) if backend == "cuda" else None
             vram_mib = vram_gib * 1024.0 if vram_gib else None
