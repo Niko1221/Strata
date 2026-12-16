@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,9 +23,15 @@ from strata_cli.launch import modelstate
 from strata_cli.launch import settings as S
 from strata_cli.launch.catalog import Catalog
 from strata_cli.launch.runner import Runner
-from strata_control import discovery, gpu_roles, split_engine as SE
+from strata_control import discovery, gpu_roles, machine, native_helpers, split_engine as SE
 from tests.terminal.launch_support import HW_12, Home, catalog, run_cli
 from tests.terminal.test_own_files import IQ3XXS, gguf_bytes
+
+
+def nvidia_card(index, memory, free, compute_cap="12.0"):
+    """One card as strata-machine answers it."""
+    return {"index": index, "name": "NVIDIA RTX PRO 6000", "memory": memory, "free": free, "used": None, "compute_cap": compute_cap,
+            "driver": "580.1"}
 
 
 class Base(unittest.TestCase):
@@ -260,27 +265,16 @@ class SplitFitCountsFreeMemory(unittest.TestCase):
             self.assertEqual((d.use_split, d.quiet), (False, quiet), m)
             self.assertNotIn("split_fallback", cfg, "the run config stays the layer split")
 
-    def test_the_nvidia_probe_reads_memory_free_in_the_same_call(self):
-        out = "0, NVIDIA RTX PRO 6000, 97887, 12.0, 8123\n1, NVIDIA RTX PRO 6000, 97887, 12.0, [N/A]\n"
-        seen = []
-
-        def fake(argv, **kw):
-            seen.append(argv)
-            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
-        with mock.patch("subprocess.run", fake), mock.patch.dict(os.environ):
+    def test_the_nvidia_probe_counts_the_free_memory_and_leaves_out_a_card_it_cannot_size(self):
+        cards = [nvidia_card(0, 97887, 8123), nvidia_card(1, 97887, None), nvidia_card(2, None, None), nvidia_card(3, 97887, 100, "[N/A]")]
+        with mock.patch.object(machine, "nvidia", return_value=cards), mock.patch.dict(os.environ):
             os.environ.pop("CUDA_VISIBLE_DEVICES", None)
             got = SE.probe_nvidia_cards()
-        self.assertEqual(len(seen), 1, "one nvidia-smi call, as before")
-        self.assertIn("memory.free", seen[0][1])
-        self.assertEqual([(c.index, c.vram_mib, c.free_mib) for c in got], [(0, 97887, 8123), (1, 97887, None)])
+        self.assertEqual([(c.index, c.vram_mib, c.cc, c.free_mib) for c in got], [(0, 97887, 120, 8123), (1, 97887, 120, None)])
 
-    def test_an_old_four_column_answer_still_counts_the_size(self):
-        out = "0, NVIDIA RTX PRO 6000, 97887, 12.0\n1, NVIDIA RTX PRO 6000, 97887, 12.0\n"
-        with mock.patch("subprocess.run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")), mock.patch.dict(os.environ):
-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-            got = SE.probe_nvidia_cards()
-        self.assertEqual([c.free_mib for c in got], [None, None])
-        self.assertEqual(len(got), 2)
+    def test_no_answer_is_no_card(self):
+        with mock.patch.object(machine, "nvidia", side_effect=native_helpers.HelperError("missing")):
+            self.assertEqual(SE.probe_nvidia_cards(), [])
 
     def test_the_amd_probe_reads_the_render_nodes_use(self):
         with tempfile.TemporaryDirectory() as t:
@@ -450,8 +444,8 @@ class EnvVisible(unittest.TestCase):
 
 class SplitProbeRespectsTheEnvironment(unittest.TestCase):
     def probe(self, env, indexes=None):
-        smi = "".join(f"{i}, NVIDIA RTX A6000, 49140, 8.6, 48000\n" for i in range(4))
-        with mock.patch("subprocess.run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout=smi, stderr="")), mock.patch.dict(os.environ):
+        cards = [nvidia_card(i, 49140, 48000, "8.6") for i in range(4)]
+        with mock.patch.object(machine, "nvidia", return_value=cards), mock.patch.dict(os.environ):
             os.environ.pop("CUDA_VISIBLE_DEVICES", None)
             os.environ.update(env)
             return [c.index for c in SE.probe_nvidia_cards(indexes)]

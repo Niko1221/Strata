@@ -808,8 +808,11 @@ def test_the_launch_catalog_starts_hy4_flash_gguf_at_128k_like_every_model():
 
 def test_hy4_flash_uses_free_memory_without_changing_physical_gpu_identity():
     card = dict(index=0, vendor="nvidia", name="NVIDIA GeForce RTX 4090", vram_gb=48, driver="580")
-    with mock.patch.object(hy4_flash.subprocess, "check_output", return_value="12280\n"):
+    listed = [{"index": 1, "free": 30000.0}, {"index": 0, "free": 12280.0}]
+    with mock.patch.object(hy4_flash.machine, "nvidia", return_value=listed):
         assert hy4_flash.available_vram_gib(card) == 12280 / 1024
+    with mock.patch.object(hy4_flash.machine, "nvidia", return_value=[{"index": 0, "free": None}]):
+        assert hy4_flash.available_vram_gib(card) == 48 - 0.62
     assert hy4_flash.is_48g_4090(card)
 
 

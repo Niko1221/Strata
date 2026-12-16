@@ -38,7 +38,6 @@ Nothing here imports anything outside the standard library and `strata_control`.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
@@ -49,7 +48,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from strata_control import acquisition, longpath
+from strata_control import acquisition, fetch, longpath
 from strata_control.targets import BACKEND_MATRIX, backend_supported, host_platform
 
 SCHEMA_VERSION = 2
@@ -448,12 +447,7 @@ def verify_signature(component: "EngineComponent", environ=None) -> str:
     return "verified"
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+_sha256 = fetch.sha256_hex      # (one name for this module's checks and the updater's, which tests count)
 
 
 def _hash_settled(path: Path, digest: str) -> str | None:

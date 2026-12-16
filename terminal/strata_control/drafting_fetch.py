@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from strata_control import acquisition, drafting, transfer
+from strata_control import acquisition, drafting, fetch, transfer
 from strata_control import feed as feedmod
 
 Progress = Callable[[str, int, int], None]    # (step in plain words, bytes done, bytes total)
@@ -161,7 +161,7 @@ def _present(folders: list[Path], spec) -> dict[str, Path]:
         for folder in folders:
             candidate = folder / name
             try:
-                if candidate.is_file() and candidate.stat().st_size == size and transfer.sha256_file(candidate) == sha:
+                if candidate.is_file() and candidate.stat().st_size == size and fetch.sha256_hex(candidate) == sha:
                     found[name] = candidate
                     break
             except OSError:
@@ -198,11 +198,11 @@ def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, 
             return None
         pinned_bytes = drafting.PACK_BYTES if source_bytes is None else source_bytes
         pinned_sha = drafting.PACK_SHA256 if source_sha256 is None else source_sha256
-        if src.stat().st_size != pinned_bytes or transfer.sha256_file(src) != pinned_sha:
+        if src.stat().st_size != pinned_bytes or fetch.sha256_hex(src) != pinned_sha:
             return None                                  # not the pack we measured: leave it as it is
         report("Preparing the DFlash2 drafter's smaller selector…", 0, 1)
         _packer().convert_selector_q4(str(src), str(tmp), say=lambda *_: None)
-        if tmp.stat().st_size != want_size or transfer.sha256_file(tmp) != want_sha:
+        if tmp.stat().st_size != want_size or fetch.sha256_hex(tmp) != want_sha:
             tmp.unlink(missing_ok=True)
             return None
         os.replace(tmp, out)
@@ -401,11 +401,11 @@ def convert_qwen4_selector(data_dir: str | Path, *, progress: Progress | None = 
     try:
         if not src.is_file():
             return None
-        if src.stat().st_size != drafting.QWEN4_PACK_BYTES or transfer.sha256_file(src) != drafting.QWEN4_PACK_SHA256:
+        if src.stat().st_size != drafting.QWEN4_PACK_BYTES or fetch.sha256_hex(src) != drafting.QWEN4_PACK_SHA256:
             return None
         report("Preparing the DFlash2 drafter's smaller selector…", 0, 1)
         _packer().convert_selector_q4(str(src), str(tmp), say=lambda *_: None)
-        if tmp.stat().st_size != drafting.QWEN4_CONVERTED_BYTES or transfer.sha256_file(tmp) != drafting.QWEN4_CONVERTED_SHA256:
+        if tmp.stat().st_size != drafting.QWEN4_CONVERTED_BYTES or fetch.sha256_hex(tmp) != drafting.QWEN4_CONVERTED_SHA256:
             tmp.unlink(missing_ok=True)
             return None
         os.replace(tmp, out)
@@ -476,7 +476,7 @@ def ensure_qwen4(data_dir: str | Path, *, progress: Progress | None = None, canc
     try:
         _packer().pack(str(have["model.safetensors"]), str(have["config.json"]), str(tmp), say=lambda *_: None, q4=True)
         if files is None:
-            if tmp.stat().st_size != drafting.QWEN4_PACK_BYTES or transfer.sha256_file(tmp) != drafting.QWEN4_PACK_SHA256:
+            if tmp.stat().st_size != drafting.QWEN4_PACK_BYTES or fetch.sha256_hex(tmp) != drafting.QWEN4_PACK_SHA256:
                 tmp.unlink(missing_ok=True)
                 raise DraftingError("The DFlash2 drafter was prepared but did not pass the safety check, so it was deleted. The model keeps using the MTP. "
                                     "Try again; if it keeps happening, update Strata.")
@@ -583,7 +583,7 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
     try:
         _packer().pack(str(have["model.safetensors"]), str(have["config.json"]), str(tmp), say=lambda *_: None, q4=True)
         if files is None:                                # the real pinned files: the pack must be the exact bytes we measured (tests pack a small synthetic file)
-            if tmp.stat().st_size != drafting.PACK_BYTES or transfer.sha256_file(tmp) != drafting.PACK_SHA256:
+            if tmp.stat().st_size != drafting.PACK_BYTES or fetch.sha256_hex(tmp) != drafting.PACK_SHA256:
                 tmp.unlink(missing_ok=True)
                 raise DraftingError("The DFlash2 drafter was prepared but did not pass the safety check, so it was deleted. The model keeps using the MTP. "
                                     "Try again; if it keeps happening, update Strata.")

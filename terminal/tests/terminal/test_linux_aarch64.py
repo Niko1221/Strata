@@ -150,8 +150,9 @@ class GB10Probes(unittest.TestCase):
     def test_the_launch_probe_counts_a_gb10_as_unified_memory(self):
         sys.path.insert(0, str(ROOT / "tools"))
         import strata_mcp
-        smi = "0, NVIDIA GB10, [N/A], 12.1, 580.173.02\n"
-        with mock.patch.object(strata_mcp, "run_quiet", return_value=smi), \
+        from strata_control import machine
+        gb10 = [{"index": 0, "name": "NVIDIA GB10", "memory": None, "free": None, "used": None, "compute_cap": "12.1", "driver": "580.173.02"}]
+        with mock.patch.object(machine, "nvidia", return_value=gb10), \
                 mock.patch.object(strata_mcp, "own_ram_gb", return_value=121.6), \
                 mock.patch.object(strata_mcp.platform, "machine", return_value="aarch64"):
             found = strata_mcp.own_nvidia_gpus()
@@ -160,7 +161,7 @@ class GB10Probes(unittest.TestCase):
         self.assertEqual(found[0]["arch"], "121")
         self.assertAlmostEqual(found[0]["vram_gb"], 115.6, places=1)
         self.assertEqual(found[0]["dedicated_gb"], 0.0)
-        with mock.patch.object(strata_mcp, "run_quiet", return_value=smi), \
+        with mock.patch.object(machine, "nvidia", return_value=gb10), \
                 mock.patch.object(strata_mcp.platform, "machine", return_value="x86_64"):
             self.assertEqual(strata_mcp.own_nvidia_gpus(), [])
 

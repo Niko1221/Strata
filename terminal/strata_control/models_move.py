@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from strata_control import fetch
+
 ITEMS = ("models", "packs", "mtp")
 STATE_FILE = "models-move.json"
 MARGIN = 1.05                       # room beside the files themselves: 5 %
@@ -191,19 +193,13 @@ def _gb(n: int) -> str:
 
 # ----------------------------------------------------------------------------------------------- the move
 
-def _sha256_of(path: Path, stop: Callable[[], bool], tick: Callable[[int], None] | None = None) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            if stop():
-                raise Stopped()
-            block = f.read(CHUNK)
-            if not block:
-                break
-            h.update(block)
-            if tick:
-                tick(len(block))
-    return h.hexdigest()
+def _sha256_of(path: Path, stop: Callable[[], bool]) -> str:
+    if stop():
+        raise Stopped()
+    try:
+        return fetch.sha256(path, stop=stop)[0]
+    except fetch.Stopped:
+        raise Stopped() from None
 
 
 def _pinned(src: Path) -> str | None:

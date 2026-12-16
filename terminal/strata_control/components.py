@@ -51,6 +51,7 @@ SCHEMA_VERSION = 1
 
 from strata_control.targets import BACKEND_MATRIX, ComponentError, backend_supported, host_platform  # noqa: E402,F401
 from strata_control import atomic as _atomic_mod
+from strata_control import fetch
 #: Component kinds, so a manifest cannot claim a role the architecture does not have.
 KINDS = ("application", "runtime", "agent-runtime", "tuning", "engine", "prepared-data")
 
@@ -83,16 +84,11 @@ class Artifact:
                 f"{self.name} is {len(payload)} bytes, the manifest declares {self.bytes}")
 
     def verify_file(self, path: Path) -> None:
-        digest = hashlib.sha256()
-        size = 0
-        with Path(path).open("rb") as fh:
-            for block in iter(lambda: fh.read(1 << 20), b""):
-                digest.update(block)
-                size += len(block)
-        if digest.hexdigest() != self.sha256:
+        digest, size = fetch.sha256(path)
+        if digest != self.sha256:
             raise ComponentError(
                 f"{path.name} does not match its manifest: expected {self.sha256[:16]}…, "
-                f"got {digest.hexdigest()[:16]}…")
+                f"got {digest[:16]}…")
         if self.bytes and size != self.bytes:
             raise ComponentError(f"{path.name} is {size} bytes, the manifest declares {self.bytes}")
 

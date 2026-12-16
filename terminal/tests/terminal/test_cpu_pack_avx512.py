@@ -11,8 +11,8 @@ from unittest import mock
 from strata_cli.launch import runner as R
 from strata_control import doctor
 
-ZEN3 = {"fpu", "avx", "avx2", "fma", "bmi2"}
-ZEN4 = ZEN3 | doctor.AVX512_FULL
+ZEN3 = False                        # (strata-machine's answer: no AVX-512 F, BW, VL, VNNI and VBMI)
+ZEN4 = True
 
 
 class CpuPackIssue(unittest.TestCase):
@@ -27,7 +27,7 @@ class CpuPackIssue(unittest.TestCase):
         return {"args": ["--serve", "--pack", str(p), "--native", "x.gguf"], "cwd": str(p.parent)}
 
     def test_the_avx512_pack_on_an_avx2_cpu_is_named_with_the_next_step(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(doctor, "_cpu_flags", return_value=ZEN3):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(doctor, "_avx512", return_value=ZEN3):
             p = self.pack(d, "index.txt", "experts.bin", "dense.bin")
             issue = doctor._cpu_pack_issue(self.cfg(p), Path(d) / "run.json")
             self.assertEqual(issue["code"], "CPU_PACK_NEEDS_AVX512")
@@ -42,9 +42,9 @@ class CpuPackIssue(unittest.TestCase):
     def test_nothing_is_said_when_the_cpu_has_avx512_the_pack_is_native_or_it_is_another_engine_pack(self):
         with tempfile.TemporaryDirectory() as d:
             p = self.pack(d, "index.txt", "experts.bin")
-            with mock.patch.object(doctor, "_cpu_flags", return_value=ZEN4):
+            with mock.patch.object(doctor, "_avx512", return_value=ZEN4):
                 self.assertIsNone(doctor._cpu_pack_issue(self.cfg(p), Path(d) / "run.json"))
-            with mock.patch.object(doctor, "_cpu_flags", return_value=ZEN3):
+            with mock.patch.object(doctor, "_avx512", return_value=ZEN3):
                 (p / "native_experts.txt").write_text("x", encoding="utf-8")
                 self.assertIsNone(doctor._cpu_pack_issue(self.cfg(p), Path(d) / "run.json"))
                 (p / "native_experts.txt").unlink()
@@ -52,16 +52,16 @@ class CpuPackIssue(unittest.TestCase):
                 self.assertIsNone(doctor._cpu_pack_issue(self.cfg(p), Path(d) / "run.json"))
                 (p / "ds4.txt").unlink()
                 self.assertIsNone(doctor._cpu_pack_issue({"args": ["--serve"]}, Path(d) / "run.json"))
-            with mock.patch.object(doctor, "_cpu_flags", return_value=None):      # flags unreadable: no guess
+            with mock.patch.object(doctor, "_avx512", return_value=None):      # another CPU, or no answer: no guess
                 self.assertIsNone(doctor._cpu_pack_issue(self.cfg(p), Path(d) / "run.json"))
 
-    def test_cpu_flags_reads_the_flags_line(self):
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "cpuinfo"
-            f.write_text("processor\t: 0\nflags\t\t: fpu avx2 avx512f\nbogomips\t: 1\n", encoding="utf-8")
-            with mock.patch.object(doctor.sys, "platform", "linux"):
-                self.assertEqual(doctor._cpu_flags(str(f)), {"fpu", "avx2", "avx512f"})
-                self.assertIsNone(doctor._cpu_flags(str(Path(d) / "missing")))
+    def test_only_an_x86_cpu_is_asked(self):
+        with mock.patch.object(doctor.sysinfo, "machine", return_value="aarch64"), \
+                mock.patch.object(doctor.machine, "cpu", side_effect=AssertionError("asked")):
+            self.assertIsNone(doctor._avx512())
+        with mock.patch.object(doctor.sysinfo, "machine", return_value="AMD64"), \
+                mock.patch.object(doctor.machine, "cpu", return_value={"avx512": False}):
+            self.assertIs(doctor._avx512(), False)
 
 
 class EngineStopIsExplained(unittest.TestCase):

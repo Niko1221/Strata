@@ -23,7 +23,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from strata_control import profiles
+from strata_control import fetch, profiles
 from strata_control.doctor import inspect as inspect_components
 from strata_control.profiles import ProfileError
 from strata_control import atomic as _atomic_mod
@@ -79,14 +79,6 @@ def _tools_available() -> bool:
         folder = Path(raw).expanduser()
         return (folder / "setup.py").is_file() and (folder / "tools" / "calibrate.py").is_file()
     return False
-
-
-def _digest(path: Path) -> str:
-    result = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            result.update(block)
-    return result.hexdigest()
 
 
 def _target(ref: str) -> tuple[Path, dict | None, str | None, dict]:
@@ -196,8 +188,8 @@ def _identity(path: Path, cfg: dict, profile: dict | None, revision: str | None)
                 raise ProfileError(f"component changed during calibration: {item['name']}", 5) from None
             files.append({"name": item["name"], "path": str(file_path),
                           "size": details.st_size, "modified_ns": details.st_mtime_ns})
-    return {"source_sha256": _digest(path), "engine_sha256": _digest(engine),
-            "suite_sha256": _digest(Path(cal.__file__)), "hardware_key": _hardware_key(cfg),
+    return {"source_sha256": fetch.sha256_hex(path), "engine_sha256": fetch.sha256_hex(engine),
+            "suite_sha256": fetch.sha256_hex(Path(cal.__file__)), "hardware_key": _hardware_key(cfg),
             "model_name": cfg.get("model_name"), "backend": cfg.get("backend"), "gpu": cfg.get("gpu"),
             "profile_id": profile["id"] if profile else None, "profile_revision": revision,
             "required_file_metadata": files, "model_integrity": "metadata_only_unverified"}
@@ -317,7 +309,7 @@ def measure(ref: str, output: Path, *, exclusive_ack: bool = False, say=print, r
         if current_path != path or (expected_profile_revision is not None and
                                     revision != expected_profile_revision) or \
                 (expected_source_sha256 is not None and
-                 _digest(current_path) != expected_source_sha256):
+                 fetch.sha256_hex(current_path) != expected_source_sha256):
             raise ProfileError("calibration source changed after review; review again", 6)
         return _measure_locked(ref, path, profile, revision, cfg, output, say=say, runner=runner,
                                job_id=job_id, progress=progress, cancel_event=cancel_event)

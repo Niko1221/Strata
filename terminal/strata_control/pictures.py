@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Callable
 
 from strata_control import acquisition, discovery, transfer, vision_reader
+from strata_control.fetch import sha256_hex
 
 Progress = Callable[[str, int, int], None]    # (step in plain words, bytes done, bytes total)
 
@@ -217,7 +218,7 @@ def whole(path: Path, projector: Projector, report: Progress | None = None) -> b
             return True
         if report:
             report("Checking the picture files…", 0, projector.size)
-        return transfer.sha256_file(path) == projector.sha256
+        return sha256_hex(path) == projector.sha256
     except OSError:
         return False
 

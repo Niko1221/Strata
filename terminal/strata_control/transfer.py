@@ -335,10 +335,6 @@ def read_small(location: str, *, limit: int = SMALL_LIMIT, timeout: float = 30, 
     return data
 
 
-def sha256_file(path: Path) -> str:
-    return fetch.sha256(path)[0]
-
-
 _PARALLEL_LOCK = threading.Lock()
 
 
@@ -450,7 +446,7 @@ def download(location: str, partial: Path, *, size: int, sha256: str,
     if final != size:
         raise TransferError(f"{location} delivered {final} of {size} bytes; the partial file is kept and the next try resumes it",
                             resumable=True)
-    if sha256_file(partial) != sha256.lower():
+    if fetch.sha256_hex(partial) != sha256.lower():
         partial.unlink(missing_ok=True)
         _drop_pieces(partial)
         raise ChecksumMismatch(f"{location} does not match the SHA-256 in the signed feed; the download was deleted")

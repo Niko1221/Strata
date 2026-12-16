@@ -27,7 +27,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from strata_control import sysinfo
+from strata_control import fetch, sysinfo
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -57,15 +57,11 @@ def file_identity(path: Path, *, full: bool = False) -> dict[str, Any]:
     if not p.exists():
         return {"path": str(p), "exists": False, "method": None, "digest": None, "bytes": None}
     size = p.stat().st_size
-    h = hashlib.sha256()
     if full:
-        method = FULL
-        with p.open("rb") as fh:
-            for block in iter(lambda: fh.read(1 << 20), b""):
-                h.update(block)
+        method, digest = FULL, fetch.sha256_hex(p)
     else:
         method = SAMPLED
-        h.update(str(size).encode())
+        h = hashlib.sha256(str(size).encode())
         with p.open("rb") as fh:
             regions = []
             if size <= 3 * SAMPLE_BYTES:
@@ -77,7 +73,8 @@ def file_identity(path: Path, *, full: bool = False) -> dict[str, Any]:
             for offset, length in regions:
                 fh.seek(offset)
                 h.update(fh.read(length))
-    return {"path": str(p), "exists": True, "method": method, "digest": h.hexdigest(),
+        digest = h.hexdigest()
+    return {"path": str(p), "exists": True, "method": method, "digest": digest,
             "bytes": size}
 
 

@@ -13,6 +13,8 @@ pub struct Card {
     pub memory: Option<f64>,
     /// The part of it free now, in MiB; None when nvidia-smi does not say.
     pub free: Option<f64>,
+    /// The part of it in use now, in MiB (what the driver keeps for itself is in neither); None when nvidia-smi does not say.
+    pub used: Option<f64>,
     /// Its compute capability ("8.9").
     pub compute_cap: String,
     /// The driver's version.
@@ -41,13 +43,13 @@ fn smi(args: &[&str]) -> String {
 /// Every NVIDIA card nvidia-smi lists; none without nvidia-smi.
 pub fn cards() -> Vec<Card> {
     listed(&smi(&[
-        "--query-gpu=index,name,memory.total,compute_cap,driver_version,memory.free",
+        "--query-gpu=index,name,memory.total,compute_cap,driver_version,memory.free,memory.used",
         "--format=csv,noheader,nounits",
     ]))
 }
 
-/// The cards of a `--query-gpu=index,name,memory.total,compute_cap,driver_version,memory.free` answer: a line without the
-/// first five columns or with no number is left out, and an older answer without memory.free is read too.
+/// The cards of a `--query-gpu=index,name,memory.total,compute_cap,driver_version,memory.free,memory.used` answer: a line without
+/// the first five columns or with no number is left out, and an answer without the last ones is read too.
 fn listed(text: &str) -> Vec<Card> {
     text.trim()
         .lines()
@@ -61,6 +63,7 @@ fn listed(text: &str) -> Vec<Card> {
                 name: (*name).to_owned(),
                 memory: memory.parse().ok(),
                 free: rest.first().and_then(|free| free.parse().ok()),
+                used: rest.get(1).and_then(|used| used.parse().ok()),
                 compute_cap: (*compute_cap).to_owned(),
                 driver: (*driver).to_owned(),
             })
@@ -141,30 +144,35 @@ fn linked(text: &str) -> Option<Link> {
 mod tests {
     use super::*;
 
-    fn card(index: u32, memory: Option<f64>, free: Option<f64>) -> Card {
+    fn card(index: u32, memory: Option<f64>, free: Option<f64>, used: Option<f64>) -> Card {
         Card {
             index,
             name: "NVIDIA GeForce RTX 4090".to_owned(),
             memory,
             free,
+            used,
             compute_cap: "8.9".to_owned(),
             driver: "565.57".to_owned(),
         }
     }
 
     #[test]
-    fn six_and_five_columns() {
+    fn seven_six_and_five_columns() {
+        assert_eq!(
+            listed("0, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57, 8192, 15893\n"),
+            [card(0, Some(24576.0), Some(8192.0), Some(15893.0))]
+        );
         assert_eq!(
             listed("0, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57, 8192\n"),
-            [card(0, Some(24576.0), Some(8192.0))]
+            [card(0, Some(24576.0), Some(8192.0), None)]
         );
         assert_eq!(
             listed("1, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57\r\n"),
-            [card(1, Some(24576.0), None)]
+            [card(1, Some(24576.0), None, None)]
         );
         assert_eq!(
-            listed("0, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57, [N/A]\n"),
-            [card(0, Some(24576.0), None)]
+            listed("0, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57, [N/A], [N/A]\n"),
+            [card(0, Some(24576.0), None, None)]
         );
     }
 
@@ -179,7 +187,7 @@ mod tests {
     #[test]
     fn broken_lines_are_left_out() {
         let text = "\nNo devices were found\n0, A, 1, 8.6\nx, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57\n2, NVIDIA GeForce RTX 4090, 24576, 8.9, 565.57\n";
-        assert_eq!(listed(text), [card(2, Some(24576.0), None)]);
+        assert_eq!(listed(text), [card(2, Some(24576.0), None, None)]);
         assert_eq!(listed(""), []);
     }
 

@@ -15,7 +15,6 @@ import json
 import os
 from strata_control import machine, native_helpers, sysinfo
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -50,22 +49,15 @@ def _run(argv: list[str], timeout: float = 10.0) -> str | None:
 
 def gpus() -> list[dict[str, Any]]:
     """Graphics cards with their memory: ``name``, ``vram_total_mib``, ``vram_used_mib`` (None when unreadable),
-    ``driver``, ``vendor``. NVIDIA through nvidia-smi, AMD through the kernel's sysfs files; Intel and Apple report
-    their name only where it is known, and leave the memory unreadable."""
-    out: list[dict[str, Any]] = []
-    smi = shutil.which("nvidia-smi")
-    if smi:
-        text = _run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version",
-                     "--format=csv,noheader,nounits"])
-        for line in (text or "").splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 5:
-                try:
-                    out.append({"vendor": "nvidia", "index": int(parts[0]), "name": parts[1],
-                                "vram_total_mib": int(float(parts[2])), "vram_used_mib": int(float(parts[3])),
-                                "driver": parts[4]})
-                except ValueError:
-                    continue
+    ``driver``, ``vendor``. NVIDIA through strata-machine (nvidia-smi), AMD through the kernel's sysfs files; Intel and Apple
+    report their name only where it is known, and leave the memory unreadable."""
+    try:
+        nvidia = machine.nvidia()
+    except native_helpers.HelperError:
+        nvidia = []
+    out: list[dict[str, Any]] = [{"vendor": "nvidia", "index": c["index"], "name": c["name"], "vram_total_mib": int(c["memory"]),
+                                  "vram_used_mib": int(c["used"]), "driver": c["driver"]}
+                                 for c in nvidia if c["memory"] is not None and c["used"] is not None]
     if not out and sys.platform.startswith("linux"):
         base = Path("/sys/class/drm")
         if base.is_dir():
@@ -104,69 +96,22 @@ def gpu_used_mib(indexes: list[int] | None = None) -> int | None:
 # --------------------------------------------------------------------------- processor
 
 def cpu() -> dict[str, Any]:
-    """``model``, ``logical`` and ``physical`` thread counts, and ``hybrid`` (performance plus efficiency cores)."""
+    """``model``, ``logical`` and ``physical`` thread counts, and ``hybrid`` (performance plus efficiency cores): the name, the P/E cores
+    and the sockets as strata-machine reads them. A Mac is named by its brand and counts its cores through sysctl (strata-machine names it
+    as setup keys it, by `uname -p`, and the tuner's history keys by the brand)."""
     logical = os.cpu_count() or 1
-    model = sysinfo.processor() or sysinfo.machine()
-    physical: int | None = None
-    hybrid = False
     try:
-        if sys.platform.startswith("linux"):
-            text = Path("/proc/cpuinfo").read_text()
-            m = re.search(r"model name\s*:\s*(.+)", text)
-            if m:
-                model = m.group(1).strip()
-            cores = set()
-            for block in text.split("\n\n"):
-                pid = re.search(r"physical id\s*:\s*(\d+)", block)
-                cid = re.search(r"core id\s*:\s*(\d+)", block)
-                if pid and cid:
-                    cores.add((pid.group(1), cid.group(1)))
-            physical = len(cores) or None
-            hybrid = Path("/sys/devices/cpu_core").exists() and Path("/sys/devices/cpu_atom").exists()
-        elif os.name == "nt":
-            try:
-                import winreg
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
-                    model = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip() or model
-            except OSError:
-                pass
-            physical, hybrid = _windows_cores()
-        elif sys.platform == "darwin":
-            model = (_run(["sysctl", "-n", "machdep.cpu.brand_string"]) or model).strip()
-            phys = _run(["sysctl", "-n", "hw.physicalcpu"])
-            physical = int(phys) if phys and phys.strip().isdigit() else None
-            hybrid = False
-    except Exception:  # noqa: BLE001
-        pass
-    return {"model": model, "logical": logical, "physical": physical, "hybrid": hybrid}
-
-
-def _windows_cores() -> tuple[int | None, bool]:
-    """(physical cores, hybrid) from GetLogicalProcessorInformationEx: hybrid when the cores have more than one
-    efficiency class (performance and efficiency cores)."""
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        k = ctypes.windll.kernel32
-        k.GetLogicalProcessorInformationEx.argtypes = [wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
-        size = wintypes.DWORD(0)
-        k.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))      # 0 = RelationProcessorCore
-        buf = ctypes.create_string_buffer(size.value)
-        if not k.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(size)):
-            return None, False
-        raw = bytes(buf.raw[:size.value])
-        classes, cores, offset = set(), 0, 0
-        while offset + 10 <= len(raw):
-            rel_size = int.from_bytes(raw[offset + 4:offset + 8], "little")
-            if rel_size <= 0:
-                break
-            classes.add(raw[offset + 9])       # PROCESSOR_RELATIONSHIP.EfficiencyClass
-            cores += 1
-            offset += rel_size
-        return (cores or None), len(classes) > 1
-    except Exception:  # noqa: BLE001
-        return None, False
+        found = machine.cpu()
+    except native_helpers.HelperError:
+        found = {"name": "", "hybrid": None, "sockets": None}
+    model = found["name"] or sysinfo.processor() or sysinfo.machine()
+    sockets = found["sockets"]
+    physical = sockets[0] * sockets[1] if sockets else None
+    if sys.platform == "darwin":
+        model = (_run(["sysctl", "-n", "machdep.cpu.brand_string"]) or model).strip()
+        phys = _run(["sysctl", "-n", "hw.physicalcpu"])
+        physical = int(phys) if phys and phys.strip().isdigit() else None
+    return {"model": model, "logical": logical, "physical": physical, "hybrid": found["hybrid"] is not None}
 
 
 _last_cpu: tuple[float, int, int] | None = None

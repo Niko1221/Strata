@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from strata_control import acquisition, components, engine_component as ec, feed as feedmod, folder_use, longpath, preset_marks, signing, transfer
+from strata_control import acquisition, components, engine_component as ec, feed as feedmod, fetch, folder_use, longpath, preset_marks, signing, transfer
 from strata_control.targets import host_platform
 from strata_control import atomic as _atomic_mod
 
@@ -632,7 +632,7 @@ def folder_name(pkg: feedmod.EnginePackage) -> str:
 
 
 def _manifest_sha(folder: Path) -> str:
-    return transfer.sha256_file(folder / ec.MANIFEST)
+    return fetch.sha256_hex(folder / ec.MANIFEST)
 
 
 #: (#7614) `installed_engine` resolves with `full=True`, which hashes every file of every installed engine package that fits this PC —
@@ -1045,7 +1045,7 @@ def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, a
         manifest = folder / ec.MANIFEST
         if not manifest.is_file():
             raise UpdateError(f"the package has no {ec.MANIFEST}", 5)
-        if transfer.sha256_file(manifest) != pkg.manifest_sha256:
+        if fetch.sha256_hex(manifest) != pkg.manifest_sha256:
             raise UpdateError("the package's manifest is not the one the signed feed names; not installed", 5)
         try:
             component = ec.read_manifest(folder, component_id)
@@ -2017,8 +2017,8 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
             pkg = feedmod.EnginePackage(
                 version=component.version, platform=component.platform, backend=component.backend, variant=component.variant or "",
                 archs=tuple(component.archs), min_driver=dict(component.min_driver or {}), min_runtime=component.min_runtime,
-                build_id=component.build_id, url="", format=fmt, size=archive.stat().st_size, sha256=transfer.sha256_file(archive),
-                manifest_sha256=transfer.sha256_file(folder / ec.MANIFEST), installed_bytes=total)
+                build_id=component.build_id, url="", format=fmt, size=archive.stat().st_size, sha256=fetch.sha256_hex(archive),
+                manifest_sha256=fetch.sha256_hex(folder / ec.MANIFEST), installed_bytes=total)
             why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
             if why:
                 raise UpdateError("this file is not a Strata engine for this PC: " + "; ".join(why), 5)

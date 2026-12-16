@@ -6,6 +6,7 @@ import contextlib
 import copy
 import http.client
 import io
+import hashlib
 import json
 import os
 import re
@@ -402,7 +403,7 @@ class RunTests(StandardBase):
         saved = json.loads((out / "results.json").read_text(encoding="utf-8"))
         self.assertEqual(saved, doc)
         for artifact in doc["artifacts"]:
-            self.assertEqual(bench_facts.sha256_file(out / artifact["path"]), artifact["sha256"])
+            self.assertEqual(hashlib.sha256((out / artifact["path"]).read_bytes()).hexdigest(), artifact["sha256"])
             self.assertNotIn("..", artifact["path"])
         self.assertEqual({a["kind"] for a in doc["artifacts"]}, {"outputs", "config", "provenance"})
         lines = (out / "outputs.jsonl").read_text(encoding="utf-8").splitlines()
@@ -412,7 +413,7 @@ class RunTests(StandardBase):
         self.assertEqual(first["first_delta"]["kind"], "reasoning")
         self.assertEqual(doc["configuration"]["template"], {"path": "provenance/chat_template.jinja",
                                                             "sha256": bench_facts.sha256_text(TEMPLATE)})
-        self.assertEqual(doc["model"]["files"], [{"path": self.model.name, "sha256": bench_facts.sha256_file(self.model)}])
+        self.assertEqual(doc["model"]["files"], [{"path": self.model.name, "sha256": hashlib.sha256(self.model.read_bytes()).hexdigest()}])
         self.assertEqual(doc["model"]["quantization"], "IQ2_XS")
         readme = (out / "README.md").read_text(encoding="utf-8")
         self.assertIn("Status: complete", readme)

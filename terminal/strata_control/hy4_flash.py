@@ -5,9 +5,10 @@ import math
 import mmap
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
+
+from strata_control import machine, native_helpers
 
 
 PACK_FILES = ("index.txt", "dense.bin", "native_experts.txt", "engram_token_map.bin",
@@ -296,12 +297,10 @@ def available_vram_gib(card: dict) -> float:
     if card.get("uma") or not card.get("driver"):
         return available
     try:
-        measured = subprocess.check_output(
-            ["nvidia-smi", "-i", str(card["index"]), "--query-gpu=memory.free",
-             "--format=csv,noheader,nounits"], text=True, stderr=subprocess.DEVNULL, timeout=3)
-        return min(available, int(measured.strip()) / 1024)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return available
+        free = next((c["free"] for c in machine.nvidia() if c["index"] == card["index"]), None)
+    except native_helpers.HelperError:
+        free = None
+    return available if free is None else min(available, free / 1024)
 
 
 def vision_shard(s) -> Path:

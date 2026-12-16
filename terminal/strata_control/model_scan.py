@@ -18,7 +18,6 @@ The answer (all plain JSON, schema_version 1):
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -28,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from strata_control import gguf_preflight
+from strata_control import fetch, gguf_preflight
 
 SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
@@ -324,26 +323,21 @@ def _cache_write(cache: dict) -> None:
         pass                                              # a cache that cannot be written only costs a re-hash
 
 
-def sha256_of(path: Path, progress: Callable[[int, int], None] | None = None, chunk: int = 8 << 20) -> str:
-    """SHA-256 of a file, read only. `progress(done, total)` about twice a second."""
-    h = hashlib.sha256()
+def sha256_of(path: Path, progress: Callable[[int, int], None] | None = None) -> str:
+    """SHA-256 of a file, read only (strata-fetch). `progress(done, total)` about twice a second."""
     total = path.stat().st_size
-    done = 0
     last = 0.0
-    with open(path, "rb", buffering=0) as stream:
-        while True:
-            block = stream.read(chunk)
-            if not block:
-                break
-            h.update(block)
-            done += len(block)
-            now = time.monotonic()
-            if progress and now - last >= 0.5:
-                last = now
-                progress(done, total)
+
+    def read(done: int) -> None:
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= 0.5:
+            last = now
+            progress(done, total)
+    digest = fetch.sha256(path, read if progress else None)[0]
     if progress:
         progress(total, total)
-    return h.hexdigest()
+    return digest
 
 
 # ------------------------------------------------------------------------------------------------ finding the files

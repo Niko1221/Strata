@@ -2773,61 +2773,43 @@ def progress_words_for(step, lines, download):
     return w.label, w.phase
 
 
-def own_ram_gb() -> float:
-    if WIN:
-        class MS(ctypes.Structure):
-            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
-                        *((n, ctypes.c_ulonglong) for n in ("tp", "ap", "tpf", "apf", "tv", "av", "aev"))]
-        m = MS()
-        m.dwLength = ctypes.sizeof(MS)
-        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-        return m.tp / 2**30
+def machine_facts(question: str, *args, empty=None):
+    """One answer of strata_control.machine (the Rust program strata-machine): `question` is its function's name. `empty` when the Control
+    folder has no such module or program, or the program cannot answer: the hardware page never breaks over a probe."""
     try:
-        for line in open("/proc/meminfo"):
-            if line.startswith("MemTotal"):
-                return int(line.split()[1]) * 1024 / 2**30
-    except OSError:
-        pass
-    return 0.0
+        from strata_control import machine
+        return getattr(machine, question)(*args)
+    except Exception:                                   # noqa: BLE001 - an older Control folder, or no bin/strata-machine
+        return empty
+
+
+def own_ram_gb() -> float:
+    total = (machine_facts("memory") or {}).get("total")
+    return total / 2**30 if total else 0.0
 
 
 def own_nvidia_gpus() -> list:
-    s = run_quiet(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version",
-                   "--format=csv,noheader,nounits"])
     found = []
-    for line in s.strip().splitlines():
-        try:
-            idx, name, mem, cc, drv = [x.strip() for x in line.split(",")]
-            try:
-                mem_gb = float(mem) / 1024.0
-            except ValueError:
-                if platform.machine().lower() not in ("aarch64", "arm64"):
-                    raise            # as before on x86: a card whose memory nvidia-smi does not report is not listed
-                # a DGX Spark (GB10): one memory for the CPU and the GPU, memory.total is [N/A]; counted as setup.py's gpus() counts it
-                # (the RAM less the OS's 6 GB, none of it room beside the RAM)
-                shared = max(0.0, own_ram_gb() - 6)
-                found.append({"index": int(idx), "name": name, "vram_gb": shared, "arch": cc.replace(".", ""), "driver": drv,
-                              "uma": True, "dedicated_gb": 0.0, "shared_gb": shared})
-                continue
-            found.append({"index": int(idx), "name": name, "vram_gb": mem_gb,
-                          "arch": cc.replace(".", ""), "driver": drv})
-        except ValueError:
+    for card in machine_facts("nvidia", empty=[]):
+        arch = card["compute_cap"].replace(".", "")
+        if card["memory"] is None:
+            if platform.machine().lower() not in ("aarch64", "arm64"):
+                continue             # as before on x86: a card whose memory nvidia-smi does not report is not listed
+            # a DGX Spark (GB10): one memory for the CPU and the GPU, memory.total is [N/A]; counted as setup.py's gpus() counts it
+            # (the RAM less the OS's 6 GB, none of it room beside the RAM)
+            shared = max(0.0, own_ram_gb() - 6)
+            found.append({"index": card["index"], "name": card["name"], "vram_gb": shared, "arch": arch, "driver": card["driver"],
+                          "uma": True, "dedicated_gb": 0.0, "shared_gb": shared})
             continue
+        found.append({"index": card["index"], "name": card["name"], "vram_gb": card["memory"] / 1024.0, "arch": arch,
+                      "driver": card["driver"]})
     return found
 
 
 def nvidia_display_active() -> dict:
-    """{GPU index: True when a display is attached to the card} from nvidia-smi (display_active Enabled, or >400 MiB used on Windows #4641); {} when it says nothing."""
-    found = {}
-    for line in run_quiet(["nvidia-smi", "--query-gpu=index,display_active,memory.used", "--format=csv,noheader,nounits"]).strip().splitlines():
-        parts = [x.strip() for x in line.split(",")]
-        if len(parts) >= 2 and parts[0].isdigit():
-            idx = int(parts[0])
-            active = parts[1].lower() == "enabled"
-            if not active and WIN and len(parts) >= 3 and parts[2].isdigit():
-                active = int(parts[2]) > 400
-            found[idx] = active
-    return found
+    """{GPU index: True when a display is attached to the card} from strata-machine (nvidia-smi's display_active Enabled, or >400 MiB used on
+    Windows #4641); {} when it says nothing."""
+    return {card["index"]: machine_facts("nvidia_display", card["index"], empty=False) for card in machine_facts("nvidia", empty=[])}
 
 
 _HW_VIDEO = threading.local()
@@ -2841,16 +2823,9 @@ def _hardware_video_rows():
 def windows_desktop_adapters() -> list:
     """The PNPDeviceIDs of the Windows display adapters that have a desktop resolution (a monitor is attached to them)."""
     rows = _hardware_video_rows()
-    if rows is not None:
-        return [r["pnp"] for r in rows if r.get("pnp") and int(r.get("res") or 0) > 0]
-    out = []
-    for line in run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                           "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID + '|' + $_.CurrentHorizontalResolution }"]
-                          ).splitlines():
-        pnp, _, res = line.strip().rpartition("|")
-        if pnp and res.strip().isdigit() and int(res) > 0:
-            out.append(pnp)
-    return out
+    if rows is None:
+        rows = machine_facts("video_controllers", empty=[])
+    return [r["pnp"] for r in rows if r.get("pnp") and int(r.get("res") or 0) > 0]
 
 
 def mark_display(gpus: list, nvidia_active: dict, desktop_pnp: list) -> None:
@@ -2881,49 +2856,23 @@ def mark_display(gpus: list, nvidia_active: dict, desktop_pnp: list) -> None:
 
 def windows_video_controllers() -> list:
     rows = _hardware_video_rows()
-    if rows is not None:
-        return [{"name": r.get("name"), "driver": r.get("driver")} for r in rows if r.get("name")]
-    s = run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                   "Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion | ConvertTo-Json -Compress"])
-    try:
-        d = json.loads(s) if s.strip() else []
-    except ValueError:
-        return []
-    d = [d] if isinstance(d, dict) else d
-    return [{"name": x.get("Name"), "driver": x.get("DriverVersion")} for x in d if isinstance(x, dict)]
+    if rows is None:
+        rows = machine_facts("video_controllers", empty=[])
+    return [{"name": r.get("name"), "driver": r.get("driver")} for r in rows if r.get("name")]
 
 
 KFD_SUPPORTED = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151")   # gfx1032: the RX 6600 / 6650 XT, in the RX 6000 engine package since 0.2.16 (#5261)
 
 
 def kfd_gpus(sysfs: str = "/sys") -> list:
-    """AMD cards from the kernel's KFD topology and the amdgpu driver's files, with no ROCm tool and no setup module: a PC that has only the
-    driver plus the engine's own runtime has no rocm-smi, amd-smi or rocminfo, and the cards were then not counted at all (a 4-card PC ran on one).
-    Numbered as HIP numbers them (the GPU nodes in order, CPU nodes skipped)."""
-    base = Path(sysfs) / "class/kfd/kfd/topology/nodes"
+    """AMD cards from the kernel's KFD topology and the amdgpu driver's files (strata-machine), with no ROCm tool and no setup module: a PC
+    that has only the driver plus the engine's own runtime has no rocm-smi, amd-smi or rocminfo, and the cards were then not counted at all (a
+    4-card PC ran on one). Numbered as HIP numbers them (the GPU nodes in order, CPU nodes skipped)."""
     out = []
-    try:
-        nodes = sorted((p for p in base.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
-    except OSError:
-        return out
-    for node in nodes:
-        try:
-            props = dict(line.partition(" ")[::2] for line in (node / "properties").read_text().splitlines())
-            ver, simd = int(props.get("gfx_target_version") or 0), int(props.get("simd_count") or 0)
-        except (OSError, ValueError):
-            continue
-        if ver == 0 or simd == 0:
-            continue
-        arch = f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}"
-        dev = Path(sysfs) / f"class/drm/renderD{props.get('drm_render_minor', '').strip()}/device"
-        try:
-            vram = int((dev / "mem_info_vram_total").read_text()) / 2 ** 30
-        except (OSError, ValueError):
-            vram = 0.0
-        try:
-            name = (dev / "product_name").read_text().strip() or f"AMD Radeon ({arch})"
-        except OSError:
-            name = f"AMD Radeon ({arch})"
+    for gpu in machine_facts("amd", sysfs, empty=[]):
+        arch = gpu["arch"]
+        vram = (gpu["vram"] or 0) / 2 ** 30
+        name = gpu["product"] or f"AMD Radeon ({arch})"
         ok = arch in KFD_SUPPORTED
         out.append({"index": len(out), "name": name, "vram_gb": round(vram, 1), "arch": arch, "driver": "amdgpu", "vendor": "amd",
                     "usable": ok, "problem": None if ok else f"not supported - Strata's AMD backend does not list {arch}"})

@@ -11,7 +11,6 @@ STRATA_REQUIRE_SIGNED_COMPONENTS=1 refuses it like any unsigned package. Nothing
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -23,6 +22,7 @@ import tempfile
 from pathlib import Path
 
 from strata_control import engine_component as ec
+from strata_control import fetch
 from strata_control.targets import backend_supported, host_platform
 
 ADD_TIMEOUT_S = 10.0
@@ -116,14 +116,6 @@ def _files(folder: Path, exe: Path) -> list[Path]:
     return picked
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def add_build(root: Path, folder: Path, *, backend: str | None = None, detected: str | None = None) -> dict:
     """Copy the build in `folder` into the components folder `root` as a local, unsigned package; returns {"folder", "version", "backend", "archs",
     "files", "bytes"}. Nothing is switched here (the caller chooses it with the same switch as `strata components use`). AddBuildError: refused,
@@ -162,7 +154,7 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         for src in _files(folder, exe):
             dst = staging / src.name
             shutil.copy2(src, dst)
-            entries.append({"path": src.name, "sha256": _sha256(dst), "bytes": dst.stat().st_size})
+            entries.append({"path": src.name, "sha256": fetch.sha256_hex(dst), "bytes": dst.stat().st_size})
         manifest = {"schema_version": 2, "id": ec.COMPONENT_ID, "name": ec.COMPONENT_ID, "version": version, "platform": target,
                     "backend": family, "archs": archs, "min_driver": {}, "build_id": "local:" + str(build.get("source") or "unknown"),
                     "min_runtime": None, "entrypoint": exe.name, "files": entries, "signature": None, "local": True,

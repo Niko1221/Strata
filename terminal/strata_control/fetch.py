@@ -13,7 +13,22 @@ OUTCOMES = {"done", "no-ranges", "changed", "disk", "stalled", "incomplete", "to
 
 
 class Stopped(Exception):
-    """A download's `stop` said so: it ended cleanly, its finished pieces kept for the next call."""
+    """A call's `stop` said so: it ended cleanly (a download keeps its finished pieces for the next call)."""
+
+
+def _stream(command: str, args: list, validate: Callable[[object], bool], validate_event: Callable[[object], bool],
+            on_event: Callable[[dict], None], stop: Callable[[], bool] | None) -> object:
+    """A long strata-fetch command: its refusals as Python errors (OSError for a file that cannot be read or written, Stopped once
+    `stop` said so)."""
+    try:
+        return native_helpers.stream("fetch", command, args, validate=validate, validate_event=validate_event, on_event=on_event,
+                                     stop=stop)
+    except native_helpers.HelperError as exc:
+        if exc.code == native_helpers.STOPPED and stop is not None and stop():
+            raise Stopped() from None
+        if exc.code == IO_ERROR:
+            raise OSError(exc.message) from None
+        raise
 
 
 def _valid_hash(value: object) -> bool:
@@ -25,17 +40,18 @@ def _valid_read(value: object) -> bool:
     return isinstance(value, dict) and set(value) == {"read"} and type(value["read"]) is int and value["read"] >= 0
 
 
-def sha256(path: Path | str, progress: Callable[[int], None] | None = None) -> tuple[str, int]:
-    """The SHA-256 of the file at `path` (lowercase hex) and the bytes read; `progress(read)` after every 16 MiB. OSError when the file
-    cannot be read; native_helpers.HelperError when strata-fetch is missing or broken. Ctrl+C stops the reading."""
-    try:
-        found = native_helpers.stream("fetch", "hash", [path], validate=_valid_hash, validate_event=_valid_read,
-                                      on_event=lambda event: progress(event["read"]) if progress is not None else None)
-    except native_helpers.HelperError as exc:
-        if exc.code == IO_ERROR:
-            raise OSError(exc.message) from None
-        raise
+def sha256(path: Path | str, progress: Callable[[int], None] | None = None, stop: Callable[[], bool] | None = None) -> tuple[str, int]:
+    """The SHA-256 of the file at `path` (lowercase hex) and the bytes read; `progress(read)` after every 16 MiB, and Stopped once `stop`
+    (asked then) says so. OSError when the file cannot be read; native_helpers.HelperError when strata-fetch is missing or broken. Ctrl+C
+    stops the reading."""
+    found = _stream("hash", [path], _valid_hash, _valid_read,
+                    lambda event: progress(event["read"]) if progress is not None else None, stop)
     return found["sha256"], found["size"]
+
+
+def sha256_hex(path: Path | str) -> str:
+    """The SHA-256 of the file at `path` in lowercase hex: `sha256` without the size."""
+    return sha256(path)[0]
 
 
 def _count(value: object) -> bool:
@@ -73,15 +89,7 @@ def _job(command: str, job: dict, validate: Callable[[object], bool], progress, 
                 progress(event["have"])
         elif retrying is not None:
             retrying(event["retrying"])
-    try:
-        return native_helpers.stream("fetch", command, [json.dumps(job)], validate=validate, validate_event=_valid_event,
-                                     on_event=on_event, stop=stop)
-    except native_helpers.HelperError as exc:
-        if exc.code == native_helpers.STOPPED and stop is not None and stop():
-            raise Stopped() from None
-        if exc.code == IO_ERROR:
-            raise OSError(exc.message) from None
-        raise
+    return _stream(command, [json.dumps(job)], validate, _valid_event, on_event, stop)
 
 
 def download(url: str, part: Path | str, total: int, connections: int, tuning: dict, *, mirrors=(), switch_below: float | None = None,

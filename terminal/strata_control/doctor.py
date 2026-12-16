@@ -7,7 +7,7 @@ import io
 import json
 import os
 import platform
-from strata_control import sysinfo
+from strata_control import machine, native_helpers, sysinfo
 import re
 import shutil
 import subprocess
@@ -471,23 +471,18 @@ def _intel_rebar_issue(backend: str | None, pci_root: str = "/sys/bus/pci/device
     return None
 
 
-AVX512_FULL = {"avx512f", "avx512bw", "avx512vl", "avx512_vnni", "avx512vbmi"}   # what the Q2_0 pack's CPU kernel uses
-
-
-def _cpu_flags(cpuinfo: str = "/proc/cpuinfo") -> set[str] | None:
-    """The CPU feature flags on Linux; None where they cannot be read (other OS, no /proc)."""
-    if not sys.platform.startswith("linux"):
+def _avx512() -> bool | None:
+    """Whether this x86 CPU has everything the Q2_0 pack's CPU kernel uses (AVX-512 F, BW, VL, VNNI and VBMI: strata-machine); None on
+    another CPU, or when strata-machine cannot answer."""
+    if sysinfo.machine().lower() not in ("x86_64", "amd64", "x64"):
         return None
     try:
-        for line in Path(cpuinfo).read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("flags"):
-                return set(line.partition(":")[2].split())
-    except OSError:
+        return machine.cpu()["avx512"]
+    except native_helpers.HelperError:
         return None
-    return None
 
 
-def _cpu_pack_issue(cfg: dict, config_path: Path, cpuinfo: str = "/proc/cpuinfo") -> dict | None:
+def _cpu_pack_issue(cfg: dict, config_path: Path) -> dict | None:
     """The canonical Q2_0 pack (a --pack folder with index.txt and no native_experts.txt) has an AVX-512 CPU kernel; the engine stops at
     start on any other CPU with "this CPU cannot run the expert kernel". An i-quant, NVFP4 or Unsloth pack (native_experts.txt) runs on AVX2
     CPUs. None when it is fine, cannot apply (a pack of another engine, a CPU whose flags cannot be read) or there is no such pack."""
@@ -497,8 +492,7 @@ def _cpu_pack_issue(cfg: dict, config_path: Path, cpuinfo: str = "/proc/cpuinfo"
     pack = _location(args[args.index("--pack") + 1], cfg, config_path)
     if not (pack / "index.txt").is_file() or (pack / "native_experts.txt").exists() or (pack / "ds4.txt").exists():
         return None
-    flags = _cpu_flags(cpuinfo)
-    if flags is None or AVX512_FULL <= flags:
+    if _avx512() is not False:
         return None
     return {"code": "CPU_PACK_NEEDS_AVX512", "severity": "warning",
             "message": f"{pack} is the pack for CPUs with AVX-512 (it has no native_experts.txt), and this CPU has no AVX-512 (Ryzen 3000-5000 and "

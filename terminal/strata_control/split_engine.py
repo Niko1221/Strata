@@ -367,29 +367,23 @@ def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> lis
 
 
 def probe_nvidia_cards(indexes: list[int] | None = None) -> list[Card]:
-    """The NVIDIA cards (all, or the named ones) with their name, memory and compute capability, from nvidia-smi; [] when it cannot say."""
-    import subprocess
+    """The NVIDIA cards (all, or the named ones) with their name, memory, compute capability and free memory, from strata-machine
+    (nvidia-smi); [] when it cannot say. A card without a memory figure or a compute capability is left out."""
+    from strata_control import machine, native_helpers
 
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,memory.free", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=20).stdout
-    except (OSError, subprocess.SubprocessError):
+        listed = machine.nvidia()
+    except native_helpers.HelperError:
         return []
     cards = []
-    for line in out.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) not in (4, 5):
-            continue
+    for card in listed:
         try:
-            idx, mem = int(parts[0]), int(float(parts[2]))
-            cc = int(round(float(parts[3]) * 10))
+            cc = int(round(float(card["compute_cap"]) * 10))
         except ValueError:
             continue
-        try:
-            free = int(float(parts[4])) if len(parts) == 5 else None
-        except ValueError:
-            free = None                                      # "[N/A]", or an answer without the column: the size counts
-        cards.append(Card(idx, parts[1], mem, cc, free_mib=free))
+        if card["memory"] is not None:
+            free = None if card["free"] is None else int(card["free"])
+            cards.append(Card(card["index"], card["name"], int(card["memory"]), cc, free_mib=free))
     return _named_or_visible(cards, indexes)
 
 

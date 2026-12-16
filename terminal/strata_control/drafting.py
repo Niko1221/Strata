@@ -31,7 +31,6 @@ Flash-Next flow is unchanged: a config without those keys reads, packs, fetches 
 
 from __future__ import annotations
 
-import hashlib
 import json
 import mmap
 import os
@@ -42,6 +41,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from strata_control import fetch
 
 MODES = ("auto", "mtp", "dflash2", "off")
 DEFAULT_MODE = "auto"
@@ -747,14 +748,6 @@ def tuned_path(data_dir: str | Path, variant: str | None = None) -> Path:
     return Path(data_dir) / FOLDER / tuned_pack(variant).name
 
 
-def sha256_of(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 22), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256: str | None = None, name: str | None = None) -> bool:
     """Is the converted pack here and exactly the pinned bytes? A file of another size is refused at once; the SHA-256 (about a second) is checked when the
     file is new to us, and the answer is kept in a small marker beside it (size, time, hash) so a start reads one tiny file, not 340 MB. A missing, short,
@@ -775,7 +768,7 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
                 return True
         except (OSError, ValueError):
             pass
-        if sha256_of(path) != want_sha:
+        if fetch.sha256_hex(path) != want_sha:
             return False
         try:
             marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": want_sha}), encoding="utf-8")
@@ -1240,7 +1233,7 @@ def custom_pack_ok(path: str | Path | None) -> bool:
                 return True
         except (OSError, ValueError):
             pass
-        digest = sha256_of(p)
+        digest = fetch.sha256_hex(p)
         try:
             marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest}), encoding="utf-8")
         except OSError:
@@ -1918,10 +1911,6 @@ def auto_vocab(cfg: dict, args: list[str], current: Path | None, form: str | Non
     return current, f"draft vocabulary: {name(current)} (the default)"
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
 def vocab_target(data_dir: str | Path) -> Path:
     """Where the DFlash2 install keeps its copy of the draft vocabulary: next to the pack, so an install that never downloaded the MTP layer has one."""
     return Path(data_dir) / FOLDER / VOCAB_NAME
@@ -1939,9 +1928,9 @@ def refresh_vocab(data_dir: str | Path | None, choice: str = "cjk") -> Path | No
         if not new.is_file():
             return provide_vocab(data_dir)
         if target.is_file() and target.stat().st_size > 0:
-            old = _sha256(target)
-            shipped_hashes = OLD_VOCAB_SHA256 | {_sha256(shipped_vocab(c)) for c in VOCAB_FILES if shipped_vocab(c).is_file()}
-            if old == _sha256(new) or old not in shipped_hashes:
+            old = fetch.sha256_hex(target)
+            shipped_hashes = OLD_VOCAB_SHA256 | {fetch.sha256_hex(shipped_vocab(c)) for c in VOCAB_FILES if shipped_vocab(c).is_file()}
+            if old == fetch.sha256_hex(new) or old not in shipped_hashes:
                 return target
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".tmp")

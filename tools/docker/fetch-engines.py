@@ -27,7 +27,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "terminal"))
 
-from strata_control import engine_component as ec, feed as feedmod, shape_engine, signing, transfer, updater  # noqa: E402
+from strata_control import engine_component as ec, feed as feedmod, fetch, shape_engine, signing, transfer, updater  # noqa: E402
 
 #: image flavor (the tag suffix) -> (feed backend, feed variant or None for any, tools/docker/build.sh --flavor)
 FLAVORS = {
@@ -77,7 +77,7 @@ def fetch_one(feed: feedmod.Feed, pkg: feedmod.EnginePackage, out: Path, trusted
     base.mkdir(parents=True, exist_ok=True)
     folder = base / updater.folder_name(pkg)
     archive = out / ".partial" / pkg.url.rsplit("/", 1)[-1]
-    if folder.is_dir() and (folder / ec.MANIFEST).is_file() and transfer.sha256_file(folder / ec.MANIFEST) == pkg.manifest_sha256:
+    if folder.is_dir() and (folder / ec.MANIFEST).is_file() and fetch.sha256_hex(folder / ec.MANIFEST) == pkg.manifest_sha256:
         log(f"  {folder.name}: already unpacked, manifest matches the feed")
     else:
         log(f"  downloading {pkg.url} ({pkg.size / (1 << 20):.0f} MiB)")
@@ -93,7 +93,7 @@ def fetch_one(feed: feedmod.Feed, pkg: feedmod.EnginePackage, out: Path, trusted
         finally:
             archive.unlink(missing_ok=True)
     manifest = folder / ec.MANIFEST
-    if transfer.sha256_file(manifest) != pkg.manifest_sha256:
+    if fetch.sha256_hex(manifest) != pkg.manifest_sha256:
         raise SystemExit(f"fetch-engines: {folder.name} has a manifest the signed feed does not name")
     expected_id = shape_engine.component_id(pkg.shape) if pkg.shape else ec.COMPONENT_ID
     try:

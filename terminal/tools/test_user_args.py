@@ -242,13 +242,14 @@ class DisplayCards(unittest.TestCase):
         self.assertIs(gpus[0]["drives_display"], True)
         self.assertNotIn("drives_display", gpus[1])
 
-    def test_nvidia_display_active_windows_memory(self):
-        # #4641: nvidia_display_active fallback on Windows when memory.used > 400 MiB
-        with unittest.mock.patch.object(strata_mcp, "WIN", True):
-            with unittest.mock.patch.object(strata_mcp, "run_quiet", lambda cmd: "0, Disabled, 850\n1, Disabled, 0\n"):
-                self.assertEqual(strata_mcp.nvidia_display_active(), {0: True, 1: False})
-            with unittest.mock.patch.object(strata_mcp, "run_quiet", lambda cmd: "0, Enabled, 0\n"):
-                self.assertEqual(strata_mcp.nvidia_display_active(), {0: True})
+    def test_nvidia_display_active_asks_each_card(self):
+        # #4641: the rule itself (display_active, and on Windows more than 400 MiB used) is strata-machine's (crates/strata-machine/src/nvidia.rs)
+        from strata_control import machine
+        with unittest.mock.patch.object(machine, "nvidia", return_value=[{"index": 0}, {"index": 1}]), \
+                unittest.mock.patch.object(machine, "nvidia_display", lambda index: index == 0):
+            self.assertEqual(strata_mcp.nvidia_display_active(), {0: True, 1: False})
+        with unittest.mock.patch.object(machine, "nvidia", return_value=[]):
+            self.assertEqual(strata_mcp.nvidia_display_active(), {})
 
 
 if __name__ == "__main__":

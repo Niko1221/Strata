@@ -8,7 +8,7 @@ _MEMORY = ("total", "available", "limit")
 _ISA = ("avx512", "avx2", "avx", "sse42")
 _PAIRS = ("hybrid", "sockets")
 _CARD_TEXT = ("name", "compute_cap", "driver")
-_CARD_MIB = ("memory", "free")
+_CARD_MIB = ("memory", "free", "used")
 _LINK = ("gen", "gpu_gen", "host_gen", "width", "max_width")
 _AMD_MEMORY = ("vram", "gtt")
 _CONTROLLER = ("name", "pnp", "ram", "driver", "res")
@@ -92,8 +92,9 @@ def cpu() -> dict:
 
 def nvidia() -> list[dict]:
     """The NVIDIA cards nvidia-smi lists (none without it), in its order (by PCI bus, the order the engine is told to use): `index`,
-    `name`, `memory` and `free` in MiB (None when it gives no figure: a DGX Spark's GB10 has no memory.total, an older nvidia-smi no
-    memory.free), `compute_cap` ("8.9") and `driver`. native_helpers.HelperError when strata-machine is missing or broken."""
+    `name`, `memory`, `free` and `used` in MiB (None when it gives no figure: a DGX Spark's GB10 has no memory.total, an older nvidia-smi no
+    memory.free; what the driver keeps for itself is neither free nor used), `compute_cap` ("8.9") and `driver`.
+    native_helpers.HelperError when strata-machine is missing or broken."""
     return native_helpers.call("machine", "nvidia", [], validate=_valid_cards)
 
 

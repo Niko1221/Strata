@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 import platform
-from strata_control import sysinfo
+from strata_control import fetch, sysinfo
 import re
 import socket
 import subprocess
@@ -147,14 +147,6 @@ def run_cmd(cmd: list[str], timeout: float = 15) -> str:
 
 def powershell(script: str, timeout: float = 20) -> str:
     return run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout)
-
-
-def sha256_file(path: Path, chunk: int = 8 << 20) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        while block := stream.read(chunk):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def sha256_text(text: str) -> str:
@@ -544,7 +536,7 @@ def model(why: Why, *, props: dict, status: dict, files: list[Path], declared: d
     rows = []
     for index, path in enumerate(files):
         log(f"hashing model file {index + 1}/{len(files)}: {path.name}")
-        rows.append({"path": path.name, "sha256": sha256_file(path)})
+        rows.append({"path": path.name, "sha256": fetch.sha256_hex(path)})
     quant = declared.get("quantization") or detect_quantization([p.name for p in files] + [str(served or "")])
     block = {"id": str(served) if served else None,
              "revision": declared.get("model_revision"), "source_revision": declared.get("source_revision"),

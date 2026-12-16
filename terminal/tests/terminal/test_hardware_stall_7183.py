@@ -205,11 +205,14 @@ class WindowsHardwareRead(unittest.TestCase):
         # the display answer is gone after the read: no stale rows for the next caller
         self.assertIsNone(M._hardware_video_rows())
 
-    def test_outside_a_read_the_old_readers_run_their_own_command(self):
+    def test_outside_a_read_the_readers_ask_strata_machine(self):
         import strata_mcp as M
-        with mock.patch.object(M, "run_quiet", return_value="{PNP}|1920\n") as rq:
+        from strata_control import machine
+        rows = [{"name": "A", "pnp": "{PNP}", "ram": 0, "driver": "1", "res": 1920}, {"name": "B", "pnp": "{OFF}", "ram": 0, "driver": "1", "res": 0}]
+        with mock.patch.object(machine, "video_controllers", return_value=rows) as asked:
             self.assertEqual(M.windows_desktop_adapters(), ["{PNP}"])
-        self.assertEqual(rq.call_count, 1)
+            self.assertEqual(M.windows_video_controllers(), [{"name": "A", "driver": "1"}, {"name": "B", "driver": "1"}])
+        self.assertEqual(asked.call_count, 2)
 
 
 if __name__ == "__main__":
