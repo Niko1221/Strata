@@ -109,7 +109,11 @@ public:
 
 private:
     void* handle_ = nullptr;
+    void* handle_nows_ = nullptr;
     void* stream_ = nullptr;
+    void* ensure_handle_nows();
+    void f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                  float beta, bool from_native);
     uint16_t* scratch_ = nullptr;
     int64_t scratch_elems_ = 0;
     void* workspace_ = nullptr;
