@@ -1,5 +1,6 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/kv_bench.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
@@ -86,6 +87,10 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+// The spare ctl words at 10 and 12 hold 64-bit eviction and overflow
+// counts. Unlike ctl[3] these never follow a copied residency map.
+static_assert(kKvCtlInts >= 14);
+template<bool Bench>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
@@ -146,7 +151,10 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
-        if (old >= 0) m.page_table[old] = -1;
+        if (old >= 0) {
+            m.page_table[old] = -1;
+            if constexpr (Bench) atomicAdd(reinterpret_cast<unsigned long long*>(m.ctl + 10), 1ull);
+        }
         m.slot_block[sl] = b;
         m.slot_stamp[sl] = epoch;
         m.slot_ref[sl] = 1;
@@ -161,13 +169,15 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;
         c[2] += 1ull;
+        if constexpr (Bench) c[4] += placed < need;
     }
 }
 
+template<bool Bench>
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
-    resolve_body(m, ids, steps, n_q, cap, page_size);
+    resolve_body<Bench>(m, ids, steps, n_q, cap, page_size);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
@@ -189,6 +199,7 @@ struct KvCopyGroups {
 static_assert(sizeof(KvCopyGroups) <= 2048, "sm_86 4KB kernel param limit");
 
 // One block per distinct streamed slot: resolves all ntok[g] contiguous rows of slot g in a single epoch.
+template<bool Bench>
 __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
                                                             const int32_t* __restrict__ steps, int cap, int page_size) {
     const unsigned g = blockIdx.x;
@@ -196,7 +207,7 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body<Bench>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
@@ -231,6 +242,7 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
     }
 }
 
+template<int Clear = kKvCtlInts>
 __global__ void reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
@@ -239,7 +251,7 @@ __global__ void reset_kernel(KvStreamMap m) {
         m.slot_stamp[i] = -1;
         m.slot_ref[i] = 0;
     }
-    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+    if (i0 < Clear) m.ctl[i0] = 0;
 }
 
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
@@ -261,9 +273,27 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 }
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
-    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    reset_kernel<><<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");
 }
+
+#if defined(STRATA_HAS_KV_EXT)
+void kv_bench_reset_map(const KvStreamMap& m, void* stream) {
+    reset_kernel<4><<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    check("reset benchmark map");
+}
+
+bool kv_bench_accumulate(const KvStreamMap& m, uint64_t block_bytes, KvBenchCounters& total) {
+    uint64_t c[5];
+    if (!m.ctl || cudaMemcpy(c, m.ctl + 4, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    total.misses += c[0];
+    total.reads += c[1];
+    total.bytes += c[0] * block_bytes;
+    total.evictions += c[3];
+    total.overflow += c[4];
+    return true;
+}
+#endif
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
@@ -281,7 +311,10 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    if (kv_bench_enabled())
+        resolve_kernel<true><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    else
+        resolve_kernel<false><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
@@ -323,7 +356,10 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
         cg.runs[i] = runs_of(g.slots[i], g.host[i], g.fmt[i], s);
     }
     const cudaStream_t cs = (cudaStream_t) stream;
-    resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+    if (kv_bench_enabled())
+        resolve_groups_kernel<true><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
+    else
+        resolve_groups_kernel<false><<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
     const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);

@@ -11,6 +11,7 @@
 // INT8, FP16, Q4_0 (PR #21) and hybrid K8V4 pools; K8V4's appends are the engine's folded calls (layer.cpp), its host
 // copy written through kv_hybrid_k_half / kv_hybrid_v_half.
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_bench.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -210,6 +211,23 @@ bool run(int fmt) {
                 name, batches, (unsigned long long) c.lookups, (unsigned long long) c.misses,
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
     if (c.overflow || c.overflow_count != 0 || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
+
+#if defined(STRATA_HAS_KV_EXT)
+    // Each refill either occupies a free slot or evicts a previous occupant.
+    // Invalidating the cache between requests preserves only benchmark totals.
+    k::kv_stream_invalidate(m, nullptr);
+    k::KvBenchCounters total;
+    if (!k::kv_bench_accumulate(m, k::kv_block_bytes(s, fmt), total)) return false;
+    if (k::kv_bench_enabled()) {
+        uint64_t occupied = 0;
+        for (const auto block : sb) occupied += block >= 0;
+        if (total.reads != c.lookups || total.misses != c.misses ||
+            total.bytes != c.misses * k::kv_block_bytes(s, fmt) ||
+            total.evictions + occupied != c.misses || total.overflow != 0) ++bad;
+    } else if (total.reads || total.misses || total.evictions || total.bytes || total.overflow) ++bad;
+    ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "invalidated table");
+    for (const auto slot : pt) if (slot != -1) ++bad;
+#endif
 
     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
     {

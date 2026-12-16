@@ -78,6 +78,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/kv_ext_runtime.hpp"
+#include "strata/kernels/kv_bench.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
@@ -20347,6 +20348,39 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+#if defined(STRATA_HAS_KV_EXT)
+        // KVSTATS is an opt-in idle barrier. Complete deferred work on every
+        // device before reading its maps. Keep INFO and ordinary replies intact.
+        auto kv_stats = [&](std::FILE* out) {
+            const auto shape = strata::core::qsa_shapes(g);
+            for (size_t k = 0; k <= stages.size(); ++k) {
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+                const int slots = k < bslot_ss.size() ? (int) bslot_ss[k].size() : 0;
+                for (int b = -1; b < slots; ++b) {
+                    const auto& session = b >= 0 ? *bslot_ss[k][b] : (k == 0 ? ss : stages[k - 1]->ss);
+                    strata::kernels::KvBenchCounters c;
+                    int64_t resident = 0;
+                    for (int64_t j = 0; j < session.qsa_alloc; ++j) {
+                        const auto& st = session.qsa_states[session.qsa_ord0 + j];
+                        const int64_t cells = st.kv_mode == 1 ? st.n_slots * shape.page_size : 0;
+                        if (j && cells != resident) return false;
+                        resident = cells;
+                        if (st.kv_mode != 1) continue;
+                        const auto bytes = strata::kernels::kv_block_bytes(shape, strata::core::qsa_kv_format(st));
+                        if (!strata::kernels::kv_bench_accumulate(st.map, bytes, c)) return false;
+                    }
+                    std::fprintf(out, "KV_BENCH stage=%zu slot=%d reads=%llu misses=%llu bytes=%llu evictions=%llu "
+                                      "overflow=%llu fallback=%llu kv=%s resident=%lld layers=%lld\n",
+                                 k, b, (unsigned long long) c.reads, (unsigned long long) c.misses,
+                                 (unsigned long long) c.bytes, (unsigned long long) c.evictions,
+                                 (unsigned long long) c.overflow, (unsigned long long) c.fallback,
+                                 o.kv.c_str(), (long long) resident, (long long) session.qsa_alloc);
+                }
+            }
+            return true;
+        };
+#endif
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -20382,6 +20416,14 @@ int main(int argc, char** argv) {
             } else if (!next_line(line)) {
                 break;
             }
+#if defined(STRATA_HAS_KV_EXT)
+            if (strata::kernels::kv_bench_enabled() && line == "KVSTATS") {
+                if (batch_on()) std::puts("ERR KVSTATS requires idle slots");
+                else if (!kv_stats(stdout)) std::puts("ERR KVSTATS cannot read KV counters");
+                else std::puts("KV_END");
+                continue;
+            }
+#endif
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -26438,6 +26480,12 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+#if defined(STRATA_HAS_KV_EXT)
+        if (strata::kernels::kv_bench_enabled() && !kv_stats(stderr)) {
+            std::fprintf(stderr, "strata serve: cannot read KV benchmark counters\n");
+            return 1;
+        }
+#endif
         save_profile("exit");   // #477: QUIT, or the server closed stdin
         const bool empty_dump = follow_dump && dump_rows == 0;
         if (empty_dump) std::fprintf(stderr, "strata serve: --dump-follow-logits captured no forced rows\n");
