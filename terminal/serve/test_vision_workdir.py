@@ -16,17 +16,20 @@ from types import SimpleNamespace
 from unittest import mock
 
 import serve.server as server
+from serve.vision_cache import PictureCache
 
 
 class WorkDir(unittest.TestCase):
     def test_start_makes_a_removed_work_folder_again(self):
-        proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("READY\n"), kill=lambda: None,
+        proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("READY 2048 own\n"), kill=lambda: None,
                                wait=lambda timeout=None: 0, poll=lambda: None)
         with tempfile.TemporaryDirectory() as tmp:
             v = server.Vision.__new__(server.Vision)
             v.spawn = (["strata-vision"], None, None)
             v.dir = Path(tmp) / "strata-vision-gone"
-            v.cache = {"k": (v.dir / "k.sve", 4)}
+            (Path(tmp) / "k.sve").write_bytes(b"sve")
+            v.cache = PictureCache()
+            v.cache.put("k", Path(tmp) / "k.sve", 4, "digest")
             seen = []
 
             def fake_popen(*a, **k):
@@ -37,15 +40,17 @@ class WorkDir(unittest.TestCase):
                 v._start()
             self.assertEqual(seen, [True])
             self.assertTrue(v.dir.is_dir())
-            self.assertEqual(v.cache, {})                 # its cached embeddings went with the folder
+            self.assertEqual(v.cache.entries, {})         # its cached embeddings went with the folder
 
     def test_an_existing_folder_and_its_cache_are_left_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             v = server.Vision.__new__(server.Vision)
             v.dir = Path(tmp)
-            v.cache = {"k": (v.dir / "k.sve", 4)}
+            (v.dir / "k.sve").write_bytes(b"sve")
+            v.cache = PictureCache()
+            v.cache.put("k", v.dir / "k.sve", 4, "digest")
             v._ensure_dir()
-            self.assertEqual(len(v.cache), 1)
+            self.assertEqual(len(v.cache.entries), 1)
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows does not let a folder go while a process runs in it, so the case cannot happen there")
@@ -96,7 +101,7 @@ class RunningReader(unittest.TestCase):
         v.fallback = None
         v.dir = self.tmp / "strata-vision-running"
         v.dir.mkdir()
-        v.cache = {}
+        v.cache = PictureCache()
         v.lock = threading.Lock()
         v.max_tokens = 0
         v.proc = None

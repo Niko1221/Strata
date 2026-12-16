@@ -1164,14 +1164,21 @@ Switch pictures off with `--vision no` (or "No" in the app and `strata launch`),
 the engine. Where no reader exists, pictures stay off and the screen says so (the Intel Arc engine has none yet). On AMD the
 card's reader is `strata-vision-hip`; if it cannot start, the server starts the CPU reader and prints one line ([AMD_HIP.md](AMD_HIP.md)).
 
-A picture becomes up to 1,024 tokens of the context (a 640x480 photo: 300). The same picture sent again, as chat apps do on
-every turn, is encoded once.
+A picture becomes up to 1,024 tokens of the context (a 640x480 photo: 300). The same picture sent again, as chat apps and
+agents do on every turn, is encoded once. A PNG is known by its pixels, so the same screenshot saved at another compression
+level or with other metadata is not encoded again; other formats are known by their bytes. The encoder is sent the same file
+as before. Reading the pixels of a PNG the server has not seen yet costs 27 ms for 1920x1080 and 83 ms for 3840x2160
+(synthetic screenshots of 3.4 and 4.7 MB, Ryzen 9 5950X); a file sent before is found by its bytes. A request keeps its
+pictures in the cache until it has read them, also when it sends more than the cache holds. The `timings` of an
+answer to a request with pictures add `vision_ms` (the encoder's own time for the pictures it encoded), `vision_encoded`
+(how many it encoded) and `vision_cached` (how many were found in the cache).
 
 ### Vision settings (the `"vision"` section of `strata-<model>.json`)
 
 | Setting | Effect |
 | --- | --- |
 | `--vision-tokens N` at setup, or `"max_tokens"` | The most tokens a picture becomes. More keep more detail (small text, charts) and take longer, on the CPU most of all. A setup run again keeps the value. |
+| `"cache_mib": N` | Keeps the encoded pictures on disk, also across restarts and updates, up to N MiB (default 0: the server keeps them until it stops, as many as the pictures of a full context in every slot take and at least the last 64: up to 1 GiB per slot at 128K tokens and an `n_embd` of 2,048). They are in `vision-cache/<mmproj folder>_<mmproj name>` under Strata's state folder (`%LOCALAPPDATA%\Strata` on Windows, `$XDG_STATE_HOME/strata` or `~/.local/state/strata` elsewhere); the least recently used go first. A picture takes 4 bytes per token and embedding value (16 MiB at 2,048 tokens and an `n_embd` of 2,048). Another reader build or mmproj file, another picture limit, or the CPU reader in place of the GPU one encodes a picture again, and so does a record that was changed. One server uses a folder; a second one started on it says so in one log line and keeps its pictures as without the setting. An engine that says `svem` in its `READY` line is sent the names of a request's pictures instead of a copy of all of them, and reads only those a turn does not reuse: a turn that continues a conversation full of screenshots reads none of them again ([BATCHING.md](BATCHING.md)). |
 | `"min_tokens": N` | Scales a small picture up to at least N tokens (passed to the encoder as `--min-tokens`). Qwen-VL grounding tasks want at least 1,024. A larger minimum changes image answers and costs encode time. |
 | `"mmproj"` | Points to another mmproj file of this model, for example a Q8_0 one (`llama-quantize mmproj-Qwen3.8-Flash-Next-BF16.gguf mmproj-Qwen3.8-Flash-Next-Q8_0.gguf Q8_0`): 590 MiB against 865 MiB, about 280 MiB less encoder RAM, and it can encode faster on the CPU. **Recommended for `--vision cpu`.** Embedding cosine against BF16 is 0.997-0.999. Setup downloads the BF16 file and keeps a file of your own that still exists. |
 | `"cuda_device": N` | Runs the encoder on a spare card (numbered like `nvidia-smi`). Lower `--vram-reserve-mib` in `"args"` to 700 as well. The card needs code in the ready-made encoder (RTX 20/30/40/50). |
