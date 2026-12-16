@@ -7159,7 +7159,10 @@ class Service:
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
-                            print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
+                            prompt_ms = last.get("prompt_ms")
+                            prefill_rate = round(seen / (prompt_ms / 1000.0), 1) if seen and prompt_ms and prompt_ms > 0 else None
+                            prefill_txt = f", prefill {prefill_rate:,.1f} tok/s" if prefill_rate is not None else ""
+                            print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}{prefill_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "

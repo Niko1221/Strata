@@ -136,6 +136,21 @@ def number(value: Any, unit: str = "", digits: int = 0) -> str:
     return f"{value:,.{digits}f}{unit}" if digits else f"{value:,.0f}{unit}"
 
 
+def request_prefill_speed(row: dict) -> float | None:
+    """The prompt-reading rate of one finished request: new prompt tokens over its prompt time.
+
+    The request records from /metrics and the sanitized snapshot carry prompt_tokens (the tokens this request read) and
+    prompt_ms (the engine's prompt time).  None when the server did not report either, never an invented zero."""
+    tokens, ms = row.get("prompt_tokens"), row.get("prompt_ms")
+    if isinstance(tokens, bool) or isinstance(ms, bool):
+        return None
+    if not isinstance(tokens, (int, float)) or not isinstance(ms, (int, float)):
+        return None
+    if not (math.isfinite(tokens) and math.isfinite(ms)) or tokens <= 0 or ms <= 0:
+        return None
+    return round(tokens / (ms / 1000.0), 1)
+
+
 def _line(text: str, width: int) -> str:
     return safe(text, width)
 
@@ -207,11 +222,30 @@ def no_requests_text(filter_text: str = "") -> str:
 
 
 def activity_rows(snapshot: dict, filter_text: str = "") -> list[dict]:
+    """The retained transitions, with the finished request's prefill rate when `recent` still holds that request.
+
+    The activity feed is the fixed redacted transition contract (no request bodies).  A finished transition can be matched
+    to its recent request record by request id; the prompt rate is derived from that record's prompt tokens and prompt
+    time, so a transition log shows the same prefill figure as the recent-requests table without widening the server's
+    event schema."""
     rows = (snapshot.get("activity") or {}).get("events") or []
+    recent = {str(r.get("id")): r for r in (snapshot.get("recent") or []) if isinstance(r, dict) and r.get("id") is not None}
     needle = filter_text.lower()
-    return [row for row in rows if isinstance(row, dict) and
-            (not needle or needle in (safe(row.get("request_id")) + " " + safe(row.get("event")) +
-                                      " " + safe(row.get("outcome"))).lower())]
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if needle and needle not in (safe(row.get("request_id")) + " " + safe(row.get("event")) +
+                                    " " + safe(row.get("outcome"))).lower():
+            continue
+        copy = dict(row)
+        record = recent.get(str(row.get("request_id")))
+        if record is not None:
+            prefill = request_prefill_speed(record)
+            if prefill is not None:
+                copy["prefill_tok_s"] = prefill
+        out.append(copy)
+    return out
 
 
 def activity_label(row: dict, width: int) -> str:
@@ -223,6 +257,9 @@ def activity_label(row: dict, width: int) -> str:
     event = safe(row.get("event"), 16)
     outcome = row.get("outcome")
     label = f"{event} ({safe(outcome, 12)})" if outcome else event
+    prefill = row.get("prefill_tok_s")
+    if isinstance(prefill, (int, float)) and not isinstance(prefill, bool) and math.isfinite(prefill):
+        label += f"  prefill {number(prefill, ' tok/s', 1)}"
     return _line(f"#{number(row.get('seq')):<6} {clock}  {field(row.get('request_id'), 12)}  {label}", width)
 
 

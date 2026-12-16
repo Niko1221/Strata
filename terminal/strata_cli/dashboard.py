@@ -20,7 +20,7 @@ from rich.text import Text
 
 from strata_cli import nav
 from strata_cli.client import complete_slots
-from strata_cli.render import (_queue_wait, activity_continuity_notice, activity_label, display_width,
+from strata_cli.render import (_queue_wait, activity_continuity_notice, activity_label, activity_rows, display_width,
                                field, group_occupancy, number, safe)
 
 
@@ -462,8 +462,7 @@ def _activity(snapshot: dict, compact: bool, filter_text: str) -> list[str]:
         return ["Request activity unavailable"]
     notice = activity_continuity_notice(snapshot)
     needle = filter_text.lower()
-    rows = [row for row in activity.get("events") or [] if isinstance(row, dict) and
-            (not needle or needle in (safe(row.get("event")) + safe(row.get("request_id"))).lower())]
+    rows = activity_rows(snapshot, filter_text)
     if not rows:
         return ([notice] if notice else []) + ["No matching transitions" if needle else "No recent transitions"]
     if compact:

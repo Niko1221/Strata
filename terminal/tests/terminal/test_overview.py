@@ -27,7 +27,8 @@ def metrics(state="reading", **over):
                       "gpu_pcie_rx_mb": 18237, "gpu_pcie_gen": 4, "gpu_pcie_width": 16, "cpu": 14, "ram_used": 58.5 * GIB, "ram_total": 63 * GIB,
                       "disk_read_mb": 0.1, "disk_write_mb": 0.0},
          "hardware_static": {"gpu_name": "RTX 5070", "gpu_count": 1, "cores": 6, "threads": 12},
-         "history": {"tok_s": hist(40, 10), "gpu_util": hist(80, 10), "gpu_mem_used": [11.2 * GIB] * 60, "gpu_temp": [54] * 60,
+         "history": {"tok_s": hist(40, 10), "prefill_tok_s_mean": hist(700, 80), "gpu_util": hist(80, 10),
+                     "gpu_mem_used": [11.2 * GIB] * 60, "gpu_temp": [54] * 60,
                      "gpu_power": hist(110, 10), "gpu_pcie_rx_mb": hist(10000, 9000), "cpu": hist(10, 8), "disk_read_mb": hist(0, 3)},
          "requests": [{"id": "a", "time": now - 5, "duration_s": 429.8, "finish_reason": "stop", "prompt_tokens": 17183, "reused": 0,
                        "output_tokens": 19511, "decode_ms": 386000},
@@ -87,6 +88,29 @@ class Build(unittest.TestCase):
         text = draw(generating, connect=True)
         self.assertIn("Decode  50.4 tok/s", text)
         self.assertIn("Prefill  820.0 tok/s", text)
+        self.assertEqual(generating["rate_stats"]["decode"]["now"], 50.4)
+        self.assertEqual(generating["rate_stats"]["decode"]["avg"], 40.0)
+        self.assertEqual((generating["rate_stats"]["decode"]["min"], generating["rate_stats"]["decode"]["max"]), (40.0, 50.0))
+        self.assertEqual(generating["rate_stats"]["prefill"]["now"], 820.0)
+        self.assertEqual(generating["rate_stats"]["prefill"]["avg"], 750.0)
+        self.assertEqual((generating["rate_stats"]["prefill"]["min"], generating["rate_stats"]["prefill"]["max"]), (700.0, 780.0))
+        self.assertIn("now", text)
+        self.assertIn("avg 40.0", text)
+        self.assertIn("min 40.0", text)
+        self.assertIn("max 50.0", text)
+        self.assertIn("min 700.0", text)
+        self.assertIn("max 780.0", text)
+        self.assertIsNone(reading["rate_stats"]["decode"]["now"])
+        self.assertIsNone(idle["rate_stats"]["decode"]["now"])
+        self.assertEqual(idle["rate_stats"]["prefill"]["avg"], 750.0)
+
+    def test_recent_requests_show_prefill_when_the_table_has_room(self):
+        m = metrics("generating")
+        m["requests"][0]["prompt_ms"] = 12000.0
+        text = draw(overview.build(m), width=120, connect=True)
+        self.assertIn("PREFILL", text)
+        self.assertIn("1,431.9", text)                         # 17,183 prompt tokens in 12 s
+        self.assertNotIn("PREFILL", draw(overview.build(m), width=100, connect=True))
 
     def test_generating_uses_the_live_rate_and_prompt_plus_generated_for_context(self):
         m = overview.build(metrics("generating"))
