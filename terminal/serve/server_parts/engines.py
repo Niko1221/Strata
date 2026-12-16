@@ -213,7 +213,7 @@ def commit_failure_hint(text: str) -> str:
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
     left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
-    subsets), else the same advice in words for an older engine.  "" for any other failure: the log says why."""
+    subsets), else the same advice in words for an older engine. Also surfaces known startup diagnostics."""
     if not log:
         return ""
     try:
@@ -223,7 +223,9 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     except (OSError, ValueError):
         return ""
     if DRAFT_HEAD_FAIL not in text:
-        return commit_failure_hint(text)
+        # #9837: the full usage text pushes this diagnostic out of the startup log tail.
+        unknown = re.search(r"^unknown argument: [ \t]*\S[^\r\n]*", text, re.MULTILINE)
+        return ". " + unknown[0].rstrip() if unknown else commit_failure_hint(text)
     said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
             if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
