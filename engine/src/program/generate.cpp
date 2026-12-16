@@ -19646,9 +19646,10 @@ int main(int argc, char** argv) {
         // has passed the stages.  A decode window waits for its verdict; prompt rows are known and all kept, so each
         // stage commits such a window as it launches it and the slot's state there is the next window's start.  A
         // slot that reads alone otherwise has one window in the pipeline and every stage idle half the time.
-        // An extended slot has one provisional ring. Its next prompt window
-        // can start only after the preceding verdict on every stage.
-        const bool slot_read_ahead = !extended_slots && slot_read_wide && strata::program::batch_groups::switch_on(std::getenv("STRATA_SLOT_READ_AHEAD"));
+        // KVarN has one provisional ring per stage. A dependent prompt
+        // window can enter a stage once its predecessor commits there.
+        const bool slot_read_ahead = (!extended_slots || kvarn_target) && slot_read_wide &&
+            strata::program::batch_groups::switch_on(std::getenv("STRATA_SLOT_READ_AHEAD"));
         if (slot_read)
             std::fprintf(stderr, "strata generate: STRATA_SLOT_READ: an idle slot reads the next turn of the conversation it "
                                  "holds in its own windows, %d tokens a window%s, beside the other slots (turns of up to %lld "
@@ -19930,7 +19931,7 @@ int main(int argc, char** argv) {
                 }
             }
             // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
-            if (extended_slots) {
+            if (extended_slots && !G.forced) {
                 if (!ver.commit_extended_slots(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, true, -1, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
@@ -20135,7 +20136,7 @@ int main(int argc, char** argv) {
         if (launch_first_env && std::strcmp(launch_first_env, "1") == 0 && pmtp)
             std::fprintf(stderr, "strata generate: STRATA_PIPED_LAUNCH_FIRST is unavailable with piped MTP\n");
         // one turn: serve every running stage, hand finished groups on, start what can start
-        auto pump = [&](bool may_start) -> bool {
+        auto pump_step = [&](bool may_start) -> bool {
             ++pipe_tick;
             // Bias cleanup can synchronize, so never do it while the pipeline or a concurrent prompt is running.
             if (fixed_graph && !batch_mtp && !batch_df2 && !pipe_inflight() && !in_prompt_read && !conc_serving) {
@@ -20271,6 +20272,19 @@ int main(int argc, char** argv) {
                 if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
                 stage_group[(size_t) k] = -1;
                 PGroup& G = pg[(size_t) gi];
+                if (extended_slots && G.forced) {
+                    // Only known input rows can advance one stage at a time.
+                    // Commit before handing off or letting this stage take
+                    // the slot's next window. Slot output waits for all stages.
+                    std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
+                    for (int t = 0; t < G.S; ++t) ++pm_all_kept[(size_t) G.rows[t]];
+                    if (drive.d.failed || fail_stage == k ||
+                        !vk.batch_commit_rows(G.rows, G.S, G.hbase, pm_all_kept.data(), G.tok, G.pos, err, true)) {
+                        std::printf("ERR prompt stage %d: %s\n", k, drive.d.failed ? "expert pool failed" :
+                                    fail_stage == k ? "injected stage rejection" : err.c_str());
+                        return false;
+                    }
+                }
                 if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
                 if (launch_first && G.S <= strata::kernels::kVerifyMaxT) {
                     // batch_launch reuses the last verifier's result buffers and row metadata.
@@ -20506,7 +20520,7 @@ int main(int argc, char** argv) {
                         p[1] = idle_prev[(size_t) t][1];
                     }
                 }
-                if (pmtp && G.forced) {   // STRATA_SLOT_READ_AHEAD: prompt rows, all kept - this stage's commit follows its window
+                if (pmtp && G.forced && !extended_slots) {   // STRATA_SLOT_READ_AHEAD: prompt rows, all kept - this stage's commit follows its window
                     std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
                     for (int t = 0; t < G.S; ++t) ++pm_all_kept[(size_t) G.rows[t]];
                     if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, pm_all_kept.data(), G.tok, G.pos, err)) {
@@ -20605,6 +20619,22 @@ int main(int argc, char** argv) {
                 if (!in_prompt_read) strata::core::progress().busy.store(false);
             }
             return true;
+        };
+        auto pump = [&](bool may_start) -> bool {
+            if (pump_step(may_start)) return true;
+            // A later prompt stage can fail after a predecessor advanced.
+            // No retry or copy may observe any of the partially advanced slots.
+            if (extended_slots && slot_read_ahead) {
+                for (const PGroup& G : pg) if (G.inflight && G.forced) {
+                    for (int t = 0; t < G.S; ++t) {
+                        const size_t b = (size_t) G.rows[t];
+                        bs[b].cached = false;
+                        bs[b].tainted = true;
+                        for (auto& stage : bslot_ss) stage[b]->kv_commit_failed = true;
+                    }
+                }
+            }
+            return false;
         };
         auto pipe_drain = [&]() -> bool {
             while (pipe_inflight())

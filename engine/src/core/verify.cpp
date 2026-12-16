@@ -7136,11 +7136,22 @@ bool Verifier::finish_extended_slots(const int* rows, int count, const int32_t* 
 }
 
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
-                                 const int64_t* pos, std::string& err) {
+                                 const int64_t* pos, std::string& err, bool prompt) {
     const OnDevice on_device(device_);
     const auto it = dcommit_bm_.find(bkey(rows, S, hbase));
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
-    if (qsa_kv_extended()) { err = "verify: extended slots require a split-wide verdict"; return false; }
+    const bool extended = qsa_kv_extended();
+    if (extended) {
+        if (!prompt || b_running_ || !last_batch_ || S != last_t_ || hbase != row_base_) {
+            err = "verify: extended slots require a split-wide verdict or completed prompt rows";
+            return false;
+        }
+        for (int t = 0; t < S; ++t)
+            if (rows[t] != last_rows_[t] || tokens[t] != last_tokens_[t] || pos[t] != last_pos_b_[t]) {
+                err = "verify: prompt commit does not match the completed window";
+                return false;
+            }
+    }
     const int64_t CB = 2 + max_t_;
     // Each slot's accepted prefix.  The graph reads it from mapped memory when it runs; this slot's entry is written
     // again only at its next verdict, which comes after its next window has passed this stage - behind this commit.
@@ -7148,16 +7159,27 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         const int first = t;
         while (t < S && rows[t] == rows[first]) ++t;
         const int n = keep[rows[first]];
-        if (n < 1 || n > t - first) { err = "verify: accepted prefix is outside its slot group"; return false; }
+        if (n < 1 || n > t - first || (extended && n != t - first)) {
+            err = "verify: invalid accepted prefix for the slot group";
+            return false;
+        }
         int32_t* c = h_commitd_ + (size_t) rows[first] * CB;
         c[0] = n;
         c[1] = n - 1;
         for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) pos[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    // This is an immutable prompt, with no speculative rows. This stage
+    // has completed its save graph, and the previous verdict has drained.
+    if (extended) *reinterpret_cast<volatile uint32_t*>(h_commitd_ + slots_.size() * CB) = 1;
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
-    (void) cudaStreamQuery(cs_);
+    if (extended) {
+        const auto done = cudaStreamSynchronize(cs_);
+        if (done != cudaSuccess) { err = std::string("verify: prompt commit: ") + cudaGetErrorString(done); return false; }
+        if (!check_slot_status(err)) return false;
+        last_batch_ = false;
+    } else (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens), the accepted rows only
         for (int t = 0; t < S;) {
             const int first = t;
