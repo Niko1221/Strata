@@ -8997,7 +8997,7 @@ int main(int argc, char** argv) {
     bool kqp_ring_batch_mtp = false;
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
     if (!batch_mtp && !batch_mtp_off_explicit && !batch_df2_wanted &&
-        strata::core::kqp_parallel_active() && strata::core::kqp_parallel_spec_batch() &&
+        strata::core::kqp_parallel_or_amd_batch() && strata::core::kqp_parallel_spec_batch() &&
         o.batch >= (strata::core::kqp_parallel_exact() ? 16 : 2) && o.serve && !o.mtp.empty() && o.spec >= 2 &&
         stages.empty() && !multi_gpu && (int) strata::kernels::kVerifyMaxT >= 32) {
         batch_mtp = true;
@@ -9728,7 +9728,7 @@ int main(int argc, char** argv) {
         // the next window's drafts), and the round/step graphs carry the forcing kernel
         // (--lookup-max-t past kVerifyNarrowT: the drafter keeps kVerifyNarrowT rows, MtpDrafter::draft_long catches a
         // longer window up in parts)
-        const int mtp_t = (o.batch > 1 && batch_mtp && !batch_df2_wanted && stages.empty() && strata::core::kqp_parallel_active())
+        const int mtp_t = (o.batch > 1 && batch_mtp && !batch_df2_wanted && stages.empty() && strata::core::kqp_parallel_or_amd_batch())
                               ? std::min(std::max(o.batch, o.spec), (int) strata::kernels::kQsaAttnMaxSlots)
                               : (o.batch > 1 && batch_mtp && !batch_df2_wanted && stages.empty() && strata::core::r9700_q4_active())
                               ? std::min(std::max(o.batch, o.spec), (int) strata::kernels::kVerifyNarrowT)
@@ -9743,7 +9743,7 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) {
             mtp.set_ple_session(&ss);
-            if (mtp_t > o.spec && strata::core::kqp_parallel_active()) mtp.set_max_drafts(std::max(1, o.spec - 1));
+            if (mtp_t > o.spec && strata::core::kqp_parallel_or_amd_batch()) mtp.set_max_drafts(std::max(1, o.spec - 1));
         }
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
@@ -9892,7 +9892,7 @@ int main(int argc, char** argv) {
         }
 #endif
         if (batch_mtp && !batch_df2_wanted) {
-            const bool kqp_slim_mtp = strata::core::kqp_parallel_active() && !piped_mtp && stages.empty() && !multi_gpu;
+            const bool kqp_slim_mtp = strata::core::kqp_parallel_or_amd_batch() && !piped_mtp && stages.empty() && !multi_gpu;
             const int64_t slot_mtp_win = kqp_slim_mtp && strata::core::kqp_parallel_mtp_ring() > 0
                                              ? strata::core::kqp_parallel_mtp_ring()
                                              : o.mtp_window;
@@ -19978,7 +19978,7 @@ int main(int argc, char** argv) {
         const char* self_commit_env = std::getenv("STRATA_BATCH_SELF_COMMIT");
         const bool self_commit_active = (self_commit_env && *self_commit_env)
             ? (*self_commit_env != '0')
-            : strata::core::kqp_parallel_active();
+            : strata::core::kqp_parallel_or_amd_batch();
         const bool fixed_graph = fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
         const bool bucket_graph = strata::core::kqp_parallel_bucket_graph() && self_commit_active && !multi_gpu && stages.empty();
         auto try_next_line = [&](std::string& out) -> bool {
@@ -20752,7 +20752,7 @@ int main(int argc, char** argv) {
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
-            const bool kqp_canon_order = strata::core::kqp_parallel_active() && nact_all <= win_cap;
+            const bool kqp_canon_order = strata::core::kqp_parallel_or_amd_batch() && nact_all <= win_cap;
             const size_t start_slot = (kqp_canon_order || strata::program::batch_groups::df2_canonical_slot_order(
                 batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap)) ? 0 : next_slot;
             const int kqp_spec_budget = (strata::core::kqp_parallel_spec_batch() && !batch_df2 && nact_all > 0 && !skv_no_drafts)
@@ -21220,7 +21220,7 @@ int main(int argc, char** argv) {
 #else
                 const char* v = std::getenv("STRATA_BATCH_ASYNC_COMMIT");
                 return v != nullptr ? v[0] != '0'
-                                    : (g_nv8211_main || strata::core::r9700_q4_active() || strata::core::kqp_parallel_active());
+                                    : (g_nv8211_main || strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch());
 #endif
             }();
             const bool need_prefix_commit = any_multi_row || (batch_mtp && !kqp_ring_batch_mtp);
@@ -21263,7 +21263,7 @@ int main(int argc, char** argv) {
             static const bool batch_mtp_fused = [] {
                 const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
                 if (v != nullptr && v[0] != '\0') return v[0] != '0';
-                return strata::core::r9700_q4_active() || strata::core::kqp_parallel_active();
+                return strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch();
             }();
             const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && stages.empty();
             struct PendingSlotMtp {
@@ -24439,7 +24439,7 @@ int main(int argc, char** argv) {
             // - #5864's STRATA_SLOT_PARK_SKIP - the turn after it read the slot's K/V instead of the parked image and one
             // token differed from the park as before)
             bool slot_holds_live = false;
-            const bool kqp_slot_live_ok = strata::core::kqp_parallel_active() && !multi_gpu && stages.empty() && admit_slot >= 0;
+            const bool kqp_slot_live_ok = strata::core::kqp_parallel_or_amd_batch() && !multi_gpu && stages.empty() && admit_slot >= 0;
             if (((ss.shared_kv && strata::core::prefix_cow_enabled()) || kqp_slot_live_ok) && live_ok && !live.empty() && !from_live &&
                 !incoming && !borrow && req_imgs.empty() && want_cvec == cvec_cached) {
                 for (const BSlot& bsl : bs) {
@@ -26747,6 +26747,11 @@ int main(int argc, char** argv) {
                     for (const char* q = e2; *q != '\0';) {
                         while (*q == ' ' || *q == '\t' || *q == ',') ++q;
                         if (*q == '\0' || *q == '\r' || *q == '\n') break;
+                        if (out.ids.empty() && std::strncmp(q, "temperature=0", 13) == 0 &&
+                            (q[13] == ' ' || q[13] == '\t')) {
+                            q += 13;
+                            continue;
+                        }
                         if (*q < '0' || *q > '9') return false;   // reject key=val options -> full parser
                         char* en = nullptr;
                         const long long tid = std::strtoll(q, &en, 10);
@@ -26762,6 +26767,12 @@ int main(int argc, char** argv) {
                 static const int64_t coalesce_max_toks = [&]() {
                     const char* v = std::getenv("STRATA_KQP_COALESCE_MAX_TOKS");
                     if (v != nullptr && v[0] != '\0' && std::atoll(v) > 0) return (int64_t) std::atoll(v);
+#if defined(STRATA_USE_HIP)
+                    if (strata::core::kqp_strix_active())
+                        return std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 2048, 2048);
+                    if (strata::core::kqp_r9700_active())
+                        return std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk * 2 : 8192, 8192);
+#endif
                     return std::max<int64_t>(o.prefill_chunk * 16, 16384);
                 }();
                 std::vector<CoBgen> cohort;
