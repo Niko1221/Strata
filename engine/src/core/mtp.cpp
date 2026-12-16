@@ -1750,7 +1750,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
         {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[kFusedGrWideT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
@@ -1915,7 +1915,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_mlp = false;
         {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[kFusedGrWideT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
@@ -2052,7 +2052,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         // ---- the final mixer and the main model's head
         bool q8_head = false;
         if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[kFusedGrWideT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = y_ + t * N; fa[t].inj_prev = inj2_ + t * HC;
@@ -2067,7 +2067,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
             // the window's rows in one read (STRATA_HEAD_MIX_MULTI=0 keeps gr_read per row): bitwise the same sums
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[kFusedGrWideT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
@@ -3751,7 +3751,8 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
 }
 
 bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
-                                     QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err) {
+                                     QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err,
+                                     int64_t slot_window, int64_t slot_cap, int n_drafts, bool has_floor) {
     auto it = bm_graphs_.find(key);
     if (it != bm_graphs_.end()) {
         bm_used_[key] = ++bm_tick_;
@@ -3773,6 +3774,7 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
     }
     using namespace strata::kernels;
     const int64_t NH = g_->n_head;
+    const int64_t HCN = g_->hc * g_->n_embd;
     const int M = bm_max_t_;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp batch: begin capture";
@@ -3789,20 +3791,35 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
         };
         copy_from_mapped_multi(in, 6, cs_);
     } else {
-        const MappedCopy in[3] = {
+        const MappedCopy in[4] = {
             {bm_tok_ + M, m_bm_tok_ + M, n_acc},
-            {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc * 4},
-            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc * NH},
+            {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_drafts * M * 4},
+            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_drafts * M * NH},
+            {bm_floor_, m_bm_floor_, n_acc},
         };
-        copy_from_mapped_multi(in, 3, cs_);
+        copy_from_mapped_multi(in, has_floor ? 4 : 3, cs_);
     }
     bool ok = true;
     if (n_cu > 0)
         ok = record_front_slots(n_cu, bm_tok_, bm_step_, bm_pos_, bm_Rin_cu_, states_cu, cs_, err);
-    if (ok)
-        ok = record_front_slots(n_acc, bm_tok_ + M, bm_step_ + M * 4, bm_pos_ + M * NH, bm_Rin_acc_, states_acc, cs_, err);
-    if (ok)
-        ok = record_rest_slots(n_acc, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err);
+    for (int d = 0; ok && d < n_drafts; ++d) {
+        if (d > 0) {
+            if (cudaMemcpyAsync(bm_tok_ + M, out_ids_, (size_t) n_acc * sizeof(int32_t),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(bm_Rin_acc_, R_, (size_t) n_acc * (size_t) HCN * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = std::string("mtp batch: capture chain D2D failed: ") + cudaGetErrorString(cudaGetLastError());
+                ok = false;
+                break;
+            }
+        }
+        int32_t* st_d = bm_step_ + (1 + d) * M * 4;
+        const int32_t* ps_d = bm_pos_ + (1 + d) * M * NH;
+        ok = record_front_slots(n_acc, bm_tok_ + M, st_d, ps_d, bm_Rin_acc_, states_acc, cs_, err);
+        if (ok)
+            ok = record_rest_slots(n_acc, st_d, ps_d, states_acc, cs_, err, slot_window, slot_cap, d,
+                                   has_floor ? bm_floor_ : nullptr);
+    }
     cudaGraphExec_t exec = nullptr;
     if (!finish_capture(cs_, ok, exec, "batch slots", err)) return false;
     bm_graphs_[key] = exec;
@@ -3941,31 +3958,55 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                     return false;
                 }
             }
-            // Upload Draft 0 tokens + all n_drafts step/pos rows + per-slot ring floor in one copy_from_mapped_multi
-            const MappedCopy in_acc[4] = {
-                {bm_tok_ + M, m_bm_tok_ + M, chunk},
-                {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_drafts * M * 4},
-                {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_drafts * M * NH},
-                {bm_floor_, m_bm_floor_, chunk},
-            };
-            copy_from_mapped_multi(in_acc, has_floor ? 4 : 3, cs_);
-            // Draft step 0 .. n_drafts - 1 (all async on cs_, zero intermediate host sync!)
-            for (int d = 0; d < n_drafts; ++d) {
-                if (d > 0) {
-                    if (cudaMemcpyAsync(bm_tok_ + M, out_ids_, (size_t) chunk * sizeof(int32_t),
-                                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                        cudaMemcpyAsync(bm_Rin_acc_, R_, (size_t) chunk * (size_t) HCN * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                        err = std::string("mtp batch: chain step D2D failed: ") + cudaGetErrorString(cudaGetLastError());
-                        return false;
-                    }
-                }
-                int32_t* st_d = bm_step_ + (1 + d) * M * 4;
-                const int32_t* ps_d = bm_pos_ + (1 + d) * M * NH;
-                if (!record_front_slots(chunk, bm_tok_ + M, st_d, ps_d, bm_Rin_acc_, states_acc, cs_, err)) return false;
-                if (!record_rest_slots(chunk, st_d, ps_d, states_acc, cs_, err, sl_win, sl_cap, d,
-                                       has_floor ? bm_floor_ : nullptr))
+            // Capture/replay the entire n_drafts-step chain as ONE CUDA graph keyed ONLY on (chunk, n_drafts, sl_win, sl_cap, has_floor, states_acc)
+            // so varying catch-up counts never miss the graph cache!
+            static const bool multi_nograph = [] {
+                const char* v = std::getenv("STRATA_BATCH_MTP_NOGRAPH");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            const bool use_multi_graph = !multi_nograph && !strata::core::r9700_q4_active();
+            if (use_multi_graph) {
+                std::vector<uintptr_t> gkey;
+                gkey.reserve((size_t) (5 + chunk));
+                gkey.push_back((uintptr_t) 0x4D545047u);
+                gkey.push_back((uintptr_t) chunk);
+                gkey.push_back((uintptr_t) n_drafts);
+                gkey.push_back((uintptr_t) ((uint64_t) sl_win ^ ((uint64_t) sl_cap << 20) ^ (has_floor ? 1ull : 0ull)));
+                for (int i = 0; i < chunk; ++i) gkey.push_back((uintptr_t) states_acc[i]);
+                cudaGraphExec_t mexec = nullptr;
+                if (!capture_batch_slots(gkey, 0, nullptr, chunk, states_acc, mexec, err, sl_win, sl_cap, n_drafts, has_floor))
                     return false;
+                if (cudaGraphLaunch(mexec, cs_) != cudaSuccess) {
+                    err = std::string("mtp batch multi graph: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            } else {
+                // Upload Draft 0 tokens + all n_drafts step/pos rows + per-slot ring floor in one copy_from_mapped_multi
+                const MappedCopy in_acc[4] = {
+                    {bm_tok_ + M, m_bm_tok_ + M, chunk},
+                    {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_drafts * M * 4},
+                    {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_drafts * M * NH},
+                    {bm_floor_, m_bm_floor_, chunk},
+                };
+                copy_from_mapped_multi(in_acc, has_floor ? 4 : 3, cs_);
+                // Draft step 0 .. n_drafts - 1 (all async on cs_, zero intermediate host sync!)
+                for (int d = 0; d < n_drafts; ++d) {
+                    if (d > 0) {
+                        if (cudaMemcpyAsync(bm_tok_ + M, out_ids_, (size_t) chunk * sizeof(int32_t),
+                                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                            cudaMemcpyAsync(bm_Rin_acc_, R_, (size_t) chunk * (size_t) HCN * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                            err = std::string("mtp batch: chain step D2D failed: ") + cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                    }
+                    int32_t* st_d = bm_step_ + (1 + d) * M * 4;
+                    const int32_t* ps_d = bm_pos_ + (1 + d) * M * NH;
+                    if (!record_front_slots(chunk, bm_tok_ + M, st_d, ps_d, bm_Rin_acc_, states_acc, cs_, err)) return false;
+                    if (!record_rest_slots(chunk, st_d, ps_d, states_acc, cs_, err, sl_win, sl_cap, d,
+                                           has_floor ? bm_floor_ : nullptr))
+                        return false;
+                }
             }
         } else {
             for (int c = 0; c < n_cu; ++c) {

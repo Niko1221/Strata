@@ -5684,7 +5684,7 @@ int main(int argc, char** argv) {
 #endif
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        const int s_lim = strata::core::r9700_q4_active() ? (int) strata::kernels::kVerifyLongT : 8;
+        const int s_lim = strata::core::r9700_q4_draft_active() ? (int) strata::kernels::kVerifyLongT : 8;
         o.spec = std::min(o.spec + 2, s_lim);   // kVerifyMaxT
     }
     // --lookup-max-t N: lookup windows up to N tokens, the MTP's stay at --spec.  Not given: 12 where the pr-nv2 runs measured it (serve, one GPU, the 8-row
@@ -5750,7 +5750,7 @@ int main(int argc, char** argv) {
     // A speculative (solo) window holds at most kVerifyNarrowT rows: the hand-offs, the penalty history and the drafters'
     // buffers are sized for that.  Only a plain --batch forms the wider windows of a build with kVerifyMaxT > 8.
     // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
-    const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_active())
+    const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_draft_active())
                                                                   ? (int) strata::kernels::kVerifyLongT
                                                                   : (int) strata::kernels::kVerifyNarrowT;
     if (o.spec > spec_cap) {
@@ -19808,7 +19808,7 @@ int main(int argc, char** argv) {
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                                     ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::core::r9700_q4_active()); }());
         int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a wide batch DFlash2 graph capture runs out of VRAM
-        const bool kqp_batch_sfx_on = !batch_df2 && strata::core::kqp_parallel_spec_batch() &&
+        const bool kqp_batch_sfx_on = !batch_df2 && kqp_ring_batch_mtp && strata::core::kqp_parallel_spec_batch() &&
                                       ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
         const bool batch_sfx_on = (batch_df2 && o.suffix_draft > 0 &&
                                   ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }())) ||
@@ -20755,9 +20755,32 @@ int main(int argc, char** argv) {
             const bool kqp_canon_order = strata::core::kqp_parallel_or_amd_batch() && nact_all <= win_cap;
             const size_t start_slot = (kqp_canon_order || strata::program::batch_groups::df2_canonical_slot_order(
                 batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap)) ? 0 : next_slot;
-            const int kqp_spec_budget = (strata::core::kqp_parallel_spec_batch() && !batch_df2 && nact_all > 0 && !skv_no_drafts)
-                                            ? std::clamp(win_cap / nact_all - 1, 0, 3)
-                                            : 0;
+            // Snap spec depth to power-of-two rows/slot {1, 2, 4} (extra in {0, 1, 3}) so bucket_graph ALWAYS hits
+            // {8, 16, 32, 64} with <=4 total captured graphs across a full 64 -> 1 ramp-down, and adaptively back off
+            // to plain graphed batching when rolling acceptance falls below the break-even threshold.
+            static double kqp_spec_acc_ema = 0.70;
+            static int kqp_spec_obs = 0;
+            static bool kqp_spec_was_active = false;
+            if (nact_all > 0 && !kqp_spec_was_active) {
+                kqp_spec_acc_ema = 0.70;
+                kqp_spec_obs = 0;
+            }
+            kqp_spec_was_active = (nact_all > 0);
+            auto kqp_snap_extra = [&](int nact) -> int {
+                if (!strata::core::kqp_parallel_spec_batch() || batch_df2 || !kqp_ring_batch_mtp || nact <= 0 || skv_no_drafts)
+                    return 0;
+                const int raw = win_cap / nact;
+                int e = (raw >= 4) ? 3 : (raw >= 2 ? 1 : 0);
+                if (!strata::core::kqp_parallel_spec_batch_force() && kqp_spec_obs >= 3) {
+                    if (e == 1 && kqp_spec_acc_ema < 0.42) e = 0;
+                    else if (e == 3) {
+                        if (kqp_spec_acc_ema < 0.12) e = 0;
+                        else if (kqp_spec_acc_ema < 0.25) e = 1;
+                    }
+                }
+                return e;
+            };
+            const int kqp_spec_budget = kqp_snap_extra(nact_all);
             // STRATA_KQP_SPILL=1 ready-cohort grouping: when spilling experts with more active slots than win_cap,
             // group slots by position/phase bucket (bounded fairness slack = 2 rounds) to increase per-window expert
             // overlap without altering router outputs (100% bit-exact).
@@ -20953,7 +20976,7 @@ int main(int argc, char** argv) {
                     bucket_pads.reserve((size_t) need_pad);
                     for (int b = 0; b < (int) bs.size() && (int) bucket_pads.size() < need_pad; ++b) {
                         const BSlot& sl = bs[(size_t) b];
-                        if (sl.active || co_held(b) || sl.partial || sl.cached) continue;
+                        if (sl.active || co_held(b) || sl.partial) continue;
                         const strata::core::SessionState& s0 = *bslot_ss[0][(size_t) b];
                         if (slot_gdn_elastic && !strata::core::session_gdn_elastic_is_mapped(s0)) continue;
                         if (slot_kv_elastic && (s0.qsa_alloc <= 0 || strata::core::qsa_state_elastic_cells(s0.qsa_states[s0.qsa_ord0]) < 64)) continue;
@@ -20962,6 +20985,7 @@ int main(int argc, char** argv) {
                     if ((int) bucket_pads.size() == need_pad) {
                         bool pad_ok = true;
                         for (int b : bucket_pads) {
+                            if (bs[(size_t) b].cached) { park_slot(b); bs[(size_t) b].cached = false; release_slot_shared_kv(b); }
                             if (!bs[(size_t) b].pad_ready && !prepare_pad(b)) { pad_ok = false; break; }
                         }
                         if (pad_ok) {
@@ -21249,13 +21273,23 @@ int main(int argc, char** argv) {
             bt_commit += msd(w1, w2);
             ++bt_windows;
             ++co_windows;
+            int64_t step_off = 0, step_acc = 0;
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
+                if (nrow[a] > 1) {
+                    step_off += nrow[a] - 1;
+                    step_acc += keep[active[a]] - 1;
+                }
                 if (batch_mtp) {   // #5890: the slot's own counters, for its BDONE (the response's draft_n / draft_n_accepted)
                     bs[(size_t) active[a]].drafts_off += nrow[a] - 1;
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
+            }
+            if (kqp_ring_batch_mtp && step_off > 0) {
+                const double r_acc = (double) step_acc / (double) step_off;
+                kqp_spec_acc_ema = (kqp_spec_obs == 0) ? r_acc : (0.75 * kqp_spec_acc_ema + 0.25 * r_acc);
+                ++kqp_spec_obs;
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
             // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
@@ -21444,9 +21478,7 @@ int main(int argc, char** argv) {
                 if (!pending_mtp.empty()) {
                     int next_active = 0;
                     for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active) ++next_active;
-                    const int next_extra = kqp_ring_batch_mtp
-                                               ? std::clamp(win_cap / std::max(next_active, 1) - 1, 0, 3)
-                                               : 1;
+                    const int next_extra = kqp_ring_batch_mtp ? kqp_snap_extra(next_active) : 1;
                     if (next_extra <= 0) {
                         for (const PendingSlotMtp& pm : pending_mtp) {
                             bs[(size_t) pm.b].n_drafts = 0;
@@ -21509,6 +21541,13 @@ int main(int argc, char** argv) {
                 bt_commit += msd(w3, Clock::now());
             }
             for (const int b_rel : shared_kv_pending_release) release_slot_shared_kv(b_rel);
+            if (bucket_graph && !in_prompt_read && !batch_on()) {
+                for (size_t bi = 0; bi < bs.size(); ++bi) {
+                    if (bs[bi].active || bs[bi].cached || bs[bi].partial || co_held((int) bi)) continue;
+                    if (slot_kv_elastic) shrink_slot_kv((int) bi, slot_kv_init);
+                    if (slot_gdn_elastic) shrink_slot_gdn((int) bi);
+                }
+            }
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
                 adapt_run.th.join();
@@ -26718,14 +26757,18 @@ int main(int argc, char** argv) {
             bool cancelled = false;
             tr("prompt start", n - 1);
             // STRATA_KQP_COALESCE_BGEN=1 (default ON under STRATA_KQP_PARALLEL=1):
-            // Auto-coalesce K >= 2 waiting plain BGEN requests into ONE layer-major Prefill::run_multi pass directly into
-            // bslot_ss[0][slot_i] (0 main_ss copies, 0 per-slot syncs) followed by ONE batched K-row first-token verify window.
-            // Preserves 100% 0-ULP bit-exact outputs and exact T / DONE / BADM protocol order.
+            //   - EXACT mode (default): run each waiting prompt at its exact single-prompt M via Prefill::run_into_slot
+            //     directly into bslot_ss[0][slot_i] (0 main_ss copies, 0-ULP bit-identical KV/GDN/PLE vs off), then ONE
+            //     batched K-row first-token verify window (eliminating K-1 T=1 full-model weight reads).
+            //   - FAST mode (STRATA_KQP_PARALLEL=fast or STRATA_KQP_COALESCE_BGEN=fast/2): stack all K prompts into ONE
+            //     layer-major Prefill::run_multi pass directly into bslot_ss[0][slot_i] + batched K-row 1st-tok verify.
+            const bool kqp_coalesce_stacked = strata::core::kqp_parallel_coalesce_bgen_stacked();
             if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
                 req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && req_bias.empty() && req_sp.greedy &&
                 hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 && !o.vram_elastic &&
                 o.peer_device < 0 && co_set.empty() && resume == 0 && !ss.shared_kv && o.prefill_chunk > 0 &&
-                mrope_identity && n >= 2 && !strata::kernels::cvec().loaded()) {
+                mrope_identity && n >= 2 && (kqp_coalesce_stacked || (n - 1 > req_short_read)) &&
+                !strata::kernels::cvec().loaded()) {
                 struct CoBgen {
                     int slot = -1;
                     long long max_new = 0;
@@ -26761,7 +26804,8 @@ int main(int argc, char** argv) {
                         out.ids.push_back((int64_t) tid);
                         q = en;
                     }
-                    return out.ids.size() >= 2 && (int64_t) out.ids.size() + 2 <= o.max_context;
+                    return out.ids.size() >= 2 && (int64_t) out.ids.size() + 2 <= o.max_context &&
+                           (kqp_coalesce_stacked || ((int64_t) out.ids.size() - 1 > req_short_read));
                 };
                 const int max_k = std::min<int>((int) bs.size(), batch_win_cap);
                 static const int64_t coalesce_max_toks = [&]() {
@@ -26788,7 +26832,7 @@ int main(int argc, char** argv) {
                         if (!parse_plain_bgen(in_lines.front(), cand)) break;
                         if (used_slot[(size_t) cand.slot] || bs[(size_t) cand.slot].active || bs[(size_t) cand.slot].partial)
                             break;
-                        if (total_pf_toks + ((int64_t) cand.ids.size() - 1) > coalesce_max_toks) break;
+                        if (kqp_coalesce_stacked && total_pf_toks + ((int64_t) cand.ids.size() - 1) > coalesce_max_toks) break;
                         cand.raw_line = std::move(in_lines.front());
                         in_lines.pop_front();
                         used_slot[(size_t) cand.slot] = 1;
@@ -26804,7 +26848,10 @@ int main(int argc, char** argv) {
                         for (int i = K - 1; i >= 1; --i)
                             in_lines.push_front(std::move(cohort[(size_t) i].raw_line));
                     };
-                    bool co_ok = lend(total_pf_toks, err, 0);
+                    int64_t max_single_pf = 0;
+                    for (int i = 0; i < K; ++i)
+                        max_single_pf = std::max<int64_t>(max_single_pf, (int64_t) cohort[(size_t) i].ids.size() - 1);
+                    bool co_ok = lend(kqp_coalesce_stacked ? total_pf_toks : max_single_pf, err, 0);
                     if (co_ok) {
                         std::vector<CoReq> co_prot_reqs((size_t) K);
                         CoFollowers co_prot;
@@ -26830,25 +26877,41 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (co_ok) {
-                        std::vector<strata::prefill::Prefill::Seg> segs((size_t) K);
-                        for (int i = 0; i < K; ++i) {
-                            segs[(size_t) i].tokens = cohort[(size_t) i].ids.data();
-                            segs[(size_t) i].n = (int64_t) cohort[(size_t) i].ids.size() - 1;
-                            segs[(size_t) i].pos0 = 0;
-                            segs[(size_t) i].stage_ss.push_back(bslot_ss[0][(size_t) cohort[(size_t) i].slot].get());
-                        }
-                        if (!sp.run_multi(segs, err)) {
-                            std::string rf_err;
-                            (void) refill(rf_err);
-                            if (err.rfind("prefill: multi-prompt read declined", 0) == 0) {
-                                std::fprintf(stderr, "strata batch: auto-coalesce of %d BGENs declined (%s); falling back\n", K, err.c_str());
-                                err.clear();
-                                push_back_followers();
-                                co_ok = false;
-                            } else {
-                                std::printf("ERR %s\n", err.c_str());
-                                std::fflush(stdout);
-                                return 1;
+                        if (kqp_coalesce_stacked) {
+                            std::vector<strata::prefill::Prefill::Seg> segs((size_t) K);
+                            for (int i = 0; i < K; ++i) {
+                                segs[(size_t) i].tokens = cohort[(size_t) i].ids.data();
+                                segs[(size_t) i].n = (int64_t) cohort[(size_t) i].ids.size() - 1;
+                                segs[(size_t) i].pos0 = 0;
+                                segs[(size_t) i].stage_ss.push_back(bslot_ss[0][(size_t) cohort[(size_t) i].slot].get());
+                            }
+                            if (!sp.run_multi(segs, err)) {
+                                std::string rf_err;
+                                (void) refill(rf_err);
+                                if (err.rfind("prefill: multi-prompt read declined", 0) == 0) {
+                                    std::fprintf(stderr, "strata batch: auto-coalesce of %d BGENs declined (%s); falling back\n", K, err.c_str());
+                                    err.clear();
+                                    push_back_followers();
+                                    co_ok = false;
+                                } else {
+                                    std::printf("ERR %s\n", err.c_str());
+                                    std::fflush(stdout);
+                                    return 1;
+                                }
+                            }
+                        } else {
+                            // 0-ULP EXACT mode: run each prompt directly into bslot_ss[0][slot_i] at its exact single-prompt M
+                            // (zero main_ss copies, zero extra syncs, 100% bit-identical KV/GDN/PLE vs serial stock off).
+                            for (int i = 0; i < K; ++i) {
+                                const int b = cohort[(size_t) i].slot;
+                                if (!sp.run_into_slot(*bslot_ss[0][(size_t) b], cohort[(size_t) i].ids.data(),
+                                                      (int64_t) cohort[(size_t) i].ids.size() - 1, 0, err)) {
+                                    std::string rf_err;
+                                    (void) refill(rf_err);
+                                    std::printf("ERR %s\n", err.c_str());
+                                    std::fflush(stdout);
+                                    return 1;
+                                }
                             }
                         }
                     } else {
@@ -26933,8 +26996,9 @@ int main(int argc, char** argv) {
                         if (batch_mtp && !batch_df2 && !admitted_idx.empty()) {
                             int active_after = 0;
                             for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active) ++active_after;
+                            const int raw_init = batch_max_t() / std::max(active_after, 1);
                             const int init_extra = kqp_ring_batch_mtp
-                                                       ? std::clamp(batch_max_t() / std::max(active_after, 1) - 1, 0, 3)
+                                                       ? (raw_init >= 4 ? 3 : (raw_init >= 2 ? 1 : 0))
                                                        : 1;
                             const size_t r_stride = (size_t) g.hc * (size_t) g.n_embd;
                             std::vector<strata::core::MtpDrafter::BatchSlotDraft> init_items;

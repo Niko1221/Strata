@@ -11850,5 +11850,35 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     return true;
 }
 
+bool Prefill::run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    if (!impl_ || impl_->ss == nullptr) {
+        err = "prefill: run_into_slot before init";
+        return false;
+    }
+    if (next_ != nullptr) {
+        err = "prefill: run_into_slot is single-stage only";
+        return false;
+    }
+    core::SessionState* const main_ss = impl_->ss;
+    const core::PleRun saved_ple = dst_ss.ple;
+    dst_ss.ple = main_ss->ple;
+    if (dst_ss.ple.ready()) {
+        dst_ss.ple.hist = dst_ss.ple_hist;
+        dst_ss.ple.prev = dst_ss.ple_prev;
+    }
+    impl_->ss = &dst_ss;
+    struct Restore {
+        Impl* imp;
+        core::SessionState* main_s;
+        core::SessionState* dst_s;
+        core::PleRun saved;
+        ~Restore() {
+            imp->ss = main_s;
+            dst_s->ple = saved;
+        }
+    } restore{impl_.get(), main_ss, &dst_ss, saved_ple};
+    return run(tokens, n, pos0, err);
+}
+
 }  // namespace strata::prefill
 
