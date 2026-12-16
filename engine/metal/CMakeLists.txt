@@ -78,6 +78,12 @@ foreach(src ${STRATA_METAL_TESTS})
     add_test(NAME prompt_v6_types COMMAND prompt_v6_types_test)
   endif()
 endforeach()
+# expert_tap_test: the expert tap's file (include/strata/core/expert_tap.hpp, STRATA_EXPERT_TAP): layout, one window, the counts.  Shared host
+# code with no device, so the source is the engine's own (src/core) and the CPU check build runs the same test.
+add_executable(expert_tap_test ${STRATA_ROOT}/src/core/expert_tap_test.cpp)
+target_include_directories(expert_tap_test PRIVATE ${STRATA_ROOT}/include)
+target_compile_features(expert_tap_test PRIVATE cxx_std_17)
+add_test(NAME expert_tap COMMAND expert_tap_test)
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
 # the fork's ggml-quants.c (STRATA_FORK_GGML_SRC = the fork checkout's ggml/src) - no fork ggml build; without
