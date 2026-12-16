@@ -39,7 +39,7 @@ case "$backend" in
       "$want".*) ;;
       *) echo "build_linux.sh: $variant needs the matching CUDA toolkit; nvcc here is ${cudafull:-missing}" >&2; exit 2 ;;
     esac
-    case "$variant" in cuda12) archs=${ARCHS:-61;70;75;80;86;89;120} ;; *) archs=${ARCHS:-75;80;86;89;120} ;; esac
+    case "$variant" in cuda12) archs=${ARCHS:-61;70;75;80;86;120;89} ;; *) archs=${ARCHS:-75;80;86;89;120} ;; esac
     real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
     last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
     cmake -G Ninja -S "$repo/engine/src/ling32" -B "$build" -DCMAKE_BUILD_TYPE=Release -DLING32_CUDA=ON -DLING32_VENDORED_ZSTD=ON "-DLING32_CUDA_ARCH=${real};${last}-virtual" "-DCMAKE_BUILD_RPATH=\$ORIGIN" "-DCMAKE_INSTALL_RPATH=\$ORIGIN" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF ${STRATA_CMAKE_EXTRA:-}
