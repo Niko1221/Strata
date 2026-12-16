@@ -3821,6 +3821,7 @@ int launch_ww(const Batch& b, const NativeGeom& g, int64_t n, int n_expert, bool
 #endif
     return pick_ww(n, n_expert, staged, wide, kq);
 }
+#if !defined(__HIPCC__)
 // STRATA_KQP_CUDA=1: single source of truth for independent GU & Down stage capabilities (used by native_supported and experts_native_kqp).
 struct KqpStageCaps {
     int gu_occ = 0;
@@ -3895,6 +3896,7 @@ void experts_native_kqp(const DevInfo& d, const KqpStageCaps& caps, const Batch&
     dbg_sync(s, "kqp down", b, g.gu_type, g.d_type, n, n_expert, ww, g_d);
     ck(cudaGetLastError(), "experts_native_kqp");
 }
+#endif
 #endif
 }  // namespace
 #if !defined(STRATA_FUSED_DECODE_ONLY)

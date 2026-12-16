@@ -7317,7 +7317,7 @@ bool gu_nt512() {
     return per_dev[dev] == 2;
 }
 
-static bool kqp_sm120_dev() {
+[[maybe_unused]] static bool kqp_sm120_dev() {
 #if !defined(__HIPCC__)
     static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     int dev = 0;
