@@ -481,15 +481,22 @@ def _engines_command(a, ctx, machine: bool, fail) -> int:
             print(json.dumps({"schema_version": 1, "ok": True, **listing}, ensure_ascii=False))
             return 0
         print(f"Engines on this computer ({_gb(listing['total_bytes'])} in total)")
-        for family in listing["families"]:
-            print(f"\n{family['title'] or (shape_engine.label(family['shape']) if family.get('shape') else family['family'])}")      # a model shape's engine: the model's own name, never the geometry's (shape_engine.label; AMD keeps the shape)
+        families = listing["families"]
+        multiple = sum(bool(family["engines"]) for family in families) > 1
+        for family in families:
+            label = family["title"] or (shape_engine.label(family["shape"]) if family.get("shape") else family["family"])
+            selector = f" (--family {family['family']})" if multiple and family["engines"] else ""
+            print(f"\n{label}{selector}")
             for e in family["engines"]:
                 tags = ["in use" if e["active"] else "", "newest" if e["newest"] else "", "local build, not signed" if e.get("local") else "",
                         "" if e["fits"] else "not for this computer"]
                 print(f"  {e['version']:<12}{_gb(e['bytes']):>9}  {e['backend'] + ('-' + e['variant'] if e['variant'] else ''):<14}{', '.join(t for t in tags if t)}")
                 if e["why_not"] and not e["fits"]:
                     print(f"      {e['why_not']}")
-        print("\n`strata components use <version>` switches, `strata components remove <version>` deletes. Nothing was changed.")
+        if multiple:
+            print("\nUse the shown `--family` with `strata components use <version>` or `strata components remove <version>`. Nothing was changed.")
+        else:
+            print("\n`strata components use <version>` switches, `strata components remove <version>` deletes. Nothing was changed.")
         return 0
     entry = lib.find_entry(lib.list_engines(ctx), a.engine, a.family)
     if command == "use":

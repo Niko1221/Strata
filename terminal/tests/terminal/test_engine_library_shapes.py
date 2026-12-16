@@ -131,15 +131,26 @@ class ShapeEngines(Base):
             for bad in ("shape:Nope", "../q4_lite", "engine"):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     cli.parse_args([*args, "0.1.59", "--family", bad])
-        self.install("0.1.59")
         a = mock.Mock(components_command="engines")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             update_cmd._engines_command(a, self.ctx(), False, None)
+        self.assertNotIn("--family", out.getvalue())
+
+        self.install("0.1.59")
+        out = io.StringIO()
+        with mock.patch.object(shape_engine, "_pc_backend", return_value="cuda"), contextlib.redirect_stdout(out):
+            update_cmd._engines_command(a, self.ctx(), False, None)
         text = out.getvalue()
-        self.assertIn("\n" + SHAPE + "\n", text)
-        self.assertNotIn(FAMILY, text)
+        self.assertIn(f"\nQwen4-35B-A3B (--family {FAMILY})\n", text)
+        self.assertIn("\nQwen and other models (--family qwen)\n", text)
+        self.assertIn("Use the shown `--family`", text)
         self.assertNotIn("None", text)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            update_cmd._engines_command(a, self.ctx(), True, None)
+        self.assertEqual(json.loads(out.getvalue()), {"ok": True, **lib.list_engines(self.ctx())})
 
     def test_same_folder_in_two_families_needs_a_choice(self):
         self.install("0.1.58", "0.1.59")
