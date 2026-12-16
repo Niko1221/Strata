@@ -127,6 +127,7 @@ class Harness:
         env = os.environ.copy()
         env["PYTHONPATH"] = str(TERMINAL)
         env["STRATA_DATA_DIR"] = str(self.tmp / "data")
+        env["STRATA_COMPONENTS_DIR"] = str(self.tmp / "components")   # no installed engine: the start flags must not follow the engine this PC has (ENGINE_FEATURE_MIN gates --parallel, --ram-reserve-mib)
         env["Q4S_MOCK_END_IDS"] = f"{self.ids['<|im_end|>']},{self.ids['<|endoftext|>']}"
         env.update(self.env)
         server_cmd = [str(TERMINAL / "serve" / "server.py")]
