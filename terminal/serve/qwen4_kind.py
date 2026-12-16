@@ -359,9 +359,9 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
-    # a config that is not converted is on the route its setup chose (the default rule judges a fresh install against the card; it is never applied to a saved start): only the switch STRATA_QWEN4_ON_MAIN=1 says main here
-    renv = qwen4_family.saved_route_env(cfg, args)                         # the route this saved config is ON (never the fresh-install default rule: a q4-lite config on a card where that rule says main still reads pictures with `--vision <file>`)
-    main_conv = qwen4_family.is_main_converted_config(cfg, args) or (qwen4_family.qwen4_on_main_forced() is True and qwen4_family.uses_main_converter(build, be))
+    # a config that is not converted is on the route its setup chose (the route rule judges a fresh install; it is never applied to a saved start): the one-time move rewrites a q4-lite config, no switch does (0.2.34)
+    renv = qwen4_family.saved_route_env(cfg, args)                         # the route this saved config is ON (never the fresh-install rule: a q4-lite config not moved yet still reads pictures with `--vision <file>`)
+    main_conv = qwen4_family.is_main_converted_config(cfg, args)
     if main_conv and "--kv-grow" not in qwen4_family.main_run_args(be):
         args = _without(args, ("--kv-grow",))                           # AMD-ONE item 6: a config written before 0.2.33 still names --kv-grow on the hip main route (HIP_MAIN_NO_KV_GROW)
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
@@ -940,7 +940,8 @@ def _with_parallel(out: list, cfg: dict, build, *, announce: bool = True) -> lis
     from strata_control import qwen4_family
     asked = _requested_parallel(out, cfg)
     out = _without(out, qwen4_family.PARALLEL_FLAGS)
-    if not qwen4_family.parallel_offered(build, cfg.get("backend"), **_route(qwen4_family.saved_route_env(cfg))):
+    renv = _route(qwen4_family.saved_route_env(cfg))                    # this start's own route (a saved strata-q4-lite config not moved yet): the slot rule follows it, never the fresh-install rule
+    if not qwen4_family.parallel_offered(build, cfg.get("backend"), **renv):
         return out
     loop_on = qwen4_family.ENGINE_FILE_FLAGS["loop"] in out
     if loop_on:
@@ -959,14 +960,14 @@ def _with_parallel(out: list, cfg: dict, build, *, announce: bool = True) -> lis
         if df2_active:
             asked = 1
         else:
-            asked = qwen4_family.parallel_for(build, vram, ctx, False, backend=cfg.get("backend"))
+            asked = qwen4_family.parallel_for(build, vram, ctx, False, backend=cfg.get("backend"), **renv)
             if announce and asked > 1:
                 print(f"[strata] Qwen4-35B-A3B: {asked} requests at once (what this card holds at {int(ctx or qwen4_family.qwen4_fit.DEFAULT_CONTEXT) // 1024}K context; Concurrent requests changes it)", flush=True)
     elif announce:
         note = qwen4_family.parallel_note(build, asked, vram, ctx)
         if note:
             print(f"[strata] Qwen4-35B-A3B: {note}", flush=True)
-    return out + qwen4_family.parallel_args(asked, build, cfg.get("backend"))
+    return out + qwen4_family.parallel_args(asked, build, cfg.get("backend"), **renv)
 
 
 def loop_direct_default(cfg: dict | None) -> bool:

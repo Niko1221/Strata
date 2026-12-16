@@ -101,27 +101,32 @@ class Tables(unittest.TestCase):
         self.assertIsNone(F.card_vram_gib(None, models=[]))
         self.assertIsNone(F.card_vram_gib(None, models=["[N/A]"]))
 
-    def test_offered_only_for_a_strata_build_on_the_standalone_host_when_ready(self):
+    def test_offered_on_the_main_route_and_for_a_saved_standalone_config_when_ready(self):
+        saved = {F.SAVED_Q4LITE_ENV: "1"}                                         # a saved config still on strata-q4-lite (not moved yet)
         with ready(False):
-            self.assertTrue(F.parallel_offered("Compact", "cuda"))                # NVIDIA: the main route's batch slots, whatever the standalone host's table says
-            self.assertFalse(F.parallel_offered("Compact", "hip"))                # AMD: the standalone host, once the engine takes the flag
+            self.assertTrue(F.parallel_offered("Compact", "cuda"))                # NVIDIA and AMD (0.2.34): the main route's batch slots, whatever the standalone host's table says
+            self.assertTrue(F.parallel_offered("Compact", "hip"))
+            self.assertFalse(F.parallel_offered("Compact", "hip", env=saved))     # the standalone host: once the engine takes the flag
         with ready(True):
             self.assertTrue(F.parallel_offered("Compact", "cuda"))
             self.assertTrue(F.parallel_offered("Ultra", "hip"))
+            self.assertTrue(F.parallel_offered("Ultra", "hip", env=saved))
             self.assertFalse(F.parallel_offered("Compact", "metal"))
             self.assertFalse(F.parallel_offered("UD-Q4_K_XL", "cuda"))
 
     def test_parallel_args(self):
+        saved = {F.SAVED_Q4LITE_ENV: "1"}                                         # a saved config still on strata-q4-lite (not moved yet)
         with ready(False):
-            self.assertEqual(F.parallel_args(4, "Compact", "hip"), [])               # not ready
+            self.assertEqual(F.parallel_args(4, "Compact", "hip", env=saved), [])               # not ready
         with ready(True):
-            self.assertEqual(F.parallel_args(4, "Compact", "cuda"), [])              # NVIDIA: the main route never gets the standalone host's --parallel (the server's generic path writes --batch N)
-            self.assertEqual(F.parallel_args(4, "Compact", "hip"), ["--parallel", "4"])
-            self.assertEqual(F.parallel_args(64, "Compact", "hip"), ["--parallel", "64"])
-            self.assertEqual(F.parallel_args(99, "Compact", "hip"), ["--parallel", "64"])
-            self.assertEqual(F.parallel_args(1, "Compact", "hip"), [])
-            self.assertEqual(F.parallel_args(4, "Compact", "hip", loop_on=True), [])
-            self.assertEqual(F.parallel_args("x", "Compact", "hip"), [])
+            for be in ("cuda", "hip"):
+                self.assertEqual(F.parallel_args(4, "Compact", be), [], be)            # the main route never gets the standalone host's --parallel (the server's generic path writes --batch N)
+            self.assertEqual(F.parallel_args(4, "Compact", "hip", env=saved), ["--parallel", "4"])
+            self.assertEqual(F.parallel_args(64, "Compact", "hip", env=saved), ["--parallel", "64"])
+            self.assertEqual(F.parallel_args(99, "Compact", "hip", env=saved), ["--parallel", "64"])
+            self.assertEqual(F.parallel_args(1, "Compact", "hip", env=saved), [])
+            self.assertEqual(F.parallel_args(4, "Compact", "hip", loop_on=True, env=saved), [])
+            self.assertEqual(F.parallel_args("x", "Compact", "hip", env=saved), [])
 
 
 class Fit(unittest.TestCase):

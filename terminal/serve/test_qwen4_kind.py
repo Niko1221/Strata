@@ -26,7 +26,7 @@ STRATA_READY = {k: True for k in F.STRATA_BUILD_FLAG_READY}          # the strat
 # One engine (owner decision 2026-12-14): the standalone strata-q4-lite is AMD's only; the fixtures that test its start name backend hip.
 CFG = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "drafting": "off",
        "args": ["--native", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata", "--ctx", "32768"]}
-HIP_CFG = dict(CFG, backend="hip")          # the same tier on AMD: the only backend that still runs it on strata-q4-lite
+HIP_CFG = dict(CFG, backend="hip", exe="component:strata-q4-lite/strata-q4-lite")          # the same tier saved on AMD for strata-q4-lite (0.2.33; not moved yet: its saved route keeps the standalone host)
 
 
 GGUF = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "drafting": "off",

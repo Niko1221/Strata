@@ -44,12 +44,12 @@ class SavedConfigKeepsItsRoute(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=False):
             import os
             os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
-            self.assertEqual(F.saved_route_env(Q4L_CFG)[F.QWEN4_ON_MAIN_ENV], "0")
+            self.assertTrue(F.saved_q4lite(F.saved_route_env(Q4L_CFG)))
             self.assertEqual(F.saved_route_env(MAIN_CFG)[F.QWEN4_ON_MAIN_ENV], "1")
             self.assertIsNone(F.saved_route_env({"exe": "component:strata-q4-lite", "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "args": ["--native", "x.gguf"]}))
             self.assertIsNone(F.saved_route_env({**Q4L_CFG, "backend": "metal"}))
             with mock.patch.dict("os.environ", {F.QWEN4_ON_MAIN_ENV: "1"}):
-                self.assertIsNone(F.saved_route_env(Q4L_CFG))                        # the switch speaks
+                self.assertTrue(F.saved_q4lite(F.saved_route_env(Q4L_CFG)))           # the retired switch changes nothing (0.2.34): the move does
 
     def test_a_q4_lite_config_on_a_card_where_the_rule_says_main_keeps_its_picture_file(self):
         import os
@@ -157,7 +157,7 @@ class FreshSandboxNoKeptFeed(unittest.TestCase):
                 self.assertEqual(F.default_build_for("sycl"), "UD-Q4_K_XL")                                     # recommend, never force
                 self.assertEqual(F.offered_builds("sycl")[-3:], tuple(F.BUILDS))                              # the UD builds first, the tiers after as options
 
-    def test_cuda_and_hip_declare_the_route_word_and_the_rule_is_main_on_nvidia_only(self):
+    def test_cuda_and_hip_declare_the_route_word_and_the_rule_is_main_on_both(self):
         import os
         os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
         cuda = {"platform": "windows-x86_64", "backend": "cuda", "runtime": "0.1.79"}
@@ -168,7 +168,7 @@ class FreshSandboxNoKeptFeed(unittest.TestCase):
             self.assertTrue(F.uses_main_converter("Compact", "cuda", env={}, vram_gib=32.0, ram_gib=64.0))        # a card that holds it: main too (one engine)
             self.assertTrue(F.uses_main_converter("Compact", "sycl", env={}, vram_gib=12.0, ram_gib=64.0, pictures=False))
             self.assertTrue(F.uses_main_converter("Compact", "sycl", env={}, vram_gib=12.0, ram_gib=64.0))        # Intel with pictures on: main, pictures off
-            self.assertFalse(F.uses_main_converter("Compact", "hip", env={}, vram_gib=12.0, ram_gib=64.0))        # AMD: strata-q4-lite
+            self.assertTrue(F.uses_main_converter("Compact", "hip", env={}, vram_gib=12.0, ram_gib=64.0))         # AMD: main too since 0.2.34
             self.assertEqual(F.engine_declares_for("strata_on_main", None, "cuda"), True)
             self.assertEqual(F.engine_declares_for("strata_tiers", None, "cuda"), False)
 

@@ -36,11 +36,21 @@ _MODULE_PATCHES = ()
 
 
 def setUpModule():
-    """The route default reads the card of the PC the tests run on (and, with no engine installed, the engine this Control installs): these tests are about the standalone host, so the switch says it; the route has its own tests."""
+    """These tests are about the standalone host's install (strata-q4-lite on AMD).  Since 0.2.34 no route reaches it (owner 2026-12-16: one engine on AMD too, tests/terminal/test_amd_one_0233.py), so the
+    0.2.33 AMD route table is put back here (qwen4_lite_legacy) to keep the code that writes such a config tested until it is removed; the main route has its own tests."""
     global _MODULE_PATCHES
-    patch = mock.patch.dict(os.environ, {"STRATA_QWEN4_ON_MAIN": "0"})
-    _MODULE_PATCHES = (patch,)
-    patch.start()
+    _MODULE_PATCHES = qwen4_lite_legacy()
+    for patch in _MODULE_PATCHES:
+        patch.start()
+
+
+def qwen4_lite_legacy() -> tuple:
+    """The 0.2.33 AMD route table: a .strata tier on hip runs on the standalone `strata-q4-lite` (the package holds it), every other backend on the main `strata`."""
+    F = qwen4_family
+    return (mock.patch.object(F, "Q4LITE_BACKENDS", ("hip",)),
+            mock.patch.dict(F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): F.STRATA_PROGRAM}),
+            mock.patch.dict(F.PACKAGE_PROGRAMS, {"hip": (F.GGUF_PROGRAM, F.STRATA_PROGRAM)}),
+            mock.patch.object(F, "main_route_default", lambda build=None, backend=None, **kw: build in F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl")))
 
 
 def tearDownModule():

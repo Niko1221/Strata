@@ -801,7 +801,8 @@ class LoopComing(unittest.TestCase):
         self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda"), ("gguf", "metal"), ("strata", "cuda"), ("strata", "hip"), ("strata", "metal")})
         for build in F.ALL_BUILDS:
             for be in (None, "cuda", "hip", "metal"):
-                want = (F.loop_source(build) == "gguf" and be in (None, "cuda", "metal")) or (F.loop_source(build) == "strata" and be in (None, "cuda", "hip", "metal"))    # no backend means cuda
+                want = (F.loop_source(build) == "gguf" and be in (None, "cuda", "metal")) or (F.loop_source(build) == "strata" and be in (None, "cuda", "metal"))    # no backend means cuda
+                # (0.2.34: an AMD tier runs on main `strata`, which reads the gguf/hip row: Loop there waits for its gate, LITE-OUT; the strata/hip row is the standalone host's, for a saved config)
                 self.assertEqual(F.loop_ready(build, be), want, (build, be))
         self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
         self.assertFalse(F.loop_ready("Nope", "cuda"))
@@ -836,7 +837,7 @@ class LoopComing(unittest.TestCase):
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=amd_cards)
         self.assertTrue(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "hip") for n in out), "UD-Q4_K_XL on AMD")      # the GGUF build on HIP: Loop is not ready (the qwen4exp engine has it on CUDA and Metal)
         compact_amd = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=amd_cards)
-        self.assertTrue(any(n.text == F.LOOP_HELP for n in compact_amd), "Compact on AMD: the standalone host takes the Loop (INT #55)")
+        self.assertTrue(any(n.text == F.loop_coming_note("Compact", "hip") for n in compact_amd), "Compact on AMD: main `strata`, whose Loop on HIP waits for its gate (0.2.34, LITE-OUT)")
         self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
         strata = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         self.assertTrue(any(n.text == F.LOOP_HELP for n in strata), "Compact on CUDA: the standalone host takes the Loop (INT #48)")
@@ -874,13 +875,30 @@ class LoopComing(unittest.TestCase):
                 self.assertNotIn("--loop-adapter", cfg["args"])
 
 
+def q4lite_legacy():
+    """The 0.2.33 AMD route table (a .strata tier on hip runs on the standalone strata-q4-lite): no route reaches that host since 0.2.34 (owner 2026-12-16), but its tables stay tested while a saved
+    config that is not moved yet can still start it."""
+    import contextlib
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(F, "Q4LITE_BACKENDS", ("hip",)))
+    stack.enter_context(mock.patch.dict(F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): F.STRATA_PROGRAM}))
+    stack.enter_context(mock.patch.dict(F.PACKAGE_PROGRAMS, {"hip": (F.GGUF_PROGRAM, F.STRATA_PROGRAM)}))
+    stack.enter_context(mock.patch.object(F, "main_route_default", lambda build=None, backend=None, **kw: build in F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl")))
+    return stack
+
+
 class StrataFlagsComing(unittest.TestCase):
     """A .strata build while the engine takes no --mtp, --vision or --loop: the launcher writes no key and no flag for them, and says so."""
 
     def setUp(self):
         self.base = {"exe": "component:strata-q4-lite/strata-q4-lite", "backend": "hip", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", "port": 8080, "drafting": "off", "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768"]}
 
+    def setUp_legacy(self):
+        stack = q4lite_legacy()
+        self.addCleanup(stack.close)
+
     def test_no_sidecar_key_and_no_vision_flag(self):
+        self.setUp_legacy()
         with_keys = {**self.base, F.MTP_CONFIG_KEY: "C:/m/M.strata", F.MTP_MODE_KEY: "auto", "args": [*self.base["args"], "--vision", "C:/m/V.strata", "--mtp", "C:/m/M.strata"]}
         cfg = R.derive_config(with_keys, S.LaunchSettings(family=FAM, mtp="on", vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
         self.assertEqual(cfg[F.MTP_CONFIG_KEY], "C:/m/M.strata")                  # the draft layer is ready on the standalone host: the key stays
@@ -895,7 +913,8 @@ class StrataFlagsComing(unittest.TestCase):
         self.assertIn("--vision", kept["args"])
 
     def test_the_notices_say_it_is_coming(self):
-        cards = [{"vendor": "amd", "arch": "gfx1100", "vram_gb": 24}]          # AMD: the only backend whose tiers run on the standalone host (owner 2026-12-14)
+        self.setUp_legacy()
+        cards = [{"vendor": "amd", "arch": "gfx1100", "vram_gb": 24}]          # AMD as it was until 0.2.33: the tiers on the standalone host (q4lite_legacy)
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact"), vram_gb=24, ram_gb=64, vendor="amd", cards=cards)
         note = F.coming_note("Compact", "hip")
         self.assertIn("picture reading", note)

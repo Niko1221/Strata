@@ -2417,7 +2417,7 @@ class Runner:
         return path
 
     def move_adopted_tier(self, path: Path, cfg: dict, backend: str | None) -> None:
-        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and only AMD has that host.  On NVIDIA and Intel the config
+        """One engine (owner, 2026-12-14): a Qwen4 .strata tier adopted from the person's own folder is written in the shape of the standalone host (adopt.plan), and no package has that host (AMD neither, since 0.2.34).  On NVIDIA, AMD and Intel the config
         is converted to the main `strata` route right here (the same one-time move as `strata models move-to-main`, nothing downloaded), so the start that follows runs on the engine the package has.  A move that does
         not happen (short disk, no tokenizer) is said in one line and leaves the config as it is."""
         from strata_control import qwen4_family
