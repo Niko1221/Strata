@@ -443,6 +443,7 @@ kernel void moe_combine(device const float* ye [[buffer(0)]], device float* y [[
                   GU(F, 16, 1, 4) GU(F, 16, 2, 4) GU(F, 8, 1, 4) GU(F, 8, 2, 4) GU(F, 8, 1, 2)
 #define DN_SET(F) DN(F, 8, 1, 4) DN(F, 8, 2, 4) DN(F, 8, 4, 4) DN(F, 8, 1, 8) DN(F, 8, 2, 8) DN(F, 4, 1, 4) DN(F, 4, 2, 4) \
                   DN(F, 4, 4, 4) DN(F, 16, 1, 4) DN(F, 16, 2, 4) DN(F, 32, 1, 4) DN(F, 2, 2, 4)
+#ifndef STRATA_MOE_NO_SETS   // moe_mtp.metal's library (the MTP draft layer's own formats) takes the templates only
 GU_SET(T_Q2_0)
 GU_SET(T_IQ3_XXS)
 GU_SET(T_IQ2_XXS)
@@ -470,6 +471,7 @@ DNK_SET(T_Q2_K) DNK_SET(T_Q3_K) DNK_SET(T_Q4_K) DNK_SET(T_Q5_K) DNK_SET(T_Q6_K)
 // Gyro (agentionai's trellis experts): TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down (the CUDA engine's STRATA_GU_FMTS / D_FMTS)
 GU_SET(T_TQK6) GU_SET(T_TQ2T)
 DN_SET(T_TQK7) DN_SET(T_TQ2T)
+#endif   // STRATA_MOE_NO_SETS
 
 #ifdef STRATA_METAL_F16   // window.cpp compiles it in only under STRATA_METAL_F16=1
 // ---- the fp16 path (STRATA_METAL_F16): x from the window's half plane, h also as half for the down
@@ -603,5 +605,7 @@ DN16(T_Q2_0R, 4, 4, 4) DN16(T_Q2_0R, 8, 1, 8) DN16(T_Q2_0R, 8, 2, 8) DN16(T_Q2_0
 DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
 #endif   // STRATA_METAL_F16
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position
+#ifndef STRATA_MOE_NO_SETS   // moe_mtp.metal's library (the MTP draft layer's own formats) takes the templates only
 GU_SET(T_TQP5) GU_SET(T_TQP6) GU_SET(T_TQP7)
 DN_SET(T_TQP5) DN_SET(T_TQP6) DN_SET(T_TQP7)
+#endif   // STRATA_MOE_NO_SETS
