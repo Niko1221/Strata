@@ -67,15 +67,53 @@ class FatalGpuRestart(unittest.TestCase):
     def test_the_request_in_flight_fails_as_an_engine_death_not_a_bad_request(self):
         eng = types.SimpleNamespace(last_err=None, ended=False)
         with self.assertRaises(S.EngineDied) as cm:
-            S.StrataEngine._raise_if_fatal_gpu(eng, "ERR fatal GPU error: cudaStreamSynchronize(s): an illegal memory access was encountered")
+            S.StrataEngine._raise_if_engine_ending_error(eng, "ERR fatal GPU error: cudaStreamSynchronize(s): an illegal memory access was encountered")
         self.assertIn("illegal memory access", str(cm.exception))
         self.assertTrue(eng.ended)                                  # the next request starts the engine at once
         self.assertTrue(eng.last_err.startswith("fatal GPU error"))
 
     def test_an_ordinary_engine_error_stays_a_bad_request(self):
         eng = types.SimpleNamespace(last_err=None, ended=False)
-        S.StrataEngine._raise_if_fatal_gpu(eng, "ERR the prompt (9 tokens) and max_new 5 are more than the context 8")   # no exception
+        S.StrataEngine._raise_if_engine_ending_error(eng, "ERR the prompt (9 tokens) and max_new 5 are more than the context 8")   # no exception
         self.assertFalse(eng.ended)
+
+    def test_q4_lite_forward_fault_ends_engine_and_counts_as_fatal_gpu(self):
+        eng = types.SimpleNamespace(last_err=None, ended=False, q4s_engine=True)
+        with self.assertRaises(S.EngineDied) as cm:
+            S.StrataEngine._raise_if_engine_ending_error(eng, "ERR forward: logits D2H: an illegal memory access was encountered")
+        self.assertIn("illegal memory access", str(cm.exception))
+        self.assertTrue(eng.ended)
+        self.assertTrue(eng.last_err.startswith("fatal GPU error:"))
+        svc = stand_in(123, eng.last_err)
+        svc.FATAL_GPU_MAX = S.Service.FATAL_GPU_MAX
+        svc.FATAL_GPU_WINDOW_S = S.Service.FATAL_GPU_WINDOW_S
+        self.note(svc)
+        self.assertEqual(len(svc._fatal_gpu_times), 1)
+
+    def test_other_q4_forward_failure_is_an_engine_death_but_not_a_gpu_fault(self):
+        eng = types.SimpleNamespace(last_err=None, ended=False, q4s_engine=True)
+        with self.assertRaises(S.EngineDied) as cm:
+            S.StrataEngine._raise_if_engine_ending_error(eng, "ERR forward: model computation failed")
+        self.assertIn("model computation failed", str(cm.exception))
+        self.assertTrue(eng.ended)
+        self.assertFalse(eng.last_err.startswith("fatal GPU error"))
+
+    def test_other_sticky_q4_device_faults_use_the_fatal_gpu_breaker(self):
+        for reason in ("unspecified launch failure", "device-side assert triggered", "misaligned address",
+                       "an illegal instruction was encountered"):
+            with self.subTest(reason=reason):
+                eng = types.SimpleNamespace(last_err=None, ended=False, q4s_engine=True)
+                with self.assertRaises(S.EngineDied):
+                    S.StrataEngine._raise_if_engine_ending_error(eng, f"ERR forward: {reason}")
+                self.assertTrue(eng.ended)
+                self.assertTrue(eng.last_err.startswith("fatal GPU error:"))
+
+    def test_non_q4_forward_error_and_q4_request_refusal_are_unchanged(self):
+        for is_q4, line in ((False, "ERR forward: an illegal memory access was encountered"),
+                            (True, "ERR GEN: unsupported key hold")):
+            eng = types.SimpleNamespace(last_err=None, ended=False, q4s_engine=is_q4)
+            S.StrataEngine._raise_if_engine_ending_error(eng, line)
+            self.assertFalse(eng.ended)
 
 
 if __name__ == "__main__":

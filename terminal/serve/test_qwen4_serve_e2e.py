@@ -190,6 +190,16 @@ class Serve(unittest.TestCase):
         self.assertEqual(out["choices"][0]["message"]["content"], "ok")
         self.assertEqual(out["choices"][0]["finish_reason"], "stop")
 
+    def test_a_failed_forward_returns_503_and_the_next_request_restarts(self):
+        h = self.run_harness(env={"Q4S_MOCK_FORWARD_ONCE": "1"})
+        body = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}
+        code, error = post_error(h.base + "/v1/chat/completions", body)
+        self.assertEqual(code, 503, error)
+        self.assertEqual(error["error"]["type"], "server_error")
+        self.assertIn("illegal memory access", error["error"]["message"])
+        self.assertEqual(ask(h)["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(len(h.gens()), 2)
+
     def test_the_start_line_has_only_the_flags_the_engine_takes(self):
         h = self.run_harness(extra_args=["--mtp", "/nowhere/m.strata", "--vision", "/nowhere/v.strata", "--pool-workers", "4", "--spec", "3", "--kv", "int8"])
         ask(h)                                                         # the mock exits 2 on an unknown flag: it answered, so none went through
