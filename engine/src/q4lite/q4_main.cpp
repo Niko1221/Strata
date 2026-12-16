@@ -12,6 +12,9 @@
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/core/q4_arch_switch.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -728,8 +731,13 @@ int main(int argc, char** argv) {
             const bool rdna_ple_mmap = gpu::rdna23_check_device(o.device).active && !std::getenv("STRATA_RDNA23_NO_PLE_MMAP");
             if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap" || rdna_ple_mmap || halo_mmap_ple)) {
                 std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", ple.locked() ? "locked" : "mapped", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
+#ifdef STRATA_RTX30_CUDA
+            } else if ((bw::enabled(o.device) || strata::core::rtx30_q4_active(o.device)) && o.ple_io != "ram") {
+                // On Blackwell / RTX 30 containers with RLIMIT_MEMLOCK=0, keep OS page-cached mmap in RAM instead of O_DIRECT SSD reads (-2.7 ms/round!)
+#else  // not STRATA_RTX30_CUDA: the base text
             } else if (bw::enabled(o.device) && o.ple_io != "ram") {
                 // On Blackwell containers with RLIMIT_MEMLOCK=0, keep OS page-cached mmap in RAM instead of O_DIRECT SSD reads (-2.7 ms/round!)
+#endif  // STRATA_RTX30_CUDA
                 ple.close();
                 rio.lock = false;
                 if (ple.open(o.ple, perr, rio)) {

@@ -50,6 +50,15 @@ if(STRATA_BUILD_TESTS)
   add_executable(r9700_switch_test src/core/r9700_switch_test.cpp)   # STRATA_R9700_Q4: unset = exact on a validated R9700 (strata), =0 off, =1 fast; q4-lite stays off
   target_include_directories(r9700_switch_test PRIVATE include src/q4lite)
   add_test(NAME r9700_switch_test COMMAND r9700_switch_test)
+  add_executable(rtx30_switch_test src/core/rtx30_switch_test.cpp)   # STRATA_RTX30_Q4: off by default, =1 fast, _EXACT=1 exact, guarded strictly on discrete NVIDIA sm_86
+  target_include_directories(rtx30_switch_test PRIVATE include)
+  add_test(NAME rtx30_switch_test COMMAND rtx30_switch_test)
+  add_executable(rtx30_firstuse_test src/core/rtx30_firstuse_test.cpp)   # PR 2: sm_86 lazy module loading + headroom + sync GEMM warmup guard
+  target_include_directories(rtx30_firstuse_test PRIVATE include)
+  add_test(NAME rtx30_firstuse_test COMMAND rtx30_firstuse_test)
+  add_executable(rtx30_serving_policy_test src/core/rtx30_serving_policy_test.cpp)   # PR 12/13/14: decode-first fairness, lazy slot/pinned pool, explicit admission
+  target_include_directories(rtx30_serving_policy_test PRIVATE include)
+  add_test(NAME rtx30_serving_policy_test COMMAND rtx30_serving_policy_test)
   add_executable(gfx11_extra_test src/core/gfx11_extra_test.cpp src/core/arch_defaults.cpp)   # discrete RDNA3 (gfx1100/1101/1102) defaults and off switches
   target_include_directories(gfx11_extra_test PRIVATE include)
   add_test(NAME gfx11_extra_test COMMAND gfx11_extra_test)

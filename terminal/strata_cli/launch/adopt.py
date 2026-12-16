@@ -344,10 +344,10 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         mtp_rt = next((p for p in (d / qwen4_family.gguf_mtp_rt_name(model) for d in places) if p.exists()), None)
         pack = Path(data_dir) / 'packs' / tag
         profile = folder / qwen4_family.GGUF_PROFILE_FILE
-        if not profile.is_file():
-            try:
-                qwen4_family.write_uniform_profile(profile)
-            except OSError:
+        try:
+            qwen4_family.ensure_gguf_profile(profile, backend=backend)
+        except OSError:
+            if not profile.is_file():
                 profile = None
         # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
         args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, kv=kv, backend=backend, vram_gb=vram_gb or None, ram_gb=ram_gb or None)

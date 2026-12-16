@@ -13047,9 +13047,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
     ok("pictures: " + (f"on ({mmproj.name})" if mmproj is not None else "off"))
-    profile = (folder if (folder / qwen4_family.GGUF_PROFILE_FILE).is_file() else prep) / qwen4_family.GGUF_PROFILE_FILE     # the uniform expert profile the engine wants beside the pack (81,944 B)
-    if not profile.is_file():
-        qwen4_family.write_uniform_profile(profile)
+    folder_profile = folder / qwen4_family.GGUF_PROFILE_FILE
+    if folder_profile.is_file() and (prep != folder and (str(backend or "cuda").strip().lower() != "cuda" or not qwen4_family.is_uniform_profile_file(folder_profile))):
+        profile = folder_profile
+    else:
+        profile = (folder if prep == folder else prep) / qwen4_family.GGUF_PROFILE_FILE
+        qwen4_family.ensure_gguf_profile(profile, backend=backend)
     reader = Path(eng) / VEXE
     if mmproj is not None and not reader.is_file():
         warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")

@@ -56,8 +56,14 @@
 #include "strata/core/q4_opt.hpp"
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#ifdef STRATA_RTX30_CUDA
+#include <cuda_runtime.h>
+#endif  // STRATA_RTX30_CUDA
 #include "strata/core/nv8211.hpp"
 #endif
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 namespace {
 // REVIEW-NV M3: the #8211 batch-window widths (grouped GDN recurrences of any width up to kVerifyMaxT slot runs, attention rows up to
 // kAttnRowsMax = 16 in one launch) only on a CUDA card of the strata/core/nv8211.hpp table; HIP (gfx1100 / gfx1151 set
@@ -290,8 +296,18 @@ inline bool g_qfuse_hc() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
+#ifdef STRATA_RTX30_CUDA
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_GRAPH_PRIO");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    if (env >= 0) return env != 0;
+    return strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_GRAPH_PRIO", true);
+#else  // not STRATA_RTX30_CUDA: the base text
     static const bool on = [] { const char* v = std::getenv("STRATA_GRAPH_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
+#endif  // STRATA_RTX30_CUDA
 #endif
 }
 // STRATA_GRAPH_PRIO: the capture and graph queries by CUDA version (13 renamed the edge-data forms: the same split as
@@ -357,6 +373,12 @@ inline bool route_window_on() {
     const char* v = std::getenv("STRATA_ROUTE_WIN");
 #if defined(STRATA_HIP_GFX906)
     return v == nullptr || v[0] != '0';
+#elif defined(STRATA_USE_HIP)
+    // HIP (AMD-ONE): on by default as on gfx906.  The batched routing is bitwise the per-token calls (route_window_parity),
+    // and on the Qwen4 Q4S route it is what made R9700 EXACT faster than stock (bisect: without it EXACT ran x0.88-0.94).
+    // STRATA_ROUTE_WIN=0, or STRATA_R9700_Q4_ROUTE_WIN=0 under the R9700 switch, turns it off.
+    if (v != nullptr) return v[0] != '0';
+    return !strata::core::r9700_q4_active() || strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_WIN", true);
 #else
     if (v != nullptr) return v[0] == '1';
     return strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_WIN", true);
@@ -1689,7 +1711,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 }
             }
             all_resident_ = all_ok;
+#ifdef STRATA_RTX30_CUDA
+            if (all_ok) {
+                strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
+                if (head_ != nullptr && head_->bitplane() == nullptr &&
+                    strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_VHEAD", true)) {
+                    (void) head_->ensure_bitplane(2048ull << 20);
+                }
+            }
+#else  // not STRATA_RTX30_CUDA: the base text
             if (all_ok) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
+#endif  // STRATA_RTX30_CUDA
             else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
         } else
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
@@ -2228,10 +2260,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // below (the norms divide at run time as its norms do; the history advances token by token), which also
             // writes the commit's history snapshots.  Scratch: layer 0's expert rows, combined by now, and the
             // hyper-connection read's `lo_`, which the read below rewrites.
+#ifdef STRATA_RTX30_CUDA
+            static const int ple_post_env_tri = [] {
+#else  // not STRATA_RTX30_CUDA: the base text
             static const bool ple_post_env = [] {
+#endif  // STRATA_RTX30_CUDA
                 const char* e = std::getenv("STRATA_DF_PLE");
+#ifdef STRATA_RTX30_CUDA
+                if (e == nullptr || e[0] == '\0') return -1;
+                return std::atoi(e) != 0 ? 1 : 0;
+#else  // not STRATA_RTX30_CUDA: the base text
                 return e != nullptr && std::atoi(e) != 0;
+#endif  // STRATA_RTX30_CUDA
             }();
+#ifdef STRATA_RTX30_CUDA
+            const bool ple_post_env = (ple_post_env_tri >= 0)
+                ? (ple_post_env_tri != 0)
+                : strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_DF_PLE", true);
+#endif  // STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
                                   (ple_post_env || tree_rec_);
@@ -3185,7 +3231,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
 #if !defined(STRATA_GPU_METAL)
+#ifdef STRATA_RTX30_CUDA
+                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::rtx30_q4_tree_exact())) {
+#else  // not STRATA_RTX30_CUDA: the base text
                     if (tree_rec_ && strata::core::r9700_q4_tree_exact()) {
+#endif  // STRATA_RTX30_CUDA
                         // Exact per-node intra-window QSA block scoring & remapping along each node's ancestor path:
                         // fixes pos0 > 2048 divergence where newly completed 4-token blocks inside the tree window
                         // were previously unscored. Leaves st.idx_tail and st.idx_pooled untouched.
@@ -6523,8 +6573,13 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
     err = "verify: run_tree16 is not supported on Metal";
     return false;
 #else
+#ifdef STRATA_RTX30_CUDA
+    if (!strata::core::r9700_q4_active() && !strata::core::rtx30_q4_active()) {
+        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_RTX30_Q4=1 on sm_86";
+#else  // not STRATA_RTX30_CUDA: the base text
     if (!strata::core::r9700_q4_active()) {
         err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201";
+#endif  // STRATA_RTX30_CUDA
         return false;
     }
     if (T < 2 || T > strata::spec::TreePlan16::kMaxT || T > max_t_ || T > tree.T) {
@@ -6553,8 +6608,13 @@ bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) 
     return false;
 #else
     const OnDevice on_device(device_);
+#ifdef STRATA_RTX30_CUDA
+    if (!strata::core::r9700_q4_active() && !strata::core::rtx30_q4_active()) {
+        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_RTX30_Q4=1 on sm_86";
+#else  // not STRATA_RTX30_CUDA: the base text
     if (!strata::core::r9700_q4_active()) {
         err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201";
+#endif  // STRATA_RTX30_CUDA
         return false;
     }
     if (n_keep < 1 || n_keep > last_t_ || n_keep > kTreeCap || path == nullptr) {

@@ -72,22 +72,31 @@ class Which(unittest.TestCase):
         self.assertTrue(r.drafting_plan_line().startswith("Drafting: MTP sidecar"))
 
     def test_the_setup_arguments_name_the_choices_setup_reads(self):
-        r = runner_for(FAM, model="Balanced", context=32768, vision="off", ple="q8", loop="on", mtp="off")
-        r._catalog = mock.Mock()
-        r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
-        r.feed = None
-        r.move_data = False
-        r.existing_data_dir = lambda: None
-        r.installed_card_args = lambda: []
-        with mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
-            args = r.setup_args()
-        self.assertEqual(value(args, "--family"), FAM)
-        self.assertEqual(value(args, "--model"), "Balanced")
-        self.assertEqual(value(args, "--ple"), "q8")
-        self.assertEqual(value(args, "--loop"), "on")
-        self.assertEqual(value(args, "--mtp"), "off")
-        for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
-            self.assertNotIn(flag, args)
+        for plat in ("linux", "win32", "darwin"):
+            r = runner_for(FAM, model="Balanced", context=32768, vision="off", ple="q8", loop="on", mtp="off")
+            r._catalog = mock.Mock()
+            r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+            r.feed = None
+            r.move_data = False
+            r.existing_data_dir = lambda: None
+            r.installed_card_args = lambda: []
+            with (
+                mock.patch.object(R.sys, "platform", plat),
+                mock.patch.object(R.Runner, "intel_chosen", return_value=False),
+                mock.patch.object(R.Runner, "intel_route_here", return_value=False),
+            ):
+                args = r.setup_args()
+            self.assertEqual(value(args, "--family"), FAM, plat)
+            self.assertEqual(value(args, "--model"), "Balanced", plat)
+            if plat == "darwin":
+                self.assertIsNone(value(args, "--ple"), plat)
+                self.assertIsNone(value(args, "--loop"), plat)
+            else:
+                self.assertEqual(value(args, "--ple"), "q8", plat)
+                self.assertEqual(value(args, "--loop"), "on", plat)
+            self.assertEqual(value(args, "--mtp"), "off", plat)
+            for flag in ("--drafter", "--draft-vocab", "--kv", "--backend"):
+                self.assertNotIn(flag, args, plat)
 
     def test_the_drafting_word_is_the_mtp_question_at_a_first_install(self):
         """Docker's DRAFTING=mtp (`--drafting mtp`) with no --mtp and no run config yet: setup must hear --mtp on, or it reads auto and defers the draft layer

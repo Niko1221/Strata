@@ -16,6 +16,9 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -33,6 +36,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/rtx30_q4.hpp"
+#endif  // STRATA_RTX30_CUDA
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -8512,7 +8518,12 @@ static bool sh9_dev_cc_ok() {
 
 static bool iq3_sh9_env() {
     const char* v = std::getenv("STRATA_IQ3_SH9");
+#ifdef STRATA_RTX30_CUDA
+    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    return strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_IQ3_SH9", true);
+#else  // not STRATA_RTX30_CUDA: the base text
     return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+#endif  // STRATA_RTX30_CUDA
 }
 
 static bool iq3_sh9_nt512_ok(bool iq_en) {

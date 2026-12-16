@@ -79,6 +79,30 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
 /// Required scratch bytes for `dense_i8_tc_prefill` (holds quantized `block_q8_1` rows for `T` tokens of width `K`).
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 
+#ifdef STRATA_RTX30_CUDA
+/// Explicit status separating pre-launch unsupport from CUDA launch failures (never mask launch errors as fallback).
+enum class DenseI8PrefillStatus : int {
+    Unsupported = 0,
+    Submitted = 1,
+    CudaError = 2,
+};
+
+/// Quantize contiguous FP16 activations `X_f16[T, K]` into `block_q8_1` buffer `xq_out` (`xq_bytes` >= `dense_i8_tc_prefill_scratch_bytes(T, K)`).
+DenseI8PrefillStatus dense_i8_tc_prefill_quantize_x(const uint16_t* X_f16, int64_t T, int64_t K,
+                                                    void* xq_out, size_t xq_bytes, void* stream);
+
+/// Prompt prefill INT8 TC GEMM consuming pre-quantized `block_q8_1` activations `xq` (for shared-input reuse across
+/// projections sharing one proven-identical normalized activation buffer within the same hyper-connection step).
+DenseI8PrefillStatus dense_i8_tc_prefill_from_q8(const void* xq, int ggml_type, const void* W_blocks, float* Y,
+                                                 int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+                                                 void* stream);
+
+/// Prompt prefill INT8 TC GEMM with explicit status separation (Unsupported vs Submitted vs CudaError).
+DenseI8PrefillStatus dense_i8_tc_prefill_ex(const uint16_t* X_f16, int ggml_type, const void* W_blocks, float* Y,
+                                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+                                            void* scratch, size_t scratch_bytes, void* stream);
+
+#endif  // STRATA_RTX30_CUDA
 /// Prompt prefill INT8 TC GEMM: Y[T, N] (stride `ldy`) = beta * Y + X_f16[T, K] * W_blocks[N, K]^T.
 /// Uses `scratch` (at least `dense_i8_tc_prefill_scratch_bytes(T, K)` bytes, e.g. Gemm's existing FP16 scratch).
 /// Returns true if launched; false if caller should fall back to `dequant_f16 + cuBLAS`.
