@@ -9639,7 +9639,19 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         std::exit(1);
     }
     bool q8 = false;
-    if (fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8)) return q8;
+    if (n_tok <= 64) {
+        if (fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8)) return q8;
+    } else {
+        bool all_ok = true, all_q8 = true;
+        for (int c0 = 0; c0 < n_tok && all_ok; c0 += 64) {
+            const int ct = n_tok - c0 < 64 ? n_tok - c0 : 64;
+            bool q8_s = false;
+            all_ok = fused_gr_q8_wide(a + c0, ct, xn_scratch + (size_t) c0 * D, stream,
+                                      c0 == 0 ? stamp_buf : nullptr, stamp_i0, &q8_s);
+            all_q8 = all_q8 && q8_s;
+        }
+        if (all_ok) return all_q8;
+    }
     for (int c0 = 0; c0 < n_tok; c0 += kFusedGrMaxT) {
         const int ct = n_tok - c0 < kFusedGrMaxT ? n_tok - c0 : kFusedGrMaxT;
         FusedGrArgs s[kFusedGrMaxT];
