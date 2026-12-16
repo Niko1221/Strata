@@ -8,7 +8,7 @@ reduced during the migration.
 Native today: `--version`, `--native-status`, `complete` (bash/zsh/fish from `grammar.json`), `install`
 (a source checkout's setup.py launcher), `connection list|show|create|set` and `config show` (the saved monitor connections on POSIX), `status --json`, `monitor --once --json`, `logs --json` (one-shot) and `models list --served --json` (version 1 telemetry, with an explicit address or saved connection), `topo` (when the engine program is named by `--exe`, `$STRATA_TOPO_EXE` or a source checkout), `presets list|show|apply|rename|delete|undo|export` (the saved tuning presets), and
 `hub` — the Hugging Face model and harness-adapter browser and downloader (`hub list`, `hub files`, `hub download`,
-`hub use`).
+`hub use`), and the `connect` harness list (the app-specific config generators keep the Python path).
 
 ```sh
 cd terminal/crates/strata-cli

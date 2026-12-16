@@ -24,6 +24,7 @@ so the feature set does not shrink while the migration is in progress.
 | `strata monitor --once --output json` | Native when JSON output is requested and the address is explicit or in the environment: the same one-shot snapshot as status, with the interval/requests checks and the JSON-requires-`--once` error. Human output, the interactive monitor and the running-launch lookup keep the Python path. |
 | `strata logs --output json` (one-shot) | Native for the same server shape: same activity feed and JSON/human-rule errors. `--follow`, JSONL streaming, the human formatter and the running-launch lookup keep the Python path. |
 | `strata models list --served --output json` | Native for the same server shape, including the `--install-dir` refusal and the empty-model row rule. Local installed-model listing and human output keep the Python path. |
+| `strata connect` (no harness) | Native: the app/harness table in its human and `--output json` forms. A named harness, `--check`, `--write` and the connection flags keep the Python path. |
 | `strata presets list\|show` | Native: reads the saved tuning presets, filters by model, and prints the same summaries, notices and JSON as Python. |
 | `strata presets apply\|rename\|delete\|undo\|export` | Native on POSIX: the same preset edits, history, atomic files and JSON/human messages as Python; the remaining presets subcommands keep the Python path. |
 

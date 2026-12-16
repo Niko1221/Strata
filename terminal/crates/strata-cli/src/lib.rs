@@ -2,6 +2,7 @@
 pub mod app;
 pub mod client;
 pub mod completion;
+pub mod connect;
 pub mod connection;
 pub mod hub;
 pub mod install;

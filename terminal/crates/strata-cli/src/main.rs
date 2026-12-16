@@ -7,7 +7,7 @@
 //! path a command took to stderr.
 //!
 //! Native today: `--version`, `--native-status`, `complete`, `install`, `hub` (the Hugging Face model and harness-adapter
-//! browser and downloader), the connection/config family on POSIX, the one-shot machine snapshot commands `status --json`,
+//! browser and downloader), the connect harness list, the connection/config family on POSIX, the one-shot machine snapshot commands `status --json`,
 //! `monitor --once --json`, `logs --json` and `models list --served --json` for a version 1 telemetry server, `topo` (with
 //! an explicit, environment or source-checkout `strata-topo`), and
 //! `presets list|show|apply|rename|delete|undo|export`. Every other argument is
@@ -18,7 +18,8 @@ use std::env;
 use std::ffi::OsString;
 use std::process::ExitCode;
 use strata_cli::{
-    app, completion, connection, hub, install, logs, models, monitor, presets, status, topo,
+    app, completion, connect, connection, hub, install, logs, models, monitor, presets, status,
+    topo,
 };
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
@@ -46,6 +47,7 @@ fn main() -> ExitCode {
         Some("install") => install::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("connection") => connection::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("config") => connection::run(&args[..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("connect") => connect::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("presets") => presets::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("topo") => topo::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("status") => status::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
