@@ -169,9 +169,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
                    help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
-    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
-                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
-                        "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
+    g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8|default|bf16",
+                   help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. Compact / Balanced / Ultra: q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
+                        "when the RAM holds it. The kquants builds and GSQ-RCO-IQ3_S: default (their own table) or bf16 (full precision, 41 GB more download; kept for later runs). "
+                        "The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
     g.add_argument("--tier", type=_tier, metavar="auto|A|B|C",
                    help="Ling-3.2-Air only: where its experts live. auto (the default) lets Strata choose from your video memory, RAM and disk; A = all in video memory, "
                         "B = the hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")
@@ -1288,6 +1289,17 @@ def _connect_write(harness, out, a, machine: bool):
             return results, 1, f"Could not write {path}: {exc.strerror or exc}."
     return results, 0, ("Dry run: nothing was written." if dry_run else None)
 
+def _connect_vision(url: str, model: str) -> bool:
+    from strata_cli.client import ClientError, Endpoint
+    from strata_cli.launch.harness import server_root
+
+    try:
+        health = Endpoint(server_root(url), timeout=1.0).get("/health")
+    except (ClientError, ValueError):
+        return False
+    return health.get("service") == "strata" and health.get("model") == model and health.get("images") is True
+
+
 def run_connect(a: argparse.Namespace) -> int:
     from strata_cli.launch import harness
     machine = a.output == "json"
@@ -1315,7 +1327,7 @@ def run_connect(a: argparse.Namespace) -> int:
     key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
     model = a.model or info.get("model") or "strata"
     context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context)
+    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
     out = harness.render(h, tgt)
     shown_key = key if a.show_key else None
     if machine:

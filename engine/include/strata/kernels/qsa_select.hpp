@@ -35,6 +35,32 @@ struct QsaScoreRows {
 /// keys; the same arithmetic in the same order: bit-identical scores).
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+
+struct QsaScoreKeys {
+    const float* pooled;
+    const float* dead;
+};
+
+/// A wide attention window can exceed the score kernel's fixed argument capacity.
+/// Keep the row indices absolute for split windows and run top-k once after all chunks.
+template <class Keys>
+inline void qsa_block_scores_window(int begin, int end, Keys keys, const float* q_idx, const int32_t* steps,
+                                    int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    for (int first = begin; first < end; ) {
+        QsaScoreRows rows;
+        constexpr int capacity = sizeof(rows.pooled) / sizeof(rows.pooled[0]);
+        rows.n = end - first < capacity ? end - first : capacity;
+        for (int i = 0; i < rows.n; ++i) {
+            const auto key = keys(first + i);
+            rows.pooled[i] = key.pooled;
+            rows.dead[i] = key.dead;
+        }
+        qsa_block_scores_rows(rows, q_idx + first * s.idx_n_head * s.idx_dim, steps + first * kStepCount,
+                              rows.n, max_blocks, s, scores + first * max_blocks, stream);
+        first += rows.n;
+    }
+}
+
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                       int64_t active_blocks = -1);   ///< perf-review C-1: > 0 launches only this many blocks (the
@@ -153,7 +179,8 @@ int64_t qsa_lsa_bucket_blocks(int64_t n_kv, int64_t max_blocks);
 uint64_t qsa_lsa_scratch_bytes(int64_t nq);
 bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                           int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
-                          void* stream, int64_t active_blocks, void* scratch = nullptr, uint64_t scratch_bytes = 0);
+                          void* stream, int64_t active_blocks, void* scratch = nullptr, uint64_t scratch_bytes = 0,
+                          int64_t pooled_prep_blocks = 0);
 
 /// PR 3.3 (--qsa-lsa / STRATA_QSA_WARD_LSA): Opt-in Semantic Mutual-NN Ward Clustering.
 /// Explicitly opt-in ONLY (default OFF even under STRATA_Q4_ARCH=1; disabled in EXACT mode).
