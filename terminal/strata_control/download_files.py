@@ -18,21 +18,17 @@ import sys
 from pathlib import Path
 
 
-def file_key(spec: dict, f: dict):
-    parts = str(f.get("key") or "").split("|")
-    return (parts[0], parts[1], parts[2]) if len(parts) >= 4 else (spec.get("family"), spec.get("model"), f.get("role"))
-
-
 def urls_for(setup, spec: dict, f: dict) -> list[str]:
     """Where one file of a scan comes from, from its key "family|model|role|name" (the sources are the product's own tables, never in the scan's output)."""
-    family, model, role = file_key(spec, f)
+    parts = str(f.get("key") or "").split("|")
+    family, model, role = (parts[0], parts[1], parts[2]) if len(parts) >= 4 else (spec.get("family"), spec.get("model"), f.get("role"))
     name = f["name"]
     try:
         from strata_control import qwen4_family
         if family == qwen4_family.FAMILY:
-            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp"):
+            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp", *(o["role"] for o in qwen4_family.GGUF_PLE_OPTIONS.values())):
                 return list(setup.qwen4_gguf_urls(role, model))
-            return []
+            return list(setup.qwen4_repo_plan(name)[0])         # the hosts in the order of the Download source setting (see plain_qwen4_repo_file)
         own = (getattr(setup, "OWN_PATH_FAMILIES", None) or {}).get(family)
         if own:
             base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
@@ -52,20 +48,16 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
     return []
 
 
-def download_one(setup, spec: dict, f: dict, dest: Path) -> bool:
-    """Use setup's pack downloader so queued files get the same source choice, resume and hash checks as an install."""
-    from strata_control import qwen4_family
-    if file_key(spec, f)[0] == qwen4_family.FAMILY and f["name"] in qwen4_family.FILES:
-        return setup.qwen4_pack_download(f["name"], dest)
-    urls = urls_for(setup, spec, f)
-    for i, url in enumerate(urls):
-        try:
-            setup.download(url, dest, f["name"])
-            return True
-        except SystemExit:
-            if i + 1 == len(urls):
-                raise
-    return False
+def plain_qwen4_repo_file(spec: dict, f: dict) -> bool:
+    """Is this file one of the Qwen4-35B-A3B repo files (a .strata tier, the sidecars, the PLE tables, Loop), which setup.qwen4_download fetches from its model hosts in the order of the
+    Download source setting (a host that fails or serves the wrong bytes hands over to the next, a .part goes on there)?  Not Unsloth's GGUF builds: those have their own two-host plan."""
+    parts = str(f.get("key") or "").split("|")
+    family, model = (parts[0], parts[1]) if len(parts) >= 4 else (spec.get("family"), spec.get("model"))
+    try:
+        from strata_control import qwen4_family
+        return family == qwen4_family.FAMILY and model not in qwen4_family.GGUF_BUILDS and f.get("name") in qwen4_family.FILES
+    except Exception:                                     # noqa: BLE001
+        return False
 
 
 def main(spec_path: str) -> int:
@@ -82,14 +74,33 @@ def main(spec_path: str) -> int:
             setup.event("file", name=f["name"], state="done")
             continue
         setup.own_files_in(dest.parent)                   # finish marks in Strata's marks/, not beside the file
+        urls = urls_for(setup, spec, f)
+        if not urls:
+            setup.event("error", message=f"No download source for {f['name']}.", kind="no_source")
+            return 2
         setup.event("file", name=f["name"], state="downloading")
-        try:
-            if not download_one(setup, spec, f, dest):
-                setup.event("error", message=f"No download source for {f['name']}.", kind="no_source")
-                return 2
-            if f.get("sha256") and f.get("bytes"):
-                setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False)
-        except SystemExit:
-            return 1
+        last = None
+        if plain_qwen4_repo_file(spec, f) and hasattr(setup, "qwen4_download") and f.get("bytes") and f.get("sha256"):
+            try:
+                setup.qwen4_download(f["name"], dest, f["name"], size=int(f["bytes"]), sha=str(f["sha256"]))
+            except SystemExit:
+                return 1
+        else:
+            for i, url in enumerate(urls):
+                try:
+                    setup.download(url, dest, f["name"])
+                    last = None
+                    break
+                except SystemExit as exc:                 # fail() ended this source: the next one gets its turn
+                    last = exc
+            if last is not None:
+                return 1
+        if f.get("sha256") and f.get("bytes"):
+            alt = tuple(str(x) for x in (f.get("alt_sha256") or ()))
+            note = f"  {f['name']} is an earlier published revision (identical trunk); it is used as it is" if alt else None
+            try:
+                setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False, also=alt, also_note=note)
+            except SystemExit:
+                return 1
         setup.event("file", name=f["name"], state="done")
     return 0

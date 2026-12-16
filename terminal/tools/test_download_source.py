@@ -1,5 +1,5 @@
 """Tests for the Download source (owner 2026-12-04): Automatic measures Hugging Face and ModelScope and uses the faster one for the files both hold
-pinned identical (the Qwen4 Strata packs, GGUFs and draft layer), falls back (or switches) to the other on an error or a crawl, keeps the SHA-256 pin on both,
+pinned identical (the Qwen4 GGUFs and draft layer), falls back (or switches) to the other on an error or a crawl, keeps the SHA-256 pin on both,
 says what it chose and why, and honours the person's setting (Automatic / Hugging Face / ModelScope).
 
     python -m unittest tools.test_download_source
@@ -238,18 +238,26 @@ class Plan(unittest.TestCase):
         urls = self.urls()
         with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: 6 * MB if "huggingface" in url else 104 * MB):
             order, mirrors, switch = setup.qwen4_auto_plan(urls, "shard1", "UD-Q4_K_XL", 24_719_106_144)
+            s2_urls = setup.qwen4_gguf_urls("shard2", "UD-Q4_K_XL")
+            s2_order, s2_mirrors, s2_switch = setup.qwen4_auto_plan(s2_urls, "shard2", "UD-Q4_K_XL", 11_520_258_240)
         self.assertTrue(order[0].startswith("https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/master/UD-Q4_K_XL/"), order)
         self.assertTrue(order[1].startswith("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"), order)
-        self.assertEqual(set(mirrors), set(order))                                           # a .part continues from either
+        self.assertEqual(mirrors, ())                                                        # shard1 differs in blk.40 between HF 252c8a4e and ModelScope 0cf55b45: no cross-host .part stitching
         self.assertIsNone(switch)                                                            # the fast one is first: no switch toward the slow one
+        self.assertEqual(set(s2_mirrors), set(s2_order))                                     # byte-identical PLE shard2 keeps cross-host .part continuation
+        self.assertIsNone(s2_switch)
 
     def test_automatic_on_a_fast_hugging_face_keeps_it_and_may_switch_to_a_faster_modelscope(self):
         urls = self.urls()
         rates = {"huggingface": 50 * MB, "modelscope": 60 * MB}
         with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: rates["huggingface" if "huggingface" in url else "modelscope"]):
             order, mirrors, switch = setup.qwen4_auto_plan(urls, "shard1", "UD-Q4_K_XL", 24_719_106_144)
+            s2_urls = setup.qwen4_gguf_urls("shard2", "UD-Q4_K_XL")
+            s2_order, s2_mirrors, s2_switch = setup.qwen4_auto_plan(s2_urls, "shard2", "UD-Q4_K_XL", 11_520_258_240)
         self.assertTrue(order[0].startswith("https://huggingface.co/"))
-        self.assertEqual(switch, 30 * MB)                                                    # half of what the other measured
+        self.assertIsNone(switch)                                                            # shard1: the hosts hold different bytes, a switch would start the file again
+        self.assertTrue(s2_order[0].startswith("https://huggingface.co/"))
+        self.assertEqual(s2_switch, 30 * MB)                                                 # half of what the other measured (byte-identical file: the .part goes on)
 
     def test_the_settings_other_than_automatic_measure_nothing(self):
         urls = self.urls()
@@ -287,6 +295,12 @@ class StrataPacks(unittest.TestCase):
     name = "Qwen4-35B-A3B-Compact.strata"
     remote = "Qwen4-35B-A3B-Compact-v3.strata"
     repo = "strata-engine/Qwen4-35B-A3B-Strata"
+    ms = f"https://mirror.example/models/{repo}/resolve/master"
+
+    def setUp(self):
+        cache = mock.patch.multiple(setup, _REPO_RATES={}, _REPO_SAID=set())
+        cache.start()
+        self.addCleanup(cache.stop)
 
     def test_saved_source_reaches_the_compact_download(self):
         # The app writes the choice beside STRATA_SETTINGS_FILE. Serve a tiny pinned pack locally, with HF unreachable.
@@ -307,24 +321,13 @@ class StrataPacks(unittest.TestCase):
                     return real_open(req, **kw)
 
                 with clean_env(STRATA_SETTINGS_FILE=str(root / "settings.json"), MODELSCOPE_ENDPOINT=endpoint, STRATA_QWEN4_SOURCE=""), \
-                        mock.patch.object(setup, "_SOURCE_PICK", {}), mock.patch.object(setup, "_open_net", open_net), \
+                        mock.patch.object(setup, "REPO_PROBE_MIN", 0), mock.patch.object(setup, "_open_net", open_net), \
                         mock.patch.object(DS, "measure", side_effect=[None, 20 * MB]) as measure, \
                         mock.patch.dict(qwen4_family.FILES, {self.name: base.pin_of(base.DATA)}):
                     dst = setup.qwen4_fetch(None, self.name, root, False)
                 self.assertEqual(dst.read_bytes(), base.DATA)
                 self.assertEqual(set(seen), {ms})
                 self.assertEqual([call.args[0] for call in measure.call_args_list], [hf, ms] if setting == "auto" else [])
-
-    def test_fallback_keeps_the_pin_and_the_two_addresses_for_resume(self):
-        with clean_env(STRATA_SOURCE="modelscope", STRATA_QWEN4_SOURCE=""), fresh_choice() as home, \
-                mock.patch.object(setup, "download", side_effect=[SystemExit(1), None]) as download, mock.patch.object(setup, "verify_sha256"):
-            setup.qwen4_fetch(None, self.name, home, False)
-        ms = f"https://www.modelscope.cn/models/{self.repo}/resolve/master/{self.remote}"
-        hf = f"{HF_HOST}/{self.repo}/resolve/main/{self.remote}"
-        self.assertEqual([c.args[0] for c in download.call_args_list], [ms, hf])
-        for call in download.call_args_list:
-            self.assertEqual(set(call.kwargs["mirrors"]), {ms, hf})
-            self.assertEqual(call.kwargs["expect"], qwen4_family.FILES[self.name])
 
     def test_explicit_hf_and_private_source_do_not_probe(self):
         for env, base_url in [({"STRATA_SOURCE": "huggingface", "STRATA_QWEN4_SOURCE": ""}, f"{HF_HOST}/{self.repo}/resolve/main"),
@@ -336,28 +339,57 @@ class StrataPacks(unittest.TestCase):
                 self.assertEqual(download.call_args.args[0], f"{base_url}/{self.remote}")
                 measure.assert_not_called()
 
+    def test_only_measure_after_the_private_source_fails(self):
+        private = "https://private.example/files"
+        with clean_env(STRATA_QWEN4_SOURCE=private, MODELSCOPE_ENDPOINT="https://mirror.example"), fresh_choice() as home, \
+                mock.patch.object(DS, "measure", side_effect=[None, 20 * MB]) as measure, mock.patch.object(setup, "qwen4_verify"):
+            def fetch(url, *args, **kw):
+                if url.startswith(private):
+                    measure.assert_not_called()
+                    raise SystemExit(1)
+                self.assertEqual(measure.call_count, 2)
+
+            with mock.patch.object(setup, "download", side_effect=fetch) as download:
+                setup.qwen4_fetch(None, self.name, home, False)
+            self.assertEqual([c.args[0] for c in download.call_args_list], [f"{private}/{self.remote}", f"{self.ms}/{self.remote}"])
+
+    def test_saved_modelscope_choice_keeps_the_pin_and_resume_urls_on_fallback(self):
+        with tempfile.TemporaryDirectory() as d, clean_env(STRATA_SETTINGS_FILE=str(Path(d) / "settings.json"),
+                MODELSCOPE_ENDPOINT="https://mirror.example", HF_ENDPOINT="https://hf.example/", STRATA_QWEN4_SOURCE=""), \
+                mock.patch.object(DS, "measure") as measure, mock.patch.object(setup, "qwen4_verify"), \
+                mock.patch.object(setup, "download", side_effect=[SystemExit(1), None]) as download:
+            DS.save(Path(d), "modelscope")
+            setup.qwen4_fetch(None, self.name, Path(d), False)
+        measure.assert_not_called()
+        urls = [f"{host}/{self.remote}" for host in (self.ms, f"https://hf.example/{self.repo}/resolve/main")]
+        self.assertEqual([call.args[0] for call in download.call_args_list], urls)
+        for call in download.call_args_list:
+            self.assertCountEqual(call.kwargs["mirrors"], urls)
+            self.assertEqual(call.kwargs["expect"], qwen4_family.FILES[self.name])
+
     def test_queued_pack_and_tokenizer_reuse_automatic_choice(self):
         from strata_control import download_files
 
-        with clean_env(STRATA_QWEN4_SOURCE=""), fresh_choice() as home, mock.patch.object(DS, "measure", side_effect=[MB, 20 * MB]) as measure, \
-                mock.patch.object(setup, "download") as download, mock.patch.object(setup, "verify_sha256"):
+        with clean_env(STRATA_QWEN4_SOURCE="", MODELSCOPE_ENDPOINT="https://mirror.example"), fresh_choice() as home, \
+                mock.patch.object(DS, "measure", side_effect=[MB, 20 * MB]) as measure, \
+                mock.patch.object(setup, "download") as download, mock.patch.object(setup, "qwen4_verify"):
+            setup.qwen4_fetch(None, self.name, home, False)
             item = {"key": f"{qwen4_family.FAMILY}|Compact|model|{self.name}", "name": self.name}
-            self.assertTrue(download_files.download_one(setup, {}, item, home / self.name))
-            self.assertTrue(setup.qwen4_pack_download("tokenizer.json", home / "tokenizer.json"))
+            self.assertEqual(download_files.urls_for(setup, {}, item)[0], f"{self.ms}/{self.remote}")
+            setup.qwen4_download("tokenizer.json", home / "tokenizer.json", subdir=qwen4_family.TOKENIZER_DIR)
             self.assertEqual(measure.call_count, 2)
-            ms = f"https://www.modelscope.cn/models/{self.repo}/resolve/master"
-            self.assertEqual([call.args[0] for call in download.call_args_list], [f"{ms}/{self.remote}", f"{ms}/tokenizer/tokenizer.json"])
+            self.assertEqual([call.args[0] for call in download.call_args_list], [f"{self.ms}/{self.remote}", f"{self.ms}/tokenizer/tokenizer.json"])
 
 
 class Fetch(unittest.TestCase):
     """qwen4_gguf_fetch with download() replaced: the order of the sources, the fallback on an error, the switch on a crawl."""
 
-    def run_fetch(self, outcomes, rates=(6 * MB, 104 * MB), setting=None):
+    def run_fetch(self, outcomes, rates=(6 * MB, 104 * MB), setting=None, role="shard1"):
         calls, warned = [], []
         it = iter(outcomes)
 
-        def fake_download(url, dst, what=None, mirrors=(), expect=None, switch_below=None):
-            calls.append((url.split("/")[2], mirrors, expect, switch_below))
+        def fake_download(url, dst, what=None, mirrors=(), expect=None, switch_below=None, also=(), also_note=None):
+            calls.append((url.split("/")[2], mirrors, expect, switch_below, also))
             out = next(it)
             if isinstance(out, BaseException):
                 raise out
@@ -367,25 +399,36 @@ class Fetch(unittest.TestCase):
                 mock.patch.object(DS, "measure", lambda url, size, opener, **kw: rates[0] if "huggingface" in url else rates[1]), \
                 mock.patch.object(setup, "download", fake_download), mock.patch.object(setup, "verify_sha256", lambda *a, **k: None), \
                 mock.patch.object(setup, "warn", warned.append), mock.patch.object(qwen4_family, "sources", lambda: []):
-            setup.qwen4_gguf_fetch(mock.Mock(gguf_dir=None), "shard1", Path(d), False, "UD-Q4_K_XL")
+            setup.qwen4_gguf_fetch(mock.Mock(gguf_dir=None), role, Path(d), False, "UD-Q4_K_XL")
         return calls, warned
 
     def test_modelscope_first_with_the_pin_and_both_addresses(self):
         calls, _ = self.run_fetch([None])
         self.assertEqual([c[0] for c in calls], ["www.modelscope.cn"])
-        host, mirrors, expect, switch = calls[0]
+        host, mirrors, expect, switch, also = calls[0]
         name, size, sha = qwen4_family.gguf_files("UD-Q4_K_XL")["shard1"]
         self.assertEqual(expect, (size, sha))                                                # the pin goes with the download: size before, SHA-256 after, whichever host
-        self.assertEqual(len(mirrors), 2)
+        self.assertEqual(mirrors, ())                                                        # shard1 does not stitch chunks across HF 252c8a4e and ModelScope 0cf55b45
+        self.assertEqual(also, qwen4_family.gguf_earlier_shas("UD-Q4_K_XL", "shard1"))       # ModelScope's 85a51187 bytes pass verification cleanly
+        s2_calls, _ = self.run_fetch([None], role="shard2")
+        self.assertEqual(len(s2_calls[0][1]), 2)                                             # unchanged shard2 keeps 2-mirror chunk continuation
+        self.assertEqual(s2_calls[0][4], ())
 
     def test_an_error_falls_back_to_the_other_source(self):
         calls, warned = self.run_fetch([SystemExit(1), None])
         self.assertEqual([c[0] for c in calls], ["www.modelscope.cn", "huggingface.co"])
         self.assertTrue(any("trying the next one (huggingface.co)" in w for w in warned), warned)
 
+    def test_shard1_never_switches_host_midway(self):
+        # Hugging Face measured 50, ModelScope 60: HF first; shard 1 differs between the hosts (blk.40), so no switch pace is given at all
+        calls, _ = self.run_fetch([None], rates=(50 * MB, 60 * MB))
+        self.assertEqual([c[0] for c in calls], ["huggingface.co"])
+        self.assertIsNone(calls[0][3])
+        self.assertEqual(calls[0][1], ())
+
     def test_a_crawl_switches_to_the_faster_other_source_and_says_so(self):
-        # Hugging Face measured 50, ModelScope 60 at the start: HF first, and a switch below 30 MB/s
-        calls, warned = self.run_fetch([setup.SourceTooSlow(2 * MB), None], rates=(50 * MB, 60 * MB))
+        # Hugging Face measured 50, ModelScope 60 at the start: HF first, and a switch below 30 MB/s (shard 2: the same bytes on both hosts)
+        calls, warned = self.run_fetch([setup.SourceTooSlow(2 * MB), None], rates=(50 * MB, 60 * MB), role="shard2")
         self.assertEqual([c[0] for c in calls], ["huggingface.co", "www.modelscope.cn"])
         self.assertEqual(calls[0][3], 30 * MB)
         self.assertIsNone(calls[1][3])                                                       # one switch only
@@ -497,6 +540,27 @@ class PinOnBothSources(unittest.TestCase):
             code, out = self.pinned_run(b, d, good)
             self.assertIsNone(code, out)
             self.assertEqual(self.covered(b), list(range(41)))                                    # no mirrors named: the old rule, the file starts over
+
+    def test_earlier_revision_in_also_passes_without_repair_while_corrupt_fails(self):
+        good = base.pin_of(base.DATA)
+        earlier = bytearray(base.DATA)
+        earlier[-17] ^= 0x55
+        earlier_bytes = bytes(earlier)
+        earlier_sha = hashlib.sha256(earlier_bytes).hexdigest()
+        corrupt = bytearray(base.DATA)
+        corrupt[1000] ^= 1
+        with base.small_pieces(), base.Server(data=earlier_bytes) as ms, base.Server(data=bytes(corrupt)) as bad:
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "file_pin", lambda u: None):
+                code, out = self.pinned_run(ms, d, good, also=(earlier_sha,), also_note="  earlier Unsloth revision accepted")
+                self.assertIsNone(code, out)
+                self.assertEqual((Path(d) / base.NAME).read_bytes(), earlier_bytes)
+                self.assertIn("earlier Unsloth revision accepted", out)
+                self.assertNotIn("Some parts of", out)                                            # valid earlier revision never triggers repair
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "file_pin", lambda u: None):
+                code, out = self.pinned_run(bad, d, good, also=(earlier_sha,), also_note="  earlier Unsloth revision accepted")
+                self.assertEqual(code, 1, out)
+                self.assertFalse((Path(d) / base.NAME).exists())
+                self.assertTrue((Path(d) / (base.NAME + ".bad")).exists())
 
 
 if __name__ == "__main__":
