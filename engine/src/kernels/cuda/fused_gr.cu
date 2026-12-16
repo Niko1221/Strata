@@ -14,6 +14,13 @@
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_parallel.hpp"
+#if __has_include("strata/core/kqp_cuda.hpp")
+#include "strata/core/kqp_cuda.hpp"
+#define STRATA_FUSED_GR_HAS_KQP_CUDA 1
+#else
+#define STRATA_FUSED_GR_HAS_KQP_CUDA 0
+#endif
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -7586,9 +7593,9 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
 }
 }  // namespace
 
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-// ---- R9700 (gfx1201, wave32) 0-ULP single-pass T = 1..16 exact-FP32 Q8_0 Hyper-Connections ----
-// Zero-spill, low-VGPR (<=64 VGPRs, 16 KB LDS -> 24 waves/CU) exact-FP32 single-pass T=1..16 Q8_0 HC.
+#if !defined(STRATA_HIP_GFX906)
+// ---- 0-ULP single-pass T = 1..16 exact-FP32 Q8_0 Hyper-Connections (R9700 wave32 + CUDA EXACT) ----
+// Zero-spill, low-VGPR (<=64 VGPRs, 16 KB LDS) exact-FP32 single-pass T=1..16 Q8_0 HC.
 // Tiles Q8_KC (1024) in 256-float LDS slices (xs[T][256] = <=16 KB) inside the same kc chunk so every
 // sum and FMA order matches gr_down_q8_kernel / gr_up_q8_kernel bit-for-bit (0.000000 ULP).
 struct GrContigR97 {
@@ -7596,14 +7603,18 @@ struct GrContigR97 {
     bool has_inj;
     bool want_q8;
 };
-// The R9700 kernels below are for the Qwen4 q4_lite geometry only. In any other geometry (Flash-Next default build,
+// The kernels below are for the Qwen4 q4_lite geometry only. In any other geometry (Flash-Next default build,
 // HY4, ...) fused_gr_q8_r97_exact returns false before any launch, so they still compile there but never run.
 constexpr bool kR97GrGeom = (N == 2048 && HC == 4 && LR == 256);
 
 __device__ __forceinline__ uint32_t gr_r97_ld32_u(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
     uint32_t v;
     __builtin_memcpy(&v, p, 4);
     return v;
+#else
+    return (uint32_t) q8_ld16(p) | ((uint32_t) q8_ld16(p + 2) << 16);
+#endif
 }
 
 template <int K0, int T, int KTILE>
@@ -7929,14 +7940,16 @@ static void launch_gr_q8_r97_t(const GrContigR97& g, float* part, float* ssg_w, 
     gr_up_q8_r97_kernel<T><<<N / 32, 512, 0, st>>>(g);
 }
 
-static bool fused_gr_q8_r97_exact(const FusedGrArgs* a, int n_tok, void* stream,
-                                  unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
+static bool fused_gr_q8_r97_exact_can_run(const FusedGrArgs* a, int n_tok, void* stream) {
     if constexpr (!kR97GrGeom) {
-        (void) a; (void) n_tok; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
+        (void) a; (void) n_tok; (void) stream;
         return false;
     }
-    if (n_tok < 1 || n_tok > 16 || a == nullptr) return false;
+    if (n_tok < 1 || n_tok > kFusedGrWideT || a == nullptr) return false;
     if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr) return false;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (hc_soa128_lookup(a[0].q8_down) != 0 || hc_soa128_lookup(a[0].q8_up) != 0) return false;
+#endif
     const bool apply = a[0].apply;
     const bool has_inj = (a[0].q8_inject != nullptr || a[0].w_inject != nullptr) && a[0].inject_out != nullptr;
     const bool want_q8 = a[0].q8_mixed != nullptr;
@@ -7961,6 +7974,22 @@ static bool fused_gr_q8_r97_exact(const FusedGrArgs* a, int n_tok, void* stream,
         if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
             wide_gr_ensure_scratch(dev);
     }
+    return g_wide_gr_scr[dev].u_buf != nullptr;
+}
+
+static bool fused_gr_q8_r97_exact(const FusedGrArgs* a, int n_tok, void* stream,
+                                  unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
+    if constexpr (!kR97GrGeom) {
+        (void) a; (void) n_tok; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
+        return false;
+    }
+    if (n_tok < 1 || n_tok > 16 || a == nullptr) return false;
+    if (!fused_gr_q8_r97_exact_can_run(a, n_tok, stream)) return false;
+    const bool has_inj = (a[0].q8_inject != nullptr || a[0].w_inject != nullptr) && a[0].inject_out != nullptr;
+    const bool want_q8 = a[0].q8_mixed != nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    cudaStream_t st = (cudaStream_t) stream;
     WideGrScratch& scr = g_wide_gr_scr[dev];
     if (scr.u_buf == nullptr) return false;
     // u_buf holds kFusedGrWideT * D = 524,288 floats; part (16 * Q8_NKC * PR = 66,560) + ssg_w (16 * Q8_NKC * WARPS = 2,048) fits easily.
@@ -9638,6 +9667,31 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments (%d tokens)\n", n_tok);
         std::exit(1);
     }
+#if !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // CUDA EXACT mode (STRATA_KQP_PARALLEL=1 exact or STRATA_KQP_CUDA=1 exact):
+    // Run exact-FP32 Q8_0 HC tiled in 16-token slices (0.000000 ULP vs T<=8 gr_down_q8_kernel / gr_up_q8_kernel)
+    // instead of Q8_1 fused_gr_q8_wide so T=9..128 (C1 Tree16, C4x4, C16, C32, C64, W=128) match stock --batch 8 / T=1 bit-for-bit.
+    if (strata::core::kqp_parallel_exact()
+#if STRATA_FUSED_GR_HAS_KQP_CUDA
+        || strata::core::kqp_cuda_exact()
+#endif
+    ) {
+        if (n_tok <= 16) {
+            bool q8_ex = false;
+            if (fused_gr_q8_r97_exact(a, n_tok, stream, stamp_buf, stamp_i0, &q8_ex)) return q8_ex;
+        } else if (fused_gr_q8_r97_exact_can_run(a, n_tok, stream)) {
+            bool all_q8 = true;
+            for (int t0 = 0; t0 < n_tok; t0 += 16) {
+                const int nt = (n_tok - t0 > 16) ? 16 : (n_tok - t0);
+                bool q8_s = false;
+                if (!fused_gr_q8_r97_exact(a + t0, nt, stream, (t0 == 0) ? stamp_buf : nullptr, stamp_i0, &q8_s))
+                    throw std::runtime_error("fused_gr_read_multi: fused_gr_q8_r97_exact failed after precheck");
+                all_q8 = all_q8 && q8_s;
+            }
+            return all_q8;
+        }
+    }
+#endif
     bool q8 = false;
     if (n_tok <= 64) {
         if (fused_gr_q8_wide(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8)) return q8;
@@ -10167,7 +10221,12 @@ int fused_gr_variant() {
 }
 
 void fused_gr_check() {
-    if (kFusedGrWideT > kFusedGrMaxT && ((dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) || strata::core::r9700_q4_hc_r97())) {
+    if (kFusedGrWideT > kFusedGrMaxT && ((dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) ||
+                                         strata::core::r9700_q4_hc_r97() || strata::core::kqp_parallel_exact()
+#if STRATA_FUSED_GR_HAS_KQP_CUDA
+                                         || strata::core::kqp_cuda_exact()
+#endif
+        )) {
         int _d = 0;
         if (cudaGetDevice(&_d) == cudaSuccess) wide_gr_ensure_scratch(_d);
     }
