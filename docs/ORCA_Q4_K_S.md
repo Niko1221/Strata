@@ -6,6 +6,8 @@ The ordinary GGUF quantizes some small projections which Strata reads as BF16. `
 
 ## Build and prepare
 
+Strata 0.2.16 builds no MMQ kernels, so the Q5_0 down layers of this file have no GPU prompt kernel yet. To run it, build the v0.2.15 tag with `-DSTRATA_ORCA_Q4KS_MMQ=ON` as below.
+
 Build Strata with CUDA, native experts, `STRATA_ORCA_Q4KS_MMQ=ON` (and `STRATA_BUILD_TESTS=ON` for the two parity programs below). This opt-in compiles the Q5_0 GGML MMQ instance for CUDA or HIP (the Q4_K and Q5_1 instances come with the engine's K-quant MMQ build on CUDA); the usual Q8_0 draft-layer instance remains in both builds. HIP also needs `STRATA_PREFILL_MMQ=ON`. Select your card's compute capability, for example `89` on an L40S. On Windows with Ninja and CUDA 12.6, use the Visual Studio developer environment and `-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared` to keep the CUDA runtime linkage consistent. The default pinned ggml checkout is supported by the project build.
 
 ```sh
@@ -14,7 +16,7 @@ cmake --build build --target strata native_expert_parity ple_q5_parity
 python tools/iq_pack.py --gguf /models/Qwen3.8-Flash-Next-Uncensored-Q4_K_S-00001-of-00003.gguf --out packs/orca-q4_k_s --compat-bf16
 ```
 
-`iq_pack.py` needs NumPy and the `gguf-py` module from the pinned llama.cpp dependency (`STRATA_GGUF_PY` can point to that directory). It writes a roughly 1.43 GiB dense pack and a native-expert manifest. The original 112 GB of model shards are read in place; `experts.bin` is optional and is not written by this command.
+`iq_pack.py` needs NumPy (it reads and writes GGUF with its own `tools/strata_gguf.py`). It writes a roughly 1.43 GiB dense pack and a native-expert manifest. The original 112 GB of model shards are read in place; `experts.bin` is optional and is not written by this command.
 
 Check the changed kernels against the real files before starting the service:
 

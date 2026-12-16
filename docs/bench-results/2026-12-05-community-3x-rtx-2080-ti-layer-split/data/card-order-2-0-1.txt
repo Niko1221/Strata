@@ -1,0 +1,10 @@
+auto -> 15,29: 2253 tok/s
+model pick 16,30: 2346 tok/s
+  model fit: recurrent 0.080 / attention 0.360 GiB per layer, rms 0.000 GiB
+model pick 16,31: 2336 tok/s
+  model fit: recurrent 0.085 / attention 0.362 GiB per layer, rms 0.002 GiB
+model pick 15,30: 2373 tok/s
+14,29: 2303 tok/s
+15,31: 2208 tok/s
+best 15,30: 2373 tok/s vs auto 2253 (6 splits, 408 s)
+## DONE
