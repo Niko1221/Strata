@@ -102,6 +102,25 @@ class AStartHashesTheEngineItPicksOnly(unittest.TestCase):
         self.assertEqual((picked.version, sha.call_count), ("0.1.45", 3))
 
 
+class InstalledEngineAnswerIsCached(unittest.TestCase):
+    """The per-key lag (#6278 follow-up): Catalog.installed_backend called engine_component.status on every paint, even after the
+    entrypoint's hash was cached. The backend, the engine root and the step list read one report until the engine changes."""
+
+    def test_the_backend_and_root_share_one_scan_and_forget_reads_again(self):
+        from tests.terminal.launch_support import Home, catalog
+        report = {"usable": True, "engine": {"backend": "hip", "root": "/engine"}}
+        with Home():
+            with mock.patch("strata_control.engine_component.status", return_value=report) as status:
+                cat = catalog()
+                for _ in range(20):
+                    self.assertEqual(cat.installed_backend(), "hip")
+                self.assertEqual(cat.installed_engine_root(), "/engine")
+                self.assertEqual(status.call_count, 1)
+                cat.forget_engine()
+                self.assertEqual(cat.installed_backend(), "hip")
+                self.assertEqual(status.call_count, 2)
+
+
 class WizardKeysDoNotReadTheEngine(Base):
     def test_twenty_down_keys_on_the_screens_read_the_entrypoint_at_most_once(self):
         root = Path(os.environ["STRATA_COMPONENTS_DIR"])

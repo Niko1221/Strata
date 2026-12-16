@@ -23,7 +23,7 @@ from rich.text import Text
 
 from strata_cli import nav
 from strata_cli.client import card_link
-from strata_cli.render import short_gpu, shares_memory          # noqa: F401 - the names stay importable from here (they live in the stdlib-only module; the Hardware tab uses shares_memory too)
+from strata_cli.render import request_prefill_speed, short_gpu, shares_memory          # noqa: F401 - the names stay importable from here (they live in the stdlib-only module; the Hardware tab uses shares_memory too)
 
 GIB = 2 ** 30
 BLUE = "#5aa9ff"
@@ -56,6 +56,11 @@ def _series(history: dict, key: str, scale: float = 1.0) -> list[float | None]:
     return [(None if _num(x) is None else _num(x) / scale) for x in raw[-60:]]
 
 
+def _min_max(values: list[float | None]) -> tuple[float | None, float | None]:
+    present = [v for v in values if v is not None]
+    return (min(present), max(present)) if present else (None, None)
+
+
 def request_speed(r: dict) -> float | None:
     out, ms = _num(r.get("output_tokens")), _num(r.get("decode_ms"))
     if r.get("decode_tok_s") is not None and _num(r.get("decode_tok_s")) is not None:
@@ -71,6 +76,14 @@ def run_average_speed(metrics: dict) -> float | None:
     totals = metrics.get("totals") or {}
     out, ms = _num(totals.get("output_tokens")), _num(totals.get("decode_ms"))
     return round(out / (ms / 1000.0), 1) if out and out >= 2 and ms and ms > 0 else None
+
+
+def run_average_prefill(metrics: dict) -> float | None:
+    """The run's average prompt-reading rate, the same token-weighted rule over the server's `totals` (prompt tokens over
+    prompt time).  None when the server reported no prompt time (never an invented zero)."""
+    totals = metrics.get("totals") or {}
+    tokens, ms = _num(totals.get("prompt_tokens")), _num(totals.get("prompt_ms"))
+    return round(tokens / (ms / 1000.0), 1) if tokens and ms and ms > 0 else None
 
 
 def _cards(hw: dict, static: dict) -> list[dict]:
@@ -146,6 +159,35 @@ def build(metrics: dict | None) -> dict | None:
         speed, speed_note = run_average_speed(metrics), "average of the run"
         if speed is None:
             speed, speed_note = (request_speed(last) if last else None), "last request"
+    # Decode and prompt reading are different measurements: the Monitor shows each on its own, never one in the other's place.
+    decode = _num(live.get("tok_s")) if state == "Generating" else None
+    decode_note = "now" if decode is not None else ""
+    if decode is None:
+        decode, decode_note = run_average_speed(metrics), "average of the run"
+        if decode is None:
+            decode, decode_note = (request_speed(last) if last else None), "last request"
+    prefill = _num(live.get("prefill_tok_s_mean")) if state in ("Reading", "Generating") else None
+    if prefill is not None and prefill <= 0:
+        prefill = None
+    prefill_note = ("reading the prompt" if state == "Reading" else "last prompt") if prefill is not None else ""
+    if prefill is None:
+        prefill, prefill_note = (request_prefill_speed(last) if last else None), "last request"
+        if prefill is None:
+            prefill, prefill_note = run_average_prefill(metrics), "average of the run"
+    decode_series = _series(history, "tok_s")
+    prefill_series = _series(history, "prefill_tok_s_mean")
+    decode_now = _num(live.get("tok_s")) if state == "Generating" else None
+    prefill_now = _num(live.get("prefill_tok_s_mean")) if state in ("Reading", "Generating") else None
+    if prefill_now is not None and prefill_now <= 0:
+        prefill_now = None
+    decode_min, decode_max = _min_max(decode_series)
+    prefill_min, prefill_max = _min_max(prefill_series)
+    rates = {"decode": (decode, decode_note, decode_series),
+             "prefill": (prefill, prefill_note, prefill_series)}
+    rate_stats = {
+        "decode": {"now": decode_now, "avg": run_average_speed(metrics), "min": decode_min, "max": decode_max},
+        "prefill": {"now": prefill_now, "avg": run_average_prefill(metrics), "min": prefill_min, "max": prefill_max},
+    }
     slots, total_slots = _num(engine.get("expert_slots")), _num(engine.get("experts"))
     cache_mib = _num(engine.get("expert_cache_mib"))
     gen, genmax, width = _num(hw.get("gpu_pcie_gen")), _num(hw.get("gpu_pcie_gen_max")), _num(hw.get("gpu_pcie_width"))
@@ -157,6 +199,8 @@ def build(metrics: dict | None) -> dict | None:
         "context": (used, max_ctx),
         "speed": (speed, speed_note, _series(history, "tok_s") if speed_note == "now" or not _series(history, "prefill_tok_s_mean") else
                   _series(history, "tok_s")),
+        "rates": rates,
+        "rate_stats": rate_stats,
         "gpu": {"cards": _cards(hw, static),
                 "name": static.get("gpu_name"), "util": _num(hw.get("gpu_util")), "util_hist": _series(history, "gpu_util"),
                 "vram_used": _gib(hw.get("gpu_mem_used")), "vram_total": _gib(hw.get("gpu_mem_total")) or
@@ -176,7 +220,8 @@ def build(metrics: dict | None) -> dict | None:
                                                            {"stop": "Done", "length": "Done", "tool_calls": "Done"}.get(r.get("finish_reason") or r.get("finish"), "Done")
                                                            if (r.get("finish_reason") or r.get("finish")) not in ("cancelled", "error", "abort") else "Stopped"),
                     "prompt": _num(r.get("prompt_tokens")), "reused": _num(r.get("reused")), "output": _num(r.get("output_tokens")),
-                    "tps": request_speed(r), "duration": _num(r.get("duration_s"))} for r in recent[:6]],
+                    "tps": request_speed(r), "prefill": request_prefill_speed(r),
+                    "duration": _num(r.get("duration_s"))} for r in recent[:6]],
         "sampled_at": _num(metrics.get("time")),
     }
     cards = model["gpu"]["cards"]
@@ -494,6 +539,21 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     e_frac = (e["slots"] / e["total"]) if e["slots"] is not None and e["total"] else None
     ram_used, ram_total = model["ram"]
     ram_frac = (ram_used / ram_total) if ram_used is not None and ram_total else None
+    # The height budget: the frame (head, tabs, rule, state, two rate lines, 8 tiles, hint = 18 lines), the optional spacer lines and
+    # the cards strip take their room first; what is left is shared by the three bars and the recent-request table. A short
+    # window drops empty spacers, then the cards strip, then lower-priority bars, so the key hint line is never the line that
+    # falls off the bottom (the 80x24 report this fixes).
+    gap_on = height >= 27
+    remaining = height - (18 + (2 if gap_on else 0))
+    strip_lines = 0
+    strip_rows = 1 + min(ncards, 4) + (1 if ncards > 4 else 0) if ncards else 0
+    if ncards:
+        strip_part = 1 + strip_rows                       # the blank line and the strip itself
+        if remaining - strip_part >= 6:
+            strip_lines = strip_part
+            remaining -= strip_part
+    bars = 3 if remaining >= 6 else 2 if remaining >= 4 else 1 if remaining >= 2 else 0
+    show = max(1, min(6, remaining - 1))
     lines: list[Text] = []
     t = Text(no_wrap=True, overflow="crop")
     t.append("Context fill  ", style=f"bold {accent}")
@@ -507,23 +567,38 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     t.append("System RAM        ")
     t.append(f"{fmt(ram_used, 1)} / {fmt(ram_total, 0)} GB", style="dim")
     lines += [t, bar(ram_frac, left_w, glyphs, plain(RED) if ram_frac is not None and ram_frac > 0.9 else accent)]
+    lines = lines[:2 * bars]                              # the bars that fit this window (Context fill, Experts in VRAM, System RAM, in that order)
 
     # 0217 items 11 and 18: the table has the room that is left of the window beside the bars (44 cells at 80 columns); the full headers need 51, so a narrow window gets the
-    # short ones and no REUSED column (every cell whole, none ending in an ellipsis: "STA… PRO… REU…" before)
-    narrow = min(width, 110) - left_w - 3 < 52
+    # short ones and no REUSED column (every cell whole, none ending in an ellipsis: "STA… PRO… REU…" before).  A second rate column needs
+    # 9 more cells: the full PREFILL column appears only when that fits, while the middle widths keep the earlier wide table.
+    available = min(width, 110) - left_w - 3
+    narrow = available < 52
+    # The table beside the bars can use the full window width, not only the 110-column cap used for `narrow` above.  At 80
+    # columns this ends at 45 cells; the PREFILL header and cells need 64, which starts at a 111-column window (the 110-column
+    # test window keeps the earlier wide table and still fits every header whole).
+    with_prefill = not narrow and width - left_w - 3 >= 64
     req = Table(box=None, padding=(0, 1), show_header=True, header_style="dim", pad_edge=False, collapse_padding=narrow)
-    cols = ((("TIME", "left"), ("STATE", "left"), ("IN", "right"), ("OUT", "right"), ("TOK/S", "right"), ("TOOK", "right")) if narrow else
-            (("TIME", "left"), ("STATUS", "left"), ("PROMPT", "right"), ("REUSED", "right"), ("OUTPUT", "right"), ("TOK/S", "right"), ("DURATION", "right")))
+    if narrow:
+        cols = (("TIME", "left"), ("STATE", "left"), ("IN", "right"), ("OUT", "right"), ("TOK/S", "right"), ("TOOK", "right"))
+    elif with_prefill:
+        cols = (("TIME", "left"), ("STATUS", "left"), ("PROMPT", "right"), ("REUSED", "right"), ("OUTPUT", "right"),
+                ("TOK/S", "right"), ("PREFILL", "right"), ("DURATION", "right"))
+    else:
+        cols = (("TIME", "left"), ("STATUS", "left"), ("PROMPT", "right"), ("REUSED", "right"), ("OUTPUT", "right"),
+                ("TOK/S", "right"), ("DURATION", "right"))
     for col, just in cols:
         req.add_column(col, justify=just, no_wrap=True)
-    strip_rows = (1 + min(ncards, 4) + (1 if ncards > 4 else 0) + 1) if ncards else 0
-    show = max(2, min(6, height - 20 - strip_rows))
     for r in model["recent"][:show]:
         stamp = time.strftime("%H:%M:%S", time.localtime(r["time"])) if r["time"] else "--"
-        cells = [stamp, Text(r["state"], style=plain(accent) if r["state"] == "Done" else plain(RED if r["state"] == "Error" else AMBER)),
-                 tokens(r["prompt"]), tokens(r["reused"]), tokens(r["output"]), fmt(r["tps"], 1), fmt(r["duration"], 1, " s")]
+        state = Text(r["state"], style=plain(accent) if r["state"] == "Done" else plain(RED if r["state"] == "Error" else AMBER))
         if narrow:
-            del cells[3]                                     # REUSED
+            cells = [stamp, state, tokens(r["prompt"]), tokens(r["output"]), fmt(r["tps"], 1), fmt(r["duration"], 1, " s")]
+        else:
+            cells = [stamp, state, tokens(r["prompt"]), tokens(r["reused"]), tokens(r["output"]), fmt(r["tps"], 1)]
+            if with_prefill:
+                cells.append(fmt(r.get("prefill"), 1))
+            cells.append(fmt(r["duration"], 1, " s"))
         req.add_row(*cells)
     if not model["recent"]:
         req.add_row("No requests yet", *([""] * (len(cols) - 1)))
@@ -533,15 +608,35 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     right = Group(Text("Recent requests", style=f"bold {accent}"), req)
     bottom.add_row(Group(*lines), right)
 
-    # 0217 item 18: at 80x24 the help line was the one that fell off the bottom (the window gives 22 rows: two blank spacer rows and a second line of keys were over). A window that is
-    # short or narrow gets the keys on one line and no spacer rows, so the line is there.
-    tight = height < 24
+    # 0217 item 18: at 80x24 the help line was the one that fell off the bottom; the budget above drops spacers, cards and
+    # lower bars before it, and narrow windows keep the keys on one line.
     keys = (f"{nav.keys(connect)} views" + "   / filter   Space freeze   r refresh   t theme   ? help   q quit") if width < 100 else \
         (f"{nav.keys(connect)} views" + "   / filter   Space freeze   r refresh   t theme   b open in browser   ? help   q quit")
     hint = Text(keys, style="dim")
-    gap = [] if tight else [Text("")]
-    parts: list[Any] = [head, tabs, rule, st, state_bar, *gap, row(tiles1), row(tiles2)]
-    if ncards and not tight:                                 # (a window of fewer than 24 rows has no room for the strip: each card is on the Hardware page, and the help line stays)
+    gap = [Text("")] if gap_on else []
+    rate_stats = model.get("rate_stats") or {}
+    d_rate, _, _ = (model.get("rates") or {}).get("decode") or (None, "", [])
+    p_rate, _, _ = (model.get("rates") or {}).get("prefill") or (None, "", [])
+    decode_stats = rate_stats.get("decode") or {}
+    prefill_stats = rate_stats.get("prefill") or {}
+
+    def rate_line(label: str, stats: dict, fallback: float | None) -> Text:
+        now = stats["now"] if "now" in stats else fallback
+        line = Text(no_wrap=True, overflow="crop")
+        line.append(f"{label}  ", style=f"bold {accent}")
+        line.append(f"{fmt(now, 1)} tok/s")
+        line.append("  now   ", style="dim")
+        line.append("avg " if "avg" in stats else "", style="dim")
+        line.append(fmt(stats.get("avg"), 1))
+        line.append("  min ", style="dim")
+        line.append(fmt(stats.get("min"), 1))
+        line.append("  max ", style="dim")
+        line.append(fmt(stats.get("max"), 1))
+        return line
+
+    rate_lines = [rate_line("Decode", decode_stats, d_rate), rate_line("Prefill", prefill_stats, p_rate)]
+    parts: list[Any] = [head, tabs, rule, st, state_bar, *rate_lines, *gap, row(tiles1), row(tiles2)]
+    if ncards and strip_lines:                               # the strip only when its room is part of this window's budget
         parts += [Text(""), _cards_strip(cards, glyphs, accent, ascii_mode, width)]
     parts += [bottom, *gap, hint]
     return Group(*parts)

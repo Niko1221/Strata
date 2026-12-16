@@ -101,6 +101,25 @@ def verdict(on_this_pc: str | None) -> tuple[str, str]:
     return TIGHT, text
 
 
+#: Which builds are variations of one model.  The catalog lists them as separate families (so each keeps its own files,
+#: titles and settings); the Model step shows them as one tree, e.g. Qwen3.8-Flash-Next with Swift, Coder, Unsloth, Gyro
+#: and NVFP4 underneath.  A family not named here is its own one-family group.
+MODEL_GROUPS = {
+    "qwen": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "swift": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "coder": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "unsloth": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "gyro": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    "nvfp4": ("qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+}
+
+
+def family_group(family: str, title: str) -> tuple[str, str]:
+    """(group id, group title) for a family: its entry in MODEL_GROUPS, else the family and its own title."""
+    found = MODEL_GROUPS.get(family)
+    return found if found is not None else (family, title)
+
+
 @dataclass
 class ModelRow:
     family: str
@@ -132,6 +151,8 @@ class ModelRow:
     custom: bool = False          # a custom build: the person's own compatible .strata / .gguf files; `id` is its run config's id, `model` its base model
     display_name: str = ""        # ... and the name they gave it
     custom_bytes: int = 0         # ... and the size of its files (the fit figures are the base model's, scaled by this)
+    group: str = ""              # the model group this family branches under (strata_cli/launch/mtree.py)
+    group_title: str = ""
 
     @property
     def title(self) -> str:
@@ -399,6 +420,7 @@ class Catalog:
         self._mcp_data_dir = self.strata.data_dir
         self.strata.data_dir = self.data_dir          # one answer to "where is the data folder" for every caller, the app's included
         self._hardware_override = hardware
+        self._engine_status: dict | None = None       # one engine_component.status() per Catalog; forgotten when the engine changes
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -452,26 +474,33 @@ class Catalog:
                         os=str(hw.get("os") or ""), avx2=(hw.get("cpu") or {}).get("avx2"), raw=hw,
                         engine_vendor=self.engine_vendor(hw))
 
+    def _engine(self) -> dict:
+        """The engine_component.status() report this Catalog shows: read once, not once per paint. The engine can change while the
+        launch is open (a model update installs its engine), so forget_engine() clears this answer explicitly."""
+        if self._engine_status is None:
+            try:
+                from strata_control import engine_component as ec
+                self._engine_status = ec.status()
+            except Exception:                                # noqa: BLE001
+                self._engine_status = {}
+        return self._engine_status
+
+    def forget_engine(self) -> None:
+        """Read the installed engine again on the next question (after an engine install or update)."""
+        self._engine_status = None
+
     def installed_backend(self) -> str | None:
         """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
-        try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
-            if rep.get("usable"):
-                return (rep.get("engine") or {}).get("backend")
-        except Exception:                                    # noqa: BLE001
-            pass
+        rep = self._engine()
+        if rep.get("usable"):
+            return (rep.get("engine") or {}).get("backend")
         return None
 
     def installed_engine_root(self) -> str | None:
         """The folder of the installed engine (where its BUILD.json is), None when there is no usable engine yet."""
-        try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
-            if rep.get("usable"):
-                return (rep.get("engine") or {}).get("root")
-        except Exception:                                    # noqa: BLE001
-            pass
+        rep = self._engine()
+        if rep.get("usable"):
+            return (rep.get("engine") or {}).get("root")
         return None
 
     def engine_vendor(self, hw: dict | None = None) -> str | None:
@@ -537,7 +566,8 @@ class Catalog:
                     memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
                     offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available")),
-                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else ""))
+                    update_hint=str((size.get("qwen4") or {}).get("update_hint") or "") if size.get("update_available") else "",
+                    **dict(zip(("group", "group_title"), family_group(fam["family"], fam["title"])))))
         self.apply_disk(out, hw, own)
         for row in self.custom_rows(out, hw):                  # under the family of their base model, after its official builds
             at = max((i for i, r in enumerate(out) if r.family == row.family), default=len(out) - 1)

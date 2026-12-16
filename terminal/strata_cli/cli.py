@@ -557,6 +557,10 @@ def parser() -> argparse.ArgumentParser:
     complete = sp.add_parser("complete", help="print a bash, zsh or fish tab-completion script for the strata command")
     complete.add_argument("--shell", choices=("bash", "zsh", "fish"), default="bash",
                           help="which shell to print the script for (default bash)")
+    hub = sp.add_parser("hub", add_help=False,
+                        help="browse and download Hugging Face models and harness adapters (native Rust front end)")
+    hub.add_argument("hub_args", nargs=argparse.REMAINDER,
+                     help=argparse.SUPPRESS)
     for one_shot in (profile_create, profile_list, profile_show, profile_validate, profile_set,
                      profile_source, profile_edit, profile_history, profile_rollback, doctor,
                      components_verify, models_list, models_inspect, models_import, models_move, calibrate,
@@ -2348,6 +2352,9 @@ def _run(a: argparse.Namespace) -> int:
             return _timeskip(a)
         if a.command == "presets":
             return tune_commands.presets_command(a)
+        if a.command == "hub":
+            from strata_cli import native_cli
+            return native_cli.hub(a.hub_args)
         if a.command == "complete":
             from strata_cli import completion
             sys.stdout.write(completion.script(parser(), a.shell))
@@ -2442,8 +2449,11 @@ def main(argv: list[str] | None = None) -> int:
         private_files.adopt_user_defaults()      # what this process creates belongs to the user even when it runs as administrator
     except ImportError:                          # a thin bundle ships without strata_control
         pass
-    ap = parser()
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "hub":                   # the native front end's command: pass it through untouched (its own --help included)
+        from strata_cli import native_cli
+        return native_cli.hub(raw[1:])
+    ap = parser()
     a, extras = ap.parse_known_args(_install_argv(raw))
     a.raw_argv = raw
     if extras:

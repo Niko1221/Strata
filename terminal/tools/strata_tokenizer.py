@@ -121,6 +121,21 @@ QWEN2_PATTERN = (
 )
 
 
+# MiniCPM5 (GGUF tokenizer.ggml.pre = "minicpm5"): llama.cpp's LLAMA_VOCAB_PRE_TYPE_MINICPM5, a sequence.  The first
+# pattern takes digits 1..3 at a time, the second is the qwen2 word/punctuation/whitespace rule without its own digit
+# arm (so it does not split those digit pieces again), and the last takes any remaining digit run
+# (ggml-org/llama.cpp src/llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_MINICPM5; MiniCPM5's own tokenizer.json rule).
+MINICPM5_PATTERN = (
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
+    r"|[^\r\n\p{L}\p{N}]?\p{L}+"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+MINICPM5_PATTERNS = (r"\p{N}{1,3}", MINICPM5_PATTERN, r"\p{N}+")
+
+
 # Ling-3.2-Air's pre-tokenizer: ONE Split, copied from the model's tokenizer.json (Section 0 of the .strata file).  It is the qwen2 rule spelled with possessive quantifiers
 # (`?+`, `++`) and a single `[\r\n]` after `\s*`: the same pieces (the possessive forms only forbid a backtrack that could not match anyway).  Checked piece for piece against
 # the Hugging Face `tokenizers` package (terminal/tools/test_ling32_tokenizer_convert.py).  The tokenizer.json's normalizer is NFC: Tokenizer(normalizer="nfc").
@@ -162,6 +177,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
+    if p == "minicpm5":
+        return "minicpm5"
     if p == "ling32":
         return "ling32"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
@@ -228,6 +245,9 @@ class Tokenizer:
         elif pre_tokenizer_kind(pre) == "qwen2":
             self._re = regex.compile(QWEN2_PATTERN)
             self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "minicpm5":
+            seq = [regex.compile(x) for x in MINICPM5_PATTERNS]
+            self._split = lambda text: _sequence_findall(seq, text)
         elif pre_tokenizer_kind(pre) == "ling32":
             self._re = regex.compile(LING32_PATTERN)
             self._split = self._re.findall

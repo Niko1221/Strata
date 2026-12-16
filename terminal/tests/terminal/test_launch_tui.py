@@ -345,6 +345,62 @@ class ModelStep(Base):
         self.run_app(case)
 
 
+class ModelTree(Base):
+    """The model list is a tree: one family opens into its variants and each variant into its sizes."""
+
+    def test_same_family_models_branch_under_their_group(self):
+        from strata_cli.launch import mtree
+
+        async def case(app, pilot, ctx):
+            await press(pilot, "enter")
+            roots = mtree.build(ctx.rows)
+            root = next(n for n in roots if n.kind == mtree.GROUP and any(c.kind == mtree.FAMILY for c in n.children))
+            shown = text_of(app)
+            self.assertIn(root.label, shown)                                  # the group row names the family and its variant count
+            self.assertIn("Qwen3.8-Flash-Next", shown)
+            for family in ("Qwen3.8-Flash-Next", "Qwen3.8-Flash-Next (Unsloth)", "Swift 1.5"):
+                self.assertIn(family, shown)
+            self.assertIn("Qwen3.8-Flash-Next Q2_0", shown)
+            menu = app.screen.menu()
+            menu.select(root.key)
+            app.screen.paint()
+            count = len(menu.items)
+            await press(pilot, "enter")                                       # Enter on a group closes it, it does not launch
+            self.assertNotIn("Qwen3.8-Flash-Next Q2_0", text_of(app))
+            self.assertLess(len(app.screen.menu().items), count)
+            self.assertEqual(app.current, "model")
+            await press(pilot, "enter")                                       # and opens it again
+            self.assertIn("Qwen3.8-Flash-Next Q2_0", text_of(app))
+            self.assertEqual(len(app.screen.menu().items), count)
+        self.run_app(case)
+
+    def test_left_and_right_close_and_open_a_family(self):
+        from strata_cli.launch import mtree
+
+        async def case(app, pilot, ctx):
+            await press(pilot, "enter")
+            menu = app.screen.menu()
+            family = next(n for n in mtree.build(ctx.rows) if n.kind == mtree.FAMILY and n.children)
+            menu.select(family.key)
+            app.screen.paint()
+            await press(pilot, "left")
+            self.assertIn(family.key, app.screen.collapsed)
+            await press(pilot, "right")
+            self.assertNotIn(family.key, app.screen.collapsed)
+        self.run_app(case)
+
+    def test_a_short_terminal_needs_no_scroll_to_reach_the_key_hints(self):
+        async def case(app, pilot, ctx):
+            await press(pilot, "enter")
+            for size in ((80, 24), (60, 20), (40, 15)):
+                await pilot.resize_terminal(*size)
+                await pilot.pause(0.3)
+                body = app.screen.query_one("#body")
+                self.assertEqual(body.max_scroll_y, 0, size)                  # the menu fits the body; no wheel or PgDn needed for the rows
+                self.assertIn("Enter next", flat(app), size)
+        self.run_app(case)
+
+
 class FolderStep(Base):
     def test_default_folder_and_free_space_and_change(self):
         async def case(app, pilot, ctx):

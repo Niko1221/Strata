@@ -577,6 +577,15 @@ def main() -> int:
             shutil.copy2(ROOT / "bin" / launcher, bin_dir / launcher)
             if launcher == "strata":
                 (bin_dir / launcher).chmod(0o755)
+        # The native Rust front end, when it was built before this archive was made (cargo build --release, then
+        # crates/strata-cli/build.sh copies it to bin/strata-native): the launchers prefer it and use the Python CLI as its
+        # exact fallback.  A source checkout with no built binary still produces the same working archive.
+        native_name = "strata-native.exe" if target.startswith("windows") else "strata-native"
+        native = ROOT / "bin" / native_name
+        if native.is_file():
+            shutil.copy2(native, bin_dir / native_name)
+            (bin_dir / native_name).chmod(0o755)
+            print(f"  included the native Rust front end: {native_name}")
 
         installed: dict[str, str] = {}
         removed: list[str] = []

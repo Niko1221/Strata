@@ -103,6 +103,7 @@ node_modules/
 /release/artifacts/
 /app/host/dist/
 /app/desktop/src-tauri/target/
+/terminal/crates/*/target/
 /app/desktop/src-tauri/resources/node/*
 !/app/desktop/src-tauri/resources/node/.gitignore
 # the Control component (bundled CPython + wheels + strata_control) is built by app/desktop/scripts/stage-control.py
@@ -127,3 +128,5 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+/terminal/bin/strata-native
+/terminal/bin/strata-native.exe

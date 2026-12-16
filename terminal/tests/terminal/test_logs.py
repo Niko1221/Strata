@@ -91,6 +91,17 @@ class LogsTests(unittest.TestCase):
         self.assertTrue(all(r["schema_version"] == 1 for r in records))
         self.assertNotIn("private", stdout.getvalue())
 
+    def test_a_finished_transition_shows_the_recent_requests_prefill_rate(self):
+        from strata_cli.render import activity_label, activity_rows
+        snapshot = {"activity": {"events": [
+            {"seq": 1, "at": 1_790_000_000.0, "request_id": "000000000001", "event": "finished", "outcome": "stop"}]},
+            "recent": [{"id": "000000000001", "prompt_tokens": 1000, "prompt_ms": 500.0}]}
+        rows = activity_rows(snapshot)
+        self.assertEqual(rows[0]["prefill_tok_s"], 2000.0)
+        self.assertIn("prefill 2,000.0 tok/s", activity_label(rows[0], 120))
+        # a transition whose request no longer has a recent record keeps the old redacted shape
+        self.assertNotIn("prefill_tok_s", activity_rows({"activity": snapshot["activity"]})[0])
+
     def test_unsupported_sources_modes_and_absent_activity(self):
         for args, expected in ((["logs", "--source", "harness", "--output", "json"], 5),
                                (["logs", "--follow", "--output", "json"], 2),

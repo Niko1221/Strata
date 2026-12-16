@@ -49,6 +49,25 @@ strata downloads pause|resume|cancel ID
 
 `strata launch --model-path` and the app use such files where they are; for files under names of their own the scan's `use.files` goes to setup as `--gguf-file ROLE=PATH` (Qwen4 GGUF builds). The files an install prepares (the model view for the engine, the expert table, the draft layer's runtime) go to one folder of Strata's own per build (`models/qwen4-35b-a3b/prepared/<quant>`), not into your folder, unless you pass `--prepared-beside-files`.
 
+Models and harness adapters outside Strata's built-in catalogue can be listed and fetched from Hugging Face with the
+native `hub` command (built from `terminal/crates/strata-cli`; see [RUST_CLI.md](RUST_CLI.md)):
+
+```sh
+strata hub list --org openbmb --gguf
+strata hub list --org AtomicChat --gguf --tag harness-adapter
+strata hub list --tag harness-adapter --tag pi
+strata hub list --tag abliterated --search MiniCPM5
+strata hub files openbmb/MiniCPM5-15B-A2.5B-GGUF
+strata hub download openbmb/MiniCPM5-15B-A2.5B-GGUF --file '*Q4_K_M.gguf'
+strata hub use strata-hub/MiniCPM5-15B-A2.5B-GGUF
+```
+
+`hub` filters by repository owner, tag, search text, GGUF files and the abliterated tag, shows a repository's files with
+their size and SHA-256, and downloads selected files resumably with a size and SHA-256 check. `hub use PATH` hands the
+files to `strata launch --model-path PATH`, whose architecture check decides whether this engine can run them; listing
+or downloading a model is not a claim that the engine supports it. A harness adapter's merged GGUF is an ordinary
+model file; a LoRA repository's adapter files are fetched for a runtime that can apply them.
+
 Save a monitor endpoint separately from the model's serving profile. A connection stores the server root, an optional reverse-proxy prefix and the **name** of a credential environment variable; it never stores the secret:
 
 ```sh

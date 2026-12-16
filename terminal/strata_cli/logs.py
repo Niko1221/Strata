@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from strata_cli.client import ClientError, Endpoint
-from strata_cli.render import activity_label
+from strata_cli.render import activity_label, activity_rows
 
 
 def _emit(record: dict[str, Any], machine: bool) -> None:
@@ -31,7 +31,7 @@ def activity_delta(snapshot: dict, instance_id: str | None, cursor: int | None) 
     latest = activity["last_seq"]
     if type(latest) is not int:
         raise ClientError("invalid request activity sequence", 5)
-    rows = activity["events"]
+    rows = activity_rows(snapshot)
     changed = instance_id is not None and current_id != instance_id
     if changed:
         cursor = None
@@ -108,16 +108,17 @@ def run(endpoint: Endpoint, *, follow: bool, output: str, interval: float,
         raise ClientError("request activity is unavailable on this server", 5)
     instance_id = (snapshot.get("instance") or {}).get("id")
     if not follow:
+        events = activity_rows(snapshot)
         record = {"schema_version": 1, "ok": True, "source": "runtime_activity",
                   "instance_id": instance_id, "last_seq": activity["last_seq"],
-                  "retained": len(activity["events"]), "events": activity["events"]}
+                  "retained": len(events), "events": events}
         if machine:
             print(json.dumps(record, ensure_ascii=False, allow_nan=False))
         else:
             if not quiet:
                 print("Recent request activity (redacted; newest 32 only)")
-            if activity["events"]:
-                for row in activity["events"]:
+            if events:
+                for row in events:
                     print(activity_label(row, 120))
             elif not quiet:
                 print("No request transitions retained")
