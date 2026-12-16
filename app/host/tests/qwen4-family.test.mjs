@@ -617,7 +617,12 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
     assert.ok(row, b);
     assert.equal(QWEN4_GGUF_TITLES[b], row[1], b);
     assert.equal(screen.QWEN4_GGUF_TITLES[b], row[1], b);
-    assert.match(family, new RegExp(`"shard1": \\("Qwen4-35B-A3B-${b}-00001-of-00002\\.gguf", \\d[\\d_]+, "[0-9a-f]{64}"\\)`), `${b} is pinned`);
+    // Swift uses a publisher prefix on disk, not the catalog's UkisAI- namespace.
+    const stem = b.startsWith('UkisAI-') ? `Swift-Qwen4-35B-A3B-${b.slice(7)}` : `Qwen4-35B-A3B-${b}`;
+    const entry = family.slice(row.index).split(/\n\s*"[\w-]+": \{"title":/)[0];
+    assert.match(entry, new RegExp(`"shard1": \\("${stem}-00001-of-00002\\.gguf", \\d[\\d_]+, "[0-9a-f]{64}"\\)`), `${b} is pinned`);
+    assert.equal(qwen4GgufBuildOf(stem), b);
+    assert.equal(screen.qwen4GgufBuildOf(stem), b);
   }
   for (const b of pyBuilds) for (const name of [b, b.toLowerCase(), `qwen4-35b-a3b-${b.toLowerCase()}`]) {
     assert.equal(isQwen4GgufBuild(name), true, name);

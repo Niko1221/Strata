@@ -211,7 +211,13 @@ int main() {
         // Verify n_tokens = 3 (< 4) matvec fallback via prepare_activation + matmul_batch_prepared.
         ws.reset_stats();
         ws.prepare_activation(d_x.as<float>(), 3, K, nullptr);
-        ws.matmul_batch_prepared(qt0, dy0_prep.as<float>(), 3, nullptr);
+        // Q8_0 now dispatches to batched Q8_1 for three tokens. F32 still
+        // exercises the scalar fallback without forcing a different runtime policy.
+        auto fallback_weights = build_test_weights(0, K, N0);
+        Q::Buffer fallback_device(fallback_weights.size());
+        Q::ck(cudaMemcpy(fallback_device.data, fallback_weights.data(), fallback_weights.size(), cudaMemcpyHostToDevice));
+        const auto fallback_tensor = Q::make_quant_tensor(fallback_device.data, 0, K, N0);
+        ws.matmul_batch_prepared(fallback_tensor, dy0_prep.as<float>(), 3, nullptr);
         Q::ck(cudaDeviceSynchronize());
         if (ws.stats().matvec_fallback_calls != 3) {
             std::fprintf(stderr, "expected 3 matvec_fallback_calls, got %llu\n",
@@ -334,7 +340,12 @@ int main() {
                     (unsigned long long)rst.fp16_gemm_calls, (unsigned long long)rst.fp8_gemm_calls,
                     (unsigned long long)rst.fused_wmma_calls,
                     (unsigned long long)rst.fp8_fallback_shape, (unsigned long long)rst.fp8_fallback_no_algo);
-        if (rst.fp16_gemm_calls + rst.fp8_gemm_calls + rst.fused_wmma_calls == 0) {
+        if (sc.t == 12 && sc.type_id == 12) {
+            if (rst.q8_batch_calls != 1) {
+                std::fprintf(stderr, "expected one short-batch Q8_1 dispatch\n");
+                return 1;
+            }
+        } else if (rst.fp16_gemm_calls + rst.fp8_gemm_calls + rst.fused_wmma_calls == 0) {
             std::fprintf(stderr, "no GEMM calls recorded for K=%d N=%d T=%d\n", sc.k, sc.n, sc.t);
             return 1;
         }

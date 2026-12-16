@@ -14,6 +14,7 @@ type Phase = 'idle' | 'running' | 'result';
  * with the same saved tunings); this dialog only starts it, shows its progress and result in plain words, and lists, switches,
  * renames, deletes and undoes the saved tunings. It reuses the Auto-tune dialog's look.
  */
+
 export function NativeTune({ open, onClose, model, resourceProfile, vision, visionUnavailable = false }: {
     open: boolean;
     onClose: () => void;
@@ -39,6 +40,7 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
     useEffect(() => { if (open && phase !== 'running') void reload(); }, [open, phase, reload, job?.state]);
     useEffect(() => { if (open && running && !jobId) setJobId(running.id); }, [open, running?.id]);
 
+    useEffect(() => { setUse('chat'); }, [model]);
     async function start(kind: 'autotune' | 'recheck') {
         setBusy(true); setError('');
         try {

@@ -3,5 +3,11 @@
 !.gitignore
 !package_q38_dense.py
 !verify_hakua_assets.py
+!stage_irodori_windows.ps1
 !package_prism_cuda.py
 !package_safe_constellations.py
+!ubuntu/
+!ubuntu/strata_ubuntu.py
+!ubuntu/test_strata_ubuntu.py
+!ubuntu/volta_report.py
+!ubuntu/test_volta_report.py

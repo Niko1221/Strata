@@ -1,3 +1,4 @@
+#include "strata/kernels/trunk_project.hpp"
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Strata Contributors
 //
@@ -120,6 +121,8 @@ int run_self_test() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    strata::trunk_project::Session projection;
+    if (!projection.parse(argc, argv)) return 2;
     using namespace strata::ergo;
 
     bool do_plan = false;
@@ -167,6 +170,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!projection.path.empty() && (do_self_test || do_plan || do_bench)) {
+        std::fprintf(stderr, "control-vector requires generation\n"); return 2;
+    }
     if (do_self_test) {
         return run_self_test();
     }
@@ -245,6 +251,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "CUDA init failed: %s\n", err.c_str());
             return 1;
         }
+        if (!projection.load(cfg.hidden_size, cfg.num_hidden_layers, true)) return 2;
         if (!run_greedy(cuda_eng)) {
             std::fprintf(stderr, "CUDA forward failed: %s\n", err.c_str());
             return 1;
@@ -265,6 +272,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "CPU init failed: %s\n", err.c_str());
             return 1;
         }
+        if (!projection.load(cfg.hidden_size, cfg.num_hidden_layers, false)) return 2;
         if (!run_greedy(cpu_eng)) {
             std::fprintf(stderr, "CPU forward failed: %s\n", err.c_str());
             return 1;

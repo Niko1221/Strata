@@ -25,6 +25,8 @@ class KvElastic;   // q4_kv_elastic.hpp
 namespace gpu { struct BwTree16Dev; }   // q4_tree_bw.hpp
 
 struct EngineOptions {
+    std::vector<float> projection;
+    int projection_first = 1, projection_last = 0;
     int max_tokens = 256;        // tokens per forward() call
     int max_ctx = 8192;          // KV rows per attention layer
     int logits_rows = 0;         // rows of the logits buffer: 0 = max_tokens

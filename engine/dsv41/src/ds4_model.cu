@@ -13,9 +13,16 @@
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_marks.hpp"
+#if defined(STRATA_DS4_MINIMUM_RESET_DIAGNOSTICS) && STRATA_DS4_MINIMUM_RESET_DIAGNOSTICS
+#include "../../include/strata/verification/reset_margin.hpp"
+#endif
 #include "ds4_ring_link.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_model.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDACC__)
+#define DS4_CV_CUDA 1
+#include "../../q38/src/cvec_kernels.cuh"
+#endif
 #include "ds4_pick_rule.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_engram_io.hpp"
@@ -616,6 +623,7 @@ std::vector<float> rope_freqs(int dim, int original, double base, double factor,
 
 // ------------------------------------------------------------------ devices, layers
 struct Dev {
+    float* directions = nullptr;
     int id = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr, ev2 = nullptr;   // (ev2: the lookahead's guesses are on the host)
@@ -2649,6 +2657,7 @@ struct Model::Impl {
 
     // ---- loading
     bool load(const Options& opt, std::string& err) {
+        if (!devs.empty()) { err = "model already initialized; create a new model for new KV"; return false; }
         o = opt;
         const double t0 = now_ms();
         if (!pk.load(o.pack, err)) return false;
@@ -2674,12 +2683,33 @@ struct Model::Impl {
         std::vector<int> ids = o.gpus;
         if (ids.empty())
             for (int i = 0; i < ndev; ++i) ids.push_back(i);
+        std::vector<float> directions;
+        if (!o.cvec_path.empty()) {
+#ifdef DS4_CV_CUDA
+            if (g.hc < 1 || g.hc > 8) { err = "unsupported mHC stream count"; return false; }
+            if (o.cvec_last == -1) o.cvec_last = g.nl;
+            try {
+                directions = strata::qwen38::cvec_read(o.cvec_path, o.cvec_scale, o.cvec_first,
+                                                       o.cvec_last, 0, g.dim, g.nl);
+            } catch (const std::exception& ex) { err = ex.what(); return false; }
+#else
+            err = "DSV41 projection requires native CUDA"; return false;
+#endif
+        }
         devs.resize(ids.size());
         if (prof_on) prof_pool.resize((size_t) ndev);
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
             CK(cudaSetDevice(d.id));
+#ifdef DS4_CV_CUDA
+            if (!directions.empty()) {
+                const size_t bytes = directions.size() * sizeof(float);
+                CK(cudaMalloc(&d.directions, bytes));
+                d.allocs.push_back(d.directions);
+                CK(cudaMemcpy(d.directions, directions.data(), bytes, cudaMemcpyHostToDevice));
+            }
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             {
                 int prio_lo = 0, prio_hi = 0;
@@ -7340,6 +7370,7 @@ struct Model::Impl {
     // (the rows a position completed never change), the tokens up to it.  The mark stays; the slot holds the checkpoints
     // at or before it.  (A shared start kept from a read that went on past it: #607 without a stop at the start.)
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at = -1) {
+        if (!o.cvec_path.empty()) { err = "external KV slots disabled for projection"; return 0; }
         const Check* at_mark = nullptr;
         if (at >= 0 && at != pos) {
             for (const Check& x : mk)
@@ -7461,6 +7492,7 @@ struct Model::Impl {
     }
 
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
+        if (!o.cvec_path.empty()) { err = "external KV slots disabled for projection"; return 0; }
         size_t off = 0;
         bool wrote = false, ok = false;
         // a load that stops after some of another conversation's state went into the layers leaves a state no
@@ -11359,6 +11391,9 @@ struct Model::Impl {
         }
         drafts_q = false;
         rollback(p0, T, m + 1);
+#if defined(STRATA_DS4_MINIMUM_RESET_DIAGNOSTICS) && STRATA_DS4_MINIMUM_RESET_DIAGNOSTICS
+        strata::verification::observe_rollback(temperature, m, n);
+#endif
         if (!seed_drafter(p0, m + 1, 0, err)) return false;
         accepted = m;
         st.drafts_offered += n;
@@ -11426,6 +11461,20 @@ struct Model::Impl {
     // projections as GEMMs, the attention and the indexer in slabs, the routed experts as sorted rows: the VRAM ones in
     // place, the CPU lane's streamed in batches).  kv_only (a long prompt's first pass, Run::stop): only what the layers
     // after it read of these rows - its compressed KV and index keys - and nothing of its own attention or experts
+    bool project_ffn(Dev& d, const Layer& l, float* h, int tokens, std::string& err) const {
+#ifdef DS4_CV_CUDA
+        if (d.directions && !l.mtp && l.il >= o.cvec_first - 1 && l.il < o.cvec_last) {
+            // hc_post stores [token][stream][dim]; each stream has its own dot product.
+            if (tokens < 1 || tokens > INT_MAX / g.hc) { err = "invalid mHC row count"; return false; }
+            const int rows = tokens * g.hc;
+            strata::qwen38::cvec_detail::cvec_apply_kernel<<<rows, 256, 0, d.st>>>(
+                h, rows, g.dim, d.directions, o.cvec_scale, l.il - (o.cvec_first - 1), 0);
+            CK(cudaGetLastError());
+        }
+#endif
+        return true;
+    }
+
     bool layer_chunk(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
                      bool kv_only = false) {
         Layer& l = member(L0, mi);
@@ -11826,6 +11875,7 @@ struct Model::Impl {
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err)) return false;
             if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+            if (!project_ffn(d, l, c.h, T, err)) return false;
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3);
             return true;
@@ -11860,6 +11910,7 @@ struct Model::Impl {
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+        if (!project_ffn(d, l, c.h, T, err)) return false;
         CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
         prof_mark(d, 3);
         return true;
@@ -12165,6 +12216,8 @@ struct Model::Impl {
         };
         std::future<void> eg_next;
         if (!egs.empty()) eg_next = std::async(std::launch::async, read_eg, 0);
+        const char* overlap_env = std::getenv("DS4_EG_CHUNK_OVERLAP");
+        const bool overlap_eg = overlap_env && std::strcmp(overlap_env, "1") == 0;
         for (int k = 0; k < nk; ++k) {
             if (run_yields) {
                 const int back = k - ((int) groups.size() + kYieldSlack);
@@ -12179,12 +12232,14 @@ struct Model::Impl {
             const int64_t p0 = run.p0[(size_t) k];
             const int T = run.T[(size_t) k], slot = k % 2;
             const bool last_k = k + 1 == nk;
-            if (!egs.empty()) {   // chunk k's rows ready, chunk k + 1's on their way
+            EgChunkJoin eg_join(eg_next, overlap_eg);
+            auto join_rows = [&] {
                 const double te = now_ms();
                 eg_next.get();
                 if (d.mi == 0) st.engram_ms += now_ms() - te;
                 if (k + 1 < nk) eg_next = std::async(std::launch::async, read_eg, k + 1);
-            }
+            };
+            if (!egs.empty() && !eg_join.deferred()) join_rows();
             WinPlan wp;
             wp.par = true;
             wp.async = true;
@@ -12260,6 +12315,8 @@ struct Model::Impl {
                                              (size_t) nr, cudaMemcpyDeviceToHost, s));
                     }
                 }
+                // Input transfer, taps and preceding layers do not read eg_host.
+                eg_join.consume(L0.eg >= 0, join_rows);
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
@@ -12273,6 +12330,8 @@ struct Model::Impl {
                     xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
                 }
             }
+            // A truncated YOCO chunk may skip every local Engram layer.
+            eg_join.consume(true, join_rows);
             if (di == head_dev && (size_t) k < chunk_done.size()) {
                 CK(cudaEventRecord(chunk_done[(size_t) k], s));
                 chunk_rec[(size_t) k].store(1, std::memory_order_release);
@@ -14288,6 +14347,7 @@ struct Model::Impl {
             if (lead) st.experts += (int64_t) T * l.k_exp;
             if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (!project_ffn(d, l, d.h2, T, err)) return false;
             std::swap(d.h, d.h2);
             CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
@@ -14478,6 +14538,7 @@ struct Model::Impl {
             dbg_nf("sh_out", l.il, d.sh_out, (size_t) T * D);
         }
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+        if (!project_ffn(d, l, d.h2, T, err)) return false;
         std::swap(d.h, d.h2);
         dump_sub(d, "h_out", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);   // (post-layer residual, as the chunk path writes it)
@@ -14740,6 +14801,9 @@ struct Model::Impl {
             }
         }
         rollback_run(i, m + 1);
+#if defined(STRATA_DS4_MINIMUM_RESET_DIAGNOSTICS) && STRATA_DS4_MINIMUM_RESET_DIAGNOSTICS
+        strata::verification::observe_rollback(temperature, m, n);
+#endif
         bool ok = true;
         if (g.n_mtp > 0) {
             seq_point(r.seq, true);

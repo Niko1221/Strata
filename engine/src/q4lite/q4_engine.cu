@@ -1,5 +1,6 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include "q4_project.cuh"
 #include "strata/kernels/hp_control.hpp"
 #include "q4_arch_switches.hpp"
 #include "q4_hc_bf16_prefill.cuh"
@@ -270,6 +271,7 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     // Phase 2 PR 2.4: Lifetime-aliased PLE/MoE scratch union slab (STRATA_Q4_SCRATCH_ALIAS) + BF16 HC residual (STRATA_Q4_HC_BF16)
     uint8_t* scratch_union = nullptr;
     bool scratch_aliased = false;
+    float* project_table = nullptr;
     uint16_t* h_bf16 = nullptr;
     float* hc_rstd = nullptr;
     float *lg = nullptr, *xlast = nullptr;
@@ -582,6 +584,18 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #else
     I.graphs = std::getenv("STRATA_Q4_GRAPH") == nullptr || std::getenv("STRATA_Q4_GRAPH")[0] != '0';
 #endif
+    if (!opt.projection.empty()) {
+        const int first = opt.projection_first, last = opt.projection_last;
+        if (opt.slots != 1 || opt.loop_passes >= 2 || first < 1 || last < first || last > c.n_layers ||
+            opt.projection.size() != size_t(last - first + 1) * c.D) {
+            err = "invalid standalone projection configuration"; return false;
+        }
+        // Only eager forward materializes the post-MoE residual at a common hook.
+        I.graphs = false;
+        if (!dalloc(&I.project_table, opt.projection.size(), "projection", err) ||
+            !cu_ok(cudaMemcpy(I.project_table, opt.projection.data(), opt.projection.size() * sizeof(float),
+                              cudaMemcpyHostToDevice), "projection upload", err)) return false;
+    }
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         if (I.scratch_aliased) {
@@ -815,6 +829,7 @@ void Q4Engine::destroy() {
         if (I.scratch_union) { cudaFree(I.scratch_union); I.scratch_union = nullptr; }
         I.scratch_aliased = false;
     }
+    if (I.project_table) { cudaFree(I.project_table); I.project_table = nullptr; }
     if (I.h_bf16) { cudaFree(I.h_bf16); I.h_bf16 = nullptr; }
     if (I.hc_rstd) { cudaFree(I.hc_rstd); I.hc_rstd = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
@@ -2463,7 +2478,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     capture(-1, "embed", I.x, D);
     sec("embed");
     const bool loop_run = I.loop != nullptr && !I.loop_bypass;
-    const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture && !loop_run &&
+    const bool use_hc_bf16 = !I.project_table && (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture && !loop_run &&
                              !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256;
     auto f_hc_read_bf16 = [&](const HcWeights& hw, bool scatter_prev, bool want_xr, cudaStream_t st) {
         gpu::hc_scatter_norm_fwht_bf16(I.h_bf16, scatter_prev ? I.y : nullptr, scatter_prev ? I.raw : nullptr,
@@ -2551,6 +2566,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else if (!fuse_pf_mi) {
             f_inject(s);
         }
+        if (I.project_table && !cu_ok(q4_project::apply(I.h, I.project_table, il + 1, opt.projection_first,
+                opt.projection_last, N, c.hc, D, s), "post-trunk projection", err)) return false;
         capture(il, "h_out", I.h, HD);
         return true;
     };

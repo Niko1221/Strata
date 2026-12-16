@@ -36,6 +36,11 @@ class Session {
     float *hidden, *input, *q, *k, *v, *scores, *attention, *gate, *up, *logits;
     int pos = 0;
     bool running = false;
+    bool started = false;
+    int begin_layer = 0, end_layer = 0;
+    float alpha = 0;
+    std::vector<float> directions;
+    const float *units = nullptr;
 
     void expect(const std::string &name, Weight &w, int cols, int rows = 1) {
         w.cols = cols;
@@ -153,6 +158,27 @@ public:
         engine = std::move(b);
         running = true;
     }
+    void configure(int first, int last, const float *u, uint64_t count, float strength) {
+        require(!started, "projection locked after decoding starts");
+        require(first >= 1 && first <= last && last <= c.layers, "invalid projection range");
+        require(u && count == size_t(last - first + 1) * c.dim, "invalid projection shape");
+        require(std::isfinite(strength) && strength >= 0 && strength <= 1, "invalid alpha");
+        std::vector<float> candidate(u, u + count);
+        for (size_t offset = 0; offset < count; offset += c.dim) {
+            double norm2 = 0;
+            for (int j = 0; j < c.dim; ++j) {
+                const double value = candidate[offset + j];
+                norm2 += value * value;
+            }
+            require(std::abs(norm2 - 1) <= 1e-5, "expected finite unit direction");
+            const double scale = 1 / std::sqrt(norm2);
+            for (int j = 0; j < c.dim; ++j) candidate[offset + j] *= scale;
+        }
+        directions.swap(candidate);
+        begin_layer = first - 1;
+        end_layer = last;
+        alpha = strength;
+    }
     void reset() {
         require(running, "session unavailable");
         // Future attention sees only 0..pos inclusive. Each slot is overwritten
@@ -165,6 +191,14 @@ public:
         require(token >= 0 && token < c.vocab && out && count == c.vocab, "invalid token or output buffer");
         running = false; // A failed launch or non-finite state invalidates the session.
         auto &b = *engine;
+        // Freeze before writing KV. Reset never changes the projection.
+        if (!started && alpha != 0) {
+            const size_t bytes = directions.size() * sizeof(float);
+            auto *buffer = static_cast<float *>(b.allocate(bytes));
+            b.upload(buffer, directions.data(), bytes);
+            units = buffer;
+        }
+        started = true;
         b.row(embedding, token, hidden);
         const int stride = c.kv_heads * c.head_dim;
         for (int i = 0; i < c.layers; ++i) {
@@ -187,6 +221,8 @@ public:
             b.project(l.up, input, up);
             b.swiglu(gate, up, c.ff);
             b.project(l.down, gate, hidden, true);
+            if (units && i >= begin_layer && i < end_layer)
+                b.remove_component(hidden, units + size_t(i - begin_layer) * c.dim, c.dim, alpha);
         }
         b.norm(output_norm, hidden, input, c.rms_eps);
         b.project(output, input, logits);
@@ -240,6 +276,9 @@ int sd_tensor(void *s, const char *name, int32_t type, int32_t cols, int32_t row
     return dense::call([&] { dense::session(s).add(name, type, cols, rows, offset, bytes, flags); });
 }
 int sd_ready(void *s) { return dense::call([&] { dense::session(s).ready(); }); }
+int sd_set_projection(void *s, int32_t first, int32_t last, const float *u, uint64_t count, float alpha) {
+    return dense::call([&] { dense::session(s).configure(first, last, u, count, alpha); });
+}
 int sd_step(void *s, int32_t token, float *out, int32_t count) {
     return dense::call([&] { dense::session(s).step(token, out, count); });
 }

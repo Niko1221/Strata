@@ -13,9 +13,6 @@
 
 namespace strata::kernels::cpu::kqd {
 
-static_assert(sizeof(block_q4_K) == 144 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34 && sizeof(block_q8_K) == 292 && sizeof(block_q8_1) == 36,
-              "block layouts of the format spec");
-
 namespace {
 
 #if defined(_MSC_VER)
@@ -47,7 +44,7 @@ inline __m256 acc_step(__m256 acc, float D, __m256i lanes) { return _mm256_fmadd
 // ============================================================================================================================================
 // Q4_K x Q8_K
 // ============================================================================================================================================
-void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
+void q4k_dot(const void* x, int nb, const void* const* act, int nt, float* res) {
     const uint8_t* xr = (const uint8_t*)x;
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     __m256 acc[8], accm[8];
@@ -93,7 +90,7 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
 // ============================================================================================================================================
 // Q5_1 x Q8_1 : 24-byte weight blocks (d, m, qh[4], qs[16]) against 36-byte activation blocks (d, s, qs[32])
 // ============================================================================================================================================
-void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
+void q5_1_dot_nt(const void* x, int nb, const void* const* act, int nt, float* res) {
     const uint8_t* xr = (const uint8_t*)x;
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     const __m256i bitsel = _mm256_set1_epi64x((long long)0x8040201008040201ull);   // bit (k mod 8) in byte k
@@ -129,7 +126,7 @@ void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, fl
 // ============================================================================================================================================
 // Q8_0 x Q8_0
 // ============================================================================================================================================
-void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
+void q8_0_dot_nt(const void* x, int nb, const void* const* act, int nt, float* res) {
     const uint8_t* xr = (const uint8_t*)x;
     const __m256i ones = _mm256_set1_epi16(1);
     for (int t0 = 0; t0 < nt; t0 += 4) {

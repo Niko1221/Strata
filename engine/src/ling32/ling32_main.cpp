@@ -11,6 +11,7 @@
 //          --temp T --top-p P --top-k K --seed S (default greedy)  --stop ID (repeatable; default 156895 156892)  --no-selfcheck
 // jobs: one JSON object per line {"id": "p01", "prompt_ids": [..], "cont_ids": [..], "gen": 128, "tf": 64}: teacher-forced top-K per position for
 //       prompt + the first `tf` of cont_ids (decode steps one token at a time) and the greedy continuation, written to DIR/<id>.tf.bin / <id>.gen.json.
+#include "../ink_l32_project.hpp"
 #include "strata/ling32/ling32_file.hpp"
 #include "strata/ling32/ling32_selfcheck.hpp"
 #include "strata/ling32/ling32_vision.hpp"
@@ -254,6 +255,7 @@ std::vector<int> parse_ids(const std::string& s) {
 }
 
 // ------------------------------------------------------------------------------------------------ the memory-tier plan
+#ifdef LING32_HAVE_CUDA
 // ---- device defaults (the same rule for every backend; each flag stays an override)
 // MLA kernel of prefill chunks: the tensor-core kernel (mma.sync, hi/lo split) exists for NVIDIA sm_80+ only; on AMD (and on older cards) the scalar fp32 kernel serves.
 int default_mla_prefill_kernel(int device) {
@@ -287,6 +289,7 @@ int default_prefill_chunk(int device) {
 #endif
     return chunk;
 }
+#endif
 
 uint64_t host_ram_available() {
 #if defined(_WIN32)
@@ -306,6 +309,7 @@ uint64_t host_ram_available() {
 #endif
 }
 
+#ifdef LING32_HAVE_CUDA
 // Windows (HIP) integrated GPU: a process can allocate only part of the memory the runtime reports (about 63 GiB of 108 on Strix Halo), and hipMalloc and hipHostMalloc draw from the SAME cap.
 // Probe it: 1 GiB pieces until the allocation fails (a few seconds at most), everything freed again.  Pageable pages registered with the driver (hipHostRegister) are not counted.
 uint64_t probe_gpu_alloc_cap(int device) {
@@ -342,6 +346,7 @@ uint64_t probe_gpu_alloc_cap(int device) {
     }
     return static_cast<uint64_t>(v.size()) * kGiB;
 }
+#endif
 
 constexpr double kGiB = 1073741824.0;
 
@@ -1693,9 +1698,19 @@ int cmd_vision_encode(int argc, char** argv) {
 #endif
 
 int main(int argc, char** argv) {
+#ifdef STRATA_L32_PROJECT_CUDA
+    constexpr bool project_cuda = true;
+#else
+    constexpr bool project_cuda = false;
+#endif
+    if (!strata::inkling_l32::parse(argc, argv, project_cuda, false)) {
+        std::fprintf(stderr, "invalid or unsupported control vector: CUDA direct generation only; require --control-vector-scaled FILE:SCALE --control-vector-layer-range START END --cvec-mode project\n");
+        return 2;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered even when redirected to a file (job logs; the MSVC CRT has no line buffering and rejects _IOLBF with size 0)
     if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s\n", LING32_VERSION); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
+#ifdef LING32_HAVE_CUDA
     if (argc >= 2 && !std::strcmp(argv[1], "--probe-cap")) {   // one line for launchers: the GPU allocation cap of this process in GiB (and what the runtime reports)
         const uint64_t cap = probe_gpu_alloc_cap(0);
         size_t fr = 0, tot = 0;
@@ -1703,6 +1718,7 @@ int main(int argc, char** argv) {
         std::printf("gpu_alloc_cap_gib=%.1f runtime_total_gib=%.1f\n", cap / 1073741824.0, tot / 1073741824.0);
         return 0;
     }
+#endif
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--export-tokenizer")) return cmd_export_tokenizer(argv[2], argv[3]);
@@ -1736,7 +1752,9 @@ int main(int argc, char** argv) {
         else if (a == "--graph") o.graph = true;
         else if (a == "--no-graph") o.graph = false;
         else if (a == "--no-fuse-router") o.fuse_router = false;
+#ifdef LING32_HAVE_CUDA
         else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
+#endif
         else if (a == "--no-kda-par") o.kda_par = false;
         else if (a == "--fuse-experts") o.fuse_experts = true;
         else if (a == "--pdl") o.pdl = true;
@@ -1823,6 +1841,7 @@ int main(int argc, char** argv) {
         else if (a == "--stop") { if (o.stop.size() == 2 && o.stop[0] == 156895) o.stop.clear(); o.stop.push_back(std::atoi(nx().c_str())); }
         else { std::fprintf(stderr, "strata-ling32: unknown option %s\n", a.c_str()); return 2; }
     }
+#ifdef LING32_HAVE_CUDA
     if (o.chunk == 0) {
         o.chunk = default_prefill_chunk(o.device);
         // a card budget below 30 GiB (--vram-budget-gib) is a small card for the planner: the 2048 chunk would take its activations out of an already small pool (R9700 capped to 10 GiB, tier C: 4K prefill
@@ -1834,6 +1853,9 @@ int main(int argc, char** argv) {
         const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild
         if (!(ev && ev[0] == '0')) { o.mla_expanded = true; o.mla_exp_min_n = 1024; }
     }
+#else
+    if (o.chunk == 0) o.chunk = 1024;   // Match the planner's 24 GiB fallback.
+#endif
 #if defined(STRATA_USE_SYCL)
     if (!o.mla_prefill_set && !o.mla_expanded) {   // Intel Battlemage (XMX): the expanded-form MLA prefill (joint_matrix, hi/lo fp16 splits, about fp32) for every prefill chunk; the absorbed original kernel is far slower there
         const char* ev = std::getenv("STRATA_L32_MLA_EXPANDED");   // =0: back to the absorbed form without a rebuild
@@ -1847,6 +1869,11 @@ int main(int argc, char** argv) {
         cudaGetLastError();
     }
 #endif
+    if (!strata::inkling_l32::options.path.empty() &&
+        (o.plan_only || !o.jobs.empty() || !o.hidden_jobs.empty() || !o.mm_runs.empty())) {
+        std::fprintf(stderr, "control vector requires direct generation\n");
+        return 2;
+    }
     if (o.plan_only) return cmd_plan(o);
     if (o.tier != "auto" && o.tier != "vram" && o.tier != "hybrid" && o.tier != "nvme") { std::fprintf(stderr, "strata-ling32: --tier must be auto, vram, hybrid or nvme\n"); return 2; }
     if (o.model.empty() || (o.ids_csv.empty() && o.tokens_file.empty() && o.jobs.empty() && o.genjobs.empty() && o.hidden_jobs.empty() && !o.serve && o.mm_runs.empty())) {

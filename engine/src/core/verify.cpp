@@ -4922,12 +4922,11 @@ void Verifier::refresh_ar() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
-    return capture_variant(T, active_tree_ != nullptr, err);
+    return capture_variant(T, has_active_tree(), err);
 }
 
 bool Verifier::capture_variant(int T, bool is_tree, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    const bool is_tree = has_active_tree();
     cudaGraphExec_t& exec_t = is_tree
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
@@ -5861,7 +5860,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!stage_ple_rows(ple_rows, T, err)) return false;
+            if (!stage_ple_rows(ple_rows, T, err)) {
+                // A prelaunched or synchronous graph has no launcher thread to release its waits.
+                (void) release_gpu_waits(5000);
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
@@ -5998,7 +6001,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!stage_ple_rows(ple_rows, T, err)) return false;
+            if (!stage_ple_rows(ple_rows, T, err)) {
+                // A prelaunched or synchronous graph has no launcher thread to release its waits.
+                (void) release_gpu_waits(5000);
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);

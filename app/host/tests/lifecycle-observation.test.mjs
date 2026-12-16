@@ -82,7 +82,7 @@ test('current llama load_tensors messages and recurrent allocations are recogniz
  assert.equal(c.snapshot().effective.offloadLayers.value,41);assert.equal(c.snapshot().allocations.length,2);
 });
 test('published schema defines all snapshot keys and measurement null semantics',()=>{
- const schema=JSON.parse(readFileSync(new URL('../../../bench/strata-16gb/run-observation.schema.json',import.meta.url),'utf8'));
+ const schema=JSON.parse(readFileSync(new URL('../../../docs/bench-results/strata-16gb/run-observation.schema.json',import.meta.url),'utf8'));
  const s=createRunObservation().snapshot();assert.deepEqual(Object.keys(s).sort(),schema.required.toSorted());
  assert.deepEqual(Object.keys(s.requested).sort(),schema.$defs.requested.required.toSorted());
  assert.deepEqual(Object.keys(s.effective).sort(),schema.$defs.effective.required.toSorted());

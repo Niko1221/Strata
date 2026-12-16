@@ -117,7 +117,10 @@ class CatalogRules(unittest.TestCase):
                 if r.family == "deepseek41":                           # its sizes are in MULTI_FILE_FAMILIES (shards + shared files), not in MODELS
                     self.assertAlmostEqual(r.download_gb, {"UD-Q8_K_XL": 508.4, "IST-DAS-2.00bpw": 256.8, "IST-DAS-2.25bpw": 273.8, "IST-DAS-1.75bpw": 239.3, "ISTA-DAS-Coder": 190.7, "UD-IQ1_S": 241.0, "UD-IQ1_M": 258.4}[r.model], delta=0.1)
                     continue
-                self.assertAlmostEqual(r.download_gb, models[r.model]["download_gb"])
+            # The two families share a quantization name, not a download size.
+            by_id = {(r.family, r.model): r.download_gb for r in rows}
+            self.assertAlmostEqual(by_id["qwen36", "UD-Q4_K_XL"], 22.9)
+            self.assertAlmostEqual(by_id["unsloth", "UD-Q4_K_XL"], 111.3)
             rec = [r for r in rows if r.recommended]
             self.assertEqual([(r.family, r.model) for r in rec], [("qwen", "IQ3_S")])      # 64 + 12 GB: the 64 GB tier
 
@@ -1271,7 +1274,9 @@ class FlagsCommand(unittest.TestCase):
         self.assertTrue(any("cannot read pictures" in w for w in p["warnings"]))
 
     def test_does_not_fit_is_a_warning_with_the_reason(self):
-        p = self.plan("--model", "q8_0")                                  # 129 GB of weights against 64 GB of RAM + a 12 GB card
+        # Q8_0 now resolves to a smaller family. Select the oversized build unambiguously.
+        p = self.plan("--family", "unsloth", "--model", "UD-Q4_K_XL")
+        self.assertEqual((p["settings"]["family"], p["settings"]["model"]), ("unsloth", "UD-Q4_K_XL"))
         self.assertTrue(any(w.endswith(": may run slower.") for w in p["warnings"]), p["warnings"])
         p = self.plan("--model", "iq3_s")                                 # 54.8 GB: fits
         self.assertFalse(any("may run slower" in w for w in p["warnings"]))
@@ -1387,13 +1392,13 @@ class ConnectCommand(unittest.TestCase):
     def test_list_and_unknown_names(self):
         code, out, _ = run_cli(["connect"])
         self.assertEqual(code, 0)
-        for h in ("opencode", "codex", "claude-code", "omp", "pi", "hermes", "openclaw", "deepseek-harness"):
+        for h in ("opencode", "codex", "claude-code", "cline", "omp", "pi", "hermes", "openclaw", "deepseek-harness"):
             self.assertIn(h, out)
         code, out, err = run_cli(["connect", "opncode"])
         self.assertEqual(code, 2)
         self.assertIn("Did you mean 'opencode'", err)
         code, out, _ = run_cli(["connect", "--output", "json"])
-        self.assertEqual(len(json.loads(out)["harnesses"]), 8)
+        self.assertEqual(len(json.loads(out)["harnesses"]), 9)
 
     def test_prints_the_config_with_a_masked_key(self):
         code, out, err = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8123", "--key", "sk-strata-abcdefghij1234", "--model", "m1"])
@@ -1428,16 +1433,18 @@ class ConnectCommand(unittest.TestCase):
     def test_write_keeps_a_backup_and_merges(self):
         target = Path(os.environ["HOME"]) / ".config" / "opencode" / "opencode.json"
         target.parent.mkdir(parents=True)
-        target.write_text(json.dumps({"theme": "dark", "provider": {"other": {"a": 1}}}))
+        original = {"theme": "dark", "providers": {"other": {"a": 1}}, "provider": {"legacy": {"a": 2}}}
+        target.write_text(json.dumps(original))
         code, out, err = run_cli(["connect", "opencode", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--write", "--yes"])
         self.assertEqual(code, 0, err)
         data = json.loads(target.read_text())
         self.assertEqual(data["theme"], "dark")
-        self.assertIn("other", data["provider"])
-        self.assertIn("strata", data["provider"])
+        self.assertEqual(data["provider"], original["provider"])
+        self.assertEqual(data["providers"]["other"], original["providers"]["other"])
+        self.assertIn("strata", data["providers"])
         backups = list(target.parent.glob("opencode.json.strata-bak-*"))
         self.assertEqual(len(backups), 1)
-        self.assertEqual(json.loads(backups[0].read_text())["theme"], "dark")
+        self.assertEqual(json.loads(backups[0].read_text()), original)
         self.assertIn("backup", out)
 
     def test_write_asks_first_without_yes(self):
@@ -1465,20 +1472,22 @@ class ConnectCommand(unittest.TestCase):
         t = harness.target(kw.get("url", "http://127.0.0.1:18900"), kw.get("key"), "qwen3.8-flash-next-q2_0", kw.get("context", 32768))
         return harness.render(h, t)
 
-    def test_all_eight_are_tested_configs(self):
+    def test_all_nine_are_tested_configs(self):
         self.assertEqual([h.id for h in harness.HARNESSES],
-                         ["opencode", "codex", "claude-code", "omp", "pi", "hermes", "openclaw", "deepseek-harness"])
+                         ["opencode", "codex", "claude-code", "cline", "omp", "pi", "hermes", "openclaw", "deepseek-harness"])
         for h in harness.HARNESSES:
             self.assertTrue(h.tested, h.id)
             self.assertIn("tested", h.status)
 
     def test_opencode_has_limit_input_and_the_15k_compaction_buffer(self):
         cfg = json.loads(self.render("opencode")["files"][0]["text"])
-        m = cfg["provider"]["strata"]["models"]["qwen3.8-flash-next-q2_0"]
+        provider = cfg["providers"]["strata"]
+        self.assertEqual(provider["package"], "@opencode/ai/providers/openai-compatible")
+        m = provider["models"]["qwen3.8-flash-next-q2_0"]
         self.assertEqual(m["limit"], {"context": 32768, "input": 28672, "output": 4096})
         self.assertEqual(cfg["compaction"]["buffer"], 13672)                  # 28672 - 15000
-        self.assertEqual(cfg["provider"]["strata"]["options"]["baseURL"], "http://127.0.0.1:18900/v1")
-        self.assertEqual(cfg["provider"]["strata"]["options"]["apiKey"], "strata-local")
+        self.assertEqual(provider["settings"]["baseURL"], "http://127.0.0.1:18900/v1")
+        self.assertEqual(provider["settings"]["apiKey"], "strata-local")
 
     def test_codex_uses_responses_and_the_key_variable(self):
         out = self.render("codex", key="sk-real")

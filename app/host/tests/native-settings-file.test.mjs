@@ -114,6 +114,7 @@ for (const [name, text, message] of [
   ['malformed JSON', '{"args": [}', /not valid JSON/],
   ['non-object JSON', '[]', /must hold one object/],
   ['invalid known value', '{"parallel":99}', /"parallel" must be a whole number/],
+  ['undeclared tool execution mode', '{"undeclared_tool_calls":"execute"}', /"undeclared_tool_calls" must be one of text, call/],
   ['incomplete Spin8 pair', '{"spin8_native_config":"capsule.json"}', /must be set together/],
   ['Spin8 off with capsule', JSON.stringify({spin8_mode:'off',spin8_native_config:'capsule.json',spin8_native_sha256:'a'.repeat(64)}), /cannot be used/],
 ]) test(`${name} is rejected synchronously without a job, write, stop or spawn`, async t => {

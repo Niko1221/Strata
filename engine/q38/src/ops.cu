@@ -414,6 +414,15 @@ __global__ void __launch_bounds__(256) mv_1row(const uint8_t* __restrict__ w, co
 }
 
 __device__ __forceinline__ void quantize_warp_q8_1(float xv, BlockQ8_1* dst, int lane) {
+    // fmaxf ignores isolated NaNs; preserve invalid input through the block scale.
+    if (__any_sync(0xffffffffu, !isfinite(xv))) {
+        if (lane < 8) dst->qs[lane] = 0;
+        if (lane == 0) {
+            dst->d = __int_as_float(0x7fc00000);
+            dst->s = __int_as_float(0x7fc00000);
+        }
+        return;
+    }
     float amax = fabsf(xv);
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));

@@ -5,6 +5,7 @@
   "private": true,
   "description": "Strata Desktop - local AI, tuned to one model.",
   "scripts": {
+    "stage:windows": "node scripts/stage-engine-components.mjs",
     "build:ui": "npm --prefix ../host run build",
     "typecheck:ui": "npm --prefix ../host run typecheck",
     "test:ui": "npm --prefix ../host test",

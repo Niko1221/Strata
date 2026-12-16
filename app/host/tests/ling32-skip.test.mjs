@@ -113,7 +113,9 @@ test('the host: a Load or a settings save with the choice writes it; a Load with
   // only a Ling config is ever touched
   assert.ok(control.includes('else if(!isLing32(cfg))delete cfg.ling_skip'), 'other families drop the key');
   assert.match(src('server/native-settings.mjs'), /id:'ling_skip',label:'Expert skip',group:'Serving',type:'enum',choices:\['off','medium','custom'\]/);
-  assert.match(src('server/index.mjs'), /method==='PATCH'\)\{const saved=native\.save\(nativeSettings\[1\],await readBody\(req\)\);Promise\.resolve\(native\.refresh\?\.\(true\)\)/, 'a settings save re-reads the installed list, so the Models page shows the new choice');
+  assert.match(src('server/index.mjs'), /nativeSettings&&method==='PATCH'\)return json\(res,200,await native\.saveChecked\(nativeSettings\[1\],await readBody\(req\)\)\)/, 'PATCH validates and waits for the checked save');
+  assert.match(control, /async function saveChecked\(model,input\)\{\s*const saved=await commitSettings\(model,input\);/, 'validation precedes installed-list refresh');
+  assert.match(control, /Object\.hasOwn\(input\.values\?\?\{\},'ling_skip'\)\)\)await refresh\(true\);\s*return saved;/, 'the Models list is refreshed before returning the saved setting');
   // the app owns this field (the host turns it into the run config pair): without this the settings call it "needs a newer native Strata installation" (serve/server.py never names it) and refuse to save it
   assert.ok(APP_OWNED_FIELDS.includes('ling_skip'), 'a supported settings field');
   assert.ok(APP_OWNED_FIELDS.includes('ling_mtp'), 'Draft layer (MTP) for Ling is the app\'s own too: it was disabled in the settings and a save was refused (0.2.25)');

@@ -1,3 +1,14 @@
+import {vectorIdentity} from './control-vector.mjs';
+import {createRunObservation,requestedFromNativeConfig,observationEnabled} from './lifecycle-observation.mjs';
+import {applyProjection,projectionRequested,PROJECTION_KEY} from './refusal-projection.mjs';
+import {resolveAuto} from './auto-steering.mjs';
+import {admitSteering,steeringArgs,steeringDefault} from './activation-steering.mjs';
+import { createServingSettings, storedServingValues } from './native-serving-settings.mjs';
+import {admitQ36LegacyPhysical} from './q36-run-contract.mjs';
+import {bindQ36Launch,followQ36,projectQ36Launch} from './native-q36-launch.mjs';
+import { nativeServingPolicy, applyOrdinaryKv, persistOrdinaryKv } from './native-serving-policy.mjs';
+import {deepseekRuntime} from './deepseek-runtime.mjs';
+import { dsEngineArgs, dsUserArgs } from './native-ds-args.mjs';
 import { recordSuccess, forgetSuccess } from './serve-lifecycle.mjs';
 import { configureDesktopMemory } from './hakua-desktop.mjs';
 import { openLoopbackUrl } from './open-loopback.mjs';
@@ -41,6 +52,9 @@ import { announcedContext, effectiveContext, announcedContextNote } from './anno
 
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 /** The owner-approved words (11-15) when the draft layer cannot be downloaded offline and no other drafter runs: the Terminal's strata_control/drafting.py MTP_OFFLINE_NOTE. */
+export function assertUpdateOrigin(remote){
+ if(typeof remote!=='string'||!/^https:\/\/github\.com\/zapabob\/Strata(?:\.git)?(?:\r?\n)?$/.test(remote))throw new Error('The native installation must use https://github.com/zapabob/Strata to update here.');
+}
 export const MTP_OFFLINE_NOTE="There is no internet connection, so the draft layer can't be downloaded now. The model starts without it.";
 /** FIX-APP A3: while the drafter (DFlash2, about 1.2 GB) is fetched during the first "Tune & start chatting" (or any load that fetches it), the step says so in plain words, with the size
  *  in `details` as soon as Control's plan names it and the running figures after that. Control's own words for the other steps (checking, packing) stay. */
@@ -158,7 +172,7 @@ export function applyNativeApiKeys(cfg,env=process.env){
   return key;
 }
 
-export function createNativeControl({directory,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,providersFile=null,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,lockWaitMs=60000,lockPollMs=2000,mcpIdleMs=Number(process.env.STRATA_MCP_IDLE_MS??60000),statfsImpl=statfsSync,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata')}={}){
+export function createNativeControl({directory,engineLogPollMs,observationProbe,q36CapabilityProbe,refusalCapabilityProbe,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,providersFile=null,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,lockWaitMs=60000,lockPollMs=2000,mcpIdleMs=Number(process.env.STRATA_MCP_IDLE_MS??60000),statfsImpl=statfsSync,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata')}={}){
  mkdirSync(directory,{recursive:true});
  const settingsPath=join(directory,'native-host.json');
  let preferences=readJson(settingsPath,{repo:defaultRepo});
@@ -313,11 +327,12 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  const thisAppVersion=()=>process.env.STRATA_APP_VERSION||null;
  /* The job that started an app update is still 'running' when the app ends for the installer; an older host's close() saved it as 'cancelled' (the app update ends the host the normal way on Linux): with appUpdateFrom set, that is the same record (APP-LIN 0.2.14). */
  const closedForAppUpdate=j=>j.state==='running'||j.state==='cancelled'&&typeof j.appUpdateFrom==='string';
- /* A record an OLDER host wrote (no appUpdateFrom): the app's own program file was replaced after the job began, so the installer finished. <install>/host/server is ROOT's parent chain: ROOT = <install>/host. */
- const appProgramNewerThan=started=>{try{const t=Date.parse(started);if(!Number.isFinite(t))return false;const dir=dirname(ROOT),exe=join(dir,process.platform==='win32'?'strata-desktop.exe':'strata-desktop'),times=[];for(const f of [exe,join(dir,'uninstall.exe')])if(existsSync(f)){const st=statSync(f);times.push(st.mtimeMs,st.ctimeMs);}/* the installer keeps the build time as the program's modified time but writes uninstall.exe and changes the program file's metadata when it installs */return times.some(x=>x>t);}catch{return false;}};
- const settledByAppUpdate=j=>closedForAppUpdate(j)&&j.kind==='update-strata'&&((typeof j.appUpdateFrom==='string'&&!!thisAppVersion()&&thisAppVersion()!==j.appUpdateFrom)||(typeof j.appUpdateFrom!=='string'&&appProgramNewerThan(j.startedAt)));
+ // File timestamps can change independently of installation. Require the recorded target on restart.
+ const settledByAppUpdate=j=>closedForAppUpdate(j)&&j.kind==='update-strata'&&
+  typeof j.appUpdateFrom==='string'&&!!j.appUpdateFrom&&!!thisAppVersion()&&
+  thisAppVersion()!==j.appUpdateFrom&&thisAppVersion()===j.appUpdateTo;
  const neverFinishedAppUpdate=j=>closedForAppUpdate(j)&&j.kind==='update-strata'&&typeof j.appUpdateFrom==='string'&&!!thisAppVersion()&&thisAppVersion()===j.appUpdateFrom;
- for(const j of (Array.isArray(savedJobs)?savedJobs:[]).slice(-12))jobs.set(j.id,{...j,...(settledByAppUpdate(j)?{state:'done',error:null,summary:`Strata is updated to ${thisAppVersion()}.`,finishedAt:new Date().toISOString()}:neverFinishedAppUpdate(j)?{state:'error',error:`The update to ${j.appUpdateTo??'the new version'} did not finish: the app closed for the installer, but the old version ${j.appUpdateFrom} started again. Try Update again, or download the installer from the Strata release page (https://github.com/Niko1221/Strata/releases/latest).`,summary:'The app update did not finish',finishedAt:new Date().toISOString()}:j.state==='running'?{state:'error',error:'The host restarted before completion. Check diagnostics, then retry; completed files are kept.',summary:'Interrupted operation'}:{})});
+ for(const j of (Array.isArray(savedJobs)?savedJobs:[]).slice(-12))jobs.set(j.id,{...j,...(settledByAppUpdate(j)?{state:'done',error:null,summary:`Strata is updated to ${thisAppVersion()}.`,finishedAt:new Date().toISOString()}:neverFinishedAppUpdate(j)?{state:'error',error:`The update to ${j.appUpdateTo??'the new version'} did not finish: the app closed for the installer, but the old version ${j.appUpdateFrom} started again. Try Update again, or download the installer from the Strata release page (https://github.com/zapabob/Strata/releases/latest).`,summary:'The app update did not finish',finishedAt:new Date().toISOString()}:j.kind==='load'&&j.state==='cancelling'?{state:'cancelled',summary:'Stopped.',finishedAt:new Date().toISOString()}:j.state==='running'?{state:'error',error:'The host restarted before completion. Check diagnostics, then retry; completed files are kept.',summary:'Interrupted operation'}:{})});
  /* Packaged mode: the app ships Strata Control (control-runtime.mjs). Models are run configs in an install folder, the engine
     comes from the component folder, and a start is `strata runtime start` under the owner runtime. Nothing is installed,
     updated or fetched from here. Without `control` (a source checkout) every path below is the original one. */
@@ -356,6 +371,38 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  function computeFields(source){return NATIVE_FIELDS.map(field=>({...field,supported:['output_language','dense_kv'].includes(field.id)||APP_OWNED_FIELDS.includes(field.id)||field.id.startsWith('vision_')||field.id.startsWith('mcp_')||field.id==='vram_reserve_mib'||field.id==='prompt_cache_spread'||source.includes(field.id)}));}
  function sourceMeta(){try{const path=join(packaged?control.control.dir:repo(),'serve/server.py'),time=statSync(path).mtimeMs;if(sourceCache.path===path&&sourceCache.time===time&&sourceCache.fields)return sourceCache;const text=readFileSync(path,'utf8');sourceCache={path,time,fields:computeFields(text),responses:text.includes('/v1/responses')};return sourceCache;}catch{return {path:'',time:-1,fields:computeFields(''),responses:false};}}
  function nativeFields(){return sourceMeta().fields.map(f=>({...f}));}
+ let genericRunner=null;
+ const denseRunners=new Map();
+ function steeringContext(model,policy,selected){
+  if(selected!==undefined)denseRunners.set(model,selected);
+  const family=snapshot.catalog?.families?.find(f=>f.sizes?.some(size=>size.id===model))?.family;
+  return {policy,family,exe:policy.id==='q38dense'?denseRunners.get(model):genericRunner,probe:refusalCapabilityProbe,adapter:control?.control};
+ }
+ const {projectionContext,settingsKv,saveChecked:commitSettings,checkedCandidate,checkRequest,inspectServing}=createServingSettings({record,nativeFields,catalog:()=>snapshot.catalog,control,repo,save:saveValidated,steeringContext,probe:q36CapabilityProbe});
+ async function saveChecked(model,input){
+  const saved=await commitSettings(model,input);
+  // The Ling card reads the installed snapshot, not the settings response. A cached read is stale after a save.
+  if(saved.values.ling_mtp!=null&&(Object.hasOwn(input.values??{},'ling_mtp')||Object.hasOwn(input.values??{},'ling_skip')))await refresh(true);
+  return (input.values?.activation_steering || Object.hasOwn(input.values??{},PROJECTION_KEY) || Object.hasOwn(input.values??{},'refusal_projection')) ? {...saved,...await settingsKv(model)} : saved;
+ }
+ const observations=new Map(),observedInstances=new WeakMap();
+ const q36Watches=new Map();
+ function stopQ36Watch(id){q36Watches.get(id)?.stop();q36Watches.delete(id);}
+ const runObservations=()=>[...observations.values()].map(({capture})=>capture.snapshot());
+ function beginObservation(instance,job,cfg,identity={}){
+  const {id}=instance;
+  const capture=createRunObservation({backend:'native',requested:requestedFromNativeConfig(cfg),requestedSource:'native_config',gpuProbe:observationProbe});
+  // An update restart reuses the public instance id, but is a different run.
+  const previous=observations.get(id);
+  if(previous){observations.delete(id);observations.set(`history:${previous.capture.snapshot().runId}`,previous);}
+  const row={capture,job:job.id};
+  observedInstances.set(instance,row);
+  observations.set(id,row);
+  while(observations.size>12)observations.delete(observations.keys().next().value);
+  const nativeArgs=Array.isArray(cfg.args)?cfg.args:[],modelIndex=nativeArgs.findIndex(a=>a==='--native'||a==='--pack'||a==='--model');
+  const modelPath=modelIndex>=0?resolve(cfg.cwd??repo(),nativeArgs[modelIndex+1]??''):undefined;
+  void capture.identify({...identity,modelPath});void capture.sampleGpu();return capture;
+ }
  function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;const meta=sourceMeta();return {...snapshot,served:preferences.served??[],forgotten:preferences.forgotten??[],checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,fields:meta.fields.map(f=>({...f})),instances:[...instances.values(),...providerMetrics.values()].map(({key,configPath,fingerprint,mcpServers,loadArgs,lastFullRequestsTotal,lastMcp,pollTicks,...i})=>structuredClone(i)),defaultId,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:[...jobs.values()].slice(-12).map(({process,abort,engineAbort,rawResult,...j})=>j),capabilities:{hakuaChatbot,responses:meta.responses,updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
  /* Control's word on pictures for a model: the catalog row's `images` (setup/strata_mcp: the installed engine has the reader; the page's own Read pictures box reads the same row). undefined = the catalog has no such row (the frozen table stands). A .strata tier on the standalone host reads pictures with the engine that has the reader (qwen4.mjs QWEN4_STRATA_VISION_BACKENDS says where that is measured). */
  const controlPictures=id=>{const row=(snapshot.catalog?.families??[]).flatMap(f=>f.sizes??[]).find(x=>x.id===id);return row===undefined?undefined:row.images===true;};
@@ -377,7 +424,27 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  /* Every folder that holds run configs. Also run before a component job (the engine update test-starts an installed model with its run config) and before a load:
     an AppImage's Control lives in /tmp/.mount_<random>, a new name at every start, so a path setup wrote there is gone after the app restarts (QAGUI-LIN 0213). */
  function repairAllControlPaths(){try{for(const dir of [preferences.installDir,packagedInstall,installRoot()])repairControlPaths(dir);}catch{/* the read that follows reports a bad folder */}}
- function installedInfo(info,catalog){if(!info)return info;return {...info,models:(info.models??[]).map(entry=>{const cfg=/^strata-[a-z0-9_.-]+\.json$/i.test(entry.config??'')?readJson(entry.configPath??join(repo(),entry.config)):{};const at=cfg.args?.indexOf('--native')??-1,nativeFile=at>=0?cfg.args[at+1]:null;const dataFolder=typeof nativeFile==='string'&&basename(dirname(dirname(nativeFile)))==='models'?dirname(dirname(dirname(nativeFile))):info.data_folder;/* The folder this model's own run config keeps its prepared data in: the one that holds its packs/<tag> (or mtp/rt). It is the real data folder of the model, wherever the app's models folder is; a model in the person's own GGUF folder has its pack and draft layer here, not in the app's folder. A layout that only looks like <data>/models/<tag> says nothing: no pack, no folder. */const flagValue=flag=>{const i=cfg.args?.indexOf(flag)??-1;return i>=0&&typeof cfg.args[i+1]==='string'?cfg.args[i+1]:undefined;};const holder=(path,child,name)=>{if(!path||basename(dirname(path)).toLowerCase()!==child||(name&&basename(path).toLowerCase()!==name))return undefined;return dirname(dirname(path));};const runDataFolder=holder(flagValue('--pack'),'packs')??holder(flagValue('--mtp'),'mtp','rt');/* A model the person pointed at their own GGUF folder (not <data>/models/<tag>): remembered, so a later load runs setup with that folder again instead of downloading the files (#3199). A Qwen4 .strata tier converted for the main route (<models>/qwen4-35b-a3b/main/<tier>/<Tier>.gguf) or on a Mac (metal/<tier>) is Strata's own conversion, not the person's GGUF folder: taken for one, the next Load asked the installer for the tier file inside it and stopped with "main/compact/...strata is missing". *//* Setup remembers the person's folder (`own_gguf_dir`, and `own_gguf_files` for files under names of their own): the model view for the engine is in Strata's own folder, not beside their files. */const ownGgufDir=typeof cfg.own_gguf_dir==='string'&&cfg.own_gguf_dir&&existsSync(cfg.own_gguf_dir)?cfg.own_gguf_dir:typeof nativeFile==='string'&&basename(dirname(dirname(nativeFile)))!=='models'&&basename(dirname(dirname(nativeFile)))!=='prepared'&&!['main','metal'].includes(basename(dirname(dirname(nativeFile))).toLowerCase())&&existsSync(nativeFile)?dirname(nativeFile):undefined;const ownGgufFiles=cfg.own_gguf_files&&typeof cfg.own_gguf_files==='object'&&!Array.isArray(cfg.own_gguf_files)?cfg.own_gguf_files:undefined;const hy4Vis=!!hy4VisionShard(cfg)||!!inklingVisionShard(cfg)||!!ling32VisionShard(cfg)||(isQwen4(cfg)&&!qwen4ReadsWithASection(cfg)&&(()=>{const v=flagValue('--vision');return typeof v==='string'&&!v.startsWith('--')&&existsSync(v);})());/* a Qwen4 .strata tier on strata-q4-lite reads pictures with the picture file its args name (--vision <Vision.strata>), not with a vision section: that is a picture setting too, so its Load is a plain load (and the first one after Control's move to the main engine is the move, not a whole setup) *//* The run config of a custom build says what it is; a row that did not carry it (an older Control, a list that left the fields out) is completed from the config. */const fromConfig=entry.custom!==true&&cfg.custom===true&&typeof cfg.base_family==='string'&&cfg.base_family?{custom:true,display_name:typeof cfg.display_name==='string'?cfg.display_name:undefined,base_family:cfg.base_family,base_model:typeof cfg.base_model==='string'?cfg.base_model:undefined,custom_bytes:Number.isFinite(cfg.custom_bytes)?cfg.custom_bytes:undefined}:{};return {...entry,...fromConfig,...(packaged?{kv:denseConfig(cfg)?cfg.dense_kv:savedKv(cfg,entry.model,catalog)}:{}),ownGgufDir,ownGgufFiles,runDataFolder,diskGb:entry.diskGb??entry.disk_gb??(entry.custom===true&&Number.isFinite(entry.custom_bytes)?entry.custom_bytes/1024**3:undefined),diskBytes:entry.diskBytes??entry.disk_bytes??(entry.custom===true&&Number.isFinite(entry.custom_bytes)?entry.custom_bytes:undefined),sharedBytes:entry.sharedBytes??entry.shared_bytes,removableGb:entry.removableGb??entry.removable_gb,dataFolder,contextChosen:cfg.ui_context_chosen===true,visionPrepared:(!!cfg.vision||hy4Vis)&&entry.picturesMissing!==true,/* The picture files are prepared when the run config has a vision section (or Hy4-Flash's --vision shard): the Models screen then loads straight away instead of running setup again (it used to read 'off' for every model, which sent every load of a picture-capable model through "Apply settings and load", and setup writes the arguments, the draft layer and the reader back each time). */images:((!!cfg.vision||hy4Vis)&&entry.picturesMissing!==true)?'yes':'off',draftLayer:isLing32(cfg)?(cfg.mtp===true||(cfg.mtp!==false&&!!cfg[LING32_MTP_KEY])):isQwen4(cfg)?(cfg.mtp===true||(cfg.mtp!==false&&!!cfg[QWEN4_MTP_KEY])):cfg.mtp!==false,lingMtp:isLing32(cfg)?ling32MtpChoice(cfg):isQwen4(cfg)?qwen4MtpChoice(cfg):undefined,lingSkip:isLing32(cfg)?ling32SkipChoice(cfg):undefined,q4Loop:isQwen4(cfg)?qwen4LoopChoice(cfg):undefined,q4Ple:isQwen4(cfg)&&cfg.qwen4_ple==='bf16'?'bf16':isQwen4(cfg)&&cfg.qwen4_ple==='default'?'default':undefined,drafting:cfg.drafting??'auto',gpuRoles:cfg.gpu_roles&&typeof cfg.gpu_roles==='object'&&!Array.isArray(cfg.gpu_roles)?{...cfg.gpu_roles}:undefined,/* Picture reading is ON unless the person turned it off: no saved choice and not loaded is undefined, not false (owner rule: pictures on by default). */visionChosen:cfg.ui_vision_chosen===true,visionEnabled:cfg.ui_vision_enabled??(()=>{const running=[...instances.values()].find(i=>i.model===entry.model&&i.status==='ready');return running?!!running.vision:undefined;})(),visionDevice:cfg.ui_vision_device,resourceProfile:cfg.ui_resource_profile,lowRamMode:cfg.args?.includes('--resident-experts')?'resident':cfg.args?.includes('--mmap-experts')?'mmap':'auto'};})};}
+function deepSeekPictures(cfg){
+ if(cfg?.arch!=='deepseek41'||!Array.isArray(cfg.args))return false;
+ const i=cfg.args.indexOf('--pack');
+ if(i<0||typeof cfg.args[i+1]!=='string')return false;
+ try{
+  const file=join(cfg.args[i+1],'ds4.txt');
+  if(!statSync(file).isFile()||statSync(file).size>1024*1024)return false;
+  const metadata=readFileSync(file,'utf8');
+  return /image_token_id/.test(metadata)&&/vision\.num_hidden_layers/.test(metadata);
+ }catch{return false;}
+}
+ function dedicatedRuntime(config,path,entry,catalog=snapshot.catalog){
+  const family=catalog?.families?.find(f=>f.sizes?.some(s=>s.id===entry.model))?.family;
+  return deepseekRuntime(config,path,{family,missing:entry.missing??[]});
+ }
+ function requireRuntime(config,path,entry){
+  const runtime=dedicatedRuntime(config,path,entry);
+  if(runtime&&!runtime.available)throw new Error(runtime.reason);
+  return runtime;
+ }
+ function installedInfo(info,catalog){if(!info)return info;return {...info,models:(info.models??[]).map(entry=>{const cfg=/^strata-[a-z0-9_.-]+\.json$/i.test(entry.config??'')?readJson(entry.configPath??join(repo(),entry.config)):{};const runtime=dedicatedRuntime(cfg,entry.configPath??join(repo(),entry.config??''),entry,catalog);const at=cfg.args?.indexOf('--native')??-1,nativeFile=at>=0?cfg.args[at+1]:null;const dataFolder=typeof nativeFile==='string'&&basename(dirname(dirname(nativeFile)))==='models'?dirname(dirname(dirname(nativeFile))):info.data_folder;/* The folder this model's own run config keeps its prepared data in: the one that holds its packs/<tag> (or mtp/rt). It is the real data folder of the model, wherever the app's models folder is; a model in the person's own GGUF folder has its pack and draft layer here, not in the app's folder. A layout that only looks like <data>/models/<tag> says nothing: no pack, no folder. */const flagValue=flag=>{const i=cfg.args?.indexOf(flag)??-1;return i>=0&&typeof cfg.args[i+1]==='string'?cfg.args[i+1]:undefined;};const holder=(path,child,name)=>{if(!path||basename(dirname(path)).toLowerCase()!==child||(name&&basename(path).toLowerCase()!==name))return undefined;return dirname(dirname(path));};const runDataFolder=holder(flagValue('--pack'),'packs')??holder(flagValue('--mtp'),'mtp','rt');/* A model the person pointed at their own GGUF folder (not <data>/models/<tag>): remembered, so a later load runs setup with that folder again instead of downloading the files (#3199). A Qwen4 .strata tier converted for the main route (<models>/qwen4-35b-a3b/main/<tier>/<Tier>.gguf) or on a Mac (metal/<tier>) is Strata's own conversion, not the person's GGUF folder: taken for one, the next Load asked the installer for the tier file inside it and stopped with "main/compact/...strata is missing". *//* Setup remembers the person's folder (`own_gguf_dir`, and `own_gguf_files` for files under names of their own): the model view for the engine is in Strata's own folder, not beside their files. */const ownGgufDir=typeof cfg.own_gguf_dir==='string'&&cfg.own_gguf_dir&&existsSync(cfg.own_gguf_dir)?cfg.own_gguf_dir:typeof nativeFile==='string'&&basename(dirname(dirname(nativeFile)))!=='models'&&basename(dirname(dirname(nativeFile)))!=='prepared'&&!['main','metal'].includes(basename(dirname(dirname(nativeFile))).toLowerCase())&&existsSync(nativeFile)?dirname(nativeFile):undefined;const ownGgufFiles=cfg.own_gguf_files&&typeof cfg.own_gguf_files==='object'&&!Array.isArray(cfg.own_gguf_files)?cfg.own_gguf_files:undefined;const hy4Vis=deepSeekPictures(cfg)||!!hy4VisionShard(cfg)||!!inklingVisionShard(cfg)||!!ling32VisionShard(cfg)||(isQwen4(cfg)&&!qwen4ReadsWithASection(cfg)&&(()=>{const v=flagValue('--vision');return typeof v==='string'&&!v.startsWith('--')&&existsSync(v);})());/* a Qwen4 .strata tier on strata-q4-lite reads pictures with the picture file its args name (--vision <Vision.strata>), not with a vision section: that is a picture setting too, so its Load is a plain load (and the first one after Control's move to the main engine is the move, not a whole setup) *//* The run config of a custom build says what it is; a row that did not carry it (an older Control, a list that left the fields out) is completed from the config. */const fromConfig=entry.custom!==true&&cfg.custom===true&&typeof cfg.base_family==='string'&&cfg.base_family?{custom:true,display_name:typeof cfg.display_name==='string'?cfg.display_name:undefined,base_family:cfg.base_family,base_model:typeof cfg.base_model==='string'?cfg.base_model:undefined,custom_bytes:Number.isFinite(cfg.custom_bytes)?cfg.custom_bytes:undefined}:{};return {...entry,...fromConfig,...(packaged?{kv:denseConfig(cfg)?cfg.dense_kv:savedKv(cfg,entry.model,catalog)}:{}),ownGgufDir,ownGgufFiles,runDataFolder,diskGb:entry.diskGb??entry.disk_gb??(entry.custom===true&&Number.isFinite(entry.custom_bytes)?entry.custom_bytes/1024**3:undefined),diskBytes:entry.diskBytes??entry.disk_bytes??(entry.custom===true&&Number.isFinite(entry.custom_bytes)?entry.custom_bytes:undefined),sharedBytes:entry.sharedBytes??entry.shared_bytes,removableGb:entry.removableGb??entry.removable_gb,dataFolder,contextChosen:cfg.ui_context_chosen===true,visionPrepared:(!!cfg.vision||hy4Vis)&&entry.picturesMissing!==true,/* The picture files are prepared when the run config has a vision section (or Hy4-Flash's --vision shard): the Models screen then loads straight away instead of running setup again (it used to read 'off' for every model, which sent every load of a picture-capable model through "Apply settings and load", and setup writes the arguments, the draft layer and the reader back each time). */images:((!!cfg.vision||hy4Vis)&&entry.picturesMissing!==true)?'yes':'off',draftLayer:isLing32(cfg)?(cfg.mtp===true||(cfg.mtp!==false&&!!cfg[LING32_MTP_KEY])):isQwen4(cfg)?(cfg.mtp===true||(cfg.mtp!==false&&!!cfg[QWEN4_MTP_KEY])):cfg.mtp!==false,lingMtp:isLing32(cfg)?ling32MtpChoice(cfg):isQwen4(cfg)?qwen4MtpChoice(cfg):undefined,lingSkip:isLing32(cfg)?ling32SkipChoice(cfg):undefined,q4Loop:isQwen4(cfg)?qwen4LoopChoice(cfg):undefined,q4Ple:isQwen4(cfg)&&cfg.qwen4_ple==='bf16'?'bf16':isQwen4(cfg)&&cfg.qwen4_ple==='default'?'default':undefined,drafting:cfg.drafting??'auto',gpuRoles:cfg.gpu_roles&&typeof cfg.gpu_roles==='object'&&!Array.isArray(cfg.gpu_roles)?{...cfg.gpu_roles}:undefined,/* Picture reading is ON unless the person turned it off: no saved choice and not loaded is undefined, not false (owner rule: pictures on by default). */...(runtime?{runtime}:{}),visionChosen:cfg.ui_vision_chosen===true,visionEnabled:cfg.ui_vision_enabled??(()=>{const running=[...instances.values()].find(i=>i.model===entry.model&&i.status==='ready');return running?!!running.vision:undefined;})(),visionDevice:cfg.ui_vision_device,resourceProfile:cfg.ui_resource_profile,lowRamMode:cfg.args?.includes('--resident-experts')?'resident':cfg.args?.includes('--mmap-experts')?'mmap':'auto'};})};}
  function installRoot(){const found=[preferences.installDir].find(d=>d&&existsSync(d));if(found)return realpathSync(found);mkdirSync(defaultInstall(),{recursive:true});return realpathSync(defaultInstall());}
  /* The settings file Strata Control and the installer read (control-runtime.mjs sets STRATA_SETTINGS_FILE to it): the app's data folder is written there. */
  function controlSettingsFile(){return process.env.STRATA_SETTINGS_FILE||join(dirname(componentsDirectory()),'app-settings.json');}
@@ -418,6 +485,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
    const list=await control.installedModels({installDir:installRoot()});
    packagedInstall=list.install_dir;
    const engine=await control.engine();
+   genericRunner=engine.usable?engine.engine?.exe:null;
    const installer=await mcpCall('strata_status',{hardware:true}).catch(error=>({error:error.message}));
    const disk=Object.fromEntries((installer.installed?.models??[]).map(m=>[m.model,{diskGb:m.disk_gb,diskBytes:m.disk_bytes,sharedBytes:m.shared_bytes,removableGb:m.removable_gb,partsMissing:m.parts_missing??0,missingFiles:m.missing_files,/* Control: a Qwen4-35B-A3B Compact / Balanced that is still the v2 file is offered the v3 file (strata_control/qwen4_update.py); the v2 file is a whole, runnable install */...(m.update&&typeof m.update==='object'?{update:{from:String(m.update.from??'v2'),to:String(m.update.to??'v3'),oldBytes:Number(m.update.old_bytes)||0,newBytes:Number(m.update.new_bytes)||0,converted:m.update.converted===true,/* W1-13: the Update installs the newer Qwen4 engine first (Control: update.engine, null when the engine here is good enough); its download is part of the size */engineBytes:Number(m.update.engine?.bytes)||0,engine:m.update.engine?{from:m.update.engine.from??null,to:m.update.engine.to??null}:null}}:{}),/* Control: a Qwen4 .strata model on strata-q4-lite that the route rule now sends to the main engine (strata_control/qwen4_move.py); `ok` = the disk and the picture reader allow the one-time move now, `note` = why not */...(m.move&&typeof m.move==='object'?{move:{build:String(m.move.build??''),minutes:Number(m.move.minutes)||0,pictures:m.move.pictures===true,need_gb:Number(m.move.need_gb)||0,free_gb:Number.isFinite(m.move.free_gb)?m.move.free_gb:null,ok:m.move.ok===true,reason:typeof m.move.reason==='string'?m.move.reason:null,note:typeof m.move.note==='string'?m.move.note:null,converted:m.move.converted===true}}:{}),/* Control: were this model's saved options planned by an older Strata (strata_control/state_epoch.py)? The Models page offers "Prepare again" for refresh (A14). Only a real answer is carried. */...(m.settings_epoch&&typeof m.settings_epoch==='object'?{settings_epoch:{stale:m.settings_epoch.stale===true,refresh:m.settings_epoch.refresh===true,why:typeof m.settings_epoch.why==='string'?m.settings_epoch.why:null}}:{})}]));
    const onlyPictures=m=>m.component_status==='missing_or_invalid'&&Array.isArray(m.missing)&&m.missing.length>0&&m.missing.every(p=>p?.part==='vision/mmproj')&&Array.isArray(m.issue_codes)&&m.issue_codes.length===m.missing.length&&m.issue_codes.every(c=>/^COMPONENT_(MISSING|INVALID)$/.test(c));
@@ -476,10 +544,12 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  async function openSettingsFile(model,options={}){const info=settingsFile(model);await openTextFile(info.path,options);return info;}
  /* A mistake in the file holds the start back with the line, instead of an engine that dies on it. Warnings (an unknown key) never do. */
  function checkedSettingsConfig(text){const check=checkAndParseRunConfig(text);if(!check.ok)throw new Error(`The settings file for this model has a mistake, so the model was not started. ${describeIssues(check.issues,'error').join(' ')}`);return check.config;}
- function settings(model){const {entry,config}=record(model);const values=Object.fromEntries(NATIVE_FIELDS.map(f=>[f.id,config[f.id]??null]));if(typeof values.aliases==='string')values.aliases=values.aliases.split(',').map(v=>v.trim()).filter(Boolean);if(isLing32(config)){values.ling_mtp=ling32MtpChoice(config);values.ling_skip=ling32SkipChoice(config);values.mtp=null;values.thinking=config.thinking??'off';}if(isQwen4(config)){values.q4_mtp=qwen4MtpChoice(config);values.mtp=null;values.effort=qwen4EffortChoice(config);values.q4_loop=qwen4LoopChoice(config);}/* Ling-3.2-Air: the switch shows what the saved model does (its sidecar named and not switched off), and thinking is off unless the file says on */values.sampling=config.sampling??{};values.args=config.args??[];values.env=publicNativeEnv(config.env??{});return {model,values,mcp:publicMcpServers(config.mcp_servers??config.mcpServers??{}),restartNeeded:true,speedSwitches:speedSwitchRows(config.env??{},{deepseek:retiredDeepSeek(config),arch:config.arch??null,vision:!!config.vision,backend:config.backend??entry?.backend??snapshot.installed?.engine?.backend??null,gpus:snapshot.hardware?.gpus??[]})};}
+ function settings(model){const {entry,config}=record(model);const values={...Object.fromEntries(NATIVE_FIELDS.map(f=>[f.id,config[f.id]??null])),...storedServingValues(config)};if(typeof values.aliases==='string')values.aliases=values.aliases.split(',').map(v=>v.trim()).filter(Boolean);if(isLing32(config)){values.ling_mtp=ling32MtpChoice(config);values.ling_skip=ling32SkipChoice(config);values.mtp=null;values.thinking=config.thinking??'off';}if(isQwen4(config)){values.q4_mtp=qwen4MtpChoice(config);values.mtp=null;values.effort=qwen4EffortChoice(config);values.q4_loop=qwen4LoopChoice(config);}/* Ling-3.2-Air: the switch shows what the saved model does (its sidecar named and not switched off), and thinking is off unless the file says on */values[PROJECTION_KEY]=projectionRequested(config,control?.control?.dir??repo());values.activation_steering=config.activation_steering??steeringDefault;values.sampling=config.sampling??{};values.args=config.args??[];values.env=publicNativeEnv(config.env??{});return {model,values,mcp:publicMcpServers(config.mcp_servers??config.mcpServers??{}),restartNeeded:true,speedSwitches:speedSwitchRows(config.env??{},{deepseek:retiredDeepSeek(config),arch:config.arch??null,vision:!!config.vision,backend:config.backend??entry?.backend??snapshot.installed?.engine?.backend??null,gpus:snapshot.hardware?.gpus??[]})};}
  /* The Drafting hint of this model's settings: the size of the drafter DFlash2 would fetch for it (Control's plan with the choice DFlash2); the generic hint when Control does not say. */
  async function settingsHints(model){try{const {path,config}=record(model);if(isHy4(config))return {drafting:'DFly2 is Hy4-Flash’s built-in speculative drafter (on by default). Off disables speculative drafting.'};if(isInkling(config))return {drafting:'DFlash 2 is Inkling-2-Mini’s drafter: a 0.55 GB file (dflash2.safetensors) that setup downloads beside the model. Without the file the model runs with no drafter. Off disables speculative drafting.'};if(!packaged||typeof control.draftingPlan!=='function')return {};const d=await control.draftingPlan({configPath:path,mode:'dflash2'});return Number(d?.drafter_gb)>0?{drafting:draftingHint(d.drafter_gb)}:{};}catch{return {};}}
- function save(model,{values,mcp,base}){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before saving native settings.');const {path,config}=record(model);if(busy(requests().filter(r=>instances.get(r.instanceId)?.model===model)))throw new Error('Finish this model’s requests before saving its settings.');const patch=validateNativeSettings(values??{});let next={...config},lingSkip,q4Loop;/* #6772: the panel sends the values it loaded as `base`: only what the person changed in it is written, and an entry added to the file by hand since (an env flag, an argument) stays. Without a base the whole form is written, as before. */let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base);}catch{baseValues=null;}const changed=key=>!baseValues||!(key in baseValues)||JSON.stringify(patch[key])!==JSON.stringify(baseValues[key]);for(const field of nativeFields())if(field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);for(const [key,value] of Object.entries(patch)){if(!changed(key))continue;if(key==='env')next.env=restoreNativeEnv(baseValues?mergeEnvChanges(value,baseValues.env??{},config.env??{}):value,config.env??{});else if(key==='ling_skip'){lingSkip=value??'off';}else if(key==='q4_loop'){q4Loop=value??'off';}else if(key==='ling_mtp'){for(const [k,v] of Object.entries(ling32MtpPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='effort'&&isQwen4(next)){for(const [k,v] of Object.entries(qwen4EffortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='q4_mtp'){if(isQwen4(next)){for(const [k,v] of Object.entries(qwen4MtpPatch(value??'auto'))){if(v===null)delete next[k];else next[k]=v;}if((value??'auto')!=='dflash2'&&next.drafting==='dflash2')next.drafting='off';}}else if(value===null)delete next[key];else next[key]=value;}if('vram_reserve_mib' in patch&&changed('vram_reserve_mib')){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}if(q4Loop!==undefined&&isQwen4(next)&&QWEN4_LOOP_CHOICES.includes(q4Loop)){const path=qwen4LoopPath(next,repo());if(q4Loop==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);next=qwen4WithLoop(next,q4Loop,path);}if(lingSkip!==undefined&&isLing32(next))next=ling32WithSkip(next,lingSkip);/* Expert skip: the pair `--skip-tau 0.05` in the args and in user_args (ling32.mjs), nothing at all for Off */if(mcp!==undefined){next.mcp_servers=validateMcpServers(mcp,config.mcp_servers??config.mcpServers??{});delete next.mcpServers;}
+ function save(model,input){return saveValidated(model,input);}
+ function saveValidated(model,{values,mcp,base},policy){if([...jobs.values()].some(j=>j.state==='running'))throw new Error('Finish the current operation before saving native settings.');const {path,config}=record(model);if(busy(requests().filter(r=>instances.get(r.instanceId)?.model===model)))throw new Error('Finish this model’s requests before saving its settings.');const patch=validateNativeSettings(values??{});let next={...config},lingSkip,q4Loop;/* #6772: the panel sends the values it loaded as `base`: only what the person changed in it is written, and an entry added to the file by hand since (an env flag, an argument) stays. Without a base the whole form is written, as before. */let baseValues=null;try{if(base&&typeof base==='object'&&!Array.isArray(base))baseValues=validateNativeSettings(base);}catch{baseValues=null;}const changed=key=>!baseValues||!(key in baseValues)||JSON.stringify(patch[key])!==JSON.stringify(baseValues[key]);for(const field of nativeFields())if(!['cache_type_k','cache_type_v','q36_memory','ds_experts','spin8_mode','spin8_native_config','spin8_native_sha256'].includes(field.id)&&field.supported===false&&patch[field.id]!=null&&JSON.stringify(patch[field.id])!==JSON.stringify(config[field.id]))throw new Error(`${field.label} needs a newer native Strata installation. Update it in Settings → About.`);for(const [key,value] of Object.entries(patch)){if(!changed(key))continue;if(key==='env')next.env=restoreNativeEnv(baseValues?mergeEnvChanges(value,baseValues.env??{},config.env??{}):value,config.env??{});else if(key==='ling_skip'){lingSkip=value??'off';}else if(key==='q4_loop'){q4Loop=value??'off';}else if(key==='ling_mtp'){for(const [k,v] of Object.entries(ling32MtpPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='effort'&&isQwen4(next)){for(const [k,v] of Object.entries(qwen4EffortPatch(value))){if(v===null)delete next[k];else next[k]=v;}}else if(key==='q4_mtp'){if(isQwen4(next)){for(const [k,v] of Object.entries(qwen4MtpPatch(value??'auto'))){if(v===null)delete next[k];else next[k]=v;}if((value??'auto')!=='dflash2'&&next.drafting==='dflash2')next.drafting='off';}}else if(value===null)delete next[key];else next[key]=value;}if('vram_reserve_mib' in patch&&changed('vram_reserve_mib')){const base=captureUserArgs(next);const mine=setUserFlag(base,'--vram-reserve-mib',patch.vram_reserve_mib);if(mine.length)next[USER_KEY]=mine;else delete next[USER_KEY];next.args=mine.length&&patch.vram_reserve_mib!==null?mergeUserArgs(next.args??[],mine):setUserFlag(next.args??[],'--vram-reserve-mib',null);delete next.ui_reserve_applied;if(Array.isArray(next.args_written))next.args_written=[...next.args];}if(q4Loop!==undefined&&isQwen4(next)&&QWEN4_LOOP_CHOICES.includes(q4Loop)){const path=qwen4LoopPath(next,repo());if(q4Loop==='on'&&!path)throw new Error(QWEN4_LOOP_MISSING);next=qwen4WithLoop(next,q4Loop,path);}if(lingSkip!==undefined&&isLing32(next))next=ling32WithSkip(next,lingSkip);/* Expert skip: the pair `--skip-tau 0.05` in the args and in user_args (ling32.mjs), nothing at all for Off */if(mcp!==undefined){next.mcp_servers=validateMcpServers(mcp,config.mcp_servers??config.mcpServers??{});delete next.mcpServers;}
+ next=checkedCandidate(model,next,Object.fromEntries(Object.entries(patch).filter(([key])=>changed(key)&&['cache_type_k','cache_type_v','q36_memory','spin8_mode','spin8_native_config','spin8_native_sha256'].includes(key))),policy);
  if(denseConfig(config))next=denseRunConfig(next);
  else if(next.output_language!=null||next.dense_kv!=null)throw new Error('Only Q38 Dense accepts the dense KV and language settings.');
  copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);return settings(model);}
@@ -495,7 +565,18 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   const {family,size}=matches[0];
   return size.custom||size.offered===false||!size.model?args:{...args,family,model:size.model};
  }
- async function plan(args){await refresh();if(!snapshot.available)throw new Error(snapshot.error);args=await controlDrafter(args);const result=await tool('strata_install',installArgs(args,false));
+ function checkPreparedKv(args){
+  const selection=installSelection(args);
+  const family=snapshot.catalog?.families?.find(f=>f.family===selection.family);
+  const size=family?.sizes?.find(s=>s.model===selection.model);
+  if(!size||!snapshot.installed?.models?.some(m=>m.model===size.id))return;
+  const {config}=record(size.id);
+  const policy=nativeServingPolicy(config,family.family);
+  if(policy.id!=='q38')return;
+  checkRequest(size.id,args.values,config);
+  if(args.kv!==undefined)applyOrdinaryKv(config,args.kv,policy);
+ }
+ async function plan(args){await refresh();if(!snapshot.available)throw new Error(snapshot.error);checkPreparedKv(args);args=await controlDrafter(args);const result=await tool('strata_install',installArgs(args,false));
   /* A chosen drafter that is not on this computer yet is part of the download: its size is listed beside the model's (Control decides; nothing is fetched here). */
   const choice=args.drafting??(dflash2Served===true?'auto':undefined);if(packaged&&!isLing32Family(args.family)&&(!isQwen4Family(args.family)||args.drafting==='dflash2')&&typeof choice==='string'&&typeof control.draftingPlan==='function'){try{const size=snapshot.catalog?.families?.find(f=>f.family===args.family)?.sizes.find(s=>s.model===args.model),here=snapshot.installed?.models?.find(m=>m.model===size?.id);const d=await control.draftingPlan({mode:choice,family:args.family??null,model:args.model??null,dataDir:here?.runDataFolder??snapshot.installed?.data_folder??null,...(unloadsRunning(args)?{unloading:true}:{})});if(d.needed||d.mtp_needed)return {...result,drafting:{needed:true,drafter:d.needed?'dflash2':'mtp',gb:d.needed?d.gb:d.mtp_gb,line:d.line,...(d.needed&&d.tuned===true?{tuned:true}:{})}};}catch{/* the model plan still stands */}}
   return result;}
@@ -633,10 +714,12 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
  function terminate(proc,signal='SIGTERM'){if(!proc)return;if(process.platform!=='win32'&&proc.pid){try{process.kill(-proc.pid,signal);return;}catch{}}proc.kill(signal);}
  async function stopProcess(proc){if(!proc||proc.exitCode!=null)return;await new Promise(resolve=>{const timeout=setTimeout(()=>{terminate(proc,'SIGKILL');resolve();},8000);proc.once('exit',()=>{clearTimeout(timeout);resolve();});terminate(proc);});}
  async function unload(id,force=false){const instance=instances.get(id);if(!instance)throw new Error('This model is no longer loaded.');if(!force&&[...jobs.values()].some(j=>j.kind==='benchmark'&&j.state==='running'&&j.instanceId===id))throw new Error('Stop the benchmark before unloading this model.');if(!force&&busy(requests().filter(r=>r.instanceId===id)))throw new Error('Finish or cancel this model’s requests first.');if(!force&&instance.status==='unloading')throw new Error('The model is already unloading.');
+  const observed=observedInstances.get(instance);
+  if(jobs.get(observed?.job)?.state==='cancelled')observed?.capture.finish('cancelled');
   instance.status='unloading';emit();if(instance.profile){try{
     const result=await control.stop(instance.profile);
     if(result?.ok===false && !['stopped','absent'].includes(result.state))throw new Error('Control could not confirm that the model stopped.');
-  }catch(error){if(!force){instance.status='error';instance.error=error.message;emit();throw error;}}}else await stopProcess(processes.get(id));processes.delete(id);instances.delete(id);if(![...instances.values()].some(i=>i.status==='ready')&&timer){clearInterval(timer);timer=null;}try{unlinkSync(instance.configPath);}catch{}if(defaultId===id)defaultId=instances.keys().next().value??null;emit();return state();}
+  }catch(error){observed?.capture.failure(error);if(!force){instance.status='error';instance.error=error.message;emit();throw error;}}}else await stopProcess(processes.get(id));observed?.capture.finish('stopped');stopQ36Watch(id);processes.delete(id);instances.delete(id);if(![...instances.values()].some(i=>i.status==='ready')&&timer){clearInterval(timer);timer=null;}try{unlinkSync(instance.configPath);}catch{}if(defaultId===id)defaultId=instances.keys().next().value??null;emit();return state();}
  /* Delete a downloaded model: stop it first, then the installer removes the model's own files and its run config and keeps
     whatever another installed model still uses (shared MTP draft, shared PLE shard). */
  /* "Reset this model's settings" (A9): Control's strata_reset_model puts the run config back to the current defaults and keeps the files. The plan text (what goes, what stays)
@@ -734,7 +817,13 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(denseConfig(config))return {cfg:denseRunConfig(config,args),resources:null,visionPreferences:{},parallelChoice:{explicit:true},parallelNote:null};
   /* `visionUnavailable`: this engine has no picture reader, so the run goes without pictures but nothing is saved: the model's own setting stays what the person had (it used to save "off", and the model stayed off after the engine got the reader). */
   const noReader=args.visionUnavailable===true;
-  const vision=runtimeVision(config,noReader?'no':args.vision);
+  const family=snapshot.catalog?.families?.find(f=>f.sizes?.some(s=>s.id===args.model))?.family;
+  const policy=nativeServingPolicy(config,family);
+  if(policy.id==='q38'&&args.kv!==undefined)config=applyOrdinaryKv(config,args.kv,policy);
+  const deepSeek=policy.id==='deepseek41';
+  const isQ36=policy.id==='q36';
+  // DeepSeek owns its picture tower and consumes a --vision on/off pair, not the Qwen reader.
+  const vision=deepSeek?undefined:runtimeVision(config,noReader?'no':args.vision);
   const visionPreferences=args.vision!==undefined&&!noReader?{ui_vision_enabled:args.vision!=='no',ui_vision_device:args.vision==='no'?config.ui_vision_device??'yes':args.vision,ui_vision_chosen:true}:{};/* ui_vision_chosen: this choice was made with a reader present (0.2.14); an older off without it may be the one 0.2.9 saved when the engine had no reader */
   /* The engine options the person set by hand (user_args, and what they wrote into "args" since the last write) go over everything the app generates, and an
      explicit GPU-memory reserve (the Expert setting, user_args, a value they wrote) is never replaced by the safety default (#3215 #3270 #3216). */
@@ -743,6 +832,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(asked!==null)mine=setUserFlag(mine,'--vram-reserve-mib',asked);
   const resources=args.resourceProfile?resourceSettings({...base0,[USER_KEY]:mine,vision},snapshot.hardware,args.resourceProfile,modelArena(args.model),values0):null;
   const cfg={...config,...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),host:'127.0.0.1',open_browser:false,...validateNativeSettings(args.values??{}),vision};
+  if(!cfg.arch&&(policy.id==='q38'||deepSeek))cfg.arch=policy.runtimeArch;
   /* The app's suggested cards only fill a gap: a model whose settings file already names its GPUs ("gpu": [1, 0], with "gpu_order": "as_given") keeps them (#3256). A card the person picked in the screen always wins. */
   const namedInFile=((Array.isArray(config.gpu)?config.gpu.length>0:config.gpu!==undefined&&config.gpu!==null&&config.gpu!=='')||!!config.gpu_roles);
   /* Roles chosen in the screen (Main / Helper / Off per card, gpu-roles.mjs): the card list is the roles' mirror - Helpers first, the Main card LAST, Off cards left out - with "gpu_roles" beside it. Every card Off is allowed: the server says plainly what the engine can do. */
@@ -759,6 +849,17 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if((cfg.mtp===false||cfg.drafting==='off')&&isHy4Gguf(cfg)&&Array.isArray(cfg.args))cfg.args=withoutHy4GgufDrafting(cfg.args);   /* a Hy4-Flash GGUF also drafts with --draft-tokens N (or Dfly): all of it goes */
   /* The Qwen engine's --vision stands alone, so it goes (with a picture word after it, if an older file has one); Hy4-Flash & Inkling-2-Mini pass --vision <shard.strata> directly in args and keep it unless pictures are turned off. */
   if(isNativeStrata(cfg)){if((noReader||args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false))&&Array.isArray(cfg.args))cfg.args=withoutNativeStrataVision(cfg,cfg.args);}
+  else if(deepSeek){
+   const off=args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false);
+   const mode=off?'off':args.vision&&deepSeekPictures(cfg)?'on':null;
+   if(mode){
+    const list=[...(cfg.args??[])],at=list.indexOf('--vision');
+    if(at<0)list.push('--vision',mode);
+    else if(['off','on'].includes(list[at+1]))list[at+1]=mode;
+    else throw new Error('DeepSeek --vision requires on or off.');
+    cfg.args=list;
+   }
+  }
   else if(!cfg.vision&&Array.isArray(cfg.args))cfg.args=withoutVisionFlag(cfg.args);
   /* Ling-3.2-Air: its draft layer is the MTP sidecar named by "ling32_mtp" in the run config (serve turns it into the engine's flags). The "Draft layer (MTP)" switch off leaves the key out of this start (the saved file keeps it); on, with no key saved, takes the sidecar the installer put beside the model. "drafting": "off" in a Ling file only says there is no Qwen draft pack. */
   if(isQwen4(cfg)&&cfg.q4_loop!==undefined){const choice=cfg.q4_loop;delete cfg.q4_loop;if(QWEN4_LOOP_CHOICES.includes(choice)){const path=qwen4LoopPath(cfg,repo());if(choice==='on'&&qwen4LoopReadyFor(cfg)&&!path)throw new Error(QWEN4_LOOP_MISSING);const done=qwen4WithLoop(cfg,choice,path);for(const k of Object.keys(cfg))if(!(k in done))delete cfg[k];Object.assign(cfg,done);}}else if(!isQwen4(cfg))delete cfg.q4_loop;   /* Loop (2 steps), off unless chosen: the key and the two flags, or neither */
@@ -773,10 +874,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   for(const arg of cfg.args??[])if(arg.endsWith('.gguf')&&!existsSync(resolve(repo(),arg)))throw new Error('An engine argument names a missing GGUF. Restore the saved arguments or repair the files.');
   for(const arg of cfg.args??[])if(isNativeStrata(cfg)&&arg.endsWith('.strata')&&!existsSync(resolve(repo(),arg)))throw new Error(isInkling(cfg)?'An Inkling-2-Mini file is missing. Restore the saved arguments or download the model again.':isLing32(cfg)?'A Ling-3.2-Air file is missing. Restore the saved arguments or download the model again.':isQwen4(cfg)?'A Qwen4-35B-A3B file is missing. Restore the saved arguments or download the model again.':'A Hy4-Flash file is missing. Restore the saved arguments or download the model again.');
   /* The app's own choice of request slots (4, fewer where the card has no room) is part of the configuration, so a tune measures the engine a load will start: slots take VRAM from the expert cache. */
-  const parallelChoice=packaged&&!isHy4(cfg)&&!isLing32(cfg)&&!isQwen4(cfg)?chooseParallel({config:cfg,values:args.values??{},drafter,hardware:snapshot.hardware?.gpus?.length?snapshot.hardware:{gpus:hardwareProbe()??[]}}):null;
+  const parallelChoice=packaged&&!deepSeek&&!isQ36&&!isHy4(cfg)&&!isLing32(cfg)&&!isQwen4(cfg)?chooseParallel({config:cfg,values:args.values??{},drafter,hardware:snapshot.hardware?.gpus?.length?snapshot.hardware:{gpus:hardwareProbe()??[]}}):null;
   let parallelNote=null;
   /* The agent asks for long answers (a thinking model can use most of the window): let the engine clamp the output to what is left of the context instead of refusing the request. */
-  if(packaged&&cfg.fit_max_tokens===undefined)cfg.fit_max_tokens=true;
+  if(packaged&&!deepSeek&&!isQ36&&cfg.fit_max_tokens===undefined)cfg.fit_max_tokens=true;
   /* Keep reasoning-effort overrides at the trailing turn (#458 / #7241) so switching thinking effort mid-chat never flushes the cached conversation prefix, and pin Inkling's shared system prefix across sessions. */
   if(cfg.effort_position===undefined)cfg.effort_position='end';
   if(isInkling(cfg)&&cfg.env?.STRATA_INKLING_SHARED_PREFIX===undefined)cfg.env={...(cfg.env??{}),STRATA_INKLING_SHARED_PREFIX:'1'};
@@ -784,6 +885,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(parallelChoice){const applied=applyParallel(cfg,parallelChoice);for(const k of Object.keys(cfg))if(!(k in applied.cfg))delete cfg[k];Object.assign(cfg,applied.cfg);parallelNote=applied.note;}
   /* One slot: the engine parks the chat in host RAM before a helper request would overwrite it (#7620; slot-cache-policy.mjs). Serve passes it to an engine that has the option. */
   if(isInkling(cfg)){const mib=slotCacheMib({parallel:cfg.parallel,ramGb:snapshot.hardware?.ram_gb,configured:cfg.slot_cache_mib});if(mib>0)cfg.slot_cache_mib=mib;}
+  // Do not persist a generated Q38 reserve as a user-requested Q36 flag on the next load.
+  if(isQ36&&resources&&asked===null){
+   delete resources.vram_reserve_mib;
+   if(Array.isArray(resources.args))resources.args=setUserFlag(resources.args,'--vram-reserve-mib',null);
+  }
   const launch=withRamReserve(cfg,ramReserve().gib);
   /* Qwen4 (owner rule, 0.2.26): the RAM the system keeps by the Computer use choice (2 GiB / 20 %), the person's own reserve over both; strata-q4-lite's flag only, and only when its engine takes it (qwen4.mjs). */
   if(isQwen4(launch)&&Array.isArray(launch.args))launch.args=qwen4RamReserveArgs(launch,args.resourceProfile,snapshot.hardware?.ram_gb,ramReserve().gib);
@@ -793,7 +899,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   /* Apply the Work budget only to the launch copy, after the user's shared reserve. */
   if(args.resourceProfile&&Array.isArray(launch.args))launch.args=launchBudgetArgs(launch,args.resourceProfile);
   /* #6469: keep prompt cache checkpoints spaced geometrically back through long agent chats on Flash-Next/Gyro models so compaction resumes near the cut. */
-  if(!isNativeStrata(launch)&&Array.isArray(launch.args)){
+  if(deepSeek){
+   launch.args=dsEngineArgs(launch.args).args;
+   if(Array.isArray(launch[USER_KEY]))launch[USER_KEY]=dsUserArgs(launch[USER_KEY]);
+  }
+  if(!deepSeek&&!isQ36&&!isNativeStrata(launch)&&Array.isArray(launch.args)){
    const spread=launch.prompt_cache_spread===false?false:launch.prompt_cache_spread===true?true:mine.includes('--prompt-cache-spread')?true:promptCacheSpread().enabled;
    if(spread)launch.args=withPromptCacheSpread(launch.args);
    else if(launch.prompt_cache_spread===false)launch.args=withoutPromptCacheSpread(launch.args);
@@ -959,7 +1069,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  /* Which drafter runs, when it is not the one that was asked for (the engine's own words, "Drafting: MTP (DFlash2 didn't fit)"): under Details of the load. */
  /* What the server really serves (announced-context.mjs): the context the engine sized, when it is less than the Load asked for. The agent's window and the chat's follow it. */
  async function noteContext(job,instance,key){try{const r=await fetcher(`http://127.0.0.1:${instance.port}/v1/models`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(!r.ok)return;const announced=announcedContext(await r.json());const asked=Number(instance.context);const use=effectiveContext(asked,announced);if(announced>0&&asked>0&&use<asked){instance.askedContext=asked;instance.context=use;const note=announcedContextNote(asked,announced);if(note)job.details=[job.details,note].filter(Boolean).join('\n');}}catch{/* a convenience: the asked-for context stays */}}
- async function noteDrafting(job,instance,key){let note='',fellBack=false;try{const r=await fetcher(`http://127.0.0.1:${instance.port}/metrics`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(r.ok){const engine=(await r.json())?.engine;note=String(engine?.drafting_note??'');fellBack=engine?.split_fallback===true;instance.slotCache=Number(engine?.slot_cache_mib)||0;}}catch{/* a convenience */}/* the all-cards split engine: the line of what runs (the server starts the normal layer split by itself when the split engine would not come up) */const lines=[job.drafterNote,fellBack?SPLIT_FELL_BACK:instance.splitNote,note].filter(Boolean);if(lines.length)job.details=[job.details,...lines].filter(Boolean).join('\n');}
+ async function noteDrafting(job,instance,key){
+  const capture=observedInstances.get(instance)?.capture;
+  capture?.ready();if(capture)void capture.sampleGpu({ownedPids:processes.get(instance.id)?.pid?[processes.get(instance.id).pid]:[]});
+  let note='',fellBack=false;try{const r=await fetcher(`http://127.0.0.1:${instance.port}/metrics`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(r.ok){const engine=(await r.json())?.engine;capture?.observeContext(engine?.max_context);note=String(engine?.drafting_note??'');fellBack=engine?.split_fallback===true;instance.slotCache=Number(engine?.slot_cache_mib)||0;}}catch{/* a convenience */}/* the all-cards split engine: the line of what runs (the server starts the normal layer split by itself when the split engine would not come up) */const lines=[instance.autoSteeringNote,job.drafterNote,fellBack?SPLIT_FELL_BACK:instance.splitNote,note].filter(Boolean);if(lines.length)job.details=[job.details,...lines].filter(Boolean).join('\n');}
  /* ---- The picture files of an installed model that has none (strata_control/pictures.py, run by Control) ----
     Only the Load or the "Download picture-reading files" button the person pressed reaches the network, and only for the picture file (about 0.9 GB, one copy
     shared by the models of a data folder). The model's own files, its pack, its draft layer, the data folder and the settings' data_dir are not touched; the one change
@@ -977,7 +1090,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  function pictureCard(config){const make=snapshot.hardware?.engine_vendor,named=Array.isArray(config.gpu)?config.gpu:config.gpu===undefined||config.gpu===null?null:[config.gpu];const cards=(snapshot.hardware?.gpus??[]).filter(g=>g.usable!==false&&(!make||!g.vendor||g.vendor===make)&&(!named||named.includes(g.index)));const best=[...cards].sort((a,b)=>(Number(b.vram_gb)||0)-(Number(a.vram_gb)||0))[0];return best?{vram_gb:Number(best.vram_gb)||0,make:best.vendor??make??null,arch:best.arch??null}:null;}
  async function ensurePictures(job,args,configFile,config,{strict=false,missing=false}={}){
   const keep={config,args,note:null};
-  if(!packaged||args.visionUnavailable===true)return keep;
+  if(!packaged||args.visionUnavailable===true||config.arch==='deepseek41')return keep;
   /* A Qwen4 run on the program `strata` (the UD GGUF builds, a .strata tier on a Mac) reads pictures with the run config's "vision" section, which setup wrote with the install; `--vision <file>` is a bare switch there and a path after it ends the start with "unknown argument" (#7905). Nothing to fetch or write: the section is there and its file is on the disk, or pictures are off for this start. */
   if(qwen4ReadsWithASection(config)){
    if(missing||pictureFileGone(config))return config.vision||askedPictures(args.vision)?{config,args:{...args,vision:'no',visionUnavailable:true},note:PICTURES_WORDS.gone}:keep;
@@ -1065,16 +1178,26 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   await refresh(true);
   return {summary:'The picture files are ready.'};
  }
- async function loadEngine(job,args){
+ async function loadEngine(job,args,captured=null){
   /* A Control call in the load's own preparation (the refresh, the drafter plan, the unload before the start) never answering used to hang the load job for good before any instance was even registered (job 53a17bb0: ten minutes at the install marker, no instance and no engine on the card). Thirty minutes sits above every legitimate wait here — the start itself is capped at startWait+two minutes and the server ends its own engine a minute earlier; the bulk downloads belong to the install phase, which has its own stall deadline — so only a never-answering call reaches this. */
   let cap=null;
   try{
-   const work=loadEngineNow(job,args);work.catch(()=>{});
+   const work=loadEngineNow(job,args,captured);work.catch(()=>{});
    return await Promise.race([work,new Promise((_,reject)=>{cap=setTimeout(()=>reject(new Error('The load did not finish in thirty minutes; a Control call never answered. Close and reopen the app, then load again.')),30*60*1000);})]);
+  }catch(error){
+   for(const row of observations.values())if(row.job===job.id)row.capture.failure(error,job.state==='running'?'error':'cancelled');
+   for(const [id,watch] of q36Watches)if(watch.job===job.id)stopQ36Watch(id);
+   throw error;
   }finally{clearTimeout(cap);}
  }
- async function loadEngineNow(job,args){
-  repairAllControlPaths();await refresh(true);if(job.state!=='running')return;const {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);let config=checkedSettingsConfig(readFileSync(configFile,'utf8'));if(packaged&&(denseConfig(config)||!isNativeStrata(config))){const engine=await control.engine(denseConfig(config)?{backend:'cuda',nativeRunner:'qwen38_dense'}:{});if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));}if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}
+ async function loadEngineNow(job,args,captured){
+  let observedIdentity;
+  repairAllControlPaths();await refresh(true);if(job.state!=='running')return;const {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);
+  if(captured&&captured.path!==configFile)throw new Error('Model configuration path changed before launch. Try again.');
+  let config=captured?.config??checkedSettingsConfig(readFileSync(configFile,'utf8'));// Recheck after refresh; resolve only the launch copy, never rewrite the saved path.
+  const runtime=requireRuntime(config,configFile,entry);
+  if(runtime){config={...config,exe:runtime.exe};observedIdentity={executable:runtime.exe};}
+  else if(packaged&&(denseConfig(config)||!isNativeStrata(config))){const engine=await control.engine(denseConfig(config)?{backend:'cuda',nativeRunner:'qwen38_dense'}:{});observedIdentity={executable:engine.engine?.exe,version:engine.engine?.version};if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));}if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}
   if(externalRunning().length)throw new Error('A Strata server is already running outside this UI. Stop it before loading here, or connect its API in Settings → Models.');
   if(args.multiple&&instances.size>=8)throw new Error('Unload an instance before adding another. Up to eight native instances can run here.');
   /* Ling-3.2-Air's Expert skip chosen in this Load is saved with the model, as the Terminal's `--expert-skip` saves it (the pair in the args and in user_args), so it is still there after a restart and in the Terminal. A Load that carries no choice leaves the saved config alone. */
@@ -1103,23 +1226,52 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    if(drafts?.split===true&&drafts.mtp_needed===true){noSplit=true;job.drafterNote=job.drafterNote??'The MTP drafter could not be downloaded.';job.summary='Loading the model…';emit();drafts=await draftPlan(args,configFile,{noSplit:true});}}
   /* A plain load (the Models screen's own Load carries its choice and fetches below): Auto on a set that has the tuned drafter fetches it now, so the start uses it. Not on this computer and not reachable: the MTP or the stock drafter runs as before. */
   if(args.downloadDrafter===true&&args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model…'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit});if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
+  const serving=await inspectServing(args.model,config);
+  if(job.state!=='running')return;
   const drafterOffer=drafterOfferOf(drafts,config,args),drafterMissing=drafterOfferOf(drafts,config,args,true);const {cfg,resources,visionPreferences,parallelChoice,parallelNote:chosenNote}=buildConfig(args,config,drafts?.choice??null);/* (a drafter that is not here and will not be fetched by this load: the MTP runs, and the request slots stay) */
   let parallelNote=chosenNote;
-  if(!denseConfig(cfg))await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});if(job.state!=='running')return;
+  if(serving.id!=='q36'&&!denseConfig(cfg))await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});if(job.state!=='running')return;
   // Bind access to this specific load. Custom engines without a private-cache contract keep their own profile.
   const memoryAccess=configureDesktopMemory(cfg,{
     enabled:packaged && hakuaChatbot && !isHy4(cfg) && !isLing32(cfg) && !isQwen4(cfg) && !/^deepseek/i.test(cfg.arch??args.model),
     directory,
   });
-  const fingerprint=createHash('sha256').update(JSON.stringify({...cfg,api_key:undefined,port:undefined})).digest('hex');
+  if(serving.id==='q36'){
+   projectQ36Launch(cfg,serving,!!memoryAccess);
+   if(cfg.q36_run.effective.expertStoreMode==='legacy'){
+    const gate=admitQ36LegacyPhysical({modelName:`${cfg.model_name??''} ${entry.model_name??''} ${args.model}`,availablePhysicalBytes:os.freemem(),ramBytes:os.totalmem()});
+    if(gate.decision==='rejected')throw Object.assign(new Error(gate.message),{code:gate.reason});
+   }
+  }
+  const vectorRoot=control?.control?.dir??repo();
+  const preset=projectionRequested(cfg,vectorRoot);
+  if(preset || cfg[PROJECTION_KEY]===false)Object.assign(cfg,applyProjection(cfg,preset?projectionContext(args.model,cfg,serving,observedIdentity?.executable):{root:vectorRoot}));
+  // The preset is already verified by applyProjection; compare manual flags before GUI expansion.
+  const vectorKey=preset?'':await vectorIdentity(config,cfg,serving.id,repo());
+  const launchContext={...steeringContext(args.model,serving),exe:observedIdentity?.executable};
+  const autoSteering=await resolveAuto(cfg,launchContext,()=>withTuneConfig(directory,cfg,path=>autotuner.effective(path)));
+  if(job.state!=='running')return;
+  // cfg is a per-load copy. Do not update the run file or saved manual values.
+  if(autoSteering.value)cfg.activation_steering=autoSteering.value;
+  const steeringHash=admitSteering(cfg,launchContext);
+  if(steeringHash){
+   if(vectorKey)throw new Error('Choose either desktop steering or explicit control vectors.');
+   cfg.ui_steering_sha256=steeringHash;
+   cfg.args=[...(cfg.args??[]),...steeringArgs(cfg.activation_steering)];
+   // Generated flags are not user overrides and must never migrate into the saved run file.
+   if(Array.isArray(cfg.args_written))cfg.args_written=[...cfg.args];
+  }
+  const fingerprint=createHash('sha256').update(JSON.stringify({...cfg,api_key:undefined,port:undefined,autoSteeringMode:autoSteering.mode})).update(vectorKey).digest('hex');
   const placement=Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu];const matching=[...instances.values()].find(i=>i.model===args.model&&JSON.stringify(i.gpus)===JSON.stringify(placement));
   if(matching?.status==='ready'&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1))return {summary:`${matching.label} is already ready.`,instanceId:matching.id};
   const wasDefault=matching?.id===defaultId;
   const id=matching?.id??randomUUID();let apiModelId=matching?.apiModelId??args.model,suffix=1;while(!matching&&[...instances.values()].some(i=>i.apiModelId===apiModelId))apiModelId=`${args.model}--${++suffix}`;
   const resolvedLabel=(entry.display_name||(entry.custom===true&&entry.model_name)||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model;
-  cfg.aliases=[...new Set([...(Array.isArray(cfg.aliases)?cfg.aliases:typeof cfg.aliases==='string'?cfg.aliases.split(',').map(s=>s.trim()).filter(Boolean):[]),apiModelId,...(resolvedLabel&&resolvedLabel!==apiModelId?[resolvedLabel]:[])])];
+  // Ling's catalog label is for display only. Keep configured aliases and the API id.
+  cfg.aliases=[...new Set([...(Array.isArray(cfg.aliases)?cfg.aliases:typeof cfg.aliases==='string'?cfg.aliases.split(',').map(s=>s.trim()).filter(Boolean):[]),apiModelId,...(!isLing32(cfg)&&resolvedLabel&&resolvedLabel!==apiModelId?[resolvedLabel]:[])])];
   const key=applyNativeApiKeys(cfg);cfg.port=await freePort(args.port);
   const work=join(directory,'native-instances');mkdirSync(work,{recursive:true});const configPath=join(work,`${id}.json`);
+  if(serving.id==='q36')bindQ36Launch(cfg,id,work);
   const py=packaged?null:venvPython(repo());if(!packaged&&!existsSync(py))throw new Error('The Strata Python environment is missing. Use Download / repair first.');
   if(job.state!=='running')return;
   await beforeLoad();if(job.state!=='running')return;
@@ -1127,8 +1279,14 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(job.state!=='running')return;
   await refreshDraftLayer(job,args,configFile,config);if(job.state!=='running')return;   /* the engines this load replaces are stopped now: Qwen's new draft layer goes in before this model starts (never while its engine runs) */
   writeFileSync(configPath,JSON.stringify(cfg,null,2),{mode:0o600});
-  const instance={id,apiModelId,fingerprint,...(drafterOffer?{drafterOffer}:{}),...(drafterMissing?{drafterMissing}:{}),loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':isLing32(cfg)?LING32_ARCH:isQwen4(cfg)?QWEN4_ARCH:(cfg.arch??null),vision:isNativeStrata(cfg)&&!qwen4ReadsWithASection(cfg)?!!nativeStrataVisionShard(cfg):!!cfg.vision,...(isQwen4(cfg)?{visionReady:qwen4VisionReadyFor(cfg,undefined,controlPictures(args.model))}:{}),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:(entry.display_name||(entry.custom===true&&entry.model_name)||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
+  const instance={id,apiModelId,fingerprint,autoSteeringMode:autoSteering.mode,autoSteeringNote:autoSteering.note,servingPolicy:serving.id,...(drafterOffer?{drafterOffer}:{}),...(drafterMissing?{drafterMissing}:{}),loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':isLing32(cfg)?LING32_ARCH:isQwen4(cfg)?QWEN4_ARCH:(cfg.arch??null),vision:isNativeStrata(cfg)&&!qwen4ReadsWithASection(cfg)?!!nativeStrataVisionShard(cfg):!!cfg.vision,...(isQwen4(cfg)?{visionReady:qwen4VisionReadyFor(cfg,undefined,controlPictures(args.model))}:{}),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:(entry.display_name||(entry.custom===true&&entry.model_name)||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
+  if(preset)instance.refusalProjection={vectorVerified:true};
   if(memoryAccess)desktopMemoryAccess.set(instance,{...memoryAccess,runtimeId:randomUUID()});
+  const capture=(args.runObservation===true||observationEnabled())?beginObservation(instance,job,cfg,observedIdentity):null;
+  if(serving.id==='q36'){
+   stopQ36Watch(id);
+   q36Watches.set(id,{job:job.id,stop:followQ36(cfg,instance,job,emit,engineLogPollMs)});
+  }
   /* Another model on the same graphics card: the engine takes the card's free memory, so a second one usually finds none. Loading goes on (recommend, never force); if it fails, the reason is said. */
   const sharedWith=instance.gpus.length?[...instances.values()].find(i=>i.id!==id&&i.status!=='error'&&i.model!==args.model&&i.gpus.some(g=>instance.gpus.includes(g))):null;
   const sharedSentence=sharedWith?`GPU ${instance.gpus.find(g=>sharedWith.gpus.includes(g))+1} is already used by ${sharedWith.label}, so this model did not fit there. Load it on another GPU, or unload ${sharedWith.label} first.`:null;
@@ -1147,11 +1305,18 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    instances.set(id,instance);if(!defaultId||!args.multiple||wasDefault)defaultId=id;emit();
    /* The all-cards split engine: where the plan says it takes this start, Control turns the run config into the split engine's (the step `strata launch` does itself: the rule, the engine package and the draft layer are checked on this computer) and says so in one line. Any "no" leaves the layer split config as it is. The second try after a failed start is never split. */
    const splitStart=async value=>{
-    if(noSplit||drafts?.split!==true||typeof control.splitEngine!=='function')return value;
+    if(steeringHash||noSplit||drafts?.split!==true||typeof control.splitEngine!=='function')return value;
     const input=join(work,id+'.layer.json'),output=join(work,id+'.split.json');
     try{
      writeFileSync(input,JSON.stringify(value,null,2),{mode:0o600});rmSync(output,{force:true});
      const answer=await control.splitEngine({configPath:input,outPath:output});
+     if(preset && answer.split===true && answer.written){
+      const candidate=JSON.parse(readFileSync(output,'utf8'));
+      if(!candidate.exe)return value;
+      const verified=applyProjection({...candidate,[PROJECTION_KEY]:true},projectionContext(args.model,candidate,serving,candidate.exe));
+      if(answer.line){instance.splitNote=answer.line;append(id,answer.line);}
+      return verified;
+     }
      if(answer.line){instance.splitNote=answer.line;append(id,answer.line);}
      if(answer.split===true&&answer.written)return JSON.parse(readFileSync(output,'utf8'));
     }catch{/* the layer split config stands */}
@@ -1184,12 +1349,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     /* ONE automatic second try in all, never saved, never repeated (args.retrySafer false turns it off): with a safer memory setting when the
        failure looks like a memory stop, and without several-requests-at-once when that was the app's own default (not a number the user chose).
        Both changes ride on the same single try, with the plain sentence of the memory change when there is one. */
-    const allowed=args.retrySafer!==false&&job.state==='running'&&!denseConfig(cfg);
+    const allowed=args.retrySafer!==false&&job.state==='running'&&serving.id!=='q36'&&!denseConfig(cfg);
     const safer=allowed?saferStart(cfg,snapshot.hardware,modelArena(args.model),said):null;
     const dropParallel=allowed&&cfg.parallel>1&&!parallelChoice?.explicit;
     /* A .strata tier started with the picture reader and the engine stopped: one more try without it (never saved), in plain words. A load never fails because the reader did not fit; the person reads pictures again after Load with a smaller context or after closing other programs. */
     const dropVision=allowed&&isQwen4(cfg)&&!qwen4ReadsWithASection(cfg)&&!!nativeStrataVisionShard(cfg);
-    if(!safer&&!dropParallel&&!dropVision){instance.status='error';instance.error=said;emit();throw new Error(said);}
+    if(!safer&&!dropParallel&&!dropVision){capture?.failure(error);instance.status='error';instance.error=said;emit();throw new Error(said);}
     let retryConfig=safer?safer.config:cfg;if(dropParallel)retryConfig=withoutParallel(retryConfig);
     if(dropVision)retryConfig={...retryConfig,args:withoutNativeStrataVision(retryConfig,retryConfig.args)};
     const words=dropVision?PICTURES_WORDS.fit:safer?safer.words:FALLBACK_NOTE,detail=[safer?.detail,dropParallel?'one request at a time':null,dropVision?'without picture reading':null].filter(Boolean).join('; ');
@@ -1197,30 +1362,47 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     append(id,`The first start stopped (${said}). Starting once more: ${detail}`);job.summary=words;job.details=[said,`Second try: ${detail}`];instance.notice=words;emit();
     delete instance.splitNote;
     try{await startGuard(startWith(retryConfig,false),'second try');append(id,'Strata Control reports the engine is ready (second try).');if(dropVision){instance.vision=false;instance.picturesNote=PICTURES_WORDS.fit;}}
-    catch(second){if(await stillLoading(second))adopted=true;else{const said2=humanStartError(second);instance.status='error';instance.error=said2;/* the first stop and the second try stay in job.details; the pop-up shows the last stop once */emit();throw new Error(instance.error);}}}}
+    catch(second){if(await stillLoading(second))adopted=true;else{capture?.failure(second);const said2=humanStartError(second);instance.status='error';instance.error=said2;/* the first stop and the second try stay in job.details; the pop-up shows the last stop once */emit();throw new Error(instance.error);}}}}
   } else {
   proc=spawnProcess(py,[join(repo(),'serve/server.py'),'--engine','strata','--config',configPath,'--port',String(cfg.port),'--host','127.0.0.1'],{cwd:repo(),detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:sourceServerEnvironment()});
   instances.set(id,instance);processes.set(id,proc);if(!defaultId||!args.multiple||wasDefault)defaultId=id;
-  for(const stream of [proc.stdout,proc.stderr])stream.on('data',chunk=>{const lines=chunk.toString().split('\n').filter(Boolean);lines.forEach(line=>append(id,line.replaceAll(key,'[redacted]')));job.summary=lines.at(-1)??job.summary;emit();});
-  proc.on('error',error=>{instance.status='error';instance.error=error.message;emit();});proc.on('exit',code=>{if(instances.has(id)&&instance.status!=='unloading'){instance.status='error';instance.error=`Engine stopped${code===null?'':` (exit ${code})`}. Open diagnostics or reload.`;emit();}});emit();
+  for(const [name,stream] of [['out',proc.stdout],['err',proc.stderr]])stream.on('data',chunk=>{capture?.consume(name,chunk);const lines=chunk.toString().split('\n').filter(Boolean);lines.forEach(line=>append(id,line.replaceAll(key,'[redacted]')));job.summary=lines.at(-1)??job.summary;emit();});
+  proc.on('error',error=>{capture?.failure(error);instance.status='error';instance.error=error.message;emit();});proc.on('exit',code=>{capture?.finish(instance.status==='unloading'?'stopped':instance.status==='loading'?'startup_exit':'error',code);if(instances.get(id)===instance&&instance.status!=='unloading'){stopQ36Watch(id);instance.status='error';instance.error=`Engine stopped${code===null?'':` (exit ${code})`}. Open diagnostics or reload.`;emit();}});emit();
   }
+  // A replacement may reuse both the public id and the Control slot while start() is pending.
+  const cleanupCancelledStart=async()=>{
+   if(instances.get(id)===instance)return unload(id);
+   if(instance.profile&&![...instances.values()].some(other=>other.profile===instance.profile))await control.stop(instance.profile);
+  };
   /* A start Control stopped waiting for is watched for as long as the start asked for (the server ends the engine itself when its own wait runs out, a minute after this one), and Control is asked now and then whether the engine is still there. */
   const deadline=Date.now()+(adopted?Math.max(300,startWait??300)*1000:300000);let lastAsked=0;while(Date.now()<deadline&&job.state==='running'){
    if(instance.status==='error')throw new Error(instance.error);
-   if(adopted&&instance.profile&&Date.now()-lastAsked>10000){lastAsked=Date.now();const st=await control.status(instance.profile).catch(()=>null);if(st&&['failed','stopped','stale'].includes(st.state)){instance.status='error';instance.error=humanStartError({message:st.error||'server_exited',output:st});emit();throw new Error(instance.error);}}
-   try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(job.state!=='running'){await unload(id);return;}if(response.ok){instance.status='ready';instance.phase='idle';await noteDrafting(job,instance,key);await noteContext(job,instance,key);const rolePatch=args.gpuRoles!==undefined?{gpu:cfg.gpu,gpu_order:cfg.gpu_order,gpu_none:cfg.gpu_none,gpu_roles:cfg.gpu_roles,gpu_cards:cfg.gpu_cards,hip_ordinal:undefined,gpus_asked:true}:null;if(denseConfig(cfg)){
+   if(adopted&&instance.profile&&Date.now()-lastAsked>10000){lastAsked=Date.now();const st=await control.status(instance.profile).catch(()=>null);if(st&&['failed','stopped','stale'].includes(st.state)){capture?.finish('error',st.engine_exit_code);instance.status='error';instance.error=humanStartError({message:st.error||'server_exited',output:st});emit();throw new Error(instance.error);}}
+   try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${key}`},signal:AbortSignal.timeout(2000)});if(job.state!=='running'){await cleanupCancelledStart();return;}if(response.ok){instance.status='ready';instance.phase='idle';await noteDrafting(job,instance,key);await noteContext(job,instance,key);const rolePatch=args.gpuRoles!==undefined?{gpu:cfg.gpu,gpu_order:cfg.gpu_order,gpu_none:cfg.gpu_none,gpu_roles:cfg.gpu_roles,gpu_cards:cfg.gpu_cards,hip_ordinal:undefined,gpus_asked:true}:null;if(denseConfig(cfg)){
      // Only persist settings once /health succeeded. Never write generated keys or a transient port.
      try{
-      const current=savedNow(configFile,config);
+      const current=checkedSettingsConfig(readFileSync(configFile,'utf8'));
       const selected=denseRunConfig(JSON.stringify(current)===JSON.stringify(config)
         ?{...current,max_context:cfg.max_context,dense_kv:cfg.dense_kv,output_language:cfg.output_language,[USER_KEY]:cfg[USER_KEY]}:current);
       writeModelConfig(configFile,selected);
       instance.configSave={status:'saved'};
      }catch{instance.configSave={status:'failed'};}
-    }else if(resources||rolePatch||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null)){writeModelConfig(record(args.model).path,{...savedNow(record(args.model).path,config),...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),...(rolePatch??{}),...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(cfg[USER_KEY]?{[USER_KEY]:cfg[USER_KEY]}:{})});}noteLastLoaded(args);emit();ensurePoll();instance.parallelNote=parallelNote;return {summary:retried?`${instance.label} is ready, after a second try: ${retried.words}`:`${instance.label} is ready.${parallelNote?' '+parallelNote:''}${picturesNote?' '+picturesNote:''}`,instanceId:id};}}catch{}
+    }else if((serving.id==='q38'&&args.kv!==undefined)||resources||rolePatch||args.vision!==undefined||args.contextChosen===true||JSON.stringify(cfg[USER_KEY]??null)!==JSON.stringify(config[USER_KEY]??null)){
+     // READY is a runtime fact. A failed settings write must not retry health or undo it.
+     try{
+      const path=configFile;
+      const current=readJson(path);
+      if(!current||!Object.keys(current).length)throw new Error('Missing or unreadable model settings.');
+      checkedSettingsConfig(JSON.stringify(current));
+      const selected=serving.id==='q38'?persistOrdinaryKv(current,config,args.kv,policyFor(args.model,config)):current;
+      writeModelConfig(path,{...selected,...(resources?{...resources,ui_resource_profile:args.resourceProfile}:{}),...(rolePatch??{}),...visionPreferences,...(args.contextChosen===true?{ui_context_chosen:true}:{}),...(args.kv===undefined&&cfg[USER_KEY]&&JSON.stringify(current[USER_KEY])===JSON.stringify(config[USER_KEY])?{[USER_KEY]:cfg[USER_KEY]}:{})});
+      instance.configSave={status:'saved'};
+     }catch{instance.configSave={status:'failed'};}
+    }
+    noteLastLoaded(args);emit();ensurePoll();instance.parallelNote=parallelNote;return {summary:retried?`${instance.label} is ready, after a second try: ${retried.words}`:`${instance.label} is ready.${parallelNote?' '+parallelNote:''}${picturesNote?' '+picturesNote:''}`,instanceId:id};}}catch{}
    await new Promise(resolve=>setTimeout(resolve,1200));
   }
-  if(job.state!=='running'){await unload(id);return;}
+  if(job.state!=='running'){await cleanupCancelledStart();return;}
   if(instance.profile)await control.stop(instance.profile).catch(()=>{});else await stopProcess(proc);instance.status='error';instance.error='Loading took more than five minutes. Check the engine log and free memory.';throw new Error(instance.error);
  }
  async function freePort(requested){
@@ -1274,7 +1456,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     requests in memory to 200, and refresh `/mcp` on initial ready + every 15th poll (30 s). */
  async function poll(){if(polling||closing)return;polling=true;pollCount++;try{await pollProviders();await Promise.all([...instances.values()].map(async instance=>{if(instance.status!=='ready')return;try{const hadMetrics=!!instance.metrics;const full=!hadMetrics||instance.metrics.totals?.requests!==instance.lastFullRequestsTotal;const response=await fetcher(`http://127.0.0.1:${instance.port}/metrics${full?'?requests=all':''}`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(1500)});if(!response.ok)throw new Error('Metrics unavailable');const fresh=await response.json();if(full)instance.lastFullRequestsTotal=fresh.totals?.requests;const older=instance.metrics?.requests,recent=fresh.requests;let merged=full||!Array.isArray(older)||!Array.isArray(recent)||!recent.length?recent:[...recent,...older.filter(r=>Number(r.time)<Math.min(...recent.map(x=>Number(x.time))))];if(Array.isArray(merged)&&merged.length>MAX_METRICS_REQUESTS)merged=[...merged].sort((a,b)=>(Number(b?.time)||0)-(Number(a?.time)||0)).slice(0,MAX_METRICS_REQUESTS);instance.metrics=Array.isArray(merged)?{...fresh,requests:merged}:fresh;const ticks=instance.pollTicks??0;const wantMcp=!hadMetrics||instance.lastMcp===undefined||ticks%15===0;instance.pollTicks=ticks+1;if(wantMcp){const tools=await fetcher(`http://127.0.0.1:${instance.port}/mcp`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(1500)});instance.lastMcp=tools.ok?await tools.json():null;}if(instance.lastMcp)instance.metrics.mcp=instance.lastMcp;instance.phase=instance.metrics.live?.state??'idle';instance.misses=0;noteEnginePower(instance.id,metricsPowerW(instance.metrics));}catch{instance.metrics=null;instance.pollTicks=0;noteEnginePower(instance.id,null);instance.phase='unavailable';instance.misses=(instance.misses??0)+1;await reconcileLost(instance);}}));if(![...instances.values()].some(i=>i.status==='ready')&&timer){clearInterval(timer);timer=null;}emit();}catch(error){console.warn('[strata host] Native polling failed; the next poll will retry:',error);}finally{polling=false;}}
  /* The engine of a ready instance stopped answering. After a few looks in a row Control is asked: an owner that says the engine is stopped, failed or lost ends the "ready" the app was still showing (the model looked loaded for good while every request failed, #4973); an engine that is only busy stays as it is. */
- async function reconcileLost(instance){if(instance.misses<3||instance.status!=='ready'||!instance.profile||typeof control.status!=='function')return;let st=null;try{st=await control.status(instance.profile);}catch{return;}if(instance.status==='ready'&&['stopped','failed','stale'].includes(st?.state)){instance.status='error';instance.error='Engine stopped. Open diagnostics or reload.';}}
+ async function reconcileLost(instance){if(instance.misses<3||instance.status!=='ready'||!instance.profile||typeof control.status!=='function')return;let st=null;try{st=await control.status(instance.profile);}catch{return;}if(instances.get(instance.id)===instance&&instance.status==='ready'&&['stopped','failed','stale'].includes(st?.state)){stopQ36Watch(instance.id);observedInstances.get(instance)?.capture.finish(st.state==='stopped'?'stopped':'error',st.engine_exit_code);instance.status='error';instance.error='Engine stopped. Open diagnostics or reload.';}}
  function ensurePoll(){if(!timer){timer=setInterval(()=>void poll(),2000);timer.unref?.();}void poll();}
   ensurePoll();   /* the API connections' metrics poll starts with the app: with no native instance loaded the timer would never start and the providers' speed card stayed empty */
  async function benchmark(job,args){const instance=resolveInstance(args.instanceId);job.instanceId=instance.id;if(busy(requests().filter(r=>r.instanceId===instance.id)))throw new Error('Wait for this model to finish before benchmarking.');const started=Date.now();job.abort=new AbortController();const response=await fetcher(`http://127.0.0.1:${instance.port}/v1/chat/completions`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:AbortSignal.any([job.abort.signal,AbortSignal.timeout(180000)]),body:JSON.stringify({model:instance.apiModelId,messages:[{role:'user',content:'Explain how a rainbow forms in clear, simple language.'}],temperature:0,reasoning_effort:'none',max_tokens:200,stream:false})});const body=await response.json();if(!response.ok)throw new Error(body.error?.message??'Benchmark failed.');if(job.state!=='running')return;const result={summary:'Measured benchmark complete.',at:new Date().toISOString(),model:instance.apiModelId,durationMs:Date.now()-started,tokensIn:body.usage?.prompt_tokens??null,tokensOut:body.usage?.completion_tokens??null,outputTps:body.timings?.predicted_per_second??null,promptTps:body.timings?.prompt_per_second??null,source:'engine',settings:'Greedy · thinking off · up to 200 output tokens'};writeFileSync(join(directory,'native-benchmark.json'),JSON.stringify(result,null,2),{mode:0o600});return result;}
@@ -1285,7 +1467,19 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  /* "Update Strata" pauses the agent first (beforeUpdate), because an app install ends the app. Most updates end without one (a Control-only release, "already up to date", a failed or cancelled
     job), and this app keeps running: the agent works again at once (afterUpdate), instead of staying paused until the next start (#7099). Only a finished app install (appInstalledFor) keeps the pause. */
  const appInstalledFor=new Set();
+ // Admission must precede unloading the current engine and writing any tuning profile.
+ async function admitTune(job,args,selected=record(args.model)){
+  const policy=await inspectServing(args.model,selected.config);
+  if(job.state!=='running')return null;
+  if(policy.id==='q36'){
+   const current=record(args.model);
+   if(selected.path!==current.path||JSON.stringify(selected.config)!==JSON.stringify(current.config))throw new Error('Model settings changed while checking the engine. Try again.');
+   checkedCandidate(args.model,selected.config,{},policy);
+  }
+  return policy;
+ }
  async function program(job,args){
+  if(job.kind==='calibrate'&&!await admitTune(job,args))return;
   if(job.kind!=='update-strata')return programRun(job,args);
   if(args?.seamless===true){
    let paused=false;
@@ -1319,17 +1513,17 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    const folder=repo();
    const status=await execute('git',['status','--porcelain'],folder);
    if(status.trim())throw new Error('This Strata checkout has local edits. Save or commit them before updating.');
-   const remote=await execute('git',['remote','get-url','origin'],folder);
-   if(!/^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/.test(remote))throw new Error('The native installation must use the official Strata repository to update here.');
+   const remote=await execute('git',['remote','get-url','--all','origin'],folder);
+   assertUpdateOrigin(remote);
    job.step='downloading';job.summary='Downloading update…';emit();
-   await execute('git',['fetch','origin'],folder);
+   await execute('git',['-c','http.followRedirects=false','fetch','origin'],folder);
    job.step='applying';job.summary='Pausing model and applying update…';emit();
    const savedResume=writeUpdateResume();
    let unloaded=false;
    try{
     if(typeof args.pauseAgentsOnce==='function')await args.pauseAgentsOnce();
     if(instances.size){unloaded=true;for(const id of [...instances.keys()])await unload(id,true);}
-    await execute('git',['pull','--ff-only'],folder);
+    await execute('git',['-c','http.followRedirects=false','pull','--ff-only','origin'],folder);
     const {command,args:prefix}=python();
     await new Promise((resolve,reject)=>{const proc=spawnProcess(command,[...prefix,join(folder,'setup.py'),'--update'],{cwd:folder,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:{...process.env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});job.process=proc;for(const stream of [proc.stdout,proc.stderr])stream.on('data',chunk=>{chunk.toString().split('\n').filter(Boolean).forEach(line=>append(job.id,line));job.summary=chunk.toString().trim().slice(-500);emit();});proc.on('error',reject);proc.on('exit',code=>{delete job.process;code===0?resolve():reject(new Error(`Operation stopped (exit ${code}). Open diagnostics for details.`));});});
     try{rmSync(resumePath,{force:true});}catch{}
@@ -1346,7 +1540,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(job.kind==='calibrate'||job.kind==='tune'){if(!state().capabilities.calibration)throw new Error('This installation calibrates NVIDIA GPUs only. Use the short benchmark on other devices.');const model=args.model??snapshot.installed?.models?.[0]?.model;const chosen=record(model);if(!chosen.entry.ready)throw new Error('Prepare this model before calibrating.');command=venvPython(folder);prefix=[];if(!existsSync(command))throw new Error('Prepare the Python environment first.');argv=['-c','import sys; from pathlib import Path; import setup; sys.exit(0 if setup.calibrate_config(Path(sys.argv[1])) else 1)',chosen.path];}
   else if(job.kind==='rollback'){if(!previousEngine())throw new Error('No saved previous engine is available.');argv=[join(folder,'setup.py'),'--rollback-engine'];}
   else if(job.kind==='update-engine'){if(!snapshot.installed?.models?.length)throw new Error('Prepare a model first. Its installer downloads the matching engine.');argv=[join(folder,'setup.py'),'--update'];}
-  else if(job.kind==='update-strata'){const status=await execute('git',['status','--porcelain'],folder);if(status.trim())throw new Error('This Strata checkout has local edits. Save or commit them before updating.');const remote=await execute('git',['remote','get-url','origin'],folder);if(!/^https:\/\/github\.com\/Niko1221\/Strata(?:\.git)?\s*$/.test(remote))throw new Error('The native installation must use the official Strata repository to update here.');await execute('git',['pull','--ff-only'],folder);argv=[join(folder,'setup.py'),'--update'];}
+  else if(job.kind==='update-strata'){const status=await execute('git',['status','--porcelain'],folder);if(status.trim())throw new Error('This Strata checkout has local edits. Save or commit them before updating.');const remote=await execute('git',['remote','get-url','--all','origin'],folder);assertUpdateOrigin(remote);await execute('git',['-c','http.followRedirects=false','pull','--ff-only','origin'],folder);argv=[join(folder,'setup.py'),'--update'];}
   else throw new Error('Unsupported native operation.');
   return new Promise((resolve,reject)=>{const proc=spawnProcess(command,[...prefix,...argv],{cwd:folder,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe'],env:{...process.env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'}});job.process=proc;for(const stream of [proc.stdout,proc.stderr])stream.on('data',chunk=>{chunk.toString().split('\n').filter(Boolean).forEach(line=>append(job.id,line));job.summary=chunk.toString().trim().slice(-500);emit();});proc.on('error',reject);proc.on('exit',code=>{delete job.process;code===0?resolve({summary:job.kind==='calibrate'?'Calibration complete. Native settings were saved.':'Native installation updated.'}):reject(new Error(`Operation stopped (exit ${code}). Open diagnostics for details.`));});});
  }
@@ -1552,28 +1746,57 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     job.step='getting-ready';job.models=models.map(label);job.summary=`Getting the new engine ready. ${job.models.join(' and ')} keeps running until it is ready.`;
    }
    else if(e.phase==='stopping'){for(const m of models){const i=mine.get(m.profile);if(i)i.status='unloading';}job.step='stopping';job.models=models.map(label);job.summary=`Stopping ${job.models.join(' and ')}. Answers in progress finish first.`;}
-   else if(e.phase==='stopped'){for(const m of models){const i=mine.get(m.profile);if(i&&instances.get(i.id)===i){instances.delete(i.id);stopped.push(i);if(defaultId===i.id)defaultId=instances.keys().next().value??null;}}job.step='stopped';job.models=models.map(label);job.summary=`${job.models.join(' and ')} stopped. Updating the engine…`;}
+   else if(e.phase==='stopped'){for(const m of models){const i=mine.get(m.profile);if(i&&instances.get(i.id)===i){observedInstances.get(i)?.capture.finish('stopped');stopQ36Watch(i.id);instances.delete(i.id);stopped.push(i);if(defaultId===i.id)defaultId=instances.keys().next().value??null;}}job.step='stopped';job.models=models.map(label);job.summary=`${job.models.join(' and ')} stopped. Updating the engine…`;}
    emit();
   },finish(updated){stoppedForUpdate=stopped.length?{updated,at:new Date().toISOString(),instances:stopped}:null;emit();}};
   return gate;
  }
  /* "Start again with the same settings": the stopped model's saved profile (the run file it was started with) is started again; the engine in use is whichever Control has primary now. */
+ function restartProfile(old){
+  const text=readFileSync(old.configPath,'utf8');
+  return {text,config:checkedSettingsConfig(text)};
+ }
  async function restartStopped(job){
   const offer=stoppedForUpdate;if(!offer?.instances?.length)throw new Error('There is no stopped model to start again.');
+  // Recheck every saved profile against the new engine before consuming the offer.
+  const admitted=new Map();
+  for(const old of offer.instances){
+   const profile=restartProfile(old);
+   const policy=await inspectServing(old.model,profile.config);
+   if(job.state!=='running'||stoppedForUpdate!==offer)return;
+   if(policy.id==='q36')checkedCandidate(old.model,profile.config,{},policy);
+   admitted.set(old,profile);
+  }
+  for(const [old,profile] of admitted)if(readFileSync(old.configPath,'utf8')!==profile.text)throw new Error('Model settings changed while checking the engine. Try again.');
   stoppedForUpdate=null;emit();
   const labels=[];
   for(const old of offer.instances){
+   if(job.state!=='running')return;
    const instance={...old,status:'loading',phase:'loading',error:null,metrics:null,loadedAt:new Date().toISOString()};
+   let capture=null;
    instances.set(instance.id,instance);if(!defaultId||!instances.has(defaultId))defaultId=instance.id;job.summary=`Starting ${instance.label}. Loading can take a few minutes.`;emit();
    await autoDrafterFor(job,instance.model,`Starting ${instance.label}. Loading can take a few minutes.`);
    let wait=960;try{const {config,entry}=record(instance.model);wait=startWaitFor(config,entry,instance.model);}catch{/* the usual wait */}
    try{
+    const {config}=admitted.get(old);
+    if(observedInstances.has(old)||observationEnabled()){
+     const selected=await control.engine().catch(()=>null);
+     const engine=selected?.usable?selected.engine:null;
+     capture=beginObservation(instance,job,config,{executable:engine?.exe,version:engine?.version});
+    }
+    if(job.state!=='running'){capture?.finish('cancelled');instances.delete(instance.id);return;}
     await control.start(instance.profile,{waitSeconds:wait,...(instance.arch===LING32_ARCH?{drainSeconds:LING32_DRAIN_S}:instance.arch===QWEN4_ARCH?{drainSeconds:QWEN4_DRAIN_S}:{})});
     const deadline=Date.now()+300000;let ready=false;
     while(!ready&&Date.now()<deadline&&job.state==='running'){try{const response=await fetcher(`http://127.0.0.1:${instance.port}/health`,{headers:{authorization:`Bearer ${instance.key}`},signal:AbortSignal.timeout(2000)});ready=response.ok;}catch{/* not yet */}if(!ready)await new Promise(resolve=>setTimeout(resolve,1200));}
+    if(job.state!=='running'){capture?.finish('cancelled');await unload(instance.id,true);return;}
     if(!ready)throw new Error('Loading took more than five minutes. Check the engine log and free memory.');
-    await noteContext(job,instance,instance.key);instance.status='ready';instance.phase='idle';ensurePoll();emit();labels.push(instance.label);
+    await noteContext(job,instance,instance.key);
+    instance.status='ready';instance.phase='idle';
+    if(capture)await noteDrafting(job,instance,instance.key);
+    if(job.state!=='running'){capture?.finish('cancelled');await unload(instance.id,true);return;}
+    ensurePoll();emit();labels.push(instance.label);
    }catch(error){
+    capture?.failure(error,job.state==='running'?'error':'cancelled');
     await control.stop(instance.profile).catch(()=>{});
     instance.status='error';instance.error=humanStartError(error);emit();throw new Error(`${instance.label} did not start again. ${instance.error}`);
    }
@@ -1584,7 +1807,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  function updateSummary(done){const isEngine=c=>c==='engine'||(typeof c==='string'&&c.startsWith('strata-')&&c!=='strata-control');const r=[...new Set((done.results??[]).filter(x=>x.status==='updated').map(x=>isEngine(x.component)?'The engine is updated and ready.':CONTROL_UPDATED))];return r.length?r.join(' '):'Everything is already up to date.';}
  function execute(cmd,args,cwd){return new Promise((resolve,reject)=>{let output='';const process=spawnProcess(cmd,args,{cwd,stdio:['ignore','pipe','pipe']});process.stdout.on('data',c=>{output+=c;if(output.length>100000)process.kill();});process.stderr.on('data',c=>append('update',c.toString()));process.on('error',reject);process.on('exit',code=>code===0?resolve(output):reject(new Error('Git could not update this installation. Open diagnostics.')));});}
  /* The run config as it is on disk now (the load wrote its Drafting choice there, prepareDrafter / rememberSetting, after this load read the file): the write at ready starts from it, so a chosen Off, MTP or DFlash2 is kept for the next start (0.2.15 release test T6-app). */
- function savedNow(path,fallback){try{return checkedSettingsConfig(readFileSync(path,'utf8'));}catch{return fallback;}}
+ function policyFor(model,config){
+  const family=snapshot.catalog?.families?.find(f=>f.sizes?.some(s=>s.id===model))?.family;
+  return nativeServingPolicy(config,family);
+ }
  /* Every write of a model's run config keeps the person's options: those they wrote into "args" or "user_args" since the file was last written are read from the file itself, go over what the caller built, and "args_written" is refreshed. */
  /* The config exactly as given (writeModelConfig keeps the options of the file on disk that `next` no longer has, which a removed option must not do). */
  function writeConfigExact(path,next){copyFileSync(path,path+'.bak');chmodSync(path+'.bak',0o600);const temp=path+'.ui-tmp';writeFileSync(temp,JSON.stringify(next,null,2)+'\n',{mode:0o600});renameSync(temp,path);}
@@ -1592,6 +1818,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  async function tune(job,args){
   await refresh(true);if(job.state!=='running')return;
   const chosen=record(args.model);
+  if(!await admitTune(job,args,chosen))return;
   /* The resource preference writes the Qwen engine's options (--pool-workers, --vram-reserve-mib); a DeepSeek settings file (no longer run) is left as it is. */
   const resourceFor=config=>retiredDeepSeek(config)?{}:resourceSettings(config,snapshot.hardware,args.profile,modelArena(args.model));
   resourceFor(chosen.config);
@@ -1621,7 +1848,9 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  async function autotune(job,args){
   await refresh(true);if(job.state!=='running')return;
   if(packaged){const engine=await control.engine();if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));}
+  const policy=await admitTune(job,args);if(!policy)return;
   const cfg=tuneConfig(args);
+  if(policy.id==='q36')projectQ36Launch(cfg,policy,false);
   if(externalRunning().length)throw new Error('Stop the native server running outside this UI before tuning.');
   if(busy(requests().filter(r=>instances.has(r.instanceId))))throw new Error('Finish requests before tuning.');
   await autoDrafterFor(job,args.model,'Finding the fastest settings for your PC…');if(job.state!=='running')return;
@@ -1631,7 +1860,28 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const room=args.resourceProfile==='work';
   return withTuneConfig(directory,cfg,path=>autotuner.start(job,job.kind==='recheck'?'recheck':'tune',{configPath:path,presetId:args.presetId,mode:args.mode,use:args.use,goal:room?'room':'speed',leaveRam:room?20:0,allowSmallDifferences:args.allowSmallDifferences===true,name:args.name},{onProgress:p=>{job.summary=p.text??job.summary;emit();}}));
  }
- function operation(kind,args={}){if(!['install','load','pictures','benchmark','tune','autotune','recheck','calibrate','update-engine','update-strata','rollback','install-engine-file','remove','reset','update-model','drafter','drafter-decline','restart-models'].includes(kind))throw new Error('Choose a supported native operation.');if(kind==='restart-models'&&!packaged)throw new Error('Choose a supported native operation.');if(!snapshot.available&&!(packaged&&(COMPONENT_KINDS.includes(kind)||kind==='restart-models')))throw new Error(snapshot.error??'Connect the native Strata installation first.');if(kind==='install'||kind==='load'){const refusal=engineRefusal(snapshot.catalog,args.model,snapshot.engineInfo);if(refusal)throw new Error(refusal);}return begin(kind,job=>kind==='install'?install(job,args):kind==='load'?loadEngine(job,args).catch(async error=>{await dropFailedInstances().catch(()=>{});emit();throw error;}):kind==='pictures'?picturesOnly(job,args):kind==='benchmark'?benchmark(job,args):kind==='tune'?tune(job,args):kind==='autotune'||kind==='recheck'?autotune(job,args):kind==='remove'?removeModel(job,args):kind==='reset'?resetModel(job,args):kind==='update-model'?updateModelFile(job,args):kind==='drafter'?drafterDownload(job,args):kind==='drafter-decline'?declineDrafter(job,args):kind==='restart-models'?restartStopped(job):program(job,args),{guided:args.guided===true,model:args.model,...(args.family?{family:args.family}:{})});}
+ function operation(kind,args={}){if(!['install','load','pictures','benchmark','tune','autotune','recheck','calibrate','update-engine','update-strata','rollback','install-engine-file','remove','reset','update-model','drafter','drafter-decline','restart-models'].includes(kind))throw new Error('Choose a supported native operation.');if(kind==='restart-models'&&!packaged)throw new Error('Choose a supported native operation.');if(!snapshot.available&&!(packaged&&(COMPONENT_KINDS.includes(kind)||kind==='restart-models')))throw new Error(snapshot.error??'Connect the native Strata installation first.');
+  if(kind==='load'&&!safeId(args.model))throw new Error('Choose an installed model.');
+  // Validate the same bytes we will launch, before creating a job or stopping the running model.
+  if(kind==='restart-models')for(const old of stoppedForUpdate?.instances??[]){
+   const {config}=restartProfile(old);
+   checkRequest(old.model,{},config);
+  }
+  if(kind==='install')checkPreparedKv(args);
+  let captured=null;
+  if(['load','tune','autotune','recheck','calibrate'].includes(kind)&&snapshot.installed?.models?.some(m=>m.model===args.model)){
+   if(kind==='load'){
+    const {path}=recordFile(args.model);
+    captured={path,config:checkedSettingsConfig(readFileSync(path,'utf8'))};
+   }
+   if(captured&&args.kv!==undefined){
+    const policy=policyFor(args.model,captured.config);
+    if(policy.id==='q38')applyOrdinaryKv(captured.config,args.kv,policy);
+   }
+   checkRequest(args.model,args.values,captured?.config);
+   if(captured)requireRuntime(captured.config,captured.path,recordFile(args.model).entry);
+  }
+  if(kind==='install'||kind==='load'){const refusal=engineRefusal(snapshot.catalog,args.model,snapshot.engineInfo);if(refusal)throw new Error(refusal);}return begin(kind,job=>kind==='install'?install(job,args):kind==='load'?loadEngine(job,args,captured).catch(async error=>{await dropFailedInstances().catch(()=>{});emit();throw error;}):kind==='pictures'?picturesOnly(job,args):kind==='benchmark'?benchmark(job,args):kind==='tune'?tune(job,args):kind==='autotune'||kind==='recheck'?autotune(job,args):kind==='remove'?removeModel(job,args):kind==='reset'?resetModel(job,args):kind==='update-model'?updateModelFile(job,args):kind==='drafter'?drafterDownload(job,args):kind==='drafter-decline'?declineDrafter(job,args):kind==='restart-models'?restartStopped(job):program(job,args),{guided:args.guided===true,model:args.model,...(args.family?{family:args.family}:{})});}
  /* ---- The models folder card (0.2.2): what a picked folder means, and the three choices. The copying is Control's (strata models move). ---- */
  const currentModelsFolder=()=>preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder)??null;
  const moveFile=()=>join(directory,'models-move.cancel');
@@ -1726,7 +1976,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   invalidateDiskSpace();lastRead=0;await refresh(true);
   return {done:true,folder:st.from,partial:st.to,removed:result.removed??0,restored:result.restored??0};
  }
- async function cancel(id){const job=jobs.get(id);if(!job||job.state!=='running')throw new Error('This operation is no longer running.');if(job.refreshAbort&&!job.refreshAbort.signal.aborted){job.refreshAbort.abort();job.summary='Skipping the draft layer update…';emit();return state();}   /* the first Stop while the draft layer is being updated skips only that update: the model loads with the earlier one */job.engineAbort?.abort();/* (a load's drafter download too, not only an install's engine download) */if(job.kind==='install'&&job.abort){job.abort.abort();/* the move to the main engine (moveToMain): Control's own program ends, the run config is as it was */}else if(job.kind==='install'){job.state='cancelling';emit();try{await tool('strata_install',{cancel:true});}catch(error){job.state='failed';job.summary=error.message;emit();throw error;}}else if(job.kind==='models-move'){/* a safe stop: the copy in flight is dropped, files already moved stay */try{writeFileSync(job.cancelFile,'stop');}catch{/* the run ends anyway */}job.summary='Stopping…';emit();return state();}else if(job.abort)job.abort.abort();else if(job.process){if(!['tune','calibrate','autotune','recheck'].includes(job.kind))throw new Error('File updates cannot be cancelled safely while files are being replaced.');job.state='cancelled';await stopProcess(job.process);}job.state='cancelled';job.summary=job.kind==='install'?'Stopped. Completed downloads are kept.':'Stopped.';emit();return state();}
+ async function cancel(id){const job=jobs.get(id);if(!job||job.state!=='running')throw new Error('This operation is no longer running.');if(job.refreshAbort&&!job.refreshAbort.signal.aborted){job.refreshAbort.abort();job.summary='Skipping the draft layer update…';emit();return state();}   /* the first Stop while the draft layer is being updated skips only that update: the model loads with the earlier one */job.engineAbort?.abort();/* (a load's drafter download too, not only an install's engine download) */if(job.kind==='install'&&job.abort){job.abort.abort();/* the move to the main engine (moveToMain): Control's own program ends, the run config is as it was */}else if(job.kind==='install'){job.state='cancelling';emit();try{await tool('strata_install',{cancel:true});}catch(error){job.state='failed';job.summary=error.message;emit();throw error;}}else if(job.kind==='models-move'){/* a safe stop: the copy in flight is dropped, files already moved stay */try{writeFileSync(job.cancelFile,'stop');}catch{/* the run ends anyway */}job.summary='Stopping…';emit();return state();}else if(job.abort)job.abort.abort();else if(job.process){if(!['tune','calibrate','autotune','recheck'].includes(job.kind))throw new Error('File updates cannot be cancelled safely while files are being replaced.');job.state='cancelled';await stopProcess(job.process);}job.state='cancelled';for(const row of observations.values())if(row.job===id)row.capture.finish('cancelled');job.summary=job.kind==='install'?'Stopped. Completed downloads are kept.':'Stopped.';emit();return state();}
  /* A call to the installer made while the connection is being closed: it may start the installer again (connect() refuses once closing is set). */
  async function quitCall(name,args,timeout){if(!child||!definitions.length){if(connecting)await connecting;else await startClient();}const result=await send('tools/call',{name,arguments:args},timeout);let value=result.structuredContent;if(!value){const text=result.content?.find(c=>c.type==='text')?.text;try{value=JSON.parse(text);}catch{value={summary:text};}}return value??{};}
  /* Quitting while "Prepare and load" runs: the installer's job (setup and the model packer under it) is stopped, and the stop is checked. Three things made it miss before: a start
@@ -1743,6 +1993,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   return false;
  }
  async function close(){closing=true;clearInterval(timer);timer=null;clearMcpIdle();
+  for(const id of q36Watches.keys())stopQ36Watch(id);
   /* What a job started with a signal ends first. The drafter and the picture reader are fetched (and packed, for minutes) by a Control program under the job's engineAbort / abort: only job.abort was
      aborted here, so a quit during "Prepare and load" at that step left the drafter download running and writing (0.2.16 retest, p1004: the disk fell to 13 GB free after the app had stopped). */
   for(const job of jobs.values()){job.abort?.abort();job.engineAbort?.abort();}
@@ -1776,5 +2027,5 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const opened=opener(`http://127.0.0.1:${port}/`);
   return {...opened,...(access?{profileKey:access.profileKey,profileRoot:access.profileRoot}:{})};
  }
-  return {state:publicState,forgetServed,hakuaMemoryTarget,openHakuaChat,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,unload,resolveInstance,poll,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&i.phase!=='idle'&&i.phase!=='unavailable'))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(i=>i.status==='ready'),defaultInstanceId:()=>defaultId,close};
+  return {state:publicState,runObservations,forgetServed,hakuaMemoryTarget,openHakuaChat,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,settingsKv,save,saveChecked,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,unload,resolveInstance,poll,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&i.phase!=='idle'&&i.phase!=='unavailable'))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(i=>i.status==='ready'),defaultInstanceId:()=>defaultId,close};
 }

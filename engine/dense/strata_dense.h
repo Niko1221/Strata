@@ -33,6 +33,11 @@ SD_API void *sd_create(const sd_config *cfg, const char *filename_utf8);
 SD_API int sd_tensor(void *handle, const char *name, int32_t type,
                      int32_t columns, int32_t rows, uint64_t absolute_offset,
                      uint64_t nbytes, uint32_t flags);
+/* Optional before first valid step only (reset does not unlock). Copies one
+   finite unit vector per layer [first,last], 1-based, contiguous row-major.
+   count is in floats. alpha in [0,1]; zero disables. Default disabled. */
+SD_API int sd_set_projection(void *handle, int32_t first, int32_t last,
+                             const float *directions, uint64_t count, float alpha);
 SD_API int sd_ready(void *handle);
 /* Consume one token at the current position. On success, write vocab logits
    in token order, then advance the position. All status calls return 0 or -1. */

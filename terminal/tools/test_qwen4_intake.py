@@ -437,7 +437,7 @@ class SyntheticSets(unittest.TestCase):
         self.assertEqual(v["shape"], "q4_lite")
         self.assertEqual(v["component"], "strata-q4-lite")
 
-    def test_flash_next_with_in_file_mtp_layer_is_still_case_a(self):
+    def test_flash_next_with_in_file_mtp_needs_another_compiled_shape(self):
         def add_mtp_block(files):
             md = files[0]["metadata"]
             md["qwen4exp.block_count"] = 49
@@ -459,8 +459,11 @@ class SyntheticSets(unittest.TestCase):
                 if "split.tensors.count" in f["metadata"]:
                     f["metadata"]["split.tensors.count"] += len(extra)
         r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "fn-with-mtp", add_mtp_block))
-        self.assertEqual(r["verdict"]["case"], "A", r["verdict"])
-        self.assertEqual(r["shape_differences"], [])
+        self.assertEqual(r["verdict"]["case"], "B", r["verdict"])
+        self.assertNotIn("component", r["verdict"])
+        self.assertIsNone(r["shape"])
+        self.assertEqual(r["shape_differences"], [{"key": "qwen4exp.nextn_predict_layers", "field": "n_mtp_layers",
+                                                  "got": 1, "kernels_built_for": 0}])
 
     def test_q4_lite_with_bad_rms_eps_does_not_match_shape(self):
         r = analyse(files_for("qwen4_35b_ud_q4_k_xl", "bad-eps",
@@ -529,6 +532,32 @@ class SyntheticSets(unittest.TestCase):
                 if complete:
                     self.assertEqual(reps[0]["split"]["published_apart"]["file"], "Qwen4-35B-A3B-ngram-BF16.gguf")
                     self.assertEqual([s["verdict"]["case"] for s in Q.run(infos)["sets"] if not s.get("architecture")], ["-"])
+
+    def test_gsq_official_detached_tables(self):
+        def fixture(files):
+            n = len(files[0]['tensors']) + 1
+            files[0]['metadata'].update({'split.count': 2, 'split.no': 0, 'split.tensors.count': n})
+            for label, tid in [('Q8_0', 8), ('BF16', 30)]:
+                files.append({'file': f'ngram/Qwen4-35B-A3B-ngram-{label}.gguf',
+                              'metadata': {'split.count': 2, 'split.no': 1, 'split.tensors.count': n},
+                              'tensors': [['per_layer_token_embd.weight', [128, 160003584], tid, 0]]})
+
+        model, *_, q8, bf = [Q.read_local(p) for p in files_for('fn_unsloth_ud_q4_k_xl', 'gsq8', fixture)]
+
+        def split(build, *tables):
+            model.name = f'Qwen4-35B-A3B-GSQ-RCO-{build}-00001-of-00002.gguf'
+            return Q.analyse_set([model], others=list(tables), build_tokenizer=False)['split']
+
+        for build in ('IQ2_S', 'IQ3_XXS', 'IQ3_S', 'Q2_K_XL', 'Q3_K_XXS', 'Q3_K', 'Q3_K_XL', 'Q4_K_S'):
+            self.assertTrue(split(build, q8)['complete'])
+            self.assertTrue(split(build, q8, bf)['published_apart']['file'].endswith('-BF16.gguf'))
+        for bad in ('Q2_K', 'GSORSQ', 'Q3_K_X'):
+            self.assertFalse(split(bad, bf)['complete'])
+        self.assertFalse(split('Q3_K', bf, bf)['complete'])
+        bf.name = q8.name
+        self.assertFalse(split('Q3_K', bf)['complete'])
+        q8.md['split.no'] = 0
+        self.assertFalse(split('Q3_K', q8)['complete'])
 
     def test_qwen35_limits(self):
         def wide(files):
@@ -668,7 +697,12 @@ class TablesMatchTheSources(unittest.TestCase):
         text = _read("include/strata/artifact/model_family.hpp")
         self.assertIn('arch == "qwen4exp"', text)
         self.assertIn('arch == "qwen35moe"', text)
-        self.assertIn("model_family_runs(ModelFamily f) { return f == ModelFamily::Qwen4Exp; }", text)
+        self.assertIn('if (arch == "qwen35") return ModelFamily::Qwen38Dense;', text)
+        runs = _func(text, "inline bool model_family_runs(ModelFamily f)")
+        self.assertEqual(" ".join(re.sub(r"//[^\n]*", "", runs).split()),
+                         "inline bool model_family_runs(ModelFamily f) { return f == ModelFamily::Qwen4Exp || f == ModelFamily::Qwen38Dense; }")
+        self.assertNotIn("qwen35", Q.FAMILY_ARCH)
+        self.assertIn("Qwen38Dense", Q.OTHER_ENGINES["qwen35"])
 
     def test_qwen35_limits_and_required_keys(self):
         text = _read("src/qwen35/q36_engine.cu")
@@ -683,8 +717,12 @@ class TablesMatchTheSources(unittest.TestCase):
         cpp = {m.group(1): m.group(3) == "true" for m in re.finditer(r'\{"([^"]+)", &core::ModelGeometry::(\w+), (true|false)\}', body)}
         self.assertEqual(cpp, {k: r for k, f, r in Q.QWEN4_KEYS})
         pins = _func(hpp, "inline std::string geometry_unsupported")
-        self.assertEqual({m.group(1) for m in re.finditer(r'\{"([^"]+)", &core::ModelGeometry::\w+\}', pins)},
-                         {k for k, _ in Q.PINNED} - {"expert_shared_feed_forward_length"})
+        self.assertEqual(set(re.findall(r'\{"([^"]+)", &core::ModelGeometry::(\w+)\}', pins)),
+                         set(Q.PINNED) - {("expert_shared_feed_forward_length", "n_ff_shexp")})
+        self.assertIn("constexpr bool kMtpTail = core::kCompiledGeometry.n_mtp_layers > 0;", body)
+        self.assertIn('f.get(p + "nextn_predict_layers")', _func(body, "if constexpr (kMtpTail)"))
+        self.assertEqual(Q.COMPILED.n_mtp_layers, 0)
+        self.assertEqual({name: g.n_mtp_layers for name, g in Q.KNOWN_SHAPES.items() if g.n_mtp_layers}, {"q4_lite": 1})
 
     def test_cuda_and_hip_lists(self):
         iq = _read("src/kernels/cuda/iq_kernels.cu")

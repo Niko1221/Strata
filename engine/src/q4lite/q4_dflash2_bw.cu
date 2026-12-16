@@ -2169,4 +2169,3 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
 }
 
 }  // namespace strata::q4lite
-

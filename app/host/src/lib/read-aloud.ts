@@ -2,7 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 import {api, synthesizeSpeech} from './client';
 
 export const readAloudPath = '/api/speech/read-aloud';
-export type ReadAloud = {enabled:boolean;model?:string;voice?:string;voiceFile?:string;language?:string};
+export type ReadAloud = {enabled:boolean;engine?:'speech'|'pdd';model?:string;voice?:string;voiceFile?:string;language?:string};
 
 // Speak only the visible answer. Preserve Unicode characters at chunk boundaries.
 export function speechChunks(text:string): string[] {
@@ -53,7 +53,7 @@ export function useReadAloud(scope:string|undefined) {
       setReading(true);
       for (const part of speechChunks(text)) {
         task.signal.throwIfAborted();
-        const audio = await synthesizeSpeech({model:prefs.model,voice:prefs.voice,voiceFile:prefs.voiceFile??'',
+        const audio = await synthesizeSpeech({engine:prefs.engine??'speech',model:prefs.model,voice:prefs.voice,voiceFile:prefs.voiceFile??'',
           language:prefs.language??'',text:part},task.signal);
         await play(audio,task.signal);
       }

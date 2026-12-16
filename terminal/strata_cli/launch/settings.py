@@ -183,6 +183,7 @@ class LaunchSettings:
     kv: str | None = None                      # None = int8 above 8K, as setup
     hp_lightcone: str | None = None            # auto respects a saved or inherited value, otherwise on
     photon_kv: str | None = None               # Q4 Lite has its own CUDA selector
+    control_vector: list[str] = field(default_factory=list)
     output_language: str | None = None         # owned dense only: ja or model-default
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
     parallel: int | None = None                # None = fit to the card
@@ -765,6 +766,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
             parts.append(f"--kv {s.kv}")
+        if s.control_vector:
+            parts.extend(f'"{arg}"' if " " in arg else arg for arg in s.control_vector)
         if s.output_language:
             parts.append(f"--output-language {s.output_language}")
         if s.vision:

@@ -1,4 +1,6 @@
 {
+ "skills_demand_01": "Rechercher des compétences à la demande",
+ "skills_demand_02": "Ne pas inclure la liste complète dans les discussions avec l’agent. En mode automatique, seules les compétences dont le nom ou la phrase de déclenchement correspond sont ajoutées.",
  "tl01": "Utilisez un nom de serveur simple de 32 caractères maximum : lettres, chiffres, tirets ou tirets bas.",
  "tl02": "Ces serveurs d’outils ont été laissés de côté car leurs noms ne sont pas autorisés : {0}. Un nom peut contenir jusqu’à 32 lettres, chiffres, tirets ou tirets bas.",
  "tl03": "Ces serveurs d’outils ont été laissés de côté car ils n’ont ni programme ni adresse web : {0}.",

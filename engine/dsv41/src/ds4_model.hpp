@@ -24,6 +24,9 @@
 namespace strata::ds4 {
 
 struct Options {
+    std::string cvec_path;
+    float cvec_scale = 1.f;
+    int cvec_first = 1, cvec_last = -1;
     std::string pack;                 // <model>/maya-ds4
     int64_t max_context = 32768;
     std::vector<int> gpus;            // empty: every visible GPU

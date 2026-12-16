@@ -98,6 +98,9 @@ namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::Expe
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
+#include <charconv>
+#include <cmath>
+#include <cstring>
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -1597,75 +1600,106 @@ bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss,
 bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g, std::string& summary,
                           uint64_t& digest, std::string& err) {
     const int64_t L = g.n_layers, N = g.n_embd;
-    std::vector<float> data((size_t) (L * N), 0.0f);
-    std::vector<bool> have((size_t) L, false);
-    for (const auto& [path, scale] : o.cvec_files) {
+    std::vector<float> dir, s;
+    int first = 0, last = 0, steered = 0;
+    const int single = o.cvec_mode == 0 ? o.cvec_single : -1;
+    if (o.cvec_mode == 0) {
+        // External layer numbers are one-based; the device uses zero-based trunk rows.
+        if (L < 1 || L > 262144 || N < 1 || uint64_t(N) > SIZE_MAX / sizeof(float) / L ||
+            o.cvec_files.size() != 1 || single != -1) {
+            err = "project requires one per-layer control vector and valid trunk geometry"; return false;
+        }
+        const auto& [path, alpha] = o.cvec_files.front();
+        const int start = o.cvec_first == -1 ? 1 : o.cvec_first;
+        const int end = o.cvec_last == -1 ? int(L) : o.cvec_last;
+        if (start < 1 || end < start || end > L || !std::isfinite(alpha) || alpha == 0.f) {
+            err = "invalid project scale or trunk layer range"; return false;
+        }
+        first = start - 1;
+        last = end - 1;
         try {
             strata::GgufFile f(path);
-            const strata::MetaValue* arch = f.get("general.architecture");
-            if (arch == nullptr || arch->s != "controlvector") {
-                err = path + ": not a control vector GGUF (general.architecture is not 'controlvector')";
+            const auto* arch = f.get("general.architecture");
+            if (!arch || arch->s != "controlvector") { err = "expected controlvector GGUF"; return false; }
+            dir.assign(size_t(L) * N, 0.f);
+            s.assign(size_t(L), 0.f);
+            const uint64_t bytes = uint64_t(N) * sizeof(float);
+            const uint64_t payload = f.file_size() >= f.data_start() ? f.file_size() - f.data_start() : 0;
+            for (int l = first; l <= last; ++l) {
+                const auto name = "direction." + std::to_string(l + 1);
+                const auto* t = f.find(name);
+                if (!t || t->type != 0 || t->shape.size() != 1 || t->shape[0] != uint64_t(N) ||
+                    t->offset > payload || bytes > payload - t->offset) {
+                    err = "missing, truncated or invalid F32 " + name; return false;
+                }
+                float* row = dir.data() + size_t(l) * N;
+                std::memcpy(row, f.tensor_data(*t), bytes);
+                double norm2 = 0;
+                for (int64_t j = 0; j < N; ++j) norm2 += double(row[j]) * row[j];
+                if (!(norm2 > 0) || !std::isfinite(norm2)) { err = "zero or nonfinite " + name; return false; }
+                const double inv = 1.0 / std::sqrt(norm2);
+                for (int64_t j = 0; j < N; ++j) row[j] = float(row[j] * inv);
+                s[size_t(l)] = alpha;
+                ++steered;
+            }
+        } catch (const std::exception& e) { err = e.what(); return false; }
+    } else {
+        std::vector<float> data((size_t) (L * N), 0.0f);
+        std::vector<bool> have((size_t) L, false);
+        for (const auto& [path, scale] : o.cvec_files) {
+            try {
+                strata::GgufFile f(path);
+                const strata::MetaValue* arch = f.get("general.architecture");
+                if (arch == nullptr || arch->s != "controlvector") {
+                    err = path + ": not a control vector GGUF (general.architecture is not 'controlvector')";
+                    return false;
+                }
+                const strata::MetaValue* hint = f.get("controlvector.model_hint");
+                if (hint != nullptr && hint->s != "qwen4exp")
+                    std::fprintf(stderr, "strata generate: %s was made for '%s', not qwen4exp\n", path.c_str(), hint->s.c_str());
+                int found = 0;
+                for (const strata::TensorInfo& t : f.tensors()) {
+                    if (t.name.rfind("direction.", 0) != 0) continue;
+                    const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                    if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
+                    if (t.type != 0 || t.elements() != (uint64_t) N) {
+                        err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
+                        return false;
+                    }
+                    const uint64_t bytes = (uint64_t) N * sizeof(float);
+                    const uint64_t payload = f.file_size() >= f.data_start() ? f.file_size() - f.data_start() : 0;
+                    if (t.offset > payload || bytes > payload - t.offset) {
+                        err = path + ": " + t.name + " is truncated";
+                        return false;
+                    }
+                    const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
+                    for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
+                    have[(size_t) l] = true;
+                    ++found;
+                }
+                if (found == 0) { err = path + ": no direction.<layer> tensors"; return false; }
+            } catch (const std::exception& e) {
+                err = e.what();
                 return false;
             }
-            const strata::MetaValue* hint = f.get("controlvector.model_hint");
-            if (hint != nullptr && hint->s != "qwen4exp")
-                std::fprintf(stderr, "strata generate: %s was made for '%s', not qwen4exp\n", path.c_str(), hint->s.c_str());
-            int found = 0;
-            for (const strata::TensorInfo& t : f.tensors()) {
-                if (t.name.rfind("direction.", 0) != 0) continue;
-                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
-                if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
-                if (t.type != 0 || t.elements() != (uint64_t) N) {
-                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
-                    return false;
-                }
-                const uint64_t bytes = (uint64_t) N * sizeof(float);
-                const uint64_t payload = f.file_size() >= f.data_start() ? f.file_size() - f.data_start() : 0;
-                if (t.offset > payload || bytes > payload - t.offset) {
-                    err = path + ": " + t.name + " is truncated";
-                    return false;
-                }
-                const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
-                for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
-                have[(size_t) l] = true;
-                ++found;
-            }
-            if (found == 0) { err = path + ": no direction.<layer> tensors"; return false; }
-        } catch (const std::exception& e) {
-            err = e.what();
-            return false;
         }
-    }
-    const int first = o.cvec_first <= 0 ? 1 : o.cvec_first;
-    const int last = (o.cvec_last <= 0 || o.cvec_last >= L) ? (int) L - 1 : o.cvec_last;
-    const int single = o.cvec_mode == 0 ? o.cvec_single : -1;
-    if (single >= 0 && (single >= L || !have[(size_t) single])) {
-        err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
-        return false;
-    }
-    std::vector<float> dir((size_t) (L * N), 0.0f), s((size_t) L, 0.0f);
-    int steered = 0;
-    for (int64_t l = first; l <= last; ++l) {
-        const int64_t src = single >= 0 ? single : l;
-        if (!have[(size_t) src]) continue;
-        const float* d = data.data() + (size_t) (src * N);
-        if (o.cvec_mode == 0) {
-            double nrm = 0.0;
-            for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * d[j];
-            nrm = std::sqrt(nrm);
-            if (nrm <= 0.0) continue;
-            s[(size_t) l] = (float) nrm;
-            for (int64_t j = 0; j < N; ++j) dir[(size_t) (l * N + j)] = (float) (d[j] / nrm);
-        } else {
+        first = o.cvec_first <= 0 ? 1 : o.cvec_first;
+        last = (o.cvec_last <= 0 || o.cvec_last >= L) ? (int) L - 1 : o.cvec_last;
+        dir.assign(size_t(L * N), 0.f); s.assign(size_t(L), 0.f);
+        for (int64_t l = first; l <= last; ++l) {
+            const int64_t src = single >= 0 ? single : l;
+            if (!have[(size_t) src]) continue;
+            const float* d = data.data() + (size_t) (src * N);
             s[(size_t) l] = 1.0f;
             std::copy(d, d + N, dir.begin() + (size_t) (l * N));
+            ++steered;
         }
-        ++steered;
+        if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
     }
-    if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
     if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err)) return false;
     {
         strata::core::SessionIdentityBuilder b(0x43564543ull);   // "CVEC"
+        if (o.cvec_mode == 0) b.i64("project_one_based", 1);
         b.i64("mode", o.cvec_mode);
         b.i64("first", first);
         b.i64("last", last);
@@ -1675,6 +1709,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"
     }
+    if (o.cvec_mode == 0) { ++first; ++last; }
     summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
               (single >= 0 ? ":single" + std::to_string(single) : "");
     // the line llama.cpp's patched build prints, so a log shows the same thing
@@ -2201,7 +2236,9 @@ int main(int argc, char **argv) try {
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
-            std::stringstream list(next("--control-vector-scaled"));
+            const std::string spec = next("--control-vector-scaled");
+            if (spec.empty() || spec.back() == ',') { std::fprintf(stderr, "expected FILE:SCALE\n"); return 2; }
+            std::stringstream list(spec);
             std::string item;
             while (std::getline(list, item, ',')) {
                 const size_t colon = item.rfind(':');
@@ -2215,8 +2252,15 @@ int main(int argc, char **argv) try {
             }
         }
         else if (a == "--control-vector-layer-range") {
-            o.cvec_first = std::atoi(next("--control-vector-layer-range"));
-            o.cvec_last = std::atoi(next("--control-vector-layer-range"));
+            auto layer_number = [](const std::string& arg, int& value) {
+                const char* end = arg.data() + arg.size();
+                const auto result = std::from_chars(arg.data(), end, value);
+                return result.ec == std::errc{} && result.ptr == end && value > 0;
+            };
+            if (!layer_number(next("--control-vector-layer-range"), o.cvec_first) ||
+                !layer_number(next("--control-vector-layer-range"), o.cvec_last) || o.cvec_last < o.cvec_first) {
+                std::fprintf(stderr, "invalid --control-vector-layer-range\n"); return 2;
+            }
         }
         else if (a == "--cvec-mode") {
             const std::string m = next("--cvec-mode");
@@ -2227,7 +2271,9 @@ int main(int argc, char **argv) try {
         else if (a == "--cvec-dir") {
             const std::string d = next("--cvec-dir");
             if (d == "per-layer") o.cvec_single = -1;
-            else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+            else if (d.rfind("single:", 0) == 0) {
+                std::fprintf(stderr, "single-layer broadcast is unsupported on this backend\n"); return 2;
+            }
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
         else if (a == "--no-spec-split") o.spec_split = false;
@@ -3381,6 +3427,9 @@ int main(int argc, char **argv) try {
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
+    if (o.cvec_files.empty() && (o.cvec_mode == 0 || o.cvec_first != -1)) {
+        std::fprintf(stderr, "control vector range/project requires a vector file\n"); return 2;
+    }
     if (!o.cvec_files.empty()) {
         std::string ce;
         if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {

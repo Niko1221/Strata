@@ -15,6 +15,7 @@ struct PrefillGemmStats {
     uint64_t fp8_fallback_no_algo = 0;
     uint64_t matvec_fallback_calls = 0;
     uint64_t fused_wmma_calls = 0;
+    uint64_t q8_batch_calls = 0;
 };
 
 /// Bounded L2-persisting workspace for polymorphic dequantization + cuBLAS Tensor Core GEMM.

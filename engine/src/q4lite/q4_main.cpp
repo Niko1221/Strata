@@ -15,6 +15,7 @@
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
+#include "q4_project.hpp"
 #include "q4_engine.hpp"
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
@@ -68,6 +69,7 @@ using namespace strata::q4lite;
 
 namespace {
 struct Opts {
+    q4_project::Options project;
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
     std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
@@ -166,7 +168,9 @@ bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--model" || a == "--native") o.model = next();
+        if (a.rfind("--control-vector", 0) == 0 || a.rfind("--cvec-", 0) == 0) {
+            if (!o.project.parse(a, next)) { std::fprintf(stderr, "invalid Q4-Lite projection option: %s\n", a.c_str()); return false; }
+        } else if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
         else if (a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
@@ -307,6 +311,7 @@ int encode_image_mode(const Opts& o) {
 }  // namespace
 
 int main(int argc, char** argv) {
+
 #if !defined(STRATA_USE_HIP)
     // CUDA 12 loads a kernel's module on its first launch (lazy loading): the first prompt batches pay ~80 ms for it (4K prompt on a 4090: 0.69 s lazy, 0.61 s eager).  Eager loading moves that to the start.
     // The user's CUDA_MODULE_LOADING wins; STRATA_Q4_LAZY_MODULES=1 keeps CUDA's default.
@@ -320,6 +325,11 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+    if (o.project.requested && (o.project.file.empty() || o.serve || o.parallel != 1 || !o.jobs.empty() ||
+        !o.mtp.empty() || !o.dflash2.empty() || o.loop_passes >= 2 || !o.loop_file.empty())) {
+        std::fprintf(stderr, "projection requires --control-vector FILE and standalone single-slot trunk inference\n");
+        return 2;
+    }
     if (o.qsa_lsa) strata::kernels::qsa_ward_lsa_set(true);
     if (o.rdna23_selftest || (gpu::rdna23_master_enabled() && std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {   // the variable only with STRATA_RDNA23=1 (a server with it set must not exit)
         std::string rep;
@@ -609,6 +619,12 @@ int main(int argc, char** argv) {
         std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
     }
     EngineOptions eo;
+    if (o.project.requested) {
+        try { eo.projection = o.project.load(model.cfg.n_layers, model.cfg.D); }
+        catch (const std::exception& e) { std::fprintf(stderr, "projection: %s\n", e.what()); return 2; }
+        eo.projection_first = o.project.first;
+        eo.projection_last = o.project.last;
+    }
     eo.max_tokens = o.max_tokens;
     eo.max_ctx = o.max_ctx;
     eo.kv_format = o.kv_format;

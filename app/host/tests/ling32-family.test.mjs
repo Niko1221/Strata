@@ -6,7 +6,9 @@ import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
+import { build, transformSync } from 'esbuild';
+import { runInNewContext } from 'node:vm';
+import { nativeFixture, finishJob } from './helpers/native-fixture.mjs';
 import { ling32MtpChoice, ling32MtpPatch } from '../server/ling32.mjs';
 import { isLing32, isLing32Family, isLing32Instance, ling32VisionShard, withoutLing32Vision, ling32EffortWord, LING32_READY_S, LING32_DRAIN_S, LING32_MODELS } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -26,6 +28,65 @@ const src = path => readFileSync(join(root, path), 'utf8');
 // what terminal/setup.py install_ling32_air writes (arch ling32, the model by --model, the picture reader by --vision FILE [--vision-device D], the sidecar by ling32_mtp, thinking off)
 const lingCfg = { exe: 'component:strata-ling32', arch: 'ling32', tokenizer: 'tok', model_name: 'Ling-3.2-Air-SQ-96', port: 8080, drafting: 'off', thinking: 'off', ling32_mtp: '/m/Ling-3.2-Air-MTP.strata',
   args: ['--model', '/m/Ling-3.2-Air-SQ-96.strata', '--ctx', '131072', '--tc', '16', '--vision', '/m/Ling-3.2-Air-Vision.strata', '--vision-device', 'gpu', '--graph'] };
+
+// Use the real host with an unavailable generic Qwen engine and only scratch model files.
+async function installedLing(t) {
+  const f = nativeFixture({packaged: true, genericEngineUsable: false});
+  t.after(() => f.cleanup());
+  const model = 'iq2_xs'; // Opaque fixture id: routing must use the declared family, not the filename.
+  const path = join(f.repo, `strata-${model}.json`);
+  const cfg = {...lingCfg, args: ['--model', join(f.repo, 'Ling-3.2-Air-SQ-96.strata'), '--ctx', '32768', '--graph'],
+    ling32_mtp: join(f.repo, 'Ling-3.2-Air-MTP.strata')};
+  writeFileSync(cfg.args[1], 'fixture');
+  writeFileSync(cfg.ling32_mtp, 'fixture');
+  writeFileSync(path, JSON.stringify(cfg));
+  f.catalog.families[0].family = 'ling-3.2-air';
+  await f.control.refresh(true);
+  return {...f, model, path, cfg};
+}
+
+test('packaged Ling loads its dedicated program with one slot and no Qwen fallback', async t => {
+  const {control,model,launchConfigs,cfg} = await installedLing(t);
+  const result = await finishJob(control,control.operation('load',{model}).id);
+  assert.equal(result.state,'done',result.error);
+  assert.equal(launchConfigs.length,1);
+  const run = JSON.parse(readFileSync(launchConfigs[0],'utf8'));
+  assert.equal(run.exe,'component:strata-ling32');
+  assert.equal(run.arch,'ling32');
+  assert.deepEqual(run.args,cfg.args);
+  assert.equal(run.parallel ?? 1,1);
+  assert.equal(run.ling32_mtp,cfg.ling32_mtp);
+});
+
+test('checked Ling saves round-trip MTP and refresh Expert skip without rewriting the sidecar', async t => {
+  const {control,model,path,cfg} = await installedLing(t);
+  const read = () => JSON.parse(readFileSync(path,'utf8'));
+  const row = () => control.state().installed.models.find(m => m.model === model);
+  assert.equal(row().lingSkip,'off');
+  const medium = await control.saveChecked(model,{values:{ling_skip:'medium'}});
+  assert.equal(medium.values.ling_skip,'medium');
+  assert.equal(row().lingSkip,'medium');
+  assert.equal(row().lingMtp,'auto');
+  const on = await control.saveChecked(model,{values:{ling_mtp:'on'}});
+  assert.equal(on.values.ling_mtp,'on');
+  assert.equal(read().mtp,true);
+  assert.equal(read().ling32_mtp_mode,'on');
+  assert.equal(row().lingSkip,'medium');
+  assert.equal(row().lingMtp,'on');
+  const stable = readFileSync(path,'utf8');
+  await assert.rejects(control.saveChecked(model,{values:{ling_mtp:'invalid',ling_skip:'off'}}), /Draft layer|ling_mtp/i);
+  assert.equal(readFileSync(path,'utf8'),stable);
+  assert.equal(row().lingSkip,'medium');
+  await control.saveChecked(model,{values:{ling_mtp:'off',ling_skip:'off'}});
+  assert.equal(read().mtp,false);
+  assert.equal(row().lingSkip,'off');
+  assert.equal(row().lingMtp,'off');
+  await control.saveChecked(model,{values:{ling_mtp:'auto'}});
+  assert.equal(row().lingMtp,'auto');
+  assert.equal(Object.hasOwn(read(),'mtp'),false);
+  assert.equal(Object.hasOwn(read(),'ling32_mtp_mode'),false);
+  assert.equal(read().ling32_mtp,cfg.ling32_mtp);
+});
 
 test('Ling is a native strata program next to Hy4-Flash and Inkling-2-Mini, and nothing else is', () => {
   assert.equal(isLing32(lingCfg), true);
@@ -75,7 +136,17 @@ test('Ling thinks only when asked: Off is none, every other word is high', () =>
   assert.equal(ling32EffortWord('undefined'), 'none');
   for (const level of ['Low', 'medium', 'High', 'Max', 'xhigh']) assert.equal(ling32EffortWord(level), 'high');
   const store = src('src/lib/store.ts');
-  assert.match(store, /i\.arch === 'ling32'.+return 'Off'/, 'a chat that never chose starts with thinking Off');
+  // Run the actual TS initializer, including the caller's explicit choice and the remote fallback.
+  const expression = store.match(/^\s*thinking:\s*(turnPrefs\.thinking\s*\?\?.*),\s*$/m)?.[1];
+  assert.ok(expression, 'chat request thinking initializer');
+  const js = transformSync(`const answer = ${expression};`, {loader:'ts'}).code;
+  const level = (instance,thinking,remoteModel=null) => runInNewContext(`${js}\nanswer`, {
+    turnPrefs:{thinking},state:{remoteModel},nativeState:()=>({defaultId:'selected',instances:[{id:'other',arch:'qwen4exp'},{id:'selected',...instance}]})
+  });
+  assert.equal(level({arch:'ling32',model:'opaque'}),'Off');
+  assert.equal(level({model:'ling-3.2-air-sq-96'}),'Off');
+  assert.equal(level({arch:'ling32'},'High'),'High');
+  assert.equal(level({arch:'ling32'},undefined,'remote'),'Medium');
   const composer = src('src/components/ComposerControls.tsx');
   assert.match(composer, /const lingEfforts = \['Off', 'High'\]/);
   assert.match(composer, /isLingActive \? 'Off' : 'Medium'/);
@@ -89,6 +160,8 @@ test('the run-config checker knows what setup writes for Ling and nothing in it 
   const text = JSON.stringify({ ...lingCfg, engine_ready_s: 1800, backend: 'hip', reasoning_effort: 'none', ling32_mtp_mode: 'on' });
   const res = checkRunConfig(text);
   assert.deepEqual(res.issues.filter(i => i.level === 'error' || i.level === 'warning'), [], JSON.stringify(res.issues));
+  for (const mode of ['auto','on']) assert.deepEqual(checkRunConfig(JSON.stringify({...lingCfg, ling32_mtp_mode:mode})).issues, []);
+  for (const mode of ['off','maybe',1,true]) assert.equal(checkRunConfig(JSON.stringify({...lingCfg,ling32_mtp_mode:mode})).ok,false);
   assert.equal(checkRunConfig(JSON.stringify({ ...lingCfg, ling32_mtp_mode: 'maybe' })).ok, false);
   assert.equal(checkRunConfig(JSON.stringify({ ...lingCfg, thinking: 'maybe' })).ok, false);
   assert.equal(checkRunConfig(JSON.stringify({ ...lingCfg, ling32_spec_block: 99 })).ok, false);
@@ -125,7 +198,7 @@ test('the fit verdict follows the memory tier: C reads part of the experts from 
 test('the host installs and loads Ling like the other native programs, with a 30 minute start window and the MTP sidecar switch', () => {
   const control = src('server/native-control.mjs');
   assert.match(control, /&&!isLing32Family\(args\.family\)&&(!isQwen4Family\(args\.family\)&&)?packaged/, 'the install job runs no Qwen engine step: setup fetches the shape engine itself');
-  assert.match(control, /packaged&&!isNativeStrata\(config\)\)\{const engine=await control\.engine\(\)/, 'a Load never asks for the Qwen engine');
+  assert.match(control, /packaged&&\(denseConfig\(config\)\|\|!isNativeStrata\(config\)\)\)\{const engine=await control\.engine\(/, 'Ling bypasses the generic engine check; the packaged load test also runs without a usable Qwen engine');
   assert.match(control, /isLing32\(config\)\?LING32_READY_S:(isQwen4\(config\)\?QWEN4_READY_S:)?300/, 'a tiered start waits up to the serve window');
   assert.equal(LING32_READY_S, 1800);
   assert.ok(LING32_DRAIN_S >= 60, 'stopping gives back about 77 GB of pinned memory: more than the 23 s the other models get');
@@ -135,7 +208,7 @@ test('the host installs and loads Ling like the other native programs, with a 30
   assert.match(control, /isLing32\(cfg\)\?LING32_ARCH:(isQwen4\(cfg\)\?QWEN4_ARCH:)?\(cfg\.arch\?\?null\)/, 'the instance says arch ling32');
   assert.match(control, /const pictureFamily=isLing32\(config\)\?'ling-3\.2-air'/, 'a missing picture reader is fetched for Ling');
   assert.match(control, /!isNativeStrata\(cfg\)&&cfg\.vram_reserve_mib/, 'no Flash-Next memory flag reaches it');
-  assert.match(control, /packaged&&!isHy4\(cfg\)&&!isLing32\(cfg\)(&&!isQwen4\(cfg\))?\?chooseParallel/, 'one slot');
+  assert.match(control, /packaged&&!deepSeek&&!isQ36&&!isHy4\(cfg\)&&!isLing32\(cfg\)&&!isQwen4\(cfg\)\?chooseParallel/, 'one slot');
   assert.match(control, /isLing32Family\(args\.family\)\|\|(isQwen4Family\(args\.family\)\|\|)?\(args\.family==='hy4-flash'/, 'no Qwen draft pack is planned for it');
   assert.match(src('server/native-resources.mjs'), /isNativeStrata\(config\)\)return \{args/, 'no resource profile rewrites its arguments');
   assert.match(src('server/native-settings.mjs'), /arch==='ling32'(\|\|arch==='qwen4exp_q4_lite')?\)return false/, 'the Qwen environment switches do not apply');
@@ -152,7 +225,7 @@ test('Ling\'s settings: a thinking default of its own, the draft layer switch, n
   assert.match(settings, /const LING_HIDDEN_FIELDS = new Set\(\['mtp'/, 'the boolean switch is replaced by the Auto / On / Off choice');
   assert.match(src('src/lib/qwen4.ts'), /id === 'ling_mtp'/, 'only Ling shows the choice');
   assert.match(src('server/native-settings.mjs'), /id:'ling_mtp',label:'Draft layer \(MTP\)',group:'Serving',type:'enum',choices:\['auto','on','off'\]/);
-  assert.match(src('server/native-control.mjs'), /ling32MtpPatch\(patch\.ling_mtp\)/, 'the settings save turns the choice into the run config words');
+  assert.match(src('server/native-control.mjs'), /else if\(key==='ling_mtp'\)\{for\(const \[k,v\] of Object\.entries\(ling32MtpPatch\(value\)\)\)/, 'the checked patch entry is converted to Ling MTP config words');
   assert.match(src('server/native-control.mjs'), /values\.ling_mtp=ling32MtpChoice\(config\)/);
   assert.match(src('server/native-settings.mjs'), /id:'thinking',label:'Thinking by default'/);
   assert.match(src('server/native-control.mjs'), /values\.thinking=config\.thinking\?\?'off'/);

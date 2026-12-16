@@ -18,6 +18,11 @@ export function nativeFixture({modelsDirectory,tuneHandler,engineStatus,q36Capab
  const calls=[],children=[],requests=[],rpcCalls=[];let programWait=false,hardware={ram_gb:128,gpus:[{index:0,name:'NVIDIA RTX 4090',vram_gb:24},{index:1,name:'NVIDIA RTX 3090',vram_gb:24}]},external=[];
  const spawnProcess=(command,args,options)=>{
   calls.push({command,args,options});const child=new EventEmitter();child.stdout=new EventEmitter();child.stderr=new EventEmitter();child.exitCode=null;child.kill=()=>{child.exitCode=0;queueMicrotask(()=>child.emit('exit',0));return true;};
+  // A preset query is a short-lived CLI command, not a serving child.
+  if(!tuneHandler && args.some((a,i)=>String(a).endsWith('strata.py') && args[i+1]==='presets' && args[i+2]==='effective')){
+   queueMicrotask(()=>{child.stdout.emit('data',Buffer.from(JSON.stringify({ok:true,applied:false})));child.exitCode=0;child.emit('exit',0);child.emit('close',0);});
+   return child;
+  }
   if(tuneHandler&&args.some(a=>String(a).endsWith('strata.py'))){child.kill=()=>{child.exitCode=0;queueMicrotask(()=>{child.emit('exit',0);child.emit('close',null);});return true;};queueMicrotask(()=>tuneHandler(child,args,options));return child;}children.push(child);
   if(args[0]?.endsWith('strata_mcp.py'))child.stdin={write(line){const message=JSON.parse(line);if(!message.id)return;if(message.method==='tools/call')rpcCalls.push(message.params);let result;
    if(message.method==='initialize')result={protocolVersion:'2024-11-05'};

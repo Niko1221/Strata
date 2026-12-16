@@ -10,6 +10,7 @@
  * Each issue is { level, code, key, line, params, message }: `code` and `params` are what the screen translates (src/lib/run-config-issues.ts),
  * `message` is the same sentence in English for logs and the Details of a refused start.
  */
+import { validateSteering } from './activation-steering.mjs';
 import { NATIVE_FIELDS } from './native-settings.mjs';
 import { isHy4 } from './hy4.mjs';
 import { isLing32 } from './ling32.mjs';
@@ -18,15 +19,15 @@ import { isInkling } from './inkling.mjs';
 
 /** Every top-level key a run config may carry: what setup writes, what serve/server.py reads, the app's own fields. */
 export const KNOWN_KEYS = new Set([
-  ...NATIVE_FIELDS.map(f => f.id),
+  'activation_steering', 'refusal_direction_removal', ...NATIVE_FIELDS.map(f => f.id),
   'exe', 'args', 'args_written', 'user_args', 'gpus_by', 'cwd', 'tokenizer', 'model_name', 'model', 'arch', 'log', 'lib_dirs', 'port', 'host', 'api_key', 'hakua_harness', 'dense_kv', 'native_runner', 'output_language', 'cuda', 'backend', 'gpu', 'gpus_asked',
   'gpu_roles', 'gpu_cards', 'gpu_none', 'gpu_policy', 'hip_ordinal', 'env', 'env_to_user', 'sampling', 'mcp_servers', 'mcpServers', 'before_load', 'before_load_ignore_failure',
   'before_load_strict', 'before_load_timeout_s', 'cors_origins', 'trusted_origins', 'allowed_hosts', 'open_browser', 'prevent_sleep',
   'max_queue', 'queue_timeout', 'max_tokens', 'min_tokens', 'answer_room', 'threads', 'replicas', 'replica_cpus', 'replica_load_tokens',
   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
-  'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
+  'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'undeclared_tool_calls', 'codex_compaction_cache',
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
-  'thinking', 'engine_ready_s', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec',  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
+  'thinking', 'engine_ready_s', 'ling32_mtp', 'ling32_mtp_mode', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec',  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
 ]);
 
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery', 'inkling_budget_cap']);
@@ -89,6 +90,8 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
   }
   const fields = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
   for (const [key, value] of Object.entries(config)) {
+    if(key==='activation_steering'){try{validateSteering(value);}catch(error){add('error','activation-steering',key,{key},error.message);}continue;}
+    if(key==='refusal_direction_removal' && typeof value!=='boolean'){add('error','bool',key,{key},'Invalid projection switch.');continue;}
     if (!known.has(key) && !key.startsWith('ui_')) {   // ui_* are the app's own notes in the file (resource profile, picture device)
       const near = nearestKey(key, known);
       add('warning', near ? 'unknown-key-near' : 'unknown-key', key, { key, near: near ?? '' }, `"${key}" is not a setting Strata reads, so it is ignored.${near ? ` Did you mean "${near}"?` : ''}`);
@@ -124,6 +127,12 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
         const list = typeof value === 'string' ? value.split(',').map(v => v.trim()).filter(Boolean) : value;
         if (!Array.isArray(list) || list.length > 24 || list.some(v => typeof v !== 'string' || !v.trim() || v.length > 80)) add('error', 'text', key, { key }, `"${key}" must be a list of short names, for example ["chat", "coding"].`);
       }
+      if (key === 'spin8_native_config' && typeof value === 'string' && (!value.trim() || /[\x00-\x1f]/.test(value))) {
+        add('error', 'text', key, { key }, '"spin8_native_config" must be a non-empty file path.');
+      }
+      if (key === 'spin8_native_sha256' && typeof value === 'string' && !/^[0-9a-f]{64}$/.test(value)) {
+        add('error', 'spin8-sha256', key, { key, value: show(value) }, '"spin8_native_sha256" must be 64 lowercase hexadecimal characters.');
+      }
       if (key === 'layer_split' && typeof value === 'string' && value !== 'auto') {
         const points = value.split(',').map(Number);
         if (!points.length || points.some((n, i) => !Number.isInteger(n) || n < 1 || n >= 48 || (i > 0 && n <= points[i - 1]))) add('error', 'layer-split', key, {}, '"layer_split" points must increase from 1 to 47, for example "16,32", or be "auto".');
@@ -133,6 +142,10 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
     } else if (key in NUMBERS) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
+    } else if (key === 'undeclared_tool_calls') {
+      // The server's response format is not permission to execute an undeclared tool.
+      const choices = ['text', 'call'];
+      if (!choices.includes(value)) add('error', 'choice', key, { key, choices: choices.join(', '), value: show(value) }, `"${key}" must be one of ${choices.join(', ')}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
       const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
@@ -148,12 +161,20 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, '"qwen4_loop" must be the path of the Loop file, in quotes (leave the key out to turn Loop off).');
     } else if (key === 'qwen4_mtp') {
       if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, '"qwen4_mtp" must be the path of the MTP sidecar file, in quotes.');
-    } else if (key === 'qwen4_mtp_mode') {
-      if (!['auto', 'on'].includes(value)) add('error', 'choice', key, { key, choices: 'auto, on', value: show(value) }, `"qwen4_mtp_mode" must be one of auto, on, not ${show(value)}.`);
+    } else if (key === 'qwen4_mtp_mode' || key === 'ling32_mtp_mode') {
+      if (!['auto', 'on'].includes(value)) add('error', 'choice', key, { key, choices: 'auto, on', value: show(value) }, `"${key}" must be one of auto, on, not ${show(value)}.`);
     } else if (key === 'gpu') {
       const ok = Number.isInteger(value) && value >= 0 || Array.isArray(value) && value.length > 0 && value.every(n => Number.isInteger(n) && n >= 0);
       if (!ok) add('error', 'gpu', key, {}, '"gpu" must be a graphics card number such as 0, or a list such as [0, 1].');
     }
+  }
+  const hasSpin8Cfg = typeof config.spin8_native_config === 'string' && config.spin8_native_config.trim() !== '';
+  const hasSpin8Sha = typeof config.spin8_native_sha256 === 'string' && config.spin8_native_sha256.trim() !== '';
+  if (hasSpin8Cfg !== hasSpin8Sha) {
+    add('error', 'spin8-pair', hasSpin8Cfg ? 'spin8_native_config' : 'spin8_native_sha256', {}, '"spin8_native_config" and "spin8_native_sha256" must be set together.');
+  }
+  if (config.spin8_mode === 'off' && hasSpin8Cfg) {
+    add('error', 'spin8-off-capsule', 'spin8_native_config', {}, '"spin8_native_config" cannot be used when "spin8_mode" is "off".');
   }
   return { ok: !issues.some(i => i.level === 'error'), issues };
 }

@@ -1,4 +1,6 @@
 {
+ "skills_demand_01": "Buscar habilidades bajo demanda",
+ "skills_demand_02": "No incluyas la lista completa en los chats del agente. Si la aplicación automática está activa, solo se añaden habilidades cuyo nombre o frase de activación coincida.",
  "tl01": "Usa un nombre de servidor sencillo de hasta 32 caracteres: letras, números, guiones o guiones bajos.",
  "tl02": "Estos servidores de herramientas se han omitido porque sus nombres no están permitidos: {0}. Un nombre puede tener hasta 32 letras, números, guiones o guiones bajos.",
  "tl03": "Estos servidores de herramientas se han omitido porque no tienen programa ni dirección web: {0}.",

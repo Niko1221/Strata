@@ -15,6 +15,7 @@ add_executable(strata-ergo
   "${CMAKE_CURRENT_SOURCE_DIR}/ergo_main.cpp"
 )
 target_include_directories(strata-ergo PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/.."
 )
@@ -44,6 +45,7 @@ if(STRATA_ENABLE_CUDA)
     "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ergo_cuda_backend.cu"
   )
   target_include_directories(strata_ergo_cuda PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
     "${CMAKE_CURRENT_SOURCE_DIR}/.."
@@ -66,4 +68,6 @@ if(STRATA_ENABLE_CUDA)
 
   target_compile_definitions(strata-ergo PRIVATE STRATA_ERGO_ENABLE_CUDA=1)
   target_link_libraries(strata-ergo PRIVATE strata_ergo_cuda)
+else()
+  target_compile_definitions(strata-ergo PRIVATE STRATA_PROJECT_CPU_ONLY=1)
 endif()

@@ -1,4 +1,5 @@
 /** Product settings for the owned scalar dense runner; no memory-fit estimates. */
+import {splitVector} from './control-vector.mjs';
 import {isAbsolute} from 'node:path';
 import {DENSE_KV} from './native-serving-policy.mjs';
 import {capture,flagOf,groups,merge} from './native-user-args.mjs';
@@ -11,7 +12,7 @@ export function denseRunConfig(config, args={}) {
  // retain authority over scalar defaults, including a disabled language profile.
  const owned=Array.isArray(cfg.args_written)?capture(cfg,new Set()):merge(cfg.args??[],cfg.user_args??[]);
  const explicit=new Set(groups(owned).map(flagOf));
- const raw=merge(cfg.args??[],owned),values=new Map();
+ const {rest:raw,vector}=splitVector(merge(cfg.args??[],owned),true),values=new Map();
  const flags=['--model','--ctx-size','--kv','--output-language','--spin8-view','--spin8-profile'];
  if(raw.length%2)throw new Error('Dense native options require flag/value pairs.');
  for(let i=0;i<raw.length;i+=2){if(!flags.includes(raw[i])||values.has(raw[i])||typeof raw[i+1]!=='string'||!raw[i+1]||/[\x00-\x1f\x7f]/.test(raw[i+1]))throw new Error('Unsupported, repeated or malformed dense native option.');values.set(raw[i],raw[i+1]);}
@@ -23,6 +24,6 @@ export function denseRunConfig(config, args={}) {
  if(!Number.isInteger(context)||context<1||context>262144||!DENSE_KV.includes(kv)||!['ja','model-default'].includes(language))throw new Error('Invalid dense native context, KV or output language.');
  if(values.has('--spin8-view')&&!['vector','plus','minus'].includes(values.get('--spin8-view')))throw new Error('Invalid dense native Spin8 view.');
  values.set('--ctx-size',String(context));values.set('--kv',kv);values.set('--output-language',language);
- const argv=[...values].flat();
+ const argv=[...values].flat().concat(vector);
  return {...cfg,args:argv,args_written:[...argv],user_args:owned,max_context:context,dense_kv:kv,output_language:language,parallel:1,drafting:'off',mtp:false,split_engine:'off'};
 }

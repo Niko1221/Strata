@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <vector>
 
@@ -56,6 +57,7 @@ public:
         : dim_(dim), group_size_(group_size) {}
 
     void build(const float* keys, int n_blocks) {
+        key_snapshot_.clear();
         capsules_.clear();
         prev_q_.clear();
         has_prev_ = false;
@@ -67,6 +69,7 @@ public:
             const int cnt = std::min(group_size_, n_blocks - b0);
             capsules_.push_back(build_capsule(keys, b0, cnt));
         }
+        key_snapshot_.assign(keys, keys + static_cast<size_t>(n_blocks) * dim_);
     }
 
     void reset_temporal_cache() {
@@ -83,6 +86,15 @@ public:
     ///   - Tropical Bipolar Capsule exact bounds (zero error along the dominant group axis)
     std::vector<int> select_topk_exact(const float* keys, int n_blocks, const float* q_heads,
                                        int n_heads, int topk, HyperPhotonStats* stats = nullptr) {
+        // The unversioned API permits in-place edits between calls. A generation
+        // is the complete key image, not its address. Validate before either
+        // pruning pass; zero-read stats exclude this O(n_blocks * dim_) scan.
+        // Callers must keep keys stable during the call.
+        const size_t count = static_cast<size_t>(std::max(0, n_blocks)) * dim_;
+        if (key_snapshot_.size() != count ||
+            (count && std::memcmp(key_snapshot_.data(), keys, count * sizeof(float)) != 0)) {
+            build(keys, n_blocks);
+        }
         const int ng = (int) capsules_.size();
         std::vector<float> qn2(n_heads, 0.0f);
         for (int h = 0; h < n_heads; ++h) {
@@ -353,6 +365,7 @@ private:
     int dim_;
     int group_size_;
     std::vector<TropicalBipolarCapsule> capsules_;
+    std::vector<float> key_snapshot_;
     std::vector<float> prev_q_;
     bool has_prev_ = false;
 };

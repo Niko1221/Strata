@@ -10,6 +10,9 @@ enum NativeFlashAttnStatus : int32_t {
 
 // Explicitly selected short-context adapter for pinned CUDA F16/F16 vector
 // FlashAttention. Geometry is exactly Q24x256, KV2x256, one query/sequence,
+// STRATA_FA4_DECODE=1 before capture opts into FA4 conditional rescaling on
+// CUDA 13 SM86/120 (FP16 scaled Q and K MMA, FP32 PV; not bitwise parity).
+// Requires scaled queries representable in FP16. Default remains pinned.
 // scale=1/16, no ALiBi/softcap/sink. No allocation, synchronization, or KV rewrite.
 // q/output: contiguous [24,256] F32. k/v: existing gathered [capacity,2,256]
 // F16 buffers, with only step[kStepWidth] initialized rows required. Optional

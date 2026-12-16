@@ -12,12 +12,12 @@ enable_language(C)
 set(Q38_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 set(Q38_SRC ${Q38_DIR}/src)
 set(Q38_ENGINE ${Q38_DIR}/..)
-# Q38 uses C++17 nested namespaces (`namespace strata::qwen38`) in CUDA and
+# Q38 uses C++20 nested namespaces (`namespace strata::qwen38`) in CUDA and
 # host sources; the stock engine build leaves the standard unset, so set it
 # explicitly here (this is what the fork's standalone Q38 CMake did).
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # The official cuda.cmake creates CUDA::* imported targets inside a function
@@ -40,14 +40,14 @@ add_library(q38_spin8 STATIC
   ${Q38_SRC}/spin8/third_party/sha256/sha256.c)
 target_include_directories(q38_spin8 PUBLIC
   ${Q38_SRC}/spin8/include ${Q38_SRC}/spin8/third_party/sha256)
-target_compile_options(q38_spin8 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/std:c++17>)
+target_compile_options(q38_spin8 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/std:c++20>)
 
 if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
   set(Q38_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
 else()
   set(Q38_CUDA_ARCHS "86-real;120-real;120-virtual")
 endif()
-if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.5)
   set(Q38_CUDA135_NATIVE_DEF STRATA_Q38_CUDA135_NATIVE=1)
 else()
   set(Q38_CUDA135_NATIVE_DEF STRATA_Q38_CUDA135_NATIVE=0)
@@ -63,21 +63,22 @@ target_compile_definitions(strata_q38_ops PUBLIC NOMINMAX ${Q38_CUDA135_NATIVE_D
 target_link_libraries(strata_q38_ops PUBLIC ${Q38_CUDA_LIBS})
 set_target_properties(strata_q38_ops PROPERTIES CUDA_ARCHITECTURES "${Q38_CUDA_ARCHS}")
 # MSVC host + nvcc: CMake's CUDA_STANDARD does not emit -std; pass it
-# explicitly so C++17 nested namespaces (strata::qwen38) compile.
+# explicitly so C++20 nested namespaces (strata::qwen38) compile.
 target_compile_options(strata_q38_ops PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-std=c++17>
-  $<$<COMPILE_LANGUAGE:CXX>:/std:c++17>)
+  $<$<COMPILE_LANGUAGE:CUDA>:-std=c++20>
+  $<$<COMPILE_LANGUAGE:CXX>:/std:c++20>)
 
 add_library(strata_q38_kv STATIC
   ${Q38_SRC}/kv.cu
-  ${Q38_SRC}/kv_config.cpp)
+  ${Q38_SRC}/kv_config.cpp
+  ${Q38_SRC}/adapters/upstream/native_attention_bridge.cpp)
 target_include_directories(strata_q38_kv PRIVATE
   ${Q38_SRC}/tqcodec/include ${Q38_SRC}/tqcodec/src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(strata_q38_kv PUBLIC strata_q38_ops q38_spin8)
 set_target_properties(strata_q38_kv PROPERTIES CUDA_ARCHITECTURES "${Q38_CUDA_ARCHS}")
 target_compile_options(strata_q38_kv PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-std=c++17;--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true>
-  $<$<COMPILE_LANGUAGE:CXX>:/std:c++17>)
+  $<$<COMPILE_LANGUAGE:CUDA>:-std=c++20;--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true>
+  $<$<COMPILE_LANGUAGE:CXX>:/std:c++20>)
 
 # The entry point itself: strata::qwen38::run(int,char**).
 if(Q38_STANDALONE)
@@ -100,5 +101,23 @@ if(TARGET strata)
   target_link_libraries(strata PRIVATE strata_q38)
 endif()
 target_compile_options(strata_q38 PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-std=c++17>
-  $<$<COMPILE_LANGUAGE:CXX>:/std:c++17>)
+  $<$<COMPILE_LANGUAGE:CUDA>:-std=c++20>
+  $<$<COMPILE_LANGUAGE:CXX>:/std:c++20>)
+if(Q38_STANDALONE)
+  if(NOT CMAKE_CUDA_COMPILER_VERSION MATCHES "^13[.]5[.]" OR NOT CUDAToolkit_VERSION MATCHES "^13[.]5[.]")
+    message(FATAL_ERROR "Standalone Q38 requires CUDA 13.5 compiler and toolkit")
+  endif()
+  enable_testing()
+  add_library(q38_dialect_reference STATIC src/tqcodec/src/dialects.cpp)
+  target_include_directories(q38_dialect_reference PUBLIC src/tqcodec/include)
+  target_compile_options(q38_dialect_reference PRIVATE /fp:strict)
+  foreach(test IN ITEMS kv_numerics prefill_wmma_test prefill_gemm_test)
+    add_executable(q38_${test} src/${test}.cu)
+    target_compile_options(q38_${test} PRIVATE -std=c++20)
+    target_link_libraries(q38_${test} PRIVATE strata_q38_ops)
+    add_test(NAME ${test} COMMAND q38_${test})
+  endforeach()
+  target_include_directories(q38_kv_numerics PRIVATE src/tqcodec/src)
+  target_compile_options(q38_kv_numerics PRIVATE --fmad=false --ftz=false --prec-div=true --prec-sqrt=true)
+  target_link_libraries(q38_kv_numerics PRIVATE strata_q38_kv q38_dialect_reference psapi)
+endif()

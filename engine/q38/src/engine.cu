@@ -26,6 +26,7 @@
 #include <chrono>
 #include <iostream>
 #include <numeric>
+#include <limits>
 
 namespace Q=strata::qwen38;
 namespace K=strata::kernels;
@@ -38,7 +39,12 @@ static void gpu_resources(size_t need=0,const std::string& stage="execution",con
     if(free<Q::GPU_RESERVE||need>free-Q::GPU_RESERVE)
         throw Q::ResourceError("CUDA reserve: stage="+stage+" tensor="+tensor+" free="+std::to_string(free)+" needed="+std::to_string(need)+" reserve="+std::to_string(Q::GPU_RESERVE));
 }
-struct Stream {cudaStream_t s=nullptr;Stream(){Q::ck(cudaStreamCreate(&s));}~Stream(){if(s)cudaStreamDestroy(s);}};
+struct Stream {cudaStream_t s=nullptr;int device=0;
+    Stream(){
+        if(const char* env=std::getenv("STRATA_Q38_DEVICE"))device=integer(env,0,15);
+        Q::ck(cudaSetDevice(device));
+        Q::ck(cudaStreamCreate(&s));
+    }~Stream(){if(s)cudaStreamDestroy(s);}};
 struct Weight {
     Q::WeightSpan b;int type=0,n=0,rows=0;
     Q::StrataQuantTensor quant()const{return Q::make_quant_tensor(b.data,type,n,rows);}
@@ -105,10 +111,8 @@ struct Engine {
         file(path,Q::retained_metadata(),true,65536,64*1024*1024),admission(Q::inspect(file)),G(admission.geometry),ctx(context),conservative(reference),
         fp32_decode(reference||std::getenv("STRATA_Q38_FP32_DECODE")!=nullptr),fp32_prefill(reference||std::getenv("STRATA_Q38_FP32_PREFILL")!=nullptr),rh_opt(!reference&&Q::rh_opt_enabled()),spec_draft_n_max(draft_n_max){
         if(!cvec_path.empty()){
-            std::string cvec_err;
-            const int last=cvec_last>0?cvec_last:G.trunk_layers;
-            if(!Q::cvec_load(cvec,cvec_path,cvec_scale,cvec_first,last,cvec_mode,G.hidden,cvec_err))
-                throw std::runtime_error("control vector: "+cvec_err);
+            const int last=cvec_last==-1?G.trunk_layers:cvec_last;
+            Q::cvec_load(cvec,cvec_path,cvec_scale,cvec_first,last,cvec_mode,G.hidden,G.trunk_layers);
             std::fprintf(stderr,"control_vector=loaded path=%s layers=%d..%d mode=%s hidden=%d\n",
                 cvec_path.c_str(),cvec_first,last,cvec_mode?"add":"project",G.hidden);
         }
@@ -122,11 +126,8 @@ struct Engine {
             std::vector<std::string> tokens;std::vector<int> types;for(size_t i=0;i<ts->items.size();++i){tokens.push_back(ts->items[i].s);types.push_back(int(ty->items[i].u));}
             orthography=std::make_unique<Q::Orthography>(tokens,types);
         }
-        int device_id=0;
-        if(const char* dev_env=std::getenv("STRATA_Q38_DEVICE")){
-            device_id=integer(dev_env,0,15);
-        }
-        Q::host_resources();Q::ck(cudaSetDevice(device_id));cudaDeviceProp prop{};Q::ck(cudaGetDeviceProperties(&prop,device_id));
+        const int device_id=stream.device;
+        Q::host_resources();cudaDeviceProp prop{};Q::ck(cudaGetDeviceProperties(&prop,device_id));
         Q::require(prop.major>=8,"this build requires CUDA SM80+ device");
         size_t before_preload=0,after_preload=0,preload_total=0;
         Q::ck(cudaMemGetInfo(&before_preload,&preload_total));Q::warmup_runtime(stream.s);
@@ -500,16 +501,18 @@ struct Engine {
         mm(n("ssm_out.weight"),gdn,y);
         add_rms_h(x.as(),y.as(),n("post_attention_norm.weight"));
         emit_ffn_sublayer(n("ffn_gate.weight"),n("ffn_up.weight"),n("ffn_down.weight"));
-        Q::add(x.as(),y.as(),G.hidden,stream.s);Q::finite(x.as(),G.hidden,error.as<int>(),stream.s);
+        Q::add(x.as(),y.as(),G.hidden,stream.s);
         cvec.apply(x.as(),1,G.hidden,i,stream.s);
+        Q::finite(x.as(),G.hidden,error.as<int>(),stream.s);
     }
     void emit_attn_post_ffn(int i){
         auto n=[i](const char* r){return Q::layer_name(i,r);};
         mm(n("attn_output.weight"),att,y);
         add_rms_h(x.as(),y.as(),n("post_attention_norm.weight"));
         emit_ffn_sublayer(n("ffn_gate.weight"),n("ffn_up.weight"),n("ffn_down.weight"));
-        Q::add(x.as(),y.as(),G.hidden,stream.s);Q::finite(x.as(),G.hidden,error.as<int>(),stream.s);
+        Q::add(x.as(),y.as(),G.hidden,stream.s);
         cvec.apply(x.as(),1,G.hidden,i,stream.s);
+        Q::finite(x.as(),G.hidden,error.as<int>(),stream.s);
     }
     template<class Fn> cudaGraphExec_t capture_graph(Fn&& fn){
         cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
@@ -948,7 +951,7 @@ int run(int argc,char** argv){try{
         if(a=="--geometry"){std::puts("qwen38_dense");return 0;}
         if(a=="--version"){std::printf("strata-q38 own-native 0.11.15 CUDA13 cudart=%d cublas=%d\n",CUDART_VERSION,Q::PrefillGemmWorkspace::cublas_version());return 0;}
 #endif
-        if(a=="--help"||a=="-h"){std::puts("strata-q38 own-native CUDA\n--model FILE --ctx-size N (4096) --serve\n--tokens IDS --n N [--force IDS] [--dump-full-logits FILE]\n--kv auto|f16|k8v4|spin8_k8v4|f16_turbo2|f16_turbo3|f16_turbo4 (auto default)\nAuto order: f16, f16_turbo4, spin8_k8v4; context and weights unchanged.\n--spin8-view vector|plus|minus --spin8-profile FILE (compiled reference default)\n--output-language ja|model-default (standalone default: model-default)\n--spec-draft-n-max N (0..3, MTP draft cap when declared MTP tensors are present)\n--control-vector-scaled FILE:SCALE --control-vector-layer-range A B --cvec-mode project|add --cvec-dir per-layer\n--conservative-sync (diagnostic reference execution)\n--inspect (CPU only) --version");return 0;}
+        if(a=="--help"||a=="-h"){std::puts("strata-q38 own-native CUDA\n--model FILE --ctx-size N (4096) --serve\n--tokens IDS --n N [--force IDS] [--dump-full-logits FILE]\n--kv auto|f16|k8v4|spin8_k8v4|f16_turbo2|f16_turbo3|f16_turbo4 (auto default)\nAuto order: f16, f16_turbo4, spin8_k8v4; context and weights unchanged.\n--spin8-view vector|plus|minus --spin8-profile FILE (compiled reference default)\n--output-language ja|model-default (standalone default: model-default)\n--spec-draft-n-max N (0..3, MTP draft cap when declared MTP tensors are present)\n--control-vector-scaled FILE:SCALE --control-vector-layer-range START END (1-based inclusive, default: all trunk layers) --cvec-mode project|add --cvec-dir per-layer\n--conservative-sync (diagnostic reference execution)\n--inspect (CPU only) --version");return 0;}
         if(a=="--version"){std::printf("strata-q38 own-native 0.6.3 CUDA13 SM120 cudart=%d cublas=%d\n",CUDART_VERSION,Q::PrefillGemmWorkspace::cublas_version());return 0;}
         if(a=="--model")model=value();else if(a=="--ctx-size")ctx=integer(value(),1,262144);else if(a=="--tokens")tokens=value();else if(a=="--n")count=integer(value(),0,262144);
         else if(a=="--force")forced=value();else if(a=="--dump-full-logits")dump=value();else if(a=="--serve")resident=true;else if(a=="--inspect")inspection=true;
@@ -958,7 +961,7 @@ int run(int argc,char** argv){try{
         else if(a=="--control-vector-scaled"){
             const std::string spec=value();const auto colon=spec.rfind(':');
             Q::require(colon!=std::string::npos,"--control-vector-scaled expects FILE:SCALE");
-            cvec_path=spec.substr(0,colon);cvec_scale=float(std::atof(spec.c_str()+colon+1));
+            cvec_path=spec.substr(0,colon);cvec_scale=real(spec.substr(colon+1),-std::numeric_limits<float>::max(),std::numeric_limits<float>::max());
             Q::require(!cvec_path.empty()&&std::isfinite(cvec_scale)&&cvec_scale!=0.f,"invalid control vector scale");
         }
         else if(a=="--control-vector-layer-range"){cvec_first=integer(value(),1,262144);cvec_last=integer(value(),1,262144);Q::require(cvec_last>=cvec_first,"invalid control vector layer range");}
@@ -966,10 +969,12 @@ int run(int argc,char** argv){try{
         else if(a=="--cvec-dir"){const std::string d=value();Q::require(d=="per-layer"||d.rfind("single:",0)==0,"--cvec-dir expects per-layer|single:L");}
         else if(a=="--seed")option(sampling,"seed",value(),ctx);else if(a=="--temperature")option(sampling,"temperature",value(),ctx);else throw std::runtime_error("unsupported option: "+a);
     }
+    Q::require(cvec_last==-1||!cvec_path.empty(),"layer range requires --control-vector-scaled");
     Q::require(!model.empty(),"--model is required");
     bool japanese=Q::japanese_profile(language);Q::require(!japanese||(forced.empty()&&dump.empty()),"forced/logit diagnostics require --output-language model-default (constraints off)");
     const auto kv_config=Q::KvConfig::admit(kv_mode,spin_view,spin_profile);
     if(inspection){strata::GgufFile f(model,Q::retained_metadata(),true);auto a=Q::inspect(f);const auto& g=a.geometry;
+        if(!cvec_path.empty())Q::cvec_read(cvec_path,cvec_scale,cvec_first,cvec_last==-1?g.trunk_layers:cvec_last,cvec_mode,g.hidden,g.trunk_layers);
         std::printf("GGUF own-native qwen35 dense profile=%s layers=%d tensors=%zu hidden=%d ffn=%d vocab=%d q_heads=%d kv_heads=%d nextn=%d mtp_tensors=%zu gpu_weight_bytes=%llu host_embedding_bytes=%llu folded=%zu inverse_embedding=%d grouped_gdn=%d\n",
             g.trunk_layers==64?"q38-27b":"q38-9b",g.trunk_layers,f.tensors().size(),g.hidden,g.ffn,g.vocab,g.q_heads,g.kv_heads,a.nextn,a.mtp_required.size(),
             (unsigned long long)a.gpu_weights,(unsigned long long)a.embedding_bytes,a.folded.size(),a.inverse_embedding,a.grouped_gdn);return 0;}

@@ -9,9 +9,7 @@
 // Needs AVX2, FMA and F16C - what cpu_avx2_ok() checks before anything here is called.
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 
-#define GGML_COMMON_DECL_CPP
-#define GGML_COMMON_IMPL_CPP
-#include "ggml-common.h"
+#include "nvfp4_wire.hpp"
 
 #include <immintrin.h>
 
@@ -80,36 +78,36 @@ constexpr int kMaxW = 8;
 
 struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once per call, reused by every row
     int nt = 0, nb = 0;
-    const block_q8_0* y[kMaxW] = {};
+    nvwire::Activations y[kMaxW] = {};
     float dy[kMaxW * kMaxBlocks * 2];
     Acts(const void* const* act, int nt_, int nb_) : nt(nt_), nb(nb_) {
         for (int t = 0; t < nt; ++t) {
-            y[t] = (const block_q8_0*) act[t];
-            for (int ib = 0; ib < 2 * nb; ++ib) dy[(size_t) t * 2 * nb + ib] = h2f(y[t][ib].d);
+            y[t] = {static_cast<const uint8_t*>(act[t])};
+            for (int ib = 0; ib < 2 * nb; ++ib) dy[(size_t) t * 2 * nb + ib] = h2f(y[t].scale(ib));
         }
     }
 };
 
 template <int NT>
 inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
-    const __m128i kv = _mm_loadu_si128((const __m128i*) kvalues_fp4);
+    const __m128i kv = _mm_loadu_si128((const __m128i*) nvwire::twice_e2m1.data());
     const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
-    const block_nvfp4* x = (const block_nvfp4*) row;
+    const nvwire::Weights x{row};
     const int prefetch_ahead = prefetch_distance();
     for (int ib = 0; ib < a.nb; ++ib) {
-        if (prefetch_ahead > 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_NTA);
-        const __m256i v01 = values32(x[ib].qs, kv), v23 = values32(x[ib].qs + 16, kv);
+        if (prefetch_ahead > 0) _mm_prefetch((const char*) x[ib].scales + prefetch_ahead, _MM_HINT_NTA);
+        const __m256i v01 = values32(x[ib].codes(), kv), v23 = values32(x[ib].codes() + 16, kv);
         const __m256i a01 = _mm256_sign_epi8(v01, v01), a23 = _mm256_sign_epi8(v23, v23);
         // lanes 0-3 ue4m3(d[0]), 4-7 d[1] (and d[2], d[3]): times a broadcast d_q8, each lane is ggml's scalar
         // ue4m3(d[s]) * d_q8, rounded the same
-        const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x[ib].d[0]]));
-        const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x[ib].d[2]]));
+        const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].scales[1]]), _mm_set1_ps(kUe4m3.v[x[ib].scales[0]]));
+        const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].scales[3]]), _mm_set1_ps(kUe4m3.v[x[ib].scales[2]]));
         for (int t = 0; t < NT; ++t) {
-            const block_q8_0* yb = a.y[t] + 2 * ib;
-            const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
-            const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[1].qs);
+            const auto yb = a.y[t].advance(2 * ib);
+            const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb.samples(0));
+            const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb.samples(1));
             const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a01, _mm256_sign_epi8(q01, v01)), ones);
             const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a23, _mm256_sign_epi8(q23, v23)), ones);
             const float* dy = a.dy + (size_t) t * 2 * a.nb + 2 * ib;
@@ -140,52 +138,52 @@ static inline __m128 nvfp4_fast_tanh4_ps(__m128 x) noexcept {
 
 // Gen-L T==1 dual-row NVFP4 dot: reads Q8_0 activation ONCE for two weight rows (2x ILP, NTA L3-bypass, bit-exact).
 inline void row_dot2_t1(const uint8_t* row0, const uint8_t* row1, const Acts& a, float& out0, float& out1) {
-    const __m128i kv = _mm_loadu_si128((const __m128i*) kvalues_fp4);
+    const __m128i kv = _mm_loadu_si128((const __m128i*) nvwire::twice_e2m1.data());
     const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
-    const block_nvfp4* x0 = (const block_nvfp4*) row0;
-    const block_nvfp4* x1 = (const block_nvfp4*) row1;
-    const block_q8_0* y0 = a.y[0];
+    const nvwire::Weights x0{row0};
+    const nvwire::Weights x1{row1};
+    const auto y0 = a.y[0];
     const float* dy_base = a.dy;
     const int nb = a.nb;
     for (int ib = 0; ib < nb; ++ib) {
         if ((ib & 1) == 0 && ib + 4 < nb) {
-            _mm_prefetch((const char*) (x0 + ib + 4), _MM_HINT_NTA);
-            _mm_prefetch((const char*) (x1 + ib + 4), _MM_HINT_NTA);
+            _mm_prefetch((const char*) x0[ib + 4].scales, _MM_HINT_NTA);
+            _mm_prefetch((const char*) x1[ib + 4].scales, _MM_HINT_NTA);
         }
-        const block_q8_0* yb = y0 + 2 * ib;
-        const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
-        const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[1].qs);
+        const auto yb = y0.advance(2 * ib);
+        const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb.samples(0));
+        const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb.samples(1));
         const __m256 dy0 = _mm256_broadcast_ss(dy_base + 2 * ib);
         const __m256 dy1 = _mm256_broadcast_ss(dy_base + 2 * ib + 1);
 
         {
-            const __m256i v0_01 = values32(x0[ib].qs, kv);
+            const __m256i v0_01 = values32(x0[ib].codes(), kv);
             const __m256i a0_01 = _mm256_sign_epi8(v0_01, v0_01);
-            const __m256 u0_01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x0[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x0[ib].d[0]]));
+            const __m256 u0_01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x0[ib].scales[1]]), _mm_set1_ps(kUe4m3.v[x0[ib].scales[0]]));
             const __m256i p0_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a0_01, _mm256_sign_epi8(q01, v0_01)), ones);
             acc0 = _mm256_fmadd_ps(_mm256_mul_ps(u0_01, dy0), _mm256_cvtepi32_ps(p0_1), acc0);
         }
         {
-            const __m256i v0_23 = values32(x0[ib].qs + 16, kv);
+            const __m256i v0_23 = values32(x0[ib].codes() + 16, kv);
             const __m256i a0_23 = _mm256_sign_epi8(v0_23, v0_23);
-            const __m256 u0_23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x0[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x0[ib].d[2]]));
+            const __m256 u0_23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x0[ib].scales[3]]), _mm_set1_ps(kUe4m3.v[x0[ib].scales[2]]));
             const __m256i p0_2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a0_23, _mm256_sign_epi8(q23, v0_23)), ones);
             acc0 = _mm256_fmadd_ps(_mm256_mul_ps(u0_23, dy1), _mm256_cvtepi32_ps(p0_2), acc0);
         }
 
         {
-            const __m256i v1_01 = values32(x1[ib].qs, kv);
+            const __m256i v1_01 = values32(x1[ib].codes(), kv);
             const __m256i a1_01 = _mm256_sign_epi8(v1_01, v1_01);
-            const __m256 u1_01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x1[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x1[ib].d[0]]));
+            const __m256 u1_01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x1[ib].scales[1]]), _mm_set1_ps(kUe4m3.v[x1[ib].scales[0]]));
             const __m256i p1_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a1_01, _mm256_sign_epi8(q01, v1_01)), ones);
             acc1 = _mm256_fmadd_ps(_mm256_mul_ps(u1_01, dy0), _mm256_cvtepi32_ps(p1_1), acc1);
         }
         {
-            const __m256i v1_23 = values32(x1[ib].qs + 16, kv);
+            const __m256i v1_23 = values32(x1[ib].codes() + 16, kv);
             const __m256i a1_23 = _mm256_sign_epi8(v1_23, v1_23);
-            const __m256 u1_23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x1[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x1[ib].d[2]]));
+            const __m256 u1_23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x1[ib].scales[3]]), _mm_set1_ps(kUe4m3.v[x1[ib].scales[2]]));
             const __m256i p1_2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a1_23, _mm256_sign_epi8(q23, v1_23)), ones);
             acc1 = _mm256_fmadd_ps(_mm256_mul_ps(u1_23, dy1), _mm256_cvtepi32_ps(p1_2), acc1);
         }
@@ -227,35 +225,35 @@ void gu_rows_t1(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a
 // (splits Half-0 q01/dy0 then Half-1 q23/dy1 across 4 rows -> peak <=13/16 YMM, 0 spills, 100% bit-exact).
 inline void row_dot4_t1(const uint8_t* row0, const uint8_t* row1, const uint8_t* row2, const uint8_t* row3,
                         const Acts& a, float& out0, float& out1, float& out2, float& out3) {
-    const __m128i kv = _mm_loadu_si128((const __m128i*) kvalues_fp4);
+    const __m128i kv = _mm_loadu_si128((const __m128i*) nvwire::twice_e2m1.data());
     const __m256i ones = _mm256_set1_epi16(1);
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
     __m256 acc2 = _mm256_setzero_ps();
     __m256 acc3 = _mm256_setzero_ps();
-    const block_nvfp4* x0 = (const block_nvfp4*) row0;
-    const block_nvfp4* x1 = (const block_nvfp4*) row1;
-    const block_nvfp4* x2 = (const block_nvfp4*) row2;
-    const block_nvfp4* x3 = (const block_nvfp4*) row3;
-    const block_q8_0* y0 = a.y[0];
+    const nvwire::Weights x0{row0};
+    const nvwire::Weights x1{row1};
+    const nvwire::Weights x2{row2};
+    const nvwire::Weights x3{row3};
+    const auto y0 = a.y[0];
     const float* dy_base = a.dy;
     const int nb = a.nb;
     for (int ib = 0; ib < nb; ++ib) {
         if ((ib & 1) == 0 && ib + 4 < nb) {
-            _mm_prefetch((const char*) (x0 + ib + 4), _MM_HINT_NTA);
-            _mm_prefetch((const char*) (x1 + ib + 4), _MM_HINT_NTA);
-            _mm_prefetch((const char*) (x2 + ib + 4), _MM_HINT_NTA);
-            _mm_prefetch((const char*) (x3 + ib + 4), _MM_HINT_NTA);
+            _mm_prefetch((const char*) x0[ib + 4].scales, _MM_HINT_NTA);
+            _mm_prefetch((const char*) x1[ib + 4].scales, _MM_HINT_NTA);
+            _mm_prefetch((const char*) x2[ib + 4].scales, _MM_HINT_NTA);
+            _mm_prefetch((const char*) x3[ib + 4].scales, _MM_HINT_NTA);
         }
-        const block_q8_0* yb = y0 + 2 * ib;
+        const auto yb = y0.advance(2 * ib);
         // Half 0 (sub-blocks 0, 1): share q01 & dy0 across all 4 rows
         {
-            const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
+            const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb.samples(0));
             const __m256 dy0 = _mm256_broadcast_ss(dy_base + 2 * ib);
-            auto step01 = [&](const block_nvfp4& bx, __m256& acc) {
-                const __m256i v = values32(bx.qs, kv);
+            auto step01 = [&](nvwire::Weights::Tile bx, __m256& acc) {
+                const __m256i v = values32(bx.codes(), kv);
                 const __m256i av = _mm256_sign_epi8(v, v);
-                const __m256 u = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[bx.d[1]]), _mm_set1_ps(kUe4m3.v[bx.d[0]]));
+                const __m256 u = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[bx.scales[1]]), _mm_set1_ps(kUe4m3.v[bx.scales[0]]));
                 const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(av, _mm256_sign_epi8(q01, v)), ones);
                 acc = _mm256_fmadd_ps(_mm256_mul_ps(u, dy0), _mm256_cvtepi32_ps(p), acc);
             };
@@ -266,12 +264,12 @@ inline void row_dot4_t1(const uint8_t* row0, const uint8_t* row1, const uint8_t*
         }
         // Half 1 (sub-blocks 2, 3): share q23 & dy1 across all 4 rows
         {
-            const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[1].qs);
+            const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb.samples(1));
             const __m256 dy1 = _mm256_broadcast_ss(dy_base + 2 * ib + 1);
-            auto step23 = [&](const block_nvfp4& bx, __m256& acc) {
-                const __m256i v = values32(bx.qs + 16, kv);
+            auto step23 = [&](nvwire::Weights::Tile bx, __m256& acc) {
+                const __m256i v = values32(bx.codes() + 16, kv);
                 const __m256i av = _mm256_sign_epi8(v, v);
-                const __m256 u = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[bx.d[3]]), _mm_set1_ps(kUe4m3.v[bx.d[2]]));
+                const __m256 u = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[bx.scales[3]]), _mm_set1_ps(kUe4m3.v[bx.scales[2]]));
                 const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(av, _mm256_sign_epi8(q23, v)), ones);
                 acc = _mm256_fmadd_ps(_mm256_mul_ps(u, dy1), _mm256_cvtepi32_ps(p), acc);
             };
@@ -368,12 +366,12 @@ inline void slices(int nt, F&& run) {
 
 }  // namespace
 
-bool nvfp4_256_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
+bool nvfp4_256_fits(int n) { return n % nvwire::width == 0 && n / nvwire::width <= kMaxBlocks; }
 
 void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
     slices(nt, [&](int t0, int w) {
-        const Acts a(act + t0, w, n / QK_NVFP4);
+        const Acts a(act + t0, w, n / nvwire::width);
         float* const* f = ff + t0;
         switch (w) {
             case 1: gu_rows_t1<false>(blob, gu_row, up_off, a, f[0], r0, r1, s_gate, s_up); break;
@@ -391,7 +389,7 @@ void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void nvfp4_256_gu_rows_situ(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                             float* const* ff, int r0, int r1, float s_gate, float s_up, float beta, float lb) {
     slices(nt, [&](int t0, int w) {
-        const Acts a(act + t0, w, n / QK_NVFP4);
+        const Acts a(act + t0, w, n / nvwire::width);
         float* const* f = ff + t0;
         switch (w) {
             case 1: gu_rows_t1<true>(blob, gu_row, up_off, a, f[0], r0, r1, s_gate, s_up, beta, lb); break;
@@ -409,7 +407,7 @@ void nvfp4_256_gu_rows_situ(const uint8_t* blob, size_t gu_row, size_t up_off, i
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale) {
     slices(nt, [&](int t0, int k) {
-        const Acts a(act + t0, k, n / QK_NVFP4);
+        const Acts a(act + t0, k, n / nvwire::width);
         float* const* o = out + t0;
         switch (k) {
             case 1: dot_rows_t1(w, row_bytes, a, o[0], r0, r1, scale); break;

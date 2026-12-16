@@ -39,6 +39,13 @@ __device__ float reduce(float value) {
     return value;
 }
 
+__global__ void orthogonalize(float *x, const float *u, int n, float alpha) {
+    float dot = 0;
+    for (int i = threadIdx.x; i < n; i += threads) dot += u[i] * x[i];
+    const float scale = alpha * reduce(dot);
+    for (int i = threadIdx.x; i < n; i += threads) x[i] -= scale * u[i];
+}
+
 template<int Type>
 __global__ void gather(Matrix w, int row, float *y) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -190,6 +197,11 @@ private:
         query_keys<<<dim3((length + 3) / 4, c.heads), threads, 0, stream>>>(c, q, k, length, scores);
         check(cudaGetLastError());
         mix_values<<<c.heads, threads, 0, stream>>>(c, v, length, scores, out);
+        check(cudaGetLastError());
+    }
+    void remove_component(float *x, const float *u, int n, float alpha) override {
+        Device current(id);
+        orthogonalize<<<1, threads, 0, stream>>>(x, u, n, alpha);
         check(cudaGetLastError());
     }
     void swiglu(float *gate, const float *up, int n) override {

@@ -20,7 +20,8 @@ DevTables g_dev[kDevices];
 std::vector<float> g_dir_host, g_s_host;
 int cur_device() {
     int d = 0;
-    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices) d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices)
+        throw std::runtime_error("control vector: cannot identify current device");
     return d;
 }
 bool upload_here(std::string& err) {
@@ -141,11 +142,13 @@ void cvec_set_enabled(bool on) {
     const int v = on ? 1 : 0;
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
-        cudaSetDevice(d);
-        cudaDeviceSynchronize();   // nothing in flight may still read the flag
-        cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
+        if (cudaSetDevice(d) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+            cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaSetDevice(prev);
+            throw std::runtime_error("control vector: device state inconsistent; restart engine");
+        }
     }
-    cudaSetDevice(prev);
+    if (cudaSetDevice(prev) != cudaSuccess) throw std::runtime_error("control vector: device restore failed");
     g_on_host = on;
 }
 

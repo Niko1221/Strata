@@ -31,6 +31,8 @@
 #include "ds4_evt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_model.hpp"
+#include <charconv>
+#include <cmath>
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -2540,6 +2542,7 @@ int main(int argc, char** argv) {
     }
 #endif
     strata::ds4::Options o;
+    bool cv_range = false, cv_mode = false;
     std::string ids_s, dump, eos = "1";
     int n = 0, window = 0;   // (0: the model's feed unit - a whole prompt on the chunked path; 16 for the scoring runs)
     bool spec = true;
@@ -2560,7 +2563,31 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--pack") o.pack = val("--pack");
+        auto number = [](const std::string& text, auto& out) {
+            const auto end = text.data() + text.size();
+            auto r = std::from_chars(text.data(), end, out);
+            return r.ec == std::errc{} && r.ptr == end;
+        };
+        if (a == "--control-vector-scaled") {
+            const auto spec = val(a.c_str());
+            const auto colon = spec.rfind(':');
+            if (!o.cvec_path.empty() || !colon || colon == std::string::npos ||
+                !number(spec.substr(colon + 1), o.cvec_scale) || !std::isfinite(o.cvec_scale) || !o.cvec_scale) {
+                std::fprintf(stderr, "expected one --control-vector-scaled FILE:SCALE (finite, nonzero)\n"); return 2;
+            }
+            o.cvec_path = spec.substr(0, colon);
+        } else if (a == "--control-vector-layer-range") {
+            if (cv_range || !number(val(a.c_str()), o.cvec_first) || !number(val(a.c_str()), o.cvec_last) ||
+                o.cvec_first < 1 || o.cvec_last < o.cvec_first) {
+                std::fprintf(stderr, "invalid control vector range\n"); return 2;
+            }
+            cv_range = true;
+        } else if (a == "--cvec-mode") {
+            if (cv_mode || val(a.c_str()) != "project") {
+                std::fprintf(stderr, "DSV41 supports only --cvec-mode project\n"); return 2;
+            }
+            cv_mode = true;
+        } else if (a == "--pack") o.pack = val("--pack");
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
@@ -2697,6 +2724,9 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+    }
+    if ((cv_mode || cv_range) && o.cvec_path.empty()) {
+        std::fprintf(stderr, "projection requires --control-vector-scaled FILE:SCALE\n"); return 2;
     }
     if (hakua_evolve && !pack_info_mode) {
 #if defined(_WIN32)

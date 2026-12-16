@@ -1,3 +1,4 @@
+#include "strata/kernels/trunk_project.hpp"
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Strata Contributors
 //
@@ -243,6 +244,7 @@ public:
             for (int i = 0; i < H; ++i) {
                 x[i] = ffn_out[i] + ffn_inp[i] * trunk.ffn_resid_scale[i];
             }
+            strata::trunk_project::cpu(il, x.data());
         }
 
         // 11. Final RMSNorm + chunked LM head

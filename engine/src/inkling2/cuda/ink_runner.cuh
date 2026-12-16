@@ -48,6 +48,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../../ink_l32_project.hpp"
+#include "../../../q38/src/cvec_kernels.cuh"
+
 namespace strata::ink {
 
 // ---- Tree-32 Speculative Verification Descriptor (M <= 32 nodes rooted at anchor 0, topological order parent[i] < i) ----
@@ -3071,6 +3074,7 @@ struct InkCudaRunner {
     int max_batch = 512;
     int swa_ring = 1024 + 512;
     int tree_cap = 16;
+    qwen38::CvecRuntime projection;
     int max_passes_override = 0;  // 0 = full 3 passes (48 visits); 1 or 2 = early-pass exit probe!
     InkKvDtype kv_dtype = InkKvDtype::FP16;
     // The 0.2.26 default rule of the tensor-core attention (ink_attn_tc.cuh, tcattn::kRuleMinCtx): the one-token step of an FP8 K/V, on a card whose set does not carry TC_ATTN, not COMPACT, one slot, sm_80+, no
@@ -3480,6 +3484,13 @@ struct InkCudaRunner {
         cur_moe_ws = &moe_ws;
 
         INK_CK(cudaSetDevice(m.primary_gpu));
+        const auto& cv = inkling_l32::options;
+        if (!cv.path.empty()) {
+            if (m.ls_active || m.ep2_active || m.man.c.num_passes != 3 || max_passes_override)
+                throw std::runtime_error("control vector requires the full single-GPU Inkling trunk");
+            // Logical visits, not physical weights: 6 prelude + 3 x 12 core + 6 coda.
+            qwen38::cvec_load(projection, cv.path, cv.scale, cv.first, cv.last, 0, kInkHidden, 48);
+        }
         (void)ink_verify_shared_cfg();   // STRATA_INK_VERIFY_SHARED_KV: read the switch and run its start-up check here, outside any graph capture
         {
             const char* hv = std::getenv("STRATA_INK_HASH");
@@ -6551,6 +6562,7 @@ struct InkCudaRunner {
             }
         }
         prof_mark_end(2);
+        projection.apply(d_cur, M, kInkHidden, visit, st);
         dbg_hash(visit * 4 + 3, cur_moe_ws->r_logits, M, kInkExperts);
         dbg_hash(visit * 4 + 2, d_cur, M, kInkHidden);
     }
@@ -6693,6 +6705,7 @@ struct InkCudaRunner {
     }
 
     bool can_layer_major_prefill() const noexcept {
+        if (projection.d_dir) return false; // Split router/FFN would bypass the visit epilogue.
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (m.ls_active || m.ep2_active || !m.hybrid.active || m.hybrid.ssd_only || m.hybrid.tier_on) return false;
         if (max_passes_override != 0 || m.n_host_experts == 0) return false;
@@ -6807,6 +6820,7 @@ struct InkCudaRunner {
     }
 
     bool can_allvram_macro_prefill() const noexcept {
+        if (projection.d_dir) return false; // Split router/FFN would bypass the visit epilogue.
         if (!ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm || !sm120::available()) return false;
         if (!m.all_sf4_vram || m.ls_active || m.ep2_active || max_passes_override != 0 || (m.n_host_experts != 0 && !macro_host_pass_ok())) return false;
         return (d_pf_slab != nullptr && d_pf_slab_bytes >= (72ull << 20));

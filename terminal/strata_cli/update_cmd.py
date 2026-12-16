@@ -148,7 +148,10 @@ def _feed_source(a, root: Path) -> str:
     if os.environ.get(ENV_FEED):
         return os.environ[ENV_FEED]
     remembered = (updater.State(root).data.get("feed") or {}).get("source")
-    if remembered in (DEFAULT_FEED, LEGACY_DEFAULT_FEED):  # Migrate the old implicit upstream default; explicit --feed/env already won above.
+    # Only exact remembered defaults migrate; explicit sources already won above.
+    from strata_control import feed as feedmod
+    legacy_arm = LEGACY_DEFAULT_FEED.rsplit("/", 1)[0] + "/" + feedmod.AARCH64_FEED_NAME
+    if remembered in (DEFAULT_FEED, LEGACY_DEFAULT_FEED, legacy_arm):
         return default_feed()
     return remembered if _may_be_remembered(remembered) else default_feed()
 

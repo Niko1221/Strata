@@ -58,8 +58,9 @@ export async function detect({ force = false } = {}) {
   // os.freemem() ignores reclaimable pages, which reads as "0 GB free" on macOS.
   const freeGb = forced?.freeGb ?? (await availableMemoryGb(platform)) ?? os.freemem() / 1024 ** 3;
 
-  const cpu = await cpuDetector.detect(platform);
-  const gpus = forced?.gpus ?? await detectGpus(platform, totalGb);
+  const [cpu,gpus] = await Promise.all([
+    cpuDetector.detect(platform), forced?.gpus ?? detectGpus(platform, totalGb),
+  ]);
   const accelerator = pickAccelerator(gpus, cpu, totalGb);
 
   const hw = {

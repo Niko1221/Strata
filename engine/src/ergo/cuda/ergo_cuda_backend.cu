@@ -1,3 +1,4 @@
+#include "strata/kernels/trunk_project.hpp"
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Strata Contributors
 //
@@ -580,6 +581,7 @@ bool ErgoCudaEngine::forward_token(int token_id, int pos, std::vector<float>& lo
         // 9. Folded post-FFN norm + residual gate
         cuda::k_post_norm_resid_gate_f32<<<1, 256, 0, cs>>>(
             d.d_ffn_out, tb.post_ffn_norm, d.d_ffn_inp, tb.ffn_resid_scale, d.d_x, H, cfg.rms_norm_eps);
+        strata::trunk_project::gpu(il, d.d_x, 1, cs);
     }
 
     // 10. Final RMSNorm + Chunked LM Head

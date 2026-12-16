@@ -419,6 +419,8 @@ def auto(a: argparse.Namespace) -> int:
         pass
     if result.outcome in ("improved", "default_confirmed") and not a.no_save:
         try:
+            # Publish only via the existing atomic active-slot switch. Never persist trial state.
+            choices["steering_mode"] = {"chat": "text", "coding": "code"}[a.use]
             saved = presets.create(out, choices=choices, identity=identity, name=a.name, mode=a.mode)
         except presets.PresetError as e:
             result.notes.append(str(e))
@@ -568,7 +570,8 @@ def _effective(a: argparse.Namespace, machine: bool) -> int:
             changed.append({"flag": flag, "was": was, "now": now})
     from strata_control import arg_layers
     where = arg_layers.sources({**cfg, "args": after}, [c["flag"] for c in changed])
-    payload = {"applied": bool(info.get("applied")), "preset": info.get("preset"), "state": info.get("state"), "reasons": info.get("reasons", []),
+    payload = {"steering_mode": info.get("steering_mode"), "steering_model": info.get("steering_model"),
+               "applied": bool(info.get("applied")), "preset": info.get("preset"), "state": info.get("state"), "reasons": info.get("reasons", []),
                "why_not": info.get("why_not"), "warnings": info.get("warnings") or [], "notice": info.get("notice"),
                "args": merged.get("args"), "env": merged.get("env") or {},
                "sampling": merged.get("sampling") or {}, "changed": changed, "per_request": info.get("per_request") or {}, "sources": where}

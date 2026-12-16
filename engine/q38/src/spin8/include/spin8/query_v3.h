@@ -49,6 +49,8 @@ void spin8_query_v3_controller_free(spin8_query_v3_controller *controller);
 uint32_t
 spin8_query_v3_controller_version(const spin8_query_v3_controller *controller);
 
+size_t spin8_query_v3_width(const spin8_query_v3_controller *controller);
+
 /* F32/F64 rows; strides count elements, capacities count bytes including the
  * final accessed element. Full blocks of eight share one spinor per head row;
  * the final 1..7 scalars are copied exactly. Partial overlap is rejected;

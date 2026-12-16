@@ -16,6 +16,13 @@ macro(strata_cuda_toolchain)
   # #4023: the default below has to be set BEFORE enable_language(CUDA): since CMake 3.18 that call fills an unset
   # CMAKE_CUDA_ARCHITECTURES with nvcc's own default (sm_75 for CUDA 13), so a test after it never saw "undefined" and
   # a build with no option was an sm_75 build.  -DCMAKE_CUDA_ARCHITECTURES and the CUDAARCHS environment variable win.
+  option(STRATA_CUDA_RUBIN_DIST "Modern distribution: native Turing through Rubin plus Rubin PTX" OFF)
+  if(STRATA_CUDA_RUBIN_DIST)
+    # Scoped override: never rewrite the user's cached architectures or Volta defaults.
+    set(CMAKE_CUDA_ARCHITECTURES "75-real;86-real;89-real;120-real;107-real;107-virtual")
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  endif()
   set(_strata_cuda_arch_defaulted OFF)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
     set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures")
@@ -25,6 +32,10 @@ macro(strata_cuda_toolchain)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
+  if(STRATA_CUDA_RUBIN_DIST AND (NOT CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" OR
+      NOT CMAKE_CUDA_COMPILER_VERSION VERSION_EQUAL 13.5.37 OR NOT CUDAToolkit_VERSION VERSION_EQUAL 13.5.37))
+    message(FATAL_ERROR "STRATA_CUDA_RUBIN_DIST requires NVIDIA nvcc and Toolkit 13.5.37")
+  endif()
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
   option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
   if(_strata_cuda_arch_defaulted)

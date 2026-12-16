@@ -9,6 +9,16 @@ import release_manifest as rm  # noqa: E402
 
 
 class ReleaseManifest(unittest.TestCase):
+    def test_hakua_rewrite_preserves_historical_baseline(self):
+        path = "docs/HAKUA_RELEASE.md"
+        [(regex, keys)] = [(rx, ks) for page, rx, ks in rm.LINES if page == path]
+        old = "(app and Terminal 0.2.30, Control 0.1.79, engines 0.1.74)."
+        history = "Upstream source baseline " + old
+        current = "Current upstream documentation reference "
+        versions = dict(product_version="1.2.3", control_version="2.3.4", engine_version="3.4.5")
+        result = rm.rewrite(current + old + "\n" + history, regex, keys, versions)
+        self.assertEqual(result, current + "(app and Terminal 1.2.3, Control 2.3.4, engines 3.4.5).\n" + history)
+
     def test_current_pages_agree_with_the_manifest(self):
         problems = rm.check(rm.load())
         self.assertEqual(problems, [], "\n".join(problems))
@@ -160,7 +170,10 @@ class ReleaseManifest(unittest.TestCase):
     def test_installer_download_tag_must_match_its_declared_asset(self):
         from unittest.mock import patch
         original = rm.read
-        asset = rm.expand(rm.load())[0]
+        # An unpublished fork may not have any installers of its own.
+        manifest = rm.load()
+        asset = next(name for name in manifest.get('upstream', manifest)['assets']
+                     if rm.INSTALLER_RE.fullmatch(name))
         with patch.object(rm, 'read', side_effect=lambda page: original(page) + (f'\nhttps://github.com/zapabob/Strata/releases/download/v9.9.9/{asset}\n' if page == 'README.md' else '')):
             self.assertIn('immutable download tag', '\n'.join(rm.check(rm.load())))
 

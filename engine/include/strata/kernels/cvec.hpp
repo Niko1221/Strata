@@ -5,12 +5,11 @@
 // After layer l's FFN write - llama.cpp's `build_cvec(res_hc, il)` right after the layer's second
 // `build_hc_combine` - every one of the hc residual streams h of every token becomes
 //
-//   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|, d = the scaled direction
+//   project:  h <- h - s_l (h . v_l) v_l        v_l = raw / |raw|, s_l = signed CLI scale
 //   add:      h <- h + d                        llama.cpp's stock additive control vector
 //
-// for l in [first, last].  `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with
-// src = l (per-layer) or one fixed layer (single:L, project mode only), exactly as llama.cpp's loader places it;
-// layer 0 has no direction.  Off unless a vector is loaded (--control-vector-scaled); a loaded one is switched
+// Project maps CLI/GGUF layer 1..L to trunk index 0..L-1, including both endpoints. Add keeps the legacy
+// mapping (layer zero unsteered), summing scaled rows over files. Off unless a vector is loaded; switched
 // per request through a device flag, so the captured graphs are the same either way.  With the flag off the
 // result is bit-identical to the engine without a vector: the kernel then only applies the pending residual
 // write, with the fused read's own arithmetic.

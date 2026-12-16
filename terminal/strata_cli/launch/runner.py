@@ -406,10 +406,20 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     return cfg
 
 
+def as_started(cfg: dict) -> dict:
+    """Use the server's vision reserve when sizing a drafter, without changing the installed config."""
+    try:
+        from serve import server
+        return server.apply_vision_defaults(json.loads(json.dumps(cfg)))
+    except Exception:  # A standalone launcher may not have the server installed.
+        return cfg
+
+
 def card_signals(cfg: dict, gpus: Any, want: dict) -> dict:
     """Runner.drafting_signals for a run config and the launch's cards ``gpus``: the arguments with the person's own options over them, and the ONE card's memory."""
     try:
         from strata_control import drafting, user_args
+        cfg = as_started(cfg)
         args = [str(a) for a in cfg.get("args") or []]
         if cfg.get("user_args"):
             args = user_args.merge(args, cfg["user_args"])
@@ -1113,7 +1123,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         else:
             cfg[key] = value
     apply_experts(cfg, experts)
-    return cfg
+    from strata_control.control_vector import configure
+    return configure(cfg, getattr(s, "control_vector", None))
 
 
 def write_private(path: Path, data: dict) -> None:
@@ -1678,7 +1689,7 @@ class Runner:
         if s.vision is None:
             row = pick_row(self.catalog.rows(), s)
             images = bool(row.images) if row is not None else False
-            s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
+            s.vision = ("on" if images else "off") if self.is_native_strata_family() or s.family == "deepseek41" else self.catalog.picture_default(images)
         return s.vision
 
     def vision_word(self) -> str:
@@ -2781,7 +2792,8 @@ class Runner:
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
                 "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
                 "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
-                "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0))}
+                "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
+                "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
 
     def drafting_signals(self, cfg: dict, want: dict) -> dict:
         """The two signals drafting.tuned_applies reads besides the backend and the card: the arguments (--expert-cache and the others the confidence reads, with the person's own
@@ -2898,7 +2910,8 @@ class Runner:
         base = read_config(base_path)
         if base.get("arch") == "qwen38_dense":
             from strata_control.qwen38_dense import arguments
-            cfg = dict(base)
+            from strata_control.control_vector import configure
+            cfg = configure(dict(base), getattr(self.s, "control_vector", None))
             cfg.update(host=acc.host_for(self.s.access), port=int(self.s.port), open_browser=False)
             if self.s.api_key:
                 cfg["api_key"] = self.s.api_key

@@ -63,3 +63,12 @@ Python からは `from tools.strata_dense import Engine, inspect` で読み込�
 `with Engine(inspect(path), library, context=512, device="cpu") as engine:`
 の中で `engine.generate([1, 2, 3], 8)` を呼びます。1 つのハンドルは同じスレッドで使い、
 入力ごとに KV キャッシュが初期化されます。
+## Q38 CUDA（別プロセス）
+
+```powershell
+py -3.12 -m tools.strata_dense model.gguf --q38-engine .\strata-q38.exe --prompt-ids 1,2 --control-vector-scaled "C:\vectors\a.gguf:0.5" --control-vector-layer-range 1 32 --cvec-mode project
+```
+
+対応する信頼済み Q38 実行ファイルを指定します。出力と終了コードは Q38 のものです。
+範囲は1始まり・両端含む本体層のみ（MTP除外）。省略時は全本体層、モードは既定の project または add。
+毎回新規セッションで重みを書き換えません。DLL、inspect、テキスト入力には適用できません。

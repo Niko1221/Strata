@@ -22,18 +22,42 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Match the tag to the Windows release manifest
+      - name: Exercise offline updater fixtures
+        run: python -m unittest discover -s tools/release -p test_updater_gate.py
+      - name: Match release tag and Windows / Ubuntu declarations
         run: |
+          test "$GITHUB_REF_TYPE" = tag
+          python tools/release/updater_gate.py "$GITHUB_REF_NAME" --manifest-only
           test "$GITHUB_REF_NAME" = "$(jq -r .tag docs/data/release.json)"
           test -f "docs/data/hakua-$GITHUB_REF_NAME.SHA256SUMS"
           python tools/release_manifest.py --check
           python tools/packaging/package_safe_constellations.py "$RUNNER_TEMP/addon"
-      - name: Read back and verify the published files
+      - name: Verify staged draft (dispatch on tag) or audit published assets
         if: github.event_name != 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          fi
           files="$RUNNER_TEMP/published"
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$files"
           diff -u <(jq -r '.assets[]' docs/data/release.json | sort) <(ls -1 "$files" | sort)
-          python tools/packaging/verify_hakua_assets.py "$files" --against "docs/data/hakua-$GITHUB_REF_NAME.SHA256SUMS"
+          python tools/release/updater_gate.py "$GITHUB_REF_NAME" "$files"
+          # The old verifier accepts only the five v0.12.1 files. Retain
+          # its package checks and freeze every asset except SHA256SUMS itself.
+          cmp "docs/data/hakua-$GITHUB_REF_NAME.SHA256SUMS" "$files/SHA256SUMS"
+          (cd "$files" && sha256sum --strict --check SHA256SUMS)
+          diff -u <(jq -r '.assets[] | select(. != "SHA256SUMS")' docs/data/release.json | sort) <(cut -c67- "$files/SHA256SUMS" | sort)
+          PYTHONPATH=tools/packaging python - "$files" <<'PY'
+          import sys
+          from pathlib import Path
+          import verify_hakua_assets as verify
+          root = Path(sys.argv[1])
+          for pattern, check in [('Strata-Dense-*.zip', verify.verify_strata_dense),
+                                 ('Strata-Q4-Lite-*.zip', verify.verify_q4_lite),
+                                 ('Strata-SafeConstellations-*.zip', verify.verify_constellations)]:
+              package, = root.glob(pattern)
+              check(package)
+          PY

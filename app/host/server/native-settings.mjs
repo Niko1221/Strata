@@ -3,7 +3,16 @@ import { SPEED_SWITCH_TABLE, DRAFTING_FAMILIES as GENERATED_DRAFTING_FAMILIES, D
 /** Editable native keys. Unknown config keys and program paths stay intact. */
 /* The Drafting hint, word for word, with the size of the drafter this model would really fetch (the tuned one is 0.34 GB, 0.52 on an Arc card; the stock one 1.2). */
 export function draftingHint(gb=1.2){const size=Number.isFinite(Number(gb))&&Number(gb)>0?Number(gb):1.2;return `Which drafter guesses words ahead to make answers faster, one at a time. Auto (recommended) is DFlash2 for Qwen3.8-Flash-Next where the engine has it, the MTP otherwise; on two or more identical graphics cards that the all-cards split engine takes, it is that engine with the MTP draft layer. DFlash2 downloads a ${size} GB drafter once, the MTP its draft layer once. With Auto, several requests at once use the MTP. If you choose DFlash2 yourself, it runs with the number of requests you set. If DFlash2 cannot run, the MTP is used alone and Details says why. Off turns the drafter off.`;}
+export const NATIVE_CACHE_TYPES=['f32','f16','bf16','q8_0','q4_0','turbo2','turbo3','turbo4','turbo5','turbo6'];
+export const NATIVE_SPIN8_MODES=['off','codec_only','vector','spinor_plus','spinor_minus','consensus'];
 export const NATIVE_FIELDS=[
+ {id:'ds_experts',label:'Speed (DeepSeek)',group:'Serving',type:'enum',choices:['5','6'],forModel:'deepseek',hint:'Faster uses 5 of 6 experts per word: a small quality change, usually not noticeable. Full quality uses all 6. Left alone, the engine picks Faster on a PC whose graphics cards total 16 GB or less.'},
+ {id:'q36_memory',label:'Q36 expert working storage',group:'GPU & memory',type:'enum',choices:['legacy','bounded-experts-v1'],defaultLabel:'Legacy (default)',choiceLabels:{legacy:'Legacy','bounded-experts-v1':'Bounded experts (experimental)'},hint:'Default is legacy. Bounded experts is an experimental opt-in, not yet qualified. Only modes verified for this binary are offered. Requires mapped-pack and positive explicit expert slots in JSON arguments. Bounds expert working storage only, not total process memory; it does not guarantee the model fits.'},
+ {id:'cache_type_k',label:'KV cache K format',group:'GPU & memory',type:'enum',choices:NATIVE_CACHE_TYPES,hint:'Leave Default to use the model KV format, or pick a native K cache quantization (--cache-type-k).'},
+ {id:'cache_type_v',label:'KV cache V format',group:'GPU & memory',type:'enum',choices:NATIVE_CACHE_TYPES,hint:'Leave Default to use the model KV format, or pick a native V cache quantization (--cache-type-v).'},
+ {id:'spin8_mode',label:'Spin(8) KV rotation mode',group:'GPU & memory',type:'enum',choices:NATIVE_SPIN8_MODES,hint:'Optional native Spin(8) KV cache transform (--spin8-mode).'},
+ {id:'spin8_native_config',label:'Spin(8) capsule JSON path',group:'GPU & memory',type:'string',hint:'Optional verified Spin(8) native capsule JSON path (--spin8-native-config). Requires Spin(8) capsule SHA-256.'},
+ {id:'spin8_native_sha256',label:'Spin(8) capsule SHA-256',group:'GPU & memory',type:'string',hint:'Expected 64-character lowercase SHA-256 digest of the Spin(8) capsule JSON (--spin8-native-sha256).'},
  {id:'dense_kv',label:'Q38 Dense KV',group:'GPU & memory',type:'enum',choices:['auto','f16','k8v4','spin8_k8v4','f16_turbo2','f16_turbo3','f16_turbo4']},
  {id:'output_language',label:'Output language',group:'Responses',type:'enum',choices:['ja','model-default']},
  {id:'reasoning_budget_tokens',label:'Thinking token budget',group:'Responses',type:'number',min:0,max:1048576,hint:'Leave blank for the model default.'},
@@ -114,11 +123,17 @@ export function withPromptCacheSpread(args){
 export function withoutPromptCacheSpread(args){
  return (args??[]).map(String).filter(a=>a!=='--prompt-cache-spread');
 }
+import {validateSteering} from './activation-steering.mjs';
 export function validateNativeSettings(values){
  if(!values||typeof values!=='object'||Array.isArray(values))throw new Error('Native settings must be an object.');
  const result={};
  for(const [key,value] of Object.entries(values)){
 
+  if(key==='activation_steering'){result[key]=validateSteering(value);continue;}
+  if(key==='refusal_projection'||key==='refusal_direction_removal'){
+   if(typeof value!=='boolean'||('refusal_direction_removal' in result && result.refusal_direction_removal!==value))throw new Error('Invalid or conflicting projection setting.');
+   result.refusal_direction_removal=value;continue;
+  }
   if(key==='args'){if(!Array.isArray(value)||value.length>200||value.some(v=>typeof v!=='string'||v.length>4000||/[\n\r\0]/.test(v))||value.some(v=>['--host','--port','--api-key'].includes(v)))throw new Error('Engine arguments must be text values. Network access stays managed by Strata.');result.args=[...value];continue;}
   if(key==='env'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Engine environment must be an object.');const env={};for(const [name,text] of Object.entries(value)){if(!ENV_FLAG.test(name)||typeof text!=='string'||text.length>4000||text.includes('\0'))throw new Error('Use STRATA_ environment flags with text values.');env[name]=text;}result.env=env;continue;}
   if(key==='sampling'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Sampling must be an object.');const limits={temperature:[0,10],top_p:[Number.MIN_VALUE,1],top_k:[1,64],min_p:[0,1],repetition_penalty:[Number.MIN_VALUE,10],presence_penalty:[0,10],frequency_penalty:[0,10],penalty_last_n:[0,1048576],seed:[1,2147483647]};for(const [name,n] of Object.entries(value)){if(name==='experimental_speed_projection'){if(typeof n!=='boolean')throw new Error('Speed projection must be on or off.');continue;}if(!limits[name]||!Number.isFinite(n)||(['top_k','seed','penalty_last_n'].includes(name)&&!Number.isInteger(n))||n<limits[name][0]||n>limits[name][1])throw new Error(`Choose a valid sampling ${name}.`);}result.sampling={...value};continue;}
@@ -130,8 +145,12 @@ export function validateNativeSettings(values){
   if(field.type==='enum'&&!(key==='drafting'&&(value==='dfly2'||value==='dspark'))&&!(key==='q4_mtp'&&value==='dflash2')&&!field.choices.includes(value))throw new Error(`${field.label}: choose a supported option.`);
   if(field.type==='array'&&(!Array.isArray(value)||value.length>24||value.some(v=>typeof v!=='string'||!v.trim()||v.length>80)||new Set(value).size!==value.length))throw new Error('Choose distinct model aliases, up to 80 characters each.');
   if(key==='layer_split'&&value!=='auto'){const points=value.split(',').map(Number);if(!points.length||points.some((n,i)=>!Number.isInteger(n)||n<1||n>=48||(i>0&&n<=points[i-1])))throw new Error('Layer split points must increase from 1 to 47, for example 16,32.');}
+  if(key==='spin8_native_config'){if(!value.trim()||/[\x00-\x1f]/.test(value))throw new Error('Spin(8) capsule JSON path: enter a valid file path.');result[key]=value.trim();continue;}
+  if(key==='spin8_native_sha256'&&!/^[0-9a-f]{64}$/.test(value))throw new Error('Spin(8) capsule SHA-256: enter 64 lowercase hexadecimal characters.');
   result[key]=value;
  }
+ if(Boolean(result.spin8_native_config)!==Boolean(result.spin8_native_sha256))throw new Error('Spin(8) capsule JSON path and SHA-256 must be provided together.');
+ if(result.spin8_mode==='off'&&result.spin8_native_config)throw new Error('Spin(8) capsule JSON path cannot be used when Spin(8) mode is off.');
  return result;
 }
 const MASK='••••••••';

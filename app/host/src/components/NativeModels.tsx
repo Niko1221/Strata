@@ -288,7 +288,13 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     // The drafter note belongs to the download that is running; the not-enough-disk message belongs to the version it was said for.
     useEffect(() => { if (!active) setDrafterGb(null); }, [!!active]);
     useEffect(() => { setPlan(null); }, [selectedSize?.id]);
-    return <Screen plainHeader title={tr("Models")} actions={<Btn icon="sliders" aria-pressed={expert} aria-expanded={expert} aria-controls="native-expert-settings" onClick={() => { setExpert(v => !v); setMultiple(false); }}>{tr(expert ? 'Close expert mode' : 'Expert mode')}</Btn>}>
+    return <Screen plainHeader title={tr("Models")} actions={<Btn icon="sliders" aria-pressed={expert} aria-expanded={expert} aria-controls="native-expert-settings" onClick={() => {
+        // Hakua's additional cards can push the expert controls below the fold.
+        // Only reveal them on explicit activation, not when restoring a saved view.
+        if (!expert) requestAnimationFrame(() => document.getElementById('native-expert-settings')?.scrollIntoView({ block: 'start' }));
+        setExpert(v => !v);
+        setMultiple(false);
+    }}>{tr(expert ? 'Close expert mode' : 'Expert mode')}</Btn>}>
   <div className="native-model-layout native-model-layout--fit">
    <div className="stack">
     <ServedModels/>

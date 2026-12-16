@@ -22,7 +22,7 @@ inline const char* volta_forever_version() {
     static const std::string ver = []() -> std::string {
         using Fn = const char* (*)();
         auto probe = [](void* handle) -> std::string {
-            if (!handle) return {};
+            // glibc's RTLD_DEFAULT is null; both dlopen callers already check for failure.
             void* sym = dlsym(handle, "volta_forever_version");
             if (!sym) return {};
             const char* s = reinterpret_cast<Fn>(sym)();

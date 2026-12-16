@@ -84,6 +84,7 @@ set_source_files_properties(
 )
 
 target_include_directories(strata-dsv41 PRIVATE
+  "${CMAKE_SOURCE_DIR}/q38/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${DS4_SRC}"
   "${DS4_VENDOR}"

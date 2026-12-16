@@ -9,9 +9,7 @@
 // Needs AVX512F/BW/VL and VNNI - what cpu_avx512_ok() checks before anything here is called.
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 
-#define GGML_COMMON_DECL_CPP
-#define GGML_COMMON_IMPL_CPP
-#include "ggml-common.h"
+#include "nvfp4_wire.hpp"
 
 #include <immintrin.h>
 
@@ -83,15 +81,15 @@ inline __m512 sub_scales(const uint8_t* d) {
 constexpr int kMaxBlocks = 64;                                        // rows of up to 4096 values (n_embd 2560)
 struct Acts {
     int nt = 0, nb = 0;
-    const block_q8_0* y[7] = {};
+    nvwire::Activations y[7] = {};
     __m512 dy[7 * kMaxBlocks];                                         // [t * nb + ib]; on the stack, no allocation
     Acts(const void* const* act, int nt_, int nb_) : nt(nt_), nb(nb_) {
         for (int t = 0; t < nt; ++t) {
-            y[t] = (const block_q8_0*) act[t];
+            y[t] = {static_cast<const uint8_t*>(act[t])};
             for (int ib = 0; ib < nb; ++ib) {
-                const block_q8_0* yb = y[t] + 2 * ib;
-                dy[(size_t) t * nb + ib] = _mm512_mask_blend_ps((__mmask16) 0xFF00, _mm512_set1_ps(h2f(yb[0].d)),
-                                                                 _mm512_set1_ps(h2f(yb[1].d)));
+                const auto yb = y[t].advance(2 * ib);
+                dy[(size_t) t * nb + ib] = _mm512_mask_blend_ps((__mmask16) 0xFF00, _mm512_set1_ps(h2f(yb.scale(0))),
+                                                                 _mm512_set1_ps(h2f(yb.scale(1))));
             }
         }
     }
@@ -104,18 +102,18 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
     const __m512i zero = _mm512_setzero_si512();
     __m512 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
-    const block_nvfp4* x = (const block_nvfp4*) row;
+    const nvwire::Weights x{row};
     const int prefetch_ahead = prefetch_distance();
     for (int ib = 0; ib < a.nb; ++ib) {
-        if (prefetch_ahead > 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T0);
-        const __m512i codes = codes64(x[ib].qs);
+        if (prefetch_ahead > 0) _mm_prefetch((const char*) x[ib].scales + prefetch_ahead, _MM_HINT_T0);
+        const __m512i codes = codes64(x[ib].codes());
         const __m512i g = _mm512_shuffle_epi8(mag, codes);
         const __mmask64 neg = _mm512_test_epi8_mask(codes, eight);
-        const __m512 sw = sub_scales(x[ib].d);
+        const __m512 sw = sub_scales(x[ib].scales);
         for (int t = 0; t < NT; ++t) {
-            const block_q8_0* yb = a.y[t] + 2 * ib;
-            const __m512i yv = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) yb[0].qs)),
-                                                  _mm256_loadu_si256((const __m256i*) yb[1].qs), 1);
+            const auto yb = a.y[t].advance(2 * ib);
+            const __m512i yv = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) yb.samples(0))),
+                                                  _mm256_loadu_si256((const __m256i*) yb.samples(1)), 1);
             const __m512i ys = _mm512_mask_sub_epi8(yv, neg, zero, yv);
             const __m512i p = _mm512_dpbusd_epi32(zero, g, ys);
             acc[t] = _mm512_fmadd_ps(_mm512_mul_ps(sw, a.dy[(size_t) t * a.nb + ib]), _mm512_cvtepi32_ps(p), acc[t]);
@@ -149,7 +147,7 @@ void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* o
 
 }  // namespace
 
-bool nvfp4_512_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
+bool nvfp4_512_fits(int n) { return n % nvwire::width == 0 && n / nvwire::width <= kMaxBlocks; }
 
 // Windows wider than 7 run in balanced slices of at most 7: at 8 the accumulators no longer fit beside the loads and
 // MSVC spills (measured 0.32 ms for 8 tokens against 2 x 0.13 for 4 + 4).
@@ -166,7 +164,7 @@ inline void slices(int nt, F&& run) {
 void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                        float* const* ff, int r0, int r1, float s_gate, float s_up) {
     slices(nt, [&](int t0, int w) {
-        const Acts a(act + t0, w, n / QK_NVFP4);
+        const Acts a(act + t0, w, n / nvwire::width);
         float* const* f = ff + t0;
         switch (w) {
             case 1: gu_rows<1>(blob, gu_row, up_off, a, f, r0, r1, s_gate, s_up); break;
@@ -183,7 +181,7 @@ void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void nvfp4_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1, float scale) {
     slices(nt, [&](int t0, int k) {
-        const Acts a(act + t0, k, n / QK_NVFP4);
+        const Acts a(act + t0, k, n / nvwire::width);
         float* const* o = out + t0;
         switch (k) {
             case 1: dot_rows<1>(w, row_bytes, a, o, r0, r1, scale); break;

@@ -218,7 +218,7 @@ test('the shell bridge client exists only inside the desktop app, speaks to loop
 
 // ---------------------------------------------------------------------------------- the Settings buttons in the packaged app
 
-function fixture({ withApp = false, update, appInstall } = {}) {
+function fixture({ withApp = false, update, appInstall, targetVersion = '0.2.0' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-update-ops-'));
   const install = join(root, 'install'), data = join(root, 'data');
   mkdirSync(install, { recursive: true });
@@ -245,7 +245,7 @@ function fixture({ withApp = false, update, appInstall } = {}) {
   };
   const spawned = [];
   const appUpdater = withApp ? {
-    check: async () => ({ available: true, version: '0.2.0' }),
+    check: async () => ({ available: true, version: targetVersion }),
     install: appInstall ?? (async ({ onProgress }) => { calls.push(['app-install']); onProgress({ downloaded: 50, total: 100 }); return { state: 'done' }; }),
   } : null;
   const native = createNativeControl({ control, appUpdater, appDirectory: install, directory: data, spawnProcess: (...args) => { if (!args[1]?.some(a => String(a).endsWith('strata_mcp.py'))) spawned.push(args); throw new Error('no process but the installer tool (Control strata_mcp.py, absent in this fixture) may be started by the host in packaged mode'); }, fetcher: async () => Response.json({}), requests: () => [] });
@@ -321,7 +321,7 @@ test('packaged: "Update Strata" updates Control through the feed, then the app t
 test('packaged: an app update that ends the app is recorded as finished by the new version, not as an interrupted operation', async () => {
   const before = process.env.STRATA_APP_VERSION;
   process.env.STRATA_APP_VERSION = '0.2.2';
-  const f = fixture({ withApp: true, appInstall: () => new Promise(() => {}) });      // the installer ends the app: install() never returns
+  const f = fixture({ withApp: true, targetVersion: '0.2.3', appInstall: () => new Promise(() => {}) });      // the installer ends the app: install() never returns
   try {
     await f.native.refresh(true);
     const started = f.native.operation('update-strata', {});
@@ -337,7 +337,8 @@ test('packaged: an app update that ends the app is recorded as finished by the n
     assert.equal(job.error, null);
     assert.match(job.summary, /updated to 0\.2\.3/);
     await again.close();
-    // the same record read by an app that did NOT change version stays an interruption
+    // close() persists the settled job. Replay the original running snapshot for the other restart.
+    writeFileSync(join(f.data, 'native-jobs.json'), JSON.stringify([saved]));
     process.env.STRATA_APP_VERSION = '0.2.2';
     const same = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
     const unfinished = same.state().jobs.find(j => j.id === started.id);
@@ -347,7 +348,7 @@ test('packaged: an app update that ends the app is recorded as finished by the n
   } finally { if (before === undefined) delete process.env.STRATA_APP_VERSION; else process.env.STRATA_APP_VERSION = before; await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: an update job an OLDER host left running is finished when the app program file is newer than the job', async () => {
+test('packaged: a newer program timestamp cannot confirm a legacy update without version evidence', async () => {
   const f = fixture({ withApp: true });
   const exe = join(f.install, isWin ? 'strata-desktop.exe' : 'strata-desktop');
   try {
@@ -362,8 +363,8 @@ test('packaged: an update job an OLDER host left running is finished when the ap
     writeFileSync(exe, 'new program');
     try {
       const after = mk();
-      assert.equal(after.state().jobs[0].state, 'done');
-      assert.match(after.state().jobs[0].summary, /updated/i);
+      assert.equal(after.state().jobs[0].state, 'error');
+      assert.match(after.state().jobs[0].summary, /interrupted/i);
       await after.close();
     } finally { rmSync(exe, { force: true }); }
   } finally { await f.native.close(); f.cleanup(); }

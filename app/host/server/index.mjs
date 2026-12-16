@@ -478,7 +478,8 @@ hub.send = (event, payload) => {
 
 /* ------------------------------------------------------------------- boot --- */
 
-const boot = await hardware.detect({ force: true });
+// The local inference probe does not depend on topology. Neither needs to wait for the other.
+const [boot, backend] = await Promise.all([hardware.detect({ force: true }), detectBackend({ force: true })]);
 models.init(hub);
 engine.init(hub);
 monitor.init(hub, boot);
@@ -496,8 +497,6 @@ function runtimeState(){
 
 // A remembered selection is not a request to allocate RAM/VRAM. Keep the
 // library and its selection; only an explicit load action starts an engine.
-const backend = await detectBackend({ force: true });
-
 console.log(`strata host  ·  http://${HOST}:${PORT}`);
 console.log(`hardware     ·  ${boot.accelerator.label} / ${boot.accelerator.backend} / ${boot.cpu.cores} cores / ${Math.round(boot.memory.totalGb)} GB`);
 const printInference = engine => console.log(`inference    ·  ${models.REAL ? inferenceLine({ backend, engine, settled: bundledEngineSettled }) : 'simulated (design iteration) — set STRATA_REAL_ENGINE=1 for a real engine'}`);
@@ -1328,8 +1327,6 @@ const tunnelPort = await findFreePort(Number(process.env.STRATA_TUNNEL_PORT ?? P
 const tunnelOrigin = createLocalShare({ handle: (req, res, path, method) => openai(req, res, path, method, 'tunnel'), hasKey: () => !!store.get().serving?.apiKey, host: '127.0.0.1', port: tunnelPort });
 const connector = createConnectorInstaller({ directory: join(store.HOME, 'engine', 'cloudflare'), componentDirectory: join(componentsDirectory(), 'cloudflared') });
 const cloudflare = createCloudflare({ origin: tunnelOrigin, originUrl: `http://127.0.0.1:${tunnelPort}`, hasKey: () => !!store.get().serving?.apiKey, changed: serving.setTunnel, locate: connector.locate, prepareConnector: connector.ensure, connectorInfo: connector.connector, findRunning: findRunningConnector });
-await cloudflare.inspect();
-
 /* --------------------------------------------------------------- routing --- */
 
 const guard = createRequestGuard({ port: PORT, bind: HOST, allowV1Auth: req => !!store.get().serving?.apiKey && serving.authorized(req) });
@@ -3623,6 +3620,8 @@ server.on('error', error => {
   process.exit(1);
 });
 server.listen(PORT, HOST, () => {
+  // Connector discovery can take seconds on Windows. Tunnel start still checks ownership itself.
+  void cloudflare.inspect().catch(() => console.warn('[strata] Initial tunnel status unavailable.'));
   if (process.send) process.send({ type: 'strata-ready', port: PORT });
   // #8065: sharing the person switched on stays on after a restart (the switch is off on a fresh install and after they turned it off).
   if (serving.sharingWasOn()) localShare.start().catch(error => console.error(`[strata] sharing was not brought back: ${error.message}`));

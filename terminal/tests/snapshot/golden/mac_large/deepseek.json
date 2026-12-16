@@ -72,8 +72,10 @@
      "STRATA_DS4_SLOT_DIR": "<ROOT>/<STATE>/launch/ds4-slots",
      "STRATA_DS4_SLOT_GB": "2",
      "STRATA_DS4_SLOT_KEEP": "1",
+     "STRATA_HP_LIGHTCONE": "1",
      "STRATA_REQUIRE_Q36_KV": "0",
-     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }
@@ -133,7 +135,8 @@
     "open_browser": false,
     "mcp": {},
     "aliases": [
-     "deepseek-v4.1-flash-ist-das-2.00bpw"
+     "deepseek-v4.1-flash-ist-das-2.00bpw",
+     "deepseek41 IST-DAS-2.00bpw"
     ],
     "api_key": "<KEY>",
     "effort_position": "end"
@@ -157,8 +160,10 @@
      "STRATA_DS4_SLOT_DIR": "<ROOT>/install/ds4-slots",
      "STRATA_DS4_SLOT_GB": "2",
      "STRATA_DS4_SLOT_KEEP": "1",
+     "STRATA_HP_LIGHTCONE": "1",
      "STRATA_REQUIRE_Q36_KV": "0",
-     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }
@@ -218,7 +223,8 @@
     "open_browser": false,
     "mcp": {},
     "aliases": [
-     "deepseek-v4.1-flash-ist-das-2.00bpw"
+     "deepseek-v4.1-flash-ist-das-2.00bpw",
+     "deepseek41 IST-DAS-2.00bpw"
     ],
     "api_key": "<KEY>",
     "effort_position": "end"
@@ -242,8 +248,10 @@
      "STRATA_DS4_SLOT_DIR": "<ROOT>/install/ds4-slots",
      "STRATA_DS4_SLOT_GB": "2",
      "STRATA_DS4_SLOT_KEEP": "1",
+     "STRATA_HP_LIGHTCONE": "1",
      "STRATA_REQUIRE_Q36_KV": "0",
-     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0"
+     "STRATA_REQUIRE_Q36_PRIVATE_CACHE": "0",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }

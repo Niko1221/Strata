@@ -1,8 +1,17 @@
+#include "native_attention_bridge.hpp"
 // adapters/upstream/native_attention_bridge.cpp - Native attention & cache bridge isolating Cl(8,0) Spin8 & TurboQuant
 #include <cstdint>
 #include <string>
 
 namespace strata::adapters {
+
+std::optional<qwen38::KvMode> native_turbo_mode(std::string_view name) {
+    using qwen38::KvMode;
+    if (name == "f16_turbo2") return KvMode::f16_turbo2;
+    if (name == "f16_turbo3") return KvMode::f16_turbo3;
+    if (name == "f16_turbo4") return KvMode::f16_turbo4;
+    return std::nullopt;
+}
 
 struct AttentionFeatureMatrix {
     bool supports_spin8_triality    = false;
@@ -23,7 +32,7 @@ inline AttentionFeatureMatrix get_backend_feature_matrix(const std::string& back
         matrix.supports_dsv41_shared_attn = true;
     } else if (backend_id == "prism") {
         matrix.supports_spin8_triality = false;
-        matrix.supports_turboquant_tq4 = true; // PQ2_0 Bonsai support
+        matrix.supports_turboquant_tq4 = false; // PQ2_0 weights do not imply Turbo V support
         matrix.supports_dsv41_shared_attn = false;
     }
     return matrix;

@@ -1362,8 +1362,10 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
 }
 
 #ifndef FNX_LAB_LIB
+#include "../src/projection.hpp"
 int main(int argc, char** argv) {
     try {
+        fnx::parse_projection(argc, argv);
         if (!args_ok(argc, argv)) return 2;   // before the model's minutes of loading
         fnx::Model m(argv[1]);
         return fnx_run_cmd(&m, argc, argv);

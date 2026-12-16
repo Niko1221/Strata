@@ -1,6 +1,7 @@
 // engine/src/inkling2/ink_main.cpp - Standalone `strata-inkling` Shape-Engine Binary for Inkling-2-Mini (.strata v1.1)
 // Supports: --version, --info, --export-tokenizer, --selfcheck, --bench (--parallel 1|4|8|32|64), --kld-eval, --serve, and direct CLI generation.
 // MIT License - Copyright (c) 2026 Strata contributors
+#include "../ink_l32_project.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1049,6 +1050,15 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
 }
 
 int main(int argc, char** argv) {
+#ifdef INKLING_ENABLE_CUDA
+    constexpr bool project_cuda = true;
+#else
+    constexpr bool project_cuda = false;
+#endif
+    if (!strata::inkling_l32::parse(argc, argv, project_cuda, true)) {
+        std::fprintf(stderr, "invalid or unsupported control vector: CUDA direct generation only; require --control-vector-scaled FILE:SCALE --control-vector-layer-range START END --cvec-mode project\n");
+        return 2;
+    }
 #if defined(__linux__) && defined(INKLING_ENABLE_HIP)
     if (const std::string nb = strata::platform::numa_balancing::keep_scanner_off(); !nb.empty()) {
         std::fprintf(stderr, "%s\n", nb.c_str());
@@ -1404,6 +1414,14 @@ int main(int argc, char** argv) {
                 cfg.bopts.layer_split.c_str());
 #endif
 
+    if (!strata::inkling_l32::options.path.empty() &&
+        (cfg.force_cpu || cfg.bopts.gpus != 1 || !cfg.bopts.layer_split.empty() ||
+         !tkl_calib.empty() || !tgen_in.empty() || !tkl_corpus.empty() || !kld_ref.empty() ||
+         !dump_ref.empty() || ring_check_stride > 0 || batch_check_n > 0 || spec_check_n > 0 ||
+         std::getenv("STRATA_INK_TAIL_SKIP"))) {
+        std::fprintf(stderr, "control vector requires single-GPU CUDA direct generation without tail skip\n");
+        return 2;
+    }
     if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
     if (mode_export) return cmd_export_tokenizer(export_file, export_dir);
     if (mode_selfcheck) return cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts);
@@ -1455,6 +1473,10 @@ int main(int argc, char** argv) {
     }
 
     auto backend = make_default_backend(cfg.force_cpu, &cfg.bopts);
+    if (!strata::inkling_l32::options.path.empty() && std::string(backend->backend_name()) != "cuda") {
+        std::fprintf(stderr, "control vector requires CUDA\n");
+        return 2;
+    }
     if (!cfg.bopts.expert_cache_dir.empty() && std::string(backend->backend_name()) != "cuda") {
         std::fprintf(stderr, "init: --expert-cache-dir requires CUDA\n");
         if (mode_serve) proto("ERR init: --expert-cache-dir requires CUDA");
