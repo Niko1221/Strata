@@ -167,6 +167,8 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
+# Opt-in target-specific optimizations (default OFF: upstream default builds stay bit-identical).
+option(STRATA_CPU_OPT_ZNVER3 "Opt-in AMD Zen 3 (Ryzen 5000) tuning for AVX2 CPU kernels (znver3 scheduling, BMI2, FMA)" OFF)
 if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   message(FATAL_ERROR "STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP are separate backends; enable only one")
 endif()

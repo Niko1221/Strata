@@ -1041,6 +1041,39 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
             std::fprintf(stderr, "strata cpu pool: NUMA split off: %s\n", plan.why.c_str());
         }
     }
+    // STRATA_POOL_CCD_LOCAL=1 (opt-in, default OFF): two cacheline-isolated work queues with work-stealing for dual-CCD CPUs (e.g. Ryzen 9 5950X).
+    if (numa_n_ == 0 && n_ >= 4) {
+        const char* cv = std::getenv("STRATA_POOL_CCD_LOCAL");
+        if (cv != nullptr && cv[0] == '1') {
+            ccd_on_ = true;
+            wccd_.assign((size_t) n_, 0);
+            hccd_ = 0;
+            if (pinned_ && (int) topo_.worker_cores.size() >= n_) {
+                std::vector<std::pair<int, int>> order;   // (core_id, thread_id; -1 = host)
+                order.reserve((size_t) n_ + 1);
+                for (int j = 0; j < n_; ++j) order.emplace_back(topo_.worker_cores[(size_t) j], j);
+                if (host_works_ && topo_.host_core >= 0) order.emplace_back(topo_.host_core, -1);
+                std::stable_sort(order.begin(), order.end(),
+                                 [](const auto& a, const auto& b) { return a.first < b.first; });
+                const size_t half = order.size() / 2;
+                for (size_t k = 0; k < order.size(); ++k) {
+                    const int q = k < half ? 0 : 1;
+                    if (order[k].second < 0) hccd_ = q;
+                    else wccd_[(size_t) order[k].second] = q;
+                }
+            } else {
+                const int half = (n_ + (host_works_ ? 1 : 0)) / 2;
+                for (int j = 0; j < n_; ++j)
+                    wccd_[(size_t) j] = (j + (host_works_ ? 1 : 0)) < half ? 0 : 1;
+            }
+            ccd_map_.reserve((size_t) kMaxTasks);
+            int cnt[2] = {0, 0};
+            for (int q : wccd_) ++cnt[q];
+            if (host_works_) ++cnt[hccd_];
+            std::fprintf(stderr, "strata cpu pool: CCD-local queues on (STRATA_POOL_CCD_LOCAL=1): ccd0=%d threads, ccd1=%d threads\n",
+                         cnt[0], cnt[1]);
+        }
+    }
     if (n_workers > 0) {
         // recommend, never force: a count above what this CPU uses well runs as configured, with a plain warning
         // (STRATA_NUMA_SPLIT on: workers on the other socket are the point, that case is not warned about)
@@ -1216,6 +1249,20 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
     }
 }
 
+int ExpertPool::claim_ccd(uint32_t epoch, int q) {
+    CcdSync& cs = ccd_[q];
+    uint64_t h = cs.head.load(std::memory_order_acquire);
+    for (;;) {
+        if ((uint32_t) (h >> 32) != epoch) return -1;               // not this batch, or not a CCD-local batch
+        const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
+        if (i >= n) return -1;                                       // this CCD queue is exhausted
+        if (cs.head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            const int idx = cs.base + (int) i;
+            return ccd_mapped_ ? (int) ccd_map_[(size_t) idx] : idx;
+        }
+    }
+}
+
 bool ExpertPool::pf_acked() const {
     for (int i = 0; i < n_; ++i)
         if ((int32_t) (wack_[(size_t) i].load(std::memory_order_acquire) - pf_epoch_) < 0) return false;   // (epochs wrap: the difference decides)
@@ -1269,6 +1316,7 @@ uint32_t ExpertPool::begin_batch(int n) {
     // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
     const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
     if (numa_phase()) {
+        ccd_batch_ = false;
         // every slice's head, even a slice with no task, and never `head_`: for this epoch only the slice heads
         // carry `e`, so a claim on `head_` fails, and every head left from an earlier batch is exhausted (pool.hpp)
         for (int k = 0; k < numa_n_; ++k) {
@@ -1278,7 +1326,45 @@ uint32_t ExpertPool::begin_batch(int n) {
             ns.head.store(pack_head(e, (uint32_t) ns.tasks, 0), std::memory_order_release);
         }
         pub_ns_ = now_ns();
+    } else if (ccd_on_ && !per_worker_ && mode_ != 0 && n >= 2 && !(mode_ == 7 && dep_nb_ < 2)) {
+        ccd_batch_ = true;
+        int c0 = 0, c1 = 0;
+        if (mode_ == 7) {
+            // Partition by expert so each expert's gate/up tasks sit strictly before its down tasks in the same CCD queue.
+            // This keeps SplitBufMulti L3-local per CCD and guarantees zero deadlock even under cross-CCD stealing.
+            ccd_mapped_ = true;
+            if ((int) ccd_map_.size() < n) ccd_map_.resize((size_t) n);
+            const int e_split = dep_nb_ / 2;
+            const int ngu = dep_nb_ * dep_k_gu_;
+            int pos = 0;
+            ccd_[0].base = 0;
+            for (int ex = 0; ex < e_split; ++ex)
+                for (int p = 0; p < dep_k_gu_; ++p) ccd_map_[(size_t) pos++] = (uint16_t) (ex * dep_k_gu_ + p);
+            for (int ex = 0; ex < e_split; ++ex)
+                for (int p = 0; p < dep_k_dn_; ++p) ccd_map_[(size_t) pos++] = (uint16_t) (ngu + ex * dep_k_dn_ + p);
+            c0 = pos;
+            ccd_[1].base = c0;
+            for (int ex = e_split; ex < dep_nb_; ++ex)
+                for (int p = 0; p < dep_k_gu_; ++p) ccd_map_[(size_t) pos++] = (uint16_t) (ex * dep_k_gu_ + p);
+            for (int ex = e_split; ex < dep_nb_; ++ex)
+                for (int p = 0; p < dep_k_dn_; ++p) ccd_map_[(size_t) pos++] = (uint16_t) (ngu + ex * dep_k_dn_ + p);
+            c1 = pos - c0;
+        } else {
+            ccd_mapped_ = false;
+            c0 = n / 2;
+            c1 = n - c0;
+            ccd_[0].base = 0;
+            ccd_[1].base = c0;
+        }
+        ccd_[0].count = c0;
+        ccd_[1].count = c1;
+        ccd_[0].done.store(0, std::memory_order_relaxed);
+        ccd_[1].done.store(0, std::memory_order_relaxed);
+        ccd_[0].head.store(pack_head(e, (uint32_t) c0, 0), std::memory_order_release);
+        ccd_[1].head.store(pack_head(e, (uint32_t) c1, 0), std::memory_order_release);
     } else {
+        ccd_batch_ = false;
+        ccd_mapped_ = false;
         done_.store(0, std::memory_order_relaxed);
         head_.store(pack_head(e, (uint32_t) n, 0), std::memory_order_release);
     }
@@ -1329,6 +1415,8 @@ void ExpertPool::wait_done(int n) {
         uint32_t d = 0;
         if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
             for (int k = 0; k < numa_n_; ++k) d += nsync_[(size_t) k].done.load(std::memory_order_acquire);
+        else if (ccd_batch_)
+            d = ccd_[0].done.load(std::memory_order_acquire) + ccd_[1].done.load(std::memory_order_acquire);
         else
             d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
@@ -1426,12 +1514,22 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         return;
     }
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
+    const int my_ccd = !ccd_on_ ? 0 : (id >= 0 ? wccd_[(size_t) id] : hccd_);
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
         int ci = numa_n_ > 0 ? claim_slice(epoch, s) : -1;
         const bool sliced = ci >= 0;
-        if (!sliced) ci = claim(epoch);
+        int done_ccd = -1;
+        if (!sliced && ccd_on_) {
+            ci = claim_ccd(epoch, my_ccd);
+            if (ci >= 0) done_ccd = my_ccd;
+            else {
+                ci = claim_ccd(epoch, 1 - my_ccd);
+                if (ci >= 0) done_ccd = 1 - my_ccd;
+            }
+        }
+        if (!sliced && done_ccd < 0) ci = claim(epoch);
         if (ci < 0) break;
         const uint32_t i = (uint32_t) ci;
         const bool dg_task = diag_pool_on() && mode_ >= 5;
@@ -1505,6 +1603,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             // the slice's last task stamps its drain time; read by the host once this thread has parked again
             if (ns.done.fetch_add(1, std::memory_order_release) + 1 == t)
                 ns.drained_ns.store(now_ns(), std::memory_order_relaxed);
+        } else if (done_ccd >= 0) {
+            ccd_[done_ccd].done.fetch_add(1, std::memory_order_release);
         } else {
             done_.fetch_add(1, std::memory_order_release);
         }
