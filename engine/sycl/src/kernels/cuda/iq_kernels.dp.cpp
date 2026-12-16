@@ -8828,12 +8828,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                          (unsigned)gy);
     const int em0 = exp_mode();
     const int kqp_gu_ln = ((L.gu_type == 12 || L.gu_type == 13) ? kq_gu_lanes() : gu_lanes());
-    const bool kqp_fused_gu = !v1 && L.had_block == 0 && (L.n_ff % 32 == 0) &&
-                              !g_old_kernels && !g_split_multi && g_kq_split &&
-                              (kqp_gu_ln == 8 || kqp_gu_ln == 16) &&
-                              g_exp_phase != 2 && g_exp_phase != 3 && kqp_b70_gu_type_ok(L.gu_type) &&
-                              kqp_b70_active(s->get_device()) && env_on("STRATA_KQP_B70_FUSED_GU");
-    const bool kqp_unfused_sg16_gu = !kqp_fused_gu && !v1 &&
+    // SLM-fused GU regressed vs zero-SLM unfused SG16 on Arc Pro B70 (--kqbench: 114 vs 82 us on Q4_K);
+    // keep unfused SG16 as the active STRATA_KQP_B70 path for {Q2_K, IQ4_XS, Q2_0}.
+    const bool kqp_fused_gu = false;
+    const bool kqp_unfused_sg16_gu = !v1 &&
                                      !g_old_kernels && !g_split_multi && g_kq_split &&
                                      (kqp_gu_ln == 8 || kqp_gu_ln == 16) &&
                                      g_exp_phase != 2 && g_exp_phase != 3 && kqp_b70_gu_type_ok(L.gu_type) &&
