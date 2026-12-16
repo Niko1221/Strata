@@ -389,7 +389,7 @@ class Qwen4Dflash2ReasonTests(unittest.TestCase):
             cases = {("cuda", "sm_61"): qwen4_family.DF2_REASON_OLD_NVIDIA, ("cuda", "sm_70"): qwen4_family.DF2_REASON_OLD_NVIDIA,
                      ("cuda", "sm_120"): qwen4_family.DF2_REASON_ENGINE, ("cuda", None): qwen4_family.DF2_REASON_ENGINE,
                      ("hip", "gfx1030"): qwen4_family.DF2_REASON_AMD, ("hip", "gfx1100"): qwen4_family.DF2_REASON_AMD,
-                     ("metal", None): qwen4_family.DF2_REASON_MAC, ("sycl", None): qwen4_family.DF2_REASON_ENGINE}
+                     ("metal", None): qwen4_family.DF2_REASON_ENGINE, ("sycl", None): qwen4_family.DF2_REASON_ENGINE}     # Mac: MAC-DF2, only an old engine says no
             for (be, arch), want in cases.items():
                 for build in ("GSQ-RCO-Q4_K_S", "UD-Q4_K_XL", "Compact"):
                     self.assertEqual(qwen4_family.dflash2_reason(build, be, [arch] if arch else None), want, (build, be, arch))

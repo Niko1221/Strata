@@ -1281,7 +1281,7 @@ def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
 #: The lines follow the gates only (drafting.qwen4_arch_ok and the engine's capability): when a gate opens for a card class (AMD per gfx class,
 #: the Mac, older NVIDIA), dflash2_ready turns True there and the line is gone without an edit here.
 DF2_REASON_AMD = "DFlash2 isn't on this AMD card yet."
-DF2_REASON_MAC = "DFlash2 isn't on Mac yet."
+DF2_REASON_MAC = "DFlash2 isn't on Mac yet."                    # not returned since MAC-DF2 (a Mac without it has an old engine: DF2_REASON_ENGINE); kept for the app's df28 text
 DF2_REASON_OLD_NVIDIA = "DFlash2 isn't tested on cards older than the RTX 20 series yet."
 DF2_REASON_ENGINE = "This engine can't run DFlash2 yet; update the engine."
 DF2_REASON_OTHER = "DFlash2 isn't available on this card yet."
@@ -1296,7 +1296,7 @@ def dflash2_reason(build, backend=None, archs=None, components=None) -> str | No
     from strata_control import drafting
     be = str(backend or "cuda").strip().lower()
     if be == "metal":
-        return DF2_REASON_MAC
+        return DF2_REASON_ENGINE                         # MAC-DF2 (0.2.33): every Mac passes the gate; only a Mac engine without the Qwen4 geometry marker (before 0.1.83) cannot run it
     if be == "hip":
         return DF2_REASON_AMD
     if be == "cuda":
