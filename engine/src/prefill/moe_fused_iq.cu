@@ -28,6 +28,7 @@
 #include "strata/prefill/fused_tq_hip.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/kqp_cuda.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
@@ -160,6 +161,7 @@ constexpr int T_IQ2_XXS = (int) strata::quant::Type::IQ2_XXS, T_IQ2_XS = (int) s
               //   sum w x = d_x (d_w sum q a + m_w sum a):
               // the activation blocks carry sum a per 32 values in their eight spare bytes (quant_act_nat_kernel and
               // the H epilogue write it for every path; no other format reads it)
+              T_Q2_K = (int) strata::quant::Type::Q2_K, T_Q3_K = (int) strata::quant::Type::Q3_K,
               T_Q4_K = (int) strata::quant::Type::Q4_K, T_Q5_K = (int) strata::quant::Type::Q5_K, T_Q5_0 = (int) strata::quant::Type::Q5_0, T_Q5_1 = (int) strata::quant::Type::Q5_1, T_Q8_0 = (int) strata::quant::Type::Q8_0,
               // CUDA opt-in (STRATA_PF_FUSED_Q6K=1): UD-Q6_K_XL's gate/up (47 layers; UD-Q5_K_XL's one Q6_K layer): w = d sc (q - 32), an
               // int8 scale per 16 values, no minimum
@@ -190,7 +192,8 @@ __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_
 __host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
-              sizeof(block_iq4_nl) == 18 && sizeof(block_iq1_m) == 56 && sizeof(block_q2_0) == 18 && sizeof(block_q4_K) == 144 &&
+              sizeof(block_iq4_nl) == 18 && sizeof(block_iq1_m) == 56 && sizeof(block_q2_0) == 18 &&
+              sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110 && sizeof(block_q4_K) == 144 &&
               sizeof(block_q5_K) == 176 && sizeof(block_q5_0) == 22 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34 &&
               sizeof(block_q6_K) == 210 && sizeof(block_nvfp4) == 36,
               "the block layouts this file decodes");
@@ -198,13 +201,13 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ1_M ? 56 : t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
-         : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_0 ? 22 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
+         : t == T_IQ4_XS ? 136 : t == T_Q2_K ? 84 : t == T_Q3_K ? 110 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_0 ? 22 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
          : t == T_Q6_K ? 210 : t == T_NVFP4 ? 36 : t == T_TQ2_T ? 34 : t == T_TQK6 ? 26 : t == T_TQK7 ? 30 : 18;
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
 __host__ __device__ constexpr int raw_words(int t) {
-    return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_0 ? 6 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : t == T_TQ2_T ? 4 : 5;
+    return t == T_Q2_K ? 10 : t == T_Q3_K ? 18 : t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_0 ? 6 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : t == T_Q6_K ? 18 : t == T_TQ2_T ? 4 : 5;
 }
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ1_M || t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K || t == T_NVFP4; }
 __host__ __device__ constexpr int grid_bytes(int t) {
@@ -227,17 +230,17 @@ __host__ __device__ constexpr bool sw_on(int t, bool gu) {
 #else
     // (the K-quant downs: Q5_K / Q6_K rows of 256-value super-blocks, i.e. a K that is a multiple of 256 - Qwen3.6's n_ff 512; the Flash-Next geometry (640) has none; the K-quant gate/up Q4_K / Q5_K:
     // their K is the model width, 2,560 / 2,048 = 10 / 8 super-blocks)
-    return gu ? (t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q4_K || t == T_Q5_K)
-              : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS) && D_ROWS_K % 256 == 0));
+    return gu ? (t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q2_K || t == T_Q3_K || t == T_Q4_K || t == T_Q5_K)
+              : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q2_K || t == T_Q3_K || t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS) && D_ROWS_K % 256 == 0));
 #endif
 }
 __host__ __device__ constexpr bool sw_inst(int t, bool gu, int ww, int nt, bool f16) { return sw_on(t, gu) && ww == 2 && nt == THREADS && !f16; }
 // the 32-value-block formats (two blocks a 64-value stage), gate/up (Q8_0) or down
 __host__ __device__ constexpr bool sw_b32(int t) { return t == T_IQ4_NL || t == T_Q5_0 || t == T_Q8_0; }
 // the gate/up formats whose block spans 256 values (the kernel's GU256: one block per four stages)
-// (a K-quant down with K a multiple of 256 walks its super-blocks the same way: Q5_K / Q6_K)
+// (a K-quant down with K a multiple of 256 walks its super-blocks the same way: Q2_K / Q3_K / Q5_K / Q6_K)
 __host__ __device__ constexpr bool sw_gu256(int t, bool gu) {
-    return (gu || ((t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS) && D_ROWS_K % 256 == 0)) && t != T_Q2_0 && t != T_Q8_0 && t != T_NVFP4 && !is_tq(t);
+    return (gu || ((t == T_Q2_K || t == T_Q3_K || t == T_Q5_K || t == T_Q6_K || t == T_IQ4_XS) && D_ROWS_K % 256 == 0)) && t != T_Q2_0 && t != T_Q8_0 && t != T_NVFP4 && !is_tq(t);
 }
 // stages a slot: a whole 256-value block (gate/up i-quants), else two (four 32-value blocks; the Q6_K gate/up and the Q5_K / Q6_K downs: half a super-block)
 __host__ __device__ constexpr int sw_spb(int t, bool gu) { return sw_gu256(t, gu) && t != T_Q6_K && t != T_Q5_K ? 4 : 2; }
@@ -531,6 +534,24 @@ __device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uin
 __device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
     return ((uintptr_t) p & 3) == 0 ? *(const uint32_t*) p : ld32(p);
 }
+// Q3_K signed 6-bit scale (-32..31) for 16-element half a (0..15) from block_q3_K::scales[12] (bp + 96)
+__device__ __forceinline__ int q3k_scale_byte(const uint8_t* sc, int a) {
+    const int lo = (sc[a & 7] >> (4 * (a >> 3))) & 0xF;
+    const int hi = (sc[8 + (a & 3)] >> (2 * (a >> 2))) & 0x3;
+    return (lo | (hi << 4)) - 32;
+}
+// Exact 4-lane packed fold for Q3_K: input r4 has 4 bytes = q + 4 (0..7), output has 4 signed int8 bytes = -s * q in [-128, 124]
+// (avoids int8 overflow at (-32)*(-4) = +128; accumulate INT32 via mma32 and negate once via -d).
+__device__ __forceinline__ uint32_t fold3_u32(uint32_t r4, int s) {
+    const uint32_t a = static_cast<uint32_t>(s < 0 ? -s : s);
+    const uint32_t flip = s < 0 ? 0u : 0x07070707u;
+    const uint32_t bias = 0x01010101u * (128u - (s < 0 ? 4u : 3u) * a);
+    return (((r4 ^ flip) * a) + bias) ^ 0x80808080u;
+}
+// Exact 4-lane packed fold for Q2_K: output has 4 signed int8 bytes = (scale & 15) * q in [0, 45].
+__device__ __forceinline__ uint32_t fold2_u32(uint32_t lo4, uint32_t scale) {
+    return (lo4 & 0x03030303u) * (scale & 15u);
+}
 template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[NW]) {
     static_assert(NW >= raw_words(T), "raw words");
     if constexpr (T == T_IQ1_M) {
@@ -566,6 +587,24 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
 #pragma unroll
         for (int k = 0; k < 4; ++k) w[k] = ld32a(bp + 4 + 16 * ib + 4 * k);
         w[4] = ld16(bp + 2 * ib);
+    } else if constexpr (T == T_Q2_K) {
+        // block_q2_K (84 bytes): scales[16] at 0, qs[64] at 16, half d at 80, half dmin at 82
+        const uint8_t* q = bp + 16 + 32 * (ib >> 2);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = ld32a(q + 4 * k);
+        w[8] = ld32a(bp + 80);
+        w[9] = ld16(bp + 2 * ib) | ((uint32_t) (ib & 3) << 16);
+    } else if constexpr (T == T_Q3_K) {
+        // block_q3_K (110 bytes): hmask[32] at 0, qs[64] at 32, scales[12] at 96, half d at 108
+        const uint8_t* q = bp + 32 + 32 * (ib >> 2);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = ld32a(q + 4 * k);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[8 + k] = ld32a(bp + 4 * k);
+        const int sc0 = q3k_scale_byte(bp + 96, 2 * ib);
+        const int sc1 = q3k_scale_byte(bp + 96, 2 * ib + 1);
+        w[16] = ld16(bp + 108) | ((uint32_t) (uint8_t) (int8_t) sc0 << 16) | ((uint32_t) (uint8_t) (int8_t) sc1 << 24);
+        w[17] = (uint32_t) ib;
     } else if constexpr (T == T_Q4_K || T == T_Q5_K) {
         // qs: 32 bytes of the sub-block pair (ib / 2), the nibble chosen in convert; w[8] = d | dmin << 16; w[9]: the
         // scale/min bytes (get_scale_min_k4's: ib < 4: sc[ib], sc[ib + 4]; else sc[ib + 4], sc[ib - 4], sc[ib]), ib << 24
@@ -685,7 +724,34 @@ template <int T, class L, int NW> __device__ __forceinline__ void load_unit_l(L&
 template <int T, int NW>
 __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* grid, const uint32_t (&kv)[4],
                                         uint32_t (&q)[8], float& s0, float& s1, const uint4* sgn = nullptr) {
-    if constexpr (T == T_Q4_K || T == T_Q5_K) {
+    if constexpr (T == T_Q2_K) {
+        // Q2_K exact packed fold: q[k] = (sc_half & 15) * code in [0, 45]; s0 = d; s1 packs half dmin | m0<<16 | m1<<20
+        const int sh = 2 * (int) ((w[9] >> 16) & 3u);
+        const uint32_t sc0 = w[9] & 0xFu, m0 = (w[9] >> 4) & 0xFu;
+        const uint32_t sc1 = (w[9] >> 8) & 0xFu, m1 = (w[9] >> 12) & 0xFu;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) q[k] = fold2_u32(w[k] >> sh, sc0);
+#pragma unroll
+        for (int k = 4; k < 8; ++k) q[k] = fold2_u32(w[k] >> sh, sc1);
+        s0 = half_at(w[8]);
+        s1 = __uint_as_float((w[8] >> 16) | (m0 << 16) | (m1 << 20));
+    } else if constexpr (T == T_Q3_K) {
+        // Q3_K exact packed fold: q[k] = -s_half * (r4 - 4) in [-128, 124]; s0 = s1 = -d (negates once after INT32 mma32)
+        const int ib = (int) w[17], sh = 2 * (ib & 3);
+        const int sc0 = (int) (int8_t) ((w[16] >> 16) & 0xFFu);
+        const int sc1 = (int) (int8_t) ((w[16] >> 24) & 0xFFu);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t r4 = ((w[k] >> sh) & 0x03030303u) | (((w[8 + k] >> ib) & 0x01010101u) << 2);
+            q[k] = fold3_u32(r4, sc0);
+        }
+#pragma unroll
+        for (int k = 4; k < 8; ++k) {
+            const uint32_t r4 = ((w[k] >> sh) & 0x03030303u) | (((w[8 + k] >> ib) & 0x01010101u) << 2);
+            q[k] = fold3_u32(r4, sc1);
+        }
+        s0 = s1 = -half_at(w[16]);
+    } else if constexpr (T == T_Q4_K || T == T_Q5_K) {
         const int ib = (int) (w[9] >> 24), sh = 4 * (ib & 1);
         uint32_t sc, mn;
         if (ib < 4) { sc = w[9] & 63; mn = (w[9] >> 8) & 63; }
@@ -996,6 +1062,52 @@ template <> __device__ __forceinline__ void kq_lean_expand<T_Q6_K>(const uint32_
     }
     f[16] = w[12];
     f[17] = w[13];
+}
+template <> __host__ __device__ constexpr int kq_lean_words<T_Q2_K>() { return 6; }
+template <> __device__ __forceinline__ void kq_lean_load<T_Q2_K>(const uint8_t* bp, int ib, int uj, uint32_t (&w)[6]) {
+    const uint8_t* q = bp + 16 + 32 * (ib >> 2) + 16 * uj;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = ld32a(q + 4 * k);
+    w[4] = ld32a(bp + 80);
+    w[5] = ld16(bp + 2 * ib) | ((uint32_t) (ib & 3) << 16);
+}
+template <> __device__ __forceinline__ void kq_lean_expand<T_Q2_K>(const uint32_t (&w)[6], int uj, uint32_t (&f)[raw_words(T_Q2_K)]) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t o = __shfl_xor_sync(0xffffffffu, w[k], 1);
+        f[k] = uj ? o : w[k];
+        f[4 + k] = uj ? w[k] : o;
+    }
+    f[8] = w[4];
+    f[9] = w[5];
+}
+template <> __host__ __device__ constexpr int kq_lean_words<T_Q3_K>() { return 10; }
+template <> __device__ __forceinline__ void kq_lean_load<T_Q3_K>(const uint8_t* bp, int ib, int uj, uint32_t (&w)[10]) {
+    const uint8_t* q = bp + 32 + 32 * (ib >> 2) + 16 * uj;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = ld32a(q + 4 * k);
+    const int sc0 = q3k_scale_byte(bp + 96, 2 * ib);
+    const int sc1 = q3k_scale_byte(bp + 96, 2 * ib + 1);
+    w[4] = ld16(bp + 108) | ((uint32_t) (uint8_t) (int8_t) sc0 << 16) | ((uint32_t) (uint8_t) (int8_t) sc1 << 24);
+    w[5] = (uint32_t) ib;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w[6 + k] = ld32a(bp + 16 * uj + 4 * k);
+}
+template <> __device__ __forceinline__ void kq_lean_expand<T_Q3_K>(const uint32_t (&w)[10], int uj, uint32_t (&f)[raw_words(T_Q3_K)]) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t o = __shfl_xor_sync(0xffffffffu, w[k], 1);
+        f[k] = uj ? o : w[k];
+        f[4 + k] = uj ? w[k] : o;
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t o = __shfl_xor_sync(0xffffffffu, w[6 + k], 1);
+        f[8 + k] = uj ? o : w[6 + k];
+        f[12 + k] = uj ? w[6 + k] : o;
+    }
+    f[16] = w[4];
+    f[17] = w[5];
 }
 #endif
 
@@ -2720,6 +2832,14 @@ struct DevInfo {
     bool nvfp4 = false; // the NVFP4 kernels (gate/up and down) are set up on this sm_80+ card (whether a layer takes them: native_supported)
     int occ_nvfp4_gu = 1, occ_nvfp4_d = 1;   // their blocks per multiprocessor (their own)
     bool dm16_q5k = false, dm16_q6k = false, dm16_q4k = false;
+    // STRATA_KQP_CUDA=1 (sm_86 / sm_89 / sm_120): independent stage capabilities for GSQ-RCO K-quant / Q2_0 layers
+    bool kqp_active = false;
+    bool kqp_q2k_gu = false, kqp_q2k_d = false;
+    bool kqp_q3k_gu = false, kqp_q3k_d = false;
+    bool kqp_q20_gu = false;
+    int occ_kqp_q2k_gu = 1, occ_kqp_q2k_d = 1;
+    int occ_kqp_q3k_gu = 1, occ_kqp_q3k_d = 1;
+    int occ_kqp_q20_gu = 1;
 #endif
 };
 std::mutex g_mu;
@@ -3096,6 +3216,38 @@ const DevInfo& dev_info() {
         d.tq = true;
         d.occ_tq_gu = og;
         d.occ_tq_d = od;
+    }
+    if constexpr (kKqDownGeo) {
+        if (d.ok && !d.t75 && strata::core::kqp_cuda_fast_dev(dev)) {
+            d.kqp_active = true;
+            if (!d.kq) {
+                int o4 = 1 << 20;
+                if (setup_one<T_Q4_K, true>(o4) && setup_one<T_Q5_K, true>(o4)) {
+                    d.kq = true;
+                    d.occ_kq = o4;
+                }
+            }
+            if (!d.kqd4) {
+                int o4d = 1 << 20;
+                if (setup_one<T_Q4_K, false>(o4d)) {
+                    d.kqd4 = true;
+                    d.occ_kqd4 = o4d;
+                    d.dm16_q4k = setup_dm16<T_Q4_K>();
+                }
+            }
+            if (d.q2n) {
+                d.kqp_q20_gu = true;
+                d.occ_kqp_q20_gu = d.occ;
+            } else if (int o20 = 1 << 20; setup_one<T_Q2_0, true>(o20)) {
+                d.kqp_q20_gu = true;
+                d.occ_kqp_q20_gu = o20;
+            }
+            if (int o2g = 1 << 20; setup_one<T_Q2_K, true>(o2g)) { d.kqp_q2k_gu = true; d.occ_kqp_q2k_gu = o2g; }
+            if (int o2d = 1 << 20; setup_one<T_Q2_K, false>(o2d)) { d.kqp_q2k_d = true; d.occ_kqp_q2k_d = o2d; }
+            if (int o3g = 1 << 20; setup_one<T_Q3_K, true>(o3g)) { d.kqp_q3k_gu = true; d.occ_kqp_q3k_gu = o3g; }
+            if (int o3d = 1 << 20; setup_one<T_Q3_K, false>(o3d)) { d.kqp_q3k_d = true; d.occ_kqp_q3k_d = o3d; }
+            cudaGetLastError();
+        }
     }
     // NVFP4 (ModelOpt packs: gate/up and down both NVFP4): 64-value blocks, a scale per 16 values on the per-16 path, the per-expert scales on the FP32 products.  Set up on every
     // sm_80+ card; native_supported decides which layers take it (STRATA_PF_FUSED=1 as given or as a build without MMQ sets it, STRATA_PREFILL_NVFP4 unset or w4a8).
@@ -3539,6 +3691,80 @@ int launch_ww(const Batch& b, const NativeGeom& g, int64_t n, int n_expert, bool
 #endif
     return pick_ww(n, n_expert, staged, wide, kq);
 }
+// STRATA_KQP_CUDA=1: single source of truth for independent GU & Down stage capabilities (used by native_supported and experts_native_kqp).
+struct KqpStageCaps {
+    int gu_occ = 0;
+    int d_occ = 0;
+    bool ok() const { return gu_occ > 0 && d_occ > 0; }
+};
+KqpStageCaps kqp_stage_caps(const DevInfo& d, int gu_type, int d_type) {
+    KqpStageCaps c{};
+    if constexpr (!kKqDownGeo) {
+        (void) d; (void) gu_type; (void) d_type;
+        return c;
+    }
+    if (!d.kqp_active || !d.ok || d.t75 || d.occ_nt > 0 || d.ws) return c;
+    switch (gu_type) {
+        case T_Q2_0:   c.gu_occ = d.kqp_q20_gu ? d.occ_kqp_q20_gu : 0; break;
+        case T_Q2_K:   c.gu_occ = d.kqp_q2k_gu ? d.occ_kqp_q2k_gu : 0; break;
+        case T_Q3_K:   c.gu_occ = d.kqp_q3k_gu ? d.occ_kqp_q3k_gu : 0; break;
+        case T_Q4_K:
+        case T_Q5_K:   c.gu_occ = d.kq ? d.occ_kq : 0; break;
+        case T_IQ4_XS: c.gu_occ = d.occ; break;
+        default:       c.gu_occ = 0; break;
+    }
+    switch (d_type) {
+        case T_Q2_0:   c.d_occ = d.occ; break;
+        case T_Q2_K:   c.d_occ = d.kqp_q2k_d ? d.occ_kqp_q2k_d : 0; break;
+        case T_Q3_K:   c.d_occ = d.kqp_q3k_d ? d.occ_kqp_q3k_d : 0; break;
+        case T_Q4_K:   c.d_occ = d.kqd4 ? d.occ_kqd4 : 0; break;
+        case T_IQ4_XS: c.d_occ = d.iq4xs_d ? d.occ_iq4xs_d : 0; break;
+        default:       c.d_occ = 0; break;
+    }
+    return c;
+}
+void experts_native_kqp(const DevInfo& d, const KqpStageCaps& caps, const Batch& b, const NativeGeom& g, int n_expert,
+                        int64_t n, const void* scratch, const void* xa, const int32_t* src, void* ha, float* dm,
+                        void* stream, bool dm16_want, bool& dm16_used) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const Tables tb = tables(const_cast<void*>(scratch), n_expert);
+    const bool staged = sw_on(g.gu_type, true) || (kKqDownGeo && sw_on(g.d_type, false));
+    const bool wide = strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type) ||
+                      g.gu_type == T_Q2_K || g.gu_type == T_Q3_K || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K;
+    const int ww = launch_ww(b, g, n, n_expert, staged, wide, 0);
+    const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+    const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * caps.gu_occ);
+    const unsigned g_d  = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N  / weight_rows(ww)), (int64_t) d.sms * caps.d_occ);
+    switch (g.gu_type) {
+        case T_Q2_0:   launch<T_Q2_0,   true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+        case T_Q2_K:   launch<T_Q2_K,   true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+        case T_Q3_K:   launch<T_Q3_K,   true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+        case T_Q4_K:   launch<T_Q4_K,   true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+        case T_Q5_K:   launch<T_Q5_K,   true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+        case T_IQ4_XS: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+        default:
+            std::fprintf(stderr, "prefill fused experts (kqp): unsupported gate/up type %d\n", g.gu_type);
+            std::exit(1);
+    }
+    dbg_sync(s, "kqp gate/up", b, g.gu_type, g.d_type, n, n_expert, ww, g_gu);
+    switch (g.d_type) {
+        case T_Q2_0:   launch<T_Q2_0,   false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_Q2_K:   launch<T_Q2_K,   false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_Q3_K:   launch<T_Q3_K,   false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        case T_Q4_K: {
+            const bool d16 = dm16_want && d.dm16_q4k;
+            launch<T_Q4_K, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s, d16);
+            if (d16) dm16_used = true;
+            break;
+        }
+        case T_IQ4_XS: launch<T_IQ4_XS, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s); break;
+        default:
+            std::fprintf(stderr, "prefill fused experts (kqp): unsupported down type %d\n", g.d_type);
+            std::exit(1);
+    }
+    dbg_sync(s, "kqp down", b, g.gu_type, g.d_type, n, n_expert, ww, g_d);
+    ck(cudaGetLastError(), "experts_native_kqp");
+}
 #endif
 }  // namespace
 #if !defined(STRATA_FUSED_DECODE_ONLY)
@@ -3596,6 +3822,15 @@ bool native_supported(int gu_type, int d_type) {
     // the small-card prompt path (pf_fused_override.hpp) reads an unset STRATA_PF_FUSED as 1
     const int env = strata::prefill::pf_fused_env_effective(env_set, strata::prefill::pf_fused_override().load(std::memory_order_relaxed));
     if (off || env == 0) return false;
+    if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
+#if !defined(__HIPCC__)
+    if constexpr (kKqDownGeo) {
+        if (strata::core::kqp_cuda_fast()) {
+            const DevInfo& d = dev_info();
+            if (kqp_stage_caps(d, gu_type, d_type).ok()) return true;
+        }
+    }
+#endif
     bool covered = gu_covered(gu_type);
 #if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
     // The native W4A4 kernels are independent of W4A8 setup: a failed W4A8 occupancy check must not
@@ -3603,7 +3838,6 @@ bool native_supported(int gu_type, int d_type) {
     if (!covered && gu_type == T_NVFP4 && d_type == T_NVFP4) covered = strata::prefill::fp4_tc::wanted();
 #endif
     if (!covered) return false;
-    if (strata::prefill::pf_fused_override().load(std::memory_order_relaxed) == 0) return false;   // the small-card prompt path (pf_fused_override.hpp)
 #if !defined(__HIPCC__)
     if (iq_down_format(d_type)) {
         const DevInfo& d = dev_info();
@@ -3907,6 +4141,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
+    if constexpr (kKqDownGeo) {
+        if (d.kqp_active && strata::core::kqp_cuda_fast()) {
+            const KqpStageCaps caps = kqp_stage_caps(d, g.gu_type, g.d_type);
+            if (caps.ok()) {
+                experts_native_kqp(d, caps, b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, g_dm16_used);
+                return;
+            }
+        }
+    }
     const bool t75_missing = d.t75 && !t75_pair_ok(d, g.gu_type, g.d_type);   // (Turing: an instance that was not set up would fail to launch)
 #else
     constexpr bool t75_missing = false;

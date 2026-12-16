@@ -19,6 +19,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/kqp_cuda.hpp"
 #include "strata/core/r9700_q4.hpp"
 
 #include <cuda_fp16.h>
@@ -5707,7 +5708,8 @@ bool dense_i8_tc_q8_multi_mmvq(
         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
     }();
-    if (T <= 16 || T > 64 || T < min_t || n_in <= 0 || (n_in % 256) != 0 || x_q8_1 == nullptr) return false;
+    const int lo_t = strata::core::kqp_cuda_active() ? 9 : 17;
+    if (T < lo_t || T > 64 || T < min_t || n_in <= 0 || (n_in % 256) != 0 || x_q8_1 == nullptr) return false;
     if (w0 == nullptr || y0 == nullptr || n_out0 <= 0 || w1 == nullptr || y1 == nullptr || n_out1 <= 0) return false;
     const bool has2 = (w2 != nullptr);
     if (has2 && (y2 == nullptr || n_out2 <= 0)) return false;
@@ -5768,7 +5770,16 @@ bool dense_i8_tc_q8_multi_mmvq(
                     p0, y0, n_out0, b0, p1, y1, n_out1, b1, p2, y2, n_out2, xq, n_in, T);
             }
         } else {
-            if (T <= 24) {
+            if (T <= 16) {
+                if (cpmode == 2) {
+                    launch_pdl(dense_i8_tc_q8_swiz_cpasync_kernel<1, 8, 1, 2, 2, 4, true, true>,
+                               dim3((unsigned) tot), dim3(256), 0, s,
+                               p0, y0, n_out0, b0, p1, y1, n_out1, b1, p2, y2, n_out2, xq, n_in, T);
+                } else {
+                    dense_i8_tc_q8_swiz_cpasync_kernel<1, 8, 1, 2, 2, 4, false, true><<<(unsigned) tot, 256, 0, s>>>(
+                        p0, y0, n_out0, b0, p1, y1, n_out1, b1, p2, y2, n_out2, xq, n_in, T);
+                }
+            } else if (T <= 24) {
                 if (cpmode == 2) {
                     launch_pdl(dense_i8_tc_q8_swiz_cpasync_kernel<1, 8, 1, 3, 2, 4, true, true>,
                                dim3((unsigned) tot), dim3(256), 0, s,

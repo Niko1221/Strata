@@ -40,6 +40,7 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/kqp_cuda.hpp"
 #include "strata/core/peer_experts.hpp"
 #if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
@@ -3781,7 +3782,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 !loop_on &&
 #endif
                 strata::kernels::native_expert_sh9_enabled() &&
-                strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff)) {
+                strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff) &&
+                (n == 1 || ((lay_sh9.fmt[(size_t) l].gu_type != 10 && lay_sh9.fmt[(size_t) l].gu_type != 11 && lay_sh9.fmt[(size_t) l].gu_type != 42) &&
+                            (lay_sh9.fmt[(size_t) l].d_type != 10 && lay_sh9.fmt[(size_t) l].d_type != 11 && lay_sh9.fmt[(size_t) l].d_type != 42)))) {
                 const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
                                 *tsd = v.get("ffn_down_shexp.weight"), *tsgi = v.get("ffn_gate_inp_shexp.weight");
                 // REVIEW-NV S5: the SH9 kernels hard-code the shared expert as 2048 -> 512 -> 2048; check its shape, not only its type
@@ -4601,8 +4604,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+        const bool kqp_on = strata::core::kqp_cuda_active();
+        // Early head demand classification (STRATA_KQP_CUDA=1): when sampling/penalties/bias require full logits,
+        // skip the bitplane argmax pass up front so we do one full-logit pass instead of two head reads.
+        // Also enable Q5_K (type 13, GSQ-RCO-Q3_K_XXS) bitplane argmax for T >= 1 on greedy-only windows.
+        const bool kqp_demand_full = kqp_on && !batch_rec_ && head_sampling_ &&
+                                     ((!sampling_.greedy && sampling_.temperature > 0.0f) ||
+                                      hist_d_ != nullptr || sampling_.logit_bias != nullptr);
+        const bool bitplane_type_ok = head_ != nullptr &&
+                                      (head_->type() == 8 || head_->type() == 14 ||
+                                       (kqp_on && head_->type() == 13 && T >= 2) || T >= 4);
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= kVerifyMaxT && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
+                                  T <= kVerifyMaxT && bitplane_type_ok && !logits_dump && !kqp_demand_full;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
