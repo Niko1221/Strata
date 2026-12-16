@@ -420,6 +420,7 @@ class Catalog:
         self._mcp_data_dir = self.strata.data_dir
         self.strata.data_dir = self.data_dir          # one answer to "where is the data folder" for every caller, the app's included
         self._hardware_override = hardware
+        self._engine_status: dict | None = None       # one engine_component.status() per Catalog; forgotten when the engine changes
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -473,26 +474,33 @@ class Catalog:
                         os=str(hw.get("os") or ""), avx2=(hw.get("cpu") or {}).get("avx2"), raw=hw,
                         engine_vendor=self.engine_vendor(hw))
 
+    def _engine(self) -> dict:
+        """The engine_component.status() report this Catalog shows: read once, not once per paint. The engine can change while the
+        launch is open (a model update installs its engine), so forget_engine() clears this answer explicitly."""
+        if self._engine_status is None:
+            try:
+                from strata_control import engine_component as ec
+                self._engine_status = ec.status()
+            except Exception:                                # noqa: BLE001
+                self._engine_status = {}
+        return self._engine_status
+
+    def forget_engine(self) -> None:
+        """Read the installed engine again on the next question (after an engine install or update)."""
+        self._engine_status = None
+
     def installed_backend(self) -> str | None:
         """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
-        try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
-            if rep.get("usable"):
-                return (rep.get("engine") or {}).get("backend")
-        except Exception:                                    # noqa: BLE001
-            pass
+        rep = self._engine()
+        if rep.get("usable"):
+            return (rep.get("engine") or {}).get("backend")
         return None
 
     def installed_engine_root(self) -> str | None:
         """The folder of the installed engine (where its BUILD.json is), None when there is no usable engine yet."""
-        try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
-            if rep.get("usable"):
-                return (rep.get("engine") or {}).get("root")
-        except Exception:                                    # noqa: BLE001
-            pass
+        rep = self._engine()
+        if rep.get("usable"):
+            return (rep.get("engine") or {}).get("root")
         return None
 
     def engine_vendor(self, hw: dict | None = None) -> str | None:

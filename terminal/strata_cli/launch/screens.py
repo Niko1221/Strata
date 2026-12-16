@@ -750,6 +750,7 @@ class ModelScreen(Base):
     def after_update(self, r, ok: bool, note: str) -> None:
         if ok:
             try:
+                self.ctx.catalog.forget_engine()
                 self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
                 self.rows = self.ctx.rows
                 self.ctx.refresh_disk()
