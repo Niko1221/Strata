@@ -21127,6 +21127,42 @@ int main(int argc, char** argv) {
             }
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
+            // Snap spec depth to power-of-two rows/slot {1, 2, 4} (extra in {0, 1, 3}) so bucket_graph ALWAYS hits
+            // {8, 16, 32, 64} with <=4 total captured graphs across a full 64 -> 1 ramp-down, and adaptively back off
+            // to plain graphed batching when rolling acceptance falls below the break-even threshold.
+            static double kqp_spec_acc_ema = 0.70;
+            static int kqp_spec_obs = 0;
+            static int kqp_spec_backoff_wins = 0;
+            static bool kqp_spec_was_active = false;
+            if (nact_all > 0 && !kqp_spec_was_active) {
+                kqp_spec_acc_ema = 0.70;
+                kqp_spec_obs = 0;
+                kqp_spec_backoff_wins = 0;
+            }
+            kqp_spec_was_active = (nact_all > 0);
+            auto kqp_snap_extra = [&](int nact) -> int {
+                if (!strata::core::kqp_parallel_spec_batch() || batch_df2 || !kqp_ring_batch_mtp || nact <= 0 || skv_no_drafts)
+                    return 0;
+                // On <=26 GiB CUDA GPUs (RTX 4090/3090/5080/5060Ti), multi-slot MTP emit dominates at C>=16;
+                // keep C>=16 plain unless STRATA_KQP_SPEC_BATCH=2/force.
+                if (kqp_dev0_vram_bytes > 0 && kqp_dev0_vram_bytes <= (26ULL << 30) && nact >= 16 &&
+                    !strata::core::kqp_parallel_spec_batch_force())
+                    return 0;
+                const int raw = win_cap / nact;
+                int e = (raw >= 4) ? 3 : (raw >= 2 ? 1 : 0);
+                if (!strata::core::kqp_parallel_spec_batch_force() && kqp_spec_obs >= 5) {
+                    const bool probe_wake = (kqp_spec_backoff_wins >= 32);
+                    if (probe_wake) return e;
+                    const double min_e1 = (nact > 32) ? (strata::core::kqp_parallel_fast() ? 0.65 : 0.72) : 0.42;
+                    if (e == 1 && kqp_spec_acc_ema < min_e1) e = 0;
+                    else if (e == 3) {
+                        if (kqp_spec_acc_ema < 0.12) e = 0;
+                        else if (kqp_spec_acc_ema < 0.25) e = 1;
+                    }
+                }
+                return e;
+            };
+            const int kqp_spec_budget = kqp_snap_extra(nact_all);
 #ifdef STRATA_RTX30_CUDA
             static const bool rtx30_fair_on =
                 strata::core::rtx30_q4_active(primary_device) &&
@@ -21178,42 +21214,6 @@ int main(int argc, char** argv) {
             const bool kqp_canon_order = strata::core::kqp_parallel_or_amd_batch() && nact_all <= win_cap;
             const size_t start_slot = (kqp_canon_order || strata::program::batch_groups::df2_canonical_slot_order(
                 batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap)) ? 0 : next_slot;
-            // Snap spec depth to power-of-two rows/slot {1, 2, 4} (extra in {0, 1, 3}) so bucket_graph ALWAYS hits
-            // {8, 16, 32, 64} with <=4 total captured graphs across a full 64 -> 1 ramp-down, and adaptively back off
-            // to plain graphed batching when rolling acceptance falls below the break-even threshold.
-            static double kqp_spec_acc_ema = 0.70;
-            static int kqp_spec_obs = 0;
-            static int kqp_spec_backoff_wins = 0;
-            static bool kqp_spec_was_active = false;
-            if (nact_all > 0 && !kqp_spec_was_active) {
-                kqp_spec_acc_ema = 0.70;
-                kqp_spec_obs = 0;
-                kqp_spec_backoff_wins = 0;
-            }
-            kqp_spec_was_active = (nact_all > 0);
-            auto kqp_snap_extra = [&](int nact) -> int {
-                if (!strata::core::kqp_parallel_spec_batch() || batch_df2 || !kqp_ring_batch_mtp || nact <= 0 || skv_no_drafts)
-                    return 0;
-                // On <=26 GiB CUDA GPUs (RTX 4090/3090/5080/5060Ti), multi-slot MTP emit dominates at C>=16;
-                // keep C>=16 plain unless STRATA_KQP_SPEC_BATCH=2/force.
-                if (kqp_dev0_vram_bytes > 0 && kqp_dev0_vram_bytes <= (26ULL << 30) && nact >= 16 &&
-                    !strata::core::kqp_parallel_spec_batch_force())
-                    return 0;
-                const int raw = win_cap / nact;
-                int e = (raw >= 4) ? 3 : (raw >= 2 ? 1 : 0);
-                if (!strata::core::kqp_parallel_spec_batch_force() && kqp_spec_obs >= 5) {
-                    const bool probe_wake = (kqp_spec_backoff_wins >= 32);
-                    if (probe_wake) return e;
-                    const double min_e1 = (nact > 32) ? (strata::core::kqp_parallel_fast() ? 0.65 : 0.72) : 0.42;
-                    if (e == 1 && kqp_spec_acc_ema < min_e1) e = 0;
-                    else if (e == 3) {
-                        if (kqp_spec_acc_ema < 0.12) e = 0;
-                        else if (kqp_spec_acc_ema < 0.25) e = 1;
-                    }
-                }
-                return e;
-            };
-            const int kqp_spec_budget = kqp_snap_extra(nact_all);
             // STRATA_KQP_SPILL=1 ready-cohort grouping: when spilling experts with more active slots than win_cap,
             // group slots by position/phase bucket (bounded fairness slack = 2 rounds) to increase per-window expert
             // overlap without altering router outputs (100% bit-exact).
