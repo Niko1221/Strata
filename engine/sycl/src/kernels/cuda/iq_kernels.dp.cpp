@@ -59,6 +59,11 @@
 #include <cmath>
 
 namespace strata::kernels {
+bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void* stream,
+                            const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_idx, const void* xq,
+                            int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
+                            int64_t up_off, int64_t down_off, float* out0, float* out1);
 namespace {
 
 // Four adjacent two-bit codes become four signed bytes {-1,0,1,2}.
@@ -6619,6 +6624,23 @@ bool launch_down_fast(unsigned groups, dpct::queue_ptr s, const unsigned long lo
     }
 }
 
+// STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
+// multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
+bool g_kq_split = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return !(v && v[0] == '0'); }();
+int g_kqp_b70_force = -1;  // -1 = follow STRATA_KQP_B70 env, 0 = force off, 1 = force on (parity test hook)
+inline bool kqp_b70_active(const sycl::device& d) {
+    if (g_kqp_b70_force >= 0) return g_kqp_b70_force != 0;
+    return strata::kqp_b70::enabled(d);
+}
+inline bool kqp_b70_sub(const sycl::device& d, const char* override_env) {
+    if (!kqp_b70_active(d)) return false;
+    if (override_env != nullptr) {
+        const char* v = std::getenv(override_env);
+        if (v != nullptr && v[0] == '0') return false;
+    }
+    return true;
+}
+
 template <int TG, int LN, bool KM = true>
 void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                     const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
@@ -6696,27 +6718,57 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
             native_gu_kernel<TG, LN, false, false, KM>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         });
 }
-// STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
-// multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
-bool g_kq_split = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return !(v && v[0] == '0'); }();
-int g_kqp_b70_force = -1;  // -1 = follow STRATA_KQP_B70 env, 0 = force off, 1 = force on (parity test hook)
-inline bool kqp_b70_active(const sycl::device& d) {
-    if (g_kqp_b70_force >= 0) return g_kqp_b70_force != 0;
-    return strata::kqp_b70::enabled(d);
+// ================================ STRATA_KQP_B70=1: 0-ULP ESIMD INT8 XMX Grouped MoE ================================
+// Implemented in pure-ESIMD TU src/kernels/cuda/b70_xmx_esimd.dp.cpp for clean Xe2 AOT SPIR-V splitting.
+namespace b70_moe_xmx {
+
+static int g_xmx_moe_override = -1;
+
+inline bool enabled(const sycl::device& dev) {
+    if (g_xmx_moe_override >= 0) return g_xmx_moe_override != 0;
+    static const bool env_ok = [] {
+        const char* e = std::getenv("STRATA_KQP_B70_XMX_MOE");
+        // Default OFF: stock gu_port_km / down_port_km already hits ~92% of B70 GDDR6 BW at 0-ULP;
+        // opt-in STRATA_KQP_B70_XMX_MOE=1 enables 0-ULP ESIMD XMX for IQ4_XS / Q3_K (used by b70_xmx_parity).
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return env_ok && kqp_b70_active(dev);
 }
-inline bool kqp_b70_sub(const sycl::device& d, const char* override_env) {
-    if (!kqp_b70_active(d)) return false;
-    if (override_env != nullptr) {
-        const char* v = std::getenv(override_env);
-        if (v != nullptr && v[0] == '0') return false;
+
+inline int min_groups_thresh() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_KQP_B70_XMX_MOE_MIN_G");
+        return (e != nullptr && std::atoi(e) > 0) ? std::atoi(e) : 32;
+    }();
+    return v;
+}
+
+template <int TY, int LN, bool IS_DOWN>
+bool try_launch(unsigned groups, dpct::queue_ptr s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent_idx, const block_q8_1* xq,
+                const NativeExpertLayout& L, float* out0, float* out1) {
+    if constexpr ((TY == 23 || TY == 12 || TY == 11 || TY == 10) && (LN == 8 || LN == 16)) {
+        const int n_in = IS_DOWN ? (int) L.n_ff : (int) L.n_embd;
+        const int n_out = IS_DOWN ? (int) L.n_embd : (int) L.n_ff;
+        if ((TY != 23 && TY != 11) || !enabled(s->get_device()) || L.tail_off != 0 || (int) groups < min_groups_thresh()) return false;
+        if ((n_in % 512) != 0 || (n_out % 16) != 0) return false;
+        return b70_esimd_moe_dispatch(TY, LN, IS_DOWN, groups, static_cast<void*>(s),
+                                      grp_ptr, grp_start, n_groups, ent_idx, static_cast<const void*>(xq),
+                                      (int64_t) L.n_embd, (int64_t) L.n_ff, (int64_t) L.gu_row, (int64_t) L.d_row,
+                                      (int64_t) L.up_off, (int64_t) L.down_off, out0, out1);
     }
-    return true;
+    return false;
 }
+}  // namespace b70_moe_xmx
+
 template <int TG, int LN>
 void gu_port_km(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                 const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X, const NativeExpertLayout &L,
                 float *gate, float *up, bool bounded = false) {
     if constexpr (KqSplit<TG>::has) {
+        if (g_kq_split && !bounded &&
+            b70_moe_xmx::try_launch<TG, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up))
+            return;
         if constexpr (TG == 10 || TG == 11) {
             if (!g_kq_split || !kqp_b70_active(s->get_device())) {
                 launch_gu_port<TG, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, bounded);
@@ -6783,6 +6835,9 @@ void down_port_km(unsigned groups, dpct::queue_ptr s, const unsigned long long *
                   const int32_t *n_groups, const int32_t *ent_dst, const block_q8_1 *hq, const NativeExpertLayout &L,
                   float *out) {
     if constexpr (KqSplit<TD>::has) {
+        if (g_kq_split &&
+            b70_moe_xmx::try_launch<TD, LN, true>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr))
+            return;
         if constexpr (TD == 10 || TD == 11) {
             if (!g_kq_split || !kqp_b70_active(s->get_device())) {
                 launch_down_port<TD, LN, false>(groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -6940,6 +6995,7 @@ void launch_down(dpct::dim3 grid, dpct::queue_ptr s,
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 void native_expert_set_kq_split(bool on) { g_kq_split = on; }
 void native_expert_set_kqp_b70(int mode) { g_kqp_b70_force = mode; }
+void b70_set_xmx_moe_override(int mode) { b70_moe_xmx::g_xmx_moe_override = mode; }
 // native_grouped_parity --iq: the STRATA_IQ_DECODE_FAST kernels on (1) or off (0) whatever the environment says, -1 the environment's
 void native_expert_set_iq_decode_fast(int on) { g_iq_fast_force = on; }
 bool iq_old_kernels() { return g_old_kernels; }
@@ -9444,6 +9500,11 @@ bool xmx_gemm_iq(int ty, const void* gate, const void* up, int64_t K, int n_out,
 }  // namespace strata::kernels
 
 namespace strata::kernels {
+bool b70_esimd_moe_dispatch(int ty, int ln, bool is_down, unsigned groups, void* stream,
+                            const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_idx, const void* xq,
+                            int64_t n_embd, int64_t n_ff, int64_t gu_row, int64_t d_row,
+                            int64_t up_off, int64_t down_off, float* out0, float* out1);
 namespace {
 constexpr int kExpertStageMaxGroups = 16;
 class ExpertStagePlan;
