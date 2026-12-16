@@ -154,20 +154,44 @@ inline bool kqp_parallel_active() {
     return kqp_parallel_active_dev(kqp_parallel_detail::current_device());
 }
 
+/// Thread-local fast-draft scope for pure drafters (e.g. MtpDrafter):
+/// Verifier always checks every draft token at 0-ULP exact, so accelerating drafter GEMVs/MoE/head
+/// via fast INT8 TC never changes a single output token bit.
+inline int& kqp_fast_draft_depth() {
+    thread_local int depth = 0;
+    return depth;
+}
+
+inline bool kqp_fast_draft_active() {
+    return kqp_fast_draft_depth() > 0;
+}
+
+struct KqpFastDraftScope {
+    bool active = false;
+    explicit KqpFastDraftScope(bool enable = true) : active(enable) {
+        if (active) ++kqp_fast_draft_depth();
+    }
+    ~KqpFastDraftScope() {
+        if (active) --kqp_fast_draft_depth();
+    }
+    KqpFastDraftScope(const KqpFastDraftScope&) = delete;
+    KqpFastDraftScope& operator=(const KqpFastDraftScope&) = delete;
+};
+
 inline bool kqp_parallel_exact_dev(int dev) {
-    return kqp_parallel_request().mode == 1 && kqp_parallel_active_dev(dev);
+    return !kqp_fast_draft_active() && kqp_parallel_request().mode == 1 && kqp_parallel_active_dev(dev);
 }
 
 inline bool kqp_parallel_exact() {
-    return kqp_parallel_request().mode == 1 && kqp_parallel_active();
+    return !kqp_fast_draft_active() && kqp_parallel_request().mode == 1 && kqp_parallel_active();
 }
 
 inline bool kqp_parallel_fast_dev(int dev) {
-    return kqp_parallel_request().mode == 2 && kqp_parallel_active_dev(dev);
+    return (kqp_parallel_request().mode == 2 || kqp_fast_draft_active()) && kqp_parallel_active_dev(dev);
 }
 
 inline bool kqp_parallel_fast() {
-    return kqp_parallel_request().mode == 2 && kqp_parallel_active();
+    return (kqp_parallel_request().mode == 2 || kqp_fast_draft_active()) && kqp_parallel_active();
 }
 
 inline int kqp_parallel_moe_mode() {
