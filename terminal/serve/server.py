@@ -74,6 +74,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     ANSWER_RESERVE_MIN,
     INKLING_ROOM_MIN_CAP,
     NO_ANSWER_LENGTH,
+    NO_ANSWER_REPEATED,
     NO_ANSWER_STOP,
     INKLING_BUDGET_BY_EFFORT,
     ANSWER_ROOM_MIN_CAP,
@@ -6760,6 +6761,10 @@ class Service:
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        # the phrase guard counts within one pass: what Strata wrote between passes (a thinking wrap-up,
+                        # a retry note) is not the model's, so a run never joins the text before it to the text after it
+                        period_tail.clear()
+                        period_run = [0] * (period_max + 1)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -6804,13 +6809,13 @@ class Service:
                                     for p in range(2, period_max + 1):
                                         same = len(period_tail) >= p and period_tail[-p] == t
                                         period_run[p] = period_run[p] + 1 if same else 0
-                                        if same and period_run[p] + p >= self.repeat_stop_tokens:
+                                        # a whole copy of the phrase repeated (not one token p back), and the run
+                                        # long enough; the shortest such period is the phrase the log names
+                                        if (same and not period_hit and period_run[p] >= p
+                                                and period_run[p] + p >= self.repeat_stop_tokens):
                                             period_hit = p
                                     period_tail.append(t)
                                     del period_tail[:-period_max]
-                                    if period_hit:
-                                        repeated = True  # the same short phrase over and over: end it as above
-                                        break
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 if inkling_special_ids is not None:
@@ -6832,6 +6837,11 @@ class Service:
                                     yield "ping", None
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                    break
+                                if period_hit:
+                                    # the same short phrase over and over: end it as above (checked after the stop
+                                    # strings, so a stop string the client asked for that is itself repeated still wins)
+                                    repeated = True
                                     break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
@@ -7240,7 +7250,8 @@ class Service:
                 and not cancel.is_set()):
             # Never a silent empty reply: nothing visible could be produced (the thinking took the whole token limit, or the model stopped with
             # nothing to say even after the retry above).  Say so in the answer; finish_reason stays as it is.
-            note = (NO_ANSWER_LENGTH if finish == "length" else NO_ANSWER_STOP)
+            note = (NO_ANSWER_REPEATED if finish == "length" and stop_cause and period_max > 1   # opt-in: not the budget
+                    else NO_ANSWER_LENGTH if finish == "length" else NO_ANSWER_STOP)
             print(f"[strata] no answer could be produced ({finish}, {n} tokens, {thinking_n} of them thinking): the reply says so", flush=True)
             yield "event", Event("content", note)
         if parser.rescued or parser.refused:
@@ -9102,10 +9113,8 @@ def make_handler(svc: Service):
                 return self._json(503, responses_error_body(str(e), "server_error", code="server_error"),
                                   headers={"Retry-After": int(ra)} if ra else None)
 
-            ended = {}                                       # the generator's "done": its stop_cause for check()
-
             def check(text, finish):
-                return validated_json(text, validator, finish, ended.get("stop_cause"))
+                return validated_json(text, validator, finish)
 
             def events():
                 yield from asm.start()
@@ -9125,7 +9134,6 @@ def make_handler(svc: Service):
                             yield None
                     elif kind == "done":
                         done = x
-                        ended.update(x)
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
                     yield from asm.finish(done, check)
                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":

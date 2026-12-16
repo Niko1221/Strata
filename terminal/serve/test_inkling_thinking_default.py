@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from serve import inkling_dialect  # noqa: E402
-from serve.server import NO_ANSWER_LENGTH, NO_ANSWER_STOP  # noqa: E402
+from serve.server import NO_ANSWER_LENGTH, NO_ANSWER_REPEATED, NO_ANSWER_STOP  # noqa: E402
 from serve.test_inkling_reasoning_budget import BudgetCase, InkTokenizer, ThinkingEngine  # noqa: E402
 
 
@@ -116,6 +116,15 @@ class DefaultBudget(BudgetCase):
         content, _, done = self.run_request(max_new=400)
         self.assertEqual(content, NO_ANSWER_LENGTH)
         self.assertEqual(done["finish"], "length")                                   # finish_reason stays what happened
+
+    def test_a_thought_ended_by_the_phrase_guard_does_not_blame_the_token_limit(self):
+        # repeat_stop_period opted in: the guard ended the hidden thinking long before max_tokens, so the note does not
+        # tell the client to raise it
+        self.start(thought="ab " * 300, mode="never_answers")
+        self.svc.repeat_stop_period = 16
+        content, _, done = self.run_request(max_new=4000)
+        self.assertEqual((content, done["finish"], done["stop_cause"]), (NO_ANSWER_REPEATED, "length", "repetition"))
+        self.assertLess(done["completion_tokens"], 400)
 
     def test_an_empty_stop_after_the_retry_says_so_too(self):
         class Silent(ModalEngine):

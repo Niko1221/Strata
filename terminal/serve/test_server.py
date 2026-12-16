@@ -3009,6 +3009,26 @@ class RepeatStop(unittest.TestCase):
         self.assertEqual(done["finish"], "length")
         self.assertNotIn("stop_cause", done)
 
+    def test_one_token_seen_again_a_period_later_is_no_phrase(self):
+        # "a" 16 tokens after "a": one match, no second copy of a phrase yet, so no stop even with a short run
+        done, _ = self.run_reply("abcdefghijklmnopa continues", limit=8, period=16)
+        self.assertEqual(done["finish"], "stop")
+        self.assertNotIn("stop_cause", done)
+
+    def test_the_log_names_the_phrase_not_a_multiple_of_it(self):
+        _, log = self.run_reply("ok " + "ab" * 400, limit=64, period=16)
+        self.assertIn("repeated the same 2 tokens ('ab') 32 times", log)
+
+    def test_a_stop_string_that_repeats_still_ends_the_reply_as_stop(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "abab more", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.repeat_stop_tokens, svc.repeat_stop_period = 4, 2
+        events = list(svc.run(tok.encode("hi"), False, None, 3000, {"stop": ["abab"]}, threading.Event()))
+        done = [x for kind, x in events if kind == "done"][0]
+        text = "".join(x.text or "" for kind, x in events if kind == "event" and x.kind == "content")
+        self.assertEqual((done["finish"], done.get("stop_sequence"), text), ("stop", "abab", ""))
+        self.assertNotIn("stop_cause", done)
+
     def test_a_long_reply_that_does_not_repeat_runs_to_the_end(self):
         varied = "".join("abcdefghijklmnopqrstuvwxyz "[(i * i * 7 + i * 3) % 27] for i in range(2000))
         done, _ = self.run_reply(varied, period=16)
@@ -4971,6 +4991,19 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(second, first + self.tok.encode(ThinkingEngine.THOUGHT[:20]) + extra)   # a prefix + more
         self.assertEqual(b["usage"]["completion_tokens"], 20 + len(extra) + len(ThinkingEngine.ANSWER) + 1)
         self.assertEqual(b["usage"]["prompt_tokens"], len(first))
+
+    def test_the_phrase_guard_does_not_join_the_thinking_to_the_answer_across_the_wrap_up(self):
+        # the thinking ends in "ab" repeated, Strata writes its wrap-up, and the answer starts with "ab": the guard
+        # counts within one pass, so the answer is not taken for the same run and goes out whole
+        class Engine(ThinkingEngine):
+            THOUGHT = "ab" * 3 + "and some more thinking here"
+            ANSWER = "ab fine"
+        self.svc.engine = Engine(self.tok)
+        self.svc.repeat_stop_tokens, self.svc.repeat_stop_period = 8, 2
+        code, b = self.openai(reasoning_budget_tokens=6)
+        self.assertEqual(code, 200, b)
+        self.assertEqual((b["choices"][0]["message"]["content"], b["choices"][0]["finish_reason"]), ("ab fine", "stop"))
+        self.assertNotIn("stop_cause", b["choices"][0])
 
     def test_llama_cpp_thinking_budget_tokens_is_the_same_budget(self):
         """llama.cpp's name (pi-llama-cpp sends it): the same wrap-up; reasoning_budget_tokens wins when both are set."""

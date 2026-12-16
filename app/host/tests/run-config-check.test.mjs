@@ -183,3 +183,12 @@ test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) i
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_budget_cap: 'no' }));
   assert.ok(bad.issues.some(i => i.key === 'inkling_budget_cap'), 'a string is reported');
 });
+
+test('repeat_stop_period (the opt-in phrase guard) is a known key: a whole number from 1 to 64, as serve/server.py checks it at start', () => {
+  assert.ok(KNOWN_KEYS.has('repeat_stop_period'));
+  for (const good of [1, 16, 64]) assert.deepEqual(checkRunConfig(JSON.stringify({ exe: 'x', args: [], repeat_stop_period: good })).issues, [], String(good));
+  for (const bad of [0, 65, 2.5, '16', true]) {
+    const issues = checkRunConfig(JSON.stringify({ exe: 'x', args: [], repeat_stop_period: bad })).issues;
+    assert.deepEqual(issues.map(i => [i.code, i.params.min, i.params.max]), [['whole-range', 1, 64]], JSON.stringify(bad));
+  }
+});
