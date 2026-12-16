@@ -314,7 +314,7 @@ class LoopComing(unittest.TestCase):
             loop.write_bytes(b"x")
             gguf = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop), "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
             compact = dict(CFG, **{F.LOOP_CONFIG_KEY: str(loop), "backend": "hip"})          # a tier on AMD: the standalone host (a tier on NVIDIA is on the main route and follows the gguf row)
-            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True, ("strata", "hip"): False}):
+            with mock.patch.dict(F.LOOP_READY, {("gguf", "cuda"): True, ("strata", "hip"): False}), mock.patch.dict(F.MAIN_TIER_LOOP_READY, {"hip": False}):
                 on = K.extra_args(gguf, gguf["args"], None, announce=False)
                 self.assertEqual(on[on.index("--loop-coda") + 1], "universal")
                 self.assertNotIn("--loop-direct-t1", on)
@@ -393,7 +393,7 @@ class StrataServe(unittest.TestCase):
     def test_only_the_flags_the_engine_takes_go_to_it(self):
         cfg = {**self.CFG, F.LOOP_CONFIG_KEY: "C:/m/L", "args": [*self.CFG["args"], "--mtp", "C:/m/M.strata", "--vision", "C:/m/V.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "3", "--pool-workers", "4", "--device", "1", "--foo", "x"]}
         with mock.patch("builtins.print") as pr:
-            args = server.engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=True)
+            args = K.strata_engine_args(cfg, "C:/e/strata-q4-lite.exe", announce=True)          # (the q4-lite start of a saved config: server.engine_args refuses it since 0.2.34)
         self.assertEqual(args, ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/Qwen4-35B-A3B-PLE-Q4.gguf", "--max-ctx", "32768", "--mtp", "C:/m/M.strata", "--loop-adapter", "C:/m/L", "--loop-passes", "2",
                                 "--loop-coda", "compact", "--spec", "3", "--device", "1"])           # the draft layer (Q4-CORE #53) and the Loop (INT #48) go through; --loop-direct-t1 is the server's own option and stays out
         said = " ".join(str(c) for c in pr.call_args_list)
@@ -537,6 +537,7 @@ class WddmReserve(unittest.TestCase):
         self.assertNotIn("--vram-reserve-mib", F.STRATA_SERVE_FLAGS)
 
 
+@mock.patch.object(__import__("strata_control.qwen4_fit", fromlist=["x"]), "HIP_SPILL_PLAIN", True)          # the q4-lite rule this saved start was measured with (0.2.34: off on the main route)
 class AutoIsThePlanAtTheStart(unittest.TestCase):
     """Control 0.1.82 (QA, boxia RX 6700 XT 12 GB, 2026-12-15): a 0.2.31-era Compact config on AMD (`"drafting": "off"`, the sidecar key, mode word auto, no --mtp in "args") started strata-q4-lite WITH
     `--mtp <MTP.strata> --spec 2` from `strata serve` and from `strata launch --mtp auto`, while `strata drafting plan --mode auto` said off (QWEN4_PLAIN_HIP).  Auto at the start is now the plan's rule."""
@@ -586,12 +587,12 @@ class AutoIsThePlanAtTheStart(unittest.TestCase):
         from strata_cli.launch import settings as S
         from strata_control import tune_knobs
         with mock.patch.object(K, "_card_mib", return_value=12 * 1024), mock.patch("builtins.print"):
-            served = server.engine_args(self.cfg, None, announce=False)                               # `strata serve --config <cfg>`
+            served = K.strata_engine_args(self.cfg, None, announce=False)                             # the q4-lite start of a saved config (0.2.34: serve moves it to the main engine first; server.engine_args refuses it)
             launched_cfg = R.derive_config(self.cfg, S.LaunchSettings(family="qwen4-35b-a3b", port=8123, mtp="auto"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
             self.assertEqual(launched_cfg[F.MTP_MODE_KEY], "auto")                                    # launch keeps the word: the start decides
-            launched = server.engine_args(launched_cfg, None, announce=False)                         # `strata launch ... --mtp auto`
+            launched = K.strata_engine_args(launched_cfg, None, announce=False)                       # `strata launch ... --mtp auto`
             on_cfg = R.derive_config(self.cfg, S.LaunchSettings(family="qwen4-35b-a3b", port=8123, mtp="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
-            on = server.engine_args(on_cfg, None, announce=False)
+            on = K.strata_engine_args(on_cfg, None, announce=False)
         self.assertNotIn("--mtp", served)
         self.assertNotIn("--mtp", launched)
         self.assertIn("--mtp", on)                                                                     # `--mtp on` by name: the drafter

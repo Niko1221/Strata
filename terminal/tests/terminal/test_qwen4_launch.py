@@ -801,8 +801,8 @@ class LoopComing(unittest.TestCase):
         self.assertEqual({k for k, v in F.LOOP_READY.items() if v}, {("gguf", "cuda"), ("gguf", "metal"), ("strata", "cuda"), ("strata", "hip"), ("strata", "metal")})
         for build in F.ALL_BUILDS:
             for be in (None, "cuda", "hip", "metal"):
-                want = (F.loop_source(build) == "gguf" and be in (None, "cuda", "metal")) or (F.loop_source(build) == "strata" and be in (None, "cuda", "metal"))    # no backend means cuda
-                # (0.2.34: an AMD tier runs on main `strata`, which reads the gguf/hip row: Loop there waits for its gate, LITE-OUT; the strata/hip row is the standalone host's, for a saved config)
+                want = (F.loop_source(build) == "gguf" and be in (None, "cuda", "metal")) or (F.loop_source(build) == "strata" and be in (None, "cuda", "hip", "metal"))    # no backend means cuda
+                # (0.2.34: an AMD tier runs on main `strata`: MAIN_TIER_LOOP_READY["hip"], gated on Strix; the GGUF builds on AMD keep the gguf/hip row)
                 self.assertEqual(F.loop_ready(build, be), want, (build, be))
         self.assertEqual((F.loop_source("UD-Q4_K_XL"), F.loop_source("Compact"), F.loop_source("Ultra")), ("gguf", "strata", "strata"))
         self.assertFalse(F.loop_ready("Nope", "cuda"))
@@ -817,7 +817,9 @@ class LoopComing(unittest.TestCase):
             self.assertTrue(F.loop_ready("UD-Q4_K_XL", "cuda"))
             for build in ("Compact", "Balanced", "Ultra"):
                 self.assertTrue(F.loop_ready(build, "cuda"), build)             # a tier on NVIDIA runs on the main strata (one engine, owner 2026-12-14): it follows the gguf/cuda row
-                self.assertFalse(F.loop_ready(build, "hip"), build)             # AMD keeps the standalone host: the strata/hip row
+                self.assertTrue(F.loop_ready(build, "hip"), build)              # AMD (0.2.34): the main route's own row (MAIN_TIER_LOOP_READY), not the patched table
+            with mock.patch.dict(F.MAIN_TIER_LOOP_READY, {"hip": False}):
+                self.assertFalse(F.loop_ready("Compact", "hip"))
             for be in ("hip", "metal"):
                 self.assertFalse(F.loop_ready("UD-Q4_K_XL", be), be)
 
@@ -837,14 +839,14 @@ class LoopComing(unittest.TestCase):
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=amd_cards)
         self.assertTrue(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "hip") for n in out), "UD-Q4_K_XL on AMD")      # the GGUF build on HIP: Loop is not ready (the qwen4exp engine has it on CUDA and Metal)
         compact_amd = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="amd", cards=amd_cards)
-        self.assertTrue(any(n.text == F.loop_coming_note("Compact", "hip") for n in compact_amd), "Compact on AMD: main `strata`, whose Loop on HIP waits for its gate (0.2.34, LITE-OUT)")
+        self.assertTrue(any(n.text == F.LOOP_HELP for n in compact_amd), "Compact on AMD: main `strata` takes the Loop (0.2.34, MAIN_TIER_LOOP_READY)")
         self.assertFalse(any(n.text == F.LOOP_HELP for n in out))
         strata = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         self.assertTrue(any(n.text == F.LOOP_HELP for n in strata), "Compact on CUDA: the standalone host takes the Loop (INT #48)")
         ready = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
         self.assertTrue(any(n.text == F.LOOP_HELP for n in ready), "UD-Q4_K_XL on CUDA is ready in this release")
         self.assertFalse(any(n.text == F.loop_coming_note("UD-Q4_K_XL", "cuda") for n in ready))
-        with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):
+        with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA), mock.patch.dict(F.MAIN_TIER_LOOP_READY, {"hip": False}):          # (the AMD main route's own row, "coming" in this patched table too)
             gguf = S.check_qwen4(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
             self.assertTrue(any(n.text == F.LOOP_HELP for n in gguf))        # ready here: the help line, not "coming"
             compact = S.check_qwen4(S.LaunchSettings(family=FAM, model="Compact", loop="on"), vram_gb=24, ram_gb=64, vendor="nvidia", cards=cards)
@@ -858,13 +860,13 @@ class LoopComing(unittest.TestCase):
         flags = ["--loop-adapter", "C:/m/Loop.safetensors", "--loop-passes", "2", "--loop-coda", "universal", "--loop-direct-t1"]
         saved = {"exe": "component:strata-q4-lite/strata-q4-lite", "backend": "hip", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-compact", F.LOOP_CONFIG_KEY: "C:/m/Loop.safetensors", "args": ["--native", "C:/m/Q.strata", *flags]}          # AMD: the only backend whose tiers still run on the standalone host (owner 2026-12-14)
         for word in (None, "on"):
-            with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):                  # the .strata builds "coming" (the table as before #48): an old config's key and flags go
+            with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA), mock.patch.dict(F.MAIN_TIER_LOOP_READY, {"hip": False}):          # the .strata builds "coming" (the table as before #48, the AMD main route's row too): an old config's key and flags go
                 cfg = R.derive_config(saved, S.LaunchSettings(family=FAM, loop=word), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
             self.assertNotIn(F.LOOP_CONFIG_KEY, cfg)
             for flag in F.ENGINE_LOOP_FLAGS:
                 self.assertNotIn(flag, cfg["args"])
         gguf = {**saved, "exe": "component:strata-q4-lite", "backend": "cuda", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}
-        with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA):
+        with mock.patch.dict(F.LOOP_READY, self.GGUF_CUDA), mock.patch.dict(F.MAIN_TIER_LOOP_READY, {"hip": False}):
             kept = R.derive_config(gguf, S.LaunchSettings(family=FAM, loop="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
             self.assertIn(F.LOOP_CONFIG_KEY, kept)                           # UD-Q4_K_XL on CUDA: ready, kept
             self.assertIn("--loop-adapter", kept["args"])

@@ -483,6 +483,12 @@ LOOP_HELP = LOOP_WORDS
 # ("strata", "hip"): runtime evidence is the R9700 (RDNA4) only; RDNA2 / RDNA3 / gfx1151 are compile-checked (Q4-HIP, rx6000 / rx7900 / halo / rx9070 builds of strata-q4-lite with q4_loop.cu), see INT-0226.md.
 LOOP_READY = {("strata", "cuda"): True, ("strata", "hip"): True, ("strata", "metal"): True,
               ("gguf", "cuda"): True, ("gguf", "hip"): False, ("gguf", "metal"): True}
+#: Loop for a .strata tier on the MAIN route, by backend, where it differs from the GGUF build's row (a main-route tier runs the same `strata` with --loop-adapter, so it reads ("gguf", backend) otherwise).
+#: AMD (hip), 0.2.34 (LITE-OUT; owner: retiring strata-q4-lite must not drop a feature; the 0.2.33 move had dropped Loop for the gated AMD classes): gated on Strix Halo (gfx1151, Windows, Radeon 8060S),
+#: 0.1.83 main `strata` with the Control's Loop argv (--loop-adapter --loop-passes 2 --loop-coda universal|compact, no --mtp) against strata-q4-lite 0.1.83 with its Loop, 3 rotated rounds (strix-20261216-2147-*):
+#:   Ultra   prompt x2.12 / x2.11 (4K / 16K), decode x0.94 / x0.91 / x1.38 / x1.24 (start / 1K / 4K / 16K); golden vs BF16 top-1 0.97743 / KL 0.014874 (q4-lite + Loop 0.97639 / 0.013866), repeatable;
+#:   Compact prompt x2.11 / x2.17, decode x0.95 / x0.90 / x1.52 / x1.19; golden 0.94618 / 0.074393 (q4-lite + Loop 0.94705 / 0.076110), repeatable.  The engine says "loop adapter loaded (T=2 ... mode=dual_coda)".  The GGUF builds on AMD keep ("gguf", "hip") False: not run.
+MAIN_TIER_LOOP_READY = {"hip": True}
 LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
 LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
@@ -501,6 +507,8 @@ def loop_ready(build, backend=None, *, env: dict | None = None, components=None)
         return False
     be = str(backend or "cuda").lower()
     if uses_main_converter(build, be, env=env, components=components):
+        if be in MAIN_TIER_LOOP_READY:
+            return bool(MAIN_TIER_LOOP_READY[be])
         return bool(LOOP_READY.get(("gguf", be), False))
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["loop"])
