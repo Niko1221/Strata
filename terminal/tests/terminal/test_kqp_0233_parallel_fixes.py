@@ -1,4 +1,5 @@
-"""0.2.33 parallel Control/Server fixes:
+"""0.2.33 parallel Control/Server fixes (KQP-TAKE: only with STRATA_KQP_PARALLEL set until the owner decides the defaults;
+TestKqpParallelFixesOff checks that without it the 0.2.33 behaviour stays):
 - preserve --batch-mtp in Qwen4 saved args when MTP is active;
 - clamp parallel with per-chat MTP to what fits VRAM (avoid EngineDied at parallel 32/64 on 24/32 GB cards);
 - Auto drafting keeps MTP / plain when parallel > 1.
@@ -16,6 +17,7 @@ from serve import server
 from strata_control import drafting, qwen4_family, vram_fit
 
 
+@mock.patch.dict(os.environ, {"STRATA_KQP_PARALLEL": "1"})
 class TestKqp0233ParallelFixes(unittest.TestCase):
     def test_qwen4_preserves_batch_mtp_from_saved_args_and_user_args(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -95,6 +97,37 @@ class TestKqp0233ParallelFixes(unittest.TestCase):
         dec = drafting.apply(cfg, backend="cuda", archs=["sm_120"], vram_mib=96 * 1024, slots=8)
         self.assertIn(dec.drafter, ("mtp", "off"))
         self.assertNotEqual(dec.drafter, "dflash2")
+
+
+class TestKqpParallelFixesOff(unittest.TestCase):
+    """Without STRATA_KQP_PARALLEL the three changes above stay off: the 0.2.33 Control behaviour."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("STRATA_KQP_PARALLEL", "STRATA_SLOT_KV_ELASTIC", "STRATA_SHARED_KV_POOL", "STRATA_BATCH_MTP"):
+            os.environ.pop(name, None)
+
+    def test_parallel_is_never_clamped(self):
+        cfg = {"model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s", "arch": "qwen4exp_q4_lite", "parallel": 64}
+        args = ["--native", "trunk40-GSQ-RCO-Q4_K_S.gguf", "--kv", "int8", "--max-context", "131072", "--batch-mtp"]
+        _, par, note = vram_fit.fit_start(cfg, args, 24 * 1024, "cuda")
+        self.assertIsNone(par)
+        self.assertNotIn("use fewer chats", note)
+        self.assertFalse(vram_fit.kqp_parallel_requested())
+        self.assertTrue(vram_fit.kqp_parallel_requested({"STRATA_KQP_PARALLEL": "1"}))
+        self.assertFalse(vram_fit.kqp_parallel_requested({"STRATA_KQP_PARALLEL": "0"}))
+
+    def test_auto_with_an_explicit_dflash2_pack_keeps_it_at_parallel_gt_1(self):
+        cfg = {
+            "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s",
+            "arch": "qwen4exp_q4_lite",
+            "drafting": "auto",
+            "parallel": 8,
+            "args": ["--native", "trunk40-GSQ-RCO-Q4_K_S.gguf", "--draft", "dflash2", "--draft-model", "qwen4-df2.pack"],
+        }
+        self.assertEqual(drafting.q4_lite_draft_mode(cfg, slots=8), "dflash2")
 
 
 if __name__ == "__main__":

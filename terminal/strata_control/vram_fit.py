@@ -288,9 +288,19 @@ def _qwen4_slot_mib(ctx: int, kv: str = "int8", kv_resident: int = 0) -> tuple[f
     return slot, mtp_slot
 
 
+def kqp_parallel_requested(env: dict | None = None) -> bool:
+    """STRATA_KQP_PARALLEL is set (and not 0).  The kquants-parallel Control changes (this clamp, --batch-mtp kept through drafting,
+    Auto keeping MTP / plain at parallel > 1) apply only then, until the owner decides their defaults; unset = 0.2.33 behaviour."""
+    have = os.environ if env is None else env
+    return str(have.get("STRATA_KQP_PARALLEL", "") or "").strip() not in ("", "0")
+
+
 def clamp_batch_mtp_parallel(cfg: dict, args: list, vram_mib: float | None, backend: str | None) -> tuple[int | None, str]:
     """0.2.33 shared fix: clamp ``parallel`` when per-chat MTP (--batch-mtp / STRATA_BATCH_MTP=1) is active so a 24/32 GB card
-    does not die with EngineDied trying to carve 32/64 static 128K slots + per-slot MTP drafters."""
+    does not die with EngineDied trying to carve 32/64 static 128K slots + per-slot MTP drafters.  Only with STRATA_KQP_PARALLEL
+    (kqp_parallel_requested): the 2026-11-02 rule is never fewer requests, so the default stays 0.2.33's until the owner decides."""
+    if not kqp_parallel_requested():
+        return None, ""
     n = cfg.get("parallel")
     if not (isinstance(n, int) and not isinstance(n, bool) and n >= 2):
         return None, ""
