@@ -75,8 +75,13 @@ class TheDrafterNeverStopsAnInstall(unittest.TestCase):
                 with self.assertRaises(acquisition.AcquisitionRefused, msg=cmd):
                     setup.run(cmd)
             sp.assert_not_called()
+            with self.assertRaises(acquisition.AcquisitionRefused):
+                setup.run([str(setup.native_helpers.program("fetch")), "hash", "x"])                # another of this Terminal's programs: not a preparation step
+            sp.assert_not_called()
             setup.run([sys.executable, str(setup.ROOT / "tools" / "mtp_fetch.py"), "fetch"])      # a bundled tool: allowed
             sp.assert_called_once()
+            setup.run([str(setup.native_helpers.program("prepare")), "qwen4-trunk"])              # bin/strata-prepare: allowed
+            self.assertEqual(sp.call_count, 2)
 
 
 class ThePreparationStepsRunInAppMode(unittest.TestCase):
@@ -89,7 +94,8 @@ class ThePreparationStepsRunInAppMode(unittest.TestCase):
             seen = []
             with mock.patch.object(setup, "CONTROL", True), mock.patch.object(setup, "say"), mock.patch.object(setup.subprocess, "run", side_effect=lambda argv, **kw: (seen.append([str(a) for a in argv]), mock.Mock(returncode=0, stdout=""))[1]):
                 setup.qwen4_gguf_prepare(folder, shard1, Path(d) / "pack", qwen4_family.GGUF_BUILD)
-            self.assertEqual([Path(a[1]).name for a in seen], ["qwen4_split_gguf.py", "iq_pack.py"])
+            self.assertEqual([Path(a[1]).name for a in seen], ["qwen4-trunk", "iq_pack.py"])
+            self.assertEqual(seen[0][0], str(setup.native_helpers.program("prepare")))
 
 
 if __name__ == "__main__":

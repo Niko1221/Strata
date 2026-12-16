@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Bounded, constant-memory reads of GGUF headers for Strata."
+description = "GGUF files for Strata: bounded reads of headers to inspect them, and whole headers to read and write for the preparation tools."
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

@@ -1,0 +1,18 @@
+[package]
+name = "strata-prepare"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Prepares downloaded model files for the engine: the trunk view of a Qwen4 GGUF."
+
+[dependencies]
+clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
+strata-gguf = { path = "../strata-gguf" }
+strata-helper = { path = "../strata-helper" }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

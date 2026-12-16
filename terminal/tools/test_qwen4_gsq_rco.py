@@ -302,7 +302,7 @@ class Files(unittest.TestCase):
 
             def fake_run(cmd, **kw):
                 calls.append(list(cmd))
-                if "qwen4_split_gguf.py" in str(cmd[1]):
+                if cmd[1] == "qwen4-trunk":
                     (folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")).write_bytes(b"trunk")
                 else:                                                   # iq_pack
                     (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
@@ -331,7 +331,7 @@ class Files(unittest.TestCase):
 
             def fake_run(cmd, **kw):
                 calls.append(list(cmd))
-                if "qwen4_split_gguf.py" in str(cmd[1]):
+                if cmd[1] == "qwen4-trunk":
                     (folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")).write_bytes(b"trunk " + " ".join(cmd[6:]).encode())
                 else:                                                   # iq_pack
                     (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
@@ -344,7 +344,7 @@ class Files(unittest.TestCase):
                 with mock.patch.dict(F.GGUF_QUANTS, {"GSQ-RCO-IQ2_S": row}), mock.patch.object(setup, "run", fake_run):
                     setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S")
                 self.packs = [c for c in calls if "iq_pack.py" in str(c[1])]
-                return [c for c in calls if "qwen4_split_gguf.py" in str(c[1])]
+                return [c for c in calls if c[1] == "qwen4-trunk"]
 
             self.assertEqual(len(splits([])), 1)                                                     # the first split
             self.assertEqual(len(self.packs), 1)

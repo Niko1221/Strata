@@ -8,10 +8,13 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
+pub mod model;
+
 const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_METADATA_KEYS: u64 = 4096;
 const MAX_STRING_BYTES: u64 = 1024 * 1024;
 const MAX_ARRAY_ITEMS: u64 = 500_000;
+const WHOLE_LIMIT: u64 = 1 << 30;
 const MAX_TENSORS: u64 = 100_000;
 const MAX_NAME_CHARS: usize = 256;
 const STRING: u32 = 8;
@@ -118,16 +121,29 @@ impl Value {
     }
 }
 
-/// Reads at most the file size, and never more than `MAX_HEADER_BYTES`.
+/// Reads at most the file size and the reader's own limit: a string of at most `max_string` bytes, an array of at most
+/// `max_items` items.
 struct Reader {
     stream: BufReader<File>,
     size: u64,
     limit: u64,
     used: u64,
+    max_string: u64,
+    max_items: u64,
 }
 
 impl Reader {
+    /// A reader of a header to inspect: never more than `MAX_HEADER_BYTES`.
     fn open(path: &Path) -> Result<Self, GgufError> {
+        let mut reader = Self::whole(path)?;
+        reader.limit = reader.size.min(MAX_HEADER_BYTES);
+        reader.max_string = MAX_STRING_BYTES;
+        reader.max_items = MAX_ARRAY_ITEMS;
+        Ok(reader)
+    }
+
+    /// A reader of a whole file, with gguf-py's limits.
+    fn whole(path: &Path) -> Result<Self, GgufError> {
         let file =
             File::open(path).map_err(|_| GgufError::new("GGUF metadata could not be read"))?;
         let details = file
@@ -139,8 +155,10 @@ impl Reader {
         Ok(Self {
             stream: BufReader::with_capacity(64 * 1024, file),
             size: details.len(),
-            limit: details.len().min(MAX_HEADER_BYTES),
+            limit: details.len(),
             used: 0,
+            max_string: WHOLE_LIMIT,
+            max_items: WHOLE_LIMIT,
         })
     }
 
@@ -211,7 +229,7 @@ impl Reader {
 
     fn string_size(&mut self) -> Result<u64, GgufError> {
         let size = self.u64()?;
-        if size > MAX_STRING_BYTES {
+        if size > self.max_string {
             return Err(GgufError::new(
                 "GGUF metadata string is too large to inspect",
             ));
@@ -232,7 +250,7 @@ impl Reader {
             ARRAY => {
                 let element = self.u32()?;
                 let count = self.u64()?;
-                if count > MAX_ARRAY_ITEMS {
+                if count > self.max_items {
                     return Err(GgufError::new(
                         "GGUF metadata array exceeds the inspection limit",
                     ));

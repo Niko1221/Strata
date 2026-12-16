@@ -51,6 +51,12 @@ BLOB = b"STRATA\x00\x01" + b"q4" * 40
 TINY = {n: (len(BLOB), hashlib.sha256(BLOB).hexdigest()) for n in qwen4_family.FILES}       # every file a few bytes: the real ones are 11 to 28 GB
 
 
+def tool_of(cmd) -> str:
+    """What a run() command runs: the name of its Python tool, or the command of bin/strata-prepare."""
+    cmd = [str(c) for c in cmd]
+    return next((Path(c).name for c in cmd if c.endswith(".py")), cmd[1] if len(cmd) > 1 else cmd[0])
+
+
 def ns(**kw) -> argparse.Namespace:
     base = dict(thinking=None, effort=None, ple=None, loop=None, mtp=None, vision=None, gguf_dir=None, models_dir=None, model=None, context=None, yes=True)
     base.update(kw)
@@ -573,8 +579,7 @@ class GgufBuild(unittest.TestCase):
             root = Path(d)
             fake_root = root / "src"
             (fake_root / "tools").mkdir(parents=True)
-            if "split" in tools:
-                (fake_root / qwen4_family.GGUF_SPLIT_TOOL).write_text("# fake", encoding="utf-8")
+            prepare = setup.native_helpers.program("prepare") if "split" in tools else root / "bin" / "strata-prepare"      # (missing)
             for step in ("mtp", "mtp_fetch", "mtp_pack", "mtp_rt"):                        # the BF16-route chain: fetch -> pack -> rt (a tool name leaves its step out)
                 if step in tools or ("mtp" in tools and step != "mtp"):
                     if step != "mtp" and step not in tools and ("no_" + step) in tools:
@@ -631,11 +636,11 @@ class GgufBuild(unittest.TestCase):
 
             def fake_run(cmd, *x, **y):
                 ran.append([str(c) for c in cmd])
-                tool = Path(next(str(c) for c in cmd if str(c).endswith(".py"))).name
+                tool = tool_of(cmd)
                 out = Path(str(cmd[cmd.index("--out") + 1]))
                 if tool in fail_steps:
                     raise SystemExit(1)
-                if tool == "qwen4_split_gguf.py":
+                if tool == "qwen4-trunk":
                     out.write_bytes(b"trunk")
                 elif tool == "iq_pack.py":
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
@@ -683,8 +688,10 @@ class GgufBuild(unittest.TestCase):
             _kind = qwen4_family.gguf_ple_kind(model)                                                          # the PLE shard of the quant: pinned in GGUF_PLE_SHARDS, so the fixture unpins it there too
             ple_row = {_kind: qwen4_family.GGUF_PLE_SHARDS[_kind][:1] + (None, None) + qwen4_family.GGUF_PLE_SHARDS[_kind][3:]}
             quant_row = {"shard1": unpinned["shard1"]}                                                          # another quant's shard 1 lives in the per-quant table
+            program = setup.native_helpers.program
             with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {"STRATA_SOURCE": "huggingface"}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
-                    mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), mock.patch.dict(qwen4_family.GGUF_PLE_SHARDS, ple_row), qwen4_switch(False):
+                    mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), mock.patch.dict(qwen4_family.GGUF_PLE_SHARDS, ple_row), qwen4_switch(False), \
+                    mock.patch.object(setup.native_helpers, "program", lambda name, environ=None: prepare if name == "prepare" else program(name, environ)):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, adopted)
@@ -695,7 +702,7 @@ class GgufBuild(unittest.TestCase):
         Load had silently downloaded and rebuilt the draft layer (16-17 connections, no offer)."""
         rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",))
         self.assertEqual(rc, 0)
-        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        tools = [tool_of(c) for c in ran]
         self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)                    # no fetch, no pack, no runtime
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
@@ -705,28 +712,28 @@ class GgufBuild(unittest.TestCase):
         for kw in ({"mtp": "on"}, {"drafting": "mtp"}):
             with self.subTest(kw=kw):
                 rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",), **kw)
-                tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+                tools = [tool_of(c) for c in ran]
                 self.assertEqual([t for t in tools if t.startswith("mtp_")], ["mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
                 self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
                 self.assertFalse(any("Draft layer not downloaded" in s for s in says))
 
     def test_a_fresh_download_still_fetches_the_draft_layer(self):
         rc, w, says, ran, downloaded, root = self.run_install()
-        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        tools = [tool_of(c) for c in ran]
         self.assertEqual([t for t in tools if t.startswith("mtp_")], ["mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
         self.assertIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertFalse(any("Draft layer not downloaded" in s for s in says))
 
     def test_an_existing_model_with_the_draft_layer_already_built_uses_it(self):
         rc, w, says, ran, downloaded, root = self.run_install(seed=("shards", "rt"))
-        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        tools = [tool_of(c) for c in ran]
         self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)
         self.assertEqual(w["cfg"][qwen4_family.MTP_CONFIG_KEY], str(root / "models" / "qwen4-35b-a3b" / qwen4_family.GGUF_MTP_RT))
         self.assertFalse(any("Draft layer not downloaded" in s for s in says))
 
     def test_drafting_off_stays_off_for_an_existing_model(self):
         rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",), mtp="off")
-        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        tools = [tool_of(c) for c in ran]
         self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertFalse(any("Draft layer not downloaded" in s for s in says))                  # off is off: nothing to offer
@@ -735,7 +742,7 @@ class GgufBuild(unittest.TestCase):
         """Q4-METAL2 (M5 Max, released engine 0.1.74): MTP.strata -> qwen4_mtp_strata_to_gguf.py -> <prepared>/mtp/mtp-q2_0.gguf + <prepared>/mtp/rt, run with --mtp <rt> --spec 3; never the CUDA-style
         mtp-rt (mtp_fetch / mtp_pack / mtp_rt) that the Metal engine cannot read.  Fresh download and a named layer fetch MTP.strata; an installed model with Auto fetches nothing; Off makes none."""
         def tools_of(ran):
-            return [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+            return [tool_of(c) for c in ran]
         for seed, kw in (((), {}), (("shards",), {"mtp": "on"}), ((("shards",)), {"drafting": "mtp"})):
             with self.subTest(seed=seed, kw=kw):
                 rc, w, says, ran, downloaded, root = self.run_install(seed=seed, backend_name="metal", **kw)
@@ -755,7 +762,7 @@ class GgufBuild(unittest.TestCase):
         rc, w, says, ran, downloaded, root = self.run_install(seed=("shards",), backend_name="metal")
         self.assertEqual(rc, 0)
         self.assertNotIn("optional:" + qwen4_family.MTP_FILE, downloaded)
-        self.assertFalse([Path(next(x for x in c if x.endswith(".py"))).name for c in ran if Path(next(x for x in c if x.endswith(".py"))).name.startswith(("mtp_", "qwen4_mtp"))])
+        self.assertFalse([tool_of(c) for c in ran if tool_of(c).startswith(("mtp_", "qwen4_mtp"))])
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
 
@@ -834,8 +841,8 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")          # a native pack needs --spec >= 2; with MTP serve swaps it for --spec 4 --spec-min-p 0.5
         self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
         self.assertEqual(cfg["tokenizer"], str(root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl" / "tokenizer"))
-        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
-        self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])          # the BF16 route, in order
+        tools = [tool_of(c) for c in ran]
+        self.assertEqual(tools, ["qwen4-trunk", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])          # the BF16 route, in order
         self.assertEqual(ran[2][ran[2].index("--repo") + 1], f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/")      # the PINNED revision, public Hugging Face
         self.assertIn("q8_0", ran[3])
         self.assertFalse((root / "models" / "qwen4-35b-a3b" / qwen4_family.GGUF_MTP_WORKDIR).exists())                       # the fetched tensors are removed once the runtime is built
@@ -867,8 +874,8 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
                 self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "int8")                            # int8 K/V like UD-Q4_K_XL
                 self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")
-                tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
-                self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
+                tools = [tool_of(c) for c in ran]
+                self.assertEqual(tools, ["qwen4-trunk", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
                 self.assertEqual(ran[0][2:], ["--gguf", str(folder / qwen4_family.GGUF_QUANTS[quant]["shard1"][0]), "--out", str(trunk)])
                 self.assertEqual(ran[1][ran[1].index("--gguf") + 1], str(trunk))
                 self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader
@@ -993,7 +1000,7 @@ class GgufBuild(unittest.TestCase):
         with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
             with self.assertRaises(SystemExit):
                 self.run_install(tools=())
-        self.assertIn("qwen4_split_gguf.py", fail.call_args[0][0])
+        self.assertIn("strata-prepare", fail.call_args[0][0])
         self.assertIn("not in this Strata yet", fail.call_args[0][0])
 
     def test_without_the_mtp_tool_mtp_is_off_and_the_install_goes_on(self):

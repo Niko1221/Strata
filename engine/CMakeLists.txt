@@ -956,7 +956,7 @@ if(STRATA_NATIVE_EXPERTS)
       endforeach()
     endforeach()
     # ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs at their shape (n_embd 2048, expert FF 512): every gate/up type they use
-    # (IQ1_S natively: -- opt-in tools/qwen4_split_gguf.py --iq1s-as-iq1m writes it as IQ1_M for an engine without it) with every IQ down type they use
+    # (IQ1_S natively: -- opt-in bin/strata-prepare qwen4-trunk --iq1s-as-iq1m writes it as IQ1_M for an engine without it) with every IQ down type they use
     foreach(_g iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s)
       foreach(_d iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s)
         add_test(NAME native_expert_parity_q4ista_${_g}_${_d} COMMAND native_expert_parity --synthetic ${_g}/${_d})

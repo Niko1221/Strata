@@ -78,6 +78,7 @@ from strata_control import state_epoch
 from strata_control import draft_layer
 from strata_control import engine_component
 from strata_control import fetch
+from strata_control import native_helpers
 from strata_control import machine
 from strata_control import sysinfo
 from strata_control.discovery import in_trash
@@ -1219,10 +1220,11 @@ def net_fail(e: "netpolicy.NetFailure", url: str, what=None):
 def run(cmd, cwd=None, env=None, check=True, quiet=False):
     """An install, build or preparation step (pip, cmake, a package manager, tools/*.py): never part of a start."""
     acquisition.require("an install or build step (" + Path(str(cmd[0])).name + ")")
-    if CONTROL:                                        # the app: only this Python running a bundled tool (or strata-hy4/strata-inkling/strata-ling32 --export-tokenizer)
+    if CONTROL:                                        # the app: only this Python running a bundled tool, this Terminal's bin/strata-prepare (or strata-hy4/strata-inkling/strata-ling32 --export-tokenizer)
         argv = [str(c) for c in cmd]
         hy4_tok = len(argv) >= 2 and Path(argv[0]).name.lower() in ("strata-hy4", "strata-hy4.exe", "strata-inkling", "strata-inkling.exe", "strata-ling32", "strata-ling32.exe") and argv[1] == "--export-tokenizer"
-        if not hy4_tok and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
+        prepare = os.path.normcase(argv[0]) == os.path.normcase(str(native_helpers.program("prepare")))
+        if not hy4_tok and not prepare and (len(argv) < 2 or os.path.normcase(argv[0]) != os.path.normcase(sys.executable) or argv[1] == "-m" or
                 Path(argv[1]).resolve().parent not in ((ROOT / "tools").resolve(), (engine_src() / "metal" / "tools").resolve())):
             raise acquisition.AcquisitionRefused("the desktop app's installer only runs its bundled preparation tools; "
                                                  + " ".join(argv[:2]))
@@ -10816,12 +10818,14 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
     return dst
 
 
-def qwen4_gguf_tool(rel: str, what: str, build: str | None = None) -> Path:
-    """A preparation tool of a GGUF build (tools/qwen4_split_gguf.py, tools/mtp_qwen4_rt.py): its path, or one plain sentence and a stop when this Strata does not have it."""
-    p = ROOT / rel
+def qwen4_gguf_tool(what: str, build: str | None = None) -> list[str]:
+    """The command that writes a GGUF build's trunk view (qwen4_family.GGUF_SPLIT_COMMAND: bin/strata-prepare qwen4-trunk): the start of its argv, or one plain sentence and a stop
+    when this Strata does not have the program."""
+    name, command = qwen4_family.GGUF_SPLIT_COMMAND
+    p = native_helpers.program(name)
     if not p.is_file():
-        fail(f"the tool that {what} ({rel}) is not in this Strata yet, so the {build or qwen4_family.GGUF_BUILD} build cannot be prepared", "choose Compact, Balanced or Ultra, or update Strata")
-    return p
+        fail(f"the tool that {what} ({p.name}) is not in this Strata yet, so the {build or qwen4_family.GGUF_BUILD} build cannot be prepared", "choose Compact, Balanced or Ultra, or update Strata")
+    return [str(p), command]
 
 
 def prepared_again(path: Path, tool: str) -> bool:
@@ -10840,7 +10844,7 @@ def prepared_again(path: Path, tool: str) -> bool:
 
 
 def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None) -> Path:
-    """Step 6 of a GGUF build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
+    """Step 6 of a GGUF build: the 40-block trunk view (bin/strata-prepare qwen4-trunk writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
     as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
     trunk = folder / qwen4_family.gguf_trunk_view(build)
     prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
@@ -10848,7 +10852,7 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
     split = False
     if not prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args):        # by what the trunk was made from (size and a digest of the shard's ends), not by two file times (#8476)
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
-        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk), *split_args])
+        run([*qwen4_gguf_tool("prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build), "--gguf", str(shard1), "--out", str(trunk), *split_args])
         prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1, split_args))
         split = True
     prepared_again(pack, "iq_pack")
@@ -11375,7 +11379,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
     qwen4_family.gguf_engine_args (the same for every quant)."""
-    qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + model + " file for the engine", model)       # before anything is downloaded
+    qwen4_gguf_tool("prepares the " + model + " file for the engine", model)       # before anything is downloaded
     if ple_asked:
         warn(f"--ple does not apply to {model}: its second file holds the PLE table")
     kv = kv or qwen4_family.kv_default(model)

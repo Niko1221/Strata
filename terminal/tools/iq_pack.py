@@ -281,7 +281,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
     if any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
         print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
-              "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
+              "write the trunk view with bin/strata-prepare qwen4-trunk and pack that file")
         return 1
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():

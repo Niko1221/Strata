@@ -14,6 +14,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     machine.cpu(), nvidia(), amd() bin/strata-machine must name the processor and list the graphics cards (none here) for setup
     fetch.sha256(setup.py)        bin/strata-fetch must hash a file for the Python code (setup checks its downloads there)
     fetch.single(...)             bin/strata-fetch must download a file from this computer (setup's and the updater's downloads)
+    strata-prepare qwen4-trunk    bin/strata-prepare must write the trunk view of a tiny qwen4exp file (setup's preparation of the Qwen4 GGUF builds)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -205,6 +206,21 @@ def main() -> int:
                      "print(ended['outcome'], hashlib.sha256(part.read_bytes()).hexdigest())\n" % str(sandbox / "setup.py.part"))
         r = run([str(python), "-c", fetch_one], env, root)
         check("bin/strata-fetch downloads a file", r["rc"] == 0 and r["stdout"].split() == ["done", expected],
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+
+        # a two-block qwen4exp file (one trunk block and the MTP block): the trunk view keeps the trunk's plain tensor and leaves the MTP block out
+        tiny = ("import sys, numpy as np\nsys.path.insert(0, 'tools')\nimport strata_gguf as g\n"
+                "w = g.GGUFWriter(sys.argv[1], arch='qwen4exp')\n"
+                "for k, v in (('block_count', 2), ('nextn_predict_layers', 1), ('embedding_length', 4), ('ssm.state_size', 2), ('ssm.group_count', 2),\n"
+                "             ('ssm.inner_size', 8), ('hyper_connection.count', 2), ('hyper_connection.low_rank', 4)):\n"
+                "    w.add_key_value('qwen4exp.' + k, v, g.GGUFValueType.UINT32)\n"
+                "w.add_tensor('blk.0.plain.weight', np.zeros((3, 4), np.float32))\nw.add_tensor('blk.1.mtp.weight', np.zeros(4, np.float32))\n"
+                "w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()\n")
+        model, trunk = sandbox / "tiny-qwen4.gguf", sandbox / "tiny-trunk.gguf"
+        r = run([str(python), "-c", tiny, str(model)], env, root)
+        prepare = root / "bin" / ("strata-prepare.exe" if os.name == "nt" else "strata-prepare")
+        r = run([str(prepare), "qwen4-trunk", "--gguf", str(model), "--out", str(trunk)], env, root) if r["rc"] == 0 else r
+        check("bin/strata-prepare writes a trunk view", r["rc"] == 0 and "1 tensors, trunk 1 (+1 MTP left out), 8 splits" in r["stdout"] and trunk.is_file(),
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

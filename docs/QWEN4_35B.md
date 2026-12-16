@@ -17,10 +17,11 @@ cmake --build build-q4lite --target strata -j 10
 ## 2. The trunk view and the pack
 
 The published file is `block_count` 41 (40 trunk + the in-file MTP block `blk.40`) and uses llama.cpp's merged
-tensors.  Write the 40-block trunk view, then pack it:
+tensors.  Write the 40-block trunk view, then pack it (`terminal/bin/strata-prepare` is built by `setup.sh` or `START-HERE.bat`,
+and is in `bin/` of an installed Strata):
 
 ```sh
-python terminal/tools/qwen4_split_gguf.py \
+terminal/bin/strata-prepare qwen4-trunk \
     --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
     --out  qwen4-35b-a3b-trunk40.gguf
 
@@ -28,7 +29,7 @@ python terminal/tools/iq_pack.py \
     --gguf qwen4-35b-a3b-trunk40.gguf --out pack-trunk40 --compat-bf16
 ```
 
-`qwen4_split_gguf.py` cuts `block_count`, `nextn_predict_layers`, `compress_ratios` and `recurrent_layers` to the
+`strata-prepare qwen4-trunk` cuts `block_count`, `nextn_predict_layers`, `compress_ratios` and `recurrent_layers` to the
 trunk and splits `attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject` along the output dimension in llama.cpp's
 order.  A quantized row is self-contained, so the parts are byte-exact slices of the source - Q8_0/Q5_K/Q4_K/IQ4_XS
 bytes are not re-quantized.  The PLE/engram table (`per_layer_token_embd.weight`, 11.5 GB, IQ4_NL) stays in the
@@ -370,10 +371,10 @@ table is the same file Control already uses as the PLE table of the Q6/Q8 quants
 kernels (#8365) are in the shared CUDA/HIP source, so one source serves both vendors; the parity tests at the files' shape (n_embd 2048, expert
 FF 512, every gate/up x down pair of the two files) are `native_expert_parity_q4ista_*`, `native_grouped_parity`, `iq_multi_parity`,
 `native_expert_down_ref_test`.  Nothing about Metal or SYCL: their kernel lists lack these types, so Control does not offer the builds there.
-An engine without IQ1_S expert kernels can still read the IQ2_S file if `qwen4_split_gguf.py --iq1s-as-iq1m` writes the six IQ1_S tensors as
+An engine without IQ1_S expert kernels can still read the IQ2_S file if `strata-prepare qwen4-trunk --iq1s-as-iq1m` writes the six IQ1_S tensors as
 IQ1_M with the same values (opt-in, #8498; the shipped engine needs no flag).
 
-**Preparing them** is the steps of section 2: the trunk view (`qwen4_split_gguf.py`, the MTP block `blk.40` is left out), `iq_pack.py --compat-bf16`,
+**Preparing them** is the steps of section 2: the trunk view (`strata-prepare qwen4-trunk`, the MTP block `blk.40` is left out), `iq_pack.py --compat-bf16`,
 the uniform 40 x 256 expert profile.  Control does this at install for the builds `GSQ-RCO-IQ2_S`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S` (and the abliterated versions below).
 
 **The draft layer is in the file.**  `blk.40` (Q4_K matrices, F32 norms, 0.49 GB) is the MTP block of the base model and is the same in all three files.
