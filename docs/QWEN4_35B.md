@@ -16,8 +16,10 @@ Owner decision 2026-12-14: on NVIDIA (CUDA), Intel Arc (SYCL) and Mac (Metal) ev
 | AMD (HIP) | `strata-q4-lite`, unchanged, until the owner hands AMD over (`STRATA_QWEN4_ON_MAIN=1` still puts a tier on the main engine) | `strata` |
 
 - The switch in code is `qwen4_family.Q4LITE_BACKENDS = ("hip",)`; in packaging it is `package_engine.Q4LITE_PACKAGE_BACKENDS = ("hip",)` (a q4_lite package of another backend that contains `strata-q4-lite` is refused).
-- A saved run config that still names `strata-q4-lite` keeps running as saved until it moves to the main engine by itself (first Load in the app, `strata models move-to-main`, or `strata update`); nothing is downloaded for the move.
+- A saved run config that names the standalone program `component:strata-q4-lite/strata-q4-lite` keeps running as saved until it moves to the main engine (first Load in the app, `strata models move-to-main`, or `strata update`). The move uses the local model files.
   An installed engine older than the main route (no `strata_on_main` word) holds the move back and the Models page says "needs a newer engine".
+- A converted CUDA tier can keep the bare reference `component:strata-q4-lite`. That is the Qwen4 component name. In the 0.1.81 CUDA package it starts the `strata` program built for Qwen4's geometry. An already converted tier with `--pack` and `--native <Tier>.gguf` under `main/<tier>/` reports no pending move.
+  The [all-cards split engine](SPLIT_ENGINE.md) has its own hardware and configuration requirements.
 - The default number of requests at once on NVIDIA is the fitted one (`qwen4_family.parallel_for`: the q4-lite rule's number for the card and context, at most 8, the batch window); the person can ask for more (`--batch N`, see "Several requests at once on the main route" below). The rule's inputs are q4-lite's and are used as they are: the conservative side for the main route.
 - `STRATA_QWEN4_ON_MAIN=0` changes nothing on NVIDIA, Intel and Mac: there is no `strata-q4-lite` to hand the tier to.
 
