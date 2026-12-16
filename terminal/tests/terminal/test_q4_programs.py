@@ -3,12 +3,12 @@ the owner's .strata builds Compact / Balanced / Ultra).  A run config names the 
 or "component:strata-q4-lite/strata-q4-lite".
 
 What these tests pin:
-  * expand: the second program is resolved from the same folder after the component's hashes and signature are checked; a package without it is the plain "needs a newer engine"
-    refusal (ShapeEngineMissing, exit 5); the plain reference and the other components are unchanged; a bad program name never reaches the disk;
+  * expand: the second program is resolved from the same folder after the component's hashes and signature are checked; a package that lacks it is skipped for an older installed package that holds it,
+    and when none holds it the refusal names the missing program (ShapeEngineMissing, exit 5); the plain reference and the other components are unchanged; a bad program name never reaches the disk;
   * parsing: split_reference / reference_component / reference_program / program_reference, `.exe` dropped, a plain reference byte for byte; the updater reads the component of both;
   * the install test start asks the second program for `--version` and wants its own name first (Ling's pattern); a package without it still installs;
   * qwen4_family: exe_reference by build, program_of, engine_has_program (and QWEN4_STRATA_ENGINE_MIN), the catalog row's engine_has_program;
-  * setup writes the exe by source; a package with only `strata` keeps the GGUF build working and a .strata build says it needs a newer engine.
+  * setup writes the exe by source; a package with only `strata` keeps the GGUF build working and a .strata build names the missing program.
 """
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ class Expand(Installed):
             ec.expand(PLAIN, CUDA)                                                             # the manifest covers the file, whichever program is asked for
         self.assertEqual(Path(ec.expand(HOST, CUDA, full=False)), host)                       # the quick look checks sizes only
 
-    def test_a_package_without_the_second_program_says_it_needs_a_newer_engine(self):
+    def test_a_package_without_the_second_program_names_the_missing_program(self):
         self.put(second=False)
         self.assertTrue(Path(ec.expand(PLAIN, CUDA)).is_file())                                # the GGUF build keeps working
         with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
@@ -103,14 +103,24 @@ class Expand(Installed):
         exc = caught.exception
         self.assertIsInstance(exc, ec.EngineMissing)
         self.assertEqual(exc.exit_code, 5)
-        self.assertIn("needs a newer engine", str(exc))
+        self.assertIn("does not have the strata-q4-lite program", str(exc))
+        self.assertNotIn("needs a newer engine", str(exc))
         self.assertIn("Qwen4-35B-A3B", str(exc))
         self.assertIn("strata update", str(exc))
+        self.assertIn("strata components use", str(exc))
         self.assertNotIn("q4_lite", str(exc))
-        self.assertEqual(str(exc), shape_engine.needs_newer_words("q4_lite"))
+        self.assertEqual(str(exc), shape_engine.missing_program_words("q4_lite", None, SECOND))
         with self.assertRaises(shape_engine.ShapeEngineMissing) as titled:                    # a title in the config does not change the Qwen4 sentence
             ec.expand(HOST, {**CUDA, "shape_title": "Some Title"})
         self.assertIn("Qwen4-35B-A3B", str(titled.exception))
+
+    def test_an_installed_package_that_still_has_the_program_is_used_when_the_newest_lacks_it(self):
+        older = self.put(second=True, version="0.2.29")
+        newest = self.put(second=False, version="0.2.30")
+        self.assertFalse((newest / SECOND_FILE).is_file())
+        host = Path(ec.expand(HOST, CUDA))
+        self.assertEqual(host, older / SECOND_FILE)                                           # the newest package without the program is skipped
+        self.assertEqual(Path(ec.expand(PLAIN, CUDA)), newest / TS.EXE)                        # the GGUF build still takes the newest package
 
     def test_no_engine_installed_is_still_the_old_plain_refusal(self):
         with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
@@ -303,7 +313,7 @@ class SetupWritesTheProgram(unittest.TestCase):
 
 
 class OnlyStrataInThePackage(Installed):
-    """A package with only `strata`: the GGUF build runs, the .strata builds say they need a newer engine."""
+    """A package with only `strata`: the GGUF build runs, the .strata builds name the missing program."""
 
     def test_the_gguf_build_keeps_working_and_a_strata_build_says_why(self):
         from serve import qwen4_kind
@@ -313,7 +323,7 @@ class OnlyStrataInThePackage(Installed):
         self.assertFalse(qwen4_kind.is_strata_q4_exe(gguf_exe))                                # the GGUF build's start is the generic one
         with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
             ec.expand(F.exe_reference("Compact", "hip"), CUDA)
-        self.assertIn("needs a newer engine", str(caught.exception))
+        self.assertIn("does not have the strata-q4-lite program", str(caught.exception))
 
     def test_with_both_the_resolved_path_is_the_standalone_program(self):
         from serve import qwen4_kind
