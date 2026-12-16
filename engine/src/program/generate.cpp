@@ -12455,9 +12455,6 @@ int main(int argc, char** argv) {
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
     drive.d.peer = peer.valid() ? &peer : nullptr;
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
-    // --deterministic: "every missed expert is computed on the GPU" also for a blob outside the pinned complement (or before it is
-    // ready): a pageable copy instead of a CPU miss, so the answer does not follow the RAM free at start-up (KQP-TAKE, 0.2.34)
-    drive.d.det_all_gpu = g_deterministic;
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
     drive.d.src = srcp;

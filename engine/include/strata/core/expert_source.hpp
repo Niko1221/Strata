@@ -221,10 +221,6 @@ public:
     /// A blob pointer that stays valid (not recycled) for as long as the source is open: for a copy that runs
     /// asynchronously long after the call (the adaptive tier's swap-ins).  Defaults to `blob`.
     virtual const uint8_t* blob_stable(int64_t layer, int64_t expert) { return blob(layer, expert); }
-    /// --deterministic: a blob that is NOT pinned but may still go to the GPU through a pageable copy (cudaMemcpyAsync from
-    /// pageable memory returns once it has read the source).  Only pointers that stay valid while the source is open (a RAM
-    /// copy, the file mapping), never a recycled staging buffer; nullptr: the CPU computes the miss, as before.
-    virtual const uint8_t* blob_for_pageable_dma(int64_t layer, int64_t expert) { (void) layer; (void) expert; return nullptr; }
     /// The pieces (up to 3) a blob consists of when the source can hand them out where they already are - the GGUF
     /// mapped in place keeps an expert's gate, up and down in three tensors - so the caller can copy each straight to
     /// its destination instead of `blob_stable` assembling a staging copy first.  0: not available for this
@@ -638,10 +634,6 @@ struct ExpertDispatch {
     /// lazy, this starts the GPU work before the pool instead of after it.
     bool hit_poke = false;
     bool hit_cpu_order = false;    ///< experimental CPU-order GPU expert arithmetic; opt-in only
-    /// --deterministic (with the copy-engine PCIe mode, GpuPlanSink::pcie_mode 0): every miss of a PCIe layer goes to the GPU,
-    /// a blob outside the pinned complement (or before it is ready) through a pageable copy (ExpertSource::blob_for_pageable_dma),
-    /// so a window's CPU / GPU split no longer follows the RAM left at start-up or how far the complement had got.  Off: as before.
-    bool det_all_gpu = false;
     int64_t n_hits = 0;                    ///< this layer's hits
     /// Set by `Launch` and consumed by `Combine`, so a `Combine` with no `Launch` in front of it cannot
     /// add a stale buffer into `parts`.
@@ -1014,8 +1006,6 @@ public:
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     /// With io prefetch in the experts.bin tier, the mapping itself (blob() may hand out a recycled staging buffer).
     const uint8_t* blob_stable(int64_t layer, int64_t expert) override;
-    /// The RAM copy or the mapping (stable while open); nullptr in the staged modes (unbuffered / io prefetch / roles).
-    const uint8_t* blob_for_pageable_dma(int64_t layer, int64_t expert) override;
     int blob_parts(int64_t layer, int64_t expert, BlobPart* out) override;
     void note_async_read(const uint8_t* blob, void* stream) override;
     /// Windows, opt-in with STRATA_FILE_RELEASE=1: trim the file mapping's full pages after their expert reaches
