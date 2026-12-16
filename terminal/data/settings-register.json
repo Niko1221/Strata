@@ -37894,6 +37894,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KQP_B70_BATCH_SFX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 10545,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2f9dae82e3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "2f9dae82e3",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kqp2-intel",
+   "note": "Escape hatch for per-slot zero-VRAM Suffix Automaton speculative batching under STRATA_KQP_B70=1 on Intel Arc Pro B70 (0 disables, 1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQP_B70_BURST_ADMIT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 10551,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2f9dae82e3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "2f9dae82e3",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kqp2-intel",
+   "note": "Escape hatch for SYCL burst BGEN multi-prompt co-read admission and batched first-token verify under STRATA_KQP_B70=1 on Intel Arc Pro B70 (0 disables, 1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQP_B70_COREAD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 6862,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2f9dae82e3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "2f9dae82e3",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kqp2-intel",
+   "note": "Escape hatch for SYCL packed super-batch multi-prompt co-read in Prefill::run_multi under STRATA_KQP_B70=1 (0 falls back to direct-to-slot per-prompt prefill).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KQP_B70_EXACT",
    "backends": [
     "sycl"
@@ -37923,6 +38022,105 @@
    "status": "opt-in",
    "owner": "kqp-intel",
    "note": "Exactness guard paired with STRATA_KQP_B70=1: forces strictly bit-exact / 0-ULP kernel paths on Intel Arc Pro B70.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQP_B70_XMX_DENSE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 4637,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2f9dae82e3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "2f9dae82e3",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kqp2-intel",
+   "note": "Escape hatch for 0-ULP ESIMD INT8 XMX Q8_0 dense/shared/HC and Q6_K LM-head MMVQ kernels under STRATA_KQP_B70=1 on Intel Arc Pro B70 (0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQP_B70_XMX_MOE",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6726,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2f9dae82e3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "2f9dae82e3",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kqp2-intel",
+   "note": "Escape hatch for 0-ULP ESIMD INT8 XMX grouped MoE kernels (IQ4_XS/Q4_K/Q3_K/Q2_K) under STRATA_KQP_B70=1 on Intel Arc Pro B70 (0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQP_B70_XMX_MOE_MIN_G",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
+     "line": 6734,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2f9dae82e3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "2f9dae82e3",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kqp2-intel",
+   "note": "Minimum active expert group count to dispatch 0-ULP ESIMD INT8 XMX grouped MoE kernels under STRATA_KQP_B70=1 (default 32).",
    "retire_after": "",
    "retired_in": ""
   },

@@ -3839,9 +3839,20 @@ static float* down_partials(sycl::queue* q) {
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
     strata::workload_trace::Scope trace("decode.gr_read_api", stream, n_tok, D, LR, HC, N, 30);
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
+    if (n_tok < 1 || n_tok > kFusedGrWideT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
+    }
+    if (n_tok > kFusedGrMaxT) {
+        // Slice wide windows (> 8 rows) into exact kFusedGrMaxT chunks: every token's arithmetic is strictly its own.
+        bool all_q8 = true;
+        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT) {
+            const int cn = std::min(kFusedGrMaxT, n_tok - t0);
+            const bool q8 = fused_gr_read_multi(a + t0, cn, xn_scratch + (size_t) t0 * (size_t) HC * (size_t) N,
+                                                stream, t0 == 0 ? stamp_buf : nullptr, stamp_i0);
+            all_q8 = all_q8 && q8;
+        }
+        return all_q8;
     }
     GrMulti m;
     for (int t = 0; t < n_tok; ++t) {
