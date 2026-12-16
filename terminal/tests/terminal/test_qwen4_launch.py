@@ -333,8 +333,8 @@ class ExtendedKv(unittest.TestCase):
     def test_streamed_cache_budget_counts_the_main_session_and_all_slots(self):
         from strata_cli.launch.catalog import Catalog
         s = self.settings("--kv", "kvarn4", "--kv-resident", "196608", "--parallel", "4").copy(context=524288)
-        # 49152 packed pages, 4095 sets of affine records and validity words, three counters and exact ring.
-        expected = 10 * (49152 * 512 * 4 + 4095 * 6148 + 24 + 1048576)
+        # 49152 packed pages, 4095 sets of affine records and validity words, four counters and exact ring.
+        expected = 10 * (49152 * 512 * 4 + 4095 * 6148 + 32 + 1048576)
         self.assertEqual(S.extended_kv_bytes(s), expected)
         self.assertEqual(Catalog.kv_gb(None, s.context, s.kv, FAM, resident=s.kv_resident), expected / 1e9)
         detail = S.check_qwen4(s, vram_gb=24, ram_gb=64, vendor="nvidia")[0].text

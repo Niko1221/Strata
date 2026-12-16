@@ -98,25 +98,32 @@ def test_old_transfer_counters_and_mapped_reads():
     assert old["bytes"] == 29655040 and old["affine_bytes"] == 1443840
     assert old["staged_bytes"] == 189593600
     assert old["direct_bytes"] is old["provisional_bytes"] is None
+    assert old["writeback_bytes"] is old["kernel_writeback_bytes"] is old["prefetches"] is None
 
     # Synthetic mapped reads, including a nonzero snapshot before the timed call.
     before.update(bytes=1000, affine_bytes=300, staged_bytes=100,
-                  direct_bytes=4000, provisional_bytes=3000, fallback=2)
-    after.update(direct_bytes=9200, provisional_bytes=5400, fallback=5)
+                  direct_bytes=4000, provisional_bytes=3000, fallback=2,
+                  writeback_bytes=71680, kernel_writeback_bytes=143360, prefetches=10)
+    after.update(direct_bytes=9200, provisional_bytes=5400, fallback=5,
+                 writeback_bytes=215040, kernel_writeback_bytes=215040, prefetches=14)
     delta = bench.counter_delta(before, after)
     assert delta["bytes"] == 29654040 and delta["affine_bytes"] == 1443540
     assert delta["staged_bytes"] == 189593500
     assert delta["direct_bytes"] == 5200 and delta["provisional_bytes"] == 2400
     assert delta["fallback"] == 3
+    assert delta["writeback_bytes"] == 143360 and delta["kernel_writeback_bytes"] == 71680
+    assert delta["prefetches"] == 4
 
 
 @pytest.mark.parametrize("edit", [
     {"direct_bytes": 9}, {"provisional_bytes": 11}, {"staged_bytes": 1},
     {"bytes": 29}, {"affine_bytes": 20}, {"overflow": 1},
+    {"writeback_bytes": 2}, {"kernel_writeback_bytes": 2}, {"prefetches": 2},
 ])
 def test_invalid_transfer_counters(edit):
     before = dict.fromkeys((*bench.COUNTERS, *bench.TRANSFER_COUNTERS), 0)
-    before.update(direct_bytes=10, provisional_bytes=2, staged_bytes=12, bytes=30, affine_bytes=1)
+    before.update(direct_bytes=10, provisional_bytes=2, staged_bytes=12, bytes=30, affine_bytes=1,
+                  writeback_bytes=3, kernel_writeback_bytes=3, prefetches=3)
     after = dict(before, direct_bytes=18, provisional_bytes=3, staged_bytes=17, bytes=40, affine_bytes=4)
     with pytest.raises(bench.Invalid):
         bench.counter_delta(before, {**after, **edit})

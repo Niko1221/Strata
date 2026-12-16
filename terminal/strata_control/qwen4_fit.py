@@ -116,8 +116,8 @@ def _kvarn_layout(ctx, kv, tail, resident, env):
     groups = (ctx - tail) // 128
     records = groups * 128 * kv_bytes_per_token(kv) // 10
     # kv_kvarn_stream.hpp keeps packed codes per page, eight affine records
-    # and one validity word per logical group, plus three uint64 traffic counters.
-    pool = cells // 4 * 512 * int(kv[-1]) + groups * (8 * 768 + 4) + 24 if cells else records
+    # and one validity word per logical group, plus four uint64 traffic counters.
+    pool = cells // 4 * 512 * int(kv[-1]) + groups * (8 * 768 + 4) + 32 if cells else records
     rows = min(ctx, tail + 128 + 128)  # rewind horizon and open group
     ring = (1 << (rows - 1).bit_length()) * KV_BYTES_PER_TOKEN["fp16"] // 10
     return cells, records, pool, ring

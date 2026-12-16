@@ -16,11 +16,16 @@ time, without making a concurrency claim. ITL uses native token line arrivals.
 STRATA_KV_BENCH=1 enables KVSTATS between requests. Its stdout reply is one
 KV_BENCH stage=0 slot=-1 reads=10 misses=2 bytes=1024 evictions=0 overflow=0
 fallback=0 kv=kvarn4 resident=196608 layers=5 staged_bytes=0 affine_bytes=0
-direct_bytes=0 provisional_bytes=0 line per owner, then KV_END. Main is -1.
+direct_bytes=0 provisional_bytes=0 writeback_bytes=0 kernel_writeback_bytes=0
+prefetches=0 line per owner, then KV_END. Main is -1.
 bytes counts prefill and decode refills including affine_bytes. staged_bytes
 counts separate prompt uploads. direct_bytes estimates logical mapped reads
 including provisional_bytes, charging repeats. fallback counts unplaced
-committed pages once per resolve. None of these measures physical PCIe traffic.
+committed pages once per resolve. For KVarN, writeback_bytes counts prompt
+device-to-host DMA. kernel_writeback_bytes counts logical mapped host stores
+from prompt and decode seals, including writes later rejected. Neither includes
+snapshots or initial clears. prefetches counts prompt ID resolution calls on
+the copy stream. None of these measures physical PCIe traffic.
 Older KVSTATS replies retain nulls for missing fields and cannot qualify.
 FP16 is reported as a reference only. Each quantized control gates performance.
 Use --legacy for smoke tests on engines without counters (never qualifies).
@@ -147,7 +152,8 @@ def check_info(case, kv, info, logs):
 
 
 COUNTERS = ("reads", "misses", "bytes", "evictions", "overflow", "fallback")
-TRANSFER_COUNTERS = ("staged_bytes", "affine_bytes", "direct_bytes", "provisional_bytes")
+TRANSFER_COUNTERS = ("staged_bytes", "affine_bytes", "direct_bytes", "provisional_bytes",
+                     "writeback_bytes", "kernel_writeback_bytes", "prefetches")
 
 
 def counter_delta(before, after):

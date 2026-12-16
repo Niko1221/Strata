@@ -11,7 +11,7 @@ class KvarnFitTest(unittest.TestCase):
         for bits in range(2, 9):
             kv = f"kvarn{bits}"
             body = 127 * 8 * (2048 * bits + 768)
-            cache = 4096 * 128 * bits + 127 * 6148 + 24
+            cache = 4096 * 128 * bits + 127 * 6148 + 32
             self.assertEqual(fit.kv_cache_bytes(16384, kv), 10 * (body + 1048576))
             self.assertEqual(fit.kv_cache_bytes(16384, kv, resident=4096), 10 * (cache + 1048576))
             self.assertEqual(fit.kvarn_stage_bytes(16384, kv, resident=4096)["backing"], 10 * body)
