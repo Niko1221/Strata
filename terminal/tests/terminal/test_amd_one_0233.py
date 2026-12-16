@@ -124,5 +124,49 @@ class MtpDepthFollowsTheEnginesCard(unittest.TestCase):
             self.assertEqual(self.depth({"gpu": 3}, {0: "gfx1100"}), "hip")                                           # a card the topology does not list
 
 
+class AmdOneEngineRoute(unittest.TestCase):
+    """Owner 0.2.33 "AMD one engine": a .strata tier on an AMD card of a gated class (QWEN4_HIP_MAIN_CLASSES) runs on the main `strata` by default; any other AMD card keeps
+    strata-q4-lite; STRATA_QWEN4_ON_MAIN still overrides either way; several requests at once stay on strata-q4-lite (not measured on the main route)."""
+
+    def setUp(self):
+        self.p = mock.patch.object(F, "engine_declares", lambda flag, components=None: flag == "strata_on_main")
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+
+    def on_main(self, archs, env=None, parallel=1, build="Ultra"):
+        with mock.patch.object(F, "_hip_archs_detected", return_value=list(archs)):
+            return F.uses_main_converter(build, "hip", env=env if env is not None else {}, parallel=parallel)
+
+    def test_every_gated_class_moves_and_nothing_else(self):
+        for cls, members in F.QWEN4_HIP_MAIN_CLASSES.items():
+            for a in members:
+                for b in F.BUILDS:
+                    self.assertTrue(self.on_main([a], build=b), (cls, a, b))
+                    with mock.patch.object(F, "_hip_archs_detected", return_value=[a]):
+                        self.assertEqual(F.program_for(b, "hip", env={}), F.GGUF_PROGRAM, (a, b))
+        gated = {a for m in F.QWEN4_HIP_MAIN_CLASSES.values() for a in m}
+        for a in ("gfx906", "gfx90a", "gfx1010"):
+            self.assertNotIn(a, gated)
+            self.assertFalse(self.on_main([a]), a)                                                    # a class that is not gated keeps strata-q4-lite
+        self.assertFalse(self.on_main([]))                                                            # a card that cannot be read: strata-q4-lite
+
+    def test_the_r9700_moves(self):
+        self.assertIn("gfx1201", F.QWEN4_HIP_MAIN_CLASSES["gfx12"])
+        self.assertTrue(self.on_main(["gfx1201"]))
+        self.assertTrue(self.on_main(["gfx1036", "gfx1201"]))                                        # the iGPU beside it does not count
+        self.assertFalse(self.on_main(["gfx1201", "gfx906"]))                                         # a second card of no gated class: strata-q4-lite
+
+    def test_the_switch_and_several_requests_still_decide(self):
+        self.assertFalse(self.on_main(["gfx1201"], env={F.QWEN4_ON_MAIN_ENV: "0"}))
+        self.assertTrue(self.on_main(["gfx906"], env={F.QWEN4_ON_MAIN_ENV: "1"}))
+        self.assertFalse(self.on_main(["gfx1201"], parallel=4))
+        self.assertTrue(F.main_route_default("Ultra", "hip", archs=["gfx1201"]))
+        self.assertFalse(F.main_route_default("Ultra", "hip", archs=["gfx906"]))
+        self.assertFalse(F.main_route_default("UD-Q4_K_XL", "hip", archs=["gfx1201"]))               # not a tier
+        self.assertTrue(F.main_route_default("Ultra", "cuda"))                                        # unchanged elsewhere
+
+
 if __name__ == "__main__":
     unittest.main()
