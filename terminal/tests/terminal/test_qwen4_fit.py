@@ -221,14 +221,17 @@ class EnginePick(unittest.TestCase):
         self.assertFalse(T.engine_pick("cuda", None)["supported"])
 
     def test_amd_and_intel_classes(self):
-        for gfx, key in (("gfx1030", "rdna2"), ("gfx1100:sramecc-:xnack-", "rdna3"), ("gfx1102", "rdna3"), ("gfx1151", "strix"), ("gfx1201", "rdna4"), ("gfx1200", "rdna4")):
+        for gfx, key in (("gfx1030", "rdna2"), ("gfx1100:sramecc-:xnack-", "rdna3"), ("gfx1102", "rdna3"), ("gfx1151", "strix"), ("gfx1150", "strix_point"), ("gfx1201", "rdna4"), ("gfx1200", "rdna4")):
             row = T.engine_pick("hip", gfx)
             self.assertEqual((row["key"], row["supported"]), (key, True), gfx)
         strix = T.engine_pick("hip", "gfx1151:sramecc-:xnack-")
         self.assertEqual((strix["key"], strix["level"], strix["unified"], strix["supported"]), ("strix", "tested", True, True))
+        point = T.engine_pick("hip", "gfx1150")                                  # 0.2.34: Strix Point (890M / 880M), the Windows strixpoint package
+        self.assertEqual((point["key"], point["unified"], point["supported"]), ("strix_point", True, True))
+        self.assertNotIn("gfx1150", T.NOT_OFFERED_GFX)
         intel = T.engine_pick("sycl")
         self.assertEqual((intel["key"], intel["level"], intel["supported"]), ("intel", "tested", True))
-        for gfx in ("gfx1152", "gfx1150", "gfx1103", "gfx906", ""):
+        for gfx in ("gfx1152", "gfx1103", "gfx906", ""):
             self.assertFalse(T.engine_pick("hip", gfx)["supported"], gfx)
 
     def test_the_mac(self):

@@ -645,12 +645,13 @@ ENGINE_PICK = (
     {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "compiled"},
     {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "compiled"},
     {"key": "strix", "label": "AMD Ryzen AI Max+ / Radeon 8060S (Strix Halo)", "backend": "hip", "gfx": ("gfx1151",), "level": "tested", "unified": True},
+    {"key": "strix_point", "label": "AMD Ryzen AI 300 / Radeon 890M / 880M (Strix Point)", "backend": "hip", "gfx": ("gfx1150",), "level": "compiled", "unified": True},
     {"key": "rdna4", "label": "Radeon RX 9000 / AI PRO R9700 (RDNA 4)", "backend": "hip", "gfx": ("gfx1200", "gfx1201"), "level": "compiled"},
     {"key": "intel", "label": "Intel Arc / Battlemage (SYCL)", "backend": "sycl", "level": "tested"},
     {"key": "metal", "label": "Apple silicon (Metal)", "backend": "metal", "level": "compiled", "unified": True},
 )
-#: not offered: the smaller 780M / 890M class iGPUs (gfx1103 / gfx1150 / gfx1152); Strix Halo (gfx1151) is in ENGINE_PICK above
-NOT_OFFERED_GFX = ("gfx1103", "gfx1150", "gfx1152")
+#: not offered: the smaller 780M / 860M class iGPUs (gfx1103 / gfx1152); Strix Halo (gfx1151) and Strix Point (gfx1150: the Windows strixpoint package, 0.2.34) are in ENGINE_PICK above
+NOT_OFFERED_GFX = ("gfx1103", "gfx1152")
 
 
 def engine_pick(backend: str | None, arch=None) -> dict:
@@ -670,7 +671,7 @@ def engine_pick(backend: str | None, arch=None) -> dict:
         for r in ENGINE_PICK:
             if r["backend"] == "hip" and name in r["gfx"]:
                 return {**r, "supported": True, "words": _level_words(r, name)}
-        return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name or 'this AMD card'}: no engine build for it (RDNA 2, 3, Strix Halo and 4 cards only)"}
+        return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name or 'this AMD card'}: no engine build for it (RDNA 2, 3, Strix Halo, Strix Point and 4 cards only)"}
     try:
         cc = int(arch)
     except (TypeError, ValueError):
