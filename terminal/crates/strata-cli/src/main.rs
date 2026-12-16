@@ -7,7 +7,7 @@
 //! path a command took to stderr.
 //!
 //! Native today: `--version`, `--native-status`, `complete`, `install`, `hub` (the Hugging Face model and harness-adapter
-//! browser and downloader), the connection/config family on POSIX, and `presets list|show`. Every other argument is
+//! browser and downloader), the connection/config family on POSIX, and `presets list|show|apply|rename|delete|undo|export`. Every other argument is
 //! handed to the Python CLI until its command is ported; the migration list is in `docs/RUST_CLI.md`.
 
 use std::env;

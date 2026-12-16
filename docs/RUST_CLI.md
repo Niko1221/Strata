@@ -20,6 +20,7 @@ so the feature set does not shrink while the migration is in progress.
 | `strata connection list\|show\|create\|set` | Native on POSIX: reads and edits owner-only connection records with the same validation, bytes and revision as Python. |
 | `strata config show` | Native on POSIX: resolves URL, connection, credential reference, timeout and their origins as Python does. |
 | `strata presets list\|show` | Native: reads the saved tuning presets, filters by model, and prints the same summaries, notices and JSON as Python. |
+| `strata presets apply\|rename\|delete\|undo\|export` | Native on POSIX: the same preset edits, history, atomic files and JSON/human messages as Python; the remaining presets subcommands keep the Python path. |
 
 Every other command (launch, connect, monitor, doctor, serve, models, downloads, bench, ...) is
 handed to `terminal/strata.py` with exactly the same arguments, environment and working directory.

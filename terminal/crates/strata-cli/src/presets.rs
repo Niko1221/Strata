@@ -1,17 +1,22 @@
-//! `strata presets list|show`: read the saved tuning presets without importing Python.
+//! `strata presets`: save, inspect and edit the saved tuning presets without importing Python.
 //!
 //! The store is `strata_control/presets.py`: one JSON file per preset beside the profile folder, `active.json` naming
-//! the active preset per slot, and a summary shape used by the CLI and the desktop app.  This port covers the read-only
-//! commands for now; the mutating subcommands keep the Python path.
+//! the active preset per slot, and a summary shape used by the CLI and the desktop app.  The read-only commands run on
+//! every platform; `rename`, `delete`, `apply` and `undo` are native on POSIX and fall back to Python elsewhere.  The
+//! status/effective/off/import/recheck subcommands keep the Python path.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
 const SCHEMA: &str = "strata.preset/1";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 enum PresetError {
@@ -355,6 +360,507 @@ fn run_show(args: &[&str]) -> Result<ExitCode, PresetError> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn io_error(error: std::io::Error) -> PresetError {
+    PresetError::Message(error.to_string(), 2)
+}
+
+fn preset_path(id: &str) -> Result<PathBuf, PresetError> {
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(PresetError::Message(
+            "that is not a preset id".to_string(),
+            5,
+        ));
+    }
+    Ok(preset_dir()?.join(format!("{id}.json")))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PresetError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(io_error)?;
+    let base = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    for _ in 0..100 {
+        let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{base}-{}-{sequence}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(mut file) => {
+                let result = file.write_all(bytes).and_then(|_| file.sync_all());
+                if let Err(error) = result {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(io_error(error));
+                }
+                if let Err(error) = std::fs::rename(&temp, path) {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(io_error(error));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Err(PresetError::Message(
+        "preset file is unwritable".to_string(),
+        2,
+    ))
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<(), PresetError> {
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|error| PresetError::Message(error.to_string(), 2))?;
+    text.push('\n');
+    write_atomic(path, text.as_bytes())
+}
+
+fn write_preset_file(id: &str, value: &Value) -> Result<(), PresetError> {
+    let path = preset_path(id)?;
+    let mut value = value.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("active");
+    }
+    write_json_atomic(&path, &value)
+}
+
+fn read_index() -> Result<Value, PresetError> {
+    let directory = preset_dir()?;
+    Ok(match read_json(&directory.join("active.json")) {
+        Some(value @ Value::Object(_)) => value,
+        _ => json!({}),
+    })
+}
+
+fn save_index(index: &Value) -> Result<(), PresetError> {
+    write_json_atomic(&preset_dir()?.join("active.json"), index)
+}
+
+fn load_preset(id: &str) -> Result<Value, PresetError> {
+    let Some(data) = read_json(&preset_path(id)?) else {
+        return Err(PresetError::Message(
+            "that preset does not exist".to_string(),
+            5,
+        ));
+    };
+    if data.get("schema").and_then(Value::as_str) != Some(SCHEMA) {
+        return Err(PresetError::Message(
+            "that preset does not exist".to_string(),
+            5,
+        ));
+    }
+    Ok(data)
+}
+
+fn preset_name_taken(name: &str, exclude: &str) -> Result<bool, PresetError> {
+    let lowered = name.to_lowercase();
+    Ok(list_presets(None)?.iter().any(|preset| {
+        preset
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|other| other.to_lowercase() == lowered)
+            && preset.get("id").and_then(Value::as_str) != Some(exclude)
+    }))
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().unwrap_or(0.0) != 0.0,
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+fn success(machine: bool, payload: Value, human: String) -> ExitCode {
+    if machine {
+        let mut outer = serde_json::Map::new();
+        outer.insert("schema_version".to_string(), json!(1));
+        outer.insert("ok".to_string(), json!(true));
+        if let Value::Object(payload) = payload {
+            for (key, value) in payload {
+                outer.insert(key, value);
+            }
+        }
+        println!("{}", Value::Object(outer));
+    } else {
+        println!("{human}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_rename(args: &[&str]) -> Result<ExitCode, PresetError> {
+    let mut output = "human";
+    let mut positionals = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--output" => {
+                output = args.get(i + 1).ok_or(PresetError::Fallback)?;
+                i += 2;
+            }
+            "-h" | "--help" => return Err(PresetError::Fallback),
+            arg if arg.starts_with("--") => return Err(PresetError::Fallback),
+            arg => {
+                positionals.push(arg);
+                i += 1;
+            }
+        }
+    }
+    if positionals.len() != 2 || !matches!(output, "human" | "json") {
+        return Err(PresetError::Fallback);
+    }
+    let machine = output == "json";
+    let name = positionals[1].trim();
+    if name.is_empty() || name.chars().count() > 80 || name.contains(['\r', '\n', '\0']) {
+        return Err(PresetError::Message(
+            "choose a name of 1 to 80 characters".to_string(),
+            5,
+        ));
+    }
+    let preset = find_preset(positionals[0])?;
+    let id = preset
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if preset_name_taken(name, &id)? {
+        return Err(PresetError::Message(
+            "another preset already has that name".to_string(),
+            5,
+        ));
+    }
+    let mut updated = preset.clone();
+    if let Some(object) = updated.as_object_mut() {
+        object.insert("name".to_string(), Value::String(name.to_string()));
+        object.remove("active");
+    }
+    write_preset_file(&id, &updated)?;
+    let result = find_preset(&id)?;
+    Ok(success(
+        machine,
+        json!({"preset": summary(&result)}),
+        format!("Renamed to '{name}'."),
+    ))
+}
+
+fn run_delete(args: &[&str]) -> Result<ExitCode, PresetError> {
+    let mut output = "human";
+    let mut reference = None::<String>;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--output" => {
+                output = args.get(i + 1).ok_or(PresetError::Fallback)?;
+                i += 2;
+            }
+            "-h" | "--help" => return Err(PresetError::Fallback),
+            arg if arg.starts_with("--") => return Err(PresetError::Fallback),
+            arg => {
+                if reference.is_some() {
+                    return Err(PresetError::Fallback);
+                }
+                reference = Some(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    if !matches!(output, "human" | "json") {
+        return Err(PresetError::Fallback);
+    }
+    let reference = reference.ok_or(PresetError::Fallback)?;
+    let machine = output == "json";
+    let preset = find_preset(&reference)?;
+    let id = preset
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut index = read_index()?;
+    if let Some(entries) = index.as_object_mut() {
+        for entry in entries.values_mut() {
+            if let Some(object) = entry.as_object_mut() {
+                let mut history = object
+                    .get("history")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                history.retain(|value| value.as_str() != Some(id.as_str()));
+                if object.get("active").and_then(Value::as_str) == Some(id.as_str()) {
+                    let next = if history.is_empty() {
+                        Value::Null
+                    } else {
+                        history.pop().unwrap_or(Value::Null)
+                    };
+                    object.insert("active".to_string(), next);
+                }
+                object.insert("history".to_string(), Value::Array(history));
+            }
+        }
+    }
+    save_index(&index)?;
+    let _ = std::fs::remove_file(preset_path(&id)?);
+    let name = preset.get("name").and_then(Value::as_str).unwrap_or("");
+    Ok(success(
+        machine,
+        json!({"deleted": id}),
+        format!("Deleted '{name}'."),
+    ))
+}
+
+fn run_apply(args: &[&str]) -> Result<ExitCode, PresetError> {
+    let mut output = "human";
+    let mut reference = None::<String>;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--output" => {
+                output = args.get(i + 1).ok_or(PresetError::Fallback)?;
+                i += 2;
+            }
+            "-h" | "--help" => return Err(PresetError::Fallback),
+            arg if arg.starts_with("--") => return Err(PresetError::Fallback),
+            arg => {
+                if reference.is_some() {
+                    return Err(PresetError::Fallback);
+                }
+                reference = Some(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    if !matches!(output, "human" | "json") {
+        return Err(PresetError::Fallback);
+    }
+    let reference = reference.ok_or(PresetError::Fallback)?;
+    let machine = output == "json";
+    let preset = find_preset(&reference)?;
+    let id = preset
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let slot = preset
+        .get("slot")
+        .and_then(Value::as_str)
+        .ok_or_else(|| PresetError::Message("that preset has no slot".to_string(), 5))?
+        .to_string();
+    let mut index = read_index()?;
+    let mut entry = index
+        .get(&slot)
+        .filter(|value| value.is_object())
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            json!({"active": null, "history": []})
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        });
+    let active = entry.get("active").cloned().unwrap_or(Value::Null);
+    if active.as_str() == Some(id.as_str()) {
+        let name = preset.get("name").and_then(Value::as_str).unwrap_or("");
+        return Ok(success(
+            machine,
+            json!({"preset": summary(&preset), "notice": notice(&preset)}),
+            format!(
+                "'{name}' is now active. It is used the next time the model starts. Undo: strata presets undo {}",
+                id.chars().take(8).collect::<String>()
+            ),
+        ));
+    }
+    if truthy(&active) {
+        let mut history = entry
+            .get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        history.push(active.clone());
+        if history.len() > 20 {
+            history = history[history.len() - 20..].to_vec();
+        }
+        entry.insert("history".to_string(), Value::Array(history));
+    }
+    entry.insert("active".to_string(), Value::String(id.clone()));
+    let mut result = preset.clone();
+    if let Some(object) = result.as_object_mut() {
+        object.insert("previous".to_string(), active);
+    }
+    write_preset_file(&id, &result)?;
+    if let Some(entries) = index.as_object_mut() {
+        entries.insert(slot, Value::Object(entry));
+    }
+    save_index(&index)?;
+    if let Some(object) = result.as_object_mut() {
+        object.insert("active".to_string(), Value::Bool(true));
+    }
+    let name = result.get("name").and_then(Value::as_str).unwrap_or("");
+    Ok(success(
+        machine,
+        json!({"preset": summary(&result), "notice": notice(&result)}),
+        format!(
+            "'{name}' is now active. It is used the next time the model starts. Undo: strata presets undo {}",
+            id.chars().take(8).collect::<String>()
+        ),
+    ))
+}
+
+fn run_undo(args: &[&str]) -> Result<ExitCode, PresetError> {
+    let mut output = "human";
+    let mut reference = None::<String>;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--config" => return Err(PresetError::Fallback),
+            "--output" => {
+                output = args.get(i + 1).ok_or(PresetError::Fallback)?;
+                i += 2;
+            }
+            "-h" | "--help" => return Err(PresetError::Fallback),
+            arg if arg.starts_with("--") => return Err(PresetError::Fallback),
+            arg => {
+                if reference.is_some() {
+                    return Err(PresetError::Fallback);
+                }
+                reference = Some(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    if !matches!(output, "human" | "json") {
+        return Err(PresetError::Fallback);
+    }
+    let reference = reference.ok_or(PresetError::Fallback)?;
+    let machine = output == "json";
+    let mut index = read_index()?;
+    let slot = if index.get(&reference).is_some() {
+        reference
+    } else {
+        find_preset(&reference)?
+            .get("slot")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PresetError::Message("that preset has no slot".to_string(), 5))?
+            .to_string()
+    };
+    let Some(Value::Object(mut entry)) = index.get(&slot).cloned() else {
+        return Err(PresetError::Message(
+            "there is nothing to undo".to_string(),
+            5,
+        ));
+    };
+    let active = entry.get("active").cloned().unwrap_or(Value::Null);
+    let mut history = entry
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if history.is_empty() && active.is_null() {
+        return Err(PresetError::Message(
+            "there is nothing to undo".to_string(),
+            5,
+        ));
+    }
+    let mut pending = None::<String>;
+    if history.is_empty() {
+        entry.insert("active".to_string(), Value::Null);
+    } else {
+        let previous = history.pop().unwrap_or(Value::Null);
+        entry.insert("history".to_string(), Value::Array(history));
+        let next = match previous.as_str() {
+            Some(id) if preset_path(id)?.is_file() => Value::String(id.to_string()),
+            _ => Value::Null,
+        };
+        if let Some(id) = next.as_str() {
+            pending = Some(id.to_string());
+        }
+        entry.insert("active".to_string(), next);
+    }
+    if let Some(entries) = index.as_object_mut() {
+        entries.insert(slot, Value::Object(entry));
+    }
+    save_index(&index)?;
+    let back = match pending {
+        Some(id) => Some(load_preset(&id)?),
+        None => None,
+    };
+    let (payload, human) = match &back {
+        Some(preset) => (
+            json!({"active": summary(preset)}),
+            format!(
+                "Back to '{}'.",
+                preset.get("name").and_then(Value::as_str).unwrap_or("")
+            ),
+        ),
+        None => (
+            json!({"active": null}),
+            "Back to the standard settings.".to_string(),
+        ),
+    };
+    Ok(success(machine, payload, human))
+}
+
+fn run_export(args: &[&str]) -> Result<ExitCode, PresetError> {
+    let mut output = "human";
+    let mut file = None::<String>;
+    let mut reference = None::<String>;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--file" => {
+                file = Some(args.get(i + 1).ok_or(PresetError::Fallback)?.to_string());
+                i += 2;
+            }
+            "--output" => {
+                output = args.get(i + 1).ok_or(PresetError::Fallback)?;
+                i += 2;
+            }
+            "-h" | "--help" => return Err(PresetError::Fallback),
+            arg if arg.starts_with("--") => return Err(PresetError::Fallback),
+            arg => {
+                if reference.is_some() {
+                    return Err(PresetError::Fallback);
+                }
+                reference = Some(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    if !matches!(output, "human" | "json") {
+        return Err(PresetError::Fallback);
+    }
+    let reference = reference.ok_or(PresetError::Fallback)?;
+    let machine = output == "json";
+    let mut preset = find_preset(&reference)?;
+    if let Some(object) = preset.as_object_mut() {
+        object.remove("active");
+    }
+    let text = serde_json::to_string_pretty(&preset)
+        .map_err(|error| PresetError::Message(error.to_string(), 2))?;
+    if let Some(file) = file {
+        std::fs::write(&file, &text).map_err(io_error)?;
+        Ok(success(
+            machine,
+            json!({"file": file}),
+            format!("Wrote {file}"),
+        ))
+    } else {
+        println!("{text}");
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn fail(message: String, code: u8, machine: bool) -> ExitCode {
     if machine {
         println!(
@@ -373,7 +879,13 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
         .map(|a| a.to_str())
         .collect::<Option<Vec<_>>>()?;
     let command = words.first().copied()?;
-    if !matches!(command, "list" | "show") {
+    if !matches!(
+        command,
+        "list" | "show" | "rename" | "delete" | "apply" | "undo" | "export"
+    ) {
+        return None;
+    }
+    if !cfg!(unix) && matches!(command, "rename" | "delete" | "apply" | "undo") {
         return None;
     }
     let rest = &words[1..];
@@ -382,7 +894,12 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
         .any(|pair| pair[0] == "--output" && pair[1] == "json");
     let result = match command {
         "list" => run_list(rest),
-        _ => run_show(rest),
+        "show" => run_show(rest),
+        "rename" => run_rename(rest),
+        "delete" => run_delete(rest),
+        "apply" => run_apply(rest),
+        "undo" => run_undo(rest),
+        _ => run_export(rest),
     };
     match result {
         Ok(code) => Some(code),

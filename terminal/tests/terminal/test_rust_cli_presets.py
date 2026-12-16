@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,15 +51,17 @@ class Presets(unittest.TestCase):
             "schema": "strata.preset/1", "id": self.cheap, "name": "Cheap",
             "choices": {"model": "MiniCPM5", "quant": "Q4_K_M"},
             "answers": {"class": "placement", "default_repeatable": False},
-            "created_epoch": 20,
+            "created_epoch": 20, "slot": "x",
         })
         self._write(self.other, {
             "schema": "strata.preset/1", "id": self.other, "name": "Other",
             "choices": {"model": "Qwen4"},
             "answers": {"class": "nonrepeatable"},
-            "measured": {"gain_pct": -3.2}, "created_epoch": 10,
+            "measured": {"gain_pct": -3.2}, "created_epoch": 10, "slot": "x",
         })
-        (self.directory / "active.json").write_text(json.dumps({"slot1": {"active": self.cheap}}), encoding="utf-8")
+        (self.directory / "active.json").write_text(
+            json.dumps({"x": {"active": self.cheap, "history": [self.fast]}}), encoding="utf-8"
+        )
         (self.directory / "bad.json").write_text("{not json", encoding="utf-8")
         self._write("d" * 32, {"schema": "something/else", "id": "d" * 32, "name": "Wrong"})
         self._write("e" * 32, {"schema": "strata.preset/1", "id": "e" * 32, "name": "Duplicate",
@@ -76,6 +79,106 @@ class Presets(unittest.TestCase):
         python = subprocess.run([sys.executable, str(ROOT / "strata.py"), *argv], capture_output=True, text=True,
                                 timeout=120, env=self.env, cwd=str(ROOT.parent))
         return native, python
+
+    def run_sequence(self, commands):
+        """Run the same command sequence on two copies of the store; return outputs and files."""
+        with tempfile.TemporaryDirectory(prefix="strata-rust-presets-seq-") as tmp:
+            root = Path(tmp)
+            outputs = {}
+            files = {}
+            for tool in ("native", "python"):
+                folder = root / tool
+                folder.mkdir()
+                store = folder / "presets"
+                shutil.copytree(self.directory, store)
+                env = {**self.env, "STRATA_PRESET_DIR": str(store)}
+                runs = []
+                for argv in commands:
+                    if tool == "native":
+                        result = subprocess.run([str(self.exe), *argv], capture_output=True, text=True,
+                                                timeout=120, env=env, cwd=str(folder))
+                    else:
+                        result = subprocess.run([sys.executable, str(ROOT / "strata.py"), *argv],
+                                                capture_output=True, text=True, timeout=120, env=env,
+                                                cwd=str(folder))
+                    runs.append(result)
+                outputs[tool] = runs
+                files[tool] = {str(path.relative_to(folder)): path.read_bytes()
+                               for path in sorted(folder.rglob("*")) if path.is_file()}
+            return outputs, files
+
+    @staticmethod
+    def output(result, machine):
+        return json.loads(result.stdout) if machine else result.stdout
+
+    def test_rename_and_apply_match_python(self):
+        commands = (("presets", "rename", "aaaa", "New Name", "--output", "json"),
+                    ("presets", "apply", "cccc", "--output", "json"),
+                    ("presets", "apply", "cccc", "--output", "json"))
+        outputs, files = self.run_sequence(commands)
+        for index, argv in enumerate(commands):
+            native, python = outputs["native"][index], outputs["python"][index]
+            self.assertEqual(native.returncode, python.returncode, native.stderr)
+            self.assertEqual(json.loads(native.stdout), json.loads(python.stdout), argv)
+        self.assertEqual(files["native"], files["python"])
+
+    def test_delete_active_preset_and_undo_match_python(self):
+        commands = (("presets", "delete", "bbbb", "--output", "json"),
+                    ("presets", "undo", "x", "--output", "json"),
+                    ("presets", "undo", "x", "--output", "json"),
+                    ("presets", "undo", "x", "--output", "json"))
+        outputs, files = self.run_sequence(commands)
+        for index, argv in enumerate(commands):
+            native, python = outputs["native"][index], outputs["python"][index]
+            self.assertEqual(native.returncode, python.returncode, native.stderr)
+            if native.stdout:
+                self.assertEqual(json.loads(native.stdout), json.loads(python.stdout), argv)
+            else:
+                self.assertEqual(native.stdout, python.stdout, argv)
+        self.assertEqual(files["native"], files["python"])
+
+    def test_undo_empty_history_clears_active(self):
+        commands = (("presets", "undo", "x", "--output", "json"),
+                    ("presets", "undo", "x", "--output", "json"),
+                    ("presets", "undo", "x", "--output", "json"))
+        outputs, files = self.run_sequence(commands)
+        native, python = outputs["native"][1], outputs["python"][1]
+        self.assertEqual(native.returncode, python.returncode, native.stderr)
+        self.assertIsNone(json.loads(native.stdout)["active"])
+        self.assertEqual(files["native"], files["python"])
+
+    def test_export_file_and_plain_output_match_python(self):
+        commands = (("presets", "export", "aaaa", "--file", "out.json", "--output", "json"),
+                    ("presets", "export", "aaaa", "--output", "json"),
+                    ("presets", "export", "aaaa"))
+        outputs, files = self.run_sequence(commands)
+        for index, argv in enumerate(commands):
+            native, python = outputs["native"][index], outputs["python"][index]
+            self.assertEqual(native.returncode, python.returncode, native.stderr)
+            if index == 0:
+                self.assertEqual(json.loads(native.stdout), json.loads(python.stdout), argv)
+            elif index == 1:
+                self.assertEqual(json.loads(native.stdout), json.loads(python.stdout), argv)
+            else:
+                self.assertEqual(json.loads(native.stdout), json.loads(python.stdout), argv)
+        self.assertEqual(set(files["native"]), set(files["python"]))
+        for name in files["native"]:
+            if name == "out.json":
+                self.assertEqual(json.loads(files["native"][name]), json.loads(files["python"][name]))
+            else:
+                self.assertEqual(files["native"][name], files["python"][name])
+
+    def test_rename_and_undo_errors_match_python(self):
+        commands = (("presets", "rename", "aaaa", "   ", "--output", "json"),
+                    ("presets", "rename", "aaaa", "Cheap", "--output", "json"),
+                    ("presets", "undo", "y", "--output", "json"),
+                    ("presets", "undo", "no-such-preset", "--output", "json"))
+        outputs, files = self.run_sequence(commands)
+        for index, argv in enumerate(commands):
+            native, python = outputs["native"][index], outputs["python"][index]
+            self.assertEqual(native.returncode, python.returncode, argv)
+            self.assertEqual(json.loads(native.stdout), json.loads(python.stdout), argv)
+        self.assertEqual(files["native"], files["python"])
 
     def test_list_machine_and_model_filter_match_python(self):
         for argv in (("presets", "list", "--output", "json"),
