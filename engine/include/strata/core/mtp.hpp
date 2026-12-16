@@ -20,6 +20,7 @@
 #pragma once
 
 #include "strata/core/layer.hpp"
+#include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -53,6 +54,15 @@ public:
     /// Flash-Next's 512 S2 experts (~675 MiB) plus dense/KV overhead, and scales up only when `experts.bin` exceeds
     /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
+    // KVarN preflight. Device includes a private state and arena, logits and residual rows.
+    // Shared weights and the subset head are charged separately on the drafter's stage.
+    static MtpPackBytes pack_bytes(const std::string& dir, bool q4);
+    struct PrivateBytes {
+        uint64_t device = 0, pinned = 0, temporary = 0;
+        uint64_t late_device = 0, runtime_scratch = 0;
+    };
+    static PrivateBytes private_bytes(const ModelGeometry& g, int64_t cells, int64_t k, int rows,
+                                      int64_t window, bool force, int64_t prompt = 0, bool fused = false);
     bool native_experts() const { return native_experts_; }
     int expert_gu_type() const { return expert_layout_.gu_type; }
     int expert_d_type() const { return expert_layout_.d_type; }
@@ -88,7 +98,7 @@ public:
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     int max_t() const { return max_t_; }
-    uint64_t vram_bytes() const { return vram_; }
+    uint64_t vram_bytes() const { return vram_ + (uint64_t) pf_cap_ * sizeof(int32_t); }
 
     /// THE PROMPT ROOM (STRATA_MTP_ROOM_MIN).  The layer's 512 routed experts (708 MB) are read by the DECODE alone:
     /// `record_rest` is their only reader, and every prompt pass - the capture's K/V (record_front) and the prompt
@@ -113,6 +123,8 @@ public:
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
+    /// One draft subset (rows and IDs), also needed temporarily on the head's device for a peer gather.
+    static uint64_t subset_bytes(const std::string& vocab, uint64_t row_bytes);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
     uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const;
@@ -273,6 +285,7 @@ public:
     }
 
 private:
+    uint64_t carve_buffers(const ModelGeometry& g, int64_t k, int rows, uint8_t* base);
     bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
     /// False (with `err`) while the experts are lent to a prompt: the prompt path's ring is pointed at their bytes
     /// (STRATA_MTP_ROOM_MIN), so a decode pass would read the prompt's staged blobs as experts.  Every decode entry
@@ -289,7 +302,7 @@ private:
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
-    bool ensure_batch_mtp_buffers(std::string& err);
+    bool ensure_batch_mtp_buffers(std::string& err, PrivateBytes* estimate = nullptr);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
                             const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,

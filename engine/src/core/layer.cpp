@@ -938,7 +938,7 @@ uint64_t qsa_draft_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
     if (!plan.mode) return 0;
     const auto format = pool_format(KvPoolRole::Draft, ring_cells);
     using namespace strata::kernels;
-    const int storage = format == KvExtFormat::Q4_0 ? kKvQ4 : kKvInt8;
+    const int storage = format == KvExtFormat::Q4_0 ? kKvQ4 : format == KvExtFormat::Fp16 ? kKvF16 : kKvInt8;
     return (uint64_t) plan.pages * kv_block_bytes(shape, storage) + 4 * 256;
 }
 
