@@ -5357,6 +5357,14 @@ const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
     return blob(layer, expert);
 }
 
+const uint8_t* FileExpertSource::blob_for_pageable_dma(int64_t layer, int64_t expert) {
+    // --deterministic's pageable PCIe copies (ExpertDispatch::det_all_gpu): the RAM copy or the mapping only - both stay valid while
+    // the source is open.  The staged modes (unbuffered handles, io prefetch, role pointers) may hand out a recycled buffer: the CPU
+    // computes those misses, as before.
+    if (staged()) return nullptr;
+    return blob(layer, expert);
+}
+
 int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
     // the GGUF mapped in place only (three tensors per expert); the RAM copy, an exchange override, the unbuffered
     // reads, a closed mapping and the I/O prefetch (STRATA_IO_PREFETCH: it preads the ranges the page cache lacks, which a copy out
@@ -5732,8 +5740,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             std::fputc(10, route_dump);
         }
+        // --deterministic (ExpertDispatch::det_all_gpu, copy-engine mode only): a miss whose blob is not pinned - outside the pinned
+        // complement, or before the complement is ready - still goes to the GPU through a pageable copy, so the window's CPU / GPU
+        // split (CPU and GPU round differently) does not follow the RAM left at start-up or the complement's progress.
+        const bool det_pageable = d.det_all_gpu && d.plan != nullptr && d.plan->pcie_mode == 0;
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
-        const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+        const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && (d.src->pcie_layer(d.layers) || det_pageable);
         int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
         // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
@@ -5744,6 +5756,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
+        // the host blob a PCIe miss is copied from: a pinned one, or under det_pageable a stable pageable one; nullptr = a CPU miss
+        auto miss_src = [&](int32_t e) -> const uint8_t* {
+            if (d.src->pcie_pinned(d.layers, e)) return d.src->blob(d.layers, e);
+            return det_pageable ? d.src->blob_for_pageable_dma(d.layers, e) : nullptr;
+        };
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
         // into a slot as they are fetched (ExpertDispatch::fetch_admit)
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
@@ -5756,7 +5773,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pcie_pinned(d.layers, e))
+                    (d.src->pcie_pinned(d.layers, e) || det_pageable))
                     mq[nm++] = q;
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
@@ -5798,7 +5815,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     } else {
                         d.fs->note_miss(d.src, d.layers, e);
                         if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
-                            const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                            const uint8_t* src = miss_src(e);
                             if (src != nullptr) {
                                 kd = 1;
                                 dma_src[fetches] = src;
@@ -5810,7 +5827,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     }
                 } else {
                     if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
-                        const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        const uint8_t* src = miss_src(e);
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
