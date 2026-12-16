@@ -4046,6 +4046,12 @@ textarea.st-input {
   }
 }
 
+/* Prevent browser scroll anchoring from fighting the JS follow-scroll logic (#9893). */
+.main__body.chat,
+.chat__inner {
+  overflow-anchor: none;
+}
+
 /* Long transcripts: skip laying out turns that are far off screen. The
    intrinsic size is a guess that keeps the scrollbar from jumping; it is
    replaced by the real height as soon as a turn is near the viewport. */
@@ -4053,6 +4059,18 @@ textarea.st-input {
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
   contain: layout style;
+}
+
+/* Keep the active streaming turn laid out directly and without details-content
+   height transitions so collapsing reasoning/tool cards do not trigger layout
+   height flips or intermediate ResizeObserver jitter (#9893). */
+.st-msg[data-streaming='true'] {
+  content-visibility: visible;
+  contain-intrinsic-size: none;
+}
+.st-msg[data-streaming='true'] .st-collapse::details-content,
+.st-msg[data-streaming='true'] .rz::details-content {
+  transition: none;
 }
 
 /* Per-turn actions stay out of the way until the turn is being read. */
