@@ -1,3 +1,7 @@
+// KQP-TAKE: the checks below are assert()s; keep them on in Release (NDEBUG) CTest builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 // Host unit test of the STRATA_KQP_CUDA switch resolver and per-card capability gate (strata/core/kqp_cuda.hpp).
 #include "strata/core/kqp_cuda.hpp"
 

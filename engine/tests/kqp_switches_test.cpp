@@ -1,3 +1,7 @@
+// KQP-TAKE: the checks below are assert()s; keep them on in Release (NDEBUG) CTest builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 // Host unit test for strata/core/kqp_switches.hpp (no GPU required).
 #include "strata/core/kqp_switches.hpp"
 

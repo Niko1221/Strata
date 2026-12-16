@@ -711,6 +711,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(kqp_cuda_rule_test PRIVATE include)
   add_test(NAME kqp_cuda_rule_test COMMAND kqp_cuda_rule_test)
 
+  # STRATA_KQP_METAL / STRATA_KQP_SPILL helpers (strata/core/kqp_switches.hpp, header-only, no GPU)
+  add_executable(kqp_switches_test tests/kqp_switches_test.cpp)
+  target_include_directories(kqp_switches_test PRIVATE include)
+  add_test(NAME kqp_switches_test COMMAND kqp_switches_test)
+
   # Value-checked env-flag helpers (strata/core/env_flag.hpp): explicit "=0" must parse as OFF (header-only, no GPU)
   add_executable(env_flag_test tests/core/env_flag_test.cpp)
   target_include_directories(env_flag_test PRIVATE include)
