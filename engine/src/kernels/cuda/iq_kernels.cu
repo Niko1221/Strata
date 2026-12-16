@@ -6878,8 +6878,27 @@ template<int SG> struct DotG<40, SG> { __device__ static __forceinline__ float f
 constexpr int LDS_RB = 64;    // gate/up rows per block (4 R2 passes of 16)
 constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
 
+// OCCUPANCY (gfx803 / every GCN): the LDS expert kernels compile to 197-256 VGPRs, and a 64-lane wave
+// with N VGPRs occupies N*64 of a SIMD's 16384 registers -- so at 197 VGPRs exactly ONE 256-thread block
+// fits a CU: 4 of the 40 waves it could hold (10%). These kernels are memory-latency-bound (they run at
+// ~30-50 GB/s of ~280), so the wave count IS the throughput: asking the allocator for k blocks a CU caps
+// VGPRs at 16384/(64*4*k) (2 => 128, 3 => 85) and buys latency hiding with a few spills.
+// MEASURED 2026-12-16 (expdec_bench_q4, T=3, 22 groups): 2 blocks a CU is a LOSS -- down 222 -> 368 us
+// (Q2_K), 647 -> 1118 us (IQ3_S), while gate/up is unchanged. So these kernels are NOT occupancy-bound:
+// the 197-256 VGPRs buy the instruction-level parallelism (8 loads in flight per item) that the 4 waves
+// live on, and halving them costs more than the extra waves win. 1 is the shipped value; 2 and 3 stay
+// reachable for other shapes, and STRATA_EXP_OCC=1 documents the pre-tuning budget. NT=512 keeps 1 block
+// (a 512-thread block is already 8 waves and cannot fit twice).
+#ifndef STRATA_EXP_OCC
+#define STRATA_EXP_OCC 1
+#endif
+#define STRATA_LDS_BLOCKS(NT) ((NT) == 256 ? STRATA_EXP_OCC : 1)
+#ifndef STRATA_DOWN_SUB8_16
+#define STRATA_DOWN_SUB8_16 0
+#endif
+
 template<int TG, int SG, bool TI = false>
-__global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, STRATA_LDS_BLOCKS(256)) native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                             const int32_t* __restrict__ grp_start,
                                                             const int32_t* __restrict__ n_groups,
                                                             const int32_t* __restrict__ ent_tok,
@@ -7035,6 +7054,17 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
+    // A4 (STRATA_DOWN_SUB8_16, measured 2026-12-16 with expdec_bench_q4): the K-quant down rows at n_ff 512
+    // give n_items = 16, i.e. 16 lanes a row
+    // and ONE 32-weight chunk a lane -- so the per-row fixed cost (the block's dm/scales, the 16-lane
+    // reduction, the store) is paid for 32 weights of work. The 8-lane mapping puts TWO chunks in each
+    // lane and 32 rows in a pass: half the reductions and half the scale loads per byte, and a 3-step
+    // reduction instead of 4. Same arithmetic per (row, entry); the fp32 addition order differs.
+    // RESULT (T=3, 22 groups): down 222 -> 209 us (Q2_K, -5.8%), 276 -> 162 (Q2_0/Q2_0, -41%),
+    // 243 -> 188 (IQ3_S, -22%), all pairs better, q4_check 4/4 -- but the end-to-end bracket
+    // (29.1 / 29.3 / 30.0 tok/s, bench_interactive, 3 rounds) is inside the +-1 tok/s floor, because the
+    // down phase is ~6% of one phase of a window. Left OFF by default: real kernel win, no box win.
+    // Turn it on for a build that serves Q2_0-heavy or IQ3_S packs.
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16) ||
                                      (R97_SUB8 && (TD == 10 || TD == 11 || TD == 21 || TD == 23 || TD == 42) && n_items == 16));
