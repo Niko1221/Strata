@@ -181,6 +181,7 @@ class LaunchSettings:
     kv: str | None = None                      # None = int8 above 8K, as setup
     kv_tail: int | None = None
     kv_kvarn_iters: int | None = None
+    kv_resident: int | None = None
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
     parallel: int | None = None                # None = fit to the card
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
@@ -219,7 +220,7 @@ class LaunchSettings:
     def to_dict(self, *, with_key: bool = True) -> dict[str, Any]:
         d = {"schema": SCHEMA, **asdict(self)}
         # Keep the identity of existing presets and already running servers.
-        for key in ("kv_tail", "kv_kvarn_iters"):
+        for key in ("kv_tail", "kv_kvarn_iters", "kv_resident"):
             if d[key] is None:
                 d.pop(key)
         if not with_key:
@@ -400,6 +401,9 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
         return out
     build = str(s.model) if str(s.model) in qwen4_family.ALL_BUILDS else qwen4_family.DEFAULT_BUILD
     backend = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+    if s.kv in KVARN_FORMATS and qwen4_family.is_gguf_build(build) and backend == "cuda":
+        return [Notice("warn", f"{n} parallel requests require an installed CUDA engine with KVarN slot support.",
+                       "Each slot needs its own cache. The engine checks available memory at startup.")]
     if not qwen4_family.parallel_offered(build, backend):
         out.append(Notice("warn", f"Qwen4-35B-A3B answers one request at a time here, so --parallel {n} is not used.",
                           "Other requests wait their turn."))
@@ -530,7 +534,16 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
 
 
 def extended_kv(s: LaunchSettings) -> bool:
-    return getattr(s, "kv", None) in KVARN_FORMATS or getattr(s, "kv_tail", None) is not None or getattr(s, "kv_kvarn_iters", None) is not None
+    if getattr(s, "kv", None) in KVARN_FORMATS or any(getattr(s, k, None) is not None for k in ("kv_tail", "kv_kvarn_iters", "kv_resident")):
+        return True
+    # Advanced overrides cannot bypass the launcher's engine probe.
+    extra = getattr(s, "extra", None) or {}
+    return str(extra.get("--kv", "")).lower() in KVARN_FORMATS or any(k in extra for k in ("--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters"))
+
+
+def kv_streaming(s: LaunchSettings) -> bool:
+    """The requested window. Only the engine knows the final floor and page rounding."""
+    return 0 < (s.kv_resident or 0) < (s.context or 0)
 
 
 def extended_kv_bytes(s: LaunchSettings) -> int:
@@ -538,18 +551,25 @@ def extended_kv_bytes(s: LaunchSettings) -> int:
     from strata_control import qwen4_family, qwen4_fit
     if s.family != QWEN4_FAMILY or not qwen4_family.is_gguf_build(s.model):
         raise ValueError("Extended KV requires a Qwen4-35B-A3B GGUF build on CUDA.")
-    if (s.parallel or 1) > 1 or s.loop == "on":
-        raise ValueError("Extended KV requires one request at a time and Loop off.")
+    if s.loop == "on":
+        raise ValueError("Extended KV requires Loop off.")
+    if s.parallel is not None and (type(s.parallel) is not int or not 1 <= s.parallel <= qwen4_family.PARALLEL_MAX):
+        raise ValueError(f"--parallel requires a number from 1 to {qwen4_family.PARALLEL_MAX}.")
+    if (s.parallel or 1) > 1 and s.kv not in KVARN_FORMATS:
+        raise ValueError("An explicit KV tail without KVarN requires one request at a time.")
+    if s.kv_resident is not None and (s.kv not in KVARN_FORMATS or type(s.kv_resident) is not int or not 0 <= s.kv_resident <= qwen4_fit.max_context_for(s.model)):
+        raise ValueError("--kv-resident requires KVarN and a number of cells from zero to the model's maximum context.")
     if s.kv_kvarn_iters is not None and (s.kv not in KVARN_FORMATS or s.kv_kvarn_iters not in (8, 16)):
         raise ValueError("--kv-kvarn-iters requires KVarN and a value of 8 or 16.")
     if s.kv_tail is not None and type(s.kv_tail) is not int:
         raise ValueError("--kv-tail requires an integer.")
     if s.kv not in (None, "int8", "fp8", "q4_0", "k8v4", *KVARN_FORMATS):
         raise ValueError("Use --kv int8, fp8, q4_0, k8v4 or kvarn2 through kvarn8 with --kv-tail.")
-    if not s.context or s.context > qwen4_fit.max_context_for(s.model):
+    if type(s.context) is not int or not 0 < s.context <= qwen4_fit.max_context_for(s.model):
         raise ValueError("Extended KV requires a context within the model's supported range.")
-    if any(k in s.extra for k in ("--kv", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident", "--max-context")):
-        raise ValueError("Use the launch memory and context options without duplicate --set overrides.")
+    if any(k in s.extra for k in ("--kv", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters", "--kv-resident",
+                                  "--max-context", "--max-ctx", "--batch", "--slots", "--parallel")):
+        raise ValueError("Use the launch memory, context and parallel options without duplicate --set overrides.")
     return qwen4_fit.kv_cache_bytes(s.context, s.kv or "int8", s.kv_tail)
 
 
@@ -563,7 +583,8 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
             size = extended_kv_bytes(s)
         except ValueError as exc:
             return [Notice("error", str(exc))]
-        out.append(Notice("warn", f"Experimental {s.kv or 'int8'} cache and exact ring need {size / (1 << 20):,.2f} MiB on the GPU before scratch and draft memory.",
+        detail = f"Requested GPU window of {s.kv_resident} cells per layer with backing in RAM. " if kv_streaming(s) else ""
+        out.append(Notice("warn", detail + f"At full residency the {s.kv or 'int8'} cache and exact ring need {size / (1 << 20):,.2f} MiB per session before scratch and draft memory.",
                           "Requires an installed Qwen4 GGUF CUDA engine with extended KV support on SM 7.5 or newer."))
     if s.family != QWEN4_FAMILY:
         chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]
@@ -782,6 +803,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--kv-tail {s.kv_tail}")
         if s.kv_kvarn_iters is not None:
             parts.append(f"--kv-kvarn-iters {s.kv_kvarn_iters}")
+        if s.kv_resident is not None:
+            parts.append(f"--kv-resident {s.kv_resident}")
         if s.vision:
             parts.append(f"--vision {s.vision}")
         if s.parallel:

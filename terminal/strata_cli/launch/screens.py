@@ -619,7 +619,7 @@ class ModelScreen(Base):
                     s.parallel = None
                 s.tune = "skip"
                 s.kv = None
-                s.kv_tail = s.kv_kvarn_iters = None
+                s.kv_tail = s.kv_kvarn_iters = s.kv_resident = None
                 s.extra = {}
             r = next(x for x in self.rows if row_key(x) == cur.key)
             if r.verdict == "no":
@@ -683,7 +683,7 @@ class ModelScreen(Base):
                     s.parallel = None
                 s.tune = "skip"
                 s.kv = None
-                s.kv_tail = s.kv_kvarn_iters = None
+                s.kv_tail = s.kv_kvarn_iters = s.kv_resident = None
                 s.extra = {}
             self.ctx.picked_in_list = False
             self._own_plan = (plan, sel)
@@ -1153,7 +1153,7 @@ class ContextScreen(Base):
         order = ["int8", "q4_0"]
         cur = s.kv or "int8"
         s.kv = order[(order.index(cur) + 1) % len(order)] if cur in order else "int8"
-        s.kv_kvarn_iters = None
+        s.kv_kvarn_iters = s.kv_resident = None
         self.build()
         self.paint()
 
@@ -1417,7 +1417,7 @@ class ParallelScreen(Base):
             self.fit = 8 if (vram or 0) >= 22 else (4 if (vram or 0) >= 15 else 1)
             choices = (1, 4, 8, 32, 64)
         else:
-            self.fit = S.fit_parallel(vram) if vram else 1
+            self.fit = S.fit_parallel(vram) if vram and not S.extended_kv(s) else 1
             choices = (1, 2, 3, 4)
         shared = not vram and bool(self.ctx.computer.usable_gpus)
         room = self.shared_room() if shared else None
@@ -2044,6 +2044,8 @@ class SaveScreen(Base):
         r = pick_row(self.ctx.rows, s)
         cards = self.ctx.cards_line()
         ctx_kv = (f", memory {s.kv or 'fp16'}" if is_inkling else "" if is_hy4 else f", memory {s.kv or 'int8'}")
+        if s.kv_resident:
+            ctx_kv += f", {s.kv_resident} resident cells per layer"
         lines = [("Model", (r.title if r else (s.model or "?")) + (" (your files)" if s.model_path else "")),
                  *([("Cards", cards)] if cards else []),                       # T8: Main / Helper / Off of each card
                  ("Context", S.context_label(s.context) + ctx_kv),

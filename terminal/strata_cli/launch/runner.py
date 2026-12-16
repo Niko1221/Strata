@@ -316,16 +316,59 @@ def _extended_kv_args(cfg: dict, s: S.LaunchSettings) -> None:
         raise LaunchError(str(exc), code=2) from None
     if cfg.get(q4.LOOP_CONFIG_KEY):
         raise LaunchError("Extended KV cannot run with Loop.", "Use --loop off.", 2)
-    options = ["--max-context", str(s.context), "--kv", s.kv or "int8", "--kv-resident", "0"]
+    options = ["--max-context", str(s.context), "--kv", s.kv or "int8", "--kv-resident", str(s.kv_resident or 0)]
     if s.kv_tail is not None:
         options += ["--kv-tail", str(s.kv_tail)]
     if s.kv_kvarn_iters is not None:
         options += ["--kv-kvarn-iters", str(s.kv_kvarn_iters)]
-    replaced = {"--max-context", "--max-ctx", "--kv", "--kv-resident", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters"}
+    # A profile turns parallel into --batch at server start. Old engine flags would mask it.
+    cfg["parallel"] = s.parallel or 1
+    replaced = {"--max-context", "--max-ctx", "--kv", "--kv-resident", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters",
+                "--batch", "--slots", "--parallel"}
     for key in ("args", user_args.USER_KEY):
         if key in cfg:
             cfg[key] = user_args.flat([g for g in user_args.groups(cfg[key]) if user_args.flag_of(g).split("=")[0] not in replaced])
     cfg.setdefault("args", []).extend(options)
+
+
+def _check_kv_route(caps: dict, s: S.LaunchSettings, cfg: dict | None = None, *, parallel: int | None = None) -> None:
+    """A format-only v1 engine supports the original resident, single-request path.
+    For new combinations, one route must cover every requested feature together."""
+    from strata_control import qwen4_family, user_args
+    kv = s.kv or "int8"
+    if (not isinstance(caps, dict) or type(caps.get("version")) is not int or caps["version"] != 1
+            or not isinstance(caps.get("formats"), list) or kv not in caps["formats"]):
+        raise LaunchError(f"This engine did not advertise extended KV support for {kv}.", code=2)
+    required = []
+    if S.kv_streaming(s):
+        if "STRATA_KV_MAIN_OFF" in os.environ or (cfg is not None and "STRATA_KV_MAIN_OFF" in (cfg.get("env") or {})):
+            raise LaunchError("STRATA_KV_MAIN_OFF disables the requested KV streaming window.", code=2)
+        required.append("streaming")
+    if (parallel if parallel is not None else s.parallel or 1) > 1:
+        required.append("batch")
+    if cfg is None:
+        options = s.extra
+        split = len(s.gpus or []) > 1 and "--peer-device" not in options
+        mtp = s.mtp == "on" or (s.mtp is None and s.drafting == "mtp")
+    else:
+        from serve.server_parts.engines import layer_split_of
+        options = _pairs(user_args.merge(cfg["args"], cfg.get(user_args.USER_KEY)))
+        split = layer_split_of(cfg)
+        mtp = bool(cfg.get(qwen4_family.MTP_CONFIG_KEY))
+    if options.get("--pipeline-windows", "0") not in ("0", "off", "false", "no", "none"):
+        required.append("pipeline_windows")
+    if not required:
+        return
+    if split or "--layer-split" in options:
+        required.append("split")
+    if mtp or "--mtp" in options or "--batch-mtp" in options:
+        required.append("mtp")
+    routes = caps.get("routes")
+    if kv not in S.KVARN_FORMATS or not isinstance(routes, list) or not any(
+            isinstance(row, dict) and isinstance(row.get("formats"), list) and kv in row["formats"]
+            and all(row.get(feature) is True for feature in required) for row in routes):
+        raise LaunchError(f"This engine did not advertise {kv} with {', '.join(required)} together.",
+                          "Use one request at a time with --kv-resident 0 and no pipelined windows, or install a compatible engine.", 2)
 
 
 def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
@@ -556,6 +599,8 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     engine refuses to start when the slots' sessions do not fit (#5239: 3 slots planned at 128K on a 24 GB card, 5.56 GiB each, the start
     failed after the download): there setup's own rule for that model and context decides (own_path_parallel_recommend; 0 = one at a time),
     never more than the table's number."""
+    if S.extended_kv(s):
+        return 1                                             # the generic VRAM table has no KVarN or exact ring budget
     table = S.fit_parallel(vram_gb)
     if s.family == "qwen4-35b-a3b":
         if str(backend or "").lower() == "sycl":
@@ -986,6 +1031,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.update(qwen4_family.effort_keys(effort))                  # the level, the plain switch beside it and the word that says the switch is this launch's own (serve/qwen4_kind.py _config_level)
         cfg.pop("mtp", None)
         q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+        if q4_build is None and S.extended_kv(s):
+            q4_build = qwen4_family.build_of_config(cfg)       # a custom GGUF can have an arbitrary file and display name
         asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
         mtp_word = asked_mtp if qwen4_family.mtp_ready(q4_build, cfg.get("backend")) else "off"       # a .strata build on the standalone host: the engine takes no MTP yet, so no key (STRATA_BUILD_FLAG_READY); on a Mac it does
         if mtp_word == "off":
@@ -1539,11 +1586,9 @@ class Runner:
         except (ec.EngineMissing, OSError, subprocess.SubprocessError, ValueError):
             raise LaunchError("Could not verify extended KV support.",
                               "Install a Qwen4 GGUF CUDA engine with --kv-capabilities support.", 2) from None
-        kv = self.s.kv or "int8"
-        if (not isinstance(caps, dict) or caps.get("version") != 1
-                or not isinstance(caps.get("formats"), list) or kv not in caps["formats"]):
-            raise LaunchError(f"This engine did not advertise extended KV support for {kv}.", code=2)
-        self.emit("engine", f"Installed Qwen4 CUDA engine supports {kv}.", 100)
+        _check_kv_route(caps, self.s)
+        self._extended_kv_caps = caps
+        self.emit("engine", f"Installed Qwen4 CUDA engine supports {self.s.kv or 'int8'}.", 100)
 
     def ensure_shape_engine(self, shape: str) -> None:
         """Step 1 for a model of its own shape: the engine of that shape is installed (and the feed's newer one fetched), next to the Strata engine, which is not touched."""
@@ -2788,6 +2833,8 @@ class Runner:
         self.say_remembered_cards(base)
         self.apply_four_card(cfg)
         self.apply_split_engine(cfg)
+        if S.extended_kv(self.s):
+            _check_kv_route(self._extended_kv_caps, self.s, cfg)
         wait = self.start_wait()
         if wait > 600 and not cfg.get("engine_ready_s"):     # the server's own wait for the engine (900 s) must not end before the start's
             cfg["engine_ready_s"] = wait + 60
@@ -2884,7 +2931,10 @@ class Runner:
     def ensure_profile(self, config: Path) -> None:
         from strata_control import profiles
         name = self.profile
-        parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
+        if S.extended_kv(self.s):
+            parallel = self.s.parallel or 1
+        else:
+            parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
         if self.is_qwen4():
@@ -2917,6 +2967,8 @@ class Runner:
                                     f"To change it, run: strata profile set {name} {key}=<value>", level="warn")
             want[key] = saved[key]
         keep = profiles.hand_set_keys(cur)
+        if S.extended_kv(self.s) and "parallel" in keep:
+            _check_kv_route(self._extended_kv_caps, self.s, read_config(config), parallel=want["parallel"])
         if saved != want or cur.get("hand_set", []) != keep:
             proposed = {k: v for k, v in cur.items() if k != "hand_set"}
             proposed["overrides"] = want

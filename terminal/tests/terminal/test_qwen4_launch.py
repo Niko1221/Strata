@@ -5,6 +5,7 @@ Ling, Inkling, Hy4 and the Qwen lists are checked unchanged at the end."""
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import tempfile
 import unittest
@@ -332,7 +333,7 @@ class ExtendedKv(unittest.TestCase):
     def test_unsupported_routes_cannot_silently_drop_the_request(self):
         s = self.settings("--kv", "kvarn4")
         for changes in (dict(family="qwen"), dict(model="Compact"), dict(kv_tail=3), dict(kv_tail=-128), dict(kv_tail=65664),
-                        dict(parallel=2), dict(loop="on"), dict(kv="int8", kv_kvarn_iters=8), dict(kv="fp16", kv_tail=128)):
+                        dict(parallel=2, kv="int8", kv_tail=128), dict(loop="on"), dict(kv="int8", kv_kvarn_iters=8), dict(kv="fp16", kv_tail=128)):
             with self.subTest(**changes), self.assertRaises(ValueError):
                 S.extended_kv_bytes(s.copy(**changes))
         for cfg in (BASE, dict(self.base, backend="hip"), dict(self.base, exe="another.exe")):
@@ -355,6 +356,127 @@ class ExtendedKv(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], [str(Path("fake").resolve()), "--kv-capabilities"])
             self.assertTrue(find.call_args.kwargs["full"])
             fetch.assert_not_called()
+
+    def test_streamed_parallel_preset_and_effective_argv(self):
+        from serve import server
+        from strata_control import arg_layers
+        s = self.settings("--kv", "kvarn4", "--kv-resident", "196608", "--parallel", "4").copy(context=524288)
+        self.assertNotIn("kv_resident", S.LaunchSettings().to_dict())
+        self.assertIn("--kv-resident 196608", S.flags_text(s))
+        self.assertEqual(S.LaunchSettings.from_dict(s.to_dict()), s)
+        with mock.patch("strata_cli.launch.store.load", return_value=s.copy()):
+            reset, _ = C.settings_from_args(Flags().parse("--preset", "test", "--kv-resident", "0"))
+        self.assertEqual((reset.kv_resident, reset.parallel), (0, 4))
+        self.assertFalse(S.kv_streaming(reset))
+        self.assertIn("--kv-resident 0", S.flags_text(reset))
+        self.assertFalse(any("not used" in n.text for n in S.check_parallel(s, vram_gb=24, vendor="nvidia")))
+        for name in (self.base["model_name"], "my-custom-gguf"):
+            base = dict(self.base, model_name=name, parallel=3, gpu=[0, 1], layer_split="22",
+                        args=self.base["args"] + ["--slots", "3", "--kv-resident=0"],
+                        user_args=["--kv-resident", "4096", "--batch", "2", "--prefill", "256"])
+            for cfg in (R.apply_choices(base, s), R.derive_config(base, s, bool_flags=tune_knobs.BOOL_FLAGS)):
+                self.assertEqual(cfg["parallel"], 4)
+                arg_layers.stamp(cfg)
+                with mock.patch.object(server.drafting, "hardware_for", return_value=("cuda", [86, 86])), \
+                        mock.patch.object(server, "drafting_vram_mib", return_value=24576):
+                    args = server.engine_args(cfg, announce=False)
+                for flag, want in (("--kv", "kvarn4"), ("--kv-resident", "196608"), ("--max-context", "524288"),
+                                   ("--batch", "4"), ("--layer-split", "22"), ("--prefill", "256")):
+                    self.assertEqual(args.count(flag), 1, (name, args))
+                    self.assertEqual(value(args, flag), want)
+                self.assertNotIn("--slots", args)
+                self.assertNotIn("--kv-resident=0", args)
+
+    def test_bad_windows_and_advanced_conflicts(self):
+        s = self.settings("--kv", "kvarn3")
+        for window in (-1, 1 << 48, True, "16384"):
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, "kv-resident"):
+                S.extended_kv_bytes(s.copy(kv_resident=window))
+        with self.assertRaisesRegex(ValueError, "kv-resident"):
+            S.extended_kv_bytes(s.copy(kv="int8", kv_tail=128, kv_resident=4096))
+        for flag in ("--kv-resident", "--max-ctx", "--batch", "--slots", "--parallel"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "duplicate"):
+                S.extended_kv_bytes(s.copy(extra={flag: "2"}))
+        bypass = self.settings("--set", "kv=kvarn4")
+        self.assertTrue(S.extended_kv(bypass))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            S.extended_kv_bytes(bypass)
+        self.assertFalse(S.extended_kv(self.settings("--kv", "int8", "--set", "kv-resident=8192")))
+
+    def test_extended_choices_are_applied_after_setup(self):
+        s = self.settings("--kv", "kvarn4", "--kv-resident", "4096", "--parallel", "4", "--vision", "off")
+        cat = mock.Mock()
+        cat.resolve.side_effect = lambda model, fam: (fam, model)
+        r = R.Runner(s, catalog=cat)
+        with mock.patch.object(r, "intel_chosen", return_value=False), mock.patch.object(r, "intel_route_here", return_value=False), \
+                mock.patch.object(r, "existing_data_dir", return_value=None), mock.patch.object(r, "installed_card_args", return_value=[]):
+            args = r.setup_args()
+        self.assertEqual(value(args, "--model"), s.model)
+        self.assertEqual(value(args, "--context"), str(s.context))
+        for flag in ("--kv", "--kv-resident", "--parallel"):
+            self.assertNotIn(flag, args)
+
+    def test_capabilities_must_advertise_the_combination_on_one_route(self):
+        r = runner_for(FAM, model="UD-IQ4_XS", context=65536, kv="kvarn4")
+        r.emit = mock.Mock()
+        r.components_dir = None
+        caps = {"version": 1, "formats": ["kvarn4"]}
+        stream = {"formats": ["kvarn4"], "streaming": True, "split": True, "mtp": True}
+        batch = {"formats": ["kvarn4"], "batch": True}
+        with mock.patch("strata_control.shape_engine.find", return_value=mock.Mock(exe=Path("fake"), backend="cuda")), \
+                mock.patch.object(R.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps(caps)
+            r.s = r.s.copy(kv_resident=65536)
+            r.ensure_engine()
+            resident = r.s
+            for changes in (dict(parallel=2), dict(kv_resident=4096), dict(extra={"--pipeline-windows": "1"})):
+                r.s = resident.copy(**changes)
+                with self.assertRaises(R.LaunchError):
+                    r.ensure_engine()
+            r.s = resident.copy(kv_resident=4096)
+            run.return_value.stdout = json.dumps(dict(caps, routes=[stream]))
+            r.ensure_engine()
+            r.s = r.s.copy(parallel=4, gpus=[0, 1], mtp="on")
+            full = dict(stream, batch=True)
+            for routes in ([stream, batch], [dict(full, formats=["kvarn5"])], [dict(full, batch=1)],
+                           [dict(full, split=False)], [dict(full, mtp=False)], [None], "yes"):
+                run.return_value.stdout = json.dumps(dict(caps, routes=routes))
+                with self.subTest(routes=routes), self.assertRaises(R.LaunchError):
+                    r.ensure_engine()
+            run.return_value.stdout = json.dumps(dict(caps, routes=[full]))
+            r.ensure_engine()
+
+    def test_final_route_checks_installed_gpu_list_mtp_and_user_options(self):
+        s = self.settings("--kv", "kvarn4", "--kv-resident", "4096")
+        stream = {"formats": ["kvarn4"], "streaming": True}
+        caps = {"version": 1, "formats": ["kvarn4"], "routes": [stream]}
+        R._check_kv_route(caps, s)
+        for changes in ({"gpu": [1, 0]}, {F.MTP_CONFIG_KEY: "mtp/rt"}, {"user_args": ["--pipeline-windows", "1"]}):
+            with self.subTest(changes=changes), self.assertRaises(R.LaunchError):
+                R._check_kv_route(caps, s, dict(self.base, **changes))
+        with self.assertRaisesRegex(R.LaunchError, "STRATA_KV_MAIN_OFF"):
+            R._check_kv_route(caps, s, dict(self.base, env={"STRATA_KV_MAIN_OFF": "1"}))
+
+    def test_implicit_and_hand_set_profile_slots(self):
+        from strata_control import profiles
+        from tests.terminal.launch_support import Home, catalog
+        from tests.terminal.test_qwen4_parallel_backend import HW_NVIDIA
+        s = self.settings("--kv", "kvarn4")
+        self.assertEqual(R.fit_parallel_for(None, s, 48, "cuda"), 1)
+        self.assertEqual(C._parallel_word({}, s), "1")
+        with Home() as home:
+            r = R.Runner(s, catalog=catalog(HW_NVIDIA))
+            r._extended_kv_caps = {"version": 1, "formats": ["kvarn4"]}
+            cfg = Path(home.base) / "cfg.json"
+            cfg.write_text(json.dumps(R.apply_choices(dict(self.base, parallel=4, tokenizer="tokenizer"), s)), encoding="utf-8")
+            r.ensure_profile(cfg)
+            self.assertEqual(profiles.load(r.profile)[0]["overrides"]["parallel"], 1)
+            profiles.set_values(r.profile, ["parallel=4"])
+            with self.assertRaisesRegex(R.LaunchError, "batch"):
+                r.ensure_profile(cfg)
+            r._extended_kv_caps["routes"] = [{"formats": ["kvarn4"], "batch": True}]
+            r.ensure_profile(cfg)
+            self.assertEqual(profiles.load(r.profile)[0]["overrides"]["parallel"], 4)
 
 
 class Notices(unittest.TestCase):
