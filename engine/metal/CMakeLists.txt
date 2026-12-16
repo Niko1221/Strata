@@ -77,6 +77,10 @@ foreach(src ${STRATA_METAL_TESTS})
   if(t STREQUAL "prompt_v6_types_test")
     add_test(NAME prompt_v6_types COMMAND prompt_v6_types_test)
   endif()
+  # expert_tap_test: the expert tap's file (src/engine/expert_tap.h, STRATA_EXPERT_TAP): layout, one window, the counts; host code, no device
+  if(t STREQUAL "expert_tap_test")
+    add_test(NAME expert_tap COMMAND expert_tap_test)
+  endif()
 endforeach()
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
