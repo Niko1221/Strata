@@ -1,5 +1,15 @@
 ﻿# Hakua / Strata 0.12.6
 
+## Windows x64 · 手動インストール専用（未署名）
+
+**Hakua 0.12.7 は未公開です。今はインストールしないでください。** 下の Hakua 導入ガイドは旧版向けです。旧版の配布物、上流 Strata の更新機能、自動更新経路は、この候補版の導入には使いません。
+
+手動配布が始まった場合の手順です。
+
+1. Hakua 0.12.7 の Windows x64 用インストーラーだけを対象にします。PowerShell で `Get-FileHash -Algorithm SHA256 -LiteralPath '.\installer.exe'` のファイル名を実物に置き換えて実行し、SHA-256 の全文を Hakua がそのファイル用に公表した値と照合します。公表値がない場合や一致しない場合は中止してください。
+2. ハッシュが一致しても発行元は確認できません。インストーラーには Authenticode 署名がありません。Microsoft Defender SmartScreen が警告したら、警告を回避せず、作業を止めて入手元を確認してください。
+3. 処理の完了を待ち、トレイから Strata を終了して同梱サーバーを停止します。設定とチャット履歴をインストール先とは別の場所にバックアップしてから手動で更新します。
+
 ![Hakua / Strata v0.12.6 紹介バナー — 猫耳はくあ (Hakua) CUDA 13.5 全エンジン & ハードウェア変換カーネル](docs/assets/strata_hakua_v0_12_6_banner.jpg)
 
 ![Hakua / Strata v0.11.21 Qwen4-35B-A3B 2-GPU Pseudo-P2P/SI Benchmark](docs/images/qwen4-v01121-2gpu-benchmark.jpg)
