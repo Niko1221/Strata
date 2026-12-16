@@ -136,7 +136,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9314,
+     "line": 9342,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -567,7 +567,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1504,
+     "line": 1505,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -609,7 +609,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1445,
+     "line": 1446,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -714,8 +714,8 @@
    "first_commit": "ddac45d0da",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "af9bf52f8c",
-   "last_date": "2026-11-23",
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "program",
    "note": "[reviewed] the #4870 mid-coverage adaptive tier (every 2, 192 swaps, decay 0.92 at 15-65% of the experts in VRAM) was on by default in 0.1.66 and measured up to 8% slower (chat and agent decode at 18.8% coverage) than the old values on an RX 7900 XT (#6791); since 0.2.21 on for CUDA (+6..9% on an RTX A4000) and off for HIP; STRATA_ADAPT_MID=1 or 0 forces it. [rel0221/RESULTS-0221-PERF.md]",
@@ -737,7 +737,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1435,
+     "line": 1436,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1313,25 +1313,25 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 243,
+     "line": 244,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 243,
+     "line": 244,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1927,
+     "line": 1928,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1927,
+     "line": 1928,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1545,13 +1545,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6988,
+     "line": 7014,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6988,
+     "line": 7014,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2272,7 +2272,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2307,
+     "line": 2308,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2475,7 +2475,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1552,
+     "line": 1556,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2502,8 +2502,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "d9afe62258",
-   "last_date": "2026-12-07",
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "core",
    "note": "the engine's own default (the parallel-request stack, bit-exact, QUAL-PAR): on with 2 or more batch slots on Linux CUDA (arch_defaults.cpp parallel_default_env_cuda, applied in generate.cpp) and on Windows gfx1151; NAME=0 turns it off; a value you set is kept",
@@ -2566,7 +2566,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12168,
+     "line": 12197,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2626,8 +2626,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "research",
    "owner": "program",
    "note": "[auto] off unless set, not documented for users",
@@ -2781,13 +2781,13 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1342,
+     "line": 1344,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3741,
+     "line": 3749,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2814,8 +2814,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "394dc82ed8",
-   "last_date": "2026-12-14",
+   "last_commit": "d38ee7c4d9",
+   "last_date": "2026-12-15",
    "status": "default",
    "owner": "core",
    "note": "the engine's own default (the parallel-request stack, bit-exact, QUAL-PAR): on with 2 or more batch slots on Linux CUDA (arch_defaults.cpp parallel_default_env_cuda, applied in generate.cpp) and on Windows gfx1151; NAME=0 turns it off; a value you set is kept",
@@ -2830,7 +2830,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4543,
+     "line": 4553,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2920,7 +2920,7 @@
    ],
    "first_commit": "4c1d6242cf",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "4c1d6242cf",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -2955,7 +2955,7 @@
    ],
    "first_commit": "4c1d6242cf",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "4c1d6242cf",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -2991,7 +2991,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4506,
+     "line": 4515,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -3109,7 +3109,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -3228,7 +3228,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 178,
+     "line": 179,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -3404,8 +3404,8 @@
    "first_commit": "0f1738e611",
    "first_date": "2026-11-22",
    "since": "v0.2.20",
-   "last_commit": "1f30509dcc",
-   "last_date": "2026-12-07",
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "core/verify",
    "note": "PR #6548: batched side-mixer dispatch across active slots",
@@ -4363,7 +4363,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12337,
+     "line": 12366,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4432,13 +4432,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 429,
+     "line": 430,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 15107,
+     "line": 15136,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4617,8 +4617,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "394dc82ed8",
-   "last_date": "2026-12-14",
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "program",
    "note": "on by default (lane PARK-POOL): in a single-stage serve with a conversation cache the checkpoint pool is on and keeps ready checkpoints (STRATA_CKPT_POOL_READY, by default as many as fit in a twelfth of the cache, at most 4; park_pool_plan in park_pool_policy.hpp); not in the Metal build; NAME=0 turns it off (the diagnostic switch; no user setting); a value you set is kept. Also the parallel-request stack default (QUAL-PAR): on with 2 or more batch slots on Linux CUDA (arch_defaults.cpp parallel_default_env_cuda) and on Windows gfx1151.",
@@ -4659,8 +4659,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "394dc82ed8",
-   "last_date": "2026-12-14",
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "program",
    "note": "unset: the engine picks the count (lane PARK-POOL): as many ready checkpoints as fit in a twelfth of the conversation cache, at most 4 (park_pool_plan; 1 on a 2 GiB cache, 2 on 3.8 GiB, 4 from 5.25 GiB up); a value you set is kept, 0 = none ahead of time. Idle memory that counts against --conversation-cache-mib and is given back before any parked conversation is evicted or the RAM floor is reached. Also set to 4 by the parallel-request stack (QUAL-PAR) on Linux CUDA with 2 or more batch slots and on Windows gfx1151.",
@@ -4701,13 +4701,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11753,
+     "line": 11782,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11833,
+     "line": 11862,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4975,7 +4975,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3453,
+     "line": 3461,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5774,7 +5774,7 @@
    "doc_mentions": [],
    "first_commit": "099548c291",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "a6d19119e2",
    "last_date": "2026-12-13",
    "status": "opt-in",
@@ -5928,7 +5928,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14964,
+     "line": 14993,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6146,7 +6146,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3267,
+     "line": 3275,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -6308,7 +6308,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12446,
+     "line": 12475,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6387,7 +6387,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1101,
+     "line": 1103,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -6763,7 +6763,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "b50b91ac84",
    "last_date": "2026-12-13",
    "status": "opt-in",
@@ -6796,7 +6796,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -6914,7 +6914,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -7472,7 +7472,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -7538,7 +7538,7 @@
    "doc_mentions": [],
    "first_commit": "cc12cb6efe",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc12cb6efe",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -8072,7 +8072,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -8200,7 +8200,7 @@
    "doc_mentions": [],
    "first_commit": "cc12cb6efe",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc12cb6efe",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -8250,7 +8250,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8499,
+     "line": 8527,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8299,7 +8299,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -8695,7 +8695,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -8875,13 +8875,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8500,
+     "line": 8528,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13626,
+     "line": 13655,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9192,7 +9192,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6247,
+     "line": 6273,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9377,7 +9377,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 217,
+     "line": 218,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -9449,19 +9449,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/native_grouped_parity.cpp",
-     "line": 765,
+     "line": 844,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4845,
+     "line": 4848,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4845,
+     "line": 4848,
      "backend": "sycl",
      "fn": "lanes_env"
     }
@@ -9727,7 +9727,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14975,
+     "line": 15004,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9909,7 +9909,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14927,
+     "line": 14956,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9949,7 +9949,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2924,
+     "line": 2925,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10086,7 +10086,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5819,
+     "line": 5845,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10122,7 +10122,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8192,
+     "line": 8218,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10227,19 +10227,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1698,
+     "line": 1704,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1907,
+     "line": 1915,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2284,
+     "line": 2292,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10274,7 +10274,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2269,
+     "line": 2277,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10397,7 +10397,7 @@
    "doc_mentions": [],
    "first_commit": "8aadbbc5fa",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "8aadbbc5fa",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -10479,8 +10479,8 @@
    "first_commit": "ba3f128c55",
    "first_date": "2026-12-08",
    "since": "v0.2.30",
-   "last_commit": "12a9fc29c4",
-   "last_date": "2026-12-08",
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[int-oneeng-fix] global exact flag of the architecture branch (QSA LSA scan, q4lite master_exact): off by default",
@@ -11137,7 +11137,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4293,
+     "line": 4296,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -11197,7 +11197,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 8578,
+     "line": 8816,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11263,7 +11263,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 8579,
+     "line": 8817,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11319,13 +11319,13 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 8399,
+     "line": 8432,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 8544,
+     "line": 8782,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11502,7 +11502,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4924,
+     "line": 4950,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11735,7 +11735,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5650,
+     "line": 5676,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11770,7 +11770,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5542,
+     "line": 5568,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11812,7 +11812,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12464,
+     "line": 12493,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11887,7 +11887,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12473,
+     "line": 12502,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -12406,7 +12406,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1832,
+     "line": 1840,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -12854,7 +12854,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2779,
+     "line": 2888,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -12925,7 +12925,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2778,
+     "line": 2887,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13051,7 +13051,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2980,
+     "line": 3114,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13115,7 +13115,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 1337,
+     "line": 1446,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13190,7 +13190,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2853,
+     "line": 2962,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13287,7 +13287,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2891,
+     "line": 3010,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13340,7 +13340,7 @@
    ],
    "first_commit": "4729427c52",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "4729427c52",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -13364,7 +13364,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2846,
+     "line": 2955,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13440,13 +13440,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2867,
+     "line": 2976,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2981,
+     "line": 3115,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13701,7 +13701,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -13850,7 +13850,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/gdn_parity.cpp",
-     "line": 925,
+     "line": 944,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13957,7 +13957,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2813,
+     "line": 2922,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14799,7 +14799,7 @@
    ],
    "first_commit": "4c1d6242cf",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "4c1d6242cf",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -14834,7 +14834,7 @@
    ],
    "first_commit": "4c1d6242cf",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "4c1d6242cf",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -14898,7 +14898,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 8556,
+     "line": 8794,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -15142,7 +15142,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -16272,19 +16272,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/native_grouped_parity.cpp",
-     "line": 765,
+     "line": 844,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4842,
+     "line": 4845,
      "backend": "sycl",
      "fn": "lanes_env"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4883,
+     "line": 4886,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -18380,7 +18380,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -18500,7 +18500,7 @@
    ],
    "first_commit": "4729427c52",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c93bd04f86",
    "last_date": "2026-12-13",
    "status": "opt-in",
@@ -19079,7 +19079,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 303,
+     "line": 304,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -19442,7 +19442,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 258,
+     "line": 259,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -19901,7 +19901,7 @@
    "doc_mentions": [],
    "first_commit": "dee27396e5",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "dee27396e5",
    "last_date": "2026-12-13",
    "status": "opt-in",
@@ -20271,7 +20271,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 8682,
+     "line": 8951,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -20661,7 +20661,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2318,
+     "line": 2319,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -36750,7 +36750,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7289,
+     "line": 7322,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -36801,7 +36801,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -36952,7 +36952,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6561,
+     "line": 6564,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -36987,7 +36987,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6566,
+     "line": 6569,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -37203,7 +37203,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4313,
+     "line": 4316,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -37248,7 +37248,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4320,
+     "line": 4323,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -37651,6 +37651,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -37679,6 +37684,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -37707,6 +37717,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -37735,6 +37750,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -37763,6 +37783,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -37791,6 +37816,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -37819,9 +37849,80 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQP_B70",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2984,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d38ee7c4d9",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "d79bca35e5",
+   "last_date": "2026-12-16",
+   "status": "opt-in",
+   "owner": "kqp-intel",
+   "note": "Opt-in Intel Arc Pro B70 (Xe2 BMG-G31, >=28 GiB VRAM) K-Quant Parallel optimizations (KqSplit<10/11> Q2_K/Q3_K, SG16 E4/E2 fused GU+SwiGLU+Q8_1 and Down, paired HV=32 GDN prefill, zero-wait verify staging, multi-slot batching). Per-device matched; off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQP_B70_EXACT",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2985,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d38ee7c4d9",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "d38ee7c4d9",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "kqp-intel",
+   "note": "Exactness guard paired with STRATA_KQP_B70=1: forces strictly bit-exact / 0-ULP kernel paths on Intel Arc Pro B70.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37847,6 +37948,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "072c9688dd",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "6b7afd3a00",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp-scalar",
    "note": "Master opt-in gate for K-quants parallel CUDA speedups (OFF by default; defaults to exact mode on sm_86/sm_89/sm_120).",
@@ -37875,6 +37981,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "072c9688dd",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "072c9688dd",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp-scalar",
    "note": "Force exact-answer mode when STRATA_KQP_CUDA=1 (default when enabled; guarantees greedy parity).",
@@ -37903,6 +38014,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "072c9688dd",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "072c9688dd",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp-scalar",
    "note": "Allow optional lossy fast-mode experiments when STRATA_KQP_CUDA=1 and STRATA_KQP_CUDA_EXACT is unset.",
@@ -37931,6 +38047,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "1ea9abef67",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "metal",
    "note": "Opt-in Apple Metal M-series kquant MoE (moe_hprep + NE=1..8 grouped dispatch + wide 16-row / 64-slot batching); OFF by default",
@@ -37959,6 +38080,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "1ea9abef67",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "metal",
    "note": "Exact parity companion for STRATA_KQP_METAL; OFF by default",
@@ -37987,6 +38113,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "1ea9abef67",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "metal",
    "note": "Diagnostic override for moe_hprep inside STRATA_KQP_METAL=1 (0 disables moe_hprep for A/B ablation)",
@@ -38015,6 +38146,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e5b6a89c41",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38043,6 +38179,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e5b6a89c41",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38071,6 +38212,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e5b6a89c41",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38099,6 +38245,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e5b6a89c41",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38127,6 +38278,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e5b6a89c41",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38155,6 +38311,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e5b6a89c41",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38183,6 +38344,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e5b6a89c41",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38217,6 +38383,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "e5b6a89c41",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38245,6 +38416,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38273,6 +38449,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38301,6 +38482,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "1ea9abef67",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "serve",
    "note": "Opt-in consumer 8 GB / 16 GB VRAM spill optimization (calibrated STRP auto-upgrade, hot-set pinning, extended fast adapt, batch PcieAuto, ready-cohort grouping); OFF by default",
@@ -38329,6 +38515,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "1ea9abef67",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "serve",
    "note": "Exact all-GPU parity companion for STRATA_KQP_SPILL (forces pcie_frac=1.0, 0% CPU rounding); OFF by default",
@@ -38357,6 +38548,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "1ea9abef67",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "serve",
    "note": "Optional explicit path to calibrated STRP profile (qwen4_strp_ranks.bin) for STRATA_KQP_SPILL=1",
@@ -38385,6 +38581,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38413,6 +38614,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "65db967ea3",
+   "first_date": "2026-12-16",
+   "since": null,
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kqp",
    "note": "opt-in GSQ-RCO k-quants parallel / scalar optimization switch (off by default)",
@@ -38427,13 +38633,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4882,
+     "line": 4885,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4882,
+     "line": 4885,
      "backend": "sycl",
      "fn": "lanes_env"
     }
@@ -38473,7 +38679,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6698,
+     "line": 6701,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -39134,7 +39340,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4414,
+     "line": 4423,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -39176,7 +39382,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7317,
+     "line": 7343,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -39249,7 +39455,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4426,
+     "line": 4435,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -39289,7 +39495,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7315,
+     "line": 7341,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -39399,7 +39605,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -39468,7 +39674,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -39665,13 +39871,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2647,
+     "line": 2648,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8785,
+     "line": 8813,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -39764,7 +39970,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -39781,7 +39987,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2287,
+     "line": 2396,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43022,7 +43228,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 192,
+     "line": 193,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43121,7 +43327,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5847,
+     "line": 5873,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43166,7 +43372,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 147,
+     "line": 148,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43275,7 +43481,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 148,
+     "line": 149,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43315,7 +43521,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 149,
+     "line": 150,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43434,7 +43640,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3253,
+     "line": 3261,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43497,13 +43703,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11971,
+     "line": 12000,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11999,
+     "line": 12028,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43552,7 +43758,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12003,
+     "line": 12032,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43592,7 +43798,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3432,
+     "line": 3440,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43639,7 +43845,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6267,
+     "line": 6293,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43685,7 +43891,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6281,
+     "line": 6307,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -43770,13 +43976,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12431,
+     "line": 12460,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14885,
+     "line": 14914,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44532,8 +44738,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "7b92161d26",
-   "last_date": "2026-12-09",
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "metal/engine",
    "note": "on by default for a resident IQ3_S or Q2_0 pack (found from the GGUF file name; metal window.cpp f16_auto_for; owner yes 2026-11-07; M5 Max decode +9..15%, KL 0.009/0.016); STRATA_METAL_F16=0 turns it off, =1 turns it on for any pack; a streaming pack never",
@@ -45399,7 +45605,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8762,
+     "line": 8790,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47001,13 +47207,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5436,
+     "line": 5462,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5862,
+     "line": 5888,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47050,7 +47256,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5943,
+     "line": 5969,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48655,8 +48861,8 @@
    "first_commit": "632426f71b",
    "first_date": "2026-12-07",
    "since": "v0.2.29",
-   "last_commit": "632426f71b",
-   "last_date": "2026-12-07",
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "core",
    "note": "On desktop sm_120 (W64): Hot/Cold cnt>8 disjoint split + O(1) tile-split Swap-AB INT8 TC grouped MoE for K-quants (Q4_K/Q5_K/Q6_K) at wide verify windows. Default 5 (T>=32 hot cnt>8 in TC, cold<=8 in mode-8, 8x smaller grid), 6 (T>=48 hot/cold), 7 (T>=32 hot/cold hybQ6), 1..4 (all-TC), 0 disables; opt-in on other sm_80+/sm_121 GPUs.",
@@ -48687,7 +48893,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -48880,7 +49086,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -48913,7 +49119,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -48946,7 +49152,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -48979,7 +49185,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -49593,7 +49799,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -49782,7 +49988,7 @@
    "doc_mentions": [],
    "first_commit": "1d087756e9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "1d087756e9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -50021,7 +50227,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 271,
+     "line": 272,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -50159,7 +50365,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3022,
+     "line": 3031,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50595,7 +50801,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 270,
+     "line": 271,
      "backend": "sycl",
      "fn": "env_on"
     },
@@ -50868,7 +51074,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4294,
+     "line": 4297,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -51692,7 +51898,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4288,
+     "line": 4291,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -51827,7 +52033,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 315,
+     "line": 316,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -51869,7 +52075,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5039,
+     "line": 5065,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -52845,7 +53051,7 @@
    "doc_mentions": [],
    "first_commit": "df7911ef7e",
    "first_date": "2026-12-08",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "df7911ef7e",
    "last_date": "2026-12-08",
    "status": "opt-in",
@@ -52876,7 +53082,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2963,
+     "line": 2964,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53316,7 +53522,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3932,
+     "line": 3941,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53364,7 +53570,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3934,
+     "line": 3943,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53470,7 +53676,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12299,
+     "line": 12328,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53830,8 +54036,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "066ec78cec",
-   "last_date": "2026-12-06",
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "prefill",
    "note": "[auto] on by default for some GPU architectures only (gfx1151 (Windows) src/core/arch_defaults.cpp:185=1); opt-in elsewhere; the variable overrides it",
@@ -55358,7 +55564,7 @@
    ],
    "first_commit": "1fdb22f896",
    "first_date": "2026-12-15",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d78572329d",
    "last_date": "2026-12-15",
    "status": "rollback",
@@ -55504,7 +55710,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -55537,7 +55743,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -55669,7 +55875,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -55702,7 +55908,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -55840,7 +56046,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -56561,7 +56767,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "53a96334b8",
    "last_date": "2026-12-14",
    "status": "opt-in",
@@ -57900,7 +58106,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12838,
+     "line": 12867,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -57940,7 +58146,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3726,
+     "line": 3735,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58015,7 +58221,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 362,
+     "line": 363,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58057,7 +58263,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12629,
+     "line": 12658,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58090,19 +58296,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 4804,
+     "line": 4927,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13148,
+     "line": 13177,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13530,
+     "line": 13559,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58142,7 +58348,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11851,
+     "line": 11880,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58248,7 +58454,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12526,
+     "line": 12555,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58288,7 +58494,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12787,
+     "line": 12816,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58361,7 +58567,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12834,
+     "line": 12863,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58401,7 +58607,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8604,
+     "line": 8632,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58474,7 +58680,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11854,
+     "line": 11883,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58514,7 +58720,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11847,
+     "line": 11876,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58554,7 +58760,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12613,
+     "line": 12642,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -58672,7 +58878,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 231,
+     "line": 232,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -58712,7 +58918,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3501,
+     "line": 3510,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58815,13 +59021,13 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1202,
+     "line": 1204,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1211,
+     "line": 1213,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -59134,7 +59340,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3490,
+     "line": 3499,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59249,7 +59455,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2325,
+     "line": 2326,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59601,7 +59807,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2087,
+     "line": 2088,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -60263,7 +60469,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7172,
+     "line": 7198,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -60687,7 +60893,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7193,
+     "line": 7219,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -61734,7 +61940,7 @@
    "doc_mentions": [],
    "first_commit": "b7d5d232c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "b7d5d232c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -61767,7 +61973,7 @@
    "doc_mentions": [],
    "first_commit": "b7d5d232c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "b7d5d232c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -61851,7 +62057,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5798,
+     "line": 5801,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -61902,7 +62108,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5328,
+     "line": 5331,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62199,7 +62405,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5423,
+     "line": 5426,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62232,7 +62438,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5520,
+     "line": 5523,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62265,7 +62471,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5697,
+     "line": 5700,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -62310,13 +62516,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4821,
+     "line": 4824,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5058,
+     "line": 5061,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62349,7 +62555,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5917,
+     "line": 5920,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62382,7 +62588,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5799,
+     "line": 5802,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62415,7 +62621,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6034,
+     "line": 6037,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62448,7 +62654,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5230,
+     "line": 5233,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -62493,7 +62699,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6087,
+     "line": 6090,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62559,7 +62765,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12843,
+     "line": 12872,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62592,7 +62798,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12974,
+     "line": 13003,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62625,7 +62831,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13261,
+     "line": 13290,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62658,19 +62864,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5074,
+     "line": 5077,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4742,
+     "line": 4768,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8648,
+     "line": 8676,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62703,7 +62909,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10016,
+     "line": 10044,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62879,7 +63085,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -63349,7 +63555,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3721,
+     "line": 3730,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -64420,7 +64626,7 @@
    "doc_mentions": [],
    "first_commit": "4d093c9198",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "13c51e5d19",
    "last_date": "2026-12-14",
    "status": "rollback",
@@ -64453,7 +64659,7 @@
    "doc_mentions": [],
    "first_commit": "13c51e5d19",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "13c51e5d19",
    "last_date": "2026-12-14",
    "status": "opt-in",
@@ -64486,7 +64692,7 @@
    "doc_mentions": [],
    "first_commit": "4d093c9198",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "4d093c9198",
    "last_date": "2026-12-14",
    "status": "opt-in",
@@ -64525,7 +64731,7 @@
    "doc_mentions": [],
    "first_commit": "e742df2fc8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cf424a1c4b",
    "last_date": "2026-12-14",
    "status": "rollback",
@@ -64558,7 +64764,7 @@
    "doc_mentions": [],
    "first_commit": "8077ab5786",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "8077ab5786",
    "last_date": "2026-12-14",
    "status": "rollback",
@@ -64591,7 +64797,7 @@
    "doc_mentions": [],
    "first_commit": "f8ae451f29",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "843c1dbe6b",
    "last_date": "2026-12-14",
    "status": "rollback",
@@ -68960,7 +69166,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 152,
+     "line": 153,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70084,7 +70290,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "rollback",
@@ -70117,7 +70323,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -70550,9 +70756,9 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
-   "last_commit": "c7326d92a6",
-   "last_date": "2026-12-15",
+   "since": "v0.2.32",
+   "last_commit": "65db967ea3",
+   "last_date": "2026-12-16",
    "status": "rollback",
    "owner": "owner-r9700",
    "note": "Main strata engine on a validated Radeon AI PRO R9700 (gfx1201, discrete, >=30 GiB, 64 CUs / 32 WGPs): unset = EXACT by default (greedy ids bit-identical to stock, measured faster: p620 4K PP x1.29 DEC x1.32, batch C4-C64 x1.7-3.3); =0 off (stock path); =1 fast mode (opt-in, answers may change); =1 with STRATA_R9700_Q4_EXACT=1 exact. Every other card: the guard refuses (silently when unset). strata-q4-lite: no default, unset stays off (EXACT measured 4-8% slower there).",
@@ -70583,7 +70789,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "043b2a5154",
    "last_date": "2026-12-13",
    "status": "research",
@@ -70616,7 +70822,7 @@
    "doc_mentions": [],
    "first_commit": "c5739351ee",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c5739351ee",
    "last_date": "2026-12-13",
    "status": "research",
@@ -70649,7 +70855,7 @@
    "doc_mentions": [],
    "first_commit": "730a72bac9",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "730a72bac9",
    "last_date": "2026-12-13",
    "status": "research",
@@ -70682,7 +70888,7 @@
    "doc_mentions": [],
    "first_commit": "00e16b9f9e",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "3f5fab2a8f",
    "last_date": "2026-12-14",
    "status": "research",
@@ -70715,7 +70921,7 @@
    "doc_mentions": [],
    "first_commit": "00e16b9f9e",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "00e16b9f9e",
    "last_date": "2026-12-14",
    "status": "research",
@@ -70748,7 +70954,7 @@
    "doc_mentions": [],
    "first_commit": "85a16fb2ad",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -70787,7 +70993,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -70820,7 +71026,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -70853,7 +71059,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -70886,7 +71092,7 @@
    "doc_mentions": [],
    "first_commit": "c7013bfee7",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -70919,7 +71125,7 @@
    "doc_mentions": [],
    "first_commit": "3f5fab2a8f",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "3f5fab2a8f",
    "last_date": "2026-12-14",
    "status": "research",
@@ -70952,7 +71158,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -70985,7 +71191,7 @@
    "doc_mentions": [],
    "first_commit": "c7013bfee7",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c7013bfee7",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71018,7 +71224,7 @@
    "doc_mentions": [],
    "first_commit": "f76f043dbc",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "f76f043dbc",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71051,7 +71257,7 @@
    "doc_mentions": [],
    "first_commit": "cc4b5562da",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc4b5562da",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71084,7 +71290,7 @@
    "doc_mentions": [],
    "first_commit": "c5739351ee",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c5739351ee",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71117,7 +71323,7 @@
    "doc_mentions": [],
    "first_commit": "ed0f6e285c",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "ed0f6e285c",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71150,7 +71356,7 @@
    "doc_mentions": [],
    "first_commit": "da9a452b84",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "da9a452b84",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71183,7 +71389,7 @@
    "doc_mentions": [],
    "first_commit": "da9a452b84",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "da9a452b84",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71216,7 +71422,7 @@
    "doc_mentions": [],
    "first_commit": "f76f043dbc",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "f76f043dbc",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71249,7 +71455,7 @@
    "doc_mentions": [],
    "first_commit": "cc4b5562da",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc4b5562da",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71282,7 +71488,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc4b5562da",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71315,7 +71521,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc4b5562da",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71348,7 +71554,7 @@
    "doc_mentions": [],
    "first_commit": "1300936ef6",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "1300936ef6",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71381,7 +71587,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc4b5562da",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71414,7 +71620,7 @@
    "doc_mentions": [],
    "first_commit": "85a16fb2ad",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc4b5562da",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71447,7 +71653,7 @@
    "doc_mentions": [],
    "first_commit": "cc4b5562da",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "cc4b5562da",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71487,7 +71693,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71520,7 +71726,7 @@
    "doc_mentions": [],
    "first_commit": "c7013bfee7",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c7013bfee7",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71553,7 +71759,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "b951f1f3cd",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71586,7 +71792,7 @@
    "doc_mentions": [],
    "first_commit": "5fa42fb717",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "5fa42fb717",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71619,7 +71825,7 @@
    "doc_mentions": [],
    "first_commit": "5fa42fb717",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "5fa42fb717",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71652,7 +71858,7 @@
    "doc_mentions": [],
    "first_commit": "594179cda4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71685,7 +71891,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "f7e942c6c0",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71718,7 +71924,7 @@
    "doc_mentions": [],
    "first_commit": "5fa42fb717",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "5fa42fb717",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71751,7 +71957,7 @@
    "doc_mentions": [],
    "first_commit": "01bf2b6440",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "265d0354f2",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71791,7 +71997,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "01bf2b6440",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71824,7 +72030,7 @@
    "doc_mentions": [],
    "first_commit": "e4b4dcce07",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "e4b4dcce07",
    "last_date": "2026-12-13",
    "status": "research",
@@ -71857,7 +72063,7 @@
    "doc_mentions": [],
    "first_commit": "36859f18ef",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "36859f18ef",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71890,7 +72096,7 @@
    "doc_mentions": [],
    "first_commit": "36859f18ef",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "36859f18ef",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71923,7 +72129,7 @@
    "doc_mentions": [],
    "first_commit": "36859f18ef",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "36859f18ef",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71956,7 +72162,7 @@
    "doc_mentions": [],
    "first_commit": "36859f18ef",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "36859f18ef",
    "last_date": "2026-12-14",
    "status": "research",
@@ -71989,7 +72195,7 @@
    "doc_mentions": [],
    "first_commit": "36859f18ef",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "36859f18ef",
    "last_date": "2026-12-14",
    "status": "research",
@@ -72022,7 +72228,7 @@
    "doc_mentions": [],
    "first_commit": "265d0354f2",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "265d0354f2",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72055,7 +72261,7 @@
    "doc_mentions": [],
    "first_commit": "265d0354f2",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "265d0354f2",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72094,7 +72300,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "e4b4dcce07",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72127,7 +72333,7 @@
    "doc_mentions": [],
    "first_commit": "265d0354f2",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "265d0354f2",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72178,7 +72384,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c7326d92a6",
    "last_date": "2026-12-15",
    "status": "opt-in",
@@ -72211,7 +72417,7 @@
    "doc_mentions": [],
    "first_commit": "00e16b9f9e",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "00e16b9f9e",
    "last_date": "2026-12-14",
    "status": "research",
@@ -72244,7 +72450,7 @@
    "doc_mentions": [],
    "first_commit": "da9a452b84",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "da9a452b84",
    "last_date": "2026-12-14",
    "status": "research",
@@ -72277,7 +72483,7 @@
    "doc_mentions": [],
    "first_commit": "c5739351ee",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c5739351ee",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72310,7 +72516,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "730a72bac9",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72343,7 +72549,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "0a8ac6cdf4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72376,7 +72582,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d0f33992e0",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72409,7 +72615,7 @@
    "doc_mentions": [],
    "first_commit": "ed0f6e285c",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "ed0f6e285c",
    "last_date": "2026-12-14",
    "status": "research",
@@ -72442,7 +72648,7 @@
    "doc_mentions": [],
    "first_commit": "da9a452b84",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "da9a452b84",
    "last_date": "2026-12-14",
    "status": "research",
@@ -72475,7 +72681,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "0a8ac6cdf4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72508,7 +72714,7 @@
    "doc_mentions": [],
    "first_commit": "c7013bfee7",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c7013bfee7",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72541,7 +72747,7 @@
    "doc_mentions": [],
    "first_commit": "c7013bfee7",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72574,7 +72780,7 @@
    "doc_mentions": [],
    "first_commit": "594179cda4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72607,7 +72813,7 @@
    "doc_mentions": [],
    "first_commit": "594179cda4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72640,7 +72846,7 @@
    "doc_mentions": [],
    "first_commit": "56bd085f8a",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "56bd085f8a",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72673,7 +72879,7 @@
    "doc_mentions": [],
    "first_commit": "56bd085f8a",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "56bd085f8a",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72706,7 +72912,7 @@
    "doc_mentions": [],
    "first_commit": "594179cda4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72739,7 +72945,7 @@
    "doc_mentions": [],
    "first_commit": "594179cda4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72772,7 +72978,7 @@
    "doc_mentions": [],
    "first_commit": "f76f043dbc",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "da9a452b84",
    "last_date": "2026-12-14",
    "status": "research",
@@ -72805,9 +73011,9 @@
    "doc_mentions": [],
    "first_commit": "cc4b5562da",
    "first_date": "2026-12-14",
-   "since": null,
-   "last_commit": "cc4b5562da",
-   "last_date": "2026-12-14",
+   "since": "v0.2.32",
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "research",
    "owner": "owner-r9700",
    "note": "[r9700] sub-switch of the R9700 Q4 path: read only on that path (STRATA_R9700_Q4 or STRATA_R9700_Q4_EXACT on a card that passes the R9700 guard); the stock path does not depend on it.",
@@ -72838,7 +73044,7 @@
    "doc_mentions": [],
    "first_commit": "265d0354f2",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "265d0354f2",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72871,7 +73077,7 @@
    "doc_mentions": [],
    "first_commit": "f76f043dbc",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "f76f043dbc",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72904,7 +73110,7 @@
    "doc_mentions": [],
    "first_commit": "c5739351ee",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c5739351ee",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72937,7 +73143,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "0a8ac6cdf4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -72970,7 +73176,7 @@
    "doc_mentions": [],
    "first_commit": "00e16b9f9e",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "00e16b9f9e",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73003,7 +73209,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73036,7 +73242,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73069,7 +73275,7 @@
    "doc_mentions": [],
    "first_commit": "00e16b9f9e",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "00e16b9f9e",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73102,7 +73308,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "0a8ac6cdf4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73135,7 +73341,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "0a8ac6cdf4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73186,7 +73392,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "f76f043dbc",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73225,7 +73431,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "0a8ac6cdf4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73258,7 +73464,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "0a8ac6cdf4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73291,7 +73497,7 @@
    "doc_mentions": [],
    "first_commit": "85a16fb2ad",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73330,7 +73536,7 @@
    "doc_mentions": [],
    "first_commit": "ed0f6e285c",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "00e16b9f9e",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73363,7 +73569,7 @@
    "doc_mentions": [],
    "first_commit": "85a16fb2ad",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73396,7 +73602,7 @@
    "doc_mentions": [],
    "first_commit": "85a16fb2ad",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73441,7 +73647,7 @@
    "doc_mentions": [],
    "first_commit": "394dc82ed8",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "394dc82ed8",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73474,7 +73680,7 @@
    "doc_mentions": [],
    "first_commit": "5fa42fb717",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "5fa42fb717",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73507,7 +73713,7 @@
    "doc_mentions": [],
    "first_commit": "b951f1f3cd",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "b951f1f3cd",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73540,7 +73746,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c09f5615ff",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73573,7 +73779,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "043b2a5154",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73606,7 +73812,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "043b2a5154",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73639,7 +73845,7 @@
    "doc_mentions": [],
    "first_commit": "5fa42fb717",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "5fa42fb717",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73672,7 +73878,7 @@
    "doc_mentions": [],
    "first_commit": "5fa42fb717",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "5fa42fb717",
    "last_date": "2026-12-14",
    "status": "research",
@@ -73705,7 +73911,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73738,7 +73944,7 @@
    "doc_mentions": [],
    "first_commit": "594179cda4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73771,7 +73977,7 @@
    "doc_mentions": [],
    "first_commit": "594179cda4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73810,7 +74016,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73843,7 +74049,7 @@
    "doc_mentions": [],
    "first_commit": "594179cda4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "594179cda4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73876,9 +74082,9 @@
    "doc_mentions": [],
    "first_commit": "cc4b5562da",
    "first_date": "2026-12-14",
-   "since": null,
-   "last_commit": "cc4b5562da",
-   "last_date": "2026-12-14",
+   "since": "v0.2.32",
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "research",
    "owner": "owner-r9700",
    "note": "[r9700] sub-switch of the R9700 Q4 path: read only on that path (STRATA_R9700_Q4 or STRATA_R9700_Q4_EXACT on a card that passes the R9700 guard); the stock path does not depend on it.",
@@ -73909,7 +74115,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "730a72bac9",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73948,7 +74154,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "67fea4ef52",
    "last_date": "2026-12-13",
    "status": "research",
@@ -73981,7 +74187,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74014,7 +74220,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74047,7 +74253,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74087,7 +74293,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74133,7 +74339,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74166,7 +74372,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74199,7 +74405,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74232,7 +74438,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74265,7 +74471,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74298,7 +74504,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74337,7 +74543,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74370,7 +74576,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74410,7 +74616,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74455,7 +74661,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74488,7 +74694,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74521,7 +74727,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74554,7 +74760,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74587,7 +74793,7 @@
    "doc_mentions": [],
    "first_commit": "c14c976c62",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c14c976c62",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74620,9 +74826,9 @@
    "doc_mentions": [],
    "first_commit": "cc4b5562da",
    "first_date": "2026-12-14",
-   "since": null,
-   "last_commit": "cc4b5562da",
-   "last_date": "2026-12-14",
+   "since": "v0.2.32",
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "research",
    "owner": "owner-r9700",
    "note": "[r9700] sub-switch of the R9700 Q4 path: read only on that path (STRATA_R9700_Q4 or STRATA_R9700_Q4_EXACT on a card that passes the R9700 guard); the stock path does not depend on it.",
@@ -74653,7 +74859,7 @@
    "doc_mentions": [],
    "first_commit": "c5739351ee",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c5739351ee",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74686,7 +74892,7 @@
    "doc_mentions": [],
    "first_commit": "730a72bac9",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "730a72bac9",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74719,7 +74925,7 @@
    "doc_mentions": [],
    "first_commit": "730a72bac9",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "730a72bac9",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74752,7 +74958,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d0f33992e0",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74791,7 +74997,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d0f33992e0",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74824,7 +75030,7 @@
    "doc_mentions": [],
    "first_commit": "c5739351ee",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c5739351ee",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74857,7 +75063,7 @@
    "doc_mentions": [],
    "first_commit": "c5739351ee",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c5739351ee",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74890,7 +75096,7 @@
    "doc_mentions": [],
    "first_commit": "265d0354f2",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "265d0354f2",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74923,7 +75129,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "730a72bac9",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74956,7 +75162,7 @@
    "doc_mentions": [],
    "first_commit": "265d0354f2",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "265d0354f2",
    "last_date": "2026-12-13",
    "status": "research",
@@ -74989,7 +75195,7 @@
    "doc_mentions": [],
    "first_commit": "0a8ac6cdf4",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "0a8ac6cdf4",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75022,9 +75228,9 @@
    "doc_mentions": [],
    "first_commit": "d7bd85ac4b",
    "first_date": "2026-12-13",
-   "since": null,
-   "last_commit": "d7bd85ac4b",
-   "last_date": "2026-12-13",
+   "since": "v0.2.32",
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "research",
    "owner": "owner-r9700",
    "note": "[r9700] sub-switch of the R9700 Q4 path: read only on that path (STRATA_R9700_Q4 or STRATA_R9700_Q4_EXACT on a card that passes the R9700 guard); the stock path does not depend on it.",
@@ -75055,7 +75261,7 @@
    "doc_mentions": [],
    "first_commit": "d889b8a651",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d889b8a651",
    "last_date": "2026-12-14",
    "status": "research",
@@ -75088,7 +75294,7 @@
    "doc_mentions": [],
    "first_commit": "d889b8a651",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d889b8a651",
    "last_date": "2026-12-14",
    "status": "research",
@@ -75121,7 +75327,7 @@
    "doc_mentions": [],
    "first_commit": "d889b8a651",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d889b8a651",
    "last_date": "2026-12-14",
    "status": "research",
@@ -75154,7 +75360,7 @@
    "doc_mentions": [],
    "first_commit": "d889b8a651",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d889b8a651",
    "last_date": "2026-12-14",
    "status": "research",
@@ -75187,7 +75393,7 @@
    "doc_mentions": [],
    "first_commit": "c5739351ee",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "c5739351ee",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75220,7 +75426,7 @@
    "doc_mentions": [],
    "first_commit": "043b2a5154",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "043b2a5154",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75253,7 +75459,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d0f33992e0",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75286,7 +75492,7 @@
    "doc_mentions": [],
    "first_commit": "85a16fb2ad",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75319,7 +75525,7 @@
    "doc_mentions": [],
    "first_commit": "f7e942c6c0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d889b8a651",
    "last_date": "2026-12-14",
    "status": "research",
@@ -75364,7 +75570,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "f76f043dbc",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75397,7 +75603,7 @@
    "doc_mentions": [],
    "first_commit": "85a16fb2ad",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75430,7 +75636,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d0f33992e0",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75463,7 +75669,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "d0f33992e0",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75496,7 +75702,7 @@
    "doc_mentions": [],
    "first_commit": "d0f33992e0",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "85a16fb2ad",
    "last_date": "2026-12-13",
    "status": "research",
@@ -75529,7 +75735,7 @@
    "doc_mentions": [],
    "first_commit": "36859f18ef",
    "first_date": "2026-12-14",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "36859f18ef",
    "last_date": "2026-12-14",
    "status": "research",
@@ -76714,7 +76920,7 @@
    "doc_mentions": [],
    "first_commit": "546b6321db",
    "first_date": "2026-12-13",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "5fdf49b588",
    "last_date": "2026-12-14",
    "status": "default",
@@ -76930,7 +77136,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 343,
+     "line": 344,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77006,7 +77212,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12085,
+     "line": 12114,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77151,13 +77357,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2265,
+     "line": 2266,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2276,
+     "line": 2277,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77243,13 +77449,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2263,
+     "line": 2264,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2274,
+     "line": 2275,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77390,7 +77596,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 330,
+     "line": 331,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77598,7 +77804,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -77671,7 +77877,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -78360,7 +78566,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 329,
+     "line": 330,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79618,7 +79824,7 @@
    "doc_mentions": [],
    "first_commit": "b7d5d232c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "db211a0fd4",
    "last_date": "2026-12-13",
    "status": "opt-in",
@@ -79663,9 +79869,9 @@
    "doc_mentions": [],
    "first_commit": "b7d5d232c9",
    "first_date": "2026-12-09",
-   "since": null,
-   "last_commit": "2375a58ced",
-   "last_date": "2026-12-14",
+   "since": "v0.2.32",
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in consolidated PR #9141 switch (STRATA_SHARED_KV_POOL)",
@@ -79687,7 +79893,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1649,
+     "line": 1655,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79771,7 +79977,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 283,
+     "line": 284,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -80103,8 +80309,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "394dc82ed8",
-   "last_date": "2026-12-14",
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "program",
    "note": "the engine's own default (the parallel-request stack, bit-exact, QUAL-PAR): on with 2 or more batch slots on Linux CUDA (arch_defaults.cpp parallel_default_env_cuda, applied in generate.cpp) and on Windows gfx1151; NAME=0 turns it off; a value you set is kept",
@@ -80145,8 +80351,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "394dc82ed8",
-   "last_date": "2026-12-14",
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "program",
    "note": "the engine's own default (the parallel-request stack, bit-exact, QUAL-PAR): on with 2 or more batch slots on Linux CUDA (arch_defaults.cpp parallel_default_env_cuda, applied in generate.cpp) and on Windows gfx1151; NAME=0 turns it off; a value you set is kept",
@@ -80188,8 +80394,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "394dc82ed8",
-   "last_date": "2026-12-14",
+   "last_commit": "e5b6a89c41",
+   "last_date": "2026-12-16",
    "status": "default",
    "owner": "program",
    "note": "the engine's own default (the parallel-request stack, bit-exact, QUAL-PAR): on with 2 or more batch slots on Linux CUDA (arch_defaults.cpp parallel_default_env_cuda, applied in generate.cpp) and on Windows gfx1151; NAME=0 turns it off; a value you set is kept",
@@ -80220,7 +80426,7 @@
    "doc_mentions": [],
    "first_commit": "b7d5d232c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "2375a58ced",
    "last_date": "2026-12-14",
    "status": "opt-in",
@@ -80424,9 +80630,9 @@
    "doc_mentions": [],
    "first_commit": "b7d5d232c9",
    "first_date": "2026-12-09",
-   "since": null,
-   "last_commit": "b7d5d232c9",
-   "last_date": "2026-12-09",
+   "since": "v0.2.32",
+   "last_commit": "7a4ec15005",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in consolidated PR #9141 switch (STRATA_SLOT_SLIM)",
@@ -81235,7 +81441,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11706,
+     "line": 11735,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -81296,13 +81502,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9228,
+     "line": 9256,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11679,
+     "line": 11708,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -82332,19 +82538,19 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4108,
+     "line": 4117,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4108,
+     "line": 4117,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4114,
+     "line": 4123,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -82511,7 +82717,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4168,
+     "line": 4177,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -82546,13 +82752,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4172,
+     "line": 4181,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4172,
+     "line": 4181,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -82703,13 +82909,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4082,
+     "line": 4091,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4082,
+     "line": 4091,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -82878,7 +83084,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2463,
+     "line": 2464,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -82931,7 +83137,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7978,
+     "line": 8004,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -82971,7 +83177,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4028,
+     "line": 4037,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83011,7 +83217,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7804,
+     "line": 7830,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83055,7 +83261,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8223,
+     "line": 8249,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83095,7 +83301,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8221,
+     "line": 8247,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83168,7 +83374,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13955,
+     "line": 13984,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83317,7 +83523,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3478,
+     "line": 3487,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83357,7 +83563,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3479,
+     "line": 3488,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83711,7 +83917,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3208,
+     "line": 3217,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83827,7 +84033,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2709,
+     "line": 2717,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83867,7 +84073,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13692,
+     "line": 13721,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83902,7 +84108,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 210,
+     "line": 211,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -83954,7 +84160,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13746,
+     "line": 13775,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84211,7 +84417,7 @@
    "doc_mentions": [],
    "first_commit": "83de0012c9",
    "first_date": "2026-12-09",
-   "since": null,
+   "since": "v0.2.32",
    "last_commit": "83de0012c9",
    "last_date": "2026-12-09",
    "status": "opt-in",
@@ -84263,7 +84469,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3082,
+     "line": 3090,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84438,7 +84644,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7665,
+     "line": 7698,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -84471,7 +84677,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7636,
+     "line": 7669,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84504,7 +84710,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7669,
+     "line": 7702,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -84537,7 +84743,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7668,
+     "line": 7701,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -84570,7 +84776,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4851,
+     "line": 4854,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84603,7 +84809,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1885,
+     "line": 1893,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -84636,7 +84842,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1890,
+     "line": 1898,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84669,7 +84875,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1889,
+     "line": 1897,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84776,7 +84982,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/kernels.dp.cpp",
-     "line": 2917,
+     "line": 3051,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -84844,7 +85050,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2511,
+     "line": 2519,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85051,7 +85257,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7570,
+     "line": 7603,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85249,13 +85455,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 87,
+     "line": 88,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 178,
+     "line": 179,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85288,13 +85494,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 93,
+     "line": 94,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6433,
+     "line": 6459,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -85371,13 +85577,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6656,
+     "line": 6659,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6663,
+     "line": 6666,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -85443,13 +85649,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4300,
+     "line": 4303,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4527,
+     "line": 4530,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -85554,7 +85760,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1038,
+     "line": 1040,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86127,13 +86333,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5348,
+     "line": 5374,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5348,
+     "line": 5374,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86410,7 +86616,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 438,
+     "line": 439,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86568,7 +86774,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 428,
+     "line": 429,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -86666,8 +86872,8 @@
    "first_commit": "724bbbed72",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
-   "last_commit": "724bbbed72",
-   "last_date": "2026-11-23",
+   "last_commit": "1ea9abef67",
+   "last_date": "2026-12-16",
    "status": "opt-in",
    "owner": "program",
    "note": "[reviewed] Track 6A tiny-cache rules (adaptive swaps 96 -> 16 and the top quarter of the profile pinned below 15% of the experts in VRAM) were on in 0.1.66 and cost 13-22% decode on an RTX 5080 with a 12% cache; on only with STRATA_TINY_CACHE=1 since 0.2.21 (#6782, #6799). [rel0221/RESULTS-0221-PERF.md]",
@@ -87482,13 +87688,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1421,
+     "line": 1422,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10120,
+     "line": 10148,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -87541,13 +87747,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14582,
+     "line": 14611,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14620,
+     "line": 14649,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -87947,7 +88153,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2561,
+     "line": 2562,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88104,7 +88310,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4943,
+     "line": 4969,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88257,7 +88463,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14501,
+     "line": 14530,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88363,7 +88569,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 954,
+     "line": 956,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88398,7 +88604,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5598,
+     "line": 5624,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88531,7 +88737,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 216,
+     "line": 217,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -88612,31 +88818,31 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 146,
+     "line": 147,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 928,
+     "line": 930,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1043,
+     "line": 1045,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3048,
+     "line": 3056,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3133,
+     "line": 3141,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88806,19 +89012,19 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 972,
+     "line": 974,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1913,
+     "line": 1914,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4741,
+     "line": 4767,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88829,11 +89035,11 @@
    "engine_sets": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1915
+     "line": 1916
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1917
+     "line": 1918
     }
    ],
    "engine_defaults": [],
@@ -88868,7 +89074,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5629,
+     "line": 5655,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88901,7 +89107,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 97,
+     "line": 98,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -88976,7 +89182,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5616,
+     "line": 5642,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89009,7 +89215,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 344,
+     "line": 345,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -89042,7 +89248,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1079,
+     "line": 1081,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89104,13 +89310,13 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2246,
+     "line": 2254,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2419,
+     "line": 2427,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89143,61 +89349,61 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1030,
+     "line": 1032,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1080,
+     "line": 1082,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1884,
+     "line": 1892,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2910,
+     "line": 2918,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1913,
+     "line": 1914,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4740,
+     "line": 4766,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5421,
+     "line": 5447,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5435,
+     "line": 5461,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5904,
+     "line": 5930,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6116,
+     "line": 6142,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89254,7 +89460,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2815,
+     "line": 2823,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89294,7 +89500,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 865,
+     "line": 867,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89339,13 +89545,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2627,
+     "line": 2635,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3219,
+     "line": 3227,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89385,7 +89591,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 150,
+     "line": 151,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89404,8 +89610,8 @@
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
-   "last_commit": "4058aa782b",
-   "last_date": "2026-11-17",
+   "last_commit": "d38ee7c4d9",
+   "last_date": "2026-12-15",
    "status": "research",
    "owner": "core",
    "note": "[reviewed] Opt-in decode variant tried at -0.3%; no not-shipped verdict, undocumented. [notes-143-intel.md:66]",
@@ -89420,7 +89626,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2233,
+     "line": 2241,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89453,7 +89659,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 222,
+     "line": 223,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -89526,7 +89732,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 219,
+     "line": 220,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -89729,7 +89935,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14766,
+     "line": 14795,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89806,7 +90012,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 10206,
+     "line": 10234,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -89955,7 +90161,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2758,
+     "line": 2766,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -90598,6 +90804,18 @@
    }
   },
   {
+   "name": "--thinking on|off",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "high (on)",
+   "note": "for Qwen4-35B-A3B the older on / off word for --effort: on is high, off is off (strata_control/qwen4_family.py effort_of)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--thinking\"",
+    "terminal/strata_control/qwen4_family.py": "EFFORT_FROM_THINKING"
+   }
+  },
+  {
    "name": "--loop on|off",
    "kind": "launcher-flag",
    "family": "qwen4-35b-a3b",
@@ -90643,6 +90861,42 @@
    "where": {
     "terminal/strata_control/qwen4_family.py": "GSQ_BUILDS",
     "terminal/strata_control/qwen4_fit.py": "gguf_mtp_bytes"
+   }
+  },
+  {
+   "name": "--mtp auto/on/off",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "auto",
+   "note": "the MTP sidecar of Qwen4-35B-A3B (Qwen4-35B-A3B-MTP.strata, 375 MB, in the default download set): the model's own multi-token-prediction layer drafts several tokens per step and the model checks them in one pass, so the answers are the same. auto (the default) lets the engine decide at start, on forces it, off leaves it out",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "its MTP sidecar",
+    "terminal/strata_control/qwen4_family.py": "DEFAULT_MTP = True"
+   }
+  },
+  {
+   "name": "--vision on/off/gpu/cpu",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "on",
+   "note": "pictures for Qwen4-35B-A3B: on by default (the Vision shard Qwen4-35B-A3B-Vision.strata, 893 MB, is in the download set); off leaves the shard out. Only on an engine that says images=1 (serve starts without the reader and says so otherwise)",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--vision\"",
+    "terminal/strata_cli/launch/runner.py": "qwen4-35b-a3b"
+   }
+  },
+  {
+   "name": "--vision FILE",
+   "kind": "engine-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "default",
+   "default": "on",
+   "note": "the Vision shard of Qwen4-35B-A3B the engine reads pictures with (flag name in qwen4_family.ENGINE_FILE_FLAGS, provisional until Q4-CORE's CORE-API.md); serve takes it out when the engine does not say images=1",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "ENGINE_FILE_FLAGS",
+    "terminal/serve/qwen4_kind.py": "NO_IMAGES_NOTE"
    }
   },
   {

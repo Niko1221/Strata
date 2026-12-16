@@ -27,6 +27,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "strata/kqp_b70.hpp"
 #include "strata/runtime_files.hpp"
 #include "strata/core/verify_env.hpp"
 #include "strata/uc_probe.hpp"
@@ -2979,6 +2980,14 @@ int main(int argc, char **argv) try {
 #else
     const bool pageable_host_faults = (strata::intel_gpu_driver() == "xe");
 #endif
+    {
+        const char* kqp_env = std::getenv("STRATA_KQP_B70");
+        const char* kqp_exact_env = std::getenv("STRATA_KQP_B70_EXACT");
+        if (kqp_env != nullptr && kqp_env[0] != '\0' && kqp_env[0] != '0') {
+            (void) strata::kqp_b70::enabled(dpct::get_in_order_queue().get_device());
+            (void) kqp_exact_env;
+        }
+    }
     if (pageable_host_faults && !o.stream_experts) {
         if (!pcie_explicit) {
             o.pcie_frac = 0.0;
@@ -4519,8 +4528,9 @@ int main(int argc, char **argv) try {
         }
     }
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
+    const bool kqp_b70_slots = !multi_gpu && stages.empty() && strata::kqp_b70::enabled(dpct::get_device(0));
     if (o.batch != 0) {
-        const int cap = strata::kernels::kVerifyMaxT;
+        const int cap = kqp_b70_slots ? strata::kernels::kBatchMaxSlots : strata::kernels::kVerifyMaxT;
         const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
@@ -4569,6 +4579,22 @@ int main(int argc, char **argv) try {
             const strata::core::OnDevice on_k(dev);
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
             if (k == 0) bytes0 = bytes;
+            if (k == 0 && kqp_b70_slots && bytes > 0) {
+                size_t fb0 = 0, tb0 = 0;
+                dpct::get_current_device().get_memory_info(fb0, tb0);
+                // Leave room for head, verifier, prompt buffers, and resident expert cache on B70 32 GB.
+                const uint64_t reserve_b = (uint64_t) std::max<int64_t>(o.vram_reserve_mib, 700) * 1048576ull +
+                                           (4ULL << 30);
+                const int max_safe = fb0 > reserve_b ? (int) ((fb0 - reserve_b) / bytes) : 0;
+                if (fit > max_safe) {
+                    std::fprintf(stderr, "strata generate: WARNING: STRATA_KQP_B70: --batch %d capped to %d slot%s "
+                                         "to preserve VRAM for experts and prompt buffers (%.2f GiB/slot, %.2f GiB free; "
+                                         "use fewer chats or a smaller --max-context)\n",
+                                 fit, max_safe, max_safe == 1 ? "" : "s",
+                                 (double) bytes / 1073741824.0, (double) fb0 / 1073741824.0);
+                    fit = max_safe;
+                }
+            }
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
@@ -8387,9 +8413,10 @@ int main(int argc, char **argv) try {
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first
-                    if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    const bool batch_rot_s = batch_mtp || o.batch > strata::kernels::kVerifyMaxT;
+                    if (batch_rot_s) gs.ver.set_batch_graph_limit(64);
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr,
-                                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err);
+                                       batch_rot_s ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -8470,10 +8497,11 @@ int main(int argc, char **argv) try {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
-        if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        const bool batch_rot = batch_mtp || o.batch > strata::kernels::kVerifyMaxT;
+        if (batch_rot) ver.set_batch_graph_limit(64);   // slot rotation makes many layouts (LRU); 0.1.39 keeps all
         if (ep_cfg.device >= 0) ver.set_ep(ep_cfg);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
-                      batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
+                      batch_rot ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
             (use_mtp && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             print_start_refusal("strata serve", err);
@@ -10684,7 +10712,8 @@ int main(int argc, char **argv) try {
                     }
                 }
             }
-            if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            if ((batch_mtp || bs.size() > (size_t) strata::kernels::kVerifyMaxT) && A > 0)
+                next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
