@@ -4643,8 +4643,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 need_full_logits = true;
             }
         }
+        const bool kqp_wmma_q6k_head = strata::core::kqp_amd_wmma_dense() && head_ != nullptr && head_->loaded() &&
+                                       head_->type() == 14 && N == 2048 && T >= 16;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= kVerifyMaxT && bitplane_type_ok && !need_full_logits;
+                                  T <= kVerifyMaxT && bitplane_type_ok && !need_full_logits && !kqp_wmma_q6k_head;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());

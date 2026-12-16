@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -9463,7 +9464,7 @@ static bool fused_gr_q8_r97_coop_exact(const FusedGrArgs* a, int n_tok, void* st
         (void) a; (void) n_tok; (void) stream; (void) stamp_buf; (void) stamp_i0; (void) out_q8;
         return false;
     }
-    if (!strata::core::r9700_q4_exact()) return false;
+    if (!strata::core::r9700_q4_exact() && !strata::core::kqp_r9700_active()) return false;
     static const bool on = strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_HC_COOP_EXACT", true);
     if (!on) return false;
     if (n_tok < 1 || n_tok > 32 || a == nullptr) return false;
@@ -9606,10 +9607,19 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             if (all_ok) return all_q8;
         }
     }
-    if (n_tok >= 1 && n_tok <= kFusedGrWideT && a != nullptr && strata::core::r9700_q4_hc_r97()) {
+    if (n_tok >= 1 && n_tok <= kFusedGrWideT && a != nullptr && (strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec())) {
         if (n_tok <= 32) {
             bool q8_r97 = false;
             if (fused_gr_q8_r97_coop_exact(a, n_tok, stream, stamp_buf, stamp_i0, &q8_r97)) return q8_r97;
+        } else if (strata::core::kqp_r9700_active()) {
+            bool all_ok = true, all_q8 = true;
+            for (int t0 = 0; t0 < n_tok && all_ok; t0 += 32) {
+                const int nt = (n_tok - t0 > 32) ? 32 : (n_tok - t0);
+                bool q8_s = false;
+                all_ok = fused_gr_q8_r97_coop_exact(a + t0, nt, stream, (t0 == 0) ? stamp_buf : nullptr, stamp_i0, &q8_s);
+                all_q8 = all_q8 && q8_s;
+            }
+            if (all_ok) return all_q8;
         }
         if (n_tok <= 16) {
             bool q8_r97 = false;
@@ -10142,7 +10152,7 @@ int fused_gr_variant() {
 }
 
 void fused_gr_check() {
-    if (kFusedGrWideT > kFusedGrMaxT && ((dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) || strata::core::r9700_q4_hc_r97())) {
+    if (kFusedGrWideT > kFusedGrMaxT && ((dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) || strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec())) {
         int _d = 0;
         if (cudaGetDevice(&_d) == cudaSuccess) wide_gr_ensure_scratch(_d);
     }

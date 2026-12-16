@@ -20,6 +20,7 @@
 #include "strata/core/nv8211.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/kqp_cuda.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4.hpp"
 
 #include <cuda_fp16.h>
@@ -4347,6 +4348,8 @@ static bool launch_pair_exact_r97(int, const void*, const void*, const void*,
     return false;
 }
 
+#include "dense_wmma_exact_hip.cuh"
+
 static bool launch(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                    int n_in, int n_out, int T, cudaStream_t s) {
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
@@ -5591,6 +5594,10 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 bool dense_i8_tc_mmvq_exact_r97(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                                 int n_in, int n_out, int T, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::core::kqp_amd_wmma_dense()) {
+        if (r97_dense::launch_kqp_exact_hip(ggml_type, weights, x_q8_1, y, n_in, n_out, T, static_cast<cudaStream_t>(stream)))
+            return true;
+    }
     if (!strata::core::r9700_q4_dense_exact_wmma()) return false;
     return r97_dense::launch_exact_r97(ggml_type, weights, x_q8_1, y, n_in, n_out, T, static_cast<cudaStream_t>(stream));
 #else
@@ -5688,6 +5695,10 @@ bool dense_i8_tc_mmvq_multi_r97(const DenseI8SegR97* segs, int n_segs, const voi
 bool dense_i8_tc_mmvq_pair_exact_r97(int ggml_type, const void* w1, const void* w2, const void* x_q8_1,
                                      float* y1, float* y2, int n_in, int n_out, int T, void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (strata::core::kqp_amd_wmma_dense()) {
+        if (r97_dense::launch_kqp_pair_exact_hip(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, T, static_cast<cudaStream_t>(stream)))
+            return true;
+    }
     if (!strata::core::r9700_q4_dense_exact_wmma()) return false;
     return r97_dense::launch_pair_exact_r97(ggml_type, w1, w2, x_q8_1, y1, y2, n_in, n_out, T, static_cast<cudaStream_t>(stream));
 #else

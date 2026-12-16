@@ -253,11 +253,37 @@ inline bool kqp_amd_batch() {
     return on;
 }
 
-// Optional batch window row cap override (0 = auto: 64 on R9700, 16 rotated on Strix Halo).
+// Optional batch window row cap override (0 = auto: 64/128 on R9700, 16/64 on Strix Halo).
 inline int kqp_amd_win_cap() {
     static const int v = [] {
         const char* s = kqp_amd_env_str("STRATA_KQP_AMD_WIN_CAP");
         return s ? std::atoi(s) : 0;
+    }();
+    return v;
+}
+
+// 0-ULP bit-exact RDNA4/RDNA3.5 INT8 WMMA dense/shared/HC kernels (Q8_0, Q4_K, Q5_K, IQ4_XS; T=4..128).
+// Enabled in both exact and fast modes under STRATA_KQP_R9700 / STRATA_KQP_STRIX.
+inline bool kqp_amd_wmma_dense() {
+    if (!kqp_amd_active()) return false;
+    static const bool on = kqp_amd_env_flag("STRATA_KQP_AMD_WMMA_DENSE", true);
+    return on;
+}
+
+// 0-ULP bit-exact RDNA4/RDNA3.5 INT8 WMMA grouped MoE kernels (IQ4_XS, Q4_K, Q3_K, Q2_K, Q2_0; hot buckets).
+// Opt-in via STRATA_KQP_AMD_WMMA_MOE=1 (LNT=8 + R97_SUB8 beats first-gen WMMA on R9700).
+inline bool kqp_amd_wmma_moe() {
+    if (!kqp_amd_active()) return false;
+    static const bool on = kqp_amd_env_flag("STRATA_KQP_AMD_WMMA_MOE", false);
+    return on;
+}
+
+// Minimum routed entries per expert group to use 0-ULP INT8 WMMA grouped MoE (default 4).
+inline int kqp_amd_wmma_moe_min() {
+    static const int v = [] {
+        const char* s = kqp_amd_env_str("STRATA_KQP_AMD_WMMA_MOE_MIN");
+        int n = s ? std::atoi(s) : 4;
+        return n < 1 ? 1 : n;
     }();
     return v;
 }

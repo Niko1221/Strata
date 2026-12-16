@@ -35,6 +35,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/r9700_q4.hpp"
+#include "strata/core/kqp_amd.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include <atomic>
 
@@ -1885,7 +1886,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
     } else if (!((pair
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-                  || (strata::core::r9700_q4_mmvq_lds() && n_tok <= 16)
+                  || ((strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec()) && n_tok <= 16)
+                  || (strata::core::kqp_amd_wmma_dense() && n_tok >= 4 && n_tok <= 128)
 #endif
                  ) && nw.gate_type == nw.up_type &&
                  native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff,
