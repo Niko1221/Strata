@@ -16,6 +16,7 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/kqp_amd.hpp"
+#include "strata/core/kqp_switches.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -164,6 +165,14 @@ const float* window_logits(void* w, int t);   // row t of the last window's head
 bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
 bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
+bool window_run_slots_nohead(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
+bool window_commit_slot_prefixes(void* w, const int* keep, std::string& err);
+bool window_mtp_draft_slots(void* w, int A, const int* slots, const int* first_row, const int* keep,
+                            const int32_t* tok_rows, const int64_t* pos0, int max_steps, int32_t* out_drafts,
+                            float* out_probs, float min_p, int* out_n, std::string& err);
+void window_mtp_reset_slot(void* w, int b);
+bool window_mtp_ready(void* w);
+void window_zero_slot(void* w, int b);
 bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err, bool block_input = false);   // dflash2.inc
 }  // namespace strata::metal_engine
 #endif
@@ -1415,13 +1424,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         bal_->on = true;
     }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
-    // | pad | dst2(kStagingBlobs u64)
+    // | pad | dst2(staging_blobs_ u64)
     {
+        staging_blobs_ = (strata::core::kqp_spill_enabled() && strata::core::kqp_spill_exact()) ? 64 : kStagingBlobs;
         const int64_t cap = (int64_t) (T * K);
         const int64_t i32 = 4 + (cap + 1) + cap + cap;
         const int64_t ptr_off = (i32 + 1) & ~1ll;
         dst2_off_ = (ptr_off + 4 * cap + (cap + 1) + 1 + 1) & ~1ll;
-        plan_i32_ = dst2_off_ + 2 * kStagingBlobs;
+        plan_i32_ = dst2_off_ + 2 * staging_blobs_;
         if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
             err = "verify: mapped plan allocation failed " + strata::core::pin_exhausted_hint();
             return false;
@@ -1508,7 +1518,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
+        staging_ = b.take<uint8_t>((uint64_t) staging_blobs_ * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
 #if defined(STRATA_HAVE_Q4S)
@@ -1599,7 +1609,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         had_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_ff), (int) g.n_ff);
     }
     sink_.staging = (unsigned long long) staging_;
-    sink_.staging_cap = kStagingBlobs;
+    sink_.staging_cap = staging_blobs_;
     (void) TS;
     // STRATA_GRAPH_PRIO=1 (opt-in): the window's streams carry priorities that their captured kernel
     // nodes keep (the window graph is instantiated with cudaGraphInstantiateFlagUseNodePriority): the GDN gates / QSA
@@ -4402,7 +4412,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
@@ -6285,7 +6295,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.start2 = base + ptr_off + 4 * cap;
     sink_.dst2 = (unsigned long long*) (base + dst2_off_);
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
-    const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+    const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
     sink_.staging_cap = per;
@@ -7875,11 +7885,65 @@ bool Verifier::commit_slots(std::string& err) {
     return commit_slot_prefixes(keep.data(), err);
 }
 
+bool Verifier::run_slot_rows_nohead(const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
+    if (!strata::metal_engine::window_run_slots_nohead(metal_, rows, S, tokens, pos, err)) return false;
+    last_t_ = S;
+    for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
+    last_batch_ = true;
+    progress_at("decode");
+    progress_beat();
+    return true;
+#else
+    (void) rows; (void) S; (void) tokens; (void) pos;
+    err = "verify: run_slot_rows_nohead is Metal-only";
+    return false;
+#endif
+}
+
+void Verifier::zero_slot(int b) {
+#if defined(STRATA_GPU_METAL)
+    strata::metal_engine::window_zero_slot(metal_, b);
+#else
+    (void) b;
+#endif
+}
+
+bool Verifier::metal_mtp_ready() const {
+#if defined(STRATA_GPU_METAL)
+    return strata::metal_engine::window_mtp_ready(metal_);
+#else
+    return false;
+#endif
+}
+
+bool Verifier::metal_mtp_draft_slots(int A, const int* slots, const int* first_row, const int* keep,
+                                     const int32_t* tok_rows, const int64_t* pos0, int max_steps, int32_t* out_drafts,
+                                     float* out_probs, float min_p, int* out_n, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    return strata::metal_engine::window_mtp_draft_slots(metal_, A, slots, first_row, keep, tok_rows, pos0, max_steps,
+                                                        out_drafts, out_probs, min_p, out_n, err);
+#else
+    (void) A; (void) slots; (void) first_row; (void) keep; (void) tok_rows; (void) pos0; (void) max_steps;
+    (void) out_drafts; (void) out_probs; (void) min_p; (void) out_n;
+    err = "verify: metal_mtp_draft_slots is Metal-only";
+    return false;
+#endif
+}
+
+void Verifier::metal_mtp_reset_slot(int b) {
+#if defined(STRATA_GPU_METAL)
+    strata::metal_engine::window_mtp_reset_slot(metal_, b);
+#else
+    (void) b;
+#endif
+}
+
 bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
-    (void) keep;   // (greedy one-row windows, committed by window_run_slots)
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
-    return true;
+    return strata::metal_engine::window_commit_slot_prefixes(metal_, keep, err);
 #endif
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);

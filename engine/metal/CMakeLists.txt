@@ -239,11 +239,13 @@ target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/
 # `strata --version`: the release script passes the engine version (tools/packaging/mac/build_engine.sh: -DSTRATA_METAL_VERSION=<version>-metal), as the
 # other backends take theirs from the build; a plain cmake build keeps the default below.
 set(STRATA_METAL_VERSION "0.1.81-metal" CACHE STRING "the version `strata --version` prints (the release script passes <engine version>-metal)")
-set(STRATA_WINDOW_MAX_T "8" CACHE STRING "rows of a Metal verify / batch window: 8 or 16")
+set(STRATA_WINDOW_MAX_T "8" CACHE STRING "rows of a Metal verify / batch window: 8, 16, 32, or 64")
 target_compile_definitions(strata_metal_host PUBLIC STRATA_NATIVE_EXPERTS=1 STRATA_HAVE_DFLASH2=1 STRATA_VERSION="${STRATA_METAL_VERSION}")
-if(STRATA_WINDOW_MAX_T STREQUAL "16")
-  target_compile_definitions(strata_metal_host PUBLIC STRATA_VERIFY_MAX_T=16)
-  message(STATUS "Strata Metal: wide verify / batch window compiled in (STRATA_VERIFY_MAX_T=16; gated at runtime by STRATA_KQP_METAL=1)")
+if(STRATA_WINDOW_MAX_T STREQUAL "16" OR STRATA_WINDOW_MAX_T STREQUAL "32" OR STRATA_WINDOW_MAX_T STREQUAL "64")
+  target_compile_definitions(strata_metal_host PUBLIC STRATA_VERIFY_MAX_T=${STRATA_WINDOW_MAX_T})
+  message(STATUS "Strata Metal: wide verify / batch window compiled in (STRATA_VERIFY_MAX_T=${STRATA_WINDOW_MAX_T}; gated at runtime by STRATA_KQP_METAL=1)")
+elseif(NOT STRATA_WINDOW_MAX_T STREQUAL "8")
+  message(FATAL_ERROR "STRATA_WINDOW_MAX_T must be 8, 16, 32, or 64 (got '${STRATA_WINDOW_MAX_T}')")
 endif()
 target_compile_options(strata_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
 target_link_libraries(strata_metal_host PUBLIC strata_gpu_metal)
