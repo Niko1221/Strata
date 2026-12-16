@@ -1233,7 +1233,8 @@ bool vhead_bitplane_argmax(BitplaneHeadHandle* h, const void* x_q8_1, int T, int
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->n_tiles,
             h->d_max_lo, h->d_tile_hi, h->d_best);
     }
-    vhead_extract_tokens_kernel<<<1, T > 32 ? BitplaneHeadHandle::kMaxT : 32, 0, s>>>(   // 32 threads up to 32 rows, as in 0.2.33h->d_best, h->d_x_norm, T, out_tokens, out_nonfinite, nonfinite_stride);
+    // 32 threads up to 32 rows, as in 0.2.33
+    vhead_extract_tokens_kernel<<<1, (T > 32 ? BitplaneHeadHandle::kMaxT : 32), 0, s>>>(h->d_best, h->d_x_norm, T, out_tokens, out_nonfinite, nonfinite_stride);
     return cudaGetLastError() == cudaSuccess;
 }
 
