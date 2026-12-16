@@ -60,9 +60,40 @@ bool gdn_wmma_scan(float* state, const float* h, const float* gate, const float*
     return true;
 }
 
+bool gdn_wmma_scan_y16_r9700(float* state, const float* hist, const float* qkv, const float* conv_w, const float* h_f32, const float* gate, const float* beta, const float* z, const float* gamma,
+                             float eps, void* h_scratch, void* oc_scratch, int64_t T, bool use_h16, const uint16_t*& y16_out, cudaStream_t s) {
+    y16_out = nullptr;
+    constexpr int64_t kMinT = 64;
+    constexpr size_t kVal = static_cast<size_t>(HV) * S;
+    if (T < kMinT) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+    if (std::strncmp(p.gcnArchName, "gfx12", 5) != 0) return false;
+    unsigned char* base = static_cast<unsigned char*>(oc_scratch);
+    _Float16* tp = reinterpret_cast<_Float16*>(base);
+    uint16_t* y16 = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(T) * kVal * 2);
+    const int64_t nch = (T + GW_CK - 1) / GW_CK;
+    const int64_t ld16 = static_cast<int64_t>(kVal);
+    if (use_h16) {
+        _Float16* hh = reinterpret_cast<_Float16*>(h_scratch);
+        const dim3 cg(static_cast<unsigned>(C / 128), static_cast<unsigned>((T + CONV_TILE - 1) / CONV_TILE));
+        gdn_conv_l2_h16_kernel<<<cg, 128, 0, s>>>(hist, qkv, conv_w, hh, T, eps);
+        gdn_w12_prep_kernel<true><<<dim3(HK, static_cast<unsigned>(nch)), 32 * GW_VPK, 0, s>>>(nullptr, hh, gate, beta, tp, T);
+        gdn_w12_scan_kernel<true, true><<<HV, GW_NW * 32, 0, s>>>(state, nullptr, hh, gate, beta, z, gamma, reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+    } else {
+        gdn_w12_prep_kernel<false><<<dim3(HK, static_cast<unsigned>(nch)), 32 * GW_VPK, 0, s>>>(h_f32, nullptr, gate, beta, tp, T);
+        gdn_w12_scan_kernel<true, false><<<HV, GW_NW * 32, 0, s>>>(state, h_f32, nullptr, gate, beta, z, gamma, reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
+    }
+    y16_out = y16;
+    return true;
+}
+
 }  // namespace strata::q4lite
 #else
 namespace strata::q4lite {
 bool gdn_wmma_scan(float*, const float*, const float*, const float*, const float*, const float*, float, void*, int64_t, float*, cudaStream_t) { return false; }
+bool gdn_wmma_scan_y16_r9700(float*, const float*, const float*, const float*, const float*, const float*, const float*, const float*, const float*, float, void*, void*, int64_t, bool, const uint16_t*&, cudaStream_t) { return false; }
 }  // namespace strata::q4lite
 #endif

@@ -20,7 +20,10 @@ GIB_TO_GB = 1.073741824
 FAMILY = "qwen4-35b-a3b"
 
 # ---- the files (bytes; the sha256 pins are in qwen4_family.FILES) ----
-BUILD_BYTES = {"Compact": 11_489_329_152, "Balanced": 22_636_199_936, "Ultra": 28_078_309_376}
+#: the CURRENT pins (.strata v3 Compact and Balanced, 2026-12-10; Ultra stays v2): what a new install downloads and what the fit rule of a new install counts.
+BUILD_BYTES = {"Compact": 15_262_613_504, "Balanced": 24_869_666_816, "Ultra": 28_078_309_376}
+#: the earlier .strata v2 files of Compact and Balanced: still valid, runnable installs (qwen4_family.FILES_V2 has their SHA-256).  An installed v2 file is judged by these sizes (build_bytes).
+BUILD_BYTES_V2 = {"Compact": 11_489_329_152, "Balanced": 22_636_199_936}
 PLE_BYTES = {"Q4": 11_520_226_288, "Q8": 21_760_423_792}
 MTP_BYTES = 375_226_368
 VISION_BYTES = 893_190_144
@@ -29,7 +32,9 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
-GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "UD-Q4_K_M", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS-abliterated", "GSQ-RCO-IQ2_S-abliterated",
+                    "UkisAI-GSQ-RCO-IQ2_S", "UkisAI-GSQ-RCO-Q2_K_XL", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
+                    "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K", "GSQ-RCO-Q3_K_XL", "GSQ-RCO-Q4_K_S")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
 GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 of the DEFAULT build (the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
 GGUF_PLE_BYTES_BY_KIND = {"IQ4_NL": GGUF_PLE_BYTES, "Q5_1": 15_360_344_256, "Q8_0": 21_760_487_616}      # the PLE table of each type (qwen4_family.GGUF_PLE_SHARDS pins the same numbers)
@@ -124,6 +129,22 @@ def weights_gib(build: str, vision: bool = False, mtp: bool = False, loop: bool 
 def vram_need_gib(build: str, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:
     """The video memory to keep the whole build on the card."""
     return weights_gib(build, vision, mtp, loop) + kv_gib(ctx, kv=kv) + WORK_GIB
+
+
+def build_bytes(build: str, model_bytes: int | None = None) -> int:
+    """The size of the build's file: `model_bytes` when it names the earlier v2 file of that build (an installed v2 Compact / Balanced is judged by its own size), else the current pin."""
+    if model_bytes and BUILD_BYTES_V2.get(build) == int(model_bytes):
+        return BUILD_BYTES_V2[build]
+    return BUILD_BYTES[build]
+
+
+def fits_card(build: str, vram_gib: float | None, ctx: int | None = None, *, model_bytes: int | None = None, kv: str | None = None, mtp: bool = True) -> bool | None:
+    """Does the whole tier (its file, the draft layer, the K/V cache of `ctx` and the engine's working memory) fit in `vram_gib` of video memory?  The Control's own number for the route choice
+    (qwen4_family.main_route_default): `model_bytes` says which file is installed (v2 or v3).  None when the card or the build is not known (no judgement).  The K/V format is the .strata default (int8)."""
+    if build not in BUILD_BYTES or not vram_gib or float(vram_gib) <= 0:
+        return None
+    n = build_bytes(build, model_bytes) + (MTP_BYTES if mtp else 0)
+    return n / GIB + kv_gib(ctx, kv=kv or "int8") + WORK_GIB <= float(vram_gib)
 
 
 # ---- parallel requests (the .strata builds on strata-q4-lite --parallel N): what one more slot costs, ESTIMATES until Q4-CORE sends the measured slots at 32K per tier ----
@@ -274,6 +295,11 @@ def ple_for(build: str, ram_gib: float | None, vram_gib: float | None = None, *,
     return "Q8" if ram >= ple_gib("Q8") + spill + OS_RESERVE_GIB + PLE_Q8_RAM_EXTRA_GIB else "Q4"
 
 
+def main_by_default(backend: str | None = None) -> bool:
+    """Does a .strata tier of this backend run on the main `strata` engine by default?  ONE ENGINE (owner decision 2026-12-14): on CUDA and SYCL always; AMD (hip) keeps strata-q4-lite and its own numbers; a Mac has its own pool rule (metal).  No backend means cuda."""
+    return str(backend or "cuda").strip().lower() in ("cuda", "sycl")
+
+
 def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4", *, unified: bool = False, ctx: int | None = None, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None,
             metal: bool = False, backend: str | None = None, gpu_cap_gib: float | None = None, ple_on_ssd: bool = False, on_main: bool = False) -> str:
     """"resident" / "hybrid" / "unified" / "drive": where the build lives on this PC.  "drive": the build does not fit the memory it may use, so the least-used parts are read from the drive (slower, never wrong);
@@ -281,6 +307,7 @@ def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4",
     When `on_main=True` (a `.strata` build running on the main `strata` engine on CUDA/HIP/SYCL), spilled experts live in the OS RAM page cache (not pinned RAM) and are computed by the CPU pool."""
     if metal:                                                 # a .strata tier on a Mac: one pool, the PLE table read from the disk (metal_pool_gib)
         return "unified" if metal_pool_gib(build, ctx, mtp, kv) <= float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB else "drive"
+    on_main = on_main or main_by_default(backend)          # the numbers follow the route: main on every backend but AMD (Mac is the metal branch above)
     need = main_vram_need_gib(build, ctx, vision, mtp, loop, kv) if (on_main and build in BUILD_BYTES) else vram_need_gib(build, ctx, vision, mtp, loop, kv)
     if unified:
         budget = strix_card_budget_gib(vram_gib or ram_gib, gpu_cap_gib) if gpu_cap_gib is not None else float(vram_gib or ram_gib or 0.0) - UMA_RESERVE_GIB
@@ -290,7 +317,7 @@ def mode_of(build: str, vram_gib: float | None, ram_gib: float, ple: str = "Q4",
     if on_main and build in BUILD_BYTES:                      # main `strata` engine: spilled .strata experts stay in the RAM page cache and run on the CPU pool (no pinned arena, PLE read direct from SSD)
         if spill <= 0.0:
             return "resident"
-        return "hybrid" if float(ram_gib or 0.0) >= spill + OS_RESERVE_GIB else "drive"
+        return "hybrid" if float(ram_gib or 0.0) >= spill + MAIN_ENGINE_RAM_GIB.get(build, MAIN_ENGINE_RAM_GIB["Balanced"]) + OS_RESERVE_GIB else "drive"
     if build in BUILD_BYTES and str(backend or "cuda").lower() in ("cuda", "hip"):      # a .strata build on NVIDIA or AMD: the engine reads the PLE table from the drive and tiers the experts (card, pinned RAM, drive); HIP launches the same way with the engine defaults
         if spill <= 0.0:
             return "resident"
@@ -312,11 +339,26 @@ def gguf_trunk_bytes(build: str | None = None) -> int:
     return int(q["shard1"][1]) if q["shard1"][1] else GGUF_TRUNK_BYTES
 
 
-def gguf_ple_bytes(build: str | None = None) -> int:
-    """Shard 2 of a quant (the PLE table, which the engine holds in RAM): IQ4_NL 11.5 GB, Q5_1 15.4 GB (UD-Q5_K_XL) or Q8_0 21.8 GB (UD-Q6_K_XL, UD-Q8_K_XL); GGUF_PLE_BYTES is the IQ4_NL one."""
+def gguf_ple_bytes(build: str | None = None, ple: str | None = None) -> int:
+    """Shard 2 of a quant (the PLE table, which the engine holds in RAM): IQ4_NL 11.5 GB, Q5_1 15.4 GB (UD-Q5_K_XL) or Q8_0 21.8 GB (UD-Q6_K_XL, UD-Q8_K_XL); GGUF_PLE_BYTES is the IQ4_NL one.
+    `ple`: the person's PLE choice (qwen4_family.PLE_CHOICES): "bf16" on a build that offers it is the full-precision table (40.96 GB); anything else is the build's own."""
     from strata_control import qwen4_family
+    choice = qwen4_family.gguf_ple_choice(build, ple)
+    if choice != "default":
+        return int(qwen4_family.GGUF_PLE_EXTRA[qwen4_family.PLE_CHOICE_KIND[choice]][1])
     kind = qwen4_family.gguf_ple_kind(build)
     return int(qwen4_family.GGUF_PLE_SHARDS[kind][1] or GGUF_PLE_BYTES_BY_KIND[kind])        # an unpinned size (a test fixture) takes the real one
+
+
+def ple_stream_note(build: str | None, ple: str | None, vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, mac: bool = False, ctx: int | None = None, kv: str | None = None) -> str | None:
+    """The ONE plain line for the full-precision (BF16) PLE table when this PC cannot keep it in memory (gguf_plan with that table says "drive", while the build's own table does not): it still runs, the table is read
+    from the drive (recommend and warn, never hide or force).  None for the default table, a build without the choice, a PC that holds it, unknown memory, or a Mac."""
+    from strata_control import qwen4_family
+    if mac or qwen4_family.gguf_ple_choice(build, ple) == "default" or ram_gib is None:          # a Mac: no line (its engine always reads the table from the SSD, at no measured cost)
+        return None
+    if gguf_plan(vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, build=build, ple=ple)[2] != "drive":
+        return None
+    return qwen4_family.PLE_BF16_STREAM_LINE
 
 
 def gguf_mtp_bytes(build: str | None = None) -> int:
@@ -335,11 +377,12 @@ def gguf_vram_min_gib(build: str | None = None) -> float:
     return float(gguf_quant(build)["vram_min_gib"])
 
 
-def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, ctx: int | None = None, mtp: bool = True, loop: bool = False, kv: str | None = None, build: str | None = None) -> tuple[float, float, str]:
-    """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2) and what does
-    not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
+def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, ctx: int | None = None, mtp: bool = True, loop: bool = False, kv: str | None = None, build: str | None = None,
+              ple: str | None = None) -> tuple[float, float, str]:
+    """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2, or the table the
+    person chose: `ple`) and what does not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
     need = (gguf_trunk_bytes(build) + (gguf_mtp_bytes(build) if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
-    ple = gguf_ple_bytes(build) / GIB
+    ple = gguf_ple_bytes(build, ple) / GIB
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "drive"
@@ -409,6 +452,22 @@ def main_vram_need_gib(build: str, ctx: int | None = None, vision: bool = False,
     return n / GIB + (VISION_GPU_GIB if vision else 0.0) + kv_gib(ctx, kv=kv) + WORK_GIB
 
 
+#: The RAM the MAIN route's engine process holds beside the experts that spill (the converted dense half and its working copies, the draft layer, the K/V mirror, the pinned staging of the copies to the card): ESTIMATE
+#: from the two measured runs of 2026-12-09 (RSS peak of the main route, v3 tiers on a card that spilled): Compact v3 on a 12 GB card 14.3 GB RSS = 13.3 GiB with 6.5 GiB spilled by this rule (about 6.8 GiB of its own), Balanced v3 on a 16 GB card
+#: 21.4 GB = 19.9 GiB with 10.6 GiB spilled (about 9.3 GiB of its own; the PLE table of that run was Q8_0).  Ultra is not measured: the Balanced figure.  Warn-only like every fit number.
+MAIN_ENGINE_RAM_GIB = {"Compact": 7.0, "Balanced": 9.5, "Ultra": 9.5}
+MAIN_RAM_TIGHT_GIB = 2.0           # a PC whose RAM exceeds the main route's need by less than this is "at the memory edge" (the B70 box: 1.8 GB free at the lowest)
+
+
+def main_ram_need_gib(build: str, vram_gib: float | None, ctx: int | None = None, *, vision: bool = False, mtp: bool = True, loop: bool = False, kv: str | None = None, model_bytes: int | None = None) -> float:
+    """The RAM (GiB) the main route needs on a card of `vram_gib`: the experts that spill (they stay in the RAM page cache), the engine's own working memory (MAIN_ENGINE_RAM_GIB) and the system's reserve.
+    `model_bytes`: which file is installed (v2 or v3).  The same terms as advise()'s `ram_need_gib` for `on_main`."""
+    n = (build_bytes(build, model_bytes) - STRATA_TRUNK_BYTES) + METAL_DENSE_BYTES[build] + (LOOP_BYTES if loop else 0) + (MTP_BYTES if mtp else 0)
+    need = n / GIB + (VISION_GPU_GIB if vision else 0.0) + kv_gib(ctx, kv=kv or "int8") + WORK_GIB
+    spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
+    return spill + MAIN_ENGINE_RAM_GIB.get(build, MAIN_ENGINE_RAM_GIB["Balanced"]) + OS_RESERVE_GIB
+
+
 def main_spilled_expert_gib(build: str, vram_gib: float | None, ctx: int | None = None, *, vision: bool = False, mtp: bool = False, loop: bool = False, kv: str | None = None) -> float:
     """How many GiB of `.strata` experts spill to RAM page cache (computed by the CPU pool) on the main `strata` engine."""
     need = main_vram_need_gib(build, ctx, vision, mtp, loop, kv)
@@ -472,6 +531,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     """The whole answer for one PC: the chosen build and PLE table (the person's word wins over the rule), where it lives (`mode`), the files and the download, and the warnings.
     {"build", "ple", "mode", "mode_words", "vram_need_gib", "ram_need_gib", "download_gb", "files", "warnings", "recommended": {"build", "ple"}}."""
     metal = backend == "metal" and unified                    # a .strata tier on a Mac: converted at install, one pool, the PLE table read from the disk
+    on_main = on_main or (not metal and main_by_default(backend))          # one engine (owner 2026-12-14): the hints follow the route, main on every backend but AMD
     strix_ssd = bool(ple_on_ssd or gpu_cap_gib is not None)
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
     b = build if build in BUILD_BYTES else rec["build"]
@@ -490,13 +550,15 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
         ram_need = (need + IGPU_CAP_RESERVE_GIB) if strix_ssd else (need + ple_gib(p) + UMA_RESERVE_GIB)
     elif on_main:
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
-        ram_need = spill + OS_RESERVE_GIB
+        ram_need = spill + MAIN_ENGINE_RAM_GIB.get(b, MAIN_ENGINE_RAM_GIB["Balanced"]) + OS_RESERVE_GIB          # (the engine's own working memory counts: Balanced v3 held 21.4 GB of a 32 GB PC)
     else:
         spill = max(0.0, need - float(vram_gib or 0.0)) if vram_gib else need
         ram_need = ple_gib(p) + spill + OS_RESERVE_GIB
     if mode == "drive":
         have = float(ram_gib or 0.0) if (unified or metal) else float(vram_gib or 0.0) + float(ram_gib or 0.0)
         warnings.append(f"{b} needs about {ram_need:.0f} GB; this PC has {have:.0f} GB.")
+    elif on_main and not unified and spill > 0.0 and 0.0 <= float(ram_gib or 0.0) - ram_need < MAIN_RAM_TIGHT_GIB:
+        warnings.append(f"{b} on the main engine needs about {ram_need:.0f} GB of RAM and this PC has {float(ram_gib or 0.0):.0f} GB: it is at the memory edge.")
     elif not on_main and strata_below_floor(b, vram_gib, unified, backend):
         warnings.append(f"A card of {vram_gib:.0f} GB holds only a small part of {b}: the rest of the model is read from RAM, which is slower.")
     elif not on_main and not unified and vram_gib and vram_gib < COMPACT_COMFORT_GIB and b == "Compact":
@@ -663,7 +725,7 @@ def sycl_auto_mtp_need_gib(build) -> float | None:
     """The video memory (GiB) an Intel Arc card must have for Auto to start the draft layer for this build, None when Auto never does (UD builds, Ultra, unknown names)."""
     if build in SYCL_AUTO_MTP_TIERS and build in BUILD_BYTES:
         return vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8")
-    if str(build or "").startswith("GSQ-RCO-"):
+    if str(build or "").startswith(("GSQ-RCO-", "UkisAI-GSQ-RCO-")):
         try:
             return gguf_vram_min_gib(build)
         except Exception:                                  # noqa: BLE001 - a name the table does not know is not a GSQ build
@@ -677,6 +739,11 @@ def sycl_auto_mtp_need_gib(build) -> float | None:
 #: gguf_plan (GGUF builds), both at the default context with an int8 K/V cache.  An unknown card (no video memory read) keeps what it did before.
 QWEN4_DFLASH2_BYTES = 1_610_612_736       # the DFlash2 drafter on the card: its pack (0.4 GB, drafting.QWEN4_PACK_BYTES) + the tap and window buffers of the verify (1.1 GB, an ESTIMATE kept on the safe side: UD-Q6_K_XL on a 32 GB card must come out as "does not fit")
 SYCL_NOFIT_NOTE = "The draft layer is off for this build on this card: it does not fit in video memory, and on Intel Arc that changes the answers."
+#: AMD (hip): a .strata tier runs on strata-q4-lite (main_by_default), and where its experts spill out of the card's video memory (the card holds less than vram_need_gib at 128K, int8 K/V, with the draft
+#: layer) Auto starts it plain (MEASURED 2026-12-15, AMD-ONE, boxia RX 6700 XT 12 GB, Compact v3, the Control's own argv, 3 interleaved pairs, 200 tokens: no MTP 26.41 / MTP --spec 2 26.98 tok/s at a 127-token
+#: chat (x1.02), 25.71 / 24.94 at a 4K prompt (x0.97, 0 of 3 rounds faster), and the greedy ids at 4K differed from plain in 2 of 3 rounds).  Drafting MTP by name (or --mtp on) still starts it; a card that
+#: holds the whole tier, a unified pool (Strix Halo) and a card whose memory could not be read keep Auto on.
+HIP_SPILL_PLAIN_WHY = "its experts do not all fit this card, and on AMD the draft layer brought no speed there and can change the answer on long prompts"
 
 
 def sycl_drafter_need_gib(build, drafter: str = "mtp") -> float | None:
@@ -699,11 +766,16 @@ def sycl_drafter_unfit(build, vram_gib, drafter: str = "mtp") -> bool:
 
 def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
     """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None.
-    On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build)."""
+    On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build).
+    On AMD (hip, where a .strata tier runs on strata-q4-lite: main_by_default): see HIP_SPILL_PLAIN_WHY (a card that cannot be read keeps the draft layer, as before)."""
     if str(backend or "").lower() == "sycl":
         need = sycl_auto_mtp_need_gib(build)
         if need is None or not vram_gib or float(vram_gib) < need:
             return SYCL_AUTO_PLAIN_WHY
+        return None
+    if str(backend or "").lower() == "hip":
+        if build in BUILD_BYTES and not main_by_default("hip") and vram_gib and float(vram_gib) < vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8"):
+            return HIP_SPILL_PLAIN_WHY
         return None
     why = MTP_AUTO_OFF_BUILDS.get(build or "")
     if not why or str(backend or "").lower() != "cuda" or not vram_gib:
@@ -766,7 +838,13 @@ def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None
         return True
     if mtp_auto_off_card(card_name) is not None or mtp_auto_off_build(build, vram_gib, backend) is not None:
         return False
+    if not vram_gib and str(backend or "").lower() in ("cuda", "hip"):         # a discrete card whose memory could not be read: on (never a silent off; setup says VRAM_UNKNOWN_MTP_LINE)
+        return True
     return bool(vram_gib) and float(vram_gib) >= MTP_AUTO_MIN_VRAM_GIB
+
+
+#: The line setup says when the card's memory could not be read and Drafting Auto keeps the draft layer on (mtp_auto_on).
+VRAM_UNKNOWN_MTP_LINE = "Graphics memory could not be read; the draft layer (MTP) stays on (Drafting Auto). Choose Drafting Off if this card has under 6 GB."
 
 
 def mtp_mode_resolved(word: str | None, vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None, backend: str | None = None) -> str:
