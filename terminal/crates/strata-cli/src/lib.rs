@@ -1,0 +1,6 @@
+//! The native command implementations shared by the binary and its tests.
+pub mod app;
+pub mod completion;
+pub mod connection;
+pub mod hub;
+pub mod install;

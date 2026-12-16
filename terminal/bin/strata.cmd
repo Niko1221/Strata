@@ -13,6 +13,17 @@ for %%I in ("%HERE%..") do set "ROOT=%%~fI"
 if exist "%HERE%strata.py" set "ROOT=%HERE%"
 if not exist "%ROOT%\strata.py" goto incomplete
 
+rem The Rust front end, when built (bin\strata-native.exe in an archive, or a cargo build in a checkout). It keeps the
+rem Python CLI as its exact fallback for commands not ported yet. Set STRATA_PYTHON_CLI=1 to force Python.
+if not "%STRATA_PYTHON_CLI%"=="1" (
+  for %%N in ("%HERE%strata-native.exe" "%ROOT%\bin\strata-native.exe" "%ROOT%\crates\strata-cli\target\release\strata.exe" "%ROOT%\crates\strata-cli\target\debug\strata.exe") do (
+    if exist "%%~fN" (
+      "%%~fN" %*
+      exit /b %errorlevel%
+    )
+  )
+)
+
 set "PY="
 if defined STRATA_PYTHON goto envpy
 if exist "%ROOT%\python\python.exe" goto bundled

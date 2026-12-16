@@ -1,0 +1,3212 @@
+{
+  "options": [
+    "-h",
+    "--help",
+    "--version"
+  ],
+  "choices": [],
+  "subs": [
+    {
+      "name": "serve",
+      "help": "start the existing Strata inference server in the foreground",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--profile",
+          "--config",
+          "--engine",
+          "--host",
+          "--port",
+          "--parallel",
+          "--batch-groups",
+          "--max-queue",
+          "--queue-timeout",
+          "--batch-telemetry",
+          "--no-batch-telemetry",
+          "--offline",
+          "--ready-file",
+          "--shutdown-timeout",
+          "--plan",
+          "--output",
+          "--json",
+          "--quiet"
+        ],
+        "choices": [
+          {
+            "option": "--engine",
+            "values": [
+              "strata",
+              "mock"
+            ]
+          },
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json",
+              "jsonl"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "profile",
+      "help": "edit saved serving overrides outside setup's run config",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "create",
+            "help": "save a named profile from an installed run config",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--from-config",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "list",
+            "help": "list saved profiles",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "show",
+            "help": "show a profile and optional effective settings",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--effective",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "validate",
+            "help": "check the profile and referenced run config",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "set",
+            "help": "set typed serving overrides, e.g. parallel=8",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--plan",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "use-config",
+            "help": "point a saved profile at another run config file",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--from-config",
+                "--plan",
+                "--if-revision",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "edit",
+            "help": "edit a temporary JSON copy in VISUAL or EDITOR",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "history",
+            "help": "list saved profile revisions",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "rollback",
+            "help": "restore a saved profile revision",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--to",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "repair-access",
+      "help": "give you back Strata files that a run as administrator locked (Windows)",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--output"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "doctor",
+      "help": "read-only check of installed engine components",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--profile",
+          "--components",
+          "--live",
+          "--output",
+          "--json",
+          "--quiet"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "components",
+      "help": "read-only installed component inventory",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "verify",
+            "help": "check required files for an installed profile",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--live",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "plan",
+            "help": "read a component-package manifest and say whether it may be used here",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--backend",
+                "--target",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "backends",
+            "help": "the OS and backend combinations that are committed to, and what is not",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "engine",
+            "help": "which engine package in the local component folder this PC would start (never downloads)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--backend",
+                "--components-dir",
+                "--full",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "update",
+            "help": "the same as `strata update` (engine and Control)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--feed",
+                "--components-dir",
+                "--backend",
+                "--wait",
+                "--force",
+                "--model-config",
+                "--output",
+                "--check",
+                "--app",
+                "--app-version",
+                "--no-engine",
+                "--want-engine",
+                "--no-control",
+                "--yes",
+                "--stop-model",
+                "--start-again",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "rollback",
+            "help": "return to the previous engine version the last update kept",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--feed",
+                "--components-dir",
+                "--backend",
+                "--wait",
+                "--force",
+                "--model-config",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "engines",
+            "help": "list the engines installed on this computer and which one is in use",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--feed",
+                "--components-dir",
+                "--backend",
+                "--wait",
+                "--force",
+                "--model-config",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "use",
+            "help": "switch to an installed engine (nothing is downloaded); `newest` goes back to following updates",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--family",
+                "--feed",
+                "--components-dir",
+                "--backend",
+                "--wait",
+                "--force",
+                "--model-config",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--family",
+                  "values": [
+                    "qwen"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "remove",
+            "help": "delete an installed engine (never the one in use); models and settings are not touched",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--family",
+                "--feed",
+                "--components-dir",
+                "--backend",
+                "--wait",
+                "--force",
+                "--model-config",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--family",
+                  "values": [
+                    "qwen"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "install-file",
+            "help": "install an engine package you downloaded yourself (no network; the package's signature is checked)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--feed",
+                "--components-dir",
+                "--backend",
+                "--wait",
+                "--force",
+                "--model-config",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "add-build",
+            "help": "use an engine you built on this computer (./setup --build): added as a local, unsigned engine and used from now on; `strata components use newest` goes back",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--feed",
+                "--components-dir",
+                "--backend",
+                "--wait",
+                "--force",
+                "--model-config",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "update",
+      "help": "download and install the engine for this PC (and Control) from the signed feed; switches only after a test start",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--feed",
+          "--components-dir",
+          "--backend",
+          "--wait",
+          "--force",
+          "--model-config",
+          "--output",
+          "--check",
+          "--app",
+          "--app-version",
+          "--no-engine",
+          "--want-engine",
+          "--no-control",
+          "--yes",
+          "--stop-model",
+          "--start-again",
+          "--json",
+          "--quiet"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json",
+              "jsonl"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "scan",
+      "help": "say what the model files in a folder or one file are, what is missing and where it would go (changes nothing)",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--verify",
+          "--dest",
+          "--no-pictures",
+          "--no-draft",
+          "--loop",
+          "--output"
+        ],
+        "choices": [
+          {
+            "option": "--verify",
+            "values": [
+              "none",
+              "size",
+              "sha"
+            ]
+          },
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json",
+              "jsonl"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "downloads",
+      "help": "the background downloads: list, add the missing files of a scan, pause, resume, cancel",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--output"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
+        "subs": [
+          {
+            "name": "list",
+            "help": "every download with progress, speed and time left",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "add",
+            "help": "download what `strata scan PATH` says is missing",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--dest",
+                "--build",
+                "--optional",
+                "--owner-pid",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "pause",
+            "help": "pause one download",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "resume",
+            "help": "resume one download",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--owner-pid",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "cancel",
+            "help": "cancel one download",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--discard",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "clear",
+            "help": "take finished downloads off the list",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "worker",
+            "help": "==SUPPRESS==",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--owner-pid"
+              ],
+              "choices": [],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "models",
+      "help": "inspect setup-written local model run configs",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "list",
+            "help": "list local installed-model config candidates",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--installed",
+                "--served",
+                "--install-dir",
+                "--url",
+                "--connection",
+                "--credential-env",
+                "--timeout",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "inspect",
+            "help": "inspect a local model run config and its components",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--install-dir",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "explain",
+            "help": "show where strata launch looks for a model's files and what it finds (changes nothing)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--family",
+                "--data-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "import",
+            "help": "preview an existing GGUF file set without adopting it",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--plan",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "remove",
+            "help": "remove one of your own builds (a custom .gguf or .strata) from Strata's list: only its run settings go, your model files stay where they are",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--install-dir",
+                "--yes",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "reset",
+            "help": "put one model back to Strata's current defaults without uninstalling anything: its run config (with the options an older version or you added), tuning presets and saved tuning go; model files, packs and engines stay",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--install-dir",
+                "--yes",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "move",
+            "help": "move the model files (models, packs, mtp) to another folder: copied, checked, then the old copies removed",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--resume",
+                "--leave",
+                "--status",
+                "--from",
+                "--install-dir",
+                "--plan",
+                "--cancel-file",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "update",
+            "help": "update an installed Qwen4-35B-A3B Compact or Balanced from the v2 file to v3 (downloaded beside the old one, checked, swapped in; the old file goes last)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--config",
+                "--check",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "move-to-main",
+            "help": "move an installed Qwen4-35B-A3B Compact, Balanced or Ultra from its older engine to the main engine when the route rule says so (made once from the files on the disk; nothing is downloaded)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--config",
+                "--check",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "drafting",
+      "help": "the DFlash2 drafter file: what it would download, and fetch it",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "plan",
+            "help": "say what fetching would download; nothing is changed",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--data-dir",
+                "--config",
+                "--family",
+                "--model",
+                "--mode",
+                "--no-split",
+                "--engines-unloading",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--mode",
+                  "values": [
+                    "auto",
+                    "mtp",
+                    "dflash2",
+                    "off"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "fetch",
+            "help": "download the drafter (pinned, checked) and pack it for the engine",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--data-dir",
+                "--config",
+                "--family",
+                "--model",
+                "--mode",
+                "--no-split",
+                "--engines-unloading",
+                "--if-needed",
+                "--throttle",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--mode",
+                  "values": [
+                    "auto",
+                    "mtp",
+                    "dflash2",
+                    "off"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "refresh",
+            "help": "make an installed Qwen4 model's draft layer again when it was built from Qwen's earlier weights (before 2026-12-07); only that layer is fetched",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--config",
+                "--check",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "split-engine",
+      "help": "the all-cards split engine for a run config (the app's start asks it; the Terminal does the same in `strata launch`)",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "apply",
+            "help": "write the split engine's run config for this one when the rule says yes; the config itself is not changed",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--config",
+                "--out",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "topo",
+      "help": "the GPUs and the links between them, measured (PCIe, peer-to-peer, bandwidth, latency); changes nothing",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--json",
+          "--output",
+          "--exe",
+          "--no-measure",
+          "--no-p2p",
+          "--devices",
+          "--timeout"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "engine",
+      "help": "engine tuning and component actions",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "calibrate",
+            "help": "measure, review and apply engine tuning",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--plan",
+                "--measure",
+                "--review-result",
+                "--apply-result",
+                "--review-rollback",
+                "--rollback-result",
+                "--out",
+                "--exclusive",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "install",
+      "help": "the explicit installer: engine, models, Python packages (starting and serving never do this)",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--update"
+        ],
+        "choices": [],
+        "subs": []
+      }
+    },
+    {
+      "name": "runtime",
+      "help": "manage an owned local Strata server instance",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "start",
+            "help": "start a saved profile as a background service under the local owner host (it keeps serving after this terminal closes; stop it with `runtime stop`)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--die-with-pid",
+                "--plan",
+                "--wait",
+                "--shutdown-timeout",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "status",
+            "help": "inspect an owned local instance",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "verify",
+            "help": "recheck the owned API and one-token generation",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--wait",
+                "--load",
+                "--plan",
+                "--if-owner-id",
+                "--if-instance-id",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "stop",
+            "help": "drain and stop an owned local instance",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--plan",
+                "--wait",
+                "--if-owner-id",
+                "--if-instance-id",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "cleanup",
+            "help": "end servers and engines Strata started whose owner is gone (each is checked by PID, start time and command line first; a running instance is never touched)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "restart",
+            "help": "drain and rerun an owned saved profile",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--plan",
+                "--allow-source-switch",
+                "--allow-source-migration",
+                "--wait",
+                "--startup-wait",
+                "--if-profile-revision",
+                "--if-owner-id",
+                "--if-instance-id",
+                "--if-source-sha256",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "ops",
+      "help": "edit and run typed local operator recipes",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "init",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "list",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "create",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--kind",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                },
+                {
+                  "option": "--kind",
+                  "values": [
+                    "runtime.restart",
+                    "engine.calibrate.measure",
+                    "components.verify"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "show",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "edit",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "set",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--plan",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "history",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "rollback",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--to",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "plan",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "run",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--exclusive",
+                "--if-revision",
+                "--if-profile-revision",
+                "--if-owner-id",
+                "--if-instance-id",
+                "--if-source-sha256",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "runs",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--limit",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "result",
+            "help": "",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "bench",
+      "help": "explicit serving benchmark with local JSON evidence",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "run",
+            "help": "the standard benchmark (docs/BENCHMARK_PROTOCOL.md), or a serving suite",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--url",
+                "--suite",
+                "--concurrency",
+                "--repeat",
+                "--condition",
+                "--require-managed-match",
+                "--request-timeout",
+                "--out",
+                "--credential-env",
+                "--telemetry-credential-env",
+                "--output",
+                "--optional-concurrency",
+                "--no-start",
+                "--load-timeout",
+                "--track",
+                "--track-notes",
+                "--model-revision",
+                "--source-revision",
+                "--tokenizer-revision",
+                "--quantization",
+                "--custom-pack",
+                "--background",
+                "--build-options",
+                "--skip-model-hash",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--suite",
+                  "values": [
+                    "standard-v1",
+                    "serving-smoke",
+                    "parallel-mixed-v1",
+                    "parallel-overload-v1",
+                    "parallel-cancel-v1",
+                    "parallel-prefill-cancel-v1"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                },
+                {
+                  "option": "--track",
+                  "values": [
+                    "default",
+                    "custom"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "cancel",
+            "help": "stop the exact active saved-profile benchmark",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--profile",
+                "--path",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "report",
+            "help": "summarize an existing benchmark report",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--out",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "markdown"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "compare",
+            "help": "compare two saved runs with workload checks",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--out",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json",
+                    "markdown"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "timeskip",
+      "help": "retain a good result, try a bounded improvement, check it and decide",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "run",
+            "help": "checkpoint, attempt a revision, check it and decide",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--workspace",
+                "--prompt",
+                "--attempts",
+                "--revise-command",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "status",
+            "help": "read a run's durable state and evidence",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "list",
+            "help": "list recorded runs",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "apply",
+            "help": "apply the retained result, refusing if the destination changed",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--workspace",
+                "--attempt",
+                "--dry-run",
+                "--restore",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "tune",
+      "help": "bounded engine-configuration search with retained evidence",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "plan",
+            "help": "show exactly what a sweep would search, and why not",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--engine",
+                "--backend",
+                "--model",
+                "--objective",
+                "--trials",
+                "--time",
+                "--repeats",
+                "--hold",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--backend",
+                  "values": [
+                    "metal",
+                    "cuda",
+                    "hip",
+                    "sycl",
+                    "cpu"
+                  ]
+                },
+                {
+                  "option": "--objective",
+                  "values": [
+                    "generation",
+                    "prefill",
+                    "latency"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "run",
+            "help": "run a bounded sweep: measure the baseline and candidates, then report",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--engine",
+                "--backend",
+                "--model",
+                "--objective",
+                "--trials",
+                "--time",
+                "--repeats",
+                "--prompt-tokens",
+                "--max-new",
+                "--mode",
+                "--api-prompt",
+                "--api-expect",
+                "--api-port",
+                "--config",
+                "--boot-timeout",
+                "--request-timeout",
+                "--model-path",
+                "--context",
+                "--full-digests",
+                "--hold",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--backend",
+                  "values": [
+                    "metal",
+                    "cuda",
+                    "hip",
+                    "sycl",
+                    "cpu"
+                  ]
+                },
+                {
+                  "option": "--objective",
+                  "values": [
+                    "generation",
+                    "prefill",
+                    "latency"
+                  ]
+                },
+                {
+                  "option": "--mode",
+                  "values": [
+                    "protocol",
+                    "api"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "apply",
+            "help": "apply a reviewed recommendation, after verifying the candidate runs",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--config",
+                "--model-path",
+                "--context",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "rollback",
+            "help": "restore the configuration before an apply",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "status",
+            "help": "read a job's durable state and report",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "list",
+            "help": "list recorded jobs",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--state-dir",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "auto",
+            "help": "find the fastest settings for this PC and save them as a preset (quick: about 20 minutes)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--plan",
+                "--mode",
+                "--goal",
+                "--leave-ram",
+                "--use",
+                "--concurrency",
+                "--allow-small-differences",
+                "--allow-not-repeatable",
+                "--name",
+                "--time",
+                "--no-save",
+                "--gpu-lock",
+                "--no-quiet-check",
+                "--serve-dir",
+                "--work-dir",
+                "--status-file",
+                "--boot-timeout",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--mode",
+                  "values": [
+                    "quick",
+                    "thorough"
+                  ]
+                },
+                {
+                  "option": "--use",
+                  "values": [
+                    "chat",
+                    "coding"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "report",
+            "help": "show the account of the last tune",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "presets",
+      "help": "saved tuning presets: list, apply, rename, delete, undo, re-check",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "list",
+            "help": "every saved preset (or those for one model/configuration)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--model"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "status",
+            "help": "which preset a configuration would start with, and whether it is still valid",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "show",
+            "help": "one preset in full",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "apply",
+            "help": "make a preset the active one for its choices (the previous one is kept for undo)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "rename",
+            "help": "give a preset another name",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "delete",
+            "help": "delete a preset",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "undo",
+            "help": "go back to the preset that was active before (or the standard settings)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--config"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "export",
+            "help": "write a preset to a file (or print it)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--file"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "import",
+            "help": "read a preset from a file",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "effective",
+            "help": "what a start with these choices will actually run: the saved tuning's values on top of the configuration",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "off",
+            "help": "switch the saved tuning off for these choices (back to the standard settings; it is kept and can be switched on again)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "recheck",
+            "help": "a short check (about 2 minutes) that a preset is still as fast",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--gpu-lock",
+                "--serve-dir",
+                "--work-dir",
+                "--status-file",
+                "--boot-timeout",
+                "--no-quiet-check"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "launch",
+      "help": "guided setup, serve and monitor (the screens), or the same with flags",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--preset",
+          "--model",
+          "--family",
+          "--dsv41-package",
+          "--model-path",
+          "--custom-label",
+          "--engine-path",
+          "--pack-path",
+          "--expert-vram",
+          "--resident-experts",
+          "--no-resident-experts",
+          "--dfly-model",
+          "--draft-tokens",
+          "--data-dir",
+          "--move-data",
+          "--context",
+          "--kv",
+          "--vision",
+          "--parallel",
+          "--mtp",
+          "--drafting",
+          "--draft",
+          "--draft-vocab",
+          "--split-engine",
+          "--thinking",
+          "--effort",
+          "--loop",
+          "--ple",
+          "--tier",
+          "--vram-budget-gib",
+          "--ram-budget-gib",
+          "--turbo-ssd",
+          "--expert-skip",
+          "--cpu-coexec",
+          "--speed",
+          "--full-quality",
+          "--gpu",
+          "--backend",
+          "--gpu-roles",
+          "--tune",
+          "--tune-allow-small",
+          "--dspark",
+          "--turbo",
+          "--turbo-max",
+          "--fast-kernels",
+          "--deterministic",
+          "--set",
+          "--pool-cores",
+          "--access",
+          "--listen",
+          "--port",
+          "--api-key",
+          "--api-key-env",
+          "--new-key",
+          "--no-api-key",
+          "--save-preset",
+          "--retune",
+          "--restart",
+          "--no-tui",
+          "--open",
+          "--yes",
+          "--plan",
+          "--feed",
+          "--output",
+          "--list-presets",
+          "--delete-preset",
+          "--status",
+          "--stop",
+          "--show-key"
+        ],
+        "choices": [
+          {
+            "option": "--draft",
+            "values": [
+              "on",
+              "off"
+            ]
+          },
+          {
+            "option": "--expert-skip",
+            "values": [
+              "off",
+              "medium"
+            ]
+          },
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "connect",
+      "help": "print (or write) the setup for an app that uses the running server",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--url",
+          "--key",
+          "--key-env",
+          "--model",
+          "--context",
+          "--preset",
+          "--check",
+          "--write",
+          "--dry-run",
+          "--if-unchanged",
+          "--yes",
+          "--show-key",
+          "--output"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "status",
+      "help": "one read-only telemetry snapshot",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--url",
+          "--connection",
+          "--credential-env",
+          "--timeout",
+          "--output",
+          "--json",
+          "--quiet"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "monitor",
+      "help": "read-only terminal monitor: seven views (Overview ... Logs, Connect), the same as the one strata launch opens",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--url",
+          "--connection",
+          "--credential-env",
+          "--timeout",
+          "--once",
+          "--output",
+          "--json",
+          "--quiet",
+          "--theme",
+          "--color",
+          "--glyphs",
+          "--interval",
+          "--requests"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          },
+          {
+            "option": "--theme",
+            "values": [
+              "auto",
+              "dark",
+              "light",
+              "terminal"
+            ]
+          },
+          {
+            "option": "--color",
+            "values": [
+              "auto",
+              "always",
+              "never"
+            ]
+          },
+          {
+            "option": "--glyphs",
+            "values": [
+              "auto",
+              "unicode",
+              "braille",
+              "ascii"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "logs",
+      "help": "bounded redacted request activity (read only)",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--url",
+          "--connection",
+          "--credential-env",
+          "--timeout",
+          "--source",
+          "--follow",
+          "--interval",
+          "--output",
+          "--json",
+          "--quiet"
+        ],
+        "choices": [
+          {
+            "option": "--source",
+            "values": [
+              "runtime",
+              "harness"
+            ]
+          },
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json",
+              "jsonl"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "connection",
+      "help": "save monitor endpoints without storing credential values",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "create",
+            "help": "save a named server endpoint",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--url",
+                "--prefix",
+                "--credential-env",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "show",
+            "help": "show a saved connection without its credential",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "list",
+            "help": "list saved connections",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "set",
+            "help": "edit one URL, prefix or credential reference",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--plan",
+                "--if-revision",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "config",
+      "help": "inspect effective client connection settings",
+      "node": {
+        "options": [
+          "-h",
+          "--help"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "show",
+            "help": "show connection and credential origins",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--effective",
+                "--url",
+                "--connection",
+                "--credential-env",
+                "--timeout",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "code",
+      "help": "coding client for the shared Desktop harness",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--workspace",
+          "--resume",
+          "--quiet"
+        ],
+        "choices": [],
+        "subs": [
+          {
+            "name": "run",
+            "help": "scripted harness turn (requires the shared harness component)",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--prompt-file",
+                "--policy",
+                "--output",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "jsonl"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "sessions",
+            "help": "shared harness sessions",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--output",
+                "--json",
+                "--quiet"
+              ],
+              "choices": [
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "complete",
+      "help": "print a bash, zsh or fish tab-completion script for the strata command",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--shell"
+        ],
+        "choices": [
+          {
+            "option": "--shell",
+            "values": [
+              "bash",
+              "zsh",
+              "fish"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "hub",
+      "help": "browse and download Hugging Face models and harness adapters (native Rust front end)",
+      "node": {
+        "options": [],
+        "choices": [],
+        "subs": []
+      }
+    }
+  ]
+}

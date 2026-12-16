@@ -87,6 +87,29 @@ pick_python() {
   return 1
 }
 
+# Find the application root. Two layouts are supported so the same launcher works from a checkout
+# (`bin/strata` beside `strata.py`) and from an installed distribution (`<root>/bin/strata` with the
+# code under `<root>/`).
+if [ -f "$HERE/strata.py" ]; then
+  APP=$HERE
+elif [ -f "$HERE/../strata.py" ]; then
+  APP=$(CDPATH= cd -- "$HERE/.." && pwd -P)
+else
+  echo "strata: cannot find strata.py next to $HERE or its parent; the installation looks incomplete" >&2
+  exit 5
+fi
+
+# The Rust front end, when it is built: `bin/strata-native` in an archive, or a cargo build in a checkout.  It keeps the
+# Python CLI as its exact fallback for commands not ported yet, so this changes the entry point, not the feature set.
+# STRATA_PYTHON_CLI=1 forces the Python entry point; STRATA_RUST_CLI_BIN names a binary directly.
+if [ "${STRATA_PYTHON_CLI:-0}" != "1" ]; then
+  for candidate in "${STRATA_RUST_CLI_BIN:-}" "$HERE/strata-native" "$APP/bin/strata-native" \
+      "$APP/crates/strata-cli/target/release/strata" "$APP/crates/strata-cli/target/debug/strata"; do
+    [ -n "$candidate" ] || continue
+    if is_runnable "$candidate"; then exec "$candidate" "$@"; fi
+  done
+fi
+
 if ! PY=$(pick_python); then
   cat >&2 <<'MSG'
 strata: no usable Python found.
@@ -101,17 +124,6 @@ MSG
   exit 5
 fi
 
-# Find the application root. Two layouts are supported so the same launcher works from a checkout
-# (`bin/strata` beside `strata.py`) and from an installed distribution (`<root>/bin/strata` with the
-# code under `<root>/`).
-if [ -f "$HERE/strata.py" ]; then
-  APP=$HERE
-elif [ -f "$HERE/../strata.py" ]; then
-  APP=$(CDPATH= cd -- "$HERE/.." && pwd -P)
-else
-  echo "strata: cannot find strata.py next to $HERE or its parent; the installation looks incomplete" >&2
-  exit 5
-fi
 
 # Only the API server needs third-party packages. `--help`, `status`, `monitor`, `timeskip` and
 # `tune plan` are deliberately stdlib-only — the CLI imports `serve.*` lazily inside the functions

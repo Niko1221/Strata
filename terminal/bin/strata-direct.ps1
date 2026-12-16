@@ -16,6 +16,23 @@ if (-not (Test-Path -LiteralPath $app)) {
     exit 5
 }
 
+# The Rust front end, when built (bin\strata-native.exe in an archive, or a cargo build in a checkout). It keeps the
+# Python CLI as its exact fallback for commands not ported yet. Set STRATA_PYTHON_CLI=1 to force Python.
+if ($env:STRATA_PYTHON_CLI -ne '1') {
+    $nativeCandidates = @(
+        (Join-Path $here 'strata-native.exe'),
+        (Join-Path $root 'bin\strata-native.exe'),
+        (Join-Path $root 'crates\strata-cli\target\release\strata.exe'),
+        (Join-Path $root 'crates\strata-cli\target\debug\strata.exe')
+    )
+    foreach ($native in $nativeCandidates) {
+        if (Test-Path -LiteralPath $native) {
+            & $native @args
+            exit $LASTEXITCODE
+        }
+    }
+}
+
 function Test-Python([string[]]$cmd) {
     try {
         $rest = @($cmd | Select-Object -Skip 1) + @('-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)')
