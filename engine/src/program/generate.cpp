@@ -4040,6 +4040,14 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
 // draft policy's window sizes (STRATA_SPEC_FIXED=1 when it is not set; a window's size is a batch shape, and the live round times would pick it): 6 of 6 runs gave the same tokens, and two runs
 // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
 static bool g_deterministic = false;
+// STRATA_REPEATABLE=1 (opt-in, prepared for the owner's decision on a repeatable default, KQP-TAKE 0.2.34): the same tokens on every run
+// whatever the RAM free at start-up.  --deterministic's "every miss on the GPU" only reaches the misses whose blobs sit in the pinned RAM
+// complement (the in-graph copy kernel reads them through its device alias); the complement is sized by the free RAM, so the CPU / GPU
+// split, and the tokens, still follow it.  This mode keeps every non-resident miss on the CPU instead (--pcie-frac 0 when none is given),
+// so the split depends only on the GPU cache, which it freezes (--adapt-every 100000 --adapt-swaps 0 when not given; no adaptive overlap),
+// with the prefill's CPU share off and the fixed window table, as --deterministic.  Measured: boxia RX 7900 XT, Compact, --batch 4 and
+// one chat, no cost; the 5070 / R9700 numbers are in phaseA-tests\kqp-take.  It wins over --deterministic's --pcie-frac 1.
+static bool g_repeatable = false;
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
@@ -4201,6 +4209,27 @@ int main(int argc, char** argv) {
         setenv(envname, argv[i + 1], 1);
 #endif
         break;
+    }
+    {   // STRATA_REPEATABLE=1: see g_repeatable above.  Nothing here runs without it.
+        const char* rv = std::getenv("STRATA_REPEATABLE");
+        if (rv != nullptr && rv[0] != '\0' && rv[0] != '0') {
+            g_repeatable = true;
+            const char* keep[3][2] = {{"STRATA_PREFILL_CPU_SHARE", "0"}, {"STRATA_SPEC_FIXED", "1"}, {"STRATA_ADAPT_OVERLAP", "0"}};
+            std::string set_note;
+            for (const auto& kv : keep) {
+                if (std::getenv(kv[0]) != nullptr) continue;   // a value you set is kept
+#if defined(_WIN32)
+                _putenv_s(kv[0], kv[1]);
+#else
+                setenv(kv[0], kv[1], 0);
+#endif
+                set_note += std::string(set_note.empty() ? "" : ", ") + kv[0] + "=" + kv[1];
+            }
+            std::fprintf(stderr, "strata: repeatable mode ON (STRATA_REPEATABLE=1): every expert that is not in the GPU cache runs on the CPU "
+                                 "(--pcie-frac 0 unless you give one) and the GPU cache stays as filled (--adapt-every 100000 --adapt-swaps 0 unless "
+                                 "you give them)%s%s, so the tokens do not follow the RAM free at the start or the timing\n",
+                         set_note.empty() ? "" : "; set ", set_note.c_str());
+        }
     }
     {   // --deterministic / STRATA_DETERMINISTIC=1: see g_deterministic above.  Nothing here runs without it.
         bool det = false;
@@ -5491,7 +5520,12 @@ int main(int argc, char** argv) {
     // prompt path (each stage's prompt path has its own buffers).
     // --pcie-frac given: that one share is every stage's (the stages' own link probes are skipped), so a split over
     // a fast and a slow link cannot set the two apart from the command line (#485)
-    if (g_deterministic) {   // --deterministic: every missed expert on the GPU, exactly as an explicit --pcie-frac 1 (so before pcie_given; a --pcie-frac you gave wins and is said)
+    if (g_repeatable) {   // STRATA_REPEATABLE (see g_repeatable): every non-resident miss on the CPU and a frozen GPU cache, unless given
+        if (o.pcie_frac < 0.0) o.pcie_frac = 0.0;
+        if (!o.adapt_every_given) { o.adapt_every = 100000; o.adapt_every_given = true; }
+        if (!o.adapt_swaps_given) { o.adapt_swaps = 0; o.adapt_swaps_given = true; }
+    }
+    if (g_deterministic && !g_repeatable) {   // --deterministic: every missed expert on the GPU, exactly as an explicit --pcie-frac 1 (so before pcie_given; a --pcie-frac you gave wins and is said)
         if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
         else if (o.pcie_frac < 1.0) std::fprintf(stderr, "strata: deterministic mode: --pcie-frac %.2f is kept, so a missed expert may still run on the CPU and the answers may not repeat exactly\n", o.pcie_frac);
     }
