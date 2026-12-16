@@ -25,6 +25,19 @@ SHARDS = {
 BUILDS = tuple("AD-Uncensored-" + quant for quant in SHARDS)
 
 
+# Local v6 pairs at c2fc3f679f1b67e461fb304a25985f73804dfbf5 have the same GGUF layout and identical second shards.
+V6_SHA256 = {
+    "IQ2_XXS": "826c0e808837462bef133e96af5e3d32d36ad73d2b55aa73287af796e2ae1597",
+    "IQ2_XS": "ea8aebb0039f5473b6c36191a45b71465df6c14935201aea24a77a38cac508ba",
+    "IQ3_S": "62aff77b4b3e26b23c6e1e50c3e9eb6f185585a4b9d5f2361789377de966d0dc",
+    "IQ4_XS": "75b95aff33b71cbe5d90eb971aa3e98864f77eb46bb27321ff096f10f5f51135",
+    "Q4_K_M": "0348b2cef11d8364a3c24da4ff85bcedda56e1d2bf32a8c6920f3045b107eb82",
+    "Q5_K_M": "59f5ab174851114b90f556ecd40520cbaa04dd2053b5c89bf5bdc78f9cff57bc",
+    "Q6_K": "1567876b00be7705c993669d9df6244cf72d26de0f6803975e30d577c119768b",
+    "Q8_0": "66e3792b6bfccd284bc29cf8d59f436e01962caef4c3bb77940f2a4e09c14e98",
+}
+
+
 def rows():
     for quant, (first_size, first_sha, second_size, second_sha) in SHARDS.items():
         name = "Qwen4-35B-A3B-Uncensored-" + ("" if quant == "Q8_0" else "AD-") + quant
@@ -33,7 +46,7 @@ def rows():
             "title": f"AD-Uncensored-{quant} (AtomicChat GGUF)",
             "hint": f"AtomicChat's uncensored {quant} GGUF",
             "repo": REPO, "revision": REVISION, "remote": first,
-            "shard1": (first, first_size, first_sha),
+            "shard1": (first, first_size, first_sha), "local_shas": {"shard1": (V6_SHA256[quant],)},
             "shard2": (name + "-00002-of-00002.gguf", second_size, second_sha),
             **({"ple_q5_1_bytes": 15_360_344_256} if quant == "IQ4_XS" else {}),
             "backends": ("cuda",), "mtp_in_file": True, "top1": None, "kl": None,

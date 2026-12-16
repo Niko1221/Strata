@@ -47,6 +47,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(gfx12_extra_test src/core/gfx12_extra_test.cpp src/core/arch_defaults.cpp)   # gfx12 extra defaults and their off switches
   target_include_directories(gfx12_extra_test PRIVATE include)
   add_test(NAME gfx12_extra_test COMMAND gfx12_extra_test)
+  add_executable(r9700_switch_test src/core/r9700_switch_test.cpp)   # STRATA_R9700_Q4: unset = exact on a validated R9700 (strata), =0 off, =1 fast; q4-lite stays off
+  target_include_directories(r9700_switch_test PRIVATE include src/q4lite)
+  add_test(NAME r9700_switch_test COMMAND r9700_switch_test)
   add_executable(gfx11_extra_test src/core/gfx11_extra_test.cpp src/core/arch_defaults.cpp)   # discrete RDNA3 (gfx1100/1101/1102) defaults and off switches
   target_include_directories(gfx11_extra_test PRIVATE include)
   add_test(NAME gfx11_extra_test COMMAND gfx11_extra_test)
