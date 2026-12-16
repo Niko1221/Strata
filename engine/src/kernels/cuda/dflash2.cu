@@ -3068,7 +3068,8 @@ bool df2_attn_split_opt_on() {
 bool df2_kv_fuse_opt_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_KV_FUSE");
-        return e != nullptr && e[0] == '1';
+        if (e != nullptr && e[0] != '\0') return e[0] == '1';
+        return strata::core::kqp_cuda_active();
     }();
     return on;
 }

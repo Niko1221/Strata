@@ -3795,7 +3795,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         bool sh9_want = false;
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
-            const int sh9_max_n = strata::core::kqp_cuda_active() ? 16 : 8;
+            const int sh9_max_n = (strata::core::kqp_cuda_active() && !strata::core::kqp_parallel_active()) ? 16 : 8;
             if (ar_on() && n >= 1 && n <= sh9_max_n && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
                 lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
 #if defined(STRATA_HAVE_Q4S)
@@ -3808,7 +3808,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 strata::kernels::native_expert_sh9_enabled() &&
                 strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff) &&
-                (n == 1 || strata::core::kqp_cuda_active() ||
+                (n == 1 ||
                  ((lay_sh9.fmt[(size_t) l].gu_type != 10 && lay_sh9.fmt[(size_t) l].gu_type != 11 && lay_sh9.fmt[(size_t) l].gu_type != 42) &&
                   (lay_sh9.fmt[(size_t) l].d_type != 10 && lay_sh9.fmt[(size_t) l].d_type != 11 && lay_sh9.fmt[(size_t) l].d_type != 42)))) {
                 const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),

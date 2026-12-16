@@ -76,7 +76,7 @@ inline bool r9700_q4_draft_active() {
         if (r9700_q4_request().explicit_req) {
             std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: not a HIP build\n");
         }
-        return strata::kernels::kWindowMaxT >= 16 && kqp_cuda_active();
+        return strata::kernels::kWindowMaxT >= 16 && kqp_cuda_active() && halo_env_truthy(std::getenv("STRATA_UBTREE"));
 #else
         if (r9700_q4_request().explicit_req) std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: not a HIP build\n");
         return false;
