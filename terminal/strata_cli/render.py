@@ -534,7 +534,7 @@ def _render_view(snapshot: dict, view: str, width: int = 80, height: int = 24,
                   f"In flight {number(work.get('active'))}  Slots {number(work.get('occupied_slots'))}/{number(work.get('slots_effective'))}",
                   f"Engine waiting {number(work.get('waiting'))}  Pre-admit {number(work.get('queued'))}"]
         if not tiny:
-            lines.append(f"Answer {number(rates.get('answer_tok_s'), ' tok/s', 1)}  GPUs {len(devices) or '--'}")
+            lines.append(f"Decode  {number(rates.get('answer_tok_s'), ' tok/s', 1)}  Prefill  {number(rates.get('prefill_tok_s'), ' tok/s', 1)}  GPUs {len(devices) or '--'}")
         if view == "requests":
             live, done = request_rows(snapshot, filter_text)
             rows = [("LIVE", row) for row in live] + [("DONE", row) for row in done]

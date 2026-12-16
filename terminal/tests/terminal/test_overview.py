@@ -74,6 +74,20 @@ class Build(unittest.TestCase):
         self.assertEqual(m["context"], (36742.0, 131072.0))
         self.assertEqual(m["speed"][:2], (820.0, "reading the prompt"))
 
+    def test_decode_and_prompt_reading_are_separate_figures(self):
+        generating = overview.build(metrics("generating"))
+        self.assertEqual(generating["rates"]["decode"][0], 50.4)
+        self.assertEqual(generating["rates"]["prefill"][0], 820.0)
+        reading = overview.build(metrics("reading"))
+        self.assertEqual(reading["rates"]["prefill"][0], 820.0)          # the prompt rate while it is read
+        self.assertEqual(reading["rates"]["decode"][0], 40.0)            # decode keeps the run's average, not the prompt's figure
+        idle = overview.build(metrics("idle"))
+        self.assertEqual(idle["rates"]["decode"][0], 40.0)
+        self.assertEqual(idle["rates"]["prefill"][0], 750.0)             # 90,000 prompt tokens in 120 s of the run's totals
+        text = draw(generating, connect=True)
+        self.assertIn("Decode  50.4 tok/s", text)
+        self.assertIn("Prefill  820.0 tok/s", text)
+
     def test_generating_uses_the_live_rate_and_prompt_plus_generated_for_context(self):
         m = overview.build(metrics("generating"))
         self.assertEqual(m["state"], "Generating")
