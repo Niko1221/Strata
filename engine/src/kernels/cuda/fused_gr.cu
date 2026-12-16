@@ -2180,7 +2180,7 @@ __global__ void gr_down_finish_kernel(GrMulti m) {
 #endif
 
 // ================================ S23 experiment (STRATA_HC_Q8=1): the read with the GGUF's Q8_0 projections ======
-// The pack holds the hyper-connection projections as BF16 (iq_pack.py --compat-bf16 rounds the GGUF's Q8_0 values to
+// The pack holds the hyper-connection projections as BF16 (strata-prepare iq-pack --compat-bf16 rounds the GGUF's Q8_0 values to
 // BF16: 1.20 GiB per verify step); this read takes the Q8_0 bytes as stored (0.65 GiB - and the GGUF's own values,
 // not a rounding of them).  The layout is the stream split of the v3 read above, at 4 chunks per stream: `down` runs
 // on (10 groups of 32 rows + the inject rows) x 16 chunks of 640 columns = 176 blocks, each staging its chunk of

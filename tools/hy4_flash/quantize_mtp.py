@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 
@@ -15,7 +16,34 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "terminal" / "tools"))
 from gguf_reader import GGUFFile
-from iq_pack import Model
+
+
+class Model:
+    """Every shard of one model (the -0000N-of-0000M files beside the first, as the engine finds them): their paths, headers and
+    tensors by name.  A shard that is missing, a tensor past the end of its shard or named twice, and shards that do not declare
+    themselves split.no of split.count of the same model are refused."""
+
+    def __init__(self, first: Path):
+        m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", first.name)
+        total = int(m.group(2)) if m else 1
+        self.paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total)) for i in range(1, total + 1)] if m else [first]
+        self.files = [GGUFFile(p) for p in self.paths]
+        if total > 1:
+            count = self.files[0].metadata.get("split.tensors.count")
+            for i, g in enumerate(self.files):
+                if g.metadata.get("split.count") != total or g.metadata.get("split.no") != i or \
+                        (count is not None and g.metadata.get("split.tensors.count") != count):
+                    raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of {total} of this model")
+        self.where = {}
+        for p, g in zip(self.paths, self.files):
+            size = p.stat().st_size
+            for t in g.tensors:
+                n = t.expected_bytes()
+                if n is None or g.data_start + t.offset + n > size:
+                    raise ValueError(f"{p.name}: unsupported or truncated tensor {t.name}")
+                if t.name in self.where:
+                    raise ValueError(f"{p.name}: duplicate tensor {t.name}")
+                self.where[t.name] = (g, t, None, p)
 
 
 class Directory(GGUFFile):

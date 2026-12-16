@@ -92,7 +92,7 @@ class MadeAgain(unittest.TestCase):
                     out.write_bytes(b"new trunk")
 
             with mock.patch.dict(PF.REQUIRED, {"iq_pack": 1, "qwen4_split_gguf": 1}), mock.patch.object(setup, "run", fake_run), \
-                    mock.patch.object(setup, "qwen4_gguf_tool", lambda *a, **k: ["strata-prepare", "qwen4-trunk"]), mock.patch.object(setup.qwen4_family, "gguf_trunk_view", lambda b=None: "trunk.gguf"):
+                    mock.patch.object(setup, "qwen4_gguf_tool", lambda what, build=None, *args: ["strata-prepare", "qwen4-trunk", *args]), mock.patch.object(setup.qwen4_family, "gguf_trunk_view", lambda b=None: "trunk.gguf"):
                 setup.qwen4_gguf_prepare(folder, shard1, pack, "UD-Q4_K_XL")
             self.assertEqual(len(ran), 2, ran)
             self.assertEqual(trunk.read_bytes(), b"new trunk")

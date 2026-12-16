@@ -1,4 +1,4 @@
-// tests/core/native_dense_ple_key_test.cpp - #326: a native pack whose PLE key row is BF16 (iq_pack --compat-bf16 of
+// tests/core/native_dense_ple_key_test.cpp - #326: a native pack whose PLE key row is BF16 (strata-prepare iq-pack --compat-bf16 of
 // OrcaRouter's IQ3_XXS key) loads with that row in the arena, and NativeDense does not upload the GGUF key over it.
 //
 //   1. BF16 key row + IQ3_XXS GGUF key: served_names lists the key, keep_unquantized_ple_key takes it out of the
@@ -58,7 +58,7 @@ std::vector<fixture::Kv> arch_keys() {
             fixture::u32("qwen4exp.attention.head_count_kv", 2)};
 }
 
-// A shape-only quantized row (what iq_pack writes for a tensor the GGUF serves) and, with `bf16_key`, the key as a
+// A shape-only quantized row (what strata-prepare iq-pack writes for a tensor the GGUF serves) and, with `bf16_key`, the key as a
 // raw BF16 row (index kind 4) in dense.bin.
 void write_pack(const fs::path& dir, bool bf16_key) {
     fs::create_directories(dir);

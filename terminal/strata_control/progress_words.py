@@ -91,7 +91,7 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
         return Words("download", "Getting the model files")
     if step == 6:
         marker = _last_matching(recent, "mtp_rt.py", "mtp_pack.py", "mtp_fetch.py", "mtp draft layer:", "strata_pack.py", "pack_index.py",
-                                "strata_tokenizer.py", "iq_pack.py", "nvfp4_local_pack.py", "converting the q2_0 experts",
+                                "tokenizer --gguf", "iq-pack --gguf", "nvfp4_local_pack.py", "converting the q2_0 experts",
                                 "writing the experts into one file", "of mtp tensors", "[ok] model prepared")
         low = (marker or "").lower()
         if not marker and dl_file.startswith("mtp draft"):
@@ -108,11 +108,11 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
             return Words("pack", "Packing the model's experts for your processor (one time, a few minutes)")
         if "pack_index.py" in low:
             return Words("pack", "Indexing the packed experts")
-        if "strata_tokenizer.py" in low:
+        if "tokenizer --gguf" in low:
             return Words("tokenizer", "Preparing the tokenizer")
-        if "writing the experts into one file" in low or ("iq_pack.py" in low and "--experts-bin" in low):
+        if "writing the experts into one file" in low or ("iq-pack --gguf" in low and "--experts-bin" in low):
             return Words("pack", "Packing the experts into one file for low-memory mode (one time)")
-        if "iq_pack.py" in low:
+        if "iq-pack --gguf" in low:
             return Words("pack", "Preparing the model data for the engine (one time)")
         if "nvfp4_local_pack.py" in low:
             return Words("pack", "Converting NVIDIA's FP4 checkpoint on this PC (20 to 40 minutes, one time)")

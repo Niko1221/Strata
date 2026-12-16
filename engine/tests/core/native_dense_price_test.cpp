@@ -65,7 +65,7 @@ const std::vector<std::string>& names() {
     return n;
 }
 
-// the projections and the PLE key are shape-only quantized rows (what iq_pack writes for a tensor the GGUF serves): no bytes in
+// the projections and the PLE key are shape-only quantized rows (what strata-prepare iq-pack writes for a tensor the GGUF serves): no bytes in
 // the pool.  The hyper-connection rows are real BF16 rows (kind 4, 256 x 4 x 2 = 2,048 B each), as in a real pack: on a layer
 // split generate.cpp does not skip them (add_hc_skip runs on one card only), and WeightTable::load refuses a shape-only row
 // that is not in its skip set.

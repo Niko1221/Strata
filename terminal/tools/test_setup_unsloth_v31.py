@@ -188,7 +188,7 @@ class Install(Base):
                 self.assertEqual(self.downloads[:-1], [base + n for n in names])
                 self.assertIn("mmproj", self.downloads[-1])
                 self.assertEqual(self.verified, [(n, *pins_of(hub)[n]) for n in names])
-                packs = [r for r in self.runs if r[1].endswith("iq_pack.py")]
+                packs = [r for r in self.runs if r[1] == "iq-pack"]
                 self.assertEqual(len(packs), 1, self.runs)
                 self.assertIn("--compat-bf16", packs[0])
                 self.assertNotIn("--experts-bin", packs[0])

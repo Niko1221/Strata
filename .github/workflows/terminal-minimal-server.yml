@@ -12,6 +12,7 @@ on:
       - terminal/tests/terminal/test_runtime.py
       - terminal/tools/minimal_server_smoke.py
       - terminal/tools/strata_tokenizer.py
+      - terminal/data/tokenizer_split.json
   pull_request:
     paths:
       - .github/workflows/terminal-minimal-server.yml
@@ -23,6 +24,7 @@ on:
       - terminal/tests/terminal/test_runtime.py
       - terminal/tools/minimal_server_smoke.py
       - terminal/tools/strata_tokenizer.py
+      - terminal/data/tokenizer_split.json
   workflow_dispatch:
 
 permissions:

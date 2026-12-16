@@ -208,7 +208,7 @@ def sha256(path: pathlib.Path, chunk: int = 1 << 24) -> str:
 
 
 # The files the engine reads a pack's identity from (src/core/expert_source.cpp, the fingerprint): one of them in
-# --out means the directory already holds a pack, this tool's or iq_pack.py's.  experts.bin on its own does not:
+# --out means the directory already holds a pack, this tool's or strata-prepare iq-pack's.  experts.bin on its own does not:
 # build writes manifest.json last, so experts.bin without it is a build that did not finish, and is rebuilt.
 PACK_MARKERS = ("manifest.json", "index.txt", "native_experts.txt")
 

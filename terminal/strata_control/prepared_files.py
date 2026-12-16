@@ -1,6 +1,6 @@
 """Which tool version made a prepared file, so a file an older tool made is made again when its output changed.
 
-Setup prepares files once and reuses them for ever: the pack of a model (tools/iq_pack.py: data/packs/<tag>), the 40-block trunk view of a Qwen4 GGUF (bin/strata-prepare qwen4-trunk, stamped under the name of the Python tool it replaced: its output is the same, byte for byte)
+Setup prepares files once and reuses them for ever: the pack of a model (bin/strata-prepare iq-pack: data/packs/<tag>, stamped under the name of the Python tool it replaced), the 40-block trunk view of a Qwen4 GGUF (bin/strata-prepare qwen4-trunk, stamped under the name of the Python tool it replaced: its output is the same, byte for byte)
 and the drafter runtime (tools/mtp_rt.py: mtp-rt/).  "There" was the only test, so a pack written by an older tool (an old chat template, no `--compat-bf16`, an older layout)
 stayed for good, and only a complete uninstall made it again.
 

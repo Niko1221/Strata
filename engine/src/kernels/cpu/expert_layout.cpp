@@ -539,8 +539,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                     L.version = std::atoi(line.c_str() + sizeof tag - 1);
                     if (L.version > kExpertLayoutVersion) {
                         err = "native_experts.txt is v" + std::to_string(L.version) + "; this engine reads up to v" +
-                              std::to_string(kExpertLayoutVersion) + " (the pack was written by a newer tools/"
-                              "iq_pack.py: update the engine, or repack with this one)";
+                              std::to_string(kExpertLayoutVersion) + " (the pack was written by a newer bin/"
+                              "strata-prepare iq-pack: update the engine, or repack with this one)";
                         return false;
                     }
                 }
@@ -663,7 +663,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 #if defined(STRATA_HAVE_Q4S)
     if (L.version >= 6 && !L.sk) {   // v6 is the Q4S (sk) layout; any other v6 file is refused as a build without it refuses v6
         err = "native_experts.txt is v6 without any Q4S (sk) line; this engine reads up to v5 for such packs (the pack was written by a newer "
-              "tools/iq_pack.py: update the engine, or repack with this one)";
+              "bin/strata-prepare iq-pack: update the engine, or repack with this one)";
         return false;
     }
     if (L.sk) {
@@ -729,7 +729,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         }
         if (have && L.version < 5) {
             err = pack_dir + "/hadamard.txt exists but native_experts.txt is v" + std::to_string(L.version) +
-                  ": the pack is inconsistent (repack with tools/iq_pack.py)";
+                  ": the pack is inconsistent (repack with bin/strata-prepare iq-pack)";
             return false;
         }
         for (int64_t l = 0; l < n_layers; ++l) L.fmt[(size_t) l].layer = (int) l;

@@ -5851,7 +5851,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--native-head-gguf requires --stream-token\n");
         return 2;
     }
-    // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
+    // Plan v0.3 P6: where the experts live.  A native pack (bin/strata-prepare iq-pack: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
@@ -6744,7 +6744,7 @@ int main(int argc, char** argv) {
         ss.ple.w.norm_conv = (const float*) wnc->data;
         // The conv1d kernel reads F16, so this cast is a claim about the pack's storage.  A checkpoint that keeps
         // the tensor F32 (Q8_0, UD-Q4_K_XL) would hand the kernel the low halves of the f32 words - not an error,
-        // a plausible wrong layer-1 routing.  tools/iq_pack.py narrows it (index kind 3); a pack that did not is
+        // a plausible wrong layer-1 routing.  bin/strata-prepare iq-pack narrows it (index kind 3); a pack that did not is
         // refused here (#255, gopinath87607).  F16 is index kind 5 or 3 (F16InF32) in a native pack and kind 0
         // (verbatim 2-byte F16) in the canonical Q2_0 pack; BF16 (kind 4) has the same size and is not F16.
         const bool f16 = wc->kind == strata::core::WeightKind::F16InF32 ||
@@ -6752,7 +6752,7 @@ int main(int argc, char** argv) {
         if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
             std::fprintf(stderr, "strata generate: blk.1.ple_conv1d.weight is not stored as F16 (pack index kind %d, "
                                  "%llu B for %lld values); the PLE conv1d kernel reads F16 - repack with "
-                                 "tools/iq_pack.py\n",
+                                 "bin/strata-prepare iq-pack\n",
                          (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
             return false;
         }
@@ -9442,7 +9442,7 @@ int main(int argc, char** argv) {
 #endif
     if (o.mmap_experts) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
-        // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
+        // built with `bin/strata-prepare iq-pack --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
         // mode: the experts come from the file through the OS cache instead of a pinned copy in RAM, for a PC whose
         // GPU holds most of them but whose RAM cannot hold them all.
         // CS-T: a native pack without experts.bin maps the model's GGUF shards instead (native_experts.txt's spans,

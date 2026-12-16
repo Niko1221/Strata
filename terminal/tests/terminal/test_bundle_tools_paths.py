@@ -74,7 +74,7 @@ class ByPathToolsAreBundled(unittest.TestCase):
     def test_the_scan_finds_the_by_path_tools(self):
         # (a scan that finds nothing would make the next test pass for the wrong reason)
         refs = referenced_tools()
-        for name in ("tools/iq_pack.py", "tools/mtp_fetch.py"):
+        for name in ("tools/mtp_fetch.py", "tools/mtp_pack.py"):
             self.assertIn(name, refs)
         self.assertGreaterEqual(len(refs), 12)
 

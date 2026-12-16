@@ -2047,7 +2047,8 @@ class Runner:
             pack = hy4_flash.pack_path(s)
             if hy4_flash.missing_pack(pack):
                 self.emit("model", f"Preparing hy4-flash pack in {pack} from local GGUF…", 0)
-                p = self._spawn([self.python, str(cat.src / "tools/iq_pack.py"),
+                from strata_control import native_helpers
+                p = self._spawn([str(native_helpers.program("prepare")), "iq-pack",
                                  "--gguf", str(hy4_flash.model_file(s.model_path)), "--out", str(pack)], cwd=str(cat.src))
                 lines = []
                 for line in self._read_lines(p):
@@ -2058,7 +2059,7 @@ class Runner:
                         self.emit("model", line.rstrip(), None)
                 if p.wait():
                     raise LaunchError("hy4-flash pack preparation failed: " + "\n".join(lines),
-                                      "Check the pack path and install the Python dependencies from requirements.txt.")
+                                      "Check the pack path and that the model's GGUF file is whole.")
             cfg = hy4_flash.config(s, cat.src)
             path = cat.root / "strata-hy4-flash-q4_k_m.json"
             write_private(path, cfg)
@@ -2317,7 +2318,7 @@ class Runner:
 
     def prepare_pack(self, model_dir: Path, pack: Path, shards: list) -> None:
         """Build the pack an Intel Arc run needs from the GGUF files (the step setup.py runs for NVIDIA and AMD cards): setup.py --prepare-pack
-        runs tools/iq_pack.py on Strata's own GGUF reader (tools/strata_gguf.py), so nothing is downloaded. Takes seconds to a few minutes; the draft layer is not built."""
+        runs bin/strata-prepare iq-pack, so nothing is downloaded. Takes seconds to a few minutes; the draft layer is not built."""
         cat = self.catalog
         fam, model = self.s.family, self.s.model
         try:
@@ -2404,7 +2405,7 @@ class Runner:
                                   "See docs/INTEL_ARC.md.", 5)
             raise LaunchError("The installer cannot set up this graphics card yet, and the files Strata would need to write the settings itself are not all there: "
                               + "; ".join(problems) + ".",
-                              "Use model files that were prepared on this computer already (folder + pack): for an Intel Arc card the steps are in docs/INTEL_ARC.md (the Terminal carries tools/iq_pack.py for the pack). Or install on a computer with an NVIDIA or AMD card.", 5)
+                              "Use model files that were prepared on this computer already (folder + pack): for an Intel Arc card the steps are in docs/INTEL_ARC.md (the Terminal carries bin/strata-prepare for the pack). Or install on a computer with an NVIDIA or AMD card.", 5)
         path = cat.root / f"strata-{tag}.json"
         if s.custom_id:
             from strata_cli.launch import custom

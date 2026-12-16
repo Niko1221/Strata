@@ -1,0 +1,48 @@
+{
+  "note": "How a byte-level BPE tokenizer splits text before its merges, by the GGUF's tokenizer.ggml.pre: tools/strata_tokenizer.py splits with these rules, and the pack's tokenizer.json (bin/strata-prepare tokenizer) ships the pattern the engine splits with.",
+  "default": "qwen35",
+  "kinds": {
+    "qwen35": [
+      "qwen35",
+      "qwen4"
+    ],
+    "qwen2": [
+      "qwen2"
+    ],
+    "ling32": [
+      "ling32"
+    ],
+    "deepseek3": [
+      "hy_v4"
+    ],
+    "o200k": [
+      "o200k",
+      "o200k_base",
+      "gpt-4o",
+      "inkling",
+      "inkling2"
+    ]
+  },
+  "kind_prefixes": {
+    "deepseek": "deepseek3"
+  },
+  "ignore_merges": [
+    "o200k",
+    "o200k_base",
+    "gpt-4o",
+    "inkling",
+    "inkling2",
+    "qwen4"
+  ],
+  "patterns": {
+    "qwen35": "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "qwen2": "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "ling32": "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
+    "o200k": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "deepseek3": [
+      "\\p{N}{1,3}",
+      "[一-龥぀-ゟ゠-ヿ]+",
+      "[!\\\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+    ]
+  }
+}

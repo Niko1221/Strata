@@ -25,7 +25,7 @@ terminal/bin/strata-prepare qwen4-trunk \
     --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
     --out  qwen4-35b-a3b-trunk40.gguf
 
-python terminal/tools/iq_pack.py \
+terminal/bin/strata-prepare iq-pack \
     --gguf qwen4-35b-a3b-trunk40.gguf --out pack-trunk40 --compat-bf16
 ```
 
@@ -374,7 +374,7 @@ FF 512, every gate/up x down pair of the two files) are `native_expert_parity_q4
 An engine without IQ1_S expert kernels can still read the IQ2_S file if `strata-prepare qwen4-trunk --iq1s-as-iq1m` writes the six IQ1_S tensors as
 IQ1_M with the same values (opt-in, #8498; the shipped engine needs no flag).
 
-**Preparing them** is the steps of section 2: the trunk view (`strata-prepare qwen4-trunk`, the MTP block `blk.40` is left out), `iq_pack.py --compat-bf16`,
+**Preparing them** is the steps of section 2: the trunk view (`strata-prepare qwen4-trunk`, the MTP block `blk.40` is left out), `strata-prepare iq-pack --compat-bf16`,
 the uniform 40 x 256 expert profile.  Control does this at install for the builds `GSQ-RCO-IQ2_S`, `GSQ-RCO-IQ3_XXS` and `GSQ-RCO-IQ3_S` (and the abliterated versions below).
 
 **The draft layer is in the file.**  `blk.40` (Q4_K matrices, F32 norms, 0.49 GB) is the MTP block of the base model and is the same in all three files.

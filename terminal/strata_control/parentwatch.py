@@ -3,7 +3,7 @@
 The app host starts Control programs that download and pack for minutes (`strata update`, `strata drafting fetch`, the picture reader's
 fetch) with STRATA_EXIT_WITH_PARENT=1. When the app quits, the host stops them; this is the second line for the case where the host itself
 is gone without saying so (killed, crashed): the program notices its parent has ended and stops instead of writing on for minutes.
-tools/exit_with_parent.py is the same code for the preparation tools under tools/ (they cannot import strata_control).
+The preparation programs follow the same rule (bin/strata-prepare; tools/mtp_fetch.py has its own copy: the tools under tools/ cannot import strata_control).
 """
 from __future__ import annotations
 

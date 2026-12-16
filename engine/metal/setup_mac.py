@@ -9,7 +9,7 @@ What it does, each step skipped when it is already done:
   3. installs the Python packages into .venv (cmake and ninja come from pip, just before step 4: no Homebrew, no sudo)
   4. builds the Metal engine from source: metal-cpp (Apple's headers) and the vendored ggml (third_party/strata-ggml)
   5. downloads the model (setup.py's downloader: resumable, the pinned revision)
-  6. prepares the model: the native pack (tools/iq_pack.py) and the MTP draft layer (tools/mtp_fetch.py, mtp_pack.py)
+  6. prepares the model: the native pack (bin/strata-prepare iq-pack) and the MTP draft layer (tools/mtp_fetch.py, mtp_pack.py)
   7. writes strata-<model>.json and run-<model>.sh with the Metal defaults (--spec 2, the Q8_0 hyper-connection
      read) and starts the server (serve/server.py), the same as on a PC
 
@@ -560,8 +560,8 @@ def main(argv=None) -> int:
     else:
         shards = files
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
-        S.run([sys.executable, str(ROOT.parent / "terminal" / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
-               *fam.get("pack_args", [])], env=env)   # Unsloth: --compat-bf16 (the host's copies; the GPU reads the file)
+        S.run(S.prepare_command("iq-pack", "--gguf", str(shards[0]), "--out", str(pack), *fam.get("pack_args", [])),
+              env=env)   # Unsloth: --compat-bf16 (the host's copies; the GPU reads the file)
     S.ok(f"model prepared: {pack}")
     prep_lock.unlink(missing_ok=True)
     mtp = (S.find_in(roots, "mtp/mtp-q2_0.gguf") or data / "mtp" / "mtp-q2_0.gguf").parent

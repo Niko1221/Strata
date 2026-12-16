@@ -13,7 +13,7 @@
 //                                                folded expert against the UNROTATED float expert (W x) and that
 //                                                skipping the rotation is caught
 //   native_hadamard_test --pack <dir> --gguf <file> [layer expert]...   real experts of a prism.hadamard GGUF
-//                                                (Gyro-S / Gyro-M) through the pack tools/iq_pack.py made of it
+//                                                (Gyro-S / Gyro-M) through the pack bin/strata-prepare iq-pack made of it
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -199,7 +199,7 @@ int synthetic(int gu_type, int d_type) {
 }
 
 // A real expert, the pack's loader path: expert_layout_load(<pack>) reads native_experts.txt v5 + hadamard.txt (from
-// tools/iq_pack.py), and the layer's NativeFmt is what the engine's CPU pool would use.  (The signs come from the
+// bin/strata-prepare iq-pack), and the layer's NativeFmt is what the engine's CPU pool would use.  (The signs come from the
 // pack: strata::GgufFile keeps only the first 64 items of a metadata array, so it cannot read sign_values.)
 int real(const char* pack, const char* path, int layer, int expert) {
     std::string err;

@@ -85,7 +85,7 @@ class StepWords(unittest.TestCase):
                                         "  > python tools/strata_pack.py build --gguf x --out y --skip-hash --force"]
         self.assertEqual(prog(lines)[1:], ("Packing the model's experts for your processor (one time, a few minutes)", "pack"))
         self.assertEqual(prog(lines + ["  > python tools/pack_index.py --pack y"])[1], "Indexing the packed experts")
-        self.assertEqual(prog(lines + ["  > python tools/strata_tokenizer.py --gguf x --out y"])[1], "Preparing the tokenizer")
+        self.assertEqual(prog(lines + ["  > /x/bin/strata-prepare tokenizer --gguf x --out y"])[1], "Preparing the tokenizer")
 
     def test_step_six_the_draft_layer_download_then_its_preparation(self):
         fetch = ["  [ok] model prepared: y", "  The MTP draft layer (speculative decoding, ~2x faster output) comes from the original Qwen checkpoint:",
@@ -111,7 +111,7 @@ class StepWords(unittest.TestCase):
     def test_step_six_claims_preparation_only_while_it_runs(self):
         # 0.2.14.1 check (M5 Max): "Preparing your model for Strata (one time)" on every launch, also a 4-5 s restart with the model prepared
         self.assertEqual(prog(HEAD + STEP5 + STEP6)[1:], ("The model files are on this computer; checking them", "verify"))
-        self.assertEqual(prog(HEAD + STEP5 + STEP6 + ["  > python tools/iq_pack.py --gguf x --out y"])[1:],
+        self.assertEqual(prog(HEAD + STEP5 + STEP6 + ["  > /x/bin/strata-prepare iq-pack --gguf x --out y"])[1:],
                          ("Preparing the model data for the engine (one time)", "pack"))
         self.assertEqual(prog(HEAD + STEP5 + STEP6 + ["  > python tools/strata_pack.py --gguf x --out y"])[2], "pack")
 
@@ -121,7 +121,7 @@ class StepWords(unittest.TestCase):
 
     def test_low_memory_mode_packing(self):
         lines = HEAD + STEP5 + STEP6 + ["  Writing the experts into one file for the low-memory mode (one time, 80 GB) ...",
-                                        "  > python tools/iq_pack.py --gguf x --out y --experts-bin"]
+                                        "  > /x/bin/strata-prepare iq-pack --gguf x --out y --experts-bin"]
         self.assertEqual(prog(lines)[1], "Packing the experts into one file for low-memory mode (one time)")
 
     def test_the_last_step(self):
@@ -129,7 +129,7 @@ class StepWords(unittest.TestCase):
         self.assertEqual(prog(lines)[1:], ("Saving the model's settings", "settings"))
 
     def test_the_heading_is_found_even_after_hundreds_of_tool_lines(self):
-        lines = HEAD + STEP5 + STEP6 + ["  > python tools/iq_pack.py --gguf x --out y"] + [f"  layer {i}/40" for i in range(900)]
+        lines = HEAD + STEP5 + STEP6 + ["  > /x/bin/strata-prepare iq-pack --gguf x --out y"] + [f"  layer {i}/40" for i in range(900)]
         self.assertEqual(prog(lines)[2], "pack")
 
     def test_no_step_yet(self):

@@ -2,7 +2,7 @@
 // reads, as plain code so it can be tested without a GPU (metal/tests/ple_conv_kw_test.cpp).
 //
 // The kernel reads half.  An F16 tensor is used in place; F32 (Unsloth's UD-IQ3_XXS and up, Q8_0) and BF16 (Unsloth's
-// UD-IQ1_S / IQ1_M / Q2_0 / IQ2_XS / Q2_K_XL) are narrowed at load with round-to-nearest-even, as tools/iq_pack.py does
+// UD-IQ1_S / IQ1_M / Q2_0 / IQ2_XS / Q2_K_XL) are narrowed at load with round-to-nearest-even, as bin/strata-prepare iq-pack does
 // for the host's pack.  Before #5387 only F32 was narrowed: a BF16 tensor was read as F16 bits (BF16 1.0 = 0x3F80 reads
 // as F16 1.875) and the Metal engine wrote garbage from the first token (#5416, #5818); the CUDA / HIP / SYCL engines
 // read the pack's F16 copy and were not affected.  Any other type is refused at load instead of being misread.

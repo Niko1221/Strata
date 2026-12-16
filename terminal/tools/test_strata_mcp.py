@@ -40,7 +40,7 @@ def main():
     for pct in (10, 20, 30):
         print(f"\r  model.gguf:  {pct * 0.5:.2f} / 50.00 GB ({pct}%)   ", end="", flush=True)
     print(flush=True)
-    if (root / "packer").exists():                  # setup.py -> tools/iq_pack.py: a grandchild that writes on its own for minutes
+    if (root / "packer").exists():                  # setup.py -> bin/strata-prepare iq-pack: a grandchild that writes on its own for minutes
         import subprocess
         pk = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
         (root / "packer.pid").write_text(str(pk.pid))
@@ -500,7 +500,7 @@ class Install(FakeRoot):
 
     def test_cancel_ends_the_packer_setup_started(self):
         """A quit during "Prepare and load" cancels the install; the model packer (a grandchild of the job) must end with it, and its half-written files
-        are left for the next run to resume (iq_pack writes experts.bin.tmp + a sidecar and renames only when complete)."""
+        are left for the next run to resume (strata-prepare iq-pack writes experts.bin.tmp + a sidecar and renames only when complete)."""
         (self.root / "slow").write_text("")
         (self.root / "packer").write_text("")
         res, err = self.call("strata_install", {"family": "coder", "confirm": True})

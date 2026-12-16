@@ -5,7 +5,7 @@ skipped the MTP layer and Control started the engine with `--draft dflash2 --dra
 ("it needs a native pack; there is no MTP to draft instead, so the start ends here").
 
 Auto is the MTP on a canonical pack, in setup (canonical=) and at the start (``--pack`` in the engine arguments), and the MTP is not replaced by DFlash2 as a stand-in
-either.  Nothing else moves: Q2_0 on an AVX2 CPU gets a native pack (iq_pack writes native_experts.txt) and keeps DFlash2; DFlash2 asked for by name is the person's choice;
+either.  Nothing else moves: Q2_0 on an AVX2 CPU gets a native pack (strata-prepare iq-pack writes native_experts.txt) and keeps DFlash2; DFlash2 asked for by name is the person's choice;
 gfx1201 keeps its MTP (AUTO_MTP).
 """
 from __future__ import annotations
@@ -35,7 +35,7 @@ class Packs(unittest.TestCase):
         self.canon.mkdir()
         (self.canon / "experts.bin").write_bytes(b"e")
         (self.canon / "index.txt").write_text("i")
-        self.native = self.root / "native"            # setup's AVX2 Q2_0 pack (tools/iq_pack.py): native_experts.txt, no experts.bin needed
+        self.native = self.root / "native"            # setup's AVX2 Q2_0 pack (bin/strata-prepare iq-pack): native_experts.txt, no experts.bin needed
         self.native.mkdir()
         (self.native / "native_experts.txt").write_text("x")
         self.native_bin = self.root / "native_bin"    # the low-RAM mode's native pack: experts.bin AND native_experts.txt

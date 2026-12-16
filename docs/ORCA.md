@@ -13,7 +13,7 @@ not an installer menu entry, and there is no `--family orca` command.
 ## How it works
 
 The model has Strata's Qwen4Exp geometry. Ordinary quantization also compresses the hyperconnection, small attention
-and PLE projections, which Strata's kernels read as BF16. `terminal/tools/iq_pack.py --compat-bf16` expands only those
+and PLE projections, which Strata's kernels read as BF16. `terminal/bin/strata-prepare iq-pack --compat-bf16` expands only those
 projections, rounding to BF16 with nearest-even. This adds rounding relative to the GGUF's dequantized weights. It does
 not recover the original BF16 checkpoint or its quality.
 
@@ -26,7 +26,7 @@ split shards must finish downloading before packing. Pass the snapshot filename,
 Python needs numpy and regex. The pack tools carry their own GGUF reader and writer.
 
 ```sh
-terminal/.venv/bin/python terminal/tools/iq_pack.py \
+terminal/bin/strata-prepare iq-pack \
   --gguf /path/to/Qwen3.8-Flash-Next-Uncensored-IQ3_XXS-00001-of-00002.gguf \
   --out packs/orca-iq3_xxs --compat-bf16
 ```
@@ -87,7 +87,7 @@ vision is not configured.
 - IQ3_XXS is the only validated Orca quantization.
 - IQ3_M uses Q5_0 expert down matrices, which the native GPU expert path does not support.
 - The installer model menu does not list this model.
-- Packing tests: `terminal/.venv/bin/python -m unittest discover -s tools -p test_iq_pack.py`.
+- Packing tests: `cargo test -p strata-prepare` in `terminal/crates`, and `terminal/.venv/bin/python -m unittest discover -s tools -p test_iq_pack.py`.
 
 ## History / older measurements
 

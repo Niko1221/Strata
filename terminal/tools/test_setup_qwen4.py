@@ -642,7 +642,7 @@ class GgufBuild(unittest.TestCase):
                     raise SystemExit(1)
                 if tool == "qwen4-trunk":
                     out.write_bytes(b"trunk")
-                elif tool == "iq_pack.py":
+                elif tool == "iq-pack":
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
                     (out / "native_experts.txt").write_text("x", encoding="utf-8")
@@ -842,7 +842,7 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(cfg[qwen4_family.MTP_MODE_KEY], "auto")
         self.assertEqual(cfg["tokenizer"], str(root / "data" / "packs" / "qwen4-35b-a3b-ud-q4_k_xl" / "tokenizer"))
         tools = [tool_of(c) for c in ran]
-        self.assertEqual(tools, ["qwen4-trunk", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])          # the BF16 route, in order
+        self.assertEqual(tools, ["qwen4-trunk", "iq-pack", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])          # the BF16 route, in order
         self.assertEqual(ran[2][ran[2].index("--repo") + 1], f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/")      # the PINNED revision, public Hugging Face
         self.assertIn("q8_0", ran[3])
         self.assertFalse((root / "models" / "qwen4-35b-a3b" / qwen4_family.GGUF_MTP_WORKDIR).exists())                       # the fetched tensors are removed once the runtime is built
@@ -875,7 +875,7 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "int8")                            # int8 K/V like UD-Q4_K_XL
                 self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "2")
                 tools = [tool_of(c) for c in ran]
-                self.assertEqual(tools, ["qwen4-trunk", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
+                self.assertEqual(tools, ["qwen4-trunk", "iq-pack", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
                 self.assertEqual(ran[0][2:], ["--gguf", str(folder / qwen4_family.GGUF_QUANTS[quant]["shard1"][0]), "--out", str(trunk)])
                 self.assertEqual(ran[1][ran[1].index("--gguf") + 1], str(trunk))
                 self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader

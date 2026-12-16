@@ -1114,7 +1114,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                     }
                     ref::dequant(x.type, src, tmp.data(), ne);
                     // a Q6_K / IQ4_NL matrix (Gyro) goes through BF16 first: the form the pack gives the CUDA engine
-                    // (tools/iq_pack.py --compat-bf16), so the Q8_0 copy below is made from the same numbers
+                    // (bin/strata-prepare iq-pack --compat-bf16), so the Q8_0 copy below is made from the same numbers
                     if (x.type != ref::BF16)
                         for (uint64_t i = 0; i < ne; ++i) tmp[i] = ref::bf16_to_f32(ref::f32_to_bf16(tmp[i]));
                     ref::quantize_q8_0(tmp.data(), ne, Q8_.as<uint8_t>() + q8off_[names[i]]);
@@ -1142,7 +1142,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     ple_on_ = ss.ple.ready() && f_.find("blk.1.ple_key.weight") != nullptr;
     // ple_conv_add reads F16.  F32 (Unsloth's UD-IQ3_XXS and up, Q8_0) and BF16 (Unsloth's UD-IQ1_S / IQ1_M / Q2_0 /
-    // IQ2_XS / Q2_K_XL and their BF16 file) are narrowed here, as tools/iq_pack.py does for the host's pack; a BF16 tensor
+    // IQ2_XS / Q2_K_XL and their BF16 file) are narrowed here, as bin/strata-prepare iq-pack does for the host's pack; a BF16 tensor
     // read as F16 gave garbage from the first token on Metal only (the CUDA / HIP / SYCL engines read the pack's copy).
     // The rule is ple_conv_kw.h (tested without a GPU: metal/tests/ple_conv_kw_test.cpp).
     if (ple_on_) {

@@ -9,7 +9,7 @@
 // Skipping it on any path (CPU or GPU, decode or prompt) gives plausible-looking garbage, so a pack that carries
 // rotated experts is refused by an engine path that cannot apply it.
 //
-// tools/iq_pack.py reads the metadata and writes `<pack>/hadamard.txt` (and native_experts.txt v5, so an engine
+// bin/strata-prepare iq-pack reads the metadata and writes `<pack>/hadamard.txt` (and native_experts.txt v5, so an engine
 // older than this refuses the pack).  The format:
 //
 //   # strata hadamard v1 ...                      (comment lines start with #)

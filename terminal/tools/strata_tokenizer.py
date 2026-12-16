@@ -50,6 +50,10 @@ def bytes_to_unicode() -> dict[int, str]:
 BYTE_TO_UNICODE = bytes_to_unicode()
 UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
 
+# The split rules, by tokenizer.ggml.pre: data/tokenizer_split.json, which bin/strata-prepare reads too (it ships the pattern in the pack's
+# tokenizer.json for the engine).
+_SPLIT = json.loads((pathlib.Path(__file__).resolve().parents[1] / "data" / "tokenizer_split.json").read_text(encoding="utf-8"))
+
 # The `qwen35` pre-tokenizer, transcribed from the ORACLE rather than from the family resemblance:
 # `.ref/llama.cpp/src/llama-vocab.cpp` L396, `case LLAMA_VOCAB_PRE_TYPE_QWEN35`.  The commented-out line
 # above it is the `tokenizer.json` original, and llama.cpp's active version differs from it - it spells the
@@ -60,48 +64,22 @@ UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
 # Writing the QWEN3 pattern for `qwen35` looks right, round-trips perfectly, and is wrong: a combining mark
 # is `\p{M}`, so without it the mark gets swallowed into the following punctuation run and a token like `_j`
 # never forms.  It cost 3 strings out of 1875 and only `tokenize_oracle_check` could see it.
-
-QWEN35_PATTERN = (
-    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
-    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
-    r"|\p{N}"
-    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*"
-    r"|\s*[\r\n]+"
-    r"|\s+(?!\S)"
-    r"|\s+"
-)
-
+QWEN35_PATTERN = _SPLIT["patterns"]["qwen35"]
 
 # The `deepseek-v3` pre-tokenizer (DeepSeek-V3 / V4.1; llama.cpp LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM, the same regex list as
 # JoyAI and Hunyuan-dense).  UNLIKE the single-pattern families it is a SEQUENCE: each pattern splits the pieces the
 # one before it left (a span a pattern does not match stays a piece of its own), so digits (runs of 1..3) and CJK
 # runs are cut out before the general word / punctuation / whitespace pattern sees the rest.
-# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") splits like the deepseek3 sequence; no other name is added here (a model whose pre-tokenizer
+# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") splits like the deepseek3 sequence; no other name is added (a model whose pre-tokenizer
 # is another type is still refused with its name).
-DEEPSEEK3_PRES = ("hy_v4",)
-
-DEEPSEEK3_PATTERNS = (
-    r"\p{N}{1,3}",
-    "[一-龥぀-ゟ゠-ヿ]+",
-    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
-    r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-)
-
+DEEPSEEK3_PRES = tuple(_SPLIT["kinds"]["deepseek3"])
+DEEPSEEK3_PATTERNS = tuple(_SPLIT["patterns"]["deepseek3"])
 
 # Inkling-2-Mini pre-tokenizer: o200k regex before byte-level BPE with ignore_merges.
-O200K_PATTERN = (
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-    r"|\p{N}{1,3}"
-    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
-    r"|\s*[\r\n]+"
-    r"|\s+(?!\S)"
-    r"|\s+"
-)
-O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
+O200K_PATTERN = _SPLIT["patterns"]["o200k"]
+O200K_PRES = tuple(_SPLIT["kinds"]["o200k"])
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
-IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
-
+IGNORE_MERGES_PRES = tuple(_SPLIT["ignore_merges"])
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
 # `.ref`-equivalent src/llama-vocab.cpp L391-398, fetched master 2026-11-12).  It is the `qwen35` pattern
@@ -110,23 +88,12 @@ IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 # to round-tripping on ASCII-shaped text - so the rule is transcribed, not inferred, and the pack's own
 # tokenizer is checked against the HF oracle's ids.  llama.cpp maps the names `qwen2`, `deepseek-r1-qwen`,
 # `kormo` and `f2llmv2` to this one rule; only names we have round-tripped are claimed here.
-QWEN2_PATTERN = (
-    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
-    r"|[^\r\n\p{L}\p{N}]?\p{L}+"
-    r"|\p{N}"
-    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
-    r"|\s*[\r\n]+"
-    r"|\s+(?!\S)"
-    r"|\s+"
-)
-
+QWEN2_PATTERN = _SPLIT["patterns"]["qwen2"]
 
 # Ling-3.2-Air's pre-tokenizer: ONE Split, copied from the model's tokenizer.json (Section 0 of the .strata file).  It is the qwen2 rule spelled with possessive quantifiers
 # (`?+`, `++`) and a single `[\r\n]` after `\s*`: the same pieces (the possessive forms only forbid a backtrack that could not match anyway).  Checked piece for piece against
 # the Hugging Face `tokenizers` package (terminal/tools/test_ling32_tokenizer_convert.py).  The tokenizer.json's normalizer is NFC: Tokenizer(normalizer="nfc").
-LING32_PATTERN = (
-    r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"
-)
+LING32_PATTERN = _SPLIT["patterns"]["ling32"]
 
 
 def _sequence_findall(patterns, text: str) -> list[str]:
@@ -153,21 +120,17 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
-    None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
-    p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p in ("qwen35", "qwen4"):
-        # llama.cpp maps "qwen4" to the same LLAMA_VOCAB_PRE_TYPE_QWEN35 rule as "qwen35" (src/llama-vocab.cpp,
-        # tokenizer_pre == "qwen4"); only ignore_merges differs, and Tokenizer sets that from `pre`.
-        return "qwen35"
-    if p == "qwen2":
-        return "qwen2"
-    if p == "ling32":
-        return "ling32"
-    if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
-        return "deepseek3"
-    if p in O200K_PRES:
-        return "o200k"
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "ling32", "deepseek3",
+    "o200k", or None for a type this file does not know (data/tokenizer_split.json).  An empty or missing value is the qwen35 default, as it always was.
+    llama.cpp maps "qwen4" to the same LLAMA_VOCAB_PRE_TYPE_QWEN35 rule as "qwen35" (src/llama-vocab.cpp, tokenizer_pre == "qwen4"); only
+    ignore_merges differs, and Tokenizer sets that from `pre`."""
+    p = _SPLIT["default"] if pre is None or pre == "" else str(pre)
+    for kind, names in _SPLIT["kinds"].items():
+        if p in names:
+            return kind
+    for prefix, kind in _SPLIT["kind_prefixes"].items():
+        if p.startswith(prefix):
+            return kind
     return None
 
 
@@ -625,40 +588,7 @@ class PromptEncoder:
             self.entries = [e for e in self.entries if e[2] != ids]
 
 
-# ------------------------------------------------------------------ the pack's tokenizer/ directory
-def extract(gguf_path, out_dir) -> dict:
-    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
-    out = pathlib.Path(out_dir) / "tokenizer"
-    out.mkdir(parents=True, exist_ok=True)
-    tk = Tokenizer.from_gguf(gguf_path)
-    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
-    cfg = {
-        "model": "gpt2",
-        "pre": tk.pre,
-        "vocab_size": len(tk.tokens),
-        "n_merges": len(tk.ranks),
-        "special_ids": tk.special_ids,
-        "add_bos_token": False,
-        "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
-        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
-        # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
-    }
-    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
-                                              sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")
-    (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
-    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
-    # the model's own chat template: fine-tunes change it (Swift 1.5 differs from Qwen3.8-Flash-Next's)
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-    from gguf_reader import GGUFFile
-    tpl = GGUFFile(pathlib.Path(gguf_path)).metadata.get("tokenizer.chat_template")
-    if tpl:
-        (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
-    return cfg
-
-
+# ------------------------------------------------------------------ the pack's tokenizer/ directory (of a GGUF: bin/strata-prepare tokenizer)
 def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> dict:
     """extract() for a model shipped as official HF files (tokenizer.json + chat_template.jinja), no GGUF."""
     out = pathlib.Path(out_dir) / "tokenizer"
@@ -689,32 +619,26 @@ def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, i
 
 
 def main() -> int:
+    """Round-trips a corpus through the GGUF's tokenizer (the pack's tokenizer/ directory is written by bin/strata-prepare tokenizer)."""
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--check", action="store_true", help="round-trip a corpus and report")
     args = ap.parse_args()
-    cfg = extract(args.gguf, args.out)
-    print("tokenizer/: vocab %d, merges %d, pre %s, specials %s"
-          % (cfg["vocab_size"], cfg["n_merges"], cfg["pre"], cfg["special_ids"]))
-    if args.check:
-        tk = Tokenizer.from_gguf(args.gguf)
-        corpus = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb",
-                  "def f(x):\n\treturn x  # comment\n", "\u4f60\u597d\uff0c\u4e16\u754c", "\u0645\u0631\u062d\u0628\u0627",
-                  "\U0001f600\U0001f680\U0001f1fa\U0001f1f8", "e\u0301\u0301 combining", "\x00\x01\x7f control",
-                  "\u00a0non-breaking\u00a0space", "1234567890", "MixedCASE_and-dashes", "\r\n\r\n", "\u2028\u2029",
-                  "x" * 5000]
-        bad = 0
-        for s in corpus:
-            ids = tk.encode(s)
-            back = tk.decode(ids)
-            if back != s:
-                print("  *** ROUND TRIP FAILED *** %r -> %d ids -> %r" % (s[:40], len(ids), back[:40]))
-                bad += 1
-        print("round trip: %d strings, %d failed" % (len(corpus), bad))
-        return 0 if bad == 0 else 1
-    return 0
+    tk = Tokenizer.from_gguf(args.gguf)
+    corpus = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb",
+              "def f(x):\n\treturn x  # comment\n", "\u4f60\u597d\uff0c\u4e16\u754c", "\u0645\u0631\u062d\u0628\u0627",
+              "\U0001f600\U0001f680\U0001f1fa\U0001f1f8", "e\u0301\u0301 combining", "\x00\x01\x7f control",
+              "\u00a0non-breaking\u00a0space", "1234567890", "MixedCASE_and-dashes", "\r\n\r\n", "\u2028\u2029",
+              "x" * 5000]
+    bad = 0
+    for s in corpus:
+        ids = tk.encode(s)
+        back = tk.decode(ids)
+        if back != s:
+            print("  *** ROUND TRIP FAILED *** %r -> %d ids -> %r" % (s[:40], len(ids), back[:40]))
+            bad += 1
+    print("round trip: %d strings, %d failed" % (len(corpus), bad))
+    return 0 if bad == 0 else 1
 
 
 if __name__ == "__main__":

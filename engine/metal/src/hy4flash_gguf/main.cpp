@@ -245,7 +245,7 @@ void usage(const char* exe) {
         "  %s --native MODEL-00001-of-00002.gguf [--pack DIR] [--context N] [--dry-run]\n"
         "\n"
         "  --native, --model PATH   the model's shard 1; the other shards are found beside it\n"
-        "  --pack DIR               the pack from tools/iq_pack.py.  The engine reads engram_token_map.bin\n"
+        "  --pack DIR               the pack from bin/strata-prepare iq-pack.  The engine reads engram_token_map.bin\n"
         "                           from it, so it is a run-time dependency of the forward pass\n"
         "  --context N              positions to reserve (default %d, this build's limit %d)\n"
         "  --dry-run                read the headers and print the plan; read no weights\n"
@@ -501,7 +501,7 @@ int main(int argc, char** argv) {
                         n / 4 == m.geo.vocab_size ? "" : " (NOT vocab_size: the map is another model's)");
         } else {
             std::fprintf(stderr, "strata_hy4_flash_metal: %s has no engram_token_map.bin (build the pack with "
-                                 "tools/iq_pack.py)\n", pack);
+                                 "bin/strata-prepare iq-pack)\n", pack);
             return 2;
         }
     }

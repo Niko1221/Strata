@@ -15,6 +15,7 @@ anything reaching for the internet fails loudly. It then checks, through the bun
     fetch.sha256(setup.py)        bin/strata-fetch must hash a file for the Python code (setup checks its downloads there)
     fetch.single(...)             bin/strata-fetch must download a file from this computer (setup's and the updater's downloads)
     strata-prepare qwen4-trunk    bin/strata-prepare must write the trunk view of a tiny qwen4exp file (setup's preparation of the Qwen4 GGUF builds)
+    strata-prepare iq-pack        bin/strata-prepare must write the pack of a tiny model: its index, expert table and tokenizer (setup's step 6)
     strata doctor                 read-only inventory
     strata profile list           saved profiles (none in a clean profile)
     strata serve --engine mock    the server on the scripted engine: /health, /v1/models and a chat answer
@@ -221,6 +222,21 @@ def main() -> int:
         prepare = root / "bin" / ("strata-prepare.exe" if os.name == "nt" else "strata-prepare")
         r = run([str(prepare), "qwen4-trunk", "--gguf", str(model), "--out", str(trunk)], env, root) if r["rc"] == 0 else r
         check("bin/strata-prepare writes a trunk view", r["rc"] == 0 and "1 tensors, trunk 1 (+1 MTP left out), 8 splits" in r["stdout"] and trunk.is_file(),
+              rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
+
+        # a one-layer model with a tokenizer: the pack's index, its expert table and its tokenizer/
+        tiny = ("import sys, numpy as np\nsys.path.insert(0, 'tools')\nimport strata_gguf as g\nV = g.GGUFValueType\n"
+                "w = g.GGUFWriter(sys.argv[1], arch='qwen35moe')\nw.add_key_value('tokenizer.ggml.model', 'gpt2', V.STRING)\n"
+                "w.add_key_value('tokenizer.ggml.tokens', ['a', 'b', 'ab'], V.ARRAY, V.STRING)\n"
+                "w.add_key_value('tokenizer.ggml.merges', ['a b'], V.ARRAY, V.STRING)\n"
+                "w.add_tensor('blk.0.ffn_gate_inp.weight', np.zeros((2, 32), np.float32))\n"
+                "for r in ('gate', 'up', 'down'):\n    w.add_tensor('blk.0.ffn_%s_exps.weight' % r, np.zeros((2, 2, 32), np.float32))\n"
+                "w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()\n")
+        model, pack = sandbox / "tiny-moe.gguf", sandbox / "tiny-pack"
+        r = run([str(python), "-c", tiny, str(model)], env, root)
+        r = run([str(prepare), "iq-pack", "--gguf", str(model), "--out", str(pack)], env, root) if r["rc"] == 0 else r
+        check("bin/strata-prepare writes a pack", r["rc"] == 0 and "tokenizer/: vocab 3, merges 1" in r["stdout"]
+              and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file(),
               rc=r["rc"], output=r["stdout"].strip()[-300:], stderr=r["stderr"].strip()[-300:])
 
         r = run([*strata, "doctor"], env, root)

@@ -1,7 +1,7 @@
 """qwen4_strata_pack_fix.py PACKDIR [--q4s --strata FILE] - make the engine pack of a converted Qwen4 .strata GGUF (qwen4_strata_to_gguf.py) pass the engine's layout check.
 
 Default mode (no --q4s flag; Mac Metal path, byte-identical):
-The converted GGUF carries tiny placeholder expert tensors (the routed experts stay in the .strata and are read by the Metal window), so iq_pack writes
+The converted GGUF carries tiny placeholder expert tensors (the routed experts stay in the .strata and are read by the Metal window), so strata-prepare iq-pack writes
 native_experts.txt with the placeholders' blob size (432 B).  The engine's layout loader checks each layer's blob against the size its formats make for
 the compiled shape (Q4_K gate/up/down, 2048 x 512: 1,769,472 B) and wants the layers contiguous; this rewrites those two columns.  The offsets into
 the GGUF stay as written (nothing reads them: check_experts_gguf accepts a GGUF with the key qwen4exp.strata_experts).

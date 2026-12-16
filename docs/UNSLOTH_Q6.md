@@ -41,7 +41,7 @@ Formats, read from the shard headers with `terminal/tools/gguf_reader.py`:
   `native_experts.txt` v4 handles shards whose boundaries cut through a layer.
 - **Everything else.** Attention and shared-expert projections, SSM, hyper-connections, the PLE key/value, the token
   embedding and the output head are Q8_0, or F32/BF16 where the engine reads floats. This is the same pattern
-  [UD-Q4_K_XL](UNSLOTH_Q4.md) handles with `terminal/tools/iq_pack.py --compat-bf16`.
+  [UD-Q4_K_XL](UNSLOTH_Q4.md) handles with `terminal/bin/strata-prepare iq-pack --compat-bf16`.
 - **The PLE table** (`per_layer_token_embd.weight`, [160, 320001536]) is **Q8_0**, in its own shard 3. A row is 5 blocks
   of 32 elements at 34 bytes, 170 bytes in all, and the whole table is 54.4 GB (UD-Q4_K_XL's IQ4_NL table is 28.8 GB).
   The engine reads Q8_0 rows natively. The FP8 table of [tools/ple_fp8_pack.py](../terminal/tools/ple_fp8_pack.py) needs the
@@ -56,7 +56,7 @@ Q6_K gate/up costs 210 bytes per 256 elements, against Q4_K's 144, so the routed
 Same workflow as [UD-Q4_K_XL](UNSLOTH_Q4.md#the-pack-by-hand), from the repository root:
 
 ```sh
-terminal/.venv/bin/python terminal/tools/iq_pack.py \
+terminal/bin/strata-prepare iq-pack \
   --gguf /path/to/Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf \
   --out packs/ud-q6_k_xl --compat-bf16
 ```

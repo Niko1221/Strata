@@ -421,8 +421,8 @@ class ControlMode(unittest.TestCase):
         self.assertEqual(args[args.index("--max-context") + 1], "8192")
         self.assertEqual(cfg["env"], {"STRATA_METAL_STREAM": "1"})
         self.assertEqual(cfg["tokenizer"], str(self.data / "packs" / "q2_0" / "tokenizer"))
-        self.assertEqual(len(ran), 1, "only the pack is made (tools/iq_pack.py): no draft layer, no build")
-        self.assertTrue(ran[0][1].endswith("iq_pack.py"))
+        self.assertEqual(len(ran), 1, "only the pack is made (bin/strata-prepare iq-pack): no draft layer, no build")
+        self.assertEqual(ran[0][1], "iq-pack")
         self.assertFalse((ROOT / "build-metal").exists() and any((ROOT / "build-metal").glob("*.stamp")))
 
     def test_a_model_without_a_draft_layer_is_said_on_a_streaming_mac_too(self):
@@ -487,7 +487,7 @@ class ControlMode(unittest.TestCase):
         self.assertEqual(cfg["backend"], "metal")
         self.assertEqual(cfg["env"], {"STRATA_METAL_STREAM": "1"}, "29.7 GB of weights stream on a 32 GB Mac")
         self.assertNotIn("--mtp", args)
-        self.assertTrue(ran[0][1].endswith("iq_pack.py"))
+        self.assertEqual(ran[0][1], "iq-pack")
         self.assertIn("--compat-bf16", ran[0], "Gyro's pack converts the small Q6_K / Q5_K tensors (docs/GYRO.md)")
         self.assertEqual(cfg["tokenizer"], str(self.data / "packs" / "gyro-gyro-s" / "tokenizer"))
 
@@ -569,7 +569,7 @@ class MacAppUnsloth(unittest.TestCase):
                 self.assertEqual(repack[repack.index("--shard1") + 1], str(files[0]))
                 self.assertEqual(repack[repack.index("--out") + 1], str(shutil_native))
                 self.assertIn("--verify", repack)
-                self.assertTrue(pack[1].endswith("iq_pack.py"))
+                self.assertEqual(pack[1], "iq-pack")
                 self.assertEqual(pack[pack.index("--gguf") + 1], str(shutil_native))        # the pack is read from the repacked file
                 self.assertIn("--compat-bf16", pack)
                 cfg = self.config("unsloth-" + model.lower())
@@ -593,7 +593,7 @@ class MacAppUnsloth(unittest.TestCase):
         setup.mark(native)
         rc, ran = self.install(model)
         self.assertEqual(rc, 0)
-        self.assertEqual([str(r[1]).replace("\\", "/").rsplit("/", 1)[-1] for r in ran], ["iq_pack.py"])      # (the path is C:\...\iq_pack.py on Windows)
+        self.assertEqual([str(r[1]) for r in ran], ["iq-pack"])
 
     def test_a_running_engine_stops_the_repack_before_anything_is_written(self):
         self.shards("UD-IQ1_M")

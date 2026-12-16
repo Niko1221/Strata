@@ -7,7 +7,7 @@
 # BUILD_DIR   the metal build (cmake -S metal -B build-metal; ninja expert_parity moe_mm_parity)
 # GGUF        a Gyro file; a sparse copy works (header + the experts of the layers named, see docs/GYRO.md "Testing a file that
 #             does not fit": the first 16 experts of each layer with --experts-first 16)
-# PACK_DIR    the pack tools/iq_pack.py --compat-bf16 made from it (hadamard.txt carries the rotation's signs)
+# PACK_DIR    the pack bin/strata-prepare iq-pack --compat-bf16 made from it (hadamard.txt carries the rotation's signs)
 #
 # 1. had-test      the Metal rotation == the CPU's hadamard_rotate, bit for bit (f32, f32 in place, f16, f16 rows)
 # 2. decode-check  ref_quant's trellis decoder == the format's definition written out bit by bit (sampled blocks of every tensor)

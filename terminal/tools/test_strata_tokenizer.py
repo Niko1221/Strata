@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 import strata_tokenizer as ST  # noqa: E402
+from strata_control import native_helpers  # noqa: E402
 
 ADDED = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
          "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -473,7 +475,9 @@ class PreTokenizerType(unittest.TestCase):
             self.assertEqual(ok.pre, "qwen4")
             self.assertTrue(ok.ignore_merges)
             self.assertEqual(ok.encode("abc"), [4])
-            cfg = ST.extract(gp, Path(d) / "pack")
+            subprocess.run([str(native_helpers.program("prepare")), "tokenizer", "--gguf", str(gp), "--out", str(Path(d) / "pack")],
+                           check=True, capture_output=True)
+            cfg = json.loads((Path(d) / "pack" / "tokenizer" / "tokenizer.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["pre"], "qwen4")
             self.assertTrue(cfg["ignore_merges"])
             self.assertEqual(cfg["pre_pattern"], ST.QWEN35_PATTERN)

@@ -152,7 +152,7 @@ Measured on 2026-10-04 using the clean rotation build at
 `6f32ec070f23ced9f50e704d854d775da52591ab`. The model is the standard
 GSQ-RCO **Q2_0**, with its matching IQ4_NL PLE shard. Both shards were verified
 against the publisher's SHA-256 hashes at the pinned revision in the receipt.
-The native pack uses the existing `terminal/tools/iq_pack.py`; no compatibility conversion
+The native pack uses the existing `terminal/bin/strata-prepare iq-pack`; no compatibility conversion
 or Q8 PLE reader extension is needed.
 
 Both arms used the same Release binary (GCC 13.3, CUDA 13.2), RTX PRO 6000

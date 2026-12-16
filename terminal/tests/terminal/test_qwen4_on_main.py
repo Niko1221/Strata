@@ -7,7 +7,7 @@ Verifies:
 3. Parallel > 1 rule (§8 Q1) keeps multi-request `.strata` runs on `strata-q4-lite`.
 4. Disk-space check (`need + 5 GB` headroom) refuses with one plain sentence and stays cleanly on `strata-q4-lite`.
 5. `setup.qwen4_main_prepare` and lazy `qwen4_main_prepare_if_needed` invoke the exact conversion chain (`Q4S_ROT=0`,
-   `iq_pack --compat-bf16`, `qwen4_strata_pack_fix --q4s --strata`, `write_main_profile`, `qwen4_mtp_strata_rt`,
+   `strata-prepare iq-pack --compat-bf16`, `qwen4_strata_pack_fix --q4s --strata`, `write_main_profile`, `qwen4_mtp_strata_rt`,
    `qwen4_vision_strata_to_gguf`) and skip fresh outputs.
 6. `serve/qwen4_kind.py` routes converted `.strata` tiers via the `strata` main dialect: `/health` reports `images: true`
    when `vision` (`mmproj`) is present, MTP points at `<D>/mtp/rt` (and degrades if `MTP.strata` is deleted), and Loop
@@ -203,7 +203,7 @@ class TestSetupMainPrepare(unittest.TestCase):
                     out = Path(cmd[cmd.index("--out") + 1])
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(b"GGUF")
-                elif tool == "iq_pack.py":
+                elif tool == "iq-pack":
                     out = Path(cmd[cmd.index("--out") + 1])
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
@@ -248,7 +248,7 @@ class TestSetupMainPrepare(unittest.TestCase):
 
             self.assertEqual(
                 [t for t, _ in ran],
-                ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_rt.py", "qwen4_vision_strata_to_gguf.py"],
+                ["qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_rt.py", "qwen4_vision_strata_to_gguf.py"],
             )
             # Q4S_ROT=0 explicitly set for dense GGUF conversion
             self.assertEqual(envs[0]["Q4S_ROT"], "0")
@@ -281,7 +281,7 @@ class TestPictureBudgetIsKept(unittest.TestCase):
                 if tool == "qwen4_strata_to_gguf.py":
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(b"GGUF")
-                elif tool == "iq_pack.py":
+                elif tool == "iq-pack":
                     (out / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
                     (out / "native_experts.txt").write_text("# v4\n", encoding="utf-8")

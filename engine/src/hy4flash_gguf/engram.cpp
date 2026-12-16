@@ -114,7 +114,7 @@ bool engram_token_map_load(const std::string& pack_dir, std::vector<int32_t>& ou
     const std::string path = pack_dir + "/engram_token_map.bin";
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
-        err = "engram: cannot open " + path + " (regenerate the pack with tools/iq_pack.py: the token map is "
+        err = "engram: cannot open " + path + " (regenerate the pack with bin/strata-prepare iq-pack: the token map is "
               "too long for the GGUF metadata reader's array cap)";
         return false;
     }

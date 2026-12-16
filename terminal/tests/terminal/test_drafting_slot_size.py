@@ -44,7 +44,7 @@ class PackSlotSize(unittest.TestCase):
             self.assertAlmostEqual(drafting.pack_slot_mib(["--pack", str(pack)]), 77017907200 / (512 * 48) / 2 ** 20, places=6)   # 2.99 MiB
 
     def test_the_ista_i_quant_packs_have_the_file_too(self):
-        # the headers tools/iq_pack.py writes for the ISTA-DASLab sets (n_expert 512, 48 layers): IQ3_S at its own 1.952 MiB; IQ3_XXS (1.665 MiB, smaller
+        # the headers bin/strata-prepare iq-pack writes for the ISTA-DASLab sets (n_expert 512, 48 layers): IQ3_S at its own 1.952 MiB; IQ3_XXS (1.665 MiB, smaller
         # than SLOT_MIB) keeps SLOT_MIB until a measurement backs the lower steps its own size would give
         with tempfile.TemporaryDirectory() as tmp:
             self.assertAlmostEqual(drafting.pack_slot_mib(["--pack", str(ista_pack(Path(tmp), IQ3_S_TOTAL))]), 1.9516, places=4)

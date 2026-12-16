@@ -304,7 +304,7 @@ class Files(unittest.TestCase):
                 calls.append(list(cmd))
                 if cmd[1] == "qwen4-trunk":
                     (folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")).write_bytes(b"trunk")
-                else:                                                   # iq_pack
+                else:                                                   # iq-pack
                     (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (pack / "native_experts.txt").write_text("x")
                     (pack / "tokenizer" / "vocab.json").write_text("{}")
@@ -333,7 +333,7 @@ class Files(unittest.TestCase):
                 calls.append(list(cmd))
                 if cmd[1] == "qwen4-trunk":
                     (folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")).write_bytes(b"trunk " + " ".join(cmd[6:]).encode())
-                else:                                                   # iq_pack
+                else:                                                   # iq-pack
                     (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (pack / "native_experts.txt").write_text("x")
                     (pack / "tokenizer" / "vocab.json").write_text("{}")
@@ -343,7 +343,7 @@ class Files(unittest.TestCase):
                 row = dict(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"], split_args=split_args)
                 with mock.patch.dict(F.GGUF_QUANTS, {"GSQ-RCO-IQ2_S": row}), mock.patch.object(setup, "run", fake_run):
                     setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S")
-                self.packs = [c for c in calls if "iq_pack.py" in str(c[1])]
+                self.packs = [c for c in calls if str(c[1]) == "iq-pack"]
                 return [c for c in calls if c[1] == "qwen4-trunk"]
 
             self.assertEqual(len(splits([])), 1)                                                     # the first split
@@ -383,7 +383,7 @@ class Files(unittest.TestCase):
             calls = []
             with mock.patch.object(setup, "run", lambda cmd, **kw: calls.append(list(cmd))):
                 setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S")
-            self.assertEqual([Path(c[1]).name for c in calls], ["iq_pack.py"])
+            self.assertEqual([Path(c[1]).name for c in calls], ["iq-pack"])
 
 
 class OwnFiles(unittest.TestCase):

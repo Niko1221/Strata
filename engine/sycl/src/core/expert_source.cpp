@@ -3413,7 +3413,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
     static const char* roles[3] = {"gate", "up", "down"};
 #endif
     if (lay.gguf_off.size() != (size_t) (3 * lay.n_layers)) {
-        err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with tools/iq_pack.py";
+        err = "native_experts.txt has no GGUF offsets (a pack older than v2): repack it with bin/strata-prepare iq-pack";
         return false;
     }
     try {
@@ -3451,7 +3451,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
                     why = "runs past the end of the file (a truncated shard?)";
                 if (!why.empty()) {
                     err = "the pack's native_experts.txt does not match the model: " + name + " in " + path + " " +
-                          why + " - repack with tools/iq_pack.py from this model's shards";
+                          why + " - repack with bin/strata-prepare iq-pack from this model's shards";
                     return false;
                 }
             }
@@ -3465,7 +3465,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 
 // Plan v0.3 P6: the arena from the model's GGUF shards.  Each layer's gate, up and down tensors hold the 512
 // experts one after another; they are read in chunks and each expert's slice lands at its place in the blob
-// [gate rows | up rows | down rows] - the layout tools/iq_pack.py would have written to experts.bin.  Each role
+// [gate rows | up rows | down rows] - the layout bin/strata-prepare iq-pack would have written to experts.bin.  Each role
 // is read from its own file (native_experts.txt v4: a shard boundary can fall inside a layer; per role as in
 // #255, gopinath87607).  The caller checks the spans first (check_experts_gguf).
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into

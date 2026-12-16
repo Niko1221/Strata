@@ -37,7 +37,7 @@ def fake_tools(ran: list, fail: str | None = None):
             out = Path(cmd[cmd.index("--out") + 1])
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(b"gguf")
-        elif tool == "iq_pack.py":
+        elif tool == "iq-pack":
             out = Path(cmd[cmd.index("--out") + 1])
             (out / "tokenizer").mkdir(parents=True, exist_ok=True)
             (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
@@ -119,7 +119,7 @@ class Chain(unittest.TestCase):
             with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
                 mtp_ok = setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
             self.assertTrue(mtp_ok)
-            self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py"])
+            self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py"])
             self.assertEqual(ran[0][2:], ["--strata", str(strata), "--hf-dir", str(paths["hf"]), "--ple-gguf", str(ple), "--out", str(paths["gguf"])])
             self.assertEqual(ran[1][2:], ["--gguf", str(paths["gguf"]), "--out", str(paths["pack"]), "--compat-bf16"])
             self.assertEqual(ran[2][2:], [str(paths["pack"])])
@@ -143,7 +143,7 @@ class Chain(unittest.TestCase):
             with mock.patch.multiple(setup, run=fake_tools(ran), qwen4_ensure_zstd=lambda: None, say=lambda *x, **y: None):
                 os.utime(strata, None)                                                                # a newer .strata: the conversion and what depends on it run again, not the draft layer
                 setup.qwen4_metal_prepare(paths, strata, ple, tok_files(root), mtp)
-            self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py"])
+            self.assertEqual([Path(c[1]).name for c in ran[4:]], ["qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py"])
 
     def test_a_failing_draft_layer_step_is_one_warning_and_mtp_off(self):
         with tempfile.TemporaryDirectory() as d:
@@ -167,7 +167,7 @@ class Chain(unittest.TestCase):
             self.assertNotIn("qwen4_mtp_strata_to_gguf.py", [Path(c[1]).name for c in ran])
 
     def test_a_failing_required_step_stops(self):
-        for tool in ("qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py"):
+        for tool in ("qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py"):
             with self.subTest(tool=tool), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 strata, ple, mtp = self.inputs(root)
@@ -261,7 +261,7 @@ class Install(unittest.TestCase):
             self.assertNotIn(flag, cfg["args"])
         for f in ("--model", "--max-ctx", "--mtp"):                                                               # the standalone host's spellings are not here
             self.assertNotIn(f, cfg["args"])
-        self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"])
+        self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq-pack", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"])
         self.assertEqual(ran[-1][2:], ["--strata", str(folder / F.VISION_FILE), "--out", str(paths["mmproj"])])
         self.assertFalse(any("Memory plan" in s or "never wrong" in s or "share the one memory pool" in s for s in says), says)
 

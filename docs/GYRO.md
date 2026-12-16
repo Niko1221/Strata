@@ -22,7 +22,7 @@ strata launch --family gyro --model Gyro-S      # or Gyro-M
 ```
 
 Setup downloads the pinned revision of the file (size and SHA-256 checked) and prepares the pack
-(`terminal/tools/iq_pack.py --compat-bf16`: the Hadamard table and the dense weights, 1.5 GB). It also prepares the draft head
+(`terminal/bin/strata-prepare iq-pack --compat-bf16`: the Hadamard table and the dense weights, 1.5 GB). It also prepares the draft head
 (Strata's own MTP head, made from the original model as for every Qwen3.8-Flash-Next file) and the start script. If the
 ready-made engine is too old for the pack, setup replaces it or the app offers Update engine.
 
@@ -200,7 +200,7 @@ python3 -m venv terminal/.venv && terminal/.venv/bin/pip install -r terminal/req
 .venv/bin/pip install huggingface_hub hf_transfer
 HF_HUB_ENABLE_HF_TRANSFER=1 .venv/bin/hf download agentionai/Qwen3.8-Flash-Next-Gyro-GGUF \
   Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf --local-dir models
-terminal/.venv/bin/python terminal/tools/iq_pack.py \
+terminal/bin/strata-prepare iq-pack \
   --gguf models/Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf --out packs/gyro-s --compat-bf16
 build/native_expert_parity --load-check packs/gyro-s models/Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf
 ```

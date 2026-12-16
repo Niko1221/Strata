@@ -7,7 +7,7 @@ use ureq::Agent;
 use crate::address::{server_url, this_computer, url_prefix};
 use crate::error::ClientError;
 use crate::telemetry::sanitize;
-use crate::value::json_line;
+use strata_helper::json::json_line;
 
 /// The largest telemetry answer read, in bytes.
 const MAX_BODY: usize = 2 * 1024 * 1024;

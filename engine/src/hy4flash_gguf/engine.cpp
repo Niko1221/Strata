@@ -674,7 +674,7 @@ int run_impl(int argc, char** argv) {
     const char* pack = flag_value(argc, argv, "--pack");
     if (pack == nullptr) {
         std::fprintf(stderr, "\nhy4_flash: --pack DIR is needed to load the weights (build one with "
-                             "tools/iq_pack.py)\n");
+                             "bin/strata-prepare iq-pack)\n");
         return 2;
     }
     std::string err;

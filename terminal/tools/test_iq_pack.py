@@ -1,37 +1,39 @@
-"""Focused pack compatibility tests; run .venv/bin/python -m unittest discover -s tools -p test_iq_pack.py."""
-import contextlib
+"""The native pack (bin/strata-prepare iq-pack) on small GGUF models: conversions, split models, experts.bin, its reuse and its resume.
+
+    .venv/bin/python -m unittest discover -s tools -p test_iq_pack.py
+
+The rules that need no file (the expert table of Unsloth's real sets, prism.hadamard) are tested in terminal/crates/strata-prepare.
+"""
 import hashlib
-import io
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # runnable from the repo root too
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))                    # runnable from the repo root too
+sys.path.insert(0, str(HERE.parent))
 
-from _paths import gguf_lib
-import iq_pack                         # needs numpy + gguf_reader only: import it unguarded
+from _paths import gguf_lib  # noqa: E402
+import gguf_reader  # noqa: E402
+from strata_control import native_helpers  # noqa: E402
 
-try:
-    _gguf = gguf_lib()                  # tools/strata_gguf.py
-    GGUFWriter, Q, quants = _gguf.GGUFWriter, _gguf.GGMLQuantizationType, _gguf.quants
-except SystemExit:
-    GGUF_PY = None
-else:
-    GGUF_PY = "found"
+_gguf = gguf_lib()                               # tools/strata_gguf.py
+GGUFWriter, Q, quants = _gguf.GGUFWriter, _gguf.GGMLQuantizationType, _gguf.quants
 
 
-def require_gguf_py(test):
-    """setUpClass for the classes that build GGUF fixtures: skip (not fail) on a checkout without llama.cpp."""
-    @classmethod
-    def setUpClass(cls):
-        if GGUF_PY is None:
-            raise unittest.SkipTest("no GGUF library")
-    return setUpClass
+def experts(n_expert, rows=2, kind=None, scale=1.0):
+    """A router and one layer of experts (block 0): the least a model needs to be packed."""
+    kind = Q.Q8_0 if kind is None else kind
+    values = scale * np.arange(n_expert * rows * 32, dtype=np.float32).reshape(n_expert, rows, 32) / 256
+    return [("blk.0.ffn_gate_inp.weight", np.ones((n_expert, 32), np.float32), Q.BF16)] + \
+           [("blk.0.ffn_%s_exps.weight" % r, values, kind) for r in ("gate", "up", "down")]
 
 
 def write_gguf(path, tensors, split=None, arch=True):
@@ -51,16 +53,63 @@ def write_gguf(path, tensors, split=None, arch=True):
     writer.close()
 
 
+def run_pack(first, out, *extra):
+    """bin/strata-prepare iq-pack into `out` (its tokenizer/ already there): (exit code, what it printed)."""
+    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+    for n in ["vocab.json", "chat_template.jinja"]:
+        (out / "tokenizer" / n).touch()
+    env = {k: v for k, v in os.environ.items() if k != "STRATA_EXIT_WITH_PARENT"}
+    r = subprocess.run([str(native_helpers.program("prepare")), "iq-pack", "--gguf", str(first), "--out", str(out), *extra],
+                       capture_output=True, text=True, env=env)
+    return r.returncode, r.stdout + r.stderr
+
+
+def read_index(path):
+    return {f[0]: f for f in (ln.split() for ln in Path(path).read_text(encoding="utf-8").splitlines()) if f and not f[0].startswith("#")}
+
+
+def pack_one(root, tensors, *flags, n_expert=2):
+    """A one-file model of `tensors` (and one layer of experts) packed into `root`/pack: (rc, printed, rows, dense, conversions)."""
+    source = root / "model.gguf"
+    write_gguf(source, tensors + experts(n_expert))
+    out = root / "pack"
+    rc, log = run_pack(source, out, *(["--compat-bf16"] if flags and flags[0] else []))
+    if rc:
+        return rc, log, None, None, None
+    return rc, log, read_index(out / "index.txt"), (out / "dense.bin").read_bytes(), json.loads((out / "conversions.json").read_text())
+
+
+def stored(rows, dense, name, dtype):
+    row = rows[name]
+    return np.frombuffer(dense[int(row[3]):int(row[3]) + int(row[4])], dtype=dtype)
+
+
+def bits(u32):
+    return np.array(u32, dtype=np.uint32).view(np.float32)
+
+
+def bf16_nearest_even(values):
+    """A scalar oracle independent of the packer: the nearest BF16 value, the even one at exact ties."""
+    out = []
+    for x in np.asarray(values, np.float32).ravel():
+        b = int(np.float32(x).view(np.uint32))
+        out.append((b >> 16) + ((b & 65535) > 32768 or ((b & 65535) == 32768 and (b >> 16) & 1)))
+    return np.array(out, dtype=np.uint16)
+
+
 class CompatibilityTests(unittest.TestCase):
-    setUpClass = require_gguf_py(unittest.TestCase)
     def test_bf16_halfway_rounds_to_even(self):
-        values = np.array([0x3F808000, 0x3F818000, 0xBF808000, 0xBF818000], dtype=np.uint32)
-        got = np.frombuffer(iq_pack.bf16_bytes(values.view(np.uint8), "F32"), dtype=np.uint16)
-        np.testing.assert_array_equal(got, [0x3F80, 0x3F82, 0xBF80, 0xBF82])
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            x = bits([[0x3F808000, 0x3F818000, 0xBF808000, 0xBF818000] * 8])
+            rc, log, rows, dense, _ = pack_one(Path(tmp), [("blk.0.hc_attn_down.weight", x, Q.F32)], True)
+            self.assertEqual(rc, 0, log)
+            np.testing.assert_array_equal(stored(rows, dense, "blk.0.hc_attn_down.weight", "<u2"), [0x3F80, 0x3F82, 0xBF80, 0xBF82] * 8)
 
     def test_nonfinite_conversion_refused(self):
-        with self.assertRaisesRegex(ValueError, "non-finite"):
-            iq_pack.bf16_bytes(np.array([np.nan], dtype=np.float32).view(np.uint8), "F32")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            rc, log, *_ = pack_one(Path(tmp), [("blk.0.hc_attn_down.weight", bits([[0x7FC00001] * 32]), Q.F32)], True)
+            self.assertEqual(rc, 1)
+            self.assertIn("cannot convert non-finite weights to BF16", log)
 
     def test_projection_conversion_and_native_bytes(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -75,122 +124,96 @@ class CompatibilityTests(unittest.TestCase):
                 ("blk.0.ffn_gate_inp.weight", router, Q.F32),
                 ("blk.0.attn_qkv.weight", values, Q.Q8_0),
                 ("per_layer_token_embd.weight", values, Q.Q8_0),
-            ])
+            ] + experts(2)[1:])
             before = source.read_bytes()
-            model = iq_pack.Model(source)
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(iq_pack.index_standalone(source, root, model, True), 0)
-            _, rows = iq_pack.read_index(root / "index.txt")
-            dense = (root / "dense.bin").read_bytes()
-            # A scalar oracle independent of the BF16 encoder: choose the nearest BF16 value,
-            # using the even representation at exact ties.
-            decoded = quants.dequantize(quants.quantize(values, Q.Q8_0), Q.Q8_0).ravel()
-            def rounded(x):
-                bits = int(np.float32(x).view(np.uint32))
-                return (bits >> 16) + ((bits & 65535) > 32768 or
-                                      ((bits & 65535) == 32768 and (bits >> 16) & 1))
-            expected = np.array([rounded(x) for x in decoded], dtype=np.uint16)
+            rc, log = run_pack(source, root / "pack", "--compat-bf16")
+            self.assertEqual(rc, 0, log)
+            rows = read_index(root / "pack" / "index.txt")
+            dense = (root / "pack" / "dense.bin").read_bytes()
+            expected = bf16_nearest_even(quants.dequantize(quants.quantize(values, Q.Q8_0), Q.Q8_0))
             for name in names:
-                row = rows[name]
-                self.assertEqual(row[2], "4")
-                offset, size = int(row[3]), int(row[4])
-                np.testing.assert_array_equal(np.frombuffer(dense[offset:offset + size], dtype=np.uint16), expected)
+                self.assertEqual(rows[name][2], "4")
+                np.testing.assert_array_equal(stored(rows, dense, name, "<u2"), expected)
             for name in ["blk.0.attn_qkv.weight", "blk.1.ple_key.weight"]:   # a Q8_0 PLE key stays native
                 native = rows[name]
-                self.assertEqual(native[2], "0")
-                self.assertEqual(native[4], "0")
-                self.assertEqual(native[9], "8")
+                self.assertEqual((native[2], native[4], native[9]), ("0", "0", "8"))
             self.assertNotIn("per_layer_token_embd.weight", rows)
             self.assertEqual(source.read_bytes(), before)
-            self.assertEqual(len(json.loads((root / "compat-bf16.json").read_text())["tensors"]), 6)
-            conv = json.loads((root / "conversions.json").read_text())
+            self.assertEqual(len(json.loads((root / "pack" / "compat-bf16.json").read_text())["tensors"]), 6)
+            conv = json.loads((root / "pack" / "conversions.json").read_text())
             self.assertEqual(sorted(r["name"] for r in conv["tensors"]), sorted(names + ["blk.0.ffn_gate_inp.weight"]))
+            self.assertEqual(conv["tool"], "strata-prepare iq-pack")
 
     def test_default_still_refuses_inexact_f32_router(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            root = Path(tmp)
-            source = root / "model.gguf"
-            write_gguf(source, [("blk.0.ffn_gate_inp.weight", np.full((2, 32), 0.10001, np.float32), Q.F32)])
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source)), 1)
+            source = Path(tmp) / "model.gguf"
+            write_gguf(source, [("blk.0.ffn_gate_inp.weight", np.full((2, 32), 0.10001, np.float32), Q.F32)] + experts(2)[1:])
+            rc, log = run_pack(source, Path(tmp) / "pack")
+            self.assertEqual(rc, 1)
+            self.assertIn("blk.0.ffn_gate_inp.weight is F32 with values that are not BF16, but the engine requires BF16", log)
 
     def test_existing_bf16_pack_remains_byte_identical(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            root = Path(tmp)
-            source = root / "model.gguf"
             values = np.linspace(-2, 2, 256, dtype=np.float32).reshape(2, 128)
-            write_gguf(source, [("blk.0.hc_attn_down.weight", values, Q.BF16)])
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source)), 0)
-            self.assertEqual((root / "dense.bin").read_bytes(), quants.quantize(values, Q.BF16).tobytes())
+            rc, log, rows, dense, conv = pack_one(Path(tmp), [("blk.0.hc_attn_down.weight", values, Q.BF16)])
+            self.assertEqual(rc, 0, log)
+            self.assertEqual(stored(rows, dense, "blk.0.hc_attn_down.weight", np.uint8).tobytes(), quants.quantize(values, Q.BF16).tobytes())
+            self.assertEqual(conv["tensors"], [])
 
     def test_quantized_control_weights_need_explicit_conversion(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
-            source = root / "model.gguf"
-            write_gguf(source, [("blk.0.hc_attn_down.weight", np.ones((2, 32), np.float32), Q.Q8_0)])
-            (root / "dense.bin").write_bytes(b"previous pack")
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source)), 1)
-            self.assertEqual((root / "dense.bin").read_bytes(), b"previous pack")
+            (root / "pack").mkdir()
+            (root / "pack" / "dense.bin").write_bytes(b"previous pack")
+            rc, log, *_ = pack_one(root, [("blk.0.hc_attn_down.weight", np.ones((2, 32), np.float32), Q.Q8_0)])
+            self.assertEqual(rc, 1)
+            self.assertIn("blk.0.hc_attn_down.weight is Q8_0, but the engine requires BF16; use --compat-bf16", log)
+            self.assertEqual((root / "pack" / "dense.bin").read_bytes(), b"previous pack")
 
-    def test_q2_ple_and_large_tensors_stay_native(self):
-        self.assertFalse(iq_pack.needs_bf16("blk.1.ple_key.weight", "Q2_0"))
-        self.assertFalse(iq_pack.needs_bf16("blk.1.ple_key.weight", "Q8_0"))
-        self.assertFalse(iq_pack.needs_bf16("blk.1.ple_key.weight", "IQ3_XXS"))
-        self.assertFalse(iq_pack.needs_bf16("blk.1.ple_key.weight", "IQ4_XS"))
-        self.assertTrue(iq_pack.needs_bf16("blk.1.ple_key.weight", "Q6_K"))
-        for name in ["blk.0.ffn_gate_exps.weight", "token_embd.weight", "output.weight",
-                     "per_layer_token_embd.weight", "blk.0.attn_qkv.weight"]:
-            self.assertFalse(iq_pack.needs_bf16(name, "IQ3_XXS"))
-
-    def test_iq_ple_keys_are_indexed_without_conversion(self):
-        for kind, block_bytes in [(Q.IQ3_XXS, 98), (Q.IQ4_XS, 136)]:
-            with self.subTest(kind=kind), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    def test_ple_keys_the_engine_serves_stay_native(self):
+        for kind, native in [(Q.Q2_0, True), (Q.Q8_0, True), (Q.IQ3_XXS, True), (Q.IQ4_XS, True), (Q.Q6_K, False)]:
+            with self.subTest(kind=kind.name), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 root = Path(tmp)
                 source = root / "model.gguf"
+                bs, ts = _gguf.GGML_QUANT_SIZES[kind]
                 writer = GGUFWriter(source, "qwen4exp")
-                writer.add_tensor("blk.1.ple_key.weight", np.zeros((2, block_bytes), dtype=np.uint8),
-                                  raw_dtype=kind)
+                writer.add_tensor("blk.1.ple_key.weight", np.zeros((2, ts), dtype=np.uint8), raw_dtype=kind)
+                writer.add_tensor("token_embd.weight", np.zeros((2, ts), dtype=np.uint8), raw_dtype=kind)
+                for name, values, k in experts(2):
+                    writer.add_tensor(name, quants.quantize(values, k), raw_dtype=k)
                 writer.write_header_to_file()
                 writer.write_kv_data_to_file()
                 writer.write_tensors_to_file()
                 writer.close()
-                before = source.read_bytes()
-                with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source)), 0)
-                _, rows = iq_pack.read_index(root / "index.txt")
-                row = rows["blk.1.ple_key.weight"]
-                self.assertEqual(row[2], "0")
-                self.assertEqual((root / "dense.bin").read_bytes(), b"")
-                self.assertEqual(json.loads((root / "conversions.json").read_text())["tensors"], [])
-                self.assertEqual(source.read_bytes(), before)
+                rc, log = run_pack(source, root / "pack")
+                if not native:
+                    self.assertEqual(rc, 1)
+                    self.assertIn("blk.1.ple_key.weight is Q6_K, but the engine requires BF16", log)
+                    continue
+                self.assertEqual(rc, 0, log)
+                rows = read_index(root / "pack" / "index.txt")
+                self.assertEqual((rows["blk.1.ple_key.weight"][2], rows["blk.1.ple_key.weight"][4]), ("0", "0"))
+                self.assertEqual(rows["token_embd.weight"][2], "0")
+                self.assertEqual(json.loads((root / "pack" / "conversions.json").read_text())["tensors"], [])
 
     def test_experts_bin_is_kept_only_with_this_ggufs_blobs(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             out = root / "pack"
-            (out / "tokenizer").mkdir(parents=True)
-            for name in ["vocab.json", "chat_template.jinja"]:
-                (out / "tokenizer" / name).touch()
 
             def model(name, scale):
                 path = root / name
-                write_gguf(path, [("blk.%d.hc_attn_down.weight" % l, np.ones((2, 32), np.float32), Q.BF16)
-                                  for l in range(3)] +
-                                 [("blk.%d.ffn_gate_inp.weight" % l, np.ones((4, 32), np.float32), Q.BF16)
-                                  for l in range(3)] +
+                write_gguf(path, [("blk.%d.hc_attn_down.weight" % l, np.ones((2, 32), np.float32), Q.BF16) for l in range(3)] +
+                                 [("blk.%d.ffn_gate_inp.weight" % l, np.ones((4, 32), np.float32), Q.BF16) for l in range(3)] +
                                  [("blk.%d.ffn_%s_exps.weight" % (l, r),
                                    scale * np.arange(4 * 2 * 32, dtype=np.float32).reshape(4, 2, 32) / 256, Q.Q8_0)
                                   for l in range(3) for r in ("gate", "up", "down")])
                 return path
 
             def pack(path):
-                log = io.StringIO()
-                argv = ["iq_pack.py", "--gguf", str(path), "--out", str(out), "--experts-bin"]
-                with patch.object(sys, "argv", argv), contextlib.redirect_stdout(log):
-                    self.assertEqual(iq_pack.main(), 0)
-                return log.getvalue()
+                rc, log = run_pack(path, out, "--experts-bin")
+                self.assertEqual(rc, 0, log)
+                return log
 
             first = model("a.gguf", 1)
             pack(first)
@@ -223,53 +246,25 @@ class CompatibilityTests(unittest.TestCase):
                 first.symlink_to(root / "blob1")
             except OSError:                              # Windows without Developer Mode or admin rights
                 self.skipTest("symlinks are not available here")
-            with self.assertRaisesRegex(FileNotFoundError, "missing model shards"):
-                iq_pack.Model(first)
-            second.symlink_to(root / "blob2")
             out = root / "pack"
-            (out / "tokenizer").mkdir(parents=True)
-            for name in ["vocab.json", "chat_template.jinja"]:
-                (out / "tokenizer" / name).touch()
-            with patch.object(sys, "argv", ["iq_pack.py", "--gguf", str(first), "--out", str(out), "--compat-bf16"]):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(iq_pack.main(), 0)
+            rc, log = run_pack(first, out, "--compat-bf16")
+            self.assertEqual(rc, 1)
+            self.assertIn("missing model shards", log)
+            second.symlink_to(root / "blob2")
+            rc, log = run_pack(first, out, "--compat-bf16")
+            self.assertEqual(rc, 0, log)
             expert_index = (out / "native_experts.txt").read_text()
             self.assertIn(second.name, expert_index)
             self.assertIn("n_expert 512,", expert_index)
             (root / "blob2").write_bytes((root / "blob2").read_bytes()[:-64])
-            with self.assertRaisesRegex(ValueError, "truncated tensor"):
-                iq_pack.Model(first)
-
-
-
-def bits(u32):
-    return np.array(u32, dtype=np.uint32).view(np.float32)
-
-
-def pack_one(root, tensors, *flags):
-    """A one-file model of `tensors` packed into `root` (index only): (rc, printed, rows, dense, conversions)."""
-    source = root / "model.gguf"
-    write_gguf(source, tensors)
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = iq_pack.index_standalone(source, root, iq_pack.Model(source), *flags)
-    if rc:
-        return rc, buf.getvalue(), None, None, None
-    _, rows = iq_pack.read_index(root / "index.txt")
-    conv = json.loads((root / "conversions.json").read_text())
-    return rc, buf.getvalue(), rows, (root / "dense.bin").read_bytes(), conv
-
-
-def stored(rows, dense, name, dtype):
-    row = rows[name]
-    return np.frombuffer(dense[int(row[3]):int(row[3]) + int(row[4])], dtype=dtype)
+            rc, log = run_pack(first, out, "--compat-bf16")
+            self.assertEqual(rc, 1)
+            self.assertIn("ends past the end of the file", log)
 
 
 class ConversionTests(unittest.TestCase):
     """CS2: FORM decides the engine's form; exact F32->BF16 by default, rounding only with --compat-bf16, the PLE
     conv F32 -> F16 by the loader (index kind 3), non-finite values refused, every conversion in conversions.json."""
-
-    setUpClass = require_gguf_py(unittest.TestCase)
 
     def test_exact_f32_to_bf16_by_default(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -289,8 +284,7 @@ class ConversionTests(unittest.TestCase):
                              ("F32", "BF16", True, 0.0, "model.gguf"))
             self.assertEqual(r["source_sha256"], hashlib.sha256(x.tobytes()).hexdigest())
             self.assertEqual(conv["schema"], 1)
-            self.assertEqual(conv["source_shards"], [{"name": "model.gguf",
-                                                      "size": (Path(tmp) / "model.gguf").stat().st_size}])
+            self.assertEqual(conv["source_shards"], [{"name": "model.gguf", "size": (Path(tmp) / "model.gguf").stat().st_size}])
 
     def test_inexact_f32_rounds_only_with_compat(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -301,12 +295,11 @@ class ConversionTests(unittest.TestCase):
             rc, log, rows, dense, conv = pack_one(Path(tmp), [("blk.0.hc_ffn_inject.weight", x, Q.F32)], True)
             self.assertEqual(rc, 0, log)
             got = stored(rows, dense, "blk.0.hc_ffn_inject.weight", "<u2")
-            np.testing.assert_array_equal(got, np.frombuffer(iq_pack.bf16_bytes(x.view(np.uint8).ravel(), "F32"),
-                                                             dtype="<u2"))
+            np.testing.assert_array_equal(got, bf16_nearest_even(x))
             r = conv["tensors"][0]
             back = (got.astype(np.uint32) << 16).view(np.float32)
             self.assertFalse(r["exact"])
-            self.assertAlmostEqual(r["max_abs_err"], float(np.max(np.abs(back - x.ravel()))))
+            self.assertEqual(r["max_abs_err"], float(np.max(np.abs(back.astype(np.float64) - x.ravel()))))
             self.assertLessEqual(r["max_abs_err"], 2.0 ** -8)
             self.assertIn("--compat-bf16", r["method"])
 
@@ -314,13 +307,15 @@ class ConversionTests(unittest.TestCase):
         for bad in (0x7FC00000, 0x7F800000, 0xFF800000):          # NaN and +-Inf: their low 16 bits are zero too
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 x = bits([[0x3F800000] * 31 + [bad]] * 2)
-                (Path(tmp) / "dense.bin").write_bytes(b"previous pack")
+                pack = Path(tmp) / "pack"
+                pack.mkdir()
+                (pack / "dense.bin").write_bytes(b"previous pack")
                 for flags in ((), (True,)):
                     rc, log, *_ = pack_one(Path(tmp), [("blk.0.ssm_alpha.weight", x, Q.F32)], *flags)
                     self.assertEqual(rc, 1, (hex(bad), flags))
                     self.assertIn("non-finite", log)
-                self.assertEqual((Path(tmp) / "dense.bin").read_bytes(), b"previous pack")
-                self.assertFalse((Path(tmp) / "dense.bin.tmp").exists())
+                self.assertEqual((pack / "dense.bin").read_bytes(), b"previous pack")
+                self.assertFalse((pack / "dense.bin.tmp").exists())
                 rc, log, *_ = pack_one(Path(tmp), [("blk.1.ple_conv1d.weight", x, Q.F32)])
                 self.assertEqual(rc, 1)
                 self.assertIn("non-finite", log)
@@ -338,7 +333,7 @@ class ConversionTests(unittest.TestCase):
             self.assertIn("index kind 3", r["method"])
             h = conv1d.astype(np.float16).astype(np.float32)
             self.assertEqual(r["exact"], bool(np.array_equal(h, conv1d)))
-            self.assertAlmostEqual(r["max_abs_err"], float(np.max(np.abs(h - conv1d))))
+            self.assertEqual(r["max_abs_err"], float(np.max(np.abs(h.astype(np.float64) - conv1d))))
             self.assertIn("narrowed to F16 by the loader", log)
             # an F16 conv (the GSQ-RCO files) stays as it is: index kind 5, nothing recorded
             rc, log, rows, dense, conv = pack_one(Path(tmp), [("blk.1.ple_conv1d.weight", conv1d, Q.F16)])
@@ -366,8 +361,51 @@ class ConversionTests(unittest.TestCase):
             got = (stored(rows, dense, "blk.1.ple_value.weight", "<u2").astype(np.uint32) << 16).view(np.float32)
             r = recs["blk.1.ple_value.weight"]
             self.assertEqual((r["src_type"], r["dst_type"]), ("Q8_0", "BF16"))
-            self.assertAlmostEqual(r["max_abs_err"], float(np.max(np.abs(got - deq))))
+            self.assertEqual(r["max_abs_err"], float(np.max(np.abs(got.astype(np.float64) - deq))))
             self.assertEqual(conv["compat_bf16"], True)
+
+    def test_every_quantized_type_is_dequantized_exactly(self):
+        """An F32-form tensor stored quantized: with --compat-bf16 dense.bin holds its values as float32, bit for bit what
+        tools/strata_quants.py computes."""
+        kinds = ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS", "IQ2_XS", "IQ2_S",
+                 "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "MXFP4", "NVFP4", "Q2_0"]
+        rng = np.random.default_rng(7)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source = root / "model.gguf"
+            writer = GGUFWriter(source, "qwen4exp")
+            want = {}
+            for i, kind in enumerate(kinds):
+                bs, ts = _gguf.GGML_QUANT_SIZES[Q[kind]]
+                blocks = rng.integers(0, 256, (256 // bs * 2, ts), dtype=np.uint8)
+                if kind not in ("MXFP4", "NVFP4", "IQ1_M"):
+                    at = {"Q2_K": 80, "Q3_K": 108, "Q6_K": 208}.get(kind, 0)
+                    blocks[:, at:at + 2] = np.frombuffer(np.float16(0.03).tobytes(), np.uint8)
+                    if kind in ("Q2_K", "Q4_1", "Q5_1", "Q4_K", "Q5_K"):
+                        at = {"Q2_K": 82, "Q4_1": 2, "Q5_1": 2}.get(kind, 2)
+                        blocks[:, at:at + 2] = np.frombuffer(np.float16(0.01).tobytes(), np.uint8)
+                elif kind == "IQ1_M":
+                    blocks[:, 49] &= 0x3F
+                    blocks[:, 51] &= 0x3F
+                    blocks[:, 53] &= 0x3F
+                    blocks[:, 55] &= 0x3F
+                raw = blocks.reshape(2, -1)
+                name = "blk.%d.ssm_norm.weight" % i
+                writer.add_tensor(name, raw, raw_dtype=Q[kind])
+                want[name] = quants.dequantize(raw.reshape(-1), Q[kind]).astype(np.float32).ravel()
+            for name, values, k in experts(2):
+                writer.add_tensor(name, quants.quantize(values, k), raw_dtype=k)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            rc, log = run_pack(source, root / "pack", "--compat-bf16")
+            self.assertEqual(rc, 0, log)
+            rows = read_index(root / "pack" / "index.txt")
+            dense = (root / "pack" / "dense.bin").read_bytes()
+            for name, values in want.items():
+                with self.subTest(name=name):
+                    np.testing.assert_array_equal(stored(rows, dense, name, "<u4"), values.view(np.uint32))
 
 
 # ---- split artifacts: Unsloth's UD-Q4_K_XL in miniature.  Shard 1 holds the metadata and no tensor; shard 2 the
@@ -382,7 +420,7 @@ def expert(seed, shape):
 
 def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=None, seed=0):
     """Writes the 4 shards; returns their paths."""
-    gate1 = Q.Q8_0 if gate1 is None else gate1      # not a default arg: the module imports without gguf-py
+    gate1 = Q.Q8_0 if gate1 is None else gate1
     gu, dn = (32, 32), (32, 32)
     router = [(f"blk.{l}.ffn_gate_inp.weight", np.full((N_EXPERT, 32), 0.5, np.float32), Q.F32) for l in (0, 1)]
     l0 = [(f"blk.0.ffn_{r}_exps.weight", expert(seed + 10 + i, gu if r != "down" else dn), Q.Q8_0)
@@ -404,28 +442,46 @@ def split_model(root, name="model", split_layer=True, dup=False, split_no=None, 
     return paths
 
 
-def run_pack(first, out, *extra):
-    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
-    for n in ["vocab.json", "chat_template.jinja"]:
-        (out / "tokenizer" / n).touch()
-    buf = io.StringIO()
-    with patch.object(sys, "argv", ["iq_pack.py", "--gguf", str(first), "--out", str(out), *extra]):
-        with contextlib.redirect_stdout(buf):
-            rc = iq_pack.main()
-    return rc, buf.getvalue()
+def where(paths):
+    """Every tensor of the shards: name -> (shard path, absolute offset, bytes)."""
+    out = {}
+    for p in paths:
+        g = gguf_reader.GGUFFile(p)
+        for t in g.tensors:
+            out[t.name] = (p, g.data_start + t.offset, t.expected_bytes())
+    return out
 
 
-def expected_experts(model):
+def expected_experts(paths):
     """experts.bin from first principles: per layer, per expert, gate | up | down slices."""
-    parts = []
+    found, parts = where(paths), []
     for l in (0, 1):
-        ts = [model.bytes(f"blk.{l}.ffn_{r}_exps.weight").reshape(N_EXPERT, -1) for r in ("gate", "up", "down")]
-        parts.append(np.concatenate(ts, axis=1).tobytes())
+        roles = []
+        for r in ("gate", "up", "down"):
+            p, at, n = found[f"blk.{l}.ffn_{r}_exps.weight"]
+            with open(p, "rb") as f:
+                f.seek(at)
+                roles.append(np.frombuffer(f.read(n), np.uint8).reshape(N_EXPERT, -1))
+        parts.append(np.concatenate(roles, axis=1).tobytes())
     return b"".join(parts)
 
 
+def interrupt(pack, keep, want_bytes=None):
+    """A finished experts.bin made a packing stopped after `keep` layers (and part of the next): experts.bin.tmp, its note."""
+    text = (pack / "native_experts.txt").read_text()
+    side = json.loads((pack / "experts.bin.src.json").read_text())
+    rows = [ln.split() for ln in text.splitlines()[1:]]
+    (pack / "experts.bin.src.json").unlink()
+    (pack / "experts.bin").rename(pack / "experts.bin.tmp")
+    with open(pack / "experts.bin.tmp", "r+b") as f:
+        f.truncate(int(rows[keep][3]) if keep < len(rows) else side["bytes"])
+    if want_bytes is not None:
+        side["bytes"] = want_bytes
+    (pack / "experts.bin.tmp.json").write_text(json.dumps({"want": side, "layers": keep}))
+    return int(rows[keep][3])
+
+
 class SplitArtifactTests(unittest.TestCase):
-    setUpClass = require_gguf_py(unittest.TestCase)
     def test_four_shards_and_a_layer_split_per_role(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
@@ -440,20 +496,17 @@ class SplitArtifactTests(unittest.TestCase):
             self.assertEqual(line0.split()[8:], [s2])
             self.assertEqual(line1.split()[8:], [f"{s3},{s3},{s2}"])
             # every role's offset is absolute in ITS shard: shard 3's data_start for gate/up, shard 2's for down
-            m = iq_pack.Model(paths[0])
+            found = where(paths)
             for line, l in ((line0, 0), (line1, 1)):
                 f = line.split()
                 for r, role in enumerate(("gate", "up", "down")):
-                    g, t, _, _ = m.where[f"blk.{l}.ffn_{role}_exps.weight"]
-                    self.assertEqual(int(f[5 + r]), g.data_start + t.offset)
-            self.assertNotEqual(m.where["blk.1.ffn_gate_exps.weight"][0].data_start,
-                                m.where["blk.1.ffn_down_exps.weight"][0].data_start)
-            self.assertEqual((root / "pack" / "experts.bin").read_bytes(), expected_experts(m))
+                    self.assertEqual(int(f[5 + r]), found[f"blk.{l}.ffn_{role}_exps.weight"][1])
+            self.assertEqual((root / "pack" / "experts.bin").read_bytes(), expected_experts(paths))
             side = json.loads((root / "pack" / "experts.bin.src.json").read_text())
             self.assertEqual([s["name"] for s in side["shards"]], [p.name for p in paths])
             self.assertFalse(list((root / "pack").glob("*.tmp")))
             # the index: routers as BF16, nothing of the experts
-            _, rows = iq_pack.read_index(root / "pack" / "index.txt")
+            rows = read_index(root / "pack" / "index.txt")
             self.assertNotIn("blk.1.ffn_gate_exps.weight", rows)
             self.assertEqual(rows["blk.1.ffn_gate_inp.weight"][2], "4")
 
@@ -468,31 +521,19 @@ class SplitArtifactTests(unittest.TestCase):
                                             "gate_off up_off down_off [shard] (n_expert 4, total "), head)
             self.assertEqual(line1.split()[8:], [paths[2].name])
 
-    def test_missing_shard(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            paths = split_model(Path(tmp))
-            paths[3].unlink()
-            with self.assertRaisesRegex(FileNotFoundError, "missing model shards.*00004-of-00004"):
-                iq_pack.Model(paths[0])
-
-    def test_duplicate_tensor_across_shards(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            paths = split_model(Path(tmp), dup=True)
-            with self.assertRaisesRegex(ValueError, "duplicate tensor blk.1.ffn_up_exps.weight"):
-                iq_pack.Model(paths[0])
-
-    def test_shard_of_another_split(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            paths = split_model(Path(tmp), split_no={2: 1})
-            with self.assertRaisesRegex(ValueError, "does not declare itself shard 3 of 4"):
-                iq_pack.Model(paths[0])
-
-    def test_truncated_shard(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            paths = split_model(Path(tmp))
-            paths[2].write_bytes(paths[2].read_bytes()[:-64])
-            with self.assertRaisesRegex(ValueError, "truncated tensor"):
-                iq_pack.Model(paths[0])
+    def test_shards_that_do_not_make_one_model_are_refused(self):
+        cases = {"missing": ({}, "missing model shards"), "duplicate": ({"dup": True}, "duplicate tensor blk.1.ffn_up_exps.weight"),
+                 "another split": ({"split_no": {2: 1}}, "does not declare itself shard 3 of 4"), "truncated": ({}, "ends past the end of the file")}
+        for what, (kw, said) in cases.items():
+            with self.subTest(what), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                paths = split_model(Path(tmp), **kw)
+                if what == "missing":
+                    paths[3].unlink()
+                if what == "truncated":
+                    paths[2].write_bytes(paths[2].read_bytes()[:-64])
+                rc, log = run_pack(paths[0], Path(tmp) / "pack")
+                self.assertEqual(rc, 1)
+                self.assertIn(said, log)
 
     def test_wrong_type_or_shape_leaves_the_pack_alone(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -507,71 +548,21 @@ class SplitArtifactTests(unittest.TestCase):
             self.assertEqual((pack / "native_experts.txt").read_text(), "previous pack")
             self.assertFalse((pack / "dense.bin").exists())
 
-    def test_interrupted_pack(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            root = Path(tmp)
-            paths = split_model(root)
-            pack = root / "pack"
-            real = np.concatenate
-            calls = []
-
-            def dies_on_layer_1(parts, axis):
-                calls.append(1)
-                if len(calls) == 2:
-                    raise KeyboardInterrupt("stopped part-way")
-                return real(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", dies_on_layer_1):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(paths[0], pack, "--experts-bin")
-            self.assertFalse((pack / "experts.bin").exists())
-            self.assertFalse((pack / "experts.bin.src.json").exists())
-            # the index stops part-way too: the old pack's files stay as they were
-            before = {n: (pack / n).read_bytes() for n in ("index.txt", "dense.bin", "native_experts.txt")}
-            with patch.object(iq_pack, "write_index", side_effect=KeyboardInterrupt("stopped")):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(paths[0], pack)
-            self.assertEqual(before, {n: (pack / n).read_bytes() for n in before})
-            rc, log = run_pack(paths[0], pack, "--experts-bin")
-            self.assertEqual(rc, 0, log)
-            self.assertEqual((pack / "experts.bin").read_bytes(), expected_experts(iq_pack.Model(paths[0])))
-
     def test_interrupted_pack_continues_at_the_next_layer(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             paths = split_model(root)
             pack = root / "pack"
-            real = np.concatenate
-            calls = []
-
-            def dies_on_layer_1(parts, axis):
-                calls.append(1)
-                if len(calls) == 2:
-                    raise KeyboardInterrupt("killed")
-                return real(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", dies_on_layer_1):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(paths[0], pack, "--experts-bin")
-            want = expected_experts(iq_pack.Model(paths[0]))
-            lines = [ln.split() for ln in (pack / "native_experts.txt").read_text().splitlines() if ln and not ln.startswith("#")]
-            one_layer = int(lines[1][3])                                                  # where layer 1 starts
-            self.assertFalse((pack / "experts.bin").exists())
-            self.assertEqual((pack / "experts.bin.tmp").stat().st_size, one_layer)       # layer 0 is on disk
-            self.assertEqual(json.loads((pack / "experts.bin.tmp.json").read_text())["layers"], 1)
-            # a partial write after the recorded layer (the kill came mid-write) is cut off
-            with open(pack / "experts.bin.tmp", "ab") as f:
+            rc, log = run_pack(paths[0], pack, "--experts-bin")
+            self.assertEqual(rc, 0, log)
+            interrupt(pack, 1)
+            with open(pack / "experts.bin.tmp", "ab") as f:      # a partial write after the recorded layer is cut off
                 f.write(b"garbage")
-            written = []
-            real_layer = iq_pack.np.concatenate
-
-            def counting(parts, axis):
-                written.append(1)
-                return real_layer(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", counting):
-                rc, log = run_pack(paths[0], pack, "--experts-bin")
+            rc, log = run_pack(paths[0], pack, "--experts-bin")
             self.assertEqual(rc, 0, log)
             self.assertIn("keeping its first 1 of 2 layers and continuing with layer 1", log)
+            want = expected_experts(paths)
             self.assertEqual((pack / "experts.bin").read_bytes(), want)
-            self.assertEqual(len(written), 2)                  # one layer re-read to check the kept one, one layer written
             self.assertFalse((pack / "experts.bin.tmp").exists())
             self.assertFalse((pack / "experts.bin.tmp.json").exists())
             self.assertEqual(json.loads((pack / "experts.bin.src.json").read_text())["bytes"], len(want))
@@ -584,45 +575,29 @@ class SplitArtifactTests(unittest.TestCase):
             other = split_model(root / "a", name="other", seed=100)
             paths = split_model(root / "b")
             pack = root / "pack"
-            real = np.concatenate
-            calls = []
-
-            def dies_on_layer_1(parts, axis):
-                calls.append(1)
-                if len(calls) == 2:
-                    raise KeyboardInterrupt("killed")
-                return real(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", dies_on_layer_1):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(other[0], pack, "--experts-bin")
+            rc, log = run_pack(other[0], pack, "--experts-bin")
+            self.assertEqual(rc, 0, log)
+            interrupt(pack, 1)
             rc, log = run_pack(paths[0], pack, "--experts-bin")          # the same geometry, other weights
             self.assertEqual(rc, 0, log)
             self.assertIn("cannot be continued: starting it again", log)
-            self.assertEqual((pack / "experts.bin").read_bytes(), expected_experts(iq_pack.Model(paths[0])))
+            self.assertEqual((pack / "experts.bin").read_bytes(), expected_experts(paths))
 
     def test_a_kept_layer_that_no_longer_matches_is_not_trusted(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
             paths = split_model(root)
             pack = root / "pack"
-            real = np.concatenate
-            calls = []
-
-            def dies_on_layer_1(parts, axis):
-                calls.append(1)
-                if len(calls) == 2:
-                    raise KeyboardInterrupt("killed")
-                return real(parts, axis=axis)
-            with patch.object(iq_pack.np, "concatenate", dies_on_layer_1):
-                with self.assertRaises(KeyboardInterrupt):
-                    run_pack(paths[0], pack, "--experts-bin")
+            rc, log = run_pack(paths[0], pack, "--experts-bin")
+            self.assertEqual(rc, 0, log)
+            interrupt(pack, 1)
             data = bytearray((pack / "experts.bin.tmp").read_bytes())
             data[0] ^= 0xFF                                               # the disk lost a bit
             (pack / "experts.bin.tmp").write_bytes(bytes(data))
             rc, log = run_pack(paths[0], pack, "--experts-bin")
             self.assertEqual(rc, 0, log)
             self.assertIn("cannot be continued", log)
-            self.assertEqual((pack / "experts.bin").read_bytes(), expected_experts(iq_pack.Model(paths[0])))
+            self.assertEqual((pack / "experts.bin").read_bytes(), expected_experts(paths))
 
     def test_stale_same_size_experts_bin(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -635,7 +610,7 @@ class SplitArtifactTests(unittest.TestCase):
             rc, log = run_pack(other[0], pack, "--experts-bin")    # another model, the same geometry
             self.assertEqual(rc, 0, log)
             stale = (pack / "experts.bin").read_bytes()
-            want = expected_experts(iq_pack.Model(paths[0]))
+            want = expected_experts(paths)
             self.assertEqual(len(stale), len(want))
             self.assertNotEqual(stale, want)
             # without --experts-bin the engine would read it: refused, nothing rewritten
@@ -657,150 +632,79 @@ class SplitArtifactTests(unittest.TestCase):
             self.assertEqual((pack / "experts.bin").read_bytes(), want)
 
 
-class HadamardTests(unittest.TestCase):
-    """prism.hadamard (Agention's APR files) -> hadamard.txt; anything the engine cannot rotate is refused."""
-    N_EMBD, N_FF = 256, 128
+class HadamardFileTests(unittest.TestCase):
+    """prism.hadamard metadata -> hadamard.txt beside native_experts.txt v5 (the rules themselves: strata-prepare's tests)."""
 
-    def meta(self, **kw):
-        names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for l in range(2) for r in ("gate", "up", "down")]
-        m = {"prism.hadamard.version": 1, "prism.hadamard.block_size": 128,
-             "prism.hadamard.transform": "normalized-sylvester-walsh-hadamard",
-             "prism.hadamard.axis": "input-last-dimension", "prism.hadamard.sign_mode": "explicit",
-             "prism.hadamard.weight_names": names,
-             "prism.hadamard.sign_widths": [self.N_FF, self.N_EMBD],
-             "prism.hadamard.sign_values": [1, -1] * (self.N_FF // 2) + [-1, 1] * (self.N_EMBD // 2)}
-        m.update(kw)
-        return m
+    def model(self, root, **over):
+        writer = GGUFWriter(root / "model.gguf", "qwen4exp")
+        writer.add_uint32("prism.hadamard.version", 1)
+        writer.add_uint32("prism.hadamard.block_size", 32)
+        writer.add_string("prism.hadamard.transform", "normalized-sylvester-walsh-hadamard")
+        writer.add_string("prism.hadamard.axis", "input-last-dimension")
+        writer.add_string("prism.hadamard.sign_mode", over.get("mode", "identity"))
+        writer.add_array("prism.hadamard.weight_names", ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"])
+        for name, values, k in experts(2):
+            writer.add_tensor(name, quants.quantize(values, k), raw_dtype=k)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        return root / "model.gguf"
 
-    def layout(self, gu=145, d=146):
-        return [(l, gu, d, 0, 0, None) for l in range(2)]
+    def test_hadamard_txt_and_a_v5_table(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            rc, log = run_pack(self.model(Path(tmp)), Path(tmp) / "pack")
+            self.assertEqual(rc, 0, log)
+            self.assertIn("prism.hadamard: 1 layer(s) of Hadamard-folded experts (block 32, identity signs)", log)
+            self.assertEqual((Path(tmp) / "pack" / "hadamard.txt").read_text().splitlines()[1:], ["block 32", "layer 0 1 1 0"])
+            self.assertTrue((Path(tmp) / "pack" / "native_experts.txt").read_text().startswith("# strata native experts v5:"))
 
-    def test_no_metadata(self):
-        self.assertIsNone(iq_pack.hadamard_spec({}, self.layout(), self.N_EMBD, self.N_FF))
-
-    def test_explicit_signs_written(self):
-        text = iq_pack.hadamard_spec(self.meta(), self.layout(), self.N_EMBD, self.N_FF)
-        lines = text.splitlines()
-        self.assertTrue(lines[0].startswith("# strata hadamard v1"))
-        self.assertEqual(lines[1], "block 128")
-        self.assertEqual(lines[2].split()[:4], ["signs", str(self.N_FF), "1", "-1"])
-        self.assertEqual(len(lines[3].split()), 2 + self.N_EMBD)
-        self.assertEqual(lines[4:], ["layer 0 1 1 1", "layer 1 1 1 1"])
-
-    def test_refusals(self):
-        bad = {
-            "transform": self.meta(**{"prism.hadamard.transform": "dct"}),
-            "dense weight": self.meta(**{"prism.hadamard.weight_names": ["blk.0.attn_q.weight"]}),
-            "inverse": self.meta(**{"prism.hadamard.inverse_weight_names": ["token_embd.weight"]}),
-            "gate only": self.meta(**{"prism.hadamard.weight_names": ["blk.0.ffn_gate_exps.weight"]}),
-            "missing width": self.meta(**{"prism.hadamard.sign_widths": [self.N_EMBD],
-                                          "prism.hadamard.sign_values": [1] * self.N_EMBD}),
-            "bad sign": self.meta(**{"prism.hadamard.sign_values": [2] * (self.N_FF + self.N_EMBD)}),
-            "block": self.meta(**{"prism.hadamard.block_size": 96}),
-        }
-        for what, m in bad.items():
-            with self.subTest(what):
-                got = iq_pack.hadamard_spec(m, self.layout(), self.N_EMBD, self.N_FF)
-                self.assertIsInstance(got, str)
-                self.assertFalse(got.startswith("# strata hadamard"))
-        got = iq_pack.hadamard_spec(self.meta(), self.layout(gu=42), self.N_EMBD, self.N_FF)
-        self.assertIn("Q2_0", got)
-
-
-class V31HeaderOnlyLayoutTests(unittest.TestCase):
-    """Round 0214: the pack's expert table (iq_pack.expert_layout) read from the REAL tensor directories of Unsloth's v3.1 sets (tests/fixtures/unsloth_v31,
-    header-only: no weights), so the gate == up rule and the Q5_0 downs are checked without a download."""
-
-    @staticmethod
-    def layout(set_name):
-        import unsloth_v31_fixture as FX
-        import gguf_reader as G
-
-        class Map:
-            size = 1 << 62
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
-            m = iq_pack.Model.__new__(iq_pack.Model)
-            m.where = {}
-            first = None
-            first_file = None
-            for s in FX.load()["sets"][set_name]["shards"]:
-                if not s["header"]:
-                    continue
-                p = FX.materialize(s, Path(t) / s["name"])
-                g = G.GGUFFile(p)
-                first = first or p
-                first_file = first_file or g
-                for ti in g.tensors:
-                    m.where[ti.name] = (g, ti, Map, p)
-            m.files = [first_file]                     # expert_layout reads the first shard's metadata (the in-file MTP block of Qwen4-35B-A3B, 3e862df6e8)
-            return iq_pack.expert_layout(m, first)
-
-    def test_gate_and_up_must_agree_ud_iq1_s_is_refused(self):
-        self.assertEqual(self.layout("UD-IQ1_S"), "layer 18: gate and up differ in type")
-
-    def test_q5_0_downs_are_packed_with_their_type_id(self):
-        for set_name, n_q5 in (("UD-IQ4_XS", 33), ("UD-Q3_K_XL", 20), ("UD-IQ2_XS", 1), ("UD-Q2_K_XL", 1), ("UD-IQ3_XXS", 0), ("UD-IQ1_M", 0)):
-            with self.subTest(set=set_name):
-                layout, text, n_expert, total = self.layout(set_name)
-                self.assertEqual(n_expert, 512)
-                self.assertEqual(len(layout), 48)
-                self.assertEqual(sum(1 for row in layout if row[5][2].type_name == "Q5_0"), n_q5)
-                rows = [ln.split() for ln in text.splitlines()[1:]]
-                self.assertEqual(sum(1 for r in rows if r[2] == "6"), n_q5)         # d_type 6 = Q5_0
-                self.assertEqual(total, sum(r[4] * 512 for r in layout))
-
-    def test_a_layer_across_shards_makes_a_v4_table(self):
-        layout, text, _n, _t = self.layout("UD-IQ3_XXS")
-        self.assertTrue(text.startswith("# strata native experts v4:"))
-        self.assertEqual(sum(1 for ln in text.splitlines()[1:] if "," in ln.split()[-1]), 1)
-
-
-class NativeExpertsV5Tests(unittest.TestCase):
-    """The v5 mark (Hadamard-folded experts) rewrites only the tables the packer writes, v3 and v4."""
-    setUpClass = require_gguf_py(unittest.TestCase)   # test_packer_refuses_before_writing builds GGUF fixtures
-    ROWS = "0 145 146 0 100 1 2 3\n1 145 146 100 100 4 5 6\n"
-
-    def table(self, version, tail="(n_expert 2, total 200)"):
-        return "# strata native experts v%s: layer gu_type d_type offset ... %s\n" % (version, tail) + self.ROWS
-
-    def test_v3_and_v4_become_v5(self):
-        for v in ("3", "4"):
-            with self.subTest(v):
-                got = iq_pack.native_experts_v5(self.table(v))
-                head, rest = got.split("\n", 1)
-                self.assertTrue(head.startswith("# strata native experts v5: layer gu_type"))
-                self.assertTrue(head.endswith("(n_expert 2, total 200) - v5: Hadamard-folded experts, see hadamard.txt"))
-                self.assertEqual(rest, self.ROWS)
-
-    def test_other_versions_are_refused_by_name(self):
-        for v in ("2", "5", "6", "10"):
-            with self.subTest(v):
-                got = iq_pack.native_experts_v5(self.table(v))
-                self.assertFalse(got.startswith("# strata native experts"))
-                self.assertIn("v%s" % v, got)
-                self.assertIn("v3 and v4", got)
-        got = iq_pack.native_experts_v5("# something else\n" + self.ROWS)
-        self.assertIn("without a version header", got)
-
-    def test_packer_refuses_before_writing(self):
-        real = iq_pack.expert_layout
-
-        def v6_layout(model, src):
-            layout, text, n_expert, offset = real(model, src)
-            return layout, text.replace("native experts v3:", "native experts v6:", 1), n_expert, offset
-
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            paths = split_model(root, split_layer=False)
-            out = root / "pack"
-            with patch.object(iq_pack, "expert_layout", v6_layout), \
-                    patch.object(iq_pack, "hadamard_spec", return_value="# strata hadamard v1\nblock 32\n"):
-                rc, log = run_pack(paths[0], out)
+    def test_a_refusal_writes_nothing(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            rc, log = run_pack(self.model(Path(tmp), mode="random"), Path(tmp) / "pack")
             self.assertEqual(rc, 1)
-            self.assertIn("native_experts.txt v6", log)
-            self.assertIn("only v3 and v4", log)
-            self.assertFalse((out / "native_experts.txt").exists())
-            self.assertFalse((out / "hadamard.txt").exists())
+            self.assertIn("prism.hadamard: unsupported prism.hadamard.sign_mode 'random'", log)
+            self.assertFalse((Path(tmp) / "pack" / "native_experts.txt").exists())
+            self.assertFalse((Path(tmp) / "pack" / "hadamard.txt").exists())
+
+
+class TokenizerTests(unittest.TestCase):
+    """The pack's tokenizer/ (bin/strata-prepare tokenizer, also run by iq-pack when the pack has none)."""
+
+    def test_vocab_merges_and_template(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            writer = GGUFWriter(root / "model.gguf", "qwen4exp")
+            writer.add_string("tokenizer.ggml.model", "gpt2")
+            writer.add_string("tokenizer.ggml.pre", "qwen4")
+            writer.add_array("tokenizer.ggml.tokens", ["a", "b", "ab", "é\"", "<|im_end|>"])
+            writer.add_array("tokenizer.ggml.merges", ["a b", "ab é\"", "a b"])
+            writer.add_array("tokenizer.ggml.token_type", [1, 1, 1, 1, 3])
+            writer.add_uint32("tokenizer.ggml.eos_token_id", 4)
+            writer.add_string("tokenizer.chat_template", "{{ x }}\n")
+            for name, values, k in experts(2):
+                writer.add_tensor(name, quants.quantize(values, k), raw_dtype=k)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            env = {k: v for k, v in os.environ.items() if k != "STRATA_EXIT_WITH_PARENT"}
+            r = subprocess.run([str(native_helpers.program("prepare")), "iq-pack", "--gguf", str(root / "model.gguf"), "--out", str(root / "pack")],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("tokenizer/: vocab 5, merges 2, pre qwen4, specials {'tokenizer.ggml.eos_token_id': 4}", r.stdout)
+            tok = root / "pack" / "tokenizer"
+            self.assertEqual((tok / "vocab.json").read_text(encoding="utf-8"), '{"a": 0, "b": 1, "ab": 2, "é\\"": 3, "<|im_end|>": 4}')
+            self.assertEqual((tok / "merges.txt").read_text(encoding="utf-8"), 'ab é"\na b')    # a repeated merge keeps its last rank
+            self.assertEqual((tok / "token_type.json").read_text(), "[1, 1, 1, 1, 3]")
+            cfg = json.loads((tok / "tokenizer.json").read_text(encoding="utf-8"))
+            self.assertEqual((cfg["pre"], cfg["ignore_merges"], cfg["n_merges"], cfg["special_ids"]), ("qwen4", True, 2, {"tokenizer.ggml.eos_token_id": 4}))
+            self.assertEqual((tok / "chat_template.jinja").read_text(encoding="utf-8"), "{{ x }}\n")
+            shutil.rmtree(tok)
+            r = subprocess.run([str(native_helpers.program("prepare")), "tokenizer", "--gguf", str(root / "model.gguf"), "--out", str(root / "pack")],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((tok / "vocab.json").is_file())
 
 
 if __name__ == "__main__":

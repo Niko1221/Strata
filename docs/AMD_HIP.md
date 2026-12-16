@@ -240,7 +240,7 @@ Each peer card reserves workspace memory sized automatically for the active pref
 ## Model and serving configuration
 
 Prepare a supported model pack and its MTP runtime with the existing tools. For OrcaRouter IQ3_XXS, follow the
-[compatibility conversion](ORCA.md). Add `--experts-bin` to the `terminal/tools/iq_pack.py` command: mmap requires the pack's
+[compatibility conversion](ORCA.md). Add `--experts-bin` to the `terminal/bin/strata-prepare iq-pack` command: mmap requires the pack's
 `experts.bin`, which the default native packing does not emit and which uses more disk. Keep each model's pack and tokenizer
 together.
 

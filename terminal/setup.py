@@ -489,7 +489,7 @@ UNSLOTH_V31_ENGINE = (0, 1, 57)       # the engine that ships with these sets (i
 
 MODELS = {
     # the original model only for now: Swift 1.5's Q2_0 files split one layer's experts across the two shards, which
-    # the pack tool (tools/iq_pack.py) cannot prepare yet (#171)
+    # the pack tool (bin/strata-prepare iq-pack) cannot prepare yet (#171)
     "Q2_0": {"about": "2-bit, the fastest", "download_gb": 66.4, "ram_gb": 48, "arena_gb": 34.0, "families": ("qwen",)},
     "IQ2_XS": {"about": "2-bit i-quant, a little better quality, close in speed", "download_gb": 68.0, "ram_gb": 48,
                "arena_gb": 35.5},
@@ -3012,7 +3012,7 @@ SHARD_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 def gguf_dir_shards(folder: Path, fam: dict, model: str) -> list[Path]:
     """--gguf-dir's shards (#305): every -0000i-of-0000N file of the model, N read from the first shard's name as the
-    engine and tools/iq_pack.py do.  The published name first; else the one first shard in the folder whose name has
+    engine and bin/strata-prepare iq-pack do.  The published name first; else the one first shard in the folder whose name has
     the size in it (an upload split or named differently: -00001-of-00003, Unsloth's ...-00001-of-00004.gguf).  A
     missing shard is check_shards' error later, as before."""
     first = folder / model_file(fam, model, 1)
@@ -9545,8 +9545,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     data, _ = data_folder_for(a)
     pack = data / "packs" / tag.lower()            # only the tokenizer: the engine reads the GGUF itself
     if not (pack / "tokenizer" / "vocab.json").exists():
-        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(pack)],
-            env=dict(os.environ))
+        run(prepare_command("tokenizer", "--gguf", str(gguf), "--out", str(pack)), env=dict(os.environ))
     ok(f"tokenizer: {pack / 'tokenizer'}")
 
     step(7, "writing the start script")
@@ -10818,14 +10817,20 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
     return dst
 
 
-def qwen4_gguf_tool(what: str, build: str | None = None) -> list[str]:
-    """The command that writes a GGUF build's trunk view (qwen4_family.GGUF_SPLIT_COMMAND: bin/strata-prepare qwen4-trunk): the start of its argv, or one plain sentence and a stop
-    when this Strata does not have the program."""
+def qwen4_gguf_tool(what: str, build: str | None = None, *args) -> list[str]:
+    """The command that writes a GGUF build's trunk view (qwen4_family.GGUF_SPLIT_COMMAND: bin/strata-prepare qwen4-trunk) with `args`, or one plain sentence and a
+    stop when this Strata does not have the program."""
     name, command = qwen4_family.GGUF_SPLIT_COMMAND
     p = native_helpers.program(name)
     if not p.is_file():
         fail(f"the tool that {what} ({p.name}) is not in this Strata yet, so the {build or qwen4_family.GGUF_BUILD} build cannot be prepared", "choose Compact, Balanced or Ultra, or update Strata")
-    return [str(p), command]
+    return [str(p), command, *args]
+
+
+def prepare_command(command: str, *args) -> list[str]:
+    """The argv of a command of bin/strata-prepare (terminal/crates/strata-prepare): `iq-pack` writes a model's native pack, `tokenizer` its
+    tokenizer/ folder (both what the engine reads beside the GGUF)."""
+    return [str(native_helpers.program("prepare")), command, *args]
 
 
 def prepared_again(path: Path, tool: str) -> bool:
@@ -10844,7 +10849,7 @@ def prepared_again(path: Path, tool: str) -> bool:
 
 
 def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None) -> Path:
-    """Step 6 of a GGUF build: the 40-block trunk view (bin/strata-prepare qwen4-trunk writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
+    """Step 6 of a GGUF build: the 40-block trunk view (bin/strata-prepare qwen4-trunk writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (bin/strata-prepare iq-pack: the experts
     as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
     trunk = folder / qwen4_family.gguf_trunk_view(build)
     prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
@@ -10852,7 +10857,7 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
     split = False
     if not prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args):        # by what the trunk was made from (size and a digest of the shard's ends), not by two file times (#8476)
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
-        run([*qwen4_gguf_tool("prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build), "--gguf", str(shard1), "--out", str(trunk), *split_args])
+        run(qwen4_gguf_tool("prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build, "--gguf", str(shard1), "--out", str(trunk), *split_args))
         prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1, split_args))
         split = True
     prepared_again(pack, "iq_pack")
@@ -10860,7 +10865,7 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
     pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
     pack_from = prepared_files.source_state(pack, trunk) if pack_there else "unknown"
     if not pack_there or split or pack_from == "changed":
-        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
+        run(prepare_command("iq-pack", "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"))
         prepared_files.stamp(pack, "iq_pack", source=prepared_files.source_identity(trunk))
     elif pack_from == "unknown":                           # a pack stamped before it named its trunk: it was cut from this one (no split ran here), so it is named now, once
         prepared_files.stamp(pack, "iq_pack", version=prepared_files.version_of(pack), source=prepared_files.source_identity(trunk))
@@ -11744,7 +11749,7 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
     """Step 6 of a .strata tier on a Mac (Q4-METAL's chain, once per model, each step skipped when its output is newer than its inputs):
     1) the HF directory the converter reads (tokenizer-compat/ and generation_config.json from the flat tokenizer files),
     2) qwen4_strata_to_gguf.py: the dense half as a qwen4exp GGUF (the experts stay in the .strata: its path is in the GGUF),
-    3) iq_pack.py --compat-bf16 and qwen4_strata_pack_fix.py: the engine pack, then the layout fix for the placeholder expert tensors,
+    3) strata-prepare iq-pack --compat-bf16 and qwen4_strata_pack_fix.py: the engine pack, then the layout fix for the placeholder expert tensors,
     4) the neutral expert profile,
     5) the draft layer: qwen4_mtp_strata_to_gguf.py and the empty rt folder (optional: any failure is one warning and False, MTP off).
     A failing required step stops with one plain sentence.  Returns whether the draft layer is ready."""
@@ -11759,7 +11764,7 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
     pack, mark = paths["pack"], paths["pack"] / ".strata-pack-fixed"
     if not (qwen4_fresh(mark, gguf) and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file()):
         say("  Making the engine pack ...")
-        run([sys.executable, str(qwen4_metal_tool("iq_pack", "makes the engine pack")), "--gguf", str(gguf), "--out", str(pack), "--compat-bf16"])
+        run(prepare_command("iq-pack", "--gguf", str(gguf), "--out", str(pack), "--compat-bf16"))
         run([sys.executable, str(qwen4_metal_tool("pack_fix", "fixes the engine pack")), str(pack)])
         mark.write_text("fixed after the conversion of " + gguf.name + "\n", encoding="utf-8")
     if not paths["profile"].is_file():
@@ -11941,7 +11946,7 @@ def qwen4_main_prepare(
        so the caller stays cleanly on `strata-q4-lite`;
     1) HF tokenizer dir (`build_hf_dir`);
     2) `qwen4_strata_to_gguf.py` with `Q4S_ROT=0` (un-rotated dense GGUF + `qwen4exp.strata_experts` pointing at `<strata>`);
-    3) `iq_pack.py --compat-bf16` + `qwen4_strata_pack_fix.py <pack> --q4s --strata <strata>` (`native_experts.txt` v6);
+    3) `strata-prepare iq-pack --compat-bf16` + `qwen4_strata_pack_fix.py <pack> --q4s --strata <strata>` (`native_experts.txt` v6);
     4) `write_main_profile` (calibrated STRP hot-expert ranks, or `.strata` hot order, or uniform fallback);
     5) optional MTP draft layer: `qwen4_mtp_strata_rt.py --strata <mtp_strata> --out <D>/mtp/rt` (zero 240 MB `experts.bin` duplication);
     6) optional Vision mmproj: `qwen4_vision_strata_to_gguf.py --strata <vision_strata> --out <D>/vision/mmproj-...gguf`.
@@ -11978,7 +11983,7 @@ def qwen4_main_prepare(
     pack, mark = paths["pack"], paths["pack"] / ".strata-q4s-pack-fixed"
     if not (qwen4_fresh(mark, gguf, strata) and (pack / "native_experts.txt").is_file() and (pack / "tokenizer" / "vocab.json").is_file()):
         say("  Making the engine pack (Q4S v6) ...")
-        run([sys.executable, str(qwen4_main_tool("iq_pack", "makes the engine pack")), "--gguf", str(gguf), "--out", str(pack), "--compat-bf16"])
+        run(prepare_command("iq-pack", "--gguf", str(gguf), "--out", str(pack), "--compat-bf16"))
         run([sys.executable, str(qwen4_main_tool("pack_fix", "fixes the engine pack")), str(pack), "--q4s", "--strata", str(strata)])
         mark.write_text("q4s-v6 after " + gguf.name + "\n", encoding="utf-8")
 
@@ -12700,7 +12705,7 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool) -> Path:
 def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     """Steps 2-7 for AngelSlim's Hy4-Flash GGUF builds (strata_control/hy4_gguf.py): the Strata engine's own Hy4-Flash GGUF engine (the NVIDIA CUDA 13 build; one card, one request at a
     time), the two GGUF shards and the picture reader downloaded from huggingface.co/AngelSlim/Hy4-flash-GGUF (size and SHA-256 pinned), the pack the engine reads prepared from the
-    first shard (tools/iq_pack.py), and a run config written by the launcher's own rules (strata_control/hy4_flash.py: 128K context by default, the expert pool sized for the card,
+    first shard (bin/strata-prepare iq-pack), and a run config written by the launcher's own rules (strata_control/hy4_flash.py: 128K context by default, the expert pool sized for the card,
     built-in MTP when the card holds it).  A computer that is not NVIDIA, or whose engine lacks the Hy4 GGUF engine, is refused with the reason before anything is downloaded."""
     from strata_control import hy4_flash
     from strata_cli.launch import settings as LS
@@ -12759,7 +12764,7 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     pack = data / "packs" / tag
     if hy4_flash.missing_pack(pack):
         say(f"  preparing the pack in {pack} from the first shard (once; this reads the file) ...")
-        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(first), "--out", str(pack)])
+        run(prepare_command("iq-pack", "--gguf", str(first), "--out", str(pack)))
     left_over = hy4_flash.missing_pack(pack)
     if left_over:
         fail(f"the pack is incomplete: {', '.join(left_over)}", "set this model up again; the folder is " + str(pack))
@@ -13504,9 +13509,8 @@ def mac_reader(eng: Path, vision: str):
 
 def prepare_pack_only(a) -> int:
     """setup.py --prepare-pack PACK_DIR --gguf-dir DIR --family F --model M: the pack (index, dense weights, tokenizer) of a model whose GGUF files
-    are in DIR, for a card the built-in downloader does not set up (Intel Arc). The pack tool reads the GGUF files with Strata's own reader
-    (tools/strata_gguf.py; llama.cpp's gguf-py only when the person names one with STRATA_GGUF_PY): nothing is downloaded, and the model's files
-    are never changed."""
+    are in DIR, for a card the built-in downloader does not set up (Intel Arc). The pack tool (bin/strata-prepare iq-pack) reads the GGUF files
+    itself: nothing is downloaded, and the model's files are never changed."""
     if not a.gguf_dir:
         fail("--prepare-pack needs --gguf-dir, the folder with the model's .gguf files")
     family = a.family or "qwen"
@@ -13526,8 +13530,7 @@ def prepare_pack_only(a) -> int:
     ok("model file reader ready")
     env = dict(os.environ)
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
-        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(files[0]), "--out", str(pack),
-             *fam.get("pack_args", [])], env=env)
+        run(prepare_command("iq-pack", "--gguf", str(files[0]), "--out", str(pack), *fam.get("pack_args", [])), env=env)
     if not (pack / "tokenizer" / "vocab.json").exists():
         fail("the pack was built but has no tokenizer", "run it again; if it repeats, the model files may be damaged")
     ok(f"model prepared: {pack}")
@@ -13756,8 +13759,7 @@ def mac_control_setup(a) -> int:
                 mac_repack(files, model, native)
             shards = [native, mac_ple_shard(files)]
         if pack_todo:
-            run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
-                 *fam.get("pack_args", [])], env=env)       # Gyro and Unsloth: --compat-bf16 (the host's copies; the GPU reads the file)
+            run(prepare_command("iq-pack", "--gguf", str(shards[0]), "--out", str(pack), *fam.get("pack_args", [])), env=env)       # Gyro and Unsloth: --compat-bf16 (the host's copies; the GPU reads the file)
     finally:
         if prep_lock is not None:
             prep_lock.unlink(missing_ok=True)
@@ -14092,7 +14094,7 @@ def main() -> int:
                     help="save the Download source setting (auto, huggingface or modelscope) for every later run, and stop")
     ap.add_argument("--prepare-pack", metavar="PACK_DIR",
                     help="only build the pack of the GGUF files in --gguf-dir into PACK_DIR (what `strata launch` runs for an Intel Arc card): "
-                         "fetches llama.cpp's gguf-py by itself, runs tools/iq_pack.py, changes nothing else")
+                         "runs bin/strata-prepare iq-pack, changes nothing else")
     ap.add_argument("--inspect", nargs="+", metavar=("SOURCE", "VARIANT"),
                     help="what a GGUF is and whether Strata runs it, from its headers only (no download): a file, a "
                          "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
@@ -15059,8 +15061,7 @@ def main() -> int:
                  "--out", str(pack), "--skip-hash", "--force"], env=env)   # --force: #634 refuses an occupied pack
             run([sys.executable, str(ROOT / "tools" / "pack_index.py"), "--pack", str(pack)], env=env)
         if not (pack / "tokenizer" / "vocab.json").exists():
-            run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(shards[0]),
-                 "--out", str(pack)], env=env)   # writes <pack>/tokenizer/
+            run(prepare_command("tokenizer", "--gguf", str(shards[0]), "--out", str(pack)), env=env)   # writes <pack>/tokenizer/
     else:
         prepared_again(pack, "iq_pack")                # a pack an older output of iq_pack made: made again (strata_control/prepared_files.py)
     if ready or (model == "Q2_0" and avx512 and family == "qwen"):
@@ -15068,13 +15069,12 @@ def main() -> int:
     elif not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
         # every tensor as the GGUF stores it; the experts are read from the GGUF at start (seconds to build)
         # (UD-Q4_K_XL: --compat-bf16 - its Q8_0 hyper-connection projections become BF16, the form the engine reads)
-        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
-             *fam.get("pack_args", [])], env=env)
+        run(prepare_command("iq-pack", "--gguf", str(shards[0]), "--out", str(pack), *fam.get("pack_args", [])), env=env)
         prepared_files.stamp(pack, "iq_pack")
     if low_ram and not ready and not (pack / "experts.bin").exists():
         say(f"  Writing the experts into one file for the low-RAM mode (one time, {MODELS[model]['arena_gb']:.0f} GB) ...")
-        run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
-             "--experts-bin", *fam.get("pack_args", [])], env=env)       # #3193: Gyro needs --compat-bf16 here too
+        run(prepare_command("iq-pack", "--gguf", str(shards[0]), "--out", str(pack), "--experts-bin", *fam.get("pack_args", [])),
+            env=env)       # #3193: Gyro needs --compat-bf16 here too
     ok(f"model prepared: {pack}")
     mtp = ready_paths(model, models_dir)["mtp"] if prepared else \
         (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent

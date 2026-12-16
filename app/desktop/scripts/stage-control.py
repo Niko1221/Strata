@@ -147,7 +147,8 @@ def check(folder: Path) -> int:
     python = folder / pt.PYTHON_PINS[target]["python"]
     problems = []
     for need in (python, folder / "strata.py", folder / "strata_control", folder / "serve" / "server.py", folder / "BUNDLE.json",
-                 folder / "setup.py", folder / "tools" / "strata_mcp.py", folder / "tools" / "iq_pack.py", folder / "data" / "draft_vocab.bin"):
+                 folder / "setup.py", folder / "tools" / "strata_mcp.py", folder / "data" / "draft_vocab.bin",
+                 folder / "bin" / ("strata-prepare.exe" if sys.platform == "win32" else "strata-prepare")):
         if not need.exists():
             problems.append(f"missing {need}")
     if problems:
@@ -161,7 +162,7 @@ def check(folder: Path) -> int:
         return done.returncode
     # the installer: its catalog, a GPU probe and its imports work on the bundled Python alone (nothing is installed or fetched)
     probe = ("import sys; sys.path.insert(0, %r); import importlib.util as u; s = u.spec_from_file_location('s', %r); m = u.module_from_spec(s); "
-             "s.loader.exec_module(m); import iq_pack, strata_pack, pack_index, mtp_fetch; "
+             "s.loader.exec_module(m); import strata_pack, pack_index, mtp_fetch; "
              "print('installer ok: %%d models, %%d families' %% (len(m.MODELS), len(m.FAMILIES)))") % (str(folder / "tools"), str(folder / "setup.py"))
     env["STRATA_CONTROL_INSTALL"] = "1"
     again = subprocess.run([str(python), "-c", probe], capture_output=True, text=True, env=env, cwd=str(folder), timeout=120)

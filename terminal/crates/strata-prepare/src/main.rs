@@ -1,4 +1,9 @@
+mod nvfp4;
+mod pack;
+mod parent;
+mod quants;
 mod qwen4;
+mod tokenizer;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -6,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use strata_gguf::model::{Meta, Output};
+use strata_gguf::model::{Gguf, Meta, Output};
 
 /// Prepares downloaded model files for the engine.
 #[derive(Parser)]
@@ -18,6 +23,51 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// The native pack of a model: index.txt, dense.bin, conversions.json, tokenizer/ and native_experts.txt (the engine reads the
+    /// experts from the GGUF itself, or from experts.bin).
+    IqPack {
+        /// The model's first shard (the others are found beside it).
+        #[arg(long)]
+        gguf: PathBuf,
+        /// A Q2_0 canonical pack whose dense.bin holds the shared float tensors.
+        #[arg(long, conflicts_with = "compat_bf16")]
+        base: Option<PathBuf>,
+        /// The pack folder.
+        #[arg(long)]
+        out: PathBuf,
+        /// Rewrites the index only.
+        #[arg(long)]
+        skip_experts: bool,
+        /// Dequantizes small non-native projections to BF16 for ordinary GGUFs (rounds weights; leaves the experts and the PLE table
+        /// unchanged).
+        #[arg(long)]
+        compat_bf16: bool,
+        /// Also writes experts.bin (the engine otherwise reads the experts from the GGUF itself).
+        #[arg(long)]
+        experts_bin: bool,
+    },
+    /// The pack of NVIDIA's Qwen3.8-Flash-Next-FP4-Local: the dense-only GGUF's pack, with the routed experts read from the checkpoint
+    /// into experts.bin (no full GGUF in between).
+    Nvfp4Pack {
+        /// The checkpoint folder.
+        #[arg(long)]
+        model: PathBuf,
+        /// The dense-only GGUF (nvfp4_local_pack.py convert --dense-only).
+        #[arg(long)]
+        dense_gguf: PathBuf,
+        /// The pack folder.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// The tokenizer of a GGUF as `<out>/tokenizer/`, so the engine never opens the weights for it.
+    Tokenizer {
+        /// The model's first shard.
+        #[arg(long)]
+        gguf: PathBuf,
+        /// The pack folder.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// The trunk view of a published Qwen4-35B-A3B GGUF: the trunk's blocks alone, the merged tensors apart, without the in-file MTP
     /// block and the PLE table.
     Qwen4Trunk {
@@ -90,6 +140,51 @@ fn main() -> ExitCode {
             out,
             iq1s_as_iq1m,
         } => qwen4::trunk(&gguf, &out, iq1s_as_iq1m),
+        Command::IqPack {
+            gguf,
+            base,
+            out,
+            skip_experts,
+            compat_bf16,
+            experts_bin,
+        } => {
+            parent::exit_with_parent();
+            pack::pack(
+                pack::Options {
+                    gguf,
+                    base,
+                    out,
+                    skip_experts,
+                    compat_bf16,
+                    experts_bin,
+                },
+                None,
+            )
+        }
+        Command::Nvfp4Pack {
+            model,
+            dense_gguf,
+            out,
+        } => {
+            parent::exit_with_parent();
+            nvfp4::Checkpoint::open(&model).and_then(|checkpoint| {
+                pack::pack(
+                    pack::Options {
+                        gguf: dense_gguf,
+                        base: None,
+                        out,
+                        skip_experts: false,
+                        compat_bf16: false,
+                        experts_bin: true,
+                    },
+                    Some(checkpoint),
+                )
+            })
+        }
+        Command::Tokenizer { gguf, out } => Gguf::read(&gguf)
+            .map_err(|why| Failure(format!("{}: {why}", gguf.display())))
+            .and_then(|file| tokenizer::extract(&file, &out))
+            .map(|()| 0),
     };
     match result {
         Ok(code) => ExitCode::from(code),

@@ -3,7 +3,7 @@
 tests/fixtures/unsloth_v31/headers.json.gz holds, for every set of the repository, each shard's pinned size and SHA-256 and, for
 the shards that carry tensors, the split keys and the real tensor directory (name, ggml type id, shape, offset) read from the
 first 4 MB of the file with an HTTP range request.  No weights are in it.  `materialize` writes a shard back as a GGUF that holds
-only the header (the file ends where the data would begin), which gguf_reader.GGUFFile and tools/iq_pack.py's layout code read.
+only the header (the file ends where the data would begin), which gguf_reader.GGUFFile reads (strata-prepare's own tests read the tensor directories of the JSON).
 
   python tools/unsloth_v31_fixture.py build <folder of the 4 MB heads, named SET__file.gguf> <unsloth-head-pins.json> <out.json.gz>
 """

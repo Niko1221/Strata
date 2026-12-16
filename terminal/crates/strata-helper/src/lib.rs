@@ -8,6 +8,8 @@ use std::thread;
 
 use serde_json::{Value, json};
 
+pub mod json;
+
 /// The protocol version in the command line and in every answer.
 pub const PROTOCOL: u32 = 1;
 

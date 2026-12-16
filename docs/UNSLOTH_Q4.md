@@ -87,7 +87,7 @@ Windows). Hugging Face snapshot symlinks work if you pass the snapshot's file na
 Build Strata, then from the repository root (the pack tools carry their own GGUF reader and writer):
 
 ```sh
-terminal/.venv/bin/python terminal/tools/iq_pack.py \
+terminal/bin/strata-prepare iq-pack \
   --gguf /path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
   --out packs/ud-q4_k_xl --compat-bf16
 ```

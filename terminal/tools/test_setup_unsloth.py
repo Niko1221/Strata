@@ -257,7 +257,7 @@ class Main(Base):
         self.assertIn("mmproj", self.downloads[-1])
         self.assertEqual([v[0] for v in self.verified], list(setup.UNSLOTH_SHARDS))
         self.assertEqual([v[1:] for v in self.verified], list(setup.UNSLOTH_SHARDS.values()))
-        packs = [r for r in self.runs if r[1].endswith("iq_pack.py")]
+        packs = [r for r in self.runs if r[1] == "iq-pack"]
         self.assertEqual(len(packs), 1, self.runs)
         self.assertIn("--compat-bf16", packs[0])
         self.assertNotIn("--experts-bin", packs[0])
@@ -533,7 +533,7 @@ class IQ4XS(Base):
         self.assertEqual(self.downloads[:-1], [base + n for n in setup.UNSLOTH_IQ4_XS_SHARDS])   # then the image encoder (pictures on by default)
         self.assertIn("mmproj", self.downloads[-1])
         self.assertEqual(self.verified, [(n, *v) for n, v in setup.UNSLOTH_IQ4_XS_SHARDS.items()])
-        packs = [r for r in self.runs if r[1].endswith("iq_pack.py")]
+        packs = [r for r in self.runs if r[1] == "iq-pack"]
         self.assertEqual(len(packs), 1, self.runs)
         self.assertIn("--compat-bf16", packs[0])
         self.assertNotIn("--experts-bin", packs[0])
@@ -969,7 +969,7 @@ class BigFiles(Base):
         self.assertEqual(self.downloads[:-1], [base + n for n in names])   # then the image encoder (pictures on by default)
         self.assertIn("mmproj", self.downloads[-1])
         self.assertEqual([v[0] for v in self.verified][:len(names)], names)
-        packs = [r for r in self.runs if r[1].endswith("iq_pack.py")]
+        packs = [r for r in self.runs if r[1] == "iq-pack"]
         self.assertIn("--compat-bf16", packs[0])
         args = cfg["args"]
         self.assertNotIn("--resident-budget-gib", args)

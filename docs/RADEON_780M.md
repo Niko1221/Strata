@@ -45,7 +45,7 @@ ctest --test-dir build-780m
 they run and pass with the table set), 2 environmental failures (`ple_parity` needs the `engine/bench/micro` fixtures,
 `platform_memory_test` needs a memlock limit above 8 MiB; this host's hard limit is 8 MiB).
 
-The model: a GSQ-RCO Q2_0 pack (`terminal/tools/iq_pack.py`, the experts read from the GGUF in place), the PLE table on
+The model: a GSQ-RCO Q2_0 pack (`terminal/bin/strata-prepare iq-pack`, the experts read from the GGUF in place), the PLE table on
 the SSD (`--ple-io direct`), `--mmap-experts --expert-cache 24576`, `--prefill auto`, MTP from
 `terminal/tools/mtp_fetch.py` + `mtp_pack.py` + `mtp_rt.py`. GTT must be raised for this model (`ttm.pages_limit`; setup
 changes no host setting).

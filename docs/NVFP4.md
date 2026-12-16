@@ -30,7 +30,7 @@ of experts plus room.
 
 ```sh
 python terminal/tools/nvfp4_convert.py --model <ModelOpt NVFP4 checkpoint dir> --outfile <model>.gguf
-python terminal/tools/iq_pack.py --gguf <model>.gguf --out <pack dir>
+terminal/bin/strata-prepare iq-pack --gguf <model>.gguf --out <pack dir>
 ```
 
 - `nvfp4_convert.py` runs llama.cpp's own converter (`third_party/llama.cpp`, the commit setup pins) with the type
@@ -44,7 +44,7 @@ python terminal/tools/iq_pack.py --gguf <model>.gguf --out <pack dir>
   - Everything served natively goes to Q8_0: attention, `ssm_out`, the shared experts, the output head and the token
     embedding.
   - The 51.2e9-value PLE table is left out.
-- `iq_pack.py` writes `experts.bin` for an NVFP4 GGUF by itself. Each blob is `[gate | up | down]` plus a 16-byte tail
+- `strata-prepare iq-pack` writes `experts.bin` for an NVFP4 GGUF by itself. Each blob is `[gate | up | down]` plus a 16-byte tail
   `{s_gate, s_up, s_down, 0}`. The GGUF has no room for these scales, so the engine reads NVFP4 experts from
   `experts.bin` only.
 

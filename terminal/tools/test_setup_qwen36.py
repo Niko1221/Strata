@@ -181,7 +181,7 @@ class InstallOwnPath(unittest.TestCase):
         self.assertNotIn("--vision", self.cfg["args"])
         self.assertNotIn("vision", self.cfg)
         tok = [c for c in self.calls if c[0] == "run"]
-        self.assertTrue(tok and "strata_tokenizer.py" in str(tok[0][1]))
+        self.assertTrue(tok and tok[0][1][1] == "tokenizer")
         a = self.cfg["args"]
         self.assertEqual(a[a.index("--native") + 1], str(gguf))
         self.assertEqual(a[a.index("--max-context") + 1], "131072")   # 128K on every card, the 16 GB one too

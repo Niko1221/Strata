@@ -7,8 +7,8 @@ Strata's engine needs. The converter already repacks ModelOpt NVFP4 experts into
 (tools/nvfp4_verify.py proves it bit for bit) and writes each expert's weight_scale_2 as a separate F32 tensor
 `blk.N.ffn_{gate,up,down}_exps.scale`, one value per expert. What it does not know is Strata's layout:
 
-  * the small projections the residual, router, GDN, QSA and PLE kernels read as BF16 (iq_pack.BF16_PROJECTIONS)
-    must be BF16 - the converter would otherwise write routers and indexer projections as F32, which iq_pack
+  * the small projections the residual, router, GDN, QSA and PLE kernels read as BF16 (the BF16 forms of bin/strata-prepare iq-pack)
+    must be BF16 - the converter would otherwise write routers and indexer projections as F32, which strata-prepare iq-pack
     refuses, and the rest as the --outtype;
   * everything the engine serves natively (attention, ssm_out, shared experts, output) goes to Q8_0: the native
     GEMV has no BF16 path, and Q8_0 is the closest to the checkpoint's BF16 it has;
@@ -44,7 +44,7 @@ from conversion import qwen4exp as Q4  # noqa: E402
 
 T = gguf.GGMLQuantizationType
 
-# Strata reads these as BF16 (tools/iq_pack.py BF16_PROJECTIONS + BF16_OUTPUT, and the routers).
+# Strata reads these as BF16 (the BF16 forms of bin/strata-prepare iq-pack, and the routers).
 BF16_SUFFIXES = (
     "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight",
     "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight",

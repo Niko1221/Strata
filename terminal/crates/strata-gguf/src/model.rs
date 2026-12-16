@@ -178,6 +178,13 @@ pub fn block(kind: u32) -> Result<[u64; 2], GgufError> {
         .ok_or_else(|| GgufError(format!("{kind} is not a ggml type a tensor can have")))
 }
 
+/// The name of ggml type `kind` (`type<id>` for an id the table does not have).
+pub fn type_name(kind: u32) -> String {
+    GGML_TYPES
+        .get(&kind)
+        .map_or_else(|| format!("type{kind}"), |found| found.name.clone())
+}
+
 /// The bytes of a tensor of `dims` stored as ggml type `kind`: the blocks of its rows (ne0 must be whole blocks).
 pub fn tensor_bytes(dims: &[u64], kind: u32) -> Result<u64, GgufError> {
     let [elements, size] = block(kind)?;

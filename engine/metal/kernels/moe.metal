@@ -9,7 +9,7 @@
 //   moe_combine y[token] = sum over k of ye[entry(token, k)], in k order.
 //
 // The plan is one int buffer (see P_* below).  Expert addressing: MoeArgs (a pack blob or the GGUF tensors):
-// [gate rows | up rows | down rows] in GGUF blocks (tools/iq_pack.py's experts.bin layout).
+// [gate rows | up rows | down rows] in GGUF blocks (bin/strata-prepare iq-pack's experts.bin layout).
 
 #define P_NG 0
 #define P_IGU 4

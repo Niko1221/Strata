@@ -259,7 +259,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             if (std::sscanf(line, "# strata pack index v%d", &v) == 1) {
                 if (v < 3 || v > kPackIndexVersion) {
                     err = "index.txt is v" + std::to_string(v) + "; this engine reads v3 to v" +
-                          std::to_string(kPackIndexVersion) + " (repack with tools/iq_pack.py)";
+                          std::to_string(kPackIndexVersion) + " (repack with bin/strata-prepare iq-pack)";
                     std::fclose(idx);
                     return false;
                 }
@@ -296,7 +296,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             return false;
         }
         r.name = name;
-        // plan v0.3 P6: a standalone native pack (tools/iq_pack.py) stores 16-bit floats as they are in the GGUF:
+        // plan v0.3 P6: a standalone native pack (bin/strata-prepare iq-pack) stores 16-bit floats as they are in the GGUF:
         // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
         if (kind == 4 || kind == 5) {
             r.raw16 = true;
